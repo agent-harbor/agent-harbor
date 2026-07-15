@@ -13,8 +13,10 @@
 pub mod ask;
 pub mod branch;
 pub mod bundles;
+pub mod extras;
 pub mod fleetctl;
 pub mod llm_provider;
+pub mod network;
 pub mod rendezvous;
 pub mod repo;
 pub mod repositories;

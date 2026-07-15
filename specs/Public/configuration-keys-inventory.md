@@ -121,6 +121,31 @@ neither leaves `sudo` unavailable (the default, unchanged behavior).
 
 **Subsystem Config Type**: `SudoConfig`
 
+### 4a-egress. Egress Broker Configuration (ah-egress-broker, ah-cli crates)
+
+**Primary Crates**: `ah-egress-broker`, `ah-cli`
+
+Configuration keys (under the `[network]` section):
+
+- `network.allow-dynamic-domains` (bool, default false) - Permit the agent to
+  request runtime access to a network domain via `ah agent request-domain`; arms
+  the egress broker. **Security-critical / monotonic policy floor**: because
+  granting a domain widens egress, this key participates in the monotonic policy
+  floor — a lower-trust scope (repo/repo-user) may turn it _off_ (narrow) but may
+  not self-grant the dynamic-domain capability above the user/org floor. It is in
+  `SECURITY_CRITICAL_KEYS` (`network.allow-dynamic-domains`) and reported by
+  `ah config --explain-security`.
+  - **CLI**: `--allow-dynamic-domains` · **Env**: `AH_NET_ALLOW_DYNAMIC_DOMAINS`
+  - **Sources**: Sandboxing/Egress-Broker.md ("The config knob", "Session
+    modification"), Configuration.md ("Security-critical keys and the monotonic
+    policy floor")
+
+Precedence: CLI flag > env var > config file (system/user/repo/...), then clamped
+by the monotonic policy floor. Supplying nothing leaves the dynamic-domain request
+path unavailable (the default, unchanged behavior).
+
+**Subsystem Config Type**: `NetworkAccessConfig`
+
 ### 4b. Manager Autonomy Configuration (ah-manager-agent, ah-cli crates)
 
 **Primary Crates**: `ah-manager-agent`, `ah-cli`
@@ -137,6 +162,29 @@ Declared as `Option<Vec<…>>` in clap (no `default_value`); the engine-derived 
 applied after configuration is merged and the execution engine resolved.
 
 **Subsystem Config Type**: `ManagerConfig`
+
+### 4c. Extras Configuration (ah-config-types, ah-cli, ah-extras crates)
+
+**Primary Crates**: `ah-config-types`, `ah-cli`, `ah-extras`
+
+Configuration keys (under the `[extras]` section):
+
+- `extras.default` (array of `name[@version]` reference strings) - The default set of Extras (skills/MCP servers/plugins + their credentials) for the scope, resolved after merge like `manager.auto-answer`. The repo-scope `.agents/config.toml` default is inherited by every workspace including the repo (Repo scope IS the workspace-inheritance mechanism). **Security-critical / monotonic policy floor**: because Extras carry code execution, network egress, and secret access, this key participates in the monotonic policy floor — a lower-trust scope (repo/repo-user) may remove/narrow freely, but may only _add_ a **privileged** Extra (one carrying a credential, an MCP server, or a plugin) that the trusted user/org floor already permits; a privileged addition outside the floor is clamped (dropped) with a diagnostic, while a non-privileged (skills-only) Extra a repo may freely add. Reported by `ah config --explain-security` (`extras.default` is in `SECURITY_CRITICAL_KEYS`).
+  - **CLI**: `--with <extra>` / `--without <extra>` (per-task launch overrides on `ah <agent>` / `ah agent start`, resolved after merge) · **REST**: `extras` (`{ with: [...], without: [...] }`) on `CreateTaskRequest`
+  - **Default**: none — `None` when no layer set it; the effective set is composed after merge under the monotonic floor, then `--with`/`--without` apply: `effective = (layered_default ∪ with) \ without` (order-preserving, dedup by name).
+  - **Sources**: Extras.md ("Layering, Defaults & Per-Task Overrides"), Configuration.md ("Security-critical keys and the monotonic policy floor"), Extras.milestones.org ("EX3")
+
+- `extras.trust.unsigned` (enum `refuse` | `warn` | `allow`) - The install-time trust policy (EX7) for an **unsigned/untrusted** Extra source (a local `--from` directory, or a Marketplace artifact lacking a valid trust-anchored signature). `refuse` fails the install closed; `warn` installs but surfaces a warning (populated on `MutationOutcome.trust_warning`); `allow` installs silently. A **signed** Extra fetched from a Marketplace registry is verified against the registry's `publishers.toml` trust anchor regardless of this key — the policy only governs the unsigned path, and the always-verify Marketplace path is never weakened. **Security-critical**: relaxing the policy weakens the trust posture, so it is in `SECURITY_CRITICAL_KEYS` (`extras.trust.unsigned`) and a lower-trust scope may only tighten it. Classified downstream into `ah_extras::manage::TrustPolicy` (this crate keeps `ah-config-types` free of an `ah-extras` dependency).
+  - **CLI**: `ah extras install|add [--yes]` (a `--yes` / interactive confirm gate applies for a privileged, unsigned source under `warn`) · **REST**: read from the merged `[extras.trust]` config
+  - **Default**: `warn` — the engine default when no layer sets it (`TrustPolicy::default()`); honest but non-blocking, preserving the local `--from` developer workflow.
+  - **Sources**: Extras.md ("Extras Marketplace" → Trust), Extras.milestones.org ("EX7")
+- `extras.trust.require-signature` (bool) - When `true`, every install must carry a trust-anchored signature: an unsigned source is refused regardless of `extras.trust.unsigned`. **Security-critical** (`extras.trust.require-signature` is in `SECURITY_CRITICAL_KEYS`); a lower-trust scope may only tighten (set it true), never relax it.
+  - **Default**: `false`.
+  - **Sources**: Extras.md ("Extras Marketplace" → Trust), Extras.milestones.org ("EX7")
+
+Precedence: for ordinary resolution, CLI/`--with`/`--without` > config file (repo-user/repo/user/system); for the security-critical grant dimension, the monotonic policy floor overrides ordinary precedence (a lower-trust scope may narrow but not silently grant a privileged Extra, and may only tighten the trust policy). `extras.default` is declared as `Option<Vec<String>>` (no `default_value`); the effective set and the floor clamp are applied after configuration is merged (`ah-cli` `extras_resolve`), because privilege classification requires `ah-extras` (on which `ah-config-types` does not depend). `[extras.trust]` is `Option<ExtrasTrustConfig>` (no `default_value`); the runtime `TrustPolicy` defaults to `warn` when unset.
+
+**Subsystem Config Type**: `ExtrasConfig` (with nested `ExtrasTrustConfig`)
 
 ### 5. Logging/Debug Configuration (ah-logging crate)
 

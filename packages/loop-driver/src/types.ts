@@ -382,6 +382,17 @@ export const LoopConfigSchema = z.object({
   managerSpecRoot: z.string().optional(),
 
   /**
+   * Manager consent boundary — the `--auto-answer` categories the Manager may
+   * answer automatically on the user's behalf instead of escalating to a human.
+   * Mirrors the Rust `AutoAnswerCategory` set
+   * (`questions | permissions | feedback | product-decisions | all | none`).
+   * An empty array means "unspecified" (legacy permissive behaviour); a non-empty
+   * set — including the single-element `['none']` — is enforced against the
+   * Manager's chosen action (see `consentBoundaryFromCategories`).
+   */
+  autoAnswerCategories: z.array(z.string()).default([]),
+
+  /**
    * When true, the loop driver bypasses the agent-harbor daemon entirely
    * and spawns the agent CLI directly as a subprocess. Useful for
    * lightweight end-to-end validation of prompts and the loop algorithm

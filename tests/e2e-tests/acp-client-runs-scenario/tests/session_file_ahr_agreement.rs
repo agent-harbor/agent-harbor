@@ -2188,6 +2188,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             non_interactive: true,
         },
         task_executor: None,
+        extras: None,
         manager: None,
         labels: Default::default(),
         webhooks: vec![],

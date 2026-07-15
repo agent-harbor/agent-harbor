@@ -1,0 +1,197 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! M8 — WebUI live terminal (xterm.js) WebSocket endpoint tests.
+//!
+//! Exercises the real `GET /api/v1/sessions/{id}/terminal` WebSocket against a
+//! real bound `ah-rest-server` (via [`common::rest_harness::RestHarness`]) with
+//! a [`TestTaskController`] standing in for the agent's PTY: the controller's
+//! `TaskSocketHub` is the outbound backlog/broadcast source and its recorded
+//! `InjectInput`/resize frames are the inbound "reaches the agent TTY" proof.
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use ah_core::task_manager_wire::TaskManagerMessage;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use common::rest_harness::RestHarness;
+use common::test_controller::{InjectedFrame, TestTaskController};
+use futures::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+/// Read the next Text frame within a timeout and parse it as JSON.
+async fn next_json<S>(ws: &mut S) -> Value
+where
+    S: futures::Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .expect("timed out waiting for a terminal WS frame")
+            .expect("terminal WS stream ended")
+            .expect("terminal WS frame error");
+        match msg {
+            WsMessage::Text(text) => {
+                return serde_json::from_str(&text).expect("frame is JSON");
+            }
+            WsMessage::Ping(_) | WsMessage::Pong(_) => continue,
+            other => panic!("unexpected non-text terminal WS frame: {other:?}"),
+        }
+    }
+}
+
+fn decode_pty(frame: &Value) -> Vec<u8> {
+    assert_eq!(frame.get("type").and_then(Value::as_str), Some("pty"));
+    let data = frame.get("data").and_then(Value::as_str).expect("pty frame has data");
+    B64.decode(data).expect("pty data is base64")
+}
+
+/// The terminal WS delivers the backlog frames first, then live PtyData/PtyResize.
+#[tokio::test]
+async fn test_webui_terminal_ws_streams_backlog_then_live() {
+    let controller = Arc::new(TestTaskController::new());
+    let harness = RestHarness::start(controller.clone()).await;
+    let session_id = harness.create_session().await;
+
+    // Seed backlog BEFORE connecting so it must be replayed on attach.
+    controller.push(&session_id, TaskManagerMessage::PtyResize((80, 24))).await;
+    controller
+        .push(&session_id, TaskManagerMessage::PtyData(b"hello".to_vec()))
+        .await;
+
+    let url = harness.terminal_ws_url(&session_id, "");
+    let (mut ws, _resp) = connect_async(&url).await.expect("terminal WS connects");
+
+    // Backlog: resize then data, in order.
+    let resize = next_json(&mut ws).await;
+    assert_eq!(resize.get("type").and_then(Value::as_str), Some("resize"));
+    assert_eq!(resize.get("cols").and_then(Value::as_u64), Some(80));
+    assert_eq!(resize.get("rows").and_then(Value::as_u64), Some(24));
+
+    let data = next_json(&mut ws).await;
+    assert_eq!(decode_pty(&data), b"hello");
+
+    // Live frames pushed after attach must follow.
+    controller
+        .push(&session_id, TaskManagerMessage::PtyData(b"world".to_vec()))
+        .await;
+    let live = next_json(&mut ws).await;
+    assert_eq!(decode_pty(&live), b"world");
+
+    harness.shutdown();
+}
+
+/// Keystrokes and an explicit resize sent over the terminal WS reach the agent's
+/// TTY via `inject_bytes` / `inject_resize` (InjectInput boundary).
+#[tokio::test]
+async fn test_webui_terminal_ws_forwards_input_and_resize() {
+    let controller = Arc::new(TestTaskController::new());
+    let harness = RestHarness::start(controller.clone()).await;
+    let session_id = harness.create_session().await;
+
+    let url = harness.terminal_ws_url(&session_id, "");
+    let (mut ws, _resp) = connect_async(&url).await.expect("terminal WS connects");
+
+    // A base64 text input frame (the xterm client's keystroke encoding).
+    ws.send(WsMessage::Text(
+        json!({ "type": "input", "encoding": "base64", "data": B64.encode(b"ls\n") }).to_string(),
+    ))
+    .await
+    .expect("send input frame");
+
+    // A raw binary keystroke frame.
+    ws.send(WsMessage::Binary(b"\x03".to_vec())).await.expect("send binary frame");
+
+    // An explicit resize (the opt-in "resize agent to fit").
+    ws.send(WsMessage::Text(
+        json!({ "type": "resize", "cols": 100, "rows": 40 }).to_string(),
+    ))
+    .await
+    .expect("send resize frame");
+
+    // Poll until the controller has observed all three inbound frames.
+    let frames = wait_for_frames(&controller, &session_id, 3).await;
+    assert!(
+        frames.contains(&InjectedFrame::Bytes(b"ls\n".to_vec())),
+        "keystrokes should reach the agent TTY, got {frames:?}"
+    );
+    assert!(
+        frames.contains(&InjectedFrame::Bytes(b"\x03".to_vec())),
+        "binary keystrokes should reach the agent TTY, got {frames:?}"
+    );
+    assert!(
+        frames.contains(&InjectedFrame::Resize(100, 40)),
+        "resize should reach the agent TTY, got {frames:?}"
+    );
+
+    harness.shutdown();
+}
+
+/// An observer connection receives output but its input is dropped and never
+/// reaches the agent.
+#[tokio::test]
+async fn test_webui_terminal_readonly_observer_cannot_inject() {
+    let controller = Arc::new(TestTaskController::new());
+    let harness = RestHarness::start(controller.clone()).await;
+    let session_id = harness.create_session().await;
+
+    controller
+        .push(
+            &session_id,
+            TaskManagerMessage::PtyData(b"visible".to_vec()),
+        )
+        .await;
+
+    let url = harness.terminal_ws_url(&session_id, "mode=observer");
+    let (mut ws, _resp) = connect_async(&url).await.expect("observer WS connects");
+
+    // Observer still receives output.
+    let data = next_json(&mut ws).await;
+    assert_eq!(decode_pty(&data), b"visible");
+
+    // Observer attempts to inject — both encodings.
+    ws.send(WsMessage::Text(
+        json!({ "type": "input", "encoding": "base64", "data": B64.encode(b"rm -rf /\n") })
+            .to_string(),
+    ))
+    .await
+    .expect("send input frame");
+    ws.send(WsMessage::Binary(b"hostile".to_vec()))
+        .await
+        .expect("send binary frame");
+    ws.send(WsMessage::Text(
+        json!({ "type": "resize", "cols": 5, "rows": 5 }).to_string(),
+    ))
+    .await
+    .expect("send resize frame");
+
+    // Give the server time to (not) forward anything.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let frames = controller.injected_frames(&session_id).await;
+    assert!(
+        frames.is_empty(),
+        "observer input must not reach the agent, got {frames:?}"
+    );
+
+    harness.shutdown();
+}
+
+async fn wait_for_frames(
+    controller: &TestTaskController,
+    session_id: &str,
+    want: usize,
+) -> Vec<InjectedFrame> {
+    for _ in 0..50 {
+        let frames = controller.injected_frames(session_id).await;
+        if frames.len() >= want {
+            return frames;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    controller.injected_frames(session_id).await
+}

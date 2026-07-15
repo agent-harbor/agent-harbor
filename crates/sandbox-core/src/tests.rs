@@ -73,6 +73,11 @@ fn test_sandbox_process_is_pid_1() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -152,6 +157,11 @@ fn test_sandbox_proc_shows_only_sandbox_pids() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -250,6 +260,11 @@ fn test_sandbox_user_has_real_uid() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -310,6 +325,11 @@ fn test_sandbox_basic_command_execution() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -370,6 +390,11 @@ fn test_sandbox_environment_variables() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -439,6 +464,11 @@ fn test_sandbox_tmp_isolation() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -516,6 +546,11 @@ fn test_sandbox_secrets_protection() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -609,6 +644,11 @@ fn test_sandbox_cannot_write_to_etc() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -728,6 +768,11 @@ fn test_sandbox_can_write_to_project_directory() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -831,6 +876,11 @@ fn test_sandbox_getpwuid_works() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -967,6 +1017,11 @@ fn test_sandbox_getgrgid_works() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1061,6 +1116,11 @@ fn test_sandbox_user_env_vars() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1140,6 +1200,11 @@ fn test_sandbox_not_running_as_root_with_subuid() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1206,6 +1271,11 @@ fn test_sandbox_no_new_privs_set() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1286,6 +1356,11 @@ fn test_sandbox_sudo_blocked_by_no_new_privs() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1364,6 +1439,11 @@ fn test_sandbox_capbnd_is_empty() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1440,6 +1520,11 @@ fn test_sandbox_capamb_is_empty() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1518,6 +1603,11 @@ fn test_sandbox_sensitive_paths_survive_remount_attempt() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1594,6 +1684,11 @@ fn test_sandbox_docker_socket_inaccessible() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1676,6 +1771,11 @@ fn test_sandbox_docker_socket_symlink_blocked() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1773,6 +1873,11 @@ fn test_sandbox_dev_fuse_hidden_without_allow_containers() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false, // Explicitly false: /dev/fuse should be hidden
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1885,6 +1990,11 @@ fn test_sandbox_escape_blocked_by_no_new_privs() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {

@@ -9,6 +9,7 @@ import devtools from 'solid-devtools/vite';
 import solidSvg from 'vite-plugin-solid-svg';
 import { resolve } from 'path';
 import { existsSync } from 'node:fs';
+import { createPlatformContractAliases } from './platform-contract-aliases';
 
 const sharedSourceRoot = resolve(__dirname, '../shared/src');
 
@@ -19,73 +20,7 @@ const sharedSourceRoot = resolve(__dirname, '../shared/src');
 // This keeps the unit-test run green with the submodule PRESENT and ABSENT.
 const platformSubmoduleSrc = resolve(__dirname, '../../platform/src');
 const platformSubmodulePresent = existsSync(resolve(platformSubmoduleSrc, 'viewmodel/auth-vm.ts'));
-const PLATFORM_CONTRACT_VIEWMODELS = [
-  'auth-vm',
-  'team-vm',
-  'billing-vm',
-  'subscription-vm',
-  'onboarding-vm',
-  'executors-vm',
-  'org-settings-vm',
-  'usage-vm',
-  'admin-customers-vm',
-  'admin-revenue-vm',
-  'device-verification-vm',
-  'security-vm',
-] as const;
-const platformContractAliases = platformSubmodulePresent
-  ? [
-      // Commercial auth page components (M2) — mirrors app.config.ts.
-      {
-        find: '@agent-harbor/platform-contract/auth',
-        replacement: resolve(platformSubmoduleSrc, 'auth/index.ts'),
-      },
-      // Commercial onboarding wizard (M3) — mirrors app.config.ts.
-      {
-        find: '@agent-harbor/platform-contract/onboarding',
-        replacement: resolve(platformSubmoduleSrc, 'onboarding/index.ts'),
-      },
-      // Commercial Team Management page (M5) — mirrors app.config.ts.
-      {
-        find: '@agent-harbor/platform-contract/team',
-        replacement: resolve(platformSubmoduleSrc, 'team/index.ts'),
-      },
-      // Commercial Subscription & Plan page (M7) — mirrors app.config.ts.
-      {
-        find: '@agent-harbor/platform-contract/subscription',
-        replacement: resolve(platformSubmoduleSrc, 'subscription/index.ts'),
-      },
-      // Commercial Billing & Invoices page (M8) — mirrors app.config.ts.
-      {
-        find: '@agent-harbor/platform-contract/billing',
-        replacement: resolve(platformSubmoduleSrc, 'billing/index.ts'),
-      },
-      // Commercial Enhanced Usage Dashboard (M9) — mirrors app.config.ts.
-      {
-        find: '@agent-harbor/platform-contract/usage',
-        replacement: resolve(platformSubmoduleSrc, 'usage/index.ts'),
-      },
-      // Commercial Managed Executors page (M11) — mirrors app.config.ts.
-      {
-        find: '@agent-harbor/platform-contract/executors',
-        replacement: resolve(platformSubmoduleSrc, 'executors/index.ts'),
-      },
-      // Commercial Organization Settings page (M13) — mirrors app.config.ts.
-      {
-        find: '@agent-harbor/platform-contract/settings',
-        replacement: resolve(platformSubmoduleSrc, 'settings/index.ts'),
-      },
-      // Commercial Admin pages (M12).
-      {
-        find: '@agent-harbor/platform-contract/admin',
-        replacement: resolve(platformSubmoduleSrc, 'admin/index.ts'),
-      },
-      ...PLATFORM_CONTRACT_VIEWMODELS.map(name => ({
-        find: `@agent-harbor/platform-contract/viewmodel/${name}`,
-        replacement: resolve(platformSubmoduleSrc, `viewmodel/${name}.ts`),
-      })),
-    ]
-  : [];
+const platformContractAliases = createPlatformContractAliases(platformSubmoduleSrc);
 
 export default defineConfig({
   plugins: [

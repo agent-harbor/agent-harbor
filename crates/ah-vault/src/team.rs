@@ -1076,6 +1076,117 @@ mod tests {
         );
     }
 
+    /// verify_credential_share_rewraps_single_dek — sharing a `figma-pat` named
+    /// **service** credential to a team seals it as a shared object whose single
+    /// per-secret DEK is wrapped once to the Team Key (read granted to every
+    /// member); membership churn re-wraps exactly that ONE DEK forward to the new
+    /// Team Key **without decrypting the payload**, per the existing team model.
+    /// No new crypto.
+    #[test]
+    fn verify_credential_share_rewraps_single_dek() {
+        use crate::vault::Vault;
+
+        // A figma-pat is a `bearer_token`; its sealed payload carries the token
+        // that must never appear in cleartext on disk.
+        let token = "figd_TEAM-figma-pat-SHARED-secret-xyz789";
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "name": "figma-pat",
+            "service": "figma",
+            "kind": crate::object::ServiceCredentialKind::BearerToken.as_str(),
+            "token": token,
+        }))
+        .expect("payload serializes");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let creds = dir.path().join("credentials");
+        let mut v = Vault::open(&creds);
+        v.create("svc-share-passphrase").expect("create vault");
+
+        // A three-member team so a removal can rotate + still keep two members.
+        let alice = RecipientKeypair::generate();
+        let bob = RecipientKeypair::generate();
+        let carol = RecipientKeypair::generate();
+        let members = vec![
+            ("alice".to_string(), alice.public().to_bytes()),
+            ("bob".to_string(), bob.public().to_bytes()),
+            ("carol".to_string(), carol.public().to_bytes()),
+        ];
+        let team_key = v.create_team("eng", &members).expect("create team");
+
+        // SHARE the service credential to the team: exactly ONE DEK is wrapped to
+        // the Team Key. The object id is the service namespace (svc/…), not an
+        // agent-login acct/… id.
+        let id = v
+            .seal_shared_service_credential("figma-pat", "figma", "eng", &team_key, &payload)
+            .expect("share service credential");
+        assert_eq!(id, crate::object::svc_object_id("figma-pat", "figma"));
+
+        let shared = v.read_shared_object(&id).expect("read shared").expect("present");
+        assert_eq!(shared.team_key_epoch, 1);
+        assert!(
+            !shared.wrapped_dek.is_empty(),
+            "exactly one DEK wrapped to the Team Key"
+        );
+        assert!(!shared.must_rotate);
+        // The stored object holds only ciphertext — never the plaintext token.
+        let serialized = serde_json::to_vec(&shared).expect("serialize");
+        assert!(
+            !contains_subslice(&serialized, token.as_bytes()),
+            "shared service object must not contain the plaintext token"
+        );
+
+        // READ IS GRANTED TO MEMBERS: both current members open byte-identically.
+        let state = v.read_team("eng").expect("read team");
+        for (name, kp) in [("alice", &alice), ("bob", &bob)] {
+            let tk = state.unwrap_team_key(kp).expect("member unwraps team key");
+            assert_eq!(
+                v.open_shared_object(&id, &tk).unwrap_or_else(|e| panic!("{name} opens: {e:?}")),
+                payload,
+                "{name} round-trip is byte-identical"
+            );
+        }
+
+        // Capture the sealed payload before the rewrap: a single-DEK rewrap must
+        // leave the encrypted payload byte-for-byte unchanged (no decrypt).
+        let sealed_before = shared.sealed_secret.clone();
+
+        // MEMBERSHIP CHURN: remove carol (eager). This rotates the Team Key and
+        // re-wraps exactly the ONE shared object's DEK forward — the affected set
+        // is precisely this one secret.
+        let outcome = v.remove_team_member("eng", &team_key, "carol", true).expect("remove carol");
+        assert!(outcome.eager_rewrap);
+        assert!(outcome.requires_upstream_rotation);
+        assert_eq!(
+            outcome.affected_secrets,
+            vec![id.clone()],
+            "exactly one DEK (this shared secret) was re-wrapped to the team"
+        );
+
+        let after = v.read_shared_object(&id).expect("read shared").expect("present");
+        assert_eq!(
+            after.team_key_epoch, 2,
+            "object advanced to the rotated epoch"
+        );
+        assert!(!after.must_rotate, "eager rewrap clears must-rotate");
+        assert_eq!(
+            after.sealed_secret, sealed_before,
+            "the single-DEK rewrap must NOT touch the sealed payload (no decryption)"
+        );
+
+        // Remaining members still read via the new Team Key; carol is gone.
+        let state2 = v.read_team("eng").expect("read team after removal");
+        assert!(!state2.contains("carol"));
+        for (name, kp) in [("alice", &alice), ("bob", &bob)] {
+            let tk = state2.unwrap_team_key(kp).expect("member unwraps new team key");
+            assert_eq!(
+                v.open_shared_object(&id, &tk)
+                    .unwrap_or_else(|e| panic!("{name} reopens: {e:?}")),
+                payload,
+                "{name} reads via the rotated Team Key"
+            );
+        }
+    }
+
     /// Team ids become directory names under vault/teams/ and must not be able to
     /// escape that tree through dot segments.
     #[test]

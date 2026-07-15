@@ -8,6 +8,7 @@
 
 pub mod session_launcher;
 pub mod task_manager_init;
+pub mod view_placement;
 
 pub use session_launcher::{LaunchedSession, SessionLauncher};
 pub use task_manager_init::{
@@ -15,6 +16,9 @@ pub use task_manager_init::{
     create_local_task_manager, create_local_task_manager_with_multiplexer,
     create_session_viewer_task_manager, create_task_manager_no_recording,
     determine_multiplexer_choice,
+};
+pub use view_placement::{
+    ViewPlacement, split_direction_for_split_mode, view_placement_for_split_mode,
 };
 
 use ah_mux_core::{SplitMode, *};

@@ -189,6 +189,12 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         filter_fragments: &["package(tui-testing)", "binary(region_monitoring_test)"],
     },
     CoveredPtySource {
+        // Drives the mouse-echo helper under a real terminal program to exercise
+        // mouse move/click text primitives; PTY-heavy under nextest scheduling.
+        path: "crates/tui-testing/tests/mouse_primitives_test.rs",
+        filter_fragments: &["package(tui-testing)", "binary(mouse_primitives_test)"],
+    },
+    CoveredPtySource {
         path: "crates/ah-recorder/src/passthrough_recorder.rs",
         filter_fragments: &[
             "package(ah-recorder) & test(/^(passthrough_recorder|pty_utils)::tests::/)",
@@ -208,6 +214,12 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         // records / session-socket PtyData frames.
         path: "crates/ah-recorder/tests/passthrough_recorder_windows_piped.rs",
         filter_fragments: &["package(ah-recorder) & binary(passthrough_recorder_windows_piped)"],
+    },
+    CoveredPtySource {
+        // Starts a real `PassthroughRecorder` PTY session to prove LinkSpans
+        // persist as RecAgentEvent records and replay; PTY-heavy under nextest.
+        path: "crates/ah-recorder/tests/link_spans_persist.rs",
+        filter_fragments: &["package(ah-recorder) & binary(link_spans_persist)"],
     },
     CoveredPtySource {
         path: "crates/ah-mux/src/iterm2.rs",
@@ -323,6 +335,13 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         ],
     },
     CoveredPtySource {
+        // Click-to-open E2E drives the session-viewer harness under a real
+        // `TestedTerminalProgram` PTY to prove clicking a file path opens the
+        // editor; PTY-heavy under nextest scheduling.
+        path: "crates/ah-tui/tests/e2e_click_to_open.rs",
+        filter_fragments: &["package(ah-tui)", "e2e_click_to_open"],
+    },
+    CoveredPtySource {
         path: "crates/ah-tui/src/view_model/session_viewer_model.rs",
         filter_fragments: &[
             "package(ah-tui)",
@@ -416,6 +435,16 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
     CoveredPtySource {
         path: "tests/e2e-tests/acp-client-runs-scenario/src/native_tui_harness.rs",
         filter_fragments: &["package(acp-client-runs-scenario)", "binary(/native_tui/)"],
+    },
+    CoveredPtySource {
+        // M7 dual-UI fixture generator: pairs a REAL third-party native TUI
+        // (driven via `NativeTuiHarnessBuilder`, PTY-backed) with the fused
+        // Agent Activity UI to regenerate the dual_ui golden fixtures.
+        path: "tests/e2e-tests/acp-client-runs-scenario/tests/dual_ui_fixture_gen.rs",
+        filter_fragments: &[
+            "package(acp-client-runs-scenario)",
+            "binary(dual_ui_fixture_gen)",
+        ],
     },
     CoveredPtySource {
         path: "tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs",

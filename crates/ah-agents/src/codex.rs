@@ -917,9 +917,14 @@ impl CodexAgent {
         })
     }
 
-    fn configure_mcp_servers(config: &AgentLaunchConfig, cmd: &mut Command) {
-        // Create isolated .codex directory in agent home
-        let codex_config_dir = config.home_dir.join(".codex");
+    fn configure_mcp_servers(config: &AgentLaunchConfig, codex_home: &Path, cmd: &mut Command) {
+        // Write the MCP config into the SAME CODEX_HOME Codex actually reads at
+        // launch. For host-home custom-API launches this is an isolated UUID
+        // home under `~/.cache/agent-harbor/codex-custom-api-homes/<uuid>`, not
+        // `config.home_dir/.codex`; targeting `config.home_dir` there left the
+        // Extra-contributed MCP servers in a home Codex never reads. `codex_home`
+        // is the finalized CODEX_HOME resolved by the caller before this runs.
+        let codex_config_dir = codex_home.to_path_buf();
         if let Err(e) = std::fs::create_dir_all(&codex_config_dir) {
             error!(
                 "Failed to create Codex config directory {:?}: {}",
@@ -1325,20 +1330,38 @@ impl AgentExecutor for CodexAgent {
             .map(|system_home| std::path::Path::new(&system_home) != config.home_dir)
             .unwrap_or(true);
 
+        // Resolve the custom API server up front: it determines whether a
+        // host-home launch needs an isolated CODEX_HOME (ApiKey auth), and that
+        // home must be finalized BEFORE any session artifacts (MCP config,
+        // skills) are written so they land in the home Codex actually reads.
+        let api_server = config.api_server.clone().or_else(Self::inherited_api_server);
+
         // Set up CODEX_HOME and copy credentials only when Agent Harbor is
         // actually isolating HOME. Host-home mode must not mutate Codex's
         // native setup files just to skip onboarding.
-        let mut codex_home = if using_custom_home {
+        //
+        // A host-home launch against a custom API server still needs an
+        // isolated CODEX_HOME: routing through a custom endpoint requires
+        // ApiKey auth, so Codex must not inherit the host's OAuth `auth.json`.
+        // That isolated home is the one Codex reads, so it is the single
+        // materialization root for every session artifact below (MCP config +
+        // Extra-contributed skills). Finalizing it here — rather than deep in
+        // the custom-API branch — is what lets `configure_mcp_servers` and the
+        // skill installer target the correct home.
+        let codex_home = if using_custom_home {
             prepare_session_codex_home(&config.home_dir, config.copy_credentials).await?
+        } else if api_server.is_some() {
+            host_home_custom_api_codex_home(&config.home_dir)?
         } else {
             explicit_codex_home().unwrap_or_else(|| config.home_dir.join(".codex"))
         };
 
         let mut cmd = tokio::process::Command::new(&self.binary_path);
 
-        // Configure MCP servers if provided
+        // Configure MCP servers if provided. Written into the finalized
+        // CODEX_HOME (above) so Extra-contributed servers surface to Codex.
         if !config.mcp_servers.is_empty() {
-            Self::configure_mcp_servers(&config, &mut cmd);
+            Self::configure_mcp_servers(&config, &codex_home, &mut cmd);
         }
 
         if using_custom_home {
@@ -1348,6 +1371,11 @@ impl AgentExecutor for CodexAgent {
             // potentially incompatible settings from the user's global home.
             cmd.env("HOME", &config.home_dir);
             cmd.env("USERPROFILE", &config.home_dir);
+        } else if api_server.is_some() {
+            // Host-home custom API launch: isolate CODEX_HOME so Codex selects
+            // ApiKey auth and reads the session config/skills we materialized
+            // into it, while leaving HOME/USERPROFILE pointing at the host.
+            cmd.env("CODEX_HOME", &codex_home);
         }
 
         // Set current directory
@@ -1370,7 +1398,8 @@ impl AgentExecutor for CodexAgent {
 
         // Add custom API server if specified, including the legacy environment
         // variables used by older Agent Harbor test harnesses and user shells.
-        let api_server = config.api_server.clone().or_else(Self::inherited_api_server);
+        // (`api_server` and the isolated `codex_home` it may require were
+        // finalized at the top of this function.)
         if let Some(api_server) = &api_server {
             // Codex 0.125+ no longer honors OPENAI_BASE_URL directly for the
             // built-in OpenAI provider. Keep the env vars for older releases,
@@ -1401,9 +1430,11 @@ impl AgentExecutor for CodexAgent {
             // Routing through a custom API server (e.g. test mock or proxy)
             // requires Codex to use ApiKey auth, not ChatGPT OAuth — the
             // ChatGPT auth path uses fixed endpoints and ignores the base
-            // URL override, so without this it would still hit OpenAI.
-            // Remove any copied OAuth auth.json from the session CODEX_HOME
-            // and ensure OPENAI_API_KEY is set so Codex selects ApiKey mode.
+            // URL override, so without this it would still hit OpenAI. In
+            // host-home mode the isolated (fresh, auth-free) CODEX_HOME was
+            // already selected and exported at the top of this function; in
+            // custom-home mode strip any copied OAuth auth.json from the
+            // session CODEX_HOME so Codex selects ApiKey mode.
             if using_custom_home {
                 let auth_path = codex_home.join("auth.json");
                 if auth_path.exists() {
@@ -1414,9 +1445,6 @@ impl AgentExecutor for CodexAgent {
                         );
                     }
                 }
-            } else {
-                codex_home = host_home_custom_api_codex_home(&config.home_dir)?;
-                cmd.env("CODEX_HOME", &codex_home);
             }
             if config.api_key.is_none() {
                 cmd.env("OPENAI_API_KEY", "ah-mock-api-key");
@@ -1493,10 +1521,22 @@ impl AgentExecutor for CodexAgent {
             cmd.arg("--search");
         }
 
-        if std::env::var("AH_CODEX_DISABLE_WEBSOCKETS")
+        let disable_websockets_env = std::env::var("AH_CODEX_DISABLE_WEBSOCKETS")
             .map(|value| matches!(value.as_str(), "1" | "true" | "yes" | "on"))
-            .unwrap_or(false)
-        {
+            .unwrap_or(false);
+        // A custom `--llm-api` endpoint (proxy / gateway / mock) speaks the plain
+        // HTTP Responses wire, not Codex's OpenAI-specific WebSocket Responses
+        // variant. For a non-interactive launch against such an endpoint, route
+        // Codex through the HTTP Responses provider and disable the WebSocket
+        // side channels. This is both the correct wire for a custom endpoint AND
+        // what surfaces the full per-turn request to the endpoint / request
+        // capture: over the WebSocket path the recorded HTTP request omits the
+        // on-disk skill catalog (`$CODEX_HOME/skills/*`), so an Extra-contributed
+        // skill never reaches the model. Interactive launches keep their existing
+        // provider selection (they already set the `agent_harbor` responses
+        // provider above and do not depend on request capture).
+        let disable_websockets = disable_websockets_env || (needs_exec && api_server.is_some());
+        if disable_websockets {
             if let Some(api_server) = api_server.as_deref() {
                 Self::configure_no_websocket_api_key_provider(&mut cmd, api_server);
             } else {
@@ -1539,9 +1579,13 @@ impl AgentExecutor for CodexAgent {
             }
         }
 
-        // Install skill files
+        // Install skill files into the finalized CODEX_HOME (the home Codex
+        // actually reads at launch). For host-home custom-API launches this is
+        // the isolated UUID home, not `config.home_dir/.codex`; writing under
+        // `config.home_dir` there left the Extra-contributed skill in a home
+        // Codex never read, so it never surfaced in the model's `system` prompt.
         for skill in &config.skill_files {
-            let skill_dir = config.home_dir.join(format!(".codex/skills/{}", skill.name));
+            let skill_dir = codex_home.join(format!("skills/{}", skill.name));
             std::fs::create_dir_all(&skill_dir).map_err(|e| {
                 AgentError::ConfigCreationFailed(format!(
                     "Failed to create skill directory {:?}: {}",
@@ -3020,6 +3064,98 @@ sleep 60
         assert!(
             args.iter().any(|arg| arg == "openai_base_url=\"http://127.0.0.1:53800/v1\""),
             "Codex launch should translate inherited OPENAI_BASE_URL into a config override: {args:?}"
+        );
+    }
+
+    /// A non-interactive launch against a custom `--llm-api` endpoint routes
+    /// Codex through the plain HTTP Responses provider and disables the
+    /// WebSocket Responses side channels, so the recorded HTTP request carries
+    /// the full per-turn payload (incl. the on-disk skill catalog). This is the
+    /// EX4 fix that surfaces Extra skills to the model on a real `ah codex
+    /// --llm-api` launch, without requiring `AH_CODEX_DISABLE_WEBSOCKETS`.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_custom_api_noninteractive_disables_websockets() {
+        use tempfile::TempDir;
+
+        let _openai_guard = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_guard = EnvVarGuard::remove("CODEX_API_KEY");
+        let _ws_guard = EnvVarGuard::remove("AH_CODEX_DISABLE_WEBSOCKETS");
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        let config = AgentLaunchConfig::new(temp_home.path())
+            .working_dir(temp_work.path())
+            .api_server("http://127.0.0.1:52795/v1")
+            .api_key("test-key")
+            .copy_credentials(false)
+            .interactive(false);
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--disable" && pair[1] == "responses_websockets"),
+            "custom-API non-interactive launch must disable responses_websockets: {args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--disable" && pair[1] == "responses_websockets_v2"),
+            "custom-API non-interactive launch must disable responses_websockets_v2: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg.contains("wire_api = \"responses\"")
+                && arg.contains("http://127.0.0.1:52795/v1")),
+            "custom-API non-interactive launch must select an HTTP Responses provider: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "model_provider=\"agent_harbor_openai_http\""),
+            "custom-API non-interactive launch must select the HTTP Responses provider: {args:?}"
+        );
+    }
+
+    /// An interactive custom-API launch keeps its existing provider selection and
+    /// does NOT disable WebSockets (the EX4 auto-disable is scoped to the
+    /// non-interactive/exec path used for headless launches + request capture).
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_custom_api_interactive_keeps_websockets() {
+        use tempfile::TempDir;
+
+        let _openai_guard = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_guard = EnvVarGuard::remove("CODEX_API_KEY");
+        let _ws_guard = EnvVarGuard::remove("AH_CODEX_DISABLE_WEBSOCKETS");
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        let config = AgentLaunchConfig::new(temp_home.path())
+            .working_dir(temp_work.path())
+            .api_server("http://127.0.0.1:52795/v1")
+            .api_key("test-key")
+            .copy_credentials(false)
+            .interactive(true);
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+
+        assert!(
+            !args.iter().any(|arg| arg == "responses_websockets"),
+            "interactive custom-API launch must NOT disable WebSockets: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "model_provider=\"agent_harbor\""),
+            "interactive custom-API launch keeps the agent_harbor provider: {args:?}"
         );
     }
 

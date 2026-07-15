@@ -48,6 +48,30 @@ pub struct UiRoot {
     pub experimental_features: Option<Vec<ExperimentalFeature>>,
     /// Default split mode for TUI task launches
     pub default_split_mode: Option<SplitMode>,
+    /// Editor command template with `{file}`/`{line}`/`{col}` placeholders
+    /// (`editor.open-command`; Click-To-Open-File M5).
+    pub editor_open_command: Option<String>,
+    /// Where the editor opens under an external multiplexer
+    /// (`editor.placement`): `existing`/`new-pane`/`new-window`/
+    /// `split-horizontal`/`split-vertical`.
+    pub editor_placement: Option<String>,
+    /// `[session-viewer]` configuration section (Click-To-Open-File M5).
+    pub session_viewer: Option<SessionViewer>,
+}
+
+/// `[session-viewer]` configuration (Click-To-Open-File M5 / Session-Viewer-UI
+/// Extensions). See `specs/Public/Click-To-Open-File.md` §Configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub struct SessionViewer {
+    /// Master toggle for click-to-open in the terminal viewer (`on`/`off`,
+    /// default `on`).
+    pub click_to_open: Option<bool>,
+    /// In-viewer layout for opened files (`none` = full-screen, else split).
+    /// Inherits `default-split-mode` when unset.
+    pub file_open_split_mode: Option<SplitMode>,
+    /// Status-bar view switcher between session views and opened files.
+    pub view_switcher: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq)]

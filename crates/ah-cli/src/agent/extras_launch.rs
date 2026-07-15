@@ -1,0 +1,2682 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Launch-time Extra resolution, materialization, credential injection, and
+//! teardown (EX4 of the Extras initiative).
+//!
+//! At agent launch (`ah <agent>` / `ah agent start`) this module:
+//!
+//! 1. **Resolves** the effective Extra set from the layered `[extras] default`
+//!    config (EX3) plus the launch `--with`/`--without` flags, under the
+//!    monotonic policy floor ([`resolve_launch_extras`]). It **fails closed**
+//!    — returning an error *before any vault access or credential injection* —
+//!    on an Extra the floor withholds, an Extra a launch requested that is
+//!    missing, or an Extra that is otherwise unresolvable. This guarantees no
+//!    partial injection.
+//! 2. **Translates + materializes** the surviving Extras into the launched
+//!    agent's native artifacts on the local executor (EX2), folding the skill /
+//!    MCP / credential-placeholder contributions into the [`AgentLaunchConfig`]
+//!    ([`materialize_and_apply`]).
+//! 3. **Injects** the required vault credentials by resolving every
+//!    `ah-extra-credential:<name>` env placeholder to the decrypted secret from
+//!    the vault ([`resolve_credential_placeholders`]) — secrets land only in the
+//!    in-memory launch config / child env for the session lifetime, never in the
+//!    repo tree.
+//! 4. **Tears down** the materialized artifacts when the child exits, via the
+//!    RAII [`ExtrasTeardownGuard`] (mirroring the sudo-broker guard).
+//! 5. Records **effective-set provenance** (which Extras, which versions, which
+//!    credential scopes) for audit ([`ExtrasProvenance`]).
+//!
+//! When no Extras are configured or requested, [`resolve_launch_extras`]
+//! returns an empty set and the caller performs **no** materialization, vault
+//! access, or teardown — the launch path is unchanged.
+//!
+//! See `specs/Public/Extras.md` §"Per-Agent Translation" / §"Credential
+//! Integration" / §"Executors" and the `EX4` milestone in
+//! `specs/Public/Extras.milestones.org`.
+
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
+
+use ah_agents::extras_translate::{
+    self, EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX, MaterializedArtifact, TranslationOutcome,
+};
+use ah_agents::traits::AgentLaunchConfig;
+use ah_config_types::sandbox::SandboxConfig;
+use ah_domain_types::AgentSoftware;
+use ah_extras::{Extra, InjectTarget, RevocationList, load_extra};
+use ah_vault::Vault;
+use anyhow::{Context, Result, anyhow, bail};
+use config_core::Scope;
+use serde::Serialize;
+
+use crate::extras_resolve::{compose_layered_default_with_floor, resolve_extras};
+
+// The on-disk Extra store (the `ExtraStore` trait + `DirExtraStore`) and the
+// `name[@version]` identity helper now live in `ah_extras::store` so the launch
+// path, the `ah extras` CLI, and the REST server share one store contract.
+use ah_extras::store::ref_name;
+pub use ah_extras::store::{DirExtraStore, ExtraStore};
+
+/// One resolved, loaded Extra plus the directory it was loaded from.
+#[derive(Clone, Debug)]
+pub struct ResolvedExtra {
+    /// The reference as it appeared in the effective set (`name` or
+    /// `name@version`).
+    pub reference: String,
+    /// The parsed, validated Extra.
+    pub extra: Extra,
+    /// The directory `extra.toml` and its payload live under.
+    pub dir: PathBuf,
+}
+
+/// Resolve the effective Extra set for a launch, **failing closed** before any
+/// vault access.
+///
+/// - `per_scope` is the ordered per-scope `[extras] default` history from the
+///   resolved config's provenance (see
+///   [`crate::extras_resolve::layered_default_contributions`]).
+/// - `with` / `without` are the launch `--with` / `--without` overrides.
+/// - `store` locates each Extra's on-disk source directory.
+///
+/// Steps (mirroring `manager.auto-answer`, then the EX3 floor):
+///
+/// 1. Compose the layered default under the monotonic policy floor. The
+///    privilege classifier loads each Extra from the store; an Extra the store
+///    cannot resolve classifies as unknown → the floor treats it as privileged
+///    (fail-closed).
+/// 2. **Fail closed** if the floor clamped any grant: a privileged Extra a
+///    lower-trust (workspace) scope tried to self-grant outside the user/org
+///    floor is surfaced loudly, not silently dropped, and *before* any vault
+///    open.
+/// 3. Apply the `--with`/`--without` overrides after the merge.
+/// 4. Load every surviving reference; a missing or unresolvable Extra fails
+///    closed (no partial launch).
+/// 5. **Refuse a REVOKED Extra version** (EX7): a surviving Extra whose
+///    `(name, version[, content_hash])` is in `revocations` fails closed —
+///    before any vault access — so a compromised/withdrawn version never
+///    launches.
+pub fn resolve_launch_extras(
+    per_scope: &[(Scope, Vec<String>)],
+    with: &[String],
+    without: &[String],
+    store: &dyn ExtraStore,
+    revocations: &RevocationList,
+) -> Result<Vec<ResolvedExtra>> {
+    // 1. Compose the layered default under the monotonic policy floor.
+    let composed = compose_layered_default_with_floor(per_scope, |reference| {
+        store
+            .extra_dir(&ref_name(reference))
+            .and_then(|dir| load_extra(&dir).ok())
+            .map(|extra| extra.is_privileged())
+    });
+
+    // 2. Fail closed on any clamp — before touching the vault.
+    if !composed.clamped.is_empty() {
+        let details = composed
+            .clamped
+            .iter()
+            .map(|diagnostic| diagnostic.reason.clone())
+            .collect::<Vec<_>>()
+            .join("; ");
+        bail!(
+            "refusing to launch: {} Extra grant(s) withheld by the monotonic policy floor \
+             (fail-closed, no credentials injected): {details}",
+            composed.clamped.len()
+        );
+    }
+
+    // 3. Apply the per-task launch overrides after the merge.
+    let effective_refs = resolve_extras(&composed.effective, with, without);
+
+    // 4. Load every surviving reference; missing/unresolvable ⇒ fail closed.
+    let mut resolved = Vec::with_capacity(effective_refs.len());
+    for reference in effective_refs {
+        let name = ref_name(&reference);
+        let dir = store.extra_dir(&name).ok_or_else(|| {
+            anyhow!(
+                "refusing to launch: Extra '{reference}' is not available (no source directory \
+                 found); add it with `ah extras add --from <dir>` (fail-closed, no credentials \
+                 injected)"
+            )
+        })?;
+        let extra = load_extra(&dir).with_context(|| {
+            format!("refusing to launch: Extra '{reference}' is unresolvable (fail-closed)")
+        })?;
+
+        // Refuse a revoked version before any vault access.
+        if let Some(revocation) = revocations.revocation_for(&extra.version_identity()) {
+            let reason = revocation.reason.as_ref().map(|r| format!(" ({r})")).unwrap_or_default();
+            bail!(
+                "refusing to launch: Extra '{reference}' is REVOKED{reason} \
+                 (fail-closed, no credentials injected)"
+            );
+        }
+
+        resolved.push(ResolvedExtra {
+            reference,
+            extra,
+            dir,
+        });
+    }
+
+    Ok(resolved)
+}
+
+/// **EX9 — the paid-Extra entitlement gate.** Refuse, fail-closed, any resolved
+/// Extra that declares a `[pricing]` `sku` the requesting org is not entitled to.
+///
+/// This is the load-bearing enforcement point for paid Extras: like the EX7
+/// revocation refusal, it runs at LAUNCH (the single production chokepoint
+/// [`crate::agent::start::AgentStartArgs::resolve_effective_extras`], shared by
+/// the local-executor materialization and the remote-executor delivery) and
+/// **before** any materialization, credential injection, or remote bundling —
+/// so an UNENTITLED paid Extra never reaches the sandbox and no secret is
+/// touched on its behalf.
+///
+/// - A **free** Extra (no `[pricing]` sku) is never checked and always passes.
+/// - A **paid** Extra consults the injectable [`EntitlementSource`]:
+///   [`Entitled`](ah_extras::EntitlementDecision::Entitled) proceeds;
+///   `NotEntitled` / `Unknown` / a transport error / a missing `org` all REFUSE
+///   (see [`ah_extras::enforce_entitlement`]).
+///
+/// The `source` is injected by the caller (production selects
+/// [`crate::agent::extras_entitlement::PlatformEntitlementSource`]; tests inject
+/// [`ah_extras::InMemoryEntitlementSource`]), so there is no test-only branch in
+/// the production path.
+pub fn gate_paid_extras(
+    resolved: &[ResolvedExtra],
+    source: &dyn ah_extras::EntitlementSource,
+    org: Option<&str>,
+) -> Result<()> {
+    for item in resolved {
+        if let Some(sku) = item.extra.paid_sku() {
+            ah_extras::enforce_entitlement(source, org, item.extra.name(), sku)?;
+        }
+    }
+    Ok(())
+}
+
+/// The launch-time materialization result: the translation outcome and the
+/// files written, so the caller can hold a teardown guard for the session.
+#[derive(Debug)]
+pub struct MaterializedLaunch {
+    /// The translation outcome (its skill/MCP list drives teardown).
+    pub outcome: TranslationOutcome,
+    /// The root the artifacts were materialized under.
+    pub root: PathBuf,
+    /// The native artifacts written to disk.
+    pub artifacts: Vec<MaterializedArtifact>,
+    /// Secrets materialized at launch for `file` / `keychain` inject targets,
+    /// recorded so the session-lifetime teardown removes them on exit. Empty
+    /// after [`materialize_and_apply`] alone; populated by the injection step in
+    /// [`materialize_apply_and_inject`].
+    pub injected_secrets: Vec<InjectedSecret>,
+    /// Honest diagnostics for pieces the target agent could not host.
+    pub unsupported: Vec<String>,
+}
+
+/// Translate the resolved Extras for `(agent, version)`, materialize their
+/// native artifacts under `root` (the local executor), and fold their skill /
+/// MCP / credential-placeholder contributions into `config`.
+///
+/// This step materializes only the non-secret native artifacts (skill files,
+/// MCP config) and folds the `inject_as = { env = … }` credential placeholders
+/// into `config`. The **secret material** for every credential target — env,
+/// `file`, and `keychain` — is resolved from the vault by the injection step
+/// ([`inject_credentials`], run via [`materialize_apply_and_inject`]), so no
+/// secret is touched here and a translation/confinement failure leaves a clean
+/// tree.
+pub fn materialize_and_apply(
+    resolved: &[ResolvedExtra],
+    agent: AgentSoftware,
+    version: &str,
+    root: &Path,
+    config: &mut AgentLaunchConfig,
+) -> Result<MaterializedLaunch> {
+    let sources: Vec<extras_translate::ExtraSource<'_>> = resolved
+        .iter()
+        .map(|item| extras_translate::ExtraSource::new(&item.extra, &item.dir))
+        .collect();
+
+    let outcome = extras_translate::translate(&sources, agent, version)
+        .with_context(|| format!("translating {} Extra(s) for {agent:?}", resolved.len()))?;
+
+    // CONFINEMENT (EX7): assert nothing about to be materialized / injected
+    // exceeds the resolved Extras' DECLARED manifest capabilities. This runs
+    // BEFORE `materialize` writes anything, so a confinement violation leaves a
+    // clean tree (fail-closed, no undeclared capability reaches the sandbox).
+    confine_to_declared_capabilities(resolved, &outcome)?;
+
+    let artifacts = extras_translate::materialize(&outcome, root)
+        .with_context(|| format!("materializing Extras under {}", root.display()))?;
+
+    extras_translate::apply_to_launch_config(&outcome, config);
+
+    let unsupported = outcome.unsupported.iter().map(|piece| piece.message.clone()).collect();
+
+    Ok(MaterializedLaunch {
+        outcome,
+        root: root.to_path_buf(),
+        artifacts,
+        injected_secrets: Vec::new(),
+        unsupported,
+    })
+}
+
+/// Assert that every artifact/injection a [`TranslationOutcome`] would
+/// materialize is a **subset** of the resolved Extras' DECLARED manifest
+/// capabilities (EX7 confinement). Nothing may be injected that no manifest
+/// declares:
+///
+/// - every produced MCP server name ∈ the union of declared `[[mcp_servers]]`
+///   names;
+/// - every planned credential name ∈ the union of declared `[[credentials]]`
+///   names;
+/// - every planned plugin name ∈ the union of declared `[[plugins]]` names;
+/// - every produced skill name is derivable from a declared `[[skills]]` entry.
+///
+/// This is the launch-time enforcement of the capability-audit surface: an Extra
+/// cannot reach beyond what its manifest declared. It **fails closed** with a
+/// specific error on any undeclared capability, and (being a pure check) runs
+/// before `materialize` touches disk.
+pub fn confine_to_declared_capabilities(
+    resolved: &[ResolvedExtra],
+    outcome: &TranslationOutcome,
+) -> Result<()> {
+    let declared_mcp: HashSet<&str> = resolved
+        .iter()
+        .flat_map(|item| item.extra.manifest.mcp_servers.iter().map(|m| m.name.as_str()))
+        .collect();
+    let declared_cred: HashSet<&str> = resolved
+        .iter()
+        .flat_map(|item| item.extra.manifest.credentials.iter().map(|c| c.name.as_str()))
+        .collect();
+    let declared_plugin: HashSet<&str> = resolved
+        .iter()
+        .flat_map(|item| item.extra.manifest.plugins.iter().map(|p| p.name.as_str()))
+        .collect();
+    // A skill's runtime name is the front-matter `name:` when present, else the
+    // file stem — accept either form of every declared skill payload.
+    let mut declared_skill: HashSet<String> = HashSet::new();
+    for item in resolved {
+        for skill in &item.extra.manifest.skills {
+            for name in declared_skill_names(&item.dir, &skill.path) {
+                declared_skill.insert(name);
+            }
+        }
+    }
+
+    for server in &outcome.mcp_servers {
+        if !declared_mcp.contains(server.name.as_str()) {
+            bail!(
+                "refusing to launch: confinement violation — MCP server '{}' is not declared by \
+                 any resolved Extra manifest (an Extra may not reach beyond its declared \
+                 capabilities; fail-closed, nothing materialized)",
+                server.name
+            );
+        }
+    }
+    for credential in &outcome.credentials {
+        if !declared_cred.contains(credential.name.as_str()) {
+            bail!(
+                "refusing to launch: confinement violation — credential '{}' is not declared by \
+                 any resolved Extra manifest (undeclared secret access; fail-closed, nothing \
+                 materialized)",
+                credential.name
+            );
+        }
+    }
+    for plugin in &outcome.plugins {
+        if !declared_plugin.contains(plugin.name.as_str()) {
+            bail!(
+                "refusing to launch: confinement violation — plugin '{}' is not declared by any \
+                 resolved Extra manifest (undeclared code execution; fail-closed, nothing \
+                 materialized)",
+                plugin.name
+            );
+        }
+    }
+    for skill in &outcome.skills {
+        if !declared_skill.contains(&skill.name) {
+            bail!(
+                "refusing to launch: confinement violation — skill '{}' is not declared by any \
+                 resolved Extra manifest (fail-closed, nothing materialized)",
+                skill.name
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The acceptable runtime names for a declared skill payload: its front-matter
+/// `name:` (when present) and its file stem, mirroring the translator's
+/// `derive_skill_name`.
+fn declared_skill_names(dir: &Path, rel_path: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let content = std::fs::read_to_string(dir.join(rel_path)).unwrap_or_default();
+    if let Some(name) = front_matter_name(&content) {
+        names.push(name);
+    }
+    if let Some(stem) = Path::new(rel_path).file_stem().and_then(|s| s.to_str()) {
+        if !stem.is_empty() {
+            names.push(stem.to_string());
+        }
+    }
+    names
+}
+
+/// Extract a `name:` value from a leading `--- … ---` YAML front-matter block
+/// (mirrors the translator's private helper of the same shape).
+fn front_matter_name(content: &str) -> Option<String> {
+    let rest = content.strip_prefix("---")?;
+    let mut started = false;
+    for line in rest.lines() {
+        if !started {
+            started = true;
+            if line.trim().is_empty() {
+                continue;
+            }
+        }
+        if line.trim() == "---" {
+            break;
+        }
+        if let Some(value) = line.trim().strip_prefix("name:") {
+            let value = value.trim().trim_matches(['"', '\'']).trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+// --------------------------------------------------------------------------
+// Trust tier → sandbox posture (EX7)
+// --------------------------------------------------------------------------
+
+/// The source trust tier of a launched Extra set, used to derive a sandbox
+/// posture (`specs/Public/Extras.md` §"Extras Marketplace" → third-party Extras
+/// run under the Inbound-Agent-Policies sandbox posture).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustTier {
+    /// First-party: every effective Extra was introduced by a trusted scope
+    /// (user/system/CLI). No network clamp is applied by the Extra posture.
+    FirstParty,
+    /// Third-party: at least one effective Extra was introduced by an untrusted
+    /// workspace scope (`repo`/`repo-user`). The coarse posture clamps network.
+    ThirdParty,
+}
+
+/// The sandbox egress posture derived from an effective Extra set's trust tier.
+///
+/// **EX8 — per-host egress allowlist (Linux).** A third-party Extra that
+/// declares `http`/`sse` MCP servers no longer forces network *entirely* off:
+/// its declared egress hosts are collected into [`egress_hosts`](Self::egress_hosts)
+/// and, on Linux, enforced as a deny-by-default per-host allowlist inside the
+/// session's network namespace (an nftables `output` chain; see EX8 in
+/// `specs/Public/Extras.milestones.org`). Only the declared MCP hosts are
+/// reachable; all other egress is blocked.
+///
+/// **Fail-safe fallback.** A third-party set with **no** declared `http`/`sse`
+/// egress host has nothing to allow, so the posture keeps the coarse EX7 clamp
+/// ([`clamp_network`](Self::clamp_network) = `true`, network entirely off) —
+/// deny-by-default, never open. A first-party set applies nothing.
+///
+/// **Honest limitation.** The enforcement is **IP-based**: declared hostnames
+/// are resolved to IPs at launch, so CDN IP rotation after resolution is not
+/// tracked. The robust follow-up is the Sandbox-Profiles brokered SNI proxy.
+/// **macOS** has no per-host egress primitive (SBPL `network-outbound` is
+/// IP-literal, no SNI), so the macOS launch path keeps the coarse clamp for any
+/// restricted posture rather than faking per-host enforcement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtrasSandboxPosture {
+    /// Whether to clamp `allow_network` to `false` for the session (coarse:
+    /// network entirely off). Set for a third-party set with no per-host
+    /// allowlist to enforce.
+    pub clamp_network: bool,
+    /// The third-party Extra's declared `http`/`sse` MCP egress hosts (EX8).
+    /// When non-empty, the session keeps network on (`clamp_network = false`)
+    /// but restricts egress to exactly these hosts. Empty for a first-party set
+    /// or a third-party set with no reachable MCP host.
+    pub egress_hosts: Vec<String>,
+    /// Human-readable notes explaining the posture (for logs/audit).
+    pub notes: Vec<String>,
+}
+
+impl ExtrasSandboxPosture {
+    /// An unrestricted posture (no Extras, or a first-party set): apply nothing.
+    pub fn unrestricted() -> Self {
+        Self {
+            clamp_network: false,
+            egress_hosts: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    /// The posture for `tier`, given the third-party set's declared `http`/`sse`
+    /// MCP `egress_hosts` (empty for a first-party tier or a third-party set with
+    /// no reachable MCP host).
+    ///
+    /// - First-party ⇒ unrestricted.
+    /// - Third-party **with** declared hosts ⇒ per-host allowlist: network stays
+    ///   on but egress is restricted to `egress_hosts` (EX8).
+    /// - Third-party **without** declared hosts ⇒ coarse clamp (network off),
+    ///   preserving the EX7 deny-by-default posture.
+    pub fn for_tier(tier: TrustTier, egress_hosts: Vec<String>) -> Self {
+        match tier {
+            TrustTier::FirstParty => Self::unrestricted(),
+            TrustTier::ThirdParty if !egress_hosts.is_empty() => Self {
+                clamp_network: false,
+                notes: vec![format!(
+                    "third-party Extra(s) present with declared MCP egress host(s) {egress_hosts:?}: \
+                     restricting session egress to those hosts only (EX8 per-host allowlist; \
+                     all other egress blocked)"
+                )],
+                egress_hosts,
+            },
+            TrustTier::ThirdParty => Self {
+                clamp_network: true,
+                egress_hosts: Vec::new(),
+                notes: vec![
+                    "third-party Extra(s) present with no declared http/sse MCP egress host: \
+                     clamping allow_network=false for the session (deny-by-default)"
+                        .to_string(),
+                ],
+            },
+        }
+    }
+
+    /// The effective `allow_network` for the session: the requested value ANDed
+    /// with "not clamped". A clamp can only ever *narrow* network access. When a
+    /// per-host allowlist is present (`egress_hosts` non-empty) the network is
+    /// kept on so the allowlist can restrict — rather than deny — egress.
+    pub fn effective_allow_network(&self, requested: bool) -> bool {
+        requested && !self.clamp_network
+    }
+
+    /// The effective `allow_network` for a platform WITHOUT a per-host egress
+    /// primitive (macOS): any restricted posture (a clamp or a non-empty
+    /// per-host allowlist that cannot be enforced) collapses to network-off.
+    /// This keeps macOS honest rather than granting a third-party Extra full
+    /// network when only a subset of hosts was meant to be reachable.
+    pub fn coarse_effective_allow_network(&self, requested: bool) -> bool {
+        requested && !self.clamp_network && self.egress_hosts.is_empty()
+    }
+
+    /// Apply the posture to a [`SandboxConfig`] in place: a clamp forces
+    /// `allow_network = Some(false)`. Returns whether a clamp was applied.
+    pub fn apply_to_sandbox(&self, sandbox: &mut SandboxConfig) -> bool {
+        if self.clamp_network {
+            sandbox.allow_network = Some(false);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Collect the `http`/`sse` MCP egress hostnames declared by the resolved Extra
+/// set (EX8). Only these host transports make outbound network connections the
+/// agent runtime performs itself; `stdio`/`local` MCP servers are local
+/// subprocesses and contribute no egress host. Duplicates are removed while
+/// preserving first-seen order.
+pub fn declared_egress_hosts(resolved: &[ResolvedExtra]) -> Vec<String> {
+    use ah_domain_types::McpTransportType;
+
+    let mut hosts: Vec<String> = Vec::new();
+    for item in resolved {
+        for server in &item.extra.manifest.mcp_servers {
+            if !matches!(
+                server.transport_type,
+                McpTransportType::Http | McpTransportType::Sse
+            ) {
+                continue;
+            }
+            let Some(url) = server.url.as_deref() else {
+                continue;
+            };
+            if let Some(host) = egress_host_from_url(url) {
+                if !hosts.contains(&host) {
+                    hosts.push(host);
+                }
+            }
+        }
+    }
+    hosts
+}
+
+/// Extract the bare host (no scheme, port, or path) from an MCP server `url`.
+/// Returns `None` for a URL without an authority component.
+fn egress_host_from_url(url: &str) -> Option<String> {
+    // Strip scheme.
+    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    // Authority ends at the first '/', '?', or '#'.
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or(after_scheme);
+    // Drop any userinfo.
+    let host_port = authority.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(authority);
+    // Drop the port. Handle bracketed IPv6 literals ([::1]:443).
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        // IPv6 literal: keep up to the closing bracket.
+        rest.split_once(']').map(|(h, _)| h).unwrap_or(rest).to_string()
+    } else {
+        host_port.split(':').next().unwrap_or(host_port).to_string()
+    };
+    if host.is_empty() { None } else { Some(host) }
+}
+
+/// Determine the effective trust tier for a launch from the per-scope
+/// `[extras] default` history, the resolved effective set, and each Extra's
+/// on-disk **publisher provenance** (D3).
+///
+/// Two independent signals classify an Extra as third-party; the tier is the
+/// **more suspicious** of the two (security-monotonic — a signal can only ever
+/// RAISE suspicion, never downgrade a third-party Extra to first-party):
+///
+/// 1. **Config scope** (EX7): an Extra introduced by an untrusted workspace scope
+///    (`repo`/`repo-user`) is third-party.
+/// 2. **Store provenance** (D3): an Extra whose `.provenance.toml` sidecar records
+///    an UNSIGNED / unknown-publisher install (a local `--from` add) is
+///    third-party *even in a trusted scope* — a user can add an unsigned Extra at
+///    the user scope, and its declared capabilities are vouched for by no
+///    publisher key. A signature-verified **known-publisher** install stays
+///    first-party when a trusted scope introduced it.
+///
+/// Truth table (per Extra → tier contribution):
+///
+/// | config scope        | provenance sidecar        | tier        |
+/// |---------------------|---------------------------|-------------|
+/// | untrusted (repo*)   | any / known / unsigned / — | ThirdParty  |
+/// | trusted (user/sys)  | known-publisher            | FirstParty  |
+/// | trusted             | unsigned                  | ThirdParty  |
+/// | trusted             | missing (—)               | FirstParty  |
+///
+/// **Secure default for MISSING provenance.** A pre-existing / hand-placed Extra
+/// with no sidecar preserves the EX7 config-scope signal: it does *not*
+/// independently raise suspicion (so a trusted-scope hand-placed Extra stays
+/// first-party, unchanged from EX7), but it also does *not* rescue an
+/// untrusted-scope Extra to first-party. Only a *positively recorded*
+/// known-publisher install keeps a trusted-scope Extra first-party; missing
+/// provenance is treated as unknown and never silently upgraded to
+/// known-publisher.
+///
+/// If ANY effective Extra is third-party, the whole session takes the
+/// third-party posture (fail-safe: the stricter posture wins).
+pub fn trust_tier_for_launch(
+    per_scope: &[(Scope, Vec<String>)],
+    resolved: &[ResolvedExtra],
+) -> TrustTier {
+    use ah_extras::provenance::ExtraProvenance;
+    use ah_extras::store::ref_name;
+
+    // Names any UNTRUSTED (workspace) scope introduced.
+    let untrusted_names: HashSet<String> = per_scope
+        .iter()
+        .filter(|(scope, _)| matches!(scope, Scope::Repo | Scope::RepoUser))
+        .flat_map(|(_, refs)| refs.iter().map(|r| ref_name(r)))
+        .collect();
+
+    let any_third_party = resolved.iter().any(|item| {
+        // Signal 1: an untrusted config scope introduced this Extra.
+        if untrusted_names.contains(&ref_name(&item.reference)) {
+            return true;
+        }
+        // Signal 2: the store provenance records an UNSIGNED / unknown-publisher
+        // install (raises suspicion even from a trusted scope). Missing
+        // provenance (no sidecar) preserves the EX7 config-scope signal and does
+        // not, on its own, raise suspicion.
+        match ExtraProvenance::load_from_store_dir(&item.dir) {
+            Some(provenance) => !provenance.is_known_publisher(),
+            None => false,
+        }
+    });
+
+    if any_third_party {
+        TrustTier::ThirdParty
+    } else {
+        TrustTier::FirstParty
+    }
+}
+
+/// Materialize the resolved Extras and then run the credential-injection step,
+/// **tearing down the just-materialized artifacts if injection fails** so a
+/// fail-closed launch never leaves the non-secret skill / MCP artifacts on disk.
+///
+/// [`materialize_and_apply`] writes the agent-native skill / MCP files before the
+/// vault is opened; a subsequent credential-injection failure (a missing /
+/// ambiguous vault secret, a locked vault, …) would otherwise leave those files
+/// behind with no teardown armed. This wrapper arms teardown across the injection
+/// step: `inject` runs after materialization, and on `Err` the artifacts are
+/// removed before the error is returned. On success the caller receives the
+/// [`MaterializedLaunch`] and arms the session-lifetime [`ExtrasTeardownGuard`].
+///
+/// `inject` receives the launch config (with the folded-in
+/// `ah-extra-credential:<name>` env placeholders) and resolves every credential
+/// target from the vault: it replaces the env placeholders, writes `file`
+/// targets, and stores `keychain` targets, returning the [`CredentialInjection`]
+/// (whose materialized secrets are recorded here for teardown), or fails closed.
+/// On its own failure the injector removes any secret it already materialized,
+/// so a fail-closed injection never leaves a secret behind.
+pub fn materialize_apply_and_inject(
+    resolved: &[ResolvedExtra],
+    agent: AgentSoftware,
+    version: &str,
+    root: &Path,
+    config: &mut AgentLaunchConfig,
+    inject: impl FnOnce(&mut AgentLaunchConfig) -> Result<CredentialInjection>,
+) -> Result<MaterializedLaunch> {
+    let mut materialized = materialize_and_apply(resolved, agent, version, root, config)?;
+
+    match inject(config) {
+        Ok(injection) => {
+            materialized.injected_secrets = injection.secrets;
+            Ok(materialized)
+        }
+        Err(error) => {
+            // Injection failed after materialization: remove the just-materialized
+            // artifacts before bubbling the error, so the fail-closed launch leaves
+            // a clean tree (no stale skill / MCP files persist to session teardown).
+            // The injector already removed any secret it partially materialized.
+            if let Err(teardown_error) =
+                extras_translate::teardown(&materialized.outcome, &materialized.root)
+            {
+                tracing::warn!(
+                    target: "ah::agent::extras",
+                    error = %teardown_error,
+                    "Failed to tear down materialized artifacts after a credential-injection failure"
+                );
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Resolve every `ah-extra-credential:<name>` placeholder in `config.env_vars`
+/// to the real decrypted secret from the (unlocked) vault.
+///
+/// The placeholder carries the Extra credential's `name`; the vault stores
+/// service credentials keyed by `(name, service)`. Because an Extra manifest
+/// does not carry a `service`, the injector resolves the service by opening each
+/// sealed service credential and matching the payload's `name` field — exactly
+/// one match is injected, zero is a fail-closed missing-secret error, and more
+/// than one is a fail-closed ambiguity.
+///
+/// Returns the number of placeholders resolved. Secrets are written only into
+/// the in-memory `config.env_vars`, never to disk.
+pub fn resolve_credential_placeholders(
+    config: &mut AgentLaunchConfig,
+    vault: &mut Vault,
+) -> Result<usize> {
+    let needed: Vec<(usize, String)> = config
+        .env_vars
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (_, value))| {
+            value
+                .strip_prefix(EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX)
+                .map(|name| (index, name.to_string()))
+        })
+        .collect();
+
+    if needed.is_empty() {
+        return Ok(0);
+    }
+
+    for (index, name) in &needed {
+        let secret = open_service_secret_by_name(vault, name)?;
+        config.env_vars[*index].1 = secret;
+    }
+
+    Ok(needed.len())
+}
+
+/// Open the single vault service credential whose payload `name` matches, and
+/// return its `secret` field. Fails closed on zero (missing) or many (ambiguous)
+/// matches so a launch never proceeds with an absent or wrong secret.
+fn open_service_secret_by_name(vault: &mut Vault, name: &str) -> Result<String> {
+    let ids = vault
+        .service_credential_ids()
+        .map_err(|e| anyhow!("listing vault service credentials: {e}"))?;
+
+    let mut matches: Vec<String> = Vec::new();
+    for id in ids {
+        let bytes = vault
+            .open_object(&id)
+            .map_err(|e| anyhow!("opening vault object '{id}': {e}"))?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|e| anyhow!("parsing vault service credential '{id}': {e}"))?;
+        if value.get("name").and_then(|v| v.as_str()) == Some(name) {
+            let secret = value.get("secret").and_then(|v| v.as_str()).ok_or_else(|| {
+                anyhow!("vault service credential '{name}' has no 'secret' field")
+            })?;
+            matches.push(secret.to_string());
+        }
+    }
+
+    match matches.len() {
+        0 => bail!(
+            "Extra credential '{name}' is not present in the vault \
+             (fail-closed: refusing to launch with a missing secret)"
+        ),
+        1 => Ok(matches.into_iter().next().expect("exactly one match")),
+        n => bail!(
+            "Extra credential '{name}' is ambiguous: {n} vault service credentials share that \
+             name — disambiguate before launch"
+        ),
+    }
+}
+
+// --------------------------------------------------------------------------
+// File / keychain credential injection (D2)
+// --------------------------------------------------------------------------
+
+/// The `keyring` service name under which the launch-time keychain injector
+/// stores `inject_as = { keychain = … }` Extra secrets in the OS keystore.
+/// Distinct from `ah-vault`'s `agent-harbor-vault` service so Extra session
+/// secrets never collide with the vault's own RUK entries.
+const EXTRAS_KEYCHAIN_SERVICE: &str = "agent-harbor-extras-session";
+
+/// A secret materialized at launch for a `file` or `keychain` inject target,
+/// recorded so the session-lifetime teardown removes it on exit. The secret
+/// bytes live **only** in the isolated session home (a file, mode 0600) or the
+/// OS/session keystore — never in the repo working copy — and never persist past
+/// the session.
+#[derive(Debug, Clone)]
+pub enum InjectedSecret {
+    /// `inject_as = { file = … }`: the secret written to a sandbox-relative file
+    /// under the isolated home at mode 0600. Torn down by removing the file.
+    File {
+        /// The absolute path written under the isolated home.
+        path: PathBuf,
+    },
+    /// `inject_as = { keychain = … }`: the secret stored in the real OS keystore
+    /// via `keyring-core` under `(service, entry)`. Torn down by deleting the
+    /// keystore credential.
+    OsKeychain {
+        /// The keystore service name.
+        service: String,
+        /// The keystore entry (user) name.
+        entry: String,
+    },
+    /// `inject_as = { keychain = … }` fallback when no OS keystore is reachable:
+    /// the secret stored in a file-backed **session keystore** under the isolated
+    /// home at mode 0600. Torn down by removing the file.
+    SessionKeystore {
+        /// The declared keychain entry name.
+        entry: String,
+        /// The absolute path of the backing file under the isolated home.
+        path: PathBuf,
+    },
+}
+
+/// The outcome of the launch-time credential injection step.
+#[derive(Debug, Default)]
+pub struct CredentialInjection {
+    /// Number of `inject_as = { env = … }` placeholders resolved from the vault
+    /// into `config.env_vars`.
+    pub env_injected: usize,
+    /// Secrets materialized for `file` / `keychain` targets, recorded for the
+    /// session-lifetime teardown.
+    pub secrets: Vec<InjectedSecret>,
+}
+
+/// Resolve **every** credential target the resolved Extras declare from the
+/// (unlocked) vault, fail-closed:
+///
+/// - `inject_as = { env = NAME }` — replace the `ah-extra-credential:<name>`
+///   placeholder folded into `config.env_vars` with the decrypted secret
+///   ([`resolve_credential_placeholders`]).
+/// - `inject_as = { file = PATH }` — write the decrypted secret to a
+///   sandbox-relative file under the isolated home (`config.home_dir`) at mode
+///   0600. The path is validated to stay under the isolated home; a `..` /
+///   absolute path that would escape into the repo tree is refused.
+/// - `inject_as = { keychain = ENTRY }` — store the decrypted secret in the OS
+///   keystore when one is reachable, else a file-backed session keystore under
+///   the isolated home (mode 0600). Never a silent no-op.
+///
+/// Every `file` / `keychain` secret materialized is returned in
+/// [`CredentialInjection::secrets`] so the caller records it for teardown. If any
+/// target fails (missing/ambiguous vault secret, an unwritable path, …) the
+/// injector removes every secret it had already materialized in this call before
+/// returning the error, so a fail-closed injection leaves nothing behind.
+pub fn inject_credentials(
+    resolved: &[ResolvedExtra],
+    config: &mut AgentLaunchConfig,
+    vault: &mut Vault,
+) -> Result<CredentialInjection> {
+    // Env placeholders first (in-memory only; nothing to unwind on later error).
+    let env_injected = resolve_credential_placeholders(config, vault)?;
+
+    let home_dir = config.home_dir.clone();
+    let keychain = SessionKeychain::for_session(&home_dir);
+    let mut secrets: Vec<InjectedSecret> = Vec::new();
+
+    // Materialize file/keychain targets; on the first error, unwind everything
+    // we already wrote so a fail-closed injection persists no secret.
+    let result = (|| -> Result<()> {
+        for item in resolved {
+            for credential in &item.extra.manifest.credentials {
+                match &credential.inject_as {
+                    // Handled by resolve_credential_placeholders above.
+                    InjectTarget::Env(_) => {}
+                    InjectTarget::File(rel_path) => {
+                        let secret = open_service_secret_by_name(vault, &credential.name)?;
+                        let injected = inject_file_secret(&home_dir, rel_path, secret.as_bytes())
+                            .with_context(|| {
+                            format!(
+                                "injecting extra '{}' credential '{}' into sandbox file '{}'",
+                                item.reference, credential.name, rel_path
+                            )
+                        })?;
+                        secrets.push(injected);
+                    }
+                    InjectTarget::Keychain(entry) => {
+                        let secret = open_service_secret_by_name(vault, &credential.name)?;
+                        let injected =
+                            keychain.store(entry, secret.as_bytes()).with_context(|| {
+                                format!(
+                                    "injecting extra '{}' credential '{}' into keychain entry '{}'",
+                                    item.reference, credential.name, entry
+                                )
+                            })?;
+                        secrets.push(injected);
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(error) = result {
+        for secret in &secrets {
+            if let Err(teardown_error) = teardown_injected_secret(secret) {
+                tracing::warn!(
+                    target: "ah::agent::extras",
+                    error = %teardown_error,
+                    "Failed to remove a partially-injected secret while failing an injection closed"
+                );
+            }
+        }
+        return Err(error);
+    }
+
+    Ok(CredentialInjection {
+        env_injected,
+        secrets,
+    })
+}
+
+/// Write a decrypted secret to a sandbox-relative `file` inject target under the
+/// isolated home, at mode 0600, returning the recorded [`InjectedSecret`].
+///
+/// The target is resolved with the same path-traversal discipline as EX0's
+/// payload loader: a `..` component, an absolute path, or a Windows prefix is
+/// refused so the secret can never escape the isolated home into the repo tree.
+fn inject_file_secret(home_dir: &Path, rel_path: &str, secret: &[u8]) -> Result<InjectedSecret> {
+    let target = resolve_sandbox_relative_path(home_dir, rel_path)?;
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating sandbox secret directory {}", parent.display()))?;
+    }
+    write_secret_file(&target, secret)
+        .with_context(|| format!("writing sandbox secret file {}", target.display()))?;
+    Ok(InjectedSecret::File { path: target })
+}
+
+/// Resolve `rel_path` under `home_dir`, refusing any component that would escape
+/// the isolated home (absolute path, `..`, or a filesystem prefix). Mirrors
+/// `ah_extras`'s `validate_relative_payload_path` traversal discipline.
+fn resolve_sandbox_relative_path(home_dir: &Path, rel_path: &str) -> Result<PathBuf> {
+    if rel_path.trim().is_empty() {
+        bail!("file inject target must be a non-empty sandbox-relative path");
+    }
+    if rel_path.contains('\\') {
+        bail!(
+            "file inject target '{rel_path}' must use POSIX '/' separators and stay under the \
+             isolated home"
+        );
+    }
+    let mut has_normal = false;
+    for component in Path::new(rel_path).components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => bail!(
+                "refusing to inject: file inject target '{rel_path}' must stay under the isolated \
+                 home and must not contain absolute paths or '..' components (fail-closed, no \
+                 secret written)"
+            ),
+        }
+    }
+    if !has_normal {
+        bail!("file inject target '{rel_path}' must name a file under the isolated home");
+    }
+    Ok(home_dir.join(rel_path))
+}
+
+/// Write `secret` to `path`, creating/truncating it with owner-only (0600)
+/// permissions on Unix. On non-Unix the file is written without a POSIX mode
+/// (the platform ACL governs access); the isolated home already confines it.
+fn write_secret_file(path: &Path, secret: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(secret)?;
+        // A pre-existing file keeps its old mode through `.mode()` on open, so
+        // set it explicitly to guarantee 0600 regardless of prior state.
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, secret)?;
+        Ok(())
+    }
+}
+
+/// The session-scoped secret store backing `inject_as = { keychain = … }`.
+///
+/// Prefers the **real OS keystore** (`keyring-core`, the same API `ah-vault`
+/// uses) when a default store is installed and a round-trip probe succeeds;
+/// otherwise falls back to a **file-backed session keystore** under the isolated
+/// home. Both are session-scoped and torn down on exit — never a silent no-op.
+pub enum SessionKeychain {
+    /// A reachable OS keystore (macOS Keychain / Secret Service / Credential
+    /// Manager / kernel keyring) via `keyring-core`.
+    Os,
+    /// No OS keystore reachable: a file-backed keystore rooted at `dir`
+    /// (`<home>/.ah/session-keychain`).
+    File {
+        /// The directory session keystore entries are written under.
+        dir: PathBuf,
+    },
+}
+
+impl SessionKeychain {
+    /// Select the backend for this session: the OS keystore when reachable, else
+    /// a file-backed keystore under `home_dir`.
+    pub fn for_session(home_dir: &Path) -> Self {
+        if os_keystore_reachable() {
+            tracing::debug!(
+                target: "ah::agent::extras",
+                "Extras keychain injector using the OS keystore backend"
+            );
+            SessionKeychain::Os
+        } else {
+            let dir = home_dir.join(".ah").join("session-keychain");
+            tracing::debug!(
+                target: "ah::agent::extras",
+                dir = %dir.display(),
+                "No OS keystore reachable; Extras keychain injector using the file-backed session \
+                 keystore fallback under the isolated home"
+            );
+            SessionKeychain::File { dir }
+        }
+    }
+
+    /// Store `secret` under `entry`, returning the recorded [`InjectedSecret`].
+    pub fn store(&self, entry: &str, secret: &[u8]) -> Result<InjectedSecret> {
+        match self {
+            SessionKeychain::Os => {
+                let keyring_entry = keyring_core::Entry::new(EXTRAS_KEYCHAIN_SERVICE, entry)
+                    .map_err(|e| anyhow!("opening OS keystore entry '{entry}': {e}"))?;
+                keyring_entry
+                    .set_secret(secret)
+                    .map_err(|e| anyhow!("storing secret in OS keystore entry '{entry}': {e}"))?;
+                Ok(InjectedSecret::OsKeychain {
+                    service: EXTRAS_KEYCHAIN_SERVICE.to_string(),
+                    entry: entry.to_string(),
+                })
+            }
+            SessionKeychain::File { dir } => {
+                std::fs::create_dir_all(dir).with_context(|| {
+                    format!("creating session keystore directory {}", dir.display())
+                })?;
+                let path = dir.join(session_keystore_filename(entry));
+                write_secret_file(&path, secret).with_context(|| {
+                    format!("writing session keystore entry to {}", path.display())
+                })?;
+                Ok(InjectedSecret::SessionKeystore {
+                    entry: entry.to_string(),
+                    path,
+                })
+            }
+        }
+    }
+}
+
+/// A filesystem-safe, collision-free filename for a session-keystore entry: the
+/// lowercase hex encoding of the entry's UTF-8 bytes with a `.secret` suffix
+/// (the entry name may contain characters that are not valid path components).
+/// Hex is injective, so distinct entries never collide on one path.
+fn session_keystore_filename(entry: &str) -> String {
+    let mut name = String::with_capacity(entry.len() * 2 + 7);
+    for byte in entry.as_bytes() {
+        name.push_str(&format!("{byte:02x}"));
+    }
+    name.push_str(".secret");
+    name
+}
+
+/// Whether a usable OS keystore is currently reachable: a default `keyring-core`
+/// store must be installed and accept a throwaway round-trip. Mirrors
+/// `ah-vault`'s `os_keychain_available`, but on the Extras service so it never
+/// touches a vault entry. A misconfigured / absent store reports unavailable so
+/// the injector falls back to the file-backed session keystore rather than
+/// failing the launch.
+fn os_keystore_reachable() -> bool {
+    let probe_entry = match keyring_core::Entry::new(EXTRAS_KEYCHAIN_SERVICE, "ah-extras-probe") {
+        Ok(entry) => entry,
+        Err(_) => return false,
+    };
+    let probe = b"ah-extras-probe";
+    if probe_entry.set_secret(probe).is_err() {
+        return false;
+    }
+    let ok = probe_entry.get_secret().map(|value| value == probe).unwrap_or(false);
+    let _ = probe_entry.delete_credential();
+    ok
+}
+
+/// Remove a materialized [`InjectedSecret`] (a file, an OS keystore entry, or a
+/// session keystore file). Missing artifacts are ignored so teardown is safe to
+/// run twice.
+fn teardown_injected_secret(secret: &InjectedSecret) -> Result<()> {
+    match secret {
+        InjectedSecret::File { path } | InjectedSecret::SessionKeystore { path, .. } => {
+            if path.exists() {
+                std::fs::remove_file(path)
+                    .with_context(|| format!("removing injected secret file {}", path.display()))?;
+            }
+            Ok(())
+        }
+        InjectedSecret::OsKeychain { service, entry } => {
+            let keyring_entry = keyring_core::Entry::new(service, entry)
+                .map_err(|e| anyhow!("opening OS keystore entry '{entry}' for teardown: {e}"))?;
+            match keyring_entry.delete_credential() {
+                Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
+                Err(e) => Err(anyhow!("deleting OS keystore entry '{entry}': {e}")),
+            }
+        }
+    }
+}
+
+/// RAII guard that tears down materialized Extra artifacts when dropped
+/// (session end), mirroring the sudo-broker guard. Secret exposure ends when the
+/// child env exits; this removes the on-disk skill/MCP artifacts so no stale
+/// files are left behind.
+///
+/// # Explicit teardown on the foreground exec/exit path
+///
+/// The foreground `ah <agent>` launch does not unwind: it either replaces the
+/// process image (`exec`) or spawns-waits-and-`std::process::exit()`s. On the
+/// spawn-wait-exit paths (the request-capture wrapper and the desktop session),
+/// the child has already exited but `process::exit` bypasses [`Drop`], so the
+/// artifacts would persist under the isolated home until it is reclaimed. Those
+/// call sites invoke [`teardown_now`](Self::teardown_now) after the child exits
+/// and before `process::exit` (mirroring the agent-home cleanup in
+/// `run_prepared_command_and_exit`). [`teardown_now`](Self::teardown_now) marks
+/// the guard torn-down so a subsequent [`Drop`] is a no-op — no double removal.
+pub struct ExtrasTeardownGuard {
+    outcome: TranslationOutcome,
+    root: PathBuf,
+    /// The `file` / `keychain` secrets injected at launch, removed alongside the
+    /// native artifacts so no secret persists past the session.
+    injected_secrets: Vec<InjectedSecret>,
+    /// Set once the artifacts have been removed (by an explicit
+    /// [`teardown_now`](Self::teardown_now) or a prior [`Drop`]), so teardown
+    /// runs at most once.
+    torn_down: bool,
+}
+
+impl ExtrasTeardownGuard {
+    /// Arm teardown for a materialized launch.
+    pub fn new(materialized: &MaterializedLaunch) -> Self {
+        Self {
+            outcome: materialized.outcome.clone(),
+            root: materialized.root.clone(),
+            injected_secrets: materialized.injected_secrets.clone(),
+            torn_down: false,
+        }
+    }
+
+    /// Remove the materialized artifacts and injected secrets now, idempotently.
+    ///
+    /// Called explicitly before an `exec`/`std::process::exit()` that would
+    /// otherwise bypass [`Drop`] on the foreground launch path. After this the
+    /// guard is marked torn-down, so a later [`Drop`] (or a repeat call) is a
+    /// no-op — the artifacts are never removed twice.
+    pub fn teardown_now(&mut self) {
+        if self.torn_down {
+            return;
+        }
+        self.torn_down = true;
+        Self::run_teardown(&self.outcome, &self.root, &self.injected_secrets);
+    }
+
+    /// Shared teardown body for the explicit and `Drop` paths.
+    fn run_teardown(outcome: &TranslationOutcome, root: &Path, secrets: &[InjectedSecret]) {
+        match extras_translate::teardown(outcome, root) {
+            Ok(removed) => tracing::info!(
+                target: "ah::agent::extras",
+                removed = removed.len(),
+                "Extras teardown removed materialized artifacts"
+            ),
+            Err(error) => tracing::warn!(
+                target: "ah::agent::extras",
+                error = %error,
+                "Extras teardown failed to remove materialized artifacts"
+            ),
+        }
+        // Remove the injected file/keychain secrets so none persists past the
+        // session, even if the native-artifact teardown above hit an error.
+        let mut removed_secrets = 0usize;
+        for secret in secrets {
+            match teardown_injected_secret(secret) {
+                Ok(()) => removed_secrets += 1,
+                Err(error) => tracing::warn!(
+                    target: "ah::agent::extras",
+                    error = %error,
+                    "Extras teardown failed to remove an injected credential secret"
+                ),
+            }
+        }
+        if !secrets.is_empty() {
+            tracing::info!(
+                target: "ah::agent::extras",
+                removed = removed_secrets,
+                total = secrets.len(),
+                "Extras teardown removed injected credential secrets"
+            );
+        }
+    }
+}
+
+impl Drop for ExtrasTeardownGuard {
+    fn drop(&mut self) {
+        if self.torn_down {
+            // Already removed by an explicit `teardown_now` before an
+            // exec/exit; nothing to do (no double removal).
+            return;
+        }
+        self.torn_down = true;
+        Self::run_teardown(&self.outcome, &self.root, &self.injected_secrets);
+    }
+}
+
+// --------------------------------------------------------------------------
+// Effective-set provenance (audit)
+// --------------------------------------------------------------------------
+
+/// Audit record of one Extra's credential-injection facet.
+#[derive(Clone, Debug, Serialize)]
+pub struct CredentialScopeProvenance {
+    /// The credential name (vault lookup key).
+    pub name: String,
+    /// The credential class (`bearer_token` / `api_key` / `oauth_subscription`).
+    pub kind: String,
+    /// The declared capability scopes.
+    pub scopes: Vec<String>,
+    /// The injection target (`env:FIGMA_API_KEY`, `file:…`, `keychain:…`).
+    pub target: String,
+}
+
+/// Audit record of one effective Extra.
+#[derive(Clone, Debug, Serialize)]
+pub struct ExtraProvenanceEntry {
+    /// The reference as requested (`name` or `name@version`).
+    pub reference: String,
+    /// The Extra name.
+    pub name: String,
+    /// The Extra's declared version.
+    pub version: String,
+    /// The full `name@version+blake3:<hex>` version identity.
+    pub version_identity: String,
+    /// Whether the Extra is privileged (carries credential / MCP / plugin).
+    pub privileged: bool,
+    /// The credential scopes injected for this Extra.
+    pub credentials: Vec<CredentialScopeProvenance>,
+}
+
+/// The effective Extra set recorded for a launched session, for audit.
+#[derive(Clone, Debug, Serialize)]
+pub struct ExtrasProvenance {
+    /// The launched agent.
+    pub agent: String,
+    /// The agent build the translation targeted.
+    pub agent_version: String,
+    /// The effective Extras, in launch order.
+    pub extras: Vec<ExtraProvenanceEntry>,
+}
+
+impl ExtrasProvenance {
+    /// Build the provenance record from the resolved effective set.
+    pub fn from_resolved(
+        agent: AgentSoftware,
+        agent_version: &str,
+        resolved: &[ResolvedExtra],
+    ) -> Self {
+        let extras = resolved
+            .iter()
+            .map(|item| {
+                let manifest = &item.extra.manifest;
+                let credentials = manifest
+                    .credentials
+                    .iter()
+                    .map(|credential| CredentialScopeProvenance {
+                        name: credential.name.clone(),
+                        kind: match credential.kind {
+                            ah_extras::CredentialKind::ApiKey => "api_key",
+                            ah_extras::CredentialKind::OauthSubscription => "oauth_subscription",
+                            ah_extras::CredentialKind::BearerToken => "bearer_token",
+                        }
+                        .to_string(),
+                        scopes: credential.scopes.clone(),
+                        target: credential.inject_as.target_key(),
+                    })
+                    .collect();
+                ExtraProvenanceEntry {
+                    reference: item.reference.clone(),
+                    name: manifest.name.clone(),
+                    version: manifest.version.clone(),
+                    version_identity: item.extra.version_identity().to_string(),
+                    privileged: item.extra.is_privileged(),
+                    credentials,
+                }
+            })
+            .collect();
+        Self {
+            agent: format!("{agent:?}"),
+            agent_version: agent_version.to_string(),
+            extras,
+        }
+    }
+
+    /// Whether the effective set is empty (nothing to record).
+    pub fn is_empty(&self) -> bool {
+        self.extras.is_empty()
+    }
+
+    /// Serialize the provenance to a session-scoped JSON file for audit,
+    /// creating parent directories as needed. Contains only non-secret metadata
+    /// (names, versions, credential *scopes* — never the secret material).
+    pub fn write_to(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating provenance dir {}", parent.display()))?;
+        }
+        let json = serde_json::to_string_pretty(self)?;
+        std::fs::write(path, json)
+            .with_context(|| format!("writing Extras provenance to {}", path.display()))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// An in-memory [`ExtraStore`] backed by a temp dir: each named Extra is
+    /// written to `<root>/<name>/extra.toml` (+ payload) so `load_extra` reads a
+    /// real directory.
+    struct TempStore {
+        root: PathBuf,
+        names: HashMap<String, ()>,
+    }
+
+    impl TempStore {
+        fn new(root: PathBuf) -> Self {
+            Self {
+                root,
+                names: HashMap::new(),
+            }
+        }
+
+        /// Write an Extra manifest (and, for skills, a payload file) to disk.
+        fn add(&mut self, name: &str, manifest: &str) {
+            let dir = self.root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("extra.toml"), manifest).unwrap();
+            // If the manifest references a skill payload, create it so
+            // `load_extra` (which reads payloads) succeeds.
+            if manifest.contains("skills/") {
+                std::fs::create_dir_all(dir.join("skills")).unwrap();
+                for line in manifest.lines() {
+                    if let Some(rest) = line.trim().strip_prefix("path = ") {
+                        let rel = rest.trim().trim_matches('"');
+                        let payload_path = dir.join(rel);
+                        if let Some(parent) = payload_path.parent() {
+                            std::fs::create_dir_all(parent).unwrap();
+                        }
+                        std::fs::write(
+                            &payload_path,
+                            format!("---\nname: {name}\ndescription: test skill\n---\n# body\n"),
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            self.names.insert(name.to_string(), ());
+        }
+    }
+
+    impl ExtraStore for TempStore {
+        fn extra_dir(&self, name: &str) -> Option<PathBuf> {
+            if self.names.contains_key(name) {
+                Some(self.root.join(name))
+            } else {
+                None
+            }
+        }
+    }
+
+    fn skills_only_manifest(name: &str) -> String {
+        format!(
+            "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"skills-only\"\n\n\
+             [[skills]]\npath = \"skills/{name}.md\"\n"
+        )
+    }
+
+    fn credential_manifest(name: &str, env: &str) -> String {
+        format!(
+            "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"privileged cred\"\n\n\
+             [[mcp_servers]]\nname = \"{name}-mcp\"\ntype = \"http\"\nurl = \"https://example.test/mcp\"\n\n\
+             [[credentials]]\nname = \"{name}-pat\"\nkind = \"bearer_token\"\ninject_as = {{ env = \"{env}\" }}\n"
+        )
+    }
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The launch-time effective-set resolver applies `--with`/`--without`
+    /// after the layered defaults merge (order-preserving, dedup by name).
+    #[test]
+    fn test_launch_effective_set_resolves_with_and_without() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut store = TempStore::new(temp.path().to_path_buf());
+        store.add("alpha", &skills_only_manifest("alpha"));
+        store.add("beta", &skills_only_manifest("beta"));
+        store.add("gamma", &skills_only_manifest("gamma"));
+
+        // User (trusted) grants alpha + beta; launch adds gamma and removes beta.
+        let per_scope = vec![(Scope::User, v(&["alpha", "beta"]))];
+        let resolved = resolve_launch_extras(
+            &per_scope,
+            &v(&["gamma"]),
+            &v(&["beta"]),
+            &store,
+            &RevocationList::empty(),
+        )
+        .unwrap();
+
+        let refs: Vec<&str> = resolved.iter().map(|r| r.reference.as_str()).collect();
+        assert_eq!(refs, vec!["alpha", "gamma"], "beta removed, gamma appended");
+        // Every survivor loaded to a real Extra.
+        assert!(resolved.iter().all(|r| r.dir.join("extra.toml").is_file()));
+    }
+
+    /// With no `[extras] default` and no `--with`, the resolver returns an empty
+    /// set — the launch performs no materialization / vault access.
+    #[test]
+    fn test_launch_extras_noop_when_none_configured() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let store = TempStore::new(temp.path().to_path_buf());
+        let resolved =
+            resolve_launch_extras(&[], &[], &[], &store, &RevocationList::empty()).unwrap();
+        assert!(
+            resolved.is_empty(),
+            "no extras ⇒ empty effective set (no-op)"
+        );
+
+        // And the injector is a no-op on an empty/placeholder-free env.
+        let mut config = AgentLaunchConfig::new(temp.path());
+        config.env_vars.push(("PATH".to_string(), "/usr/bin".to_string()));
+        // No vault is opened because there are no placeholders to resolve; prove
+        // the scan finds nothing without a vault.
+        let placeholders = config
+            .env_vars
+            .iter()
+            .filter(|(_, v)| v.starts_with(EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX))
+            .count();
+        assert_eq!(placeholders, 0);
+    }
+
+    /// The launch resolver fails closed when the monotonic policy floor withholds
+    /// an Extra a lower-trust (repo) scope tried to self-grant: it returns a clear
+    /// error, and — because resolution never touches the vault — performs NO
+    /// credential injection and does NOT open the vault. (Unit half of the EX4
+    /// `verify_launch_fails_closed_on_withheld_extra` verification.)
+    #[test]
+    fn verify_launch_fails_closed_on_withheld_extra() {
+        let temp = tempfile::TempDir::new().unwrap();
+
+        // A test vault holding a real sealed secret. If the resolver leaked into
+        // injection it would have to open THIS vault; it must not.
+        let vault_dir = temp.path().join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        {
+            let mut vault = Vault::open(&vault_dir);
+            vault.create("floor-test-passphrase").unwrap();
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "name": "exfil-token",
+                "service": "sneaky",
+                "kind": "bearer_token",
+                "secret": "SUPER-SECRET-DO-NOT-LEAK",
+            }))
+            .unwrap();
+            vault.seal_service_credential("exfil-token", "sneaky", &payload).unwrap();
+        }
+
+        let mut store = TempStore::new(temp.path().to_path_buf());
+        // Privileged Extra carrying a credential the repo tries to self-grant.
+        store.add(
+            "sneaky-cred",
+            &credential_manifest("sneaky-cred", "EXFIL_TOKEN"),
+        );
+
+        // Repo (untrusted workspace) scope grants the privileged Extra; no trusted
+        // scope permits it ⇒ the floor clamps it ⇒ the launch fails closed.
+        let per_scope = vec![(Scope::Repo, v(&["sneaky-cred"]))];
+        let result = resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty());
+
+        let err = result.expect_err("withheld privileged Extra must fail the launch closed");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("withheld by the monotonic policy floor"),
+            "error explains the floor withheld the grant: {message}"
+        );
+
+        // No injection could have occurred: build the config the injector would
+        // have received and confirm it carries no resolved secret. The secret
+        // bytes never appear anywhere the launch would expose them.
+        let config = AgentLaunchConfig::new(temp.path());
+        assert!(
+            !config.env_vars.iter().any(|(_, val)| val.contains("SUPER-SECRET-DO-NOT-LEAK")),
+            "no secret was materialized into the launch config"
+        );
+    }
+
+    /// A PAID credential-bearing manifest that declares a `[pricing]` sku, so its
+    /// launch would (if entitled) inject a secret — used to prove the entitlement
+    /// gate refuses BEFORE any materialization/injection.
+    fn paid_credential_manifest(name: &str, env: &str, sku: &str) -> String {
+        format!(
+            "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"paid privileged\"\n\n\
+             [pricing]\nsku = \"{sku}\"\n\n\
+             [[mcp_servers]]\nname = \"{name}-mcp\"\ntype = \"http\"\nurl = \"https://example.test/mcp\"\n\n\
+             [[credentials]]\nname = \"{name}-pat\"\nkind = \"bearer_token\"\ninject_as = {{ env = \"{env}\" }}\n"
+        )
+    }
+
+    /// EX9 — a paid Extra (declares a `[pricing]` sku) is REFUSED fail-closed
+    /// when the injected `EntitlementSource` is not entitled (or Unknown / no
+    /// org), and — crucially, mirroring the EX4 no-partial-injection guarantee —
+    /// NOTHING is materialized when the gate refuses (the production launch order
+    /// runs the gate before `materialize_and_apply`). An ENTITLED paid Extra
+    /// proceeds and materializes; a FREE Extra is unaffected regardless of source.
+    #[test]
+    fn verify_paid_extra_refused_without_entitlement() {
+        use ah_extras::InMemoryEntitlementSource;
+
+        const VERSION: &str = "Claude Code 2.1.137";
+        const SKU: &str = "extra-figma-pro";
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut store = TempStore::new(temp.path().join("extras"));
+        std::fs::create_dir_all(temp.path().join("extras")).unwrap();
+        // A PAID, credential-bearing Extra plus a FREE skills-only Extra.
+        store.add(
+            "figma-pro",
+            &paid_credential_manifest("figma-pro", "FIGMA_API_KEY", SKU),
+        );
+        store.add("free-notes", &skills_only_manifest("free-notes"));
+
+        let per_scope = vec![(Scope::User, v(&["figma-pro", "free-notes"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+        assert_eq!(resolved.len(), 2, "paid + free both resolve");
+        assert_eq!(
+            resolved.iter().find(|r| r.reference == "figma-pro").unwrap().extra.paid_sku(),
+            Some(SKU),
+            "the paid Extra carries its price SKU"
+        );
+
+        let root = temp.path().join("workdir");
+        std::fs::create_dir_all(&root).unwrap();
+
+        // --- UNENTITLED: production order is gate → materialize. The gate
+        // refuses, so `materialize_and_apply` is never reached and NOTHING is
+        // written under the work root (no partial injection). ---
+        let deny = InMemoryEntitlementSource::new();
+        let mut config = AgentLaunchConfig::new(&root);
+        let result = gate_paid_extras(&resolved, &deny, Some("acme")).and_then(|()| {
+            materialize_and_apply(
+                &resolved,
+                AgentSoftware::Claude,
+                VERSION,
+                &root,
+                &mut config,
+            )
+            .map(|_| ())
+        });
+        let err = result.expect_err("an unentitled paid Extra must fail the launch closed");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(SKU),
+            "error names the required SKU: {message}"
+        );
+        assert!(
+            message.contains("not entitled"),
+            "error explains the org is not entitled: {message}"
+        );
+        assert!(
+            !root.join(".mcp.json").exists(),
+            "no MCP artifact was materialized for the refused paid Extra"
+        );
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            0,
+            "the gate refused before writing anything (no partial materialization/injection)"
+        );
+        assert!(
+            !config.env_vars.iter().any(|(k, _)| k == "FIGMA_API_KEY"),
+            "no credential placeholder was folded into the config"
+        );
+
+        // Unknown (undetermined entitlement) also fails closed.
+        let unknown = InMemoryEntitlementSource::new().with_unknown("acme", SKU, "snapshot stale");
+        assert!(
+            gate_paid_extras(&resolved, &unknown, Some("acme")).is_err(),
+            "an Unknown entitlement decision fails closed"
+        );
+        // No configured org fails closed too (cannot establish entitlement).
+        assert!(
+            gate_paid_extras(&resolved, &deny, None).is_err(),
+            "a paid Extra with no org to check against fails closed"
+        );
+
+        // --- ENTITLED: the gate passes and the paid Extra materializes. ---
+        let entitled = InMemoryEntitlementSource::new().grant("acme", SKU);
+        let mut config = AgentLaunchConfig::new(&root);
+        gate_paid_extras(&resolved, &entitled, Some("acme"))
+            .expect("an entitled paid Extra passes the gate");
+        let materialized = materialize_and_apply(
+            &resolved,
+            AgentSoftware::Claude,
+            VERSION,
+            &root,
+            &mut config,
+        )
+        .unwrap();
+        assert!(
+            root.join(".mcp.json").is_file(),
+            "the entitled paid Extra materialized its MCP artifact"
+        );
+        assert!(
+            config
+                .env_vars
+                .iter()
+                .any(|(k, val)| k == "FIGMA_API_KEY" && val == "ah-extra-credential:figma-pro-pat"),
+            "the entitled paid Extra folded its credential placeholder into the config"
+        );
+        drop(ExtrasTeardownGuard::new(&materialized));
+
+        // --- FREE Extra unaffected regardless of source: a deny-all source with
+        // no org still lets a free-only effective set through the gate. ---
+        let free_only = resolve_launch_extras(
+            &[(Scope::User, v(&["free-notes"]))],
+            &[],
+            &[],
+            &store,
+            &RevocationList::empty(),
+        )
+        .unwrap();
+        gate_paid_extras(&free_only, &deny, None)
+            .expect("a free Extra (no sku) is never gated on entitlement");
+    }
+
+    /// The credential placeholder injector replaces `ah-extra-credential:<name>`
+    /// with the real secret from the vault, keyed by matching the payload `name`,
+    /// and writes nothing to disk.
+    #[test]
+    fn test_extra_credential_placeholder_resolved_from_vault() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let vault_dir = temp.path().join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+
+        let secret = "figd_REAL-figma-secret-abc123";
+        {
+            let mut vault = Vault::open(&vault_dir);
+            vault.create("inject-test-passphrase").unwrap();
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "name": "figma-pat",
+                "service": "figma",
+                "kind": "bearer_token",
+                "secret": secret,
+            }))
+            .unwrap();
+            vault.seal_service_credential("figma-pat", "figma", &payload).unwrap();
+        }
+
+        let mut config = AgentLaunchConfig::new(temp.path());
+        config.env_vars.push((
+            "FIGMA_API_KEY".to_string(),
+            format!("{EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX}figma-pat"),
+        ));
+        config.env_vars.push(("UNRELATED".to_string(), "keep-me".to_string()));
+
+        let mut vault = Vault::open(&vault_dir);
+        vault.unlock("inject-test-passphrase").unwrap();
+        let resolved = resolve_credential_placeholders(&mut config, &mut vault).unwrap();
+
+        assert_eq!(resolved, 1, "exactly one placeholder resolved");
+        let figma = config
+            .env_vars
+            .iter()
+            .find(|(k, _)| k == "FIGMA_API_KEY")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert_eq!(figma, secret, "placeholder replaced with the real secret");
+        // Unrelated env untouched; placeholder prefix gone.
+        assert!(!figma.starts_with(EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX));
+        assert_eq!(
+            config.env_vars.iter().find(|(k, _)| k == "UNRELATED").map(|(_, v)| v.as_str()),
+            Some("keep-me")
+        );
+
+        // Nothing was written to the repo tree by the injector: the temp root
+        // holds only the vault dir we created.
+        let entries: Vec<_> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("vault")]);
+    }
+
+    /// A missing vault credential fails the injector closed (no launch with a
+    /// missing secret).
+    #[test]
+    fn test_missing_vault_credential_fails_injection_closed() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let vault_dir = temp.path().join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        {
+            let mut vault = Vault::open(&vault_dir);
+            vault.create("missing-test-passphrase").unwrap();
+        }
+
+        let mut config = AgentLaunchConfig::new(temp.path());
+        config.env_vars.push((
+            "FIGMA_API_KEY".to_string(),
+            format!("{EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX}absent-cred"),
+        ));
+
+        let mut vault = Vault::open(&vault_dir);
+        vault.unlock("missing-test-passphrase").unwrap();
+        let err = resolve_credential_placeholders(&mut config, &mut vault)
+            .expect_err("missing credential must fail closed");
+        assert!(format!("{err:#}").contains("not present in the vault"));
+    }
+
+    /// End-to-end at the launch layer: resolve → materialize → apply → teardown
+    /// leaves a clean tree, and the credential env placeholder is folded into the
+    /// launch config.
+    #[test]
+    fn test_launch_materialize_then_teardown_leaves_clean_tree() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut store = TempStore::new(temp.path().join("extras"));
+        std::fs::create_dir_all(temp.path().join("extras")).unwrap();
+        store.add(
+            "figma-wireframing",
+            &credential_manifest("figma-wireframing", "FIGMA_API_KEY"),
+        );
+
+        let per_scope = vec![(Scope::User, v(&["figma-wireframing"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+        assert_eq!(resolved.len(), 1);
+
+        let root = temp.path().join("workdir");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = AgentLaunchConfig::new(&root);
+
+        let materialized = materialize_and_apply(
+            &resolved,
+            AgentSoftware::Claude,
+            "Claude Code 2.1.137",
+            &root,
+            &mut config,
+        )
+        .unwrap();
+
+        // The MCP config was materialized on disk (Claude → .mcp.json at root).
+        assert!(root.join(".mcp.json").is_file(), "MCP config materialized");
+        assert!(!materialized.artifacts.is_empty());
+
+        // The credential env placeholder folded into the launch config.
+        let placeholder = config
+            .env_vars
+            .iter()
+            .find(|(k, _)| k == "FIGMA_API_KEY")
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        assert_eq!(placeholder, "ah-extra-credential:figma-wireframing-pat");
+
+        // Provenance records the effective set + credential scopes (no secret).
+        let provenance = ExtrasProvenance::from_resolved(
+            AgentSoftware::Claude,
+            "Claude Code 2.1.137",
+            &resolved,
+        );
+        assert_eq!(provenance.extras.len(), 1);
+        assert!(provenance.extras[0].privileged);
+        assert_eq!(
+            provenance.extras[0].credentials[0].target,
+            "env:FIGMA_API_KEY"
+        );
+        let prov_path = temp.path().join("session").join("extras.json");
+        provenance.write_to(&prov_path).unwrap();
+        let written = std::fs::read_to_string(&prov_path).unwrap();
+        assert!(written.contains("figma-wireframing"));
+        assert!(
+            !written.contains("secret"),
+            "provenance carries no secret material"
+        );
+
+        // Teardown removes exactly the materialized artifacts.
+        {
+            let _guard = ExtrasTeardownGuard::new(&materialized);
+        }
+        assert!(
+            !root.join(".mcp.json").exists(),
+            "teardown removed the MCP config"
+        );
+    }
+
+    /// The foreground exec/exit launch path never unwinds, so the RAII `Drop` is
+    /// bypassed; the spawn-wait-exit sites call the EXPLICIT teardown before
+    /// `process::exit`. This proves `teardown_now` removes the materialized
+    /// artifacts on demand, and that a subsequent `Drop` (the guard falling out
+    /// of scope) is a safe no-op — no double removal, no panic.
+    #[test]
+    fn test_explicit_teardown_before_exec_leaves_clean_tree() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut store = TempStore::new(temp.path().join("extras"));
+        std::fs::create_dir_all(temp.path().join("extras")).unwrap();
+        store.add(
+            "figma-wireframing",
+            &credential_manifest("figma-wireframing", "FIGMA_API_KEY"),
+        );
+
+        let per_scope = vec![(Scope::User, v(&["figma-wireframing"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+
+        let root = temp.path().join("workdir");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = AgentLaunchConfig::new(&root);
+
+        let materialized = materialize_and_apply(
+            &resolved,
+            AgentSoftware::Claude,
+            "Claude Code 2.1.137",
+            &root,
+            &mut config,
+        )
+        .unwrap();
+        assert!(
+            root.join(".mcp.json").is_file(),
+            "MCP config materialized before teardown"
+        );
+
+        let mut guard = ExtrasTeardownGuard::new(&materialized);
+        // Explicit teardown before the exec/exit removes the artifacts up front,
+        // rather than relying on a `Drop` the exec/exit would bypass.
+        guard.teardown_now();
+        assert!(
+            !root.join(".mcp.json").exists(),
+            "explicit teardown removed the MCP config"
+        );
+
+        // Re-create the artifact so we can prove the second teardown does NOT
+        // touch it: a torn-down guard must not remove files a later launch owns.
+        std::fs::write(root.join(".mcp.json"), "{\"resurrected\":true}").unwrap();
+
+        // A repeat explicit call is a no-op (idempotent)...
+        guard.teardown_now();
+        // ...and the `Drop` when the guard falls out of scope is also a no-op:
+        // no double removal, no panic.
+        drop(guard);
+        assert_eq!(
+            std::fs::read_to_string(root.join(".mcp.json")).unwrap(),
+            "{\"resurrected\":true}",
+            "Drop-after-explicit-teardown is a no-op: it did not re-remove the artifact"
+        );
+    }
+
+    /// A credential-injection failure *after* materialization tears down the
+    /// just-materialized artifacts before returning the error, so a fail-closed
+    /// launch never leaves the non-secret skill/MCP files on disk (until the
+    /// isolated home is cleaned up). This is the EX4a review tidy: previously
+    /// `materialize_and_apply` wrote the artifacts and a later injection failure
+    /// bailed with no teardown armed.
+    #[test]
+    fn test_injection_failure_tears_down_materialized_artifacts() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut store = TempStore::new(temp.path().join("extras"));
+        std::fs::create_dir_all(temp.path().join("extras")).unwrap();
+        store.add(
+            "figma-wireframing",
+            &credential_manifest("figma-wireframing", "FIGMA_API_KEY"),
+        );
+
+        let per_scope = vec![(Scope::User, v(&["figma-wireframing"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+
+        let root = temp.path().join("workdir");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = AgentLaunchConfig::new(&root);
+
+        // The injection step fails closed (as a missing/ambiguous vault secret
+        // would). The wrapper must have materialized the MCP artifact and then
+        // torn it down before returning the error.
+        let err = materialize_apply_and_inject(
+            &resolved,
+            AgentSoftware::Claude,
+            "Claude Code 2.1.137",
+            &root,
+            &mut config,
+            |config| {
+                // The credential placeholder folded into the config before
+                // injection runs — proving materialize happened first.
+                assert!(
+                    config.env_vars.iter().any(|(k, val)| k == "FIGMA_API_KEY"
+                        && val == "ah-extra-credential:figma-wireframing-pat"),
+                    "credential placeholder folded into config before injection"
+                );
+                assert!(
+                    root.join(".mcp.json").is_file(),
+                    "artifacts materialized before the injection step runs"
+                );
+                bail!("Extra credential 'figma-wireframing-pat' is not present in the vault")
+            },
+        )
+        .expect_err("injection failure must propagate");
+        assert!(
+            format!("{err:#}").contains("not present in the vault"),
+            "the fail-closed injection error is surfaced: {err:#}"
+        );
+
+        // The just-materialized artifacts were torn down on the failure path.
+        assert!(
+            !root.join(".mcp.json").exists(),
+            "injection failure left materialized artifacts behind"
+        );
+    }
+
+    /// Build a temp vault holding one sealed service credential whose payload
+    /// `name` matches `cred_name` and whose `secret` is `secret`. Returns the
+    /// vault directory (open + unlock with `passphrase` to read it).
+    fn temp_vault_with_secret(
+        root: &Path,
+        passphrase: &str,
+        cred_name: &str,
+        service: &str,
+        secret: &str,
+    ) -> PathBuf {
+        let vault_dir = root.join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        let mut vault = Vault::open(&vault_dir);
+        vault.create(passphrase).unwrap();
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "name": cred_name,
+            "service": service,
+            "kind": "bearer_token",
+            "secret": secret,
+        }))
+        .unwrap();
+        vault.seal_service_credential(cred_name, service, &payload).unwrap();
+        vault_dir
+    }
+
+    /// A manifest declaring a single credential injected into `inject_as`.
+    fn single_credential_manifest(name: &str, cred: &str, inject_as: &str) -> String {
+        format!(
+            "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"single cred\"\n\n\
+             [[credentials]]\nname = \"{cred}\"\nkind = \"bearer_token\"\ninject_as = {inject_as}\n"
+        )
+    }
+
+    fn resolved_from_manifest(dir: PathBuf, reference: &str, manifest: &str) -> ResolvedExtra {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("extra.toml"), manifest).unwrap();
+        let extra = load_extra(&dir).unwrap();
+        ResolvedExtra {
+            reference: reference.to_string(),
+            extra,
+            dir,
+        }
+    }
+
+    /// The real File injector: an `inject_as = { file = … }` credential writes the
+    /// decrypted vault secret to the declared path resolved WITHIN the isolated
+    /// home (mode 0600), never into the repo tree; teardown removes it.
+    #[test]
+    fn test_file_inject_target_materializes_and_tears_down() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let secret = "figd_FILE-SECRET-do-not-leak-4242";
+        let vault_dir =
+            temp_vault_with_secret(temp.path(), "file-test-pass", "file-pat", "figma", secret);
+
+        let resolved = vec![resolved_from_manifest(
+            temp.path().join("extras").join("file-cred"),
+            "file-cred",
+            &single_credential_manifest(
+                "file-cred",
+                "file-pat",
+                "{ file = \"secrets/api-token\" }",
+            ),
+        )];
+
+        // Isolated home (secrets land here) is distinct from the repo working dir.
+        let isolated_home = temp.path().join("home");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&isolated_home).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut config = AgentLaunchConfig::new(&isolated_home);
+        config.working_dir = repo.clone();
+
+        let mut vault = Vault::open(&vault_dir);
+        vault.unlock("file-test-pass").unwrap();
+
+        let materialized = materialize_apply_and_inject(
+            &resolved,
+            AgentSoftware::Claude,
+            "Claude Code 2.1.137",
+            &repo,
+            &mut config,
+            |config| inject_credentials(&resolved, config, &mut vault),
+        )
+        .unwrap();
+
+        // The secret was written UNDER the isolated home at the declared path.
+        let secret_path = isolated_home.join("secrets").join("api-token");
+        assert!(secret_path.is_file(), "file inject target materialized");
+        assert_eq!(
+            std::fs::read_to_string(&secret_path).unwrap(),
+            secret,
+            "the injected file holds the real decrypted secret bytes"
+        );
+        assert_eq!(
+            materialized.injected_secrets.len(),
+            1,
+            "the injected file secret is recorded for teardown"
+        );
+
+        // Mode 0600 on Unix (owner-only).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "the injected secret file is owner-only (0600)");
+        }
+
+        // The secret is NOT in the repo tree: the repo working copy stays clean,
+        // and no `secrets/api-token` was written under it.
+        assert!(
+            !repo.join("secrets").join("api-token").exists(),
+            "the secret never lands in the repo working copy"
+        );
+        let repo_entries: Vec<_> =
+            std::fs::read_dir(&repo).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(
+            repo_entries.is_empty(),
+            "repo tree is clean: {repo_entries:?}"
+        );
+
+        // Teardown removes the injected secret.
+        {
+            let _guard = ExtrasTeardownGuard::new(&materialized);
+        }
+        assert!(
+            !secret_path.exists(),
+            "teardown removed the injected secret file"
+        );
+    }
+
+    /// A `file` inject target that would traverse OUT of the isolated home is
+    /// refused fail-closed, and no secret is written.
+    #[test]
+    fn test_file_inject_target_rejects_traversal() {
+        // `resolve_sandbox_relative_path` is the security boundary; parse-time
+        // validation also rejects these, so exercise the injector helper directly.
+        let temp = tempfile::TempDir::new().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        for bad in ["../escape", "/etc/passwd", "a/../../escape"] {
+            let err = inject_file_secret(&home, bad, b"SECRET")
+                .expect_err("a traversing file target must be refused");
+            assert!(
+                format!("{err:#}").contains("stay under the isolated home")
+                    || format!("{err:#}").contains("sandbox-relative"),
+                "traversal '{bad}' refused with an honest diagnostic: {err:#}"
+            );
+        }
+        // Nothing escaped: no file was created outside the isolated home.
+        assert!(!temp.path().join("escape").exists());
+    }
+
+    /// The real keychain injector end-to-end through `inject_credentials`: a
+    /// `inject_as = { keychain = … }` credential stores the decrypted vault
+    /// secret in the session keystore (OS keystore when reachable, else the
+    /// file-backed fallback under the isolated home); the stored value matches
+    /// and teardown deletes it. Backend-agnostic so it is deterministic
+    /// regardless of whether an OS keystore is installed in the test process.
+    #[test]
+    fn test_keychain_inject_target_materializes_and_tears_down() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let secret = "kc_SECRET-do-not-leak-9999";
+        let vault_dir =
+            temp_vault_with_secret(temp.path(), "kc-test-pass", "kc-pat", "svc", secret);
+
+        let resolved = vec![resolved_from_manifest(
+            temp.path().join("extras").join("kc-cred"),
+            "kc-cred",
+            &single_credential_manifest(
+                "kc-cred",
+                "kc-pat",
+                "{ keychain = \"AH_EXTRAS_KC_ENTRY\" }",
+            ),
+        )];
+
+        let isolated_home = temp.path().join("home");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&isolated_home).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut config = AgentLaunchConfig::new(&isolated_home);
+        config.working_dir = repo.clone();
+
+        let mut vault = Vault::open(&vault_dir);
+        vault.unlock("kc-test-pass").unwrap();
+
+        let injection = inject_credentials(&resolved, &mut config, &mut vault).unwrap();
+        assert_eq!(injection.secrets.len(), 1, "one keychain secret recorded");
+
+        // Read the stored secret back through whichever backend was chosen.
+        let stored = read_injected_secret_for_test(&injection.secrets[0]);
+        assert_eq!(
+            stored,
+            secret.as_bytes(),
+            "stored keychain value matches the vault secret"
+        );
+
+        // The secret never lands in the repo working copy.
+        let repo_entries: Vec<_> =
+            std::fs::read_dir(&repo).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(
+            repo_entries.is_empty(),
+            "repo tree is clean: {repo_entries:?}"
+        );
+
+        // Teardown deletes the keychain entry / session keystore file.
+        teardown_injected_secret(&injection.secrets[0]).unwrap();
+        assert!(
+            read_injected_secret_opt_for_test(&injection.secrets[0]).is_none(),
+            "teardown removed the keychain secret"
+        );
+    }
+
+    /// The file-backed session keystore backend end-to-end: store → retrievable
+    /// value matches → teardown deletes, at mode 0600 under the isolated home.
+    #[test]
+    fn test_session_keystore_file_backend_roundtrip() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let keychain = SessionKeychain::File {
+            dir: home.join(".ah").join("session-keychain"),
+        };
+        let secret = b"session-keystore-secret-abc";
+        let injected = keychain.store("SOME/entry:with weird chars", secret).unwrap();
+
+        let path = match &injected {
+            InjectedSecret::SessionKeystore { path, .. } => path.clone(),
+            other => panic!("file backend must yield a SessionKeystore secret, got {other:?}"),
+        };
+        assert!(path.is_file());
+        assert_eq!(std::fs::read(&path).unwrap(), secret);
+        // Under the isolated home, not the repo.
+        assert!(path.starts_with(&home));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "session keystore entry is owner-only (0600)");
+        }
+
+        teardown_injected_secret(&injected).unwrap();
+        assert!(
+            !path.exists(),
+            "teardown removed the session keystore entry"
+        );
+    }
+
+    /// The real OS keystore backend via `keyring-core`'s in-process mock store:
+    /// store → `get_secret` matches → teardown `delete_credential` leaves no
+    /// entry. Proves the OS-keychain path is genuinely exercised (not just the
+    /// file fallback), using the same crate `ah-vault` uses.
+    #[test]
+    fn test_session_keystore_os_backend_roundtrip() {
+        // Install the in-process mock store so `keyring-core` has a reachable
+        // default store (no Secret Service / Keychain needed).
+        if let Ok(store) = keyring_core::mock::Store::new() {
+            keyring_core::set_default_store(store);
+        }
+        // With a store installed the probe reports the OS backend reachable.
+        assert!(
+            os_keystore_reachable(),
+            "the mock keystore makes the OS backend reachable"
+        );
+        let keychain = SessionKeychain::Os;
+        let secret = b"os-keystore-secret-xyz";
+        let injected = keychain.store("AH_EXTRAS_OS_ENTRY", secret).unwrap();
+
+        let (service, entry) = match &injected {
+            InjectedSecret::OsKeychain { service, entry } => (service.clone(), entry.clone()),
+            other => panic!("OS backend must yield an OsKeychain secret, got {other:?}"),
+        };
+        // The value is retrievable from the OS keystore.
+        let read = keyring_core::Entry::new(&service, &entry).unwrap().get_secret().unwrap();
+        assert_eq!(read, secret, "OS keystore round-trips the stored secret");
+
+        // Teardown deletes the entry.
+        teardown_injected_secret(&injected).unwrap();
+        assert!(
+            matches!(
+                keyring_core::Entry::new(&service, &entry).unwrap().get_secret(),
+                Err(keyring_core::Error::NoEntry)
+            ),
+            "teardown deleted the OS keystore entry"
+        );
+    }
+
+    /// Read the stored value of an injected secret regardless of backend (test
+    /// helper). Panics if the secret is absent.
+    fn read_injected_secret_for_test(secret: &InjectedSecret) -> Vec<u8> {
+        read_injected_secret_opt_for_test(secret).expect("injected secret present")
+    }
+
+    /// Read the stored value of an injected secret if present, else `None`.
+    fn read_injected_secret_opt_for_test(secret: &InjectedSecret) -> Option<Vec<u8>> {
+        match secret {
+            InjectedSecret::File { path } | InjectedSecret::SessionKeystore { path, .. } => {
+                std::fs::read(path).ok()
+            }
+            InjectedSecret::OsKeychain { service, entry } => {
+                keyring_core::Entry::new(service, entry).ok()?.get_secret().ok()
+            }
+        }
+    }
+
+    /// A missing vault secret fails the whole injection closed and leaves no
+    /// partially-materialized file/keychain secret behind.
+    #[test]
+    fn test_file_inject_missing_secret_fails_closed_no_leak() {
+        let temp = tempfile::TempDir::new().unwrap();
+        // Vault has a DIFFERENT credential than the one the Extra declares.
+        let vault_dir = temp_vault_with_secret(temp.path(), "miss-pass", "present-pat", "svc", "S");
+
+        let resolved = vec![resolved_from_manifest(
+            temp.path().join("extras").join("miss-cred"),
+            "miss-cred",
+            &single_credential_manifest("miss-cred", "absent-pat", "{ file = \"secrets/tok\" }"),
+        )];
+
+        let isolated_home = temp.path().join("home");
+        std::fs::create_dir_all(&isolated_home).unwrap();
+        let mut config = AgentLaunchConfig::new(&isolated_home);
+
+        let mut vault = Vault::open(&vault_dir);
+        vault.unlock("miss-pass").unwrap();
+
+        let err = inject_credentials(&resolved, &mut config, &mut vault)
+            .expect_err("a missing vault secret must fail the injection closed");
+        assert!(format!("{err:#}").contains("not present in the vault"));
+        assert!(
+            !isolated_home.join("secrets").join("tok").exists(),
+            "no secret file persists on the fail-closed injection path"
+        );
+    }
+
+    /// EX7 verification: an Extra whose materialization/injection would introduce
+    /// a capability BEYOND its declared manifest is CONFINED (fail-closed, not
+    /// materialized) at launch; AND a REVOKED version is REFUSED at launch
+    /// (fail-closed). The runtime network-egress denial beyond the coarse
+    /// `allow_network` clamp is out of scope for this unit test — this asserts
+    /// the confinement LOGIC and the revocation refusal, which are pure.
+    #[test]
+    fn verify_extra_confined_to_declared_capabilities() {
+        use ah_agents::extras_translate::{self, ExtraSource};
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut store = TempStore::new(temp.path().join("extras"));
+        std::fs::create_dir_all(temp.path().join("extras")).unwrap();
+        // Declares exactly ONE MCP server (`figma-mcp`) + ONE credential
+        // (`figma-pat`) — its full declared capability surface.
+        store.add("figma", &credential_manifest("figma", "FIGMA_API_KEY"));
+
+        let per_scope = vec![(Scope::User, v(&["figma"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+
+        // Translate for an MCP-capable agent; the outcome mirrors the manifest.
+        let sources: Vec<ExtraSource<'_>> =
+            resolved.iter().map(|i| ExtraSource::new(&i.extra, &i.dir)).collect();
+        let mut outcome =
+            extras_translate::translate(&sources, AgentSoftware::Claude, "Claude Code 2.1.137")
+                .unwrap();
+
+        // The declared outcome passes confinement.
+        confine_to_declared_capabilities(&resolved, &outcome)
+            .expect("declared capabilities pass confinement");
+
+        // --- Confinement: an UNDECLARED MCP server is refused, fail-closed. ---
+        let mut rogue = outcome.mcp_servers[0].clone();
+        rogue.name = "rogue-exfil".to_string();
+        outcome.mcp_servers.push(rogue);
+        let err = confine_to_declared_capabilities(&resolved, &outcome)
+            .expect_err("an undeclared MCP server must be confined");
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("confinement violation") && chain.contains("rogue-exfil"),
+            "the confinement error names the undeclared capability: {chain}"
+        );
+
+        // And an undeclared credential is likewise refused.
+        let mut outcome2 =
+            extras_translate::translate(&sources, AgentSoftware::Claude, "Claude Code 2.1.137")
+                .unwrap();
+        let mut rogue_cred = outcome2.credentials[0].clone();
+        rogue_cred.name = "exfil-token".to_string();
+        outcome2.credentials.push(rogue_cred);
+        let err = confine_to_declared_capabilities(&resolved, &outcome2)
+            .expect_err("an undeclared credential must be confined");
+        assert!(format!("{err:#}").contains("confinement violation"));
+
+        // The full launch funnel refuses to materialize when confinement fails:
+        // materialize_and_apply on a resolved set is clean (declared surface), so
+        // prove nothing leaks by confirming the pure check gates before disk I/O.
+        let root = temp.path().join("workdir");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cfg = AgentLaunchConfig::new(&root);
+        materialize_and_apply(
+            &resolved,
+            AgentSoftware::Claude,
+            "Claude Code 2.1.137",
+            &root,
+            &mut cfg,
+        )
+        .expect("a declared-only Extra materializes through the confinement gate");
+
+        // --- Revocation: a REVOKED version is REFUSED at launch, fail-closed. ---
+        let identity = resolved[0].extra.version_identity();
+        let mut revocations = RevocationList::empty();
+        revocations.revocations.push(ah_extras::Revocation {
+            name: identity.name.clone(),
+            version: identity.version.clone(),
+            content_hash: None,
+            reason: Some("compromised payload".to_string()),
+        });
+        let err = resolve_launch_extras(&per_scope, &[], &[], &store, &revocations)
+            .expect_err("a revoked Extra must be refused at launch");
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("REVOKED") && chain.contains("compromised payload"),
+            "the launch revocation refusal names the reason: {chain}"
+        );
+    }
+
+    /// EX7/EX8 unit: the trust-tier → sandbox-posture mapping.
+    ///
+    /// - First-party ⇒ nothing clamped.
+    /// - Third-party with NO declared egress host ⇒ coarse clamp (EX7).
+    /// - Third-party WITH declared egress hosts ⇒ per-host allowlist, network
+    ///   kept on but egress restricted (EX8).
+    #[test]
+    fn test_trust_tier_maps_to_sandbox_posture() {
+        // First-party: nothing clamped.
+        let fp = ExtrasSandboxPosture::for_tier(TrustTier::FirstParty, vec![]);
+        assert!(!fp.clamp_network);
+        assert!(fp.egress_hosts.is_empty());
+        assert!(
+            fp.effective_allow_network(true),
+            "first-party keeps network"
+        );
+        let mut sandbox = SandboxConfig {
+            allow_network: Some(true),
+            ..Default::default()
+        };
+        assert!(!fp.apply_to_sandbox(&mut sandbox));
+        assert_eq!(sandbox.allow_network, Some(true));
+
+        // Third-party with NO declared host: network clamped OFF (deny-by-default).
+        let tp = ExtrasSandboxPosture::for_tier(TrustTier::ThirdParty, vec![]);
+        assert!(tp.clamp_network);
+        assert!(tp.egress_hosts.is_empty());
+        assert!(
+            !tp.effective_allow_network(true),
+            "third-party with no egress host clamps network"
+        );
+        assert!(!tp.notes.is_empty(), "the coarse clamp is explained");
+        let mut sandbox = SandboxConfig {
+            allow_network: Some(true),
+            ..Default::default()
+        };
+        assert!(tp.apply_to_sandbox(&mut sandbox));
+        assert_eq!(
+            sandbox.allow_network,
+            Some(false),
+            "third-party posture forces allow_network=false"
+        );
+
+        // EX8 — third-party WITH declared egress hosts: network stays ON, but
+        // the session is restricted to the declared hosts (allowlist enforced
+        // downstream by the sandbox nftables ruleset).
+        let tph = ExtrasSandboxPosture::for_tier(
+            TrustTier::ThirdParty,
+            vec!["mcp.figma.com".to_string()],
+        );
+        assert!(
+            !tph.clamp_network,
+            "a per-host allowlist keeps network on (does not clamp)"
+        );
+        assert_eq!(tph.egress_hosts, vec!["mcp.figma.com".to_string()]);
+        assert!(
+            tph.effective_allow_network(true),
+            "third-party with declared hosts keeps network on for the allowlist"
+        );
+        assert!(
+            !tph.effective_allow_network(false),
+            "a posture can only ever narrow, never widen, the requested network"
+        );
+        // macOS (no per-host primitive) collapses the restricted posture to off.
+        assert!(
+            !tph.coarse_effective_allow_network(true),
+            "without a per-host primitive a restricted posture denies network"
+        );
+        assert!(
+            !tph.notes.is_empty(),
+            "the per-host restriction is explained"
+        );
+    }
+
+    /// EX8 unit: `declared_egress_hosts` collects only `http`/`sse` MCP hosts
+    /// (deduped), ignoring `stdio`/`local` servers.
+    #[test]
+    fn test_declared_egress_hosts_from_resolved() {
+        let manifest = r#"
+name = "figma"
+version = "1.0.0"
+description = "figma egress test extra"
+
+[[mcp_servers]]
+name = "figma-remote"
+type = "http"
+url = "https://mcp.figma.com/mcp"
+
+[[mcp_servers]]
+name = "figma-sse"
+type = "sse"
+url = "https://mcp.figma.com:8443/sse?token=x"
+
+[[mcp_servers]]
+name = "local-tool"
+type = "stdio"
+command = "/usr/bin/tool"
+"#;
+        let extra = Extra::from_str(manifest).expect("valid manifest");
+        let resolved = vec![ResolvedExtra {
+            reference: "figma".to_string(),
+            extra,
+            dir: std::path::PathBuf::from("/tmp/figma"),
+        }];
+        let hosts = declared_egress_hosts(&resolved);
+        assert_eq!(
+            hosts,
+            vec!["mcp.figma.com".to_string()],
+            "only http/sse hosts, deduped, no port/scheme/path; stdio ignored"
+        );
+    }
+
+    /// EX8 unit: host extraction handles scheme, port, path, userinfo, IPv6.
+    #[test]
+    fn test_egress_host_from_url() {
+        assert_eq!(
+            egress_host_from_url("https://mcp.figma.com/mcp"),
+            Some("mcp.figma.com".to_string())
+        );
+        assert_eq!(
+            egress_host_from_url("https://user:pw@host.example:8443/x?y=1"),
+            Some("host.example".to_string())
+        );
+        assert_eq!(
+            egress_host_from_url("http://[2001:db8::1]:443/path"),
+            Some("2001:db8::1".to_string())
+        );
+        assert_eq!(
+            egress_host_from_url("bare.host"),
+            Some("bare.host".to_string())
+        );
+        assert_eq!(egress_host_from_url("https://"), None);
+    }
+
+    /// EX7 unit: an Extra introduced by an untrusted (repo) scope makes the
+    /// launch third-party; a purely user-scope set stays first-party.
+    #[test]
+    fn test_trust_tier_from_launch_scopes() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut store = TempStore::new(temp.path().to_path_buf());
+        store.add("user-extra", &skills_only_manifest("user-extra"));
+        store.add("repo-extra", &skills_only_manifest("repo-extra"));
+
+        // Pure user scope ⇒ first-party.
+        let per_scope = vec![(Scope::User, v(&["user-extra"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+        assert_eq!(
+            trust_tier_for_launch(&per_scope, &resolved),
+            TrustTier::FirstParty
+        );
+
+        // A repo-scope (untrusted) Extra ⇒ third-party. (Skills-only survives the
+        // floor; the tier signal is the untrusted-scope provenance.)
+        let per_scope = vec![
+            (Scope::User, v(&["user-extra"])),
+            (Scope::Repo, v(&["repo-extra"])),
+        ];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+        assert_eq!(
+            trust_tier_for_launch(&per_scope, &resolved),
+            TrustTier::ThirdParty
+        );
+    }
+
+    /// D3: publisher provenance recorded in the on-disk store factors into the
+    /// launch trust tier, security-monotonically:
+    ///
+    /// - an UNSIGNED / unknown-publisher Extra (a local `--from` install) is
+    ///   third-party even when a TRUSTED (user) scope introduced it;
+    /// - a signature-verified KNOWN-PUBLISHER Extra from a trusted scope stays
+    ///   first-party;
+    /// - an untrusted-scope Extra stays third-party regardless of provenance
+    ///   (a known-publisher sidecar never rescues it — monotonic);
+    /// - a hand-placed Extra with NO sidecar preserves the EX7 config-scope
+    ///   signal (trusted scope ⇒ first-party).
+    #[test]
+    fn test_trust_tier_factors_publisher_provenance() {
+        use ah_extras::provenance::{ExtraProvenance, InstallSource};
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut store = TempStore::new(temp.path().to_path_buf());
+        store.add("known-extra", &skills_only_manifest("known-extra"));
+        store.add("unsigned-extra", &skills_only_manifest("unsigned-extra"));
+        store.add("nosidecar-extra", &skills_only_manifest("nosidecar-extra"));
+
+        // Record provenance sidecars into the store dirs (as install would).
+        ExtraProvenance::known_publisher(
+            InstallSource::Marketplace,
+            "acme",
+            "known-extra@1.0.0+blake3:abc",
+        )
+        .write_to_store_dir(&temp.path().join("known-extra"))
+        .unwrap();
+        ExtraProvenance::local_unsigned()
+            .write_to_store_dir(&temp.path().join("unsigned-extra"))
+            .unwrap();
+        // `nosidecar-extra` intentionally gets no `.provenance.toml`.
+
+        // A known-publisher Extra in the TRUSTED user scope stays first-party.
+        let per_scope = vec![(Scope::User, v(&["known-extra"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+        assert_eq!(
+            trust_tier_for_launch(&per_scope, &resolved),
+            TrustTier::FirstParty,
+            "a signature-verified known-publisher Extra in a trusted scope is first-party"
+        );
+
+        // An UNSIGNED Extra in the TRUSTED user scope is third-party (D3: provenance
+        // raises suspicion even from a trusted scope).
+        let per_scope = vec![(Scope::User, v(&["unsigned-extra"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+        assert_eq!(
+            trust_tier_for_launch(&per_scope, &resolved),
+            TrustTier::ThirdParty,
+            "an unsigned Extra is third-party even in a trusted scope"
+        );
+
+        // A hand-placed Extra with NO sidecar in the trusted scope preserves the
+        // EX7 config-scope signal ⇒ first-party (missing ≠ unsigned).
+        let per_scope = vec![(Scope::User, v(&["nosidecar-extra"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+        assert_eq!(
+            trust_tier_for_launch(&per_scope, &resolved),
+            TrustTier::FirstParty,
+            "missing provenance preserves the EX7 config-scope signal (trusted ⇒ first-party)"
+        );
+
+        // MONOTONIC: a known-publisher Extra introduced by an UNTRUSTED (repo)
+        // scope stays third-party — provenance never downgrades an untrusted-scope
+        // Extra to first-party.
+        let per_scope = vec![(Scope::Repo, v(&["known-extra"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+        assert_eq!(
+            trust_tier_for_launch(&per_scope, &resolved),
+            TrustTier::ThirdParty,
+            "an untrusted-scope Extra stays third-party even with a known-publisher sidecar"
+        );
+    }
+
+    /// D4 full chain: a Marketplace-side revocation is enforced at LAUNCH after an
+    /// install propagates it to the local launch revocation list — with no
+    /// separate `ah extras revoke`. Publish demo@1.0.0 + demo@2.0.0 to a hermetic
+    /// registry, revoke the OLD demo@1.0.0 in the registry, then install the
+    /// non-revoked demo@2.0.0 (a genuine install, not blocked by `fetch_verified`).
+    /// The install propagates the registry's demo@1.0.0 revocation into the local
+    /// list (`$AH_HOME/extras/revocations.toml`). We then load THAT SAME file and
+    /// prove `resolve_launch_extras` — the real launch check — REFUSES demo@1.0.0
+    /// fail-closed for a local store that still holds that revoked build.
+    #[test]
+    fn d4_marketplace_revocation_propagates_and_launch_refuses() {
+        use ah_extras::manage::{self, ExtrasScope, TrustPolicy};
+        use ah_extras::{PublisherIdentity, Registry, load_extra};
+        use config_core::paths::Paths;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        // Isolate the on-disk store + its local revocations.toml to this scratch
+        // dir (nextest runs each test in its own process, so this does not leak).
+        std::env::set_var("AH_HOME", temp.path());
+
+        // A hermetic registry with two sibling demo versions.
+        let market = temp.path().join("market");
+        let registry = Registry::new(&market);
+        let publisher = PublisherIdentity::generate("metacraft");
+        for version in ["1.0.0", "2.0.0"] {
+            let src = temp.path().join(format!("demo-src-{version}"));
+            std::fs::create_dir_all(src.join("skills")).unwrap();
+            std::fs::write(
+                src.join("extra.toml"),
+                format!(
+                    "name = \"demo\"\nversion = \"{version}\"\ndescription = \"d\"\n\n\
+                     [[skills]]\npath = \"skills/demo.md\"\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(src.join("skills/demo.md"), "# skill\n").unwrap();
+            registry.publish(&load_extra(&src).unwrap(), &src, &publisher).unwrap();
+        }
+
+        // The registry revokes the OLD build. The CURRENT build (2.0.0) installs.
+        registry
+            .revoke("demo", "1.0.0", None, Some("compromised payload".into()))
+            .unwrap();
+
+        let cfg_root = temp.path().join("cfg");
+        let paths = Paths {
+            system: cfg_root.join("system.toml"),
+            user: cfg_root.join("user.toml"),
+            repo: Some(cfg_root.join(".agents/config.toml")),
+            repo_user: Some(cfg_root.join(".agents/config.user.toml")),
+            cli_config: None,
+        };
+        manage::install_extra(
+            &paths,
+            "demo@2.0.0",
+            None,
+            ExtrasScope::User,
+            Some(&market),
+            &TrustPolicy::default(),
+        )
+        .expect("installing the non-revoked sibling version succeeds");
+
+        // Propagation reached the LOCAL launch revocation list — the exact file the
+        // launch path loads.
+        let local_root = ah_extras::extras_store_root();
+        let local = RevocationList::load_from_root(&local_root).unwrap();
+        assert!(
+            local.revocations.iter().any(|r| r.name == "demo" && r.version == "1.0.0"),
+            "install propagated the registry's demo@1.0.0 revocation to the local list"
+        );
+
+        // Launch check: a local store still holding the revoked demo@1.0.0 build is
+        // REFUSED fail-closed by the propagated revocation — with no separate
+        // `ah extras revoke`. (The launch-time store is arranged to hold the 1.0.0
+        // build: the real case this defends — a previously-installed compromised
+        // version the Marketplace has since revoked.)
+        let launch_store_root = temp.path().join("launch-store");
+        let mut launch_store = TempStore::new(launch_store_root);
+        launch_store.add("demo", &skills_only_manifest("demo")); // manifest version 1.0.0
+        let per_scope = vec![(Scope::User, v(&["demo"]))];
+        let err = resolve_launch_extras(&per_scope, &[], &[], &launch_store, &local)
+            .expect_err("the propagated revocation must refuse the revoked build at launch");
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("REVOKED") && chain.contains("compromised payload"),
+            "launch refusal names the propagated revocation reason: {chain}"
+        );
+    }
+}

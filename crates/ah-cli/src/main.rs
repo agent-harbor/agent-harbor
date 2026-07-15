@@ -184,7 +184,7 @@ async fn main() -> Result<()> {
     // `--log-level` still wins (see `init_with_default_level`).
     let default_level = match cli.command {
         Some(Commands::Ask(ref args)) if !args.verbose => CliLogLevel::Warn,
-        Some(Commands::Research(ref args)) if !args.verbose => CliLogLevel::Warn,
+        Some(Commands::Research(ref args)) if !args.verbose() => CliLogLevel::Warn,
         // `ah threads` prints thread lists / conversation content to stdout; keep
         // the browser-automation logs quiet so that output stays clean.
         Some(Commands::Threads(_)) => CliLogLevel::Warn,
@@ -346,6 +346,15 @@ async fn main() -> Result<()> {
                         unsafe { std::env::set_var("AH_SUDO_CONFIG_JSON", json) };
                     }
                 }
+                // Same for the `[network]` egress-broker section (EG0). The
+                // config is already clamped by the monotonic policy floor at load
+                // time, so the launch path may honor it directly.
+                if let Some(net_cfg) = config_result.config.network_access() {
+                    if let Ok(json) = serde_json::to_string(net_cfg) {
+                        // SAFETY: single-threaded at dispatch time.
+                        unsafe { std::env::set_var("AH_NET_CONFIG_JSON", json) };
+                    }
+                }
                 args.run().await
             }
             AgentCommands::Models(ref args) => {
@@ -390,6 +399,20 @@ async fn main() -> Result<()> {
             AgentCommands::RequestSudo(args) => {
                 // The grant/deny outcome is carried by the process exit code
                 // (0 = granted, non-zero = denied/error), per the spec.
+                let status = args.clone().run();
+                if status == 0 {
+                    return Ok(());
+                }
+                let code = if (0..=255).contains(&status) {
+                    status
+                } else {
+                    1
+                };
+                std::process::exit(code);
+            }
+            AgentCommands::RequestDomain(args) => {
+                // Grant/deny outcome carried by the exit code (0 = granted), per
+                // the egress-broker spec.
                 let status = args.clone().run();
                 if status == 0 {
                     return Ok(());
@@ -447,6 +470,7 @@ async fn main() -> Result<()> {
         Some(Commands::Login(args)) => args.run(&config_result).await,
         Some(Commands::Logout(args)) => args.run(&config_result).await,
         Some(Commands::Credentials(args)) => args.run(&config_result).await,
+        Some(Commands::Extras(args)) => args.run(&config_result).await,
         Some(Commands::BrowserProfiles(args)) => args.run().await,
         Some(Commands::Browser(args)) => args.run(cli.json).await,
         Some(Commands::Daemon(args)) => args.run(cli.json).await,

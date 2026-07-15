@@ -274,3 +274,83 @@ fn assert_no_legacy_host_pin_field(value: &Value) {
         "value exposes legacy workspace host pin field: {serialized}"
     );
 }
+
+/// EX5: the Extras management contract types are registered in the OpenAPI
+/// components and round-trip through serde with their documented camelCase shape.
+#[test]
+fn test_extras_management_contract_types() {
+    use ah_rest_api_contract::{
+        AddExtraRequest, ExtraInfo, ExtrasListResponse, ExtrasMutationResponse,
+    };
+
+    // The new management schemas are registered so the CLI/GUI clients can be
+    // generated against them.
+    let generated = serde_json::to_value(ah_rest_api_contract::openapi_schema())
+        .expect("serialize generated OpenAPI schema");
+    let schemas = generated
+        .pointer("/components/schemas")
+        .and_then(Value::as_object)
+        .expect("components.schemas present");
+    for schema in [
+        "ExtraInfo",
+        "ExtraMcpServerInfo",
+        "ExtraCredentialInfo",
+        "ExtrasListResponse",
+        "AddExtraRequest",
+        "ExtrasMutationResponse",
+    ] {
+        assert!(
+            schemas.contains_key(schema),
+            "OpenAPI components must register the EX5 Extras schema {schema}"
+        );
+    }
+
+    // `AddExtraRequest` round-trips with camelCase fields and omits absent
+    // optionals.
+    let add: AddExtraRequest =
+        serde_json::from_value(json!({"name": "figma@1.0.0", "scope": "repo"}))
+            .expect("deserialize AddExtraRequest");
+    assert_eq!(add.name, "figma@1.0.0");
+    assert_eq!(add.scope.as_deref(), Some("repo"));
+    assert!(add.from.is_none());
+    assert_eq!(
+        serde_json::to_value(&add).unwrap(),
+        json!({"name": "figma@1.0.0", "scope": "repo"}),
+        "absent `from` is skipped"
+    );
+
+    // `ExtrasMutationResponse.floorWarning` is camelCase and skipped when absent.
+    let mutation = ExtrasMutationResponse {
+        scope: "user".into(),
+        reference: "figma".into(),
+        default: vec!["figma".into()],
+        floor_warning: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&mutation).unwrap(),
+        json!({"scope": "user", "reference": "figma", "default": ["figma"]})
+    );
+
+    // `ExtraInfo` and `ExtrasListResponse` round-trip.
+    let info = ExtraInfo {
+        name: "figma".into(),
+        version: "1.0.0".into(),
+        description: "figma extra".into(),
+        privileged: true,
+        content_address: "abc123".into(),
+        skills: vec!["SKILL.md".into()],
+        ..Default::default()
+    };
+    let info_rt: ExtraInfo =
+        serde_json::from_value(serde_json::to_value(&info).unwrap()).expect("round-trip ExtraInfo");
+    assert_eq!(info_rt, info);
+
+    let list = ExtrasListResponse {
+        default: vec!["figma".into()],
+        installed: vec!["figma".into(), "spec-review".into()],
+        clamped: vec![],
+    };
+    let list_rt: ExtrasListResponse = serde_json::from_value(serde_json::to_value(&list).unwrap())
+        .expect("round-trip ExtrasListResponse");
+    assert_eq!(list_rt, list);
+}

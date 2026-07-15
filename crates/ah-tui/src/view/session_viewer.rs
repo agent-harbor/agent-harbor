@@ -183,7 +183,7 @@ pub fn render_session_viewer(
             render_search_overlay(frame, search, theme);
         }
 
-        render_status_bar(frame, status_area, view_model, theme);
+        render_status_bar(frame, status_area, view_model, hit_registry, theme);
     } else {
         // Bottom positioning: task entry at bottom (legacy behavior or replay mode)
         let overlay_height = if view_model.task_entry_visible {
@@ -228,7 +228,7 @@ pub fn render_session_viewer(
             render_search_overlay(frame, search, theme);
         }
 
-        render_status_bar(frame, status_area, view_model, theme);
+        render_status_bar(frame, status_area, view_model, hit_registry, theme);
     }
 
     // The recorded-changes management modal renders on top of everything.
@@ -247,16 +247,8 @@ fn render_changes_modal(
 ) {
     let width = area.width.saturating_sub(8).clamp(20, 84);
     let height = (modal.rows.len() as u16 + 6).min(area.height.saturating_sub(2)).max(6);
-    let x = area.x + (area.width.saturating_sub(width)) / 2;
-    let y = area.y + (area.height.saturating_sub(height)) / 2;
-    let modal_area = Rect {
-        x,
-        y,
-        width,
-        height,
-    };
-
-    frame.render_widget(Clear, modal_area);
+    // Positioning shared with every other centered modal (M3 consolidation).
+    let modal_area = ah_mux_ah::overlay::centered_overlay_rect(area, width, height);
 
     let total_mb = modal.total_bytes() / (1024 * 1024);
     let reclaimable_mb = modal.total_reclaimable_bytes() / (1024 * 1024);
@@ -264,13 +256,16 @@ fn render_changes_modal(
     let title = format!(
         " Snapshots — {snap_count} snaps · {total_mb} MB   reclaimable: {reclaimable_mb} MB "
     );
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.border))
-        .title(title)
-        .style(Style::default().bg(theme.bg));
-    let inner = block.inner(modal_area);
-    frame.render_widget(block, modal_area);
+    // Draw the modal box (Clear + bordered titled block) through the shared
+    // overlay-box primitive so the overlay mechanics live once (M3); the
+    // snapshot rows are drawn into the returned inner rect as before.
+    let box_spec = ah_mux_ah::overlay::OverlayBoxSpec {
+        border_style: Some(Style::default().fg(theme.border)),
+        background: Style::default().bg(theme.bg),
+        title: Some(Line::from(title)),
+        ..ah_mux_ah::overlay::OverlayBoxSpec::new(modal_area)
+    };
+    let inner = ah_mux_ah::overlay::render_overlay_box(&box_spec, frame.buffer_mut());
 
     let mut lines: Vec<Line> = Vec::new();
     for (idx, row) in modal.rows.iter().enumerate() {
@@ -476,7 +471,7 @@ fn render_terminal_content(
     frame: &mut Frame<'_>,
     area: Rect,
     view_model: &mut SessionViewerViewModel,
-    _hit_registry: &mut HitTestRegistry<SessionViewerMouseAction>,
+    hit_registry: &mut HitTestRegistry<SessionViewerMouseAction>,
     theme: &Theme,
 ) {
     let recorded_cols = view_model.display_cols();
@@ -633,6 +628,86 @@ fn render_terminal_content(
         selected_snapshot_line,
         theme,
     );
+
+    // M5 click-to-open: record the terminal geometry so a mouse cell can be
+    // mapped back to an absolute vt100 line/column, then draw the clickable
+    // file-path overlay (hover underline) and register hit zones. Gated on
+    // `click_to_open_enabled`, so when the feature is off this pass is a no-op
+    // and renders byte-identically to before.
+    let scroll_top = if !display_structure.before_task_entry.is_empty() {
+        display_structure.before_task_entry.first_line.as_usize()
+    } else {
+        display_structure.after_task_entry.first_line.as_usize()
+    };
+    view_model.last_terminal_area = terminal_area;
+    view_model.last_scroll_top = scroll_top;
+    if view_model.click_to_open_enabled && !view_model.link_spans.is_empty() {
+        register_link_overlay(
+            frame,
+            terminal_area,
+            scroll_top,
+            view_model,
+            hit_registry,
+            theme,
+        );
+    }
+}
+
+/// Draw the click-to-open file-path overlay (M5) and register hit zones.
+///
+/// For each terminal `LinkSpan` on a currently-visible line, this underlines the
+/// path token (brightening the hovered one) and registers a
+/// [`SessionViewerMouseAction::OpenFileLink`] hit zone (a screen-cell `Rect`
+/// carrying the span index) in the [`HitTestRegistry`]. A click is resolved by
+/// the registry's rect hit-test to the `OpenFileLink(idx)` action; the span's
+/// geometry here is derived the same way the shared `hit_test_terminal` maps a
+/// (line, col) to a span, so the two agree.
+fn register_link_overlay(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    scroll_top: usize,
+    view_model: &SessionViewerViewModel,
+    hit_registry: &mut HitTestRegistry<SessionViewerMouseAction>,
+    theme: &Theme,
+) {
+    use ratatui::style::Modifier;
+    let top = scroll_top as u32;
+    let bottom = top + area.height as u32;
+    let max_x = area.x.saturating_add(area.width);
+    let hover = view_model.hover_cell;
+    for (idx, span) in view_model.link_spans.iter().enumerate() {
+        if span.kind != ah_rest_api_contract::link_map::SPAN_TERMINAL {
+            continue;
+        }
+        if span.line < top || span.line >= bottom {
+            continue;
+        }
+        let row = area.y + (span.line - top) as u16;
+        let x = area.x.saturating_add(span.start as u16).min(max_x);
+        let x_end = area.x.saturating_add(span.end as u16).min(max_x);
+        if x_end <= x {
+            continue;
+        }
+        let rect = Rect {
+            x,
+            y: row,
+            width: x_end - x,
+            height: 1,
+        };
+        hit_registry.register(rect, SessionViewerMouseAction::OpenFileLink(idx));
+
+        let hovered = hover.map(|(hc, hr)| hr == row && hc >= x && hc < x_end).unwrap_or(false);
+        let buf = frame.buffer_mut();
+        for cx in x..x_end {
+            if let Some(cell) = buf.cell_mut((cx, row)) {
+                let mut style = cell.style().add_modifier(Modifier::UNDERLINED);
+                if hovered {
+                    style = style.fg(theme.accent).add_modifier(Modifier::BOLD);
+                }
+                cell.set_style(style);
+            }
+        }
+    }
 }
 
 /// Render gutter content for a terminal line with optional snapshot suppression
@@ -799,6 +874,7 @@ fn render_status_bar(
     frame: &mut Frame<'_>,
     area: Rect,
     view_model: &SessionViewerViewModel,
+    hit_registry: &mut HitTestRegistry<SessionViewerMouseAction>,
     theme: &Theme,
 ) {
     let mut footer_area = area;
@@ -809,6 +885,26 @@ fn render_status_bar(
             .split(area);
         footer_area = horizontal_chunks[1];
     }
+
+    // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a clickable
+    // "⇄ Activity (F4)" segment docked at the far-right edge of the status bar.
+    // Clicking it (or pressing F4) flips to the Agent Activity UI without tearing
+    // down the session. Reserve its width up-front so the health/scroll
+    // indicators never overlap it, then draw + register the hit zone below.
+    let switch_label = crate::switchable::SWITCH_LABEL_TO_ACTIVITY;
+    let switch_width = switch_label.chars().count() as u16;
+    let switch_rect = if view_model.show_switch_affordance && footer_area.width > switch_width + 1 {
+        let rect = Rect {
+            x: footer_area.x + footer_area.width - switch_width,
+            y: footer_area.y,
+            width: switch_width,
+            height: 1,
+        };
+        footer_area.width -= switch_width;
+        Some(rect)
+    } else {
+        None
+    };
 
     // Health indicators replace the former raw "Scroll / Snapshots" counters
     // (see specs/Public/ah-agent-record.md §Status Bar Indicators). They are
@@ -887,4 +983,15 @@ fn render_status_bar(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.bg)),
         footer_area,
     );
+
+    if let Some(rect) = switch_rect {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                switch_label,
+                Style::default().fg(theme.accent).bg(theme.bg),
+            ))),
+            rect,
+        );
+        hit_registry.register(rect, SessionViewerMouseAction::SwitchUi);
+    }
 }

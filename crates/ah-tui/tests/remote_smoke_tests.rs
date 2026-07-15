@@ -340,6 +340,7 @@ fn sample_task_request() -> CreateTaskRequest {
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None,
+        extras: None,
         manager: None,
         labels: HashMap::from([("origin".into(), "remote-smoke-test".into())]),
         webhooks: Vec::new(),

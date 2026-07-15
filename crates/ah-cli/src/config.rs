@@ -10,6 +10,8 @@
 use ah_config_types::ask::AskConfig;
 use ah_config_types::branch::BranchConfig;
 use ah_config_types::bundles::BundlesConfig;
+use ah_config_types::extras::ExtrasConfig;
+use ah_config_types::network::NetworkAccessConfig;
 use ah_config_types::rendezvous::RendezvousConfig;
 use ah_config_types::repositories::RepositoriesConfig;
 use ah_config_types::research::ResearchConfig;
@@ -96,6 +98,15 @@ pub struct Config {
     /// See specs/Public/Sandboxing/Sudo-Broker.md
     pub sudo: Option<SudoConfig>,
 
+    /// Egress-broker configuration (`[network]`) — scoped, audited, human-approved
+    /// on-the-fly network-domain grants. Security-critical (monotonic policy
+    /// floor). See specs/Public/Sandboxing/Egress-Broker.md
+    ///
+    /// Bound to the `[network]` TOML table; the Rust field is `network_access`
+    /// because the flattened REST `network` field already owns the identifier.
+    #[serde(rename = "network", default, skip_serializing_if = "Option::is_none")]
+    pub network_access: Option<NetworkAccessConfig>,
+
     /// Research/ask-expert configuration.
     /// See `ah agent ask-expert --help` for usage details.
     pub research: Option<ResearchConfig>,
@@ -142,6 +153,20 @@ pub struct Config {
     /// `specs/Public/Configuration.md` §"[bundles.*] Sections" and
     /// `ah bundle --help` for usage details.
     pub bundles: Option<BundlesConfig>,
+
+    /// Default Extra set declarations (`[extras]` section).
+    ///
+    /// `[extras] default = [...]` lists the default Extras (as `name[@version]`
+    /// references) for the scope. Precedence-participating with **no default
+    /// here**; the effective set is composed after the layers merge and — because
+    /// Extra grants are security-critical — under the monotonic policy floor (a
+    /// lower-trust scope may remove/narrow freely but may only add privileged
+    /// Extras within the user/org floor). The repo-scope `.agents/config.toml`
+    /// default is inherited by every workspace including the repo. See
+    /// `specs/Public/Extras.md` §"Layering, Defaults & Per-Task Overrides" and
+    /// `specs/Public/Configuration.md` §"Security-critical keys and the monotonic
+    /// policy floor", and [`crate::extras_resolve`].
+    pub extras: Option<ExtrasConfig>,
 
     /// Branch/workspace lifecycle hooks (`[branch]` section).
     ///
@@ -416,6 +441,11 @@ impl Config {
         self.sudo.as_ref()
     }
 
+    /// Get egress-broker (network domain) configuration (`[network]` section).
+    pub fn network_access(&self) -> Option<&NetworkAccessConfig> {
+        self.network_access.as_ref()
+    }
+
     /// Get research/ask-expert configuration
     pub fn research(&self) -> Option<&ResearchConfig> {
         self.research.as_ref()
@@ -439,6 +469,23 @@ impl Config {
     /// Get named bundle declarations (`[bundles.*]` sections).
     pub fn bundles(&self) -> Option<&BundlesConfig> {
         self.bundles.as_ref()
+    }
+
+    /// Get the `[extras]` configuration section, if present.
+    pub fn extras(&self) -> Option<&ExtrasConfig> {
+        self.extras.as_ref()
+    }
+
+    /// The `[extras] default` set from the merged config, if any layer set it.
+    ///
+    /// This is the raw layered value (as `name[@version]` reference strings)
+    /// that feeds the monotonic-floor composition and the `--with`/`--without`
+    /// launch override in [`crate::extras_resolve`]. For per-scope visibility
+    /// (needed by the floor, since arrays merge wholesale) use
+    /// [`crate::extras_resolve::layered_default_contributions`] on the
+    /// provenance instead.
+    pub fn extras_default(&self) -> Option<Vec<String>> {
+        self.extras.as_ref().and_then(|e| e.default.clone())
     }
 
     /// Get branch/workspace lifecycle-hook configuration (`[branch]` section).
@@ -580,6 +627,7 @@ mod tests {
             sandbox: None,
             secret_shielding: None,
             sudo: None,
+            network_access: None,
             research: Some(ResearchConfig {
                 service: Some(ah_config_types::research::ResearchService::Claude),
                 browser_profile: Some("research-profile".to_string()),
@@ -601,6 +649,7 @@ mod tests {
             remote: None,
             manager: None,
             bundles: None,
+            extras: None,
             branch: None,
         };
 

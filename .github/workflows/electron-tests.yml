@@ -49,7 +49,10 @@ jobs:
           devshell: default
 
       - name: Install JS deps
-        run: yarn install
+        # Electron exercises the open/product shell and intentionally checks
+        # out no private platform workspace. Permit Yarn to drop that optional
+        # workspace entry on the ephemeral runner.
+        run: YARN_ENABLE_IMMUTABLE_INSTALLS=false yarn install
 
       - name: Run Electron unit tests (Xvfb)
         run: |
@@ -85,7 +88,7 @@ jobs:
           devshell: default
 
       - name: Install JS deps
-        run: yarn install
+        run: YARN_ENABLE_IMMUTABLE_INSTALLS=false yarn install
 
       - name: Build WebUI CSR bundle
         run: just webui-build-csr

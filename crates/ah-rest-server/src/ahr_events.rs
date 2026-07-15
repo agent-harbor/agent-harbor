@@ -19,9 +19,9 @@
 
 use ah_core::EventStoragePolicy;
 use ah_recorder::format::{
-    EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_FILE_MODIFICATION, EVENT_TAG_SESSION_INFO,
-    EVENT_TAG_SUB_AGENT_START, EVENT_TAG_TOOL_EXECUTION, EVENT_TAG_USER_MESSAGE, RecAgentEvent,
-    Record,
+    EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_FILE_MODIFICATION, EVENT_TAG_LINK_SPANS,
+    EVENT_TAG_SESSION_INFO, EVENT_TAG_SUB_AGENT_START, EVENT_TAG_TOOL_EXECUTION,
+    EVENT_TAG_USER_MESSAGE, RecAgentEvent, Record,
 };
 use ah_recorder::reader::AhrReader;
 use ah_recorder::writer::{AhrWriter, WriterConfig, now_ns};
@@ -247,6 +247,7 @@ fn session_event_kind_tag(event: &SessionEvent) -> u8 {
         | SessionEvent::AntiHaltingResumeConfirmed(_)
         | SessionEvent::SessionLeadershipMigrated(_)
         | SessionEvent::AgentQuestion(_) => EVENT_TAG_SESSION_INFO,
+        SessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
     }
 }
 

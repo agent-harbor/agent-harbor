@@ -526,15 +526,40 @@ The activity display consumes ACP protocol events and translates them to the uni
 
 The Agent Activity TUI is a full alternative to the standard SessionViewer UI (described in [`ah-agent-record.md`](ah-agent-record.md)). It covers all functionality of the SessionViewer while providing a specialized experience for ACP-based agents with structured data (thoughts, tools, files).
 
-Both interfaces integrate with the `ah agent record` command, which selects the appropriate UI to launch:
+**Runtime switching (not a start-up choice).** The Agent Activity TUI and the
+native-terminal SessionViewer are two views of the **same running session**, and
+the user flips between them at run time — via a keyboard shortcut
+(`keys:toggle-agent-activity-ui`) or by clicking the switch affordance in the
+footer — without restarting the session. Both views stay consistent while the
+other is hidden: the SessionViewer keeps ingesting PTY bytes into its vt100
+`TerminalState`, and the Agent Activity TUI keeps ingesting the structured
+`SessionEvent` stream. When the Agent Activity view is opened for a session that
+has already been running (or for a recorded `.ahr`), it **catches up from the
+recorded session events** — reconstructing the timeline from the AHR event stream
+(or the daemon's paginated events API, see
+[`Auto-Daemonization.md`](Auto-Daemonization.md)) and then following live —
+exactly the way the WebUI catches up with an existing session (see
+[`AHR-Event-Fusion.md`](AHR-Event-Fusion.md)).
 
-- **SessionViewer UI**: Used for standard terminal recording sessions or when `--output text` is requested.
-- **Agent Activity TUI**: Used for sessions based on ACP agents or when `--output normalized-text` is requested.
+`ah agent record` and the direct launchers choose only the **initial** active
+view:
+
+- **SessionViewer UI** is the initial view for `--agent-ui-style=native` (the
+  default) and for `--output text`.
+- **Agent Activity TUI** is the initial view for `--agent-ui-style=ah` and for
+  ACP-based agents; `--output normalized-text` selects the non-interactive
+  normalized stream, which has no runtime switch.
+
+The json-normalized / non-interactive output path is unaffected by the switch.
 
 ### Filesystem Integration
 
 - **Snapshot Creation**: Automatic snapshots on file edits (when enabled)
-- **Workspace Navigation**: Quick file opening from activity events
+- **Workspace Navigation**: Quick file opening from activity events. Clicking a
+  file path in an activity card opens the file per
+  [`Click-To-Open-File.md`](Click-To-Open-File.md) — in the configured `$EDITOR`
+  via the active multiplexer, or as an in-viewer split view when no multiplexer
+  is present.
 - **Diff Viewing**: Inline diff display for file changes
 - **Branch Operations**: Create branches from activity points
 

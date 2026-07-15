@@ -1219,6 +1219,7 @@ impl FsCore {
         // equivalent — does NOT follow symlinks.
         let meta = std::fs::symlink_metadata(&upper_path).ok()?;
 
+        #[cfg(not(target_os = "windows"))]
         let attrs = Self::attributes_from_host_metadata(&meta);
 
         #[cfg(target_os = "windows")]
@@ -11157,7 +11158,7 @@ impl FsCore {
             st_rdev: 0,
             st_size: metadata.len(),
             st_blksize: 4096,
-            st_blocks: (metadata.len() + 511) / 512,
+            st_blocks: metadata.len().div_ceil(512),
             st_atime: modified,
             st_atime_nsec: 0,
             st_mtime: modified,

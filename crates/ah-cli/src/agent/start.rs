@@ -59,6 +59,14 @@ use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantConte
 use ah_repo::VcsRepo;
 
 const CUSTOM_LLM_API_PLACEHOLDER_KEY: &str = "agent-harbor-custom-llm-api-key";
+/// Internal handoff used by orchestrators that isolate `AH_HOME` but still need
+/// account resolution to use a narrowly projected credential registry.
+///
+/// This is deliberately not a public CLI option: callers should normally use
+/// `AH_HOME`. Review execution uses it to expose exactly one selected account
+/// without making the recording daemon's private state directory share the
+/// caller's complete credential store.
+pub(crate) const CREDENTIALS_STORAGE_OVERRIDE_ENV: &str = "_AH_INTERNAL_CREDENTIALS_STORAGE_PATH";
 const RAW_CONNECT_REDIRECT_SHIM_ENV: &str = "AH_CMDTRACE_CONNECT_REDIRECT_SHIM";
 const RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV: &str = "AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT";
 const VM_SESSION_GUEST_CWD_ENV: &str = "AH_VM_SESSION_GUEST_CWD";
@@ -1175,6 +1183,18 @@ pub struct AgentStartArgs {
     #[arg(long)]
     pub use_desktop_skill: bool,
 
+    /// Add an Extra (by `name` or `name@version`) to the effective set for this
+    /// launch. Repeatable. Resolved AFTER the config layers merge, mirroring
+    /// `--auto-answer`: `effective = (layered [extras] default ∪ --with) \
+    /// --without`. See `specs/Public/Extras.md`.
+    #[arg(long = "with", value_name = "EXTRA")]
+    pub with_extras: Vec<String>,
+
+    /// Remove an Extra (by name, version-agnostic) from the effective set for
+    /// this launch. Repeatable. Removals always win. See `--with`.
+    #[arg(long = "without", value_name = "EXTRA")]
+    pub without_extras: Vec<String>,
+
     /// The ah-lib loader (set by the CLI dispatcher, not a CLI flag).
     #[arg(skip)]
     pub ah_lib: ah_lib_loader::AhLib,
@@ -1243,6 +1263,16 @@ pub struct AgentStartArgs {
     /// Env: `AH_SUDO_USE_DAEMON`
     #[arg(long = "no-sudo-daemon")]
     pub no_sudo_daemon: bool,
+
+    /// Permit the agent to request runtime access to a network domain via
+    /// `ah agent request-domain` (each request blocks until a human approves).
+    /// Supplying this ARMS the egress broker. Security-critical: participates in
+    /// the monotonic policy floor. See `specs/Public/Sandboxing/Egress-Broker.md`.
+    ///
+    /// CLI: `--allow-dynamic-domains` · Config: `network.allow-dynamic-domains` ·
+    /// Env: `AH_NET_ALLOW_DYNAMIC_DOMAINS`
+    #[arg(long = "allow-dynamic-domains")]
+    pub allow_dynamic_domains: bool,
 }
 
 /// AH-internal control-plane env vars that must not leak to agent-spawned
@@ -1419,6 +1449,7 @@ impl AgentStartArgs {
         mut cmd: tokio::process::Command,
         context: &'static str,
         agent_home_cleanup: Option<(AgentSoftware, PathBuf)>,
+        mut extras_teardown_guard: Option<crate::agent::extras_launch::ExtrasTeardownGuard>,
     ) -> anyhow::Result<()> {
         if let Some(log_path) = ah_logging::get_current_log_file_path() {
             cmd.env(ah_logging::AH_LOG_FILE_ENV, log_path);
@@ -1433,6 +1464,13 @@ impl AgentStartArgs {
         if let Some((agent, home_dir)) = agent_home_cleanup {
             Self::prune_agent_home_session_artifacts(agent, &home_dir).await;
         }
+        // The child has exited; this process is about to `process::exit`, which
+        // bypasses the Extras teardown guard's `Drop`. Run teardown explicitly
+        // now — mirroring the agent-home cleanup above — so the foreground
+        // spawn-wait-exit launch leaves no materialized Extra artifacts behind.
+        if let Some(guard) = extras_teardown_guard.as_mut() {
+            guard.teardown_now();
+        }
         std::process::exit(status.code().unwrap_or(1));
     }
 
@@ -1441,11 +1479,24 @@ impl AgentStartArgs {
         agent: &dyn AgentExecutor,
         agent_software: AgentSoftware,
         config: AgentLaunchConfig,
+        extras_teardown_guard: Option<crate::agent::extras_launch::ExtrasTeardownGuard>,
     ) -> anyhow::Result<()> {
         let agent_home_cleanup = self
             .agent_home_session_cleanup_target(agent_software, &config.home_dir)
             .map(|home_dir| (agent_software, home_dir));
         if !self.request_capture_should_wrap_agent() {
+            // Raw `exec` replaces the process image, so the materialized Extra
+            // artifacts must remain on disk for the agent to read them for the
+            // whole session; there is no post-child point at which to tear them
+            // down (this process becomes the agent). Teardown here is therefore
+            // impossible without breaking the running session — the artifacts
+            // live under the isolated home until it is reclaimed, matching the
+            // agent-home cleanup which likewise does not run on the raw-exec
+            // path. The spawn-wait-exit branch below DOES tear down explicitly.
+            // On a successful `exec` the guard's `Drop` is bypassed (the process
+            // is replaced), leaving the artifacts in place; only if `exec` errors
+            // does the guard fall out of scope and tear down (a failed launch
+            // should leave a clean tree).
             agent.exec(config).await?;
             unreachable!("exec() should replace the current process")
         }
@@ -1533,6 +1584,7 @@ impl AgentStartArgs {
                 prepared,
                 "agent command",
                 agent_home_cleanup,
+                extras_teardown_guard,
             )
             .await;
         };
@@ -1570,6 +1622,7 @@ impl AgentStartArgs {
             wrapper,
             "transparent request-capture wrapper",
             agent_home_cleanup,
+            extras_teardown_guard,
         )
         .await
     }
@@ -3051,6 +3104,56 @@ impl AgentStartArgs {
         // disarmed (the default) this is a no-op and the agent is unchanged.
         let _sudo_broker_guard = self.arm_sudo_broker(&mut config)?;
 
+        // Egress broker (EG0): when armed via `--allow-dynamic-domains` /
+        // `AH_NET_ALLOW_DYNAMIC_DOMAINS` / `[network] allow-dynamic-domains`,
+        // start a per-session domain broker, export `AH_NET_REQUEST_SOCKET` +
+        // `AH_NET_SESSION_ACTIVE`, and inject the "Network access:" prompt
+        // preamble so the agent knows how to request a domain. The returned guard
+        // tears the broker down on session end (drop). Disarmed (default) ⇒ no-op.
+        let _domain_broker_guard = self.arm_domain_broker(&mut config)?;
+
+        // Extras (EX4): resolve the effective Extra set from the layered config
+        // (`[extras] default`) plus the `--with`/`--without` launch flags,
+        // materialize the per-agent artifacts on the local executor, inject the
+        // required vault credentials into the child env, and arm teardown for
+        // session end. This is a strict no-op when no Extras are configured or
+        // requested, and it fails closed (bubbling through `run`) — before any
+        // vault open — on a withheld or unresolvable Extra, so a launch never
+        // partially injects. The returned guard removes materialized artifacts
+        // on drop (session end), mirroring the sudo-broker guard above.
+        //
+        // The spawn-and-wait paths (ACP / devcontainer / VM / local sandbox)
+        // `return` normally, so the guard's `Drop` runs teardown for them. The
+        // foreground exec/exit paths never unwind (`exec` replaces the image, or
+        // the process spawns-waits-and-`process::exit`s), bypassing `Drop`. Those
+        // spawn-wait-exit sites call `teardown_now()` explicitly after the child
+        // exits and before `process::exit` (see the desktop path below and
+        // `run_prepared_command_and_exit`), so a foreground launch also leaves a
+        // clean tree. Keep the guard mutable and in scope so those sites reach it.
+        let (mut extras_teardown_guard, extras_sandbox_posture) =
+            self.apply_launch_extras(agent_software, &mut config)?;
+
+        // EX7/EX8: the effective `allow_network` after the trust-tier posture.
+        // A third-party Extra set narrows network egress; this can only ever
+        // narrow, never widen, the requested `--allow-network`.
+        //
+        // Linux realizes the EX8b DNS-informed dynamic per-host allowlist
+        // (deny-by-default nftables `output` chain with dynamic timeout sets +
+        // an in-netns filtering DNS resolver in the session netns), so a
+        // third-party set with declared `http`/`sse` MCP hosts keeps network on
+        // but restricted to those hosts. `resolve_extras_egress` passes the HOST
+        // allowlist through (the in-netns resolver resolves them dynamically and
+        // tracks CDN rotation), rather than pre-resolving to static IPs.
+        // Platforms without a per-host egress primitive (macOS: SBPL
+        // `network-outbound` is IP-literal, no SNI) collapse any restricted
+        // posture to the coarse clamp instead of faking per-host enforcement.
+        #[cfg(target_os = "linux")]
+        let (extras_effective_allow_network, extras_egress_allowlist_hosts) =
+            self.resolve_extras_egress(&extras_sandbox_posture);
+        #[cfg(not(target_os = "linux"))]
+        let extras_effective_allow_network = extras_sandbox_posture
+            .coarse_effective_allow_network(self.allow_network.unwrap_or(false));
+
         // If --with-desktop is set, generate MCP config and inject env vars
         #[cfg(target_os = "linux")]
         if let Some(ref mut lifecycle) = _desktop_lifecycle {
@@ -3341,7 +3444,7 @@ impl AgentStartArgs {
 
                 let launcher_config = crate::sandbox::configure_macos_launcher(
                     full_cmd,
-                    self.allow_network.unwrap_or(false),
+                    extras_effective_allow_network,
                     Some(&config.working_dir),
                     None,
                     &self.mount_rw,
@@ -3416,7 +3519,7 @@ impl AgentStartArgs {
 
                 #[allow(deprecated)]
                 let mut sandbox = crate::sandbox::create_sandbox_from_args(
-                    self.allow_network.unwrap_or(false),
+                    extras_effective_allow_network,
                     self.allow_containers.unwrap_or(true),
                     allow_kvm,
                     self.seccomp.unwrap_or(false),
@@ -3475,7 +3578,7 @@ impl AgentStartArgs {
                     env_vars.push(("AH_SESSION_ID".to_string(), session_id.clone()));
                 }
 
-                let allow_network = self.allow_network.unwrap_or(false);
+                let allow_network = extras_effective_allow_network;
                 let process_config = ProcessConfig {
                     command: full_cmd,
                     working_dir: Some(config.working_dir.to_string_lossy().to_string()),
@@ -3487,6 +3590,20 @@ impl AgentStartArgs {
                     agentfs_interpose_runtime_dir: None,
                     allow_containers: false, // Container workloads not configured for agent start
                     init_files: vec![],
+                    // EX8 static-IP fallback: unused on the EX8b path (the
+                    // dynamic host allowlist below supersedes it). Kept empty so
+                    // the sandbox takes the DNS-informed dynamic path.
+                    egress_allowlist_ips: Vec::new(),
+                    // EX8b: deny-by-default DNS-informed dynamic per-host egress
+                    // allowlist. Empty unless a third-party Extra declared
+                    // reachable MCP hosts; when set, the sandbox installs the
+                    // dynamic-set nftables `output` chain + an in-netns filtering
+                    // DNS resolver that admits only these hosts' resolved IPs
+                    // (tracking CDN rotation on every re-resolution).
+                    egress_allowlist_hosts: extras_egress_allowlist_hosts.clone(),
+                    dns_upstream: None,
+                    dns_min_ttl_secs: None,
+                    resolver_control_fd: None,
                 };
 
                 sandbox = sandbox.with_process_config(process_config);
@@ -3678,6 +3795,13 @@ impl AgentStartArgs {
                     )
                     .await;
                 }
+                // The child has exited; `process::exit` bypasses the Extras
+                // teardown guard's `Drop`, so tear down explicitly now (mirroring
+                // the agent-home cleanup above) — a foreground desktop launch
+                // leaves no materialized Extra artifacts behind.
+                if let Some(guard) = extras_teardown_guard.as_mut() {
+                    guard.teardown_now();
+                }
                 std::process::exit(status.code().unwrap_or(1));
             }
 
@@ -3691,8 +3815,13 @@ impl AgentStartArgs {
                     std::env::set_var("AH_SESSION_ID", session_id);
                 }
             }
-            self.exec_agent_with_optional_request_capture(agent.as_ref(), agent_software, config)
-                .await?;
+            self.exec_agent_with_optional_request_capture(
+                agent.as_ref(),
+                agent_software,
+                config,
+                extras_teardown_guard.take(),
+            )
+            .await?;
             unreachable!("exec() should replace the current process")
         }
     }
@@ -4583,6 +4712,398 @@ impl AgentStartArgs {
         Ok(Some(armed))
     }
 
+    /// Resolve the effective egress-broker (network domain) settings from the
+    /// `--allow-dynamic-domains` flag, the `AH_NET_ALLOW_DYNAMIC_DOMAINS` env var,
+    /// and the `[network]` config section (this precedence, highest first).
+    fn resolve_domain_settings(&self) -> crate::agent::network::DomainSettings {
+        use crate::agent::network::{DomainFlags, DomainSettings};
+        let flags = DomainFlags {
+            allow_dynamic_domains: self.allow_dynamic_domains,
+        };
+        // The `[network]` section is read from AH_NET_CONFIG_JSON when present
+        // (set by the dispatcher from the layered config, already clamped by the
+        // monotonic policy floor), so arming honors config-file values; otherwise
+        // only flags + env apply.
+        let config = std::env::var("AH_NET_CONFIG_JSON").ok().and_then(|s| {
+            serde_json::from_str::<ah_config_types::network::NetworkAccessConfig>(&s).ok()
+        });
+        DomainSettings::resolve(config.as_ref(), &flags)
+    }
+
+    /// Arm the egress broker for this session if the resolved settings call for
+    /// it. On success exports `AH_NET_REQUEST_SOCKET` + `AH_NET_SESSION_ACTIVE`
+    /// and injects the "Network access:" prompt preamble, then returns the armed
+    /// broker guard (kept alive for the session). Returns `Ok(None)` when the
+    /// broker is not armed (no behavior change — the default).
+    fn arm_domain_broker(
+        &self,
+        config: &mut AgentLaunchConfig,
+    ) -> anyhow::Result<Option<crate::agent::network::ArmedDomainBroker>> {
+        use crate::agent::network::ArmedDomainBroker;
+
+        let settings = self.resolve_domain_settings();
+        let Some(armed) = ArmedDomainBroker::arm(settings)? else {
+            return Ok(None);
+        };
+
+        // Export the broker socket + session marker to the agent env (last-wins).
+        for (k, v) in armed.env_vars() {
+            config.env_vars.retain(|(ek, _)| ek != &k);
+            config.env_vars.push((k, v));
+        }
+
+        // Inject the network-access preamble into the agent's prompt.
+        if let Some(preamble) = armed.prompt_preamble() {
+            config.prompt = Some(match config.prompt.take() {
+                Some(existing) if !existing.is_empty() => format!("{preamble}\n{existing}"),
+                _ => preamble,
+            });
+        }
+
+        Ok(Some(armed))
+    }
+
+    /// Resolve, materialize, inject, and arm teardown for the effective Extra
+    /// Whether this launch targets a REMOTE executor (devcontainer / VM /
+    /// cloud) rather than the local host. Remote launches deliver + materialize
+    /// the effective Extra set inside the executor (see [`Self::run_vm_task`]),
+    /// not on the local host.
+    fn is_remote_executor_launch(&self) -> bool {
+        self.sandbox && matches!(self.sandbox_type.as_str(), "devcontainer" | "vm")
+    }
+
+    /// Resolve the effective Extra set for this launch from the layered
+    /// `[extras] default` config plus the `--with`/`--without` launch flags,
+    /// **failing closed** (before any vault access) on a withheld / missing /
+    /// unresolvable / revoked Extra. Returns the per-scope contributions (for the
+    /// trust-tier posture) and the resolved set, or `None` when no Extras are
+    /// configured/requested (a strict no-op).
+    ///
+    /// Shared by the LOCAL-executor materialization ([`Self::apply_launch_extras`])
+    /// and the REMOTE-executor delivery ([`Self::remote_extras_bundle_env`]) so the
+    /// two paths never diverge on the security-critical resolve.
+    #[allow(clippy::type_complexity)]
+    fn resolve_effective_extras(
+        &self,
+    ) -> anyhow::Result<
+        Option<(
+            Vec<(config_core::Scope, Vec<String>)>,
+            Vec<crate::agent::extras_launch::ResolvedExtra>,
+        )>,
+    > {
+        use crate::agent::extras_entitlement;
+        use crate::agent::extras_launch::{self, DirExtraStore};
+        use ah_extras::RevocationList;
+
+        // Layered `[extras] default` contributions from the resolved config
+        // provenance (per-scope, since arrays merge wholesale), feeding the
+        // monotonic floor. A config-load hiccup must not break a launch that
+        // uses no Extras, so treat a load error as "no Extras configured".
+        let repo_path = self.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
+        let config_result = match crate::config::load_config(repo_path.as_deref(), None, None) {
+            Ok(result) => result,
+            Err(error) => {
+                if self.with_extras.is_empty() {
+                    tracing::debug!(
+                        target: "ah::agent::extras",
+                        error = %error,
+                        "Config load failed while resolving Extras; no --with requested, continuing without Extras"
+                    );
+                    return Ok(None);
+                }
+                return Err(error).context("loading config to resolve launch Extras");
+            }
+        };
+        let per_scope =
+            crate::extras_resolve::layered_default_contributions(&config_result.provenance);
+
+        // No `[extras] default` at any scope and no `--with` ⇒ strict no-op.
+        if per_scope.is_empty() && self.with_extras.is_empty() {
+            return Ok(None);
+        }
+
+        let store_roots = self.extras_store_roots();
+        // The launch-time revocation list (`$AH_HOME/extras/revocations.toml`):
+        // a compromised/withdrawn version is refused before any vault access.
+        let revocations = store_roots
+            .first()
+            .map(|root| RevocationList::load_from_root(root))
+            .transpose()
+            .context("loading Extra revocation list")?
+            .unwrap_or_default();
+        let store = DirExtraStore::new(store_roots);
+        let resolved = extras_launch::resolve_launch_extras(
+            &per_scope,
+            &self.with_extras,
+            &self.without_extras,
+            &store,
+            &revocations,
+        )?;
+
+        if resolved.is_empty() {
+            return Ok(None);
+        }
+
+        // EX9: gate PAID Extras (those declaring a `[pricing]` sku) on platform
+        // entitlement — fail-closed BEFORE any materialization / credential
+        // injection (local) or remote bundling. This is the single production
+        // chokepoint feeding both executor paths, so an UNENTITLED paid Extra is
+        // refused for either. Free Extras (no sku) never consult the source.
+        // The production source is the platform entitlement endpoint client
+        // (`GET /api/v1/orgs/:org/entitlements/:sku`, PM1), built from `[network]
+        // service-base-url` + `AH_PLATFORM_ORG` / `AH_PLATFORM_TOKEN`; with no
+        // platform configured a paid Extra resolves fail-closed and is refused.
+        let entitlement_source = extras_entitlement::PlatformEntitlementSource::new(
+            config_result.config.network().service_base_url.clone(),
+            extras_entitlement::platform_token_from_env(),
+        );
+        let org = extras_entitlement::platform_org_from_env();
+        extras_launch::gate_paid_extras(&resolved, &entitlement_source, org.as_deref())?;
+
+        Ok(Some((per_scope, resolved)))
+    }
+
+    /// Build the base64 delivery bundle for a REMOTE-executor launch's effective
+    /// Extra set, or `None` when there is nothing to deliver. Reuses the SAME
+    /// resolve → translate → confine → materialize as the local seam
+    /// ([`Self::resolve_effective_extras`] +
+    /// [`crate::agent::extras_remote::build_remote_extras_bundle`]), targeted at
+    /// the remote HOME rather than the local host. **Fails closed** on a
+    /// withheld / revoked / unresolvable Extra or an EX7 confinement violation,
+    /// before the executor boots.
+    ///
+    /// Credentials are NOT in the bundle: the secret material rides the existing
+    /// cross-executor vault sync; only the non-secret skill / MCP payload is
+    /// delivered. The returned `(name, value)` is inserted into the launch's
+    /// `runtime_env`, riding `docker run --env` into the container where the
+    /// in-container hook materializes it into the agent HOME.
+    fn remote_extras_bundle_env(
+        &self,
+        agent_software: AgentSoftware,
+    ) -> anyhow::Result<Option<(String, String)>> {
+        use crate::agent::extras_remote;
+
+        let Some((_per_scope, resolved)) = self.resolve_effective_extras()? else {
+            return Ok(None);
+        };
+        let caps = agent_software.extra_translation_capability();
+        let bundle = match extras_remote::build_remote_extras_bundle(
+            &resolved,
+            agent_software,
+            caps.verified_version,
+        )? {
+            Some(bundle) => bundle,
+            None => return Ok(None),
+        };
+
+        let effective: Vec<String> = resolved.iter().map(|item| item.reference.clone()).collect();
+        tracing::info!(
+            target: "ah::agent::extras",
+            extras = ?effective,
+            agent = ?agent_software,
+            "Prepared Extra delivery bundle for the remote executor"
+        );
+
+        Ok(Some((
+            extras_remote::EXTRAS_BUNDLE_ENV.to_string(),
+            extras_remote::encode_bundle(&bundle),
+        )))
+    }
+
+    /// Resolve, translate, materialize, and inject the effective Extra
+    /// set at launch (EX4). Returns a teardown guard held for the session, or
+    /// `None` when no Extras are configured/requested (a strict no-op: no
+    /// materialization, no vault access).
+    ///
+    /// Fails closed (bubbling through `run`'s `anyhow::Result`) — before any
+    /// vault open — on an Extra the monotonic policy floor withholds, or a
+    /// requested Extra that is missing/unresolvable, so a launch never partially
+    /// injects. See `specs/Public/Extras.md` §"Per-Agent Translation" /
+    /// §"Credential Integration".
+    fn apply_launch_extras(
+        &self,
+        agent_software: AgentSoftware,
+        config: &mut AgentLaunchConfig,
+    ) -> anyhow::Result<(
+        Option<crate::agent::extras_launch::ExtrasTeardownGuard>,
+        crate::agent::extras_launch::ExtrasSandboxPosture,
+    )> {
+        use crate::agent::extras_launch::{
+            self, ExtrasProvenance, ExtrasSandboxPosture, ExtrasTeardownGuard,
+            trust_tier_for_launch,
+        };
+
+        let unrestricted = || (None, ExtrasSandboxPosture::unrestricted());
+
+        // Remote executors (devcontainer / VM / cloud) deliver + materialize the
+        // effective Extra set INSIDE the executor where the agent runs (see
+        // `run_vm_task` → `AH_EXTRAS_BUNDLE_BASE64` → the in-container
+        // materialize hook), reusing the SAME resolve/translate/materialize. Skip
+        // the LOCAL-executor materialization + credential injection here so a
+        // remote launch neither pollutes the host working copy nor opens the
+        // local vault; the effective-set credentials ride the cross-executor
+        // vault sync, and the delivery fail-closes in `run_vm_task`.
+        if self.is_remote_executor_launch() {
+            return Ok(unrestricted());
+        }
+
+        // Resolve the effective Extra set (fail-closed) from the layered
+        // `[extras] default` config + `--with`/`--without`. `None` ⇒ strict
+        // no-op (no Extras configured/requested).
+        let (per_scope, resolved) = match self.resolve_effective_extras()? {
+            Some(pair) => pair,
+            None => return Ok(unrestricted()),
+        };
+
+        // EX7/EX8: derive the sandbox egress posture from the effective set's
+        // trust tier. A third-party Extra (introduced by an untrusted workspace
+        // scope) that declares `http`/`sse` MCP servers restricts the session's
+        // egress to exactly those declared hosts (EX8 per-host allowlist,
+        // enforced by the sandbox nftables ruleset on Linux); a third-party set
+        // with no reachable MCP host keeps the coarse EX7 clamp (network off).
+        // Applied by the caller before sandbox setup.
+        let egress_hosts = extras_launch::declared_egress_hosts(&resolved);
+        let posture = ExtrasSandboxPosture::for_tier(
+            trust_tier_for_launch(&per_scope, &resolved),
+            egress_hosts,
+        );
+        for note in &posture.notes {
+            tracing::info!(target: "ah::agent::extras", "{note}");
+        }
+
+        let caps = agent_software.extra_translation_capability();
+        let version = caps.verified_version;
+        let root = config.working_dir.clone();
+
+        // Materialize the native artifacts, then inject credentials from the
+        // vault. If injection fails closed (missing/ambiguous secret, locked
+        // vault, …) the just-materialized artifacts are torn down before the
+        // error propagates, so a fail-closed launch never leaves stale
+        // skill/MCP files on disk.
+        let materialized = extras_launch::materialize_apply_and_inject(
+            &resolved,
+            agent_software,
+            version,
+            &root,
+            config,
+            |config| self.inject_launch_credentials(config, &resolved),
+        )?;
+
+        for diagnostic in &materialized.unsupported {
+            tracing::warn!(target: "ah::agent::extras", "{diagnostic}");
+        }
+
+        // Effective-set provenance for audit (names, versions, credential
+        // scopes; never secret material), written under the session's isolated
+        // home so it is torn down with the session.
+        let provenance = ExtrasProvenance::from_resolved(agent_software, version, &resolved);
+        let provenance_path = config.home_dir.join(".ah").join("extras").join("effective-set.json");
+        if let Err(error) = provenance.write_to(&provenance_path) {
+            tracing::warn!(
+                target: "ah::agent::extras",
+                error = %error,
+                "Failed to write Extras effective-set provenance"
+            );
+        }
+
+        let effective: Vec<String> = resolved.iter().map(|item| item.reference.clone()).collect();
+        tracing::info!(
+            target: "ah::agent::extras",
+            extras = ?effective,
+            agent = ?agent_software,
+            "Resolved effective Extra set for launch"
+        );
+
+        Ok((Some(ExtrasTeardownGuard::new(&materialized)), posture))
+    }
+
+    /// EX8b: compute the effective `allow_network` and the per-host egress
+    /// **host allowlist** for a Linux launch from the trust-tier posture.
+    ///
+    /// - No per-host allowlist ⇒ `(posture.effective_allow_network(requested), [])`
+    ///   (first-party unrestricted; a hostless third-party set keeps the coarse
+    ///   clamp inside the posture).
+    /// - A per-host allowlist ⇒ keep network on and pass the declared HOSTS
+    ///   through. Unlike EX8, the launch does **not** pre-resolve them to static
+    ///   IPs: the in-netns filtering DNS resolver resolves them dynamically at
+    ///   session time and tracks CDN rotation on every re-resolution. Deny-by-
+    ///   default still holds — a host that never resolves is simply never
+    ///   reachable (no launch-time clamp needed).
+    #[cfg(target_os = "linux")]
+    fn resolve_extras_egress(
+        &self,
+        posture: &crate::agent::extras_launch::ExtrasSandboxPosture,
+    ) -> (bool, Vec<String>) {
+        let requested = self.allow_network.unwrap_or(false);
+        let effective = posture.effective_allow_network(requested);
+        if !effective || posture.egress_hosts.is_empty() {
+            return (effective, Vec::new());
+        }
+        tracing::info!(
+            target: "ah::agent::extras",
+            hosts = ?posture.egress_hosts,
+            "EX8b: restricting session egress to the declared MCP host(s) via the \
+             in-netns filtering DNS resolver (dynamic allowlist, CDN-rotation aware)"
+        );
+        (true, posture.egress_hosts.clone())
+    }
+
+    /// Resolve every credential target the resolved Extras declare from the
+    /// vault: `env` placeholders folded into `config.env_vars`, `file` targets
+    /// written under the isolated home (0600), and `keychain` targets stored in
+    /// the OS/session keystore. A **no-op** (opening no vault) when the effective
+    /// set declared no credential of any kind — a skills-only set never touches
+    /// the vault. Fails closed on an un-enrolled/locked vault or a
+    /// missing/ambiguous secret; the caller ([`materialize_apply_and_inject`])
+    /// tears down the materialized artifacts on any such failure, and the
+    /// injector removes any secret it partially materialized.
+    fn inject_launch_credentials(
+        &self,
+        config: &mut AgentLaunchConfig,
+        resolved: &[crate::agent::extras_launch::ResolvedExtra],
+    ) -> anyhow::Result<crate::agent::extras_launch::CredentialInjection> {
+        // A credential of ANY target kind (env/file/keychain) requires the vault;
+        // a skills-only / MCP-only effective set declares none and stays a no-op.
+        let has_credentials =
+            resolved.iter().any(|item| !item.extra.manifest.credentials.is_empty());
+        if !has_credentials {
+            return Ok(crate::agent::extras_launch::CredentialInjection::default());
+        }
+
+        let credentials_config = self.load_credentials_config()?;
+        let vault_dir = credentials_config
+            .storage_dir()
+            .map_err(|e| anyhow::anyhow!("resolve credentials storage dir: {e}"))?;
+        let mut vault = ah_vault::Vault::open(&vault_dir);
+        if !vault.is_initialized() {
+            anyhow::bail!(
+                "refusing to launch: the effective Extra set requires vault credentials but no \
+                 vault is enrolled on this device (run `ah login` first)"
+            );
+        }
+        let passphrase = crate::credentials::commands::resolve_vault_passphrase(None)?;
+        vault.unlock(&passphrase)?;
+        let injection =
+            crate::agent::extras_launch::inject_credentials(resolved, config, &mut vault)?;
+        tracing::info!(
+            target: "ah::agent::extras",
+            env_injected = injection.env_injected,
+            secrets = injection.secrets.len(),
+            "Injected Extra credentials from the vault (env placeholders + file/keychain secrets)"
+        );
+        Ok(injection)
+    }
+
+    /// Directories searched for Extra source trees (`<root>/<name>/extra.toml`),
+    /// rooted at the AH home's `extras/` directory (honoring `AH_HOME`).
+    ///
+    /// Shares one definition with the `ah extras` CLI
+    /// ([`crate::extras::extras_store_roots`]) so the store contract does not
+    /// diverge between the launch path and the management commands.
+    fn extras_store_roots(&self) -> Vec<PathBuf> {
+        crate::extras::extras_store_roots()
+    }
+
     /// Build AgentLaunchConfig from command line arguments
     ///
     /// If resolved_credentials contains an Account, credentials are copied from
@@ -5047,8 +5568,22 @@ impl AgentStartArgs {
 
         // Try to load from config-core resolved config if available,
         // otherwise use default configuration
-        let config =
+        let mut config =
             ah_credentials::CredentialsConfig::default().with_base_config_dir(base_config_dir);
+
+        if let Some(storage_path) = std::env::var_os(CREDENTIALS_STORAGE_OVERRIDE_ENV) {
+            if storage_path.is_empty() {
+                anyhow::bail!("{CREDENTIALS_STORAGE_OVERRIDE_ENV} must not be empty");
+            }
+            let storage_path = PathBuf::from(storage_path);
+            if !storage_path.is_absolute() {
+                anyhow::bail!(
+                    "{CREDENTIALS_STORAGE_OVERRIDE_ENV} must be an absolute path, got {}",
+                    storage_path.display()
+                );
+            }
+            config.storage_path = Some(storage_path);
+        }
 
         Ok(config)
     }
@@ -5572,6 +6107,15 @@ impl AgentStartArgs {
         account: &ah_credentials::Account,
         current: &StoredAccountCredentialMaterial,
     ) -> anyhow::Result<Option<StoredAccountCredentialMaterial>> {
+        // A projected registry is intentionally complete for this launch even
+        // though it contains only one account. Consulting native host files at
+        // this point could silently replace the explicitly staged credential
+        // with unrelated ambient state, especially because the projected
+        // registry cannot reveal that the source registry had other accounts.
+        if std::env::var_os(CREDENTIALS_STORAGE_OVERRIDE_ENV).is_some() {
+            return Ok(None);
+        }
+
         let mut selected: Option<(PathBuf, serde_json::Value)> = None;
         let ah_home = if self.home_isolation.enabled() {
             Some(self.build_home_dir(account.agent)?)
@@ -7179,7 +7723,18 @@ impl AgentStartArgs {
                 _ => None,
             };
             let cwd_owned = args.cwd_for_vm_session_rest(image_workdir_owned.as_deref());
-            let runtime_env = args.vm_session_runtime_env(&config.working_dir);
+            let mut runtime_env = args.vm_session_runtime_env(&config.working_dir);
+            // EX4/D6: deliver the effective Extra set into the remote executor.
+            // The non-secret, per-agent-translated skill/MCP bundle rides in
+            // `AH_EXTRAS_BUNDLE_BASE64` (relayed as `docker run --env` via the
+            // launcher's `runtime_env` loop); the in-container agent-launch hook
+            // (`install_remote_extras_bundle`) materializes it into the agent
+            // HOME. Credentials ride the vault sync, not the bundle. Fail-closed
+            // (before the executor boots) on a withheld/revoked/unresolvable
+            // Extra or an EX7 confinement violation.
+            if let Some((key, value)) = args.remote_extras_bundle_env(agent_software)? {
+                runtime_env.insert(key, value);
+            }
             let (credential_files, credential_env) = match remote_credentials {
                 Some(remote_credentials) => remote_credentials,
                 None => Self::checked_remote_credentials_for_config(agent_software, config).await?,
@@ -12604,6 +13159,8 @@ trust_level = "trusted"
             with_desktop: None,
             allow_desktop_sharing: false,
             use_desktop_skill: false,
+            with_extras: Vec::new(),
+            without_extras: Vec::new(),
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: vec![],
             no_record: true,
@@ -12613,6 +13170,7 @@ trust_level = "trusted"
             allow_dynamic_sudo: false,
             sudo_run_as: None,
             no_sudo_daemon: false,
+            allow_dynamic_domains: false,
         };
 
         let result = args
@@ -12716,6 +13274,8 @@ trust_level = "trusted"
             with_desktop: None,
             allow_desktop_sharing: false,
             use_desktop_skill: false,
+            with_extras: Vec::new(),
+            without_extras: Vec::new(),
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: vec![],
             no_record: true,
@@ -12725,6 +13285,7 @@ trust_level = "trusted"
             allow_dynamic_sudo: false,
             sudo_run_as: None,
             no_sudo_daemon: false,
+            allow_dynamic_domains: false,
         };
 
         let result = args
@@ -14930,6 +15491,8 @@ trust_level = "trusted"
             with_desktop: None,
             allow_desktop_sharing: false,
             use_desktop_skill: false,
+            with_extras: Vec::new(),
+            without_extras: Vec::new(),
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: vec![],
             no_record: true,
@@ -14939,7 +15502,97 @@ trust_level = "trusted"
             allow_dynamic_sudo: false,
             sudo_run_as: None,
             no_sudo_daemon: false,
+            allow_dynamic_domains: false,
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(review_credential_env)]
+    async fn projected_credential_storage_resolves_across_private_ah_home() {
+        let log = create_test_log("projected-credential-storage-override");
+        let projection_root = tempfile::tempdir().expect("projection root");
+        let private_ah_home = tempfile::tempdir().expect("private AH_HOME");
+        let storage_path = projection_root.path().join("credentials");
+        let mut projected_config = ah_credentials::CredentialsConfig::default()
+            .with_base_config_dir(projection_root.path().to_path_buf());
+        projected_config.storage_path = Some(storage_path.clone());
+
+        let mut account =
+            ah_credentials::Account::new("review-selected".to_string(), AgentSoftware::Claude);
+        account.add_alias("review-selected-alias".to_string());
+        let mut registry = ah_credentials::types::AccountRegistry::new();
+        registry.add_account(account.clone());
+        ah_credentials::storage::save_registry(&projected_config, &registry)
+            .await
+            .expect("save projected registry");
+        ah_credentials::storage::write_credential_file(
+            &projected_config,
+            &account.name,
+            &account.agent,
+            account.encrypted,
+            br#"{"claudeAiOauth":{"accessToken":"projected-marker"}}"#,
+        )
+        .await
+        .expect("write projected credential");
+
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", private_ah_home.path());
+        let _storage_override =
+            EnvVarGuard::set_path(CREDENTIALS_STORAGE_OVERRIDE_ENV, &storage_path);
+        let mut args = vm_orch_test_args("local", "auto", "auto");
+        args.account = Some("review-selected-alias".to_string());
+        args.non_interactive = true;
+
+        let loaded_config = args.load_credentials_config().unwrap_or_else(|error| {
+            panic!(
+                "load projected config failed: {error:#}; test log: {} ({} bytes)",
+                log.display(),
+                fs::metadata(&log).map(|metadata| metadata.len()).unwrap_or(0)
+            )
+        });
+        assert_eq!(
+            loaded_config.storage_path.as_deref(),
+            Some(storage_path.as_path()),
+            "internal storage override must win over private AH_HOME; test log: {}",
+            log.display()
+        );
+
+        let resolved = args.resolve_credentials().await.unwrap_or_else(|error| {
+            panic!(
+                "resolve projected account failed: {error:#}; test log: {} ({} bytes)",
+                log.display(),
+                fs::metadata(&log).map(|metadata| metadata.len()).unwrap_or(0)
+            )
+        });
+        match resolved {
+            ResolvedCredentials::Account(resolved_account) => {
+                assert_eq!(resolved_account.name, account.name);
+                assert_eq!(resolved_account.aliases, account.aliases);
+            }
+            ResolvedCredentials::EnvironmentFallback => panic!(
+                "projected explicit account must not fall back to ambient credentials; test log: {}",
+                log.display()
+            ),
+        }
+
+        let current = StoredAccountCredentialMaterial {
+            credentials: serde_json::json!({"claudeAiOauth": {"accessToken": "projected-marker"}}),
+            origin: StoredAccountCredentialOrigin::Registry,
+            credential_path: ah_credentials::storage::credential_file_path(
+                &loaded_config,
+                &account.name,
+                &account.agent,
+                account.encrypted,
+            )
+            .expect("projected credential path"),
+        };
+        assert!(
+            args.read_external_host_credentials_if_fresher(&loaded_config, &account, &current,)
+                .await
+                .expect("projected store should suppress external refresh")
+                .is_none(),
+            "a staged account must remain authoritative over native host files; test log: {}",
+            log.display()
+        );
     }
 
     #[test]

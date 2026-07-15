@@ -10,6 +10,33 @@ use similar::{ChangeTag, TextDiff};
 use std::fs;
 use std::path::PathBuf;
 
+/// Which of the two co-captured UIs a golden belongs to
+/// (Session-Viewer-UI-Extensions M7 — dual-UI golden snapshot parity).
+///
+/// A single scenario moment produces two goldens rendered from the *same*
+/// shared session state: the native vt100 [`SessionViewer`] view and the
+/// structured Agent Activity view. Laying them out with a per-view filename
+/// suffix (`<step>.native.golden` / `<step>.activity.golden`) keeps the two
+/// captures of one moment side by side for parity review — is the richer
+/// Activity UI dropping information the native terminal shows?
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DualView {
+    /// The native vt100 SessionViewer (terminal state) view.
+    Native,
+    /// The structured Agent Activity timeline view.
+    Activity,
+}
+
+impl DualView {
+    /// The golden filename suffix for this view (`native` / `activity`).
+    pub fn suffix(self) -> &'static str {
+        match self {
+            DualView::Native => "native",
+            DualView::Activity => "activity",
+        }
+    }
+}
+
 /// Golden file management for golden file testing
 pub struct GoldenManager {
     base_dir: PathBuf,
@@ -30,6 +57,12 @@ impl GoldenManager {
             base_dir,
             update_mode,
         }
+    }
+
+    /// The base `__goldens__` directory this manager writes under (for tests
+    /// that assert on generated file paths).
+    pub fn base_dir_for_tests(&self) -> &std::path::Path {
+        &self.base_dir
     }
 
     /// Get the path for a golden file
@@ -74,15 +107,86 @@ impl GoldenManager {
         step_name: &str,
         actual_content: &str,
     ) -> Result<(), String> {
-        if self.update_mode {
-            // In update mode, save the new golden
-            self.save_golden(scenario_name, step_name, actual_content)?;
-            tracing::info!("✅ Updated golden: {} -> {}", scenario_name, step_name);
+        let path = self.golden_path(scenario_name, step_name);
+        self.compare_at_path(&path, scenario_name, step_name, actual_content)
+    }
+
+    // ── M7: dual-UI parity goldens ───────────────────────────────────────
+
+    /// The path for one view's dual-UI golden
+    /// (`<scenario>/<step>.<native|activity>.golden`).
+    fn dual_golden_path(&self, scenario_name: &str, step_name: &str, view: DualView) -> PathBuf {
+        self.base_dir
+            .join(scenario_name)
+            .join(format!("{}.{}.golden", step_name, view.suffix()))
+    }
+
+    /// Save one view's dual-UI golden to disk.
+    pub fn save_dual_golden(
+        &self,
+        scenario_name: &str,
+        step_name: &str,
+        view: DualView,
+        content: &str,
+    ) -> Result<(), String> {
+        self.ensure_golden_dir(scenario_name)
+            .map_err(|e| format!("Failed to create golden directory: {}", e))?;
+        let path = self.dual_golden_path(scenario_name, step_name, view);
+        fs::write(&path, content)
+            .map_err(|e| format!("Failed to write golden to {}: {}", path.display(), e))?;
+        Ok(())
+    }
+
+    /// Load one view's dual-UI golden from disk.
+    pub fn load_dual_golden(
+        &self,
+        scenario_name: &str,
+        step_name: &str,
+        view: DualView,
+    ) -> Result<String, String> {
+        let path = self.dual_golden_path(scenario_name, step_name, view);
+        fs::read_to_string(&path)
+            .map_err(|e| format!("Failed to read golden from {}: {}", path.display(), e))
+    }
+
+    /// Compare (or, in update mode, write) one view's dual-UI golden. The two
+    /// views of one moment live under sibling `<step>.native.golden` and
+    /// `<step>.activity.golden` files so they are reviewable side by side.
+    pub fn compare_dual_golden(
+        &self,
+        scenario_name: &str,
+        step_name: &str,
+        view: DualView,
+        actual_content: &str,
+    ) -> Result<(), String> {
+        let path = self.dual_golden_path(scenario_name, step_name, view);
+        let label = format!("{}.{}", step_name, view.suffix());
+        self.compare_at_path(&path, scenario_name, &label, actual_content)
+    }
+
+    /// Shared compare-or-update logic against an explicit golden path.
+    fn compare_at_path(
+        &self,
+        path: &std::path::Path,
+        scenario_name: &str,
+        step_label: &str,
+        actual_content: &str,
+    ) -> Result<(), String> {
+        if self.update_mode || !path.exists() {
+            // In update mode (or on first creation), write the golden so the
+            // generated artifact is materialized for review + comparison.
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create golden directory: {}", e))?;
+            }
+            fs::write(path, actual_content)
+                .map_err(|e| format!("Failed to write golden to {}: {}", path.display(), e))?;
+            tracing::info!("✅ Wrote golden: {} -> {}", scenario_name, step_label);
             return Ok(());
         }
 
-        // Load the expected golden
-        let expected_content = self.load_golden(scenario_name, step_name)?;
+        let expected_content = fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read golden from {}: {}", path.display(), e))?;
 
         // Normalize both contents for comparison
         let expected_normalized = normalize_golden(&expected_content);
@@ -106,7 +210,7 @@ impl GoldenManager {
 
             Err(format!(
                 "Golden mismatch for {} -> {}\n--- Expected\n+++ Actual\n{}",
-                scenario_name, step_name, diff_output
+                scenario_name, step_label, diff_output
             ))
         }
     }

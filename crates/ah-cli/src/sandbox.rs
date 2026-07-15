@@ -1082,6 +1082,14 @@ impl SandboxRunArgs {
                     agentfs_interpose_runtime_dir,
                     allow_containers,
                     init_files,
+                    // `ah agent sandbox` does not derive an Extras egress
+                    // allowlist; egress posture is applied by the agent-launch
+                    // path (EX8). Empty ⇒ no per-host egress filter here.
+                    egress_allowlist_ips: Vec::new(),
+                    egress_allowlist_hosts: Vec::new(),
+                    dns_upstream: None,
+                    dns_min_ttl_secs: None,
+                    resolver_control_fd: None,
                 }
             });
 
@@ -4025,6 +4033,10 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
             mitm_proxy_listen: None,
             mitm_proxy_env: None,
             trace_shim_path: None,
+            // External-PTY mode does no executor-side file-link resolution
+            // (like the MITM/trace-shim injection above, it doesn't own the
+            // agent's environment here), so no link-resolver root.
+            link_resolver_root: None,
         };
 
         // Spawn recorder in a separate thread with its own Tokio runtime

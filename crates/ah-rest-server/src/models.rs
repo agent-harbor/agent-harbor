@@ -2577,6 +2577,7 @@ mod tests {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None,
+            extras: None,
             manager: None,
             labels: HashMap::new(),
             webhooks: vec![],

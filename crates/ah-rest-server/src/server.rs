@@ -570,6 +570,23 @@ impl Server {
             // Manager-facing TaskOrchestrationSDK discovery
             .route("/sdk", get(handlers::sdk::discover_sdk))
             // Task management
+            // Extras management (EX5) — list/info/add/remove/install/publish
+            .route(
+                "/extras",
+                get(handlers::extras::list_extras).post(handlers::extras::add_extra),
+            )
+            .route(
+                "/extras/:name",
+                get(handlers::extras::get_extra).delete(handlers::extras::remove_extra),
+            )
+            .route("/extras/install", post(handlers::extras::install_extra))
+            .route("/extras/publish", post(handlers::extras::publish_extra))
+            // Marketplace catalog browse (D10) — enumerate a registry's
+            // published Extras + their declared-capability audit surface.
+            .route(
+                "/marketplace/extras",
+                get(handlers::extras::browse_marketplace),
+            )
             // POST /tasks - create a simple task (single session) or long-horizon task (with loop_type)
             .route("/tasks", post(handlers::tasks::create_task))
             // GET /tasks - list tasks with optional filtering
@@ -824,6 +841,11 @@ impl Server {
                 "/sessions/:id/files",
                 get(handlers::sessions::list_session_files),
             )
+            // POST /sessions/:id/resolve-path - M4 on-demand path resolution
+            .route(
+                "/sessions/:id/resolve-path",
+                post(handlers::sessions::resolve_session_path),
+            )
             .route(
                 "/sessions/:id/files/content/*path",
                 get(handlers::sessions::read_session_file_content),
@@ -961,6 +983,12 @@ impl Server {
             .route(
                 "/sessions/:id/pty",
                 get(handlers::sessions::stream_session_pty),
+            )
+            // M8 — WebUI live terminal (xterm.js): bidirectional WS that streams
+            // PtyData/PtyResize outbound and forwards keystrokes/resize inbound.
+            .route(
+                "/sessions/:id/terminal",
+                get(handlers::sessions::stream_session_terminal),
             )
             .route(
                 "/sessions/:id/info",

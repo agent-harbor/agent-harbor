@@ -110,7 +110,8 @@ mod posix_errno {
     pub const EBADF: u32 = libc::EBADF as u32;
     #[cfg(unix)]
     pub const EINVAL: u32 = libc::EINVAL as u32;
-    #[cfg(unix)]
+    // EOPNOTSUPP is only referenced from `#[cfg(not(windows))]` blocks.
+    #[cfg(all(unix, not(windows)))]
     pub const EOPNOTSUPP: u32 = libc::EOPNOTSUPP as u32;
 
     #[cfg(not(unix))]
@@ -119,7 +120,7 @@ mod posix_errno {
     pub const EBADF: u32 = 9;
     #[cfg(not(unix))]
     pub const EINVAL: u32 = 22;
-    #[cfg(not(unix))]
+    #[cfg(all(not(unix), not(windows)))]
     pub const EOPNOTSUPP: u32 = 95;
 }
 
@@ -159,7 +160,10 @@ use agentfs_core::{
 /// - Temp directories used by tests and build tools
 /// - Package caches (cargo, npm, etc.)
 fn default_writable_carveouts() -> Vec<PathBuf> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let mut carveouts = Vec::new();
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let carveouts = Vec::new();
 
     // macOS temp directories
     #[cfg(target_os = "macos")]
@@ -2654,19 +2658,22 @@ fn fix_export_permissions(path: &Path, uid: u32, gid: u32) -> std::io::Result<()
     Ok(())
 }
 
+#[cfg(unix)]
 fn set_owner_and_mode(path: &Path, uid: u32, gid: u32, is_dir: bool) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::PermissionsExt;
-        let c_path = CString::new(path.as_os_str().as_bytes())?;
-        unsafe {
-            libc::chown(c_path.as_ptr(), uid, gid);
-        }
-        let mut perms = std::fs::metadata(path)?.permissions();
-        perms.set_mode(if is_dir { 0o755 } else { 0o644 });
-        std::fs::set_permissions(path, perms)?;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let c_path = CString::new(path.as_os_str().as_bytes())?;
+    unsafe {
+        libc::chown(c_path.as_ptr(), uid, gid);
     }
+    let mut perms = std::fs::metadata(path)?.permissions();
+    perms.set_mode(if is_dir { 0o755 } else { 0o644 });
+    std::fs::set_permissions(path, perms)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_owner_and_mode(_path: &Path, _uid: u32, _gid: u32, _is_dir: bool) -> std::io::Result<()> {
     Ok(())
 }
 

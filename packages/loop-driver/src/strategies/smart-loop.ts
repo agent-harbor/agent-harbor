@@ -227,6 +227,10 @@ export class SmartLoopStrategy extends PlanningStrategy {
       ...this.heartbeatOptions,
       currentPlan: `Milestone ${milestone.id}: ${milestone.name}`,
       workspacePath: context.config.workspace,
+      // Manager consent boundary from `ah implement --auto-answer` (empty =
+      // legacy permissive). Governs whether the heartbeat may answer blocking
+      // questions / open async-feedback requests vs. defer to the human.
+      autoAnswerCategories: context.config.autoAnswerCategories,
     };
 
     const results = await this.heartbeatRunner.run(opts);

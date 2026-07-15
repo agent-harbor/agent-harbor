@@ -345,6 +345,20 @@ pub struct CommonAgentFlags {
     )]
     pub auto_answer: Option<Vec<AutoAnswerCategory>>,
 
+    /// Add an Extra (by `name` or `name@version`) to the effective set for this
+    /// launch. Repeatable. Resolved AFTER the config layers merge, mirroring
+    /// `--auto-answer`: `effective = (layered [extras] default ∪ --with) \
+    /// --without`. Wiring the resolved set into the launch lands in EX4/EX5; the
+    /// flag and its post-merge resolver ([`crate::extras_resolve::resolve_extras`])
+    /// exist now. See `specs/Public/Extras.md`.
+    #[arg(long = "with", value_name = "EXTRA")]
+    pub with_extras: Vec<String>,
+
+    /// Remove an Extra (by name, version-agnostic) from the effective set for
+    /// this launch. Repeatable. Removals always win. See `--with`.
+    #[arg(long = "without", value_name = "EXTRA")]
+    pub without_extras: Vec<String>,
+
     /// Disable AHR session recording (recording is ON by default)
     #[arg(long)]
     pub no_record: bool,
@@ -400,6 +414,12 @@ pub struct CommonAgentFlags {
     /// exists (sets `sudo.use-daemon = false`).
     #[arg(long = "no-sudo-daemon")]
     pub no_sudo_daemon: bool,
+
+    /// Permit the agent to request runtime access to a network domain via
+    /// `ah agent request-domain`. Arms the egress broker (EG0). Security-critical
+    /// (monotonic policy floor). See specs/Public/Sandboxing/Egress-Broker.md.
+    #[arg(long = "allow-dynamic-domains")]
+    pub allow_dynamic_domains: bool,
 
     /// MCP convenience flags (--puppeteer, --github, --context7, etc.)
     #[command(flatten)]
@@ -574,6 +594,8 @@ impl CommonAgentFlags {
             with_desktop: self.desktop,
             allow_desktop_sharing: self.allow_desktop_sharing,
             use_desktop_skill: self.use_desktop_skill,
+            with_extras: self.with_extras,
+            without_extras: self.without_extras,
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: mcp_servers,
             no_record: self.no_record,
@@ -583,6 +605,7 @@ impl CommonAgentFlags {
             allow_dynamic_sudo: self.allow_dynamic_sudo,
             sudo_run_as: self.sudo_run_as,
             no_sudo_daemon: self.no_sudo_daemon,
+            allow_dynamic_domains: self.allow_dynamic_domains,
         })
     }
 }
@@ -630,6 +653,8 @@ mod tests {
             starting_point: None,
             task_executor: TaskExecutorEngine::Native,
             auto_answer: None,
+            with_extras: Vec::new(),
+            without_extras: Vec::new(),
             no_record: false,
             no_monitoring: false,
             no_viewer: false,
@@ -641,6 +666,7 @@ mod tests {
             allow_dynamic_sudo: false,
             sudo_run_as: None,
             no_sudo_daemon: false,
+            allow_dynamic_domains: false,
             mcp: McpConvenienceFlags::default(),
         }
     }

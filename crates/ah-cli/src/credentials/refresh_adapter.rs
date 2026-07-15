@@ -37,7 +37,9 @@ use ah_credentials::AgentSoftware;
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::credentials::web_reauth::{ProviderLogin, provider_login_for_agent};
+use crate::credentials::web_reauth::{
+    ProviderLogin, provider_login_for_agent, provider_login_for_service,
+};
 
 /// Errors a refresh adapter can return.
 #[derive(Debug, Error)]
@@ -150,32 +152,115 @@ pub trait RefreshAdapter: Send + Sync {
     ) -> Result<Value, RefreshAdapterError> {
         let provider = self.provider_login()?;
         let contract = self.login_page_contract();
-        let _ = bound_profile; // bound at primitive-construction time; kept for callers.
-
-        primitive.navigate(provider.login_url).await?;
-        let cadence = TypingCadenceOpts::preset(TypingPreset::Thoughtful);
-        primitive
-            .type_with_cadence(contract.username_locator, &input.username, &cadence)
-            .await?;
-        primitive
-            .type_with_cadence(contract.password_locator, &input.password, &cadence)
-            .await?;
-        primitive
-            .click_with_motion(contract.submit_locator, &MouseMotionOpts::default())
-            .await?;
-
-        let value = primitive.evaluate_json(contract.credential_script).await?;
-        if value.is_null() {
-            return Err(RefreshAdapterError::NoCredential(format!(
-                "{} login page returned no credential",
-                provider.display_name
-            )));
-        }
-        if !value.is_object() {
-            return Err(RefreshAdapterError::NotJsonObject);
-        }
-        Ok(value)
+        drive_login_via_primitive(&provider, &contract, primitive, bound_profile, input).await
     }
+}
+
+/// Drive a provider login page through an AMPA [`Primitive`] — the shared
+/// navigate→type→click→eval sequence used by both the agent-keyed
+/// [`RefreshAdapter`] and the service-keyed [`ServiceRefreshAdapter`], so the
+/// automation logic is encoded exactly once.
+async fn drive_login_via_primitive(
+    provider: &ProviderLogin,
+    contract: &LoginPageContract,
+    primitive: &dyn Primitive,
+    bound_profile: &str,
+    input: &LoginInput,
+) -> Result<Value, RefreshAdapterError> {
+    let _ = bound_profile; // bound at primitive-construction time; kept for callers.
+
+    primitive.navigate(provider.login_url).await?;
+    let cadence = TypingCadenceOpts::preset(TypingPreset::Thoughtful);
+    primitive
+        .type_with_cadence(contract.username_locator, &input.username, &cadence)
+        .await?;
+    primitive
+        .type_with_cadence(contract.password_locator, &input.password, &cadence)
+        .await?;
+    primitive
+        .click_with_motion(contract.submit_locator, &MouseMotionOpts::default())
+        .await?;
+
+    let value = primitive.evaluate_json(contract.credential_script).await?;
+    if value.is_null() {
+        return Err(RefreshAdapterError::NoCredential(format!(
+            "{} login page returned no credential",
+            provider.display_name
+        )));
+    }
+    if !value.is_object() {
+        return Err(RefreshAdapterError::NotJsonObject);
+    }
+    Ok(value)
+}
+
+/// A **service-keyed** refresh adapter — the scaffold that generalizes the
+/// agent-keyed [`RefreshAdapter`] to a *named service credential* (Extras
+/// §"Credential Integration"), the Figma PAT/OAuth being the first beyond the
+/// agent logins. It selects a provider login by **service name** (via
+/// [`provider_login_for_service`]) rather than [`AgentSoftware`], and drives it
+/// through the same [`drive_login_via_primitive`] sequence to mint/rotate the
+/// credential.
+///
+/// This is a scaffold deliverable: the plumbing (provider selection + primitive
+/// driving) and a `figma` entry are wired and exercised against a deterministic
+/// mock login page, but no live browser login is performed. The live flow is the
+/// same `ah credentials reauth --method web` browser-profile plumbing keyed by
+/// service instead of agent.
+#[derive(Debug, Clone)]
+pub struct ServiceRefreshAdapter {
+    service: &'static str,
+    provider: ProviderLogin,
+    contract: LoginPageContract,
+}
+
+impl ServiceRefreshAdapter {
+    /// The service this adapter refreshes (e.g. `figma`).
+    pub fn service(&self) -> &'static str {
+        self.service
+    }
+
+    /// The provider login backing this service.
+    pub fn provider_login(&self) -> &ProviderLogin {
+        &self.provider
+    }
+
+    /// The login-page contract used to drive the provider through a primitive.
+    pub fn login_page_contract(&self) -> &LoginPageContract {
+        &self.contract
+    }
+
+    /// Drive the service's provider login through the given AMPA [`Primitive`]
+    /// and a bound browser profile, returning the freshly minted credential as a
+    /// JSON object. Identical driving logic to
+    /// [`RefreshAdapter::extract_via_primitive`], only selected by service.
+    pub async fn extract_via_primitive(
+        &self,
+        primitive: &dyn Primitive,
+        bound_profile: &str,
+        input: &LoginInput,
+    ) -> Result<Value, RefreshAdapterError> {
+        drive_login_via_primitive(
+            &self.provider,
+            &self.contract,
+            primitive,
+            bound_profile,
+            input,
+        )
+        .await
+    }
+}
+
+/// Return the service-keyed refresh adapter for a named service, or `None` when
+/// the service has no provider-login flow. Mirrors [`adapter_for_agent`] on the
+/// service axis; `figma` is the wired scaffold entry.
+pub fn service_adapter(service: &str) -> Option<ServiceRefreshAdapter> {
+    let provider = provider_login_for_service(service)?;
+    Some(ServiceRefreshAdapter {
+        service: provider.service,
+        provider,
+        contract: LoginPageContract::default(),
+    })
 }
 
 macro_rules! per_agent_adapter {
@@ -315,6 +400,48 @@ mod tests {
     #[test]
     fn adapter_absent_for_api_key_only_agents() {
         assert!(adapter_for_agent(AgentSoftware::Copilot).is_none());
+    }
+
+    #[test]
+    fn service_adapter_selects_provider_by_service_name() {
+        let figma = service_adapter("figma").expect("figma service adapter present");
+        assert_eq!(figma.service(), "figma");
+        assert_eq!(
+            figma.provider_login(),
+            &provider_login_for_service("figma").expect("web_reauth service provider")
+        );
+        // A service with no provider-login flow yields no adapter.
+        assert!(service_adapter("no-such-service").is_none());
+    }
+
+    #[tokio::test]
+    async fn service_adapter_drives_figma_login_and_returns_credential() {
+        let minted = serde_json::json!({
+            "name": "figma-pat",
+            "service": "figma",
+            "kind": "bearer_token",
+            "token": "figd_FRESH-figma-pat-123",
+        });
+        let primitive = FakeLoginPrimitive::new(minted.clone());
+        let adapter = service_adapter("figma").expect("figma adapter");
+        let input = LoginInput {
+            username: "designer@example.com".into(),
+            password: "hunter2".into(),
+        };
+
+        let out = adapter
+            .extract_via_primitive(&primitive, "default", &input)
+            .await
+            .expect("service refresh extracts a credential");
+        assert_eq!(out, minted);
+
+        // The service adapter drove the same navigate→type→click→eval sequence
+        // as the agent adapters, against the figma login URL.
+        let calls = primitive.calls.lock().expect("lock").clone();
+        assert!(calls.iter().any(|c| c.starts_with("navigate https://www.figma.com")));
+        assert!(calls.iter().any(|c| c.contains("designer@example.com")));
+        assert!(calls.iter().any(|c| c.starts_with("click")));
+        assert!(calls.iter().any(|c| c.starts_with("eval")));
     }
 
     #[tokio::test]

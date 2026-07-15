@@ -421,6 +421,24 @@ const SECURITY_CRITICAL_KEYS: &[&str] = &[
     "secret-shielding.patterns",
     "branch.pre-create",
     "branch.post-create",
+    // EX3: Extra grants carry code execution, network egress, and secret access,
+    // so `[extras] default` is security-critical and obeys the monotonic policy
+    // floor (a lower-trust scope may remove/narrow freely but may only add a
+    // privileged Extra within the user/org floor). See `crate::extras_resolve`.
+    "extras.default",
+    // EX7: the install-time trust policy governs whether an unsigned/untrusted
+    // Extra may be installed (signature verification). Relaxing it (e.g. to
+    // `allow`) weakens the trust posture, so it is security-critical and a
+    // lower-trust scope may only tighten it.
+    "extras.trust.unsigned",
+    "extras.trust.require-signature",
+    // EG0: granting a network domain WIDENS egress (the agent may request a
+    // host at runtime via the egress broker), so `[network] allow-dynamic-domains`
+    // is security-critical and obeys the monotonic policy floor — a lower-trust
+    // scope (repo/repo-user) may turn it OFF (narrow) but may not self-grant the
+    // dynamic-domain capability above the user/org floor. See
+    // `specs/Public/Sandboxing/Egress-Broker.md`.
+    "network.allow-dynamic-domains",
 ];
 
 /// Whether the winning scope is an untrusted workspace scope (repo/repo-user)

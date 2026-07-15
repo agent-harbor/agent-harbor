@@ -533,6 +533,129 @@ impl AgentSoftware {
         }
     }
 
+    /// Version-aware capability facet for the **Extras per-agent translation
+    /// layer** (Extras.md §"Per-Agent Translation").
+    ///
+    /// It records, per Extra *piece* (skill file, MCP server, plugin), whether
+    /// Agent Harbor's Extras translator has a **verified native
+    /// materialization surface** for this agent, following the honest-unknown
+    /// discipline of the [Agent-Capability-Model](../../../specs/Public/Agent-Capability-Model.md):
+    ///
+    /// - [`ExtraPieceSupport::Supported`] names the concrete surface the piece
+    ///   materializes to (e.g. `.claude/skills/<name>/SKILL.md`, `.mcp.json`,
+    ///   `config.toml`, Goose `--with-remote-extension`).
+    /// - [`ExtraPieceSupport::Unsupported`] is a hard "the agent cannot host
+    ///   this piece" (e.g. the cloud browser-automation adapters and the
+    ///   generic ACP bridge have no local materialization surface at all).
+    /// - [`ExtraPieceSupport::Unverified`] means the translator has not yet
+    ///   confirmed a surface for this agent/version; the feasibility gate
+    ///   surfaces it honestly rather than pretending the piece is active.
+    ///
+    /// This mirrors the [`credential_switching_capability`] precedent: it is
+    /// intentionally version-sensitive and carries the `verified_version` the
+    /// facets were validated against, so a translation diagnostic can name the
+    /// exact agent build it applies to.
+    ///
+    /// [`credential_switching_capability`]: AgentSoftware::credential_switching_capability
+    pub fn extra_translation_capability(&self) -> ExtraTranslationCapability {
+        // The four agents in the Extras.md per-agent translation table have a
+        // materializer implemented in `ah_agents::extras_translate`; their
+        // skill facet tracks the real `AgentExecutor::supports_skills()`
+        // reality (Claude/Codex/Cursor write skill dirs; Goose has no skill
+        // surface). Agents without a verified translator surface are honestly
+        // `Unverified`; the browser/bridge adapters are `Unsupported`.
+        match self {
+            Self::Claude => ExtraTranslationCapability {
+                skills: ExtraPieceSupport::Supported {
+                    native_surface: ".claude/skills/<name>/SKILL.md",
+                },
+                mcp: ExtraPieceSupport::Supported {
+                    native_surface: ".mcp.json",
+                },
+                plugins: ExtraPieceSupport::Unverified,
+                verified_version: "Claude Code 2.1.137",
+                last_verified: "2026-07-13",
+            },
+            Self::Codex => ExtraTranslationCapability {
+                skills: ExtraPieceSupport::Supported {
+                    native_surface: ".codex/skills/<name>/SKILL.md",
+                },
+                mcp: ExtraPieceSupport::Supported {
+                    native_surface: ".codex/config.toml",
+                },
+                // Codex has no plugin/extension install surface ("—" in the
+                // Extras.md table).
+                plugins: ExtraPieceSupport::Unsupported,
+                verified_version: "Codex CLI 0.130.0",
+                last_verified: "2026-07-13",
+            },
+            Self::CursorCli => ExtraTranslationCapability {
+                skills: ExtraPieceSupport::Supported {
+                    native_surface: ".cursor/skills/<name>/SKILL.md",
+                },
+                mcp: ExtraPieceSupport::Supported {
+                    native_surface: ".cursor/mcp.json",
+                },
+                plugins: ExtraPieceSupport::Unverified,
+                verified_version: "Cursor Agent 2026.04.08-a41fba1",
+                last_verified: "2026-07-13",
+            },
+            Self::Goose => ExtraTranslationCapability {
+                // Goose has no skill-file surface ("n/a" in the Extras.md
+                // table; `supports_skills()` is false).
+                skills: ExtraPieceSupport::Unsupported,
+                mcp: ExtraPieceSupport::Supported {
+                    native_surface: "goose --with-remote-extension / --with-extension",
+                },
+                plugins: ExtraPieceSupport::Supported {
+                    native_surface: "goose --with-extension",
+                },
+                verified_version: "Goose 1.28.0",
+                last_verified: "2026-07-13",
+            },
+            // Native-launcher agents the Extras translator has not yet grown a
+            // verified materializer for: honest-unknown, not a silent claim.
+            Self::Copilot | Self::Gemini | Self::Opencode | Self::Qwen | Self::Grok | Self::Amp => {
+                ExtraTranslationCapability {
+                    skills: ExtraPieceSupport::Unverified,
+                    mcp: ExtraPieceSupport::Unverified,
+                    plugins: ExtraPieceSupport::Unverified,
+                    verified_version: "unverified",
+                    last_verified: "2026-07-13",
+                }
+            }
+            // The generic ACP bridge and cloud browser-automation adapters have
+            // no local materialization surface: a piece cannot be hosted here.
+            Self::Acp
+            | Self::CloudCodex
+            | Self::CloudCopilot
+            | Self::CloudCursor
+            | Self::CloudJules => ExtraTranslationCapability {
+                skills: ExtraPieceSupport::Unsupported,
+                mcp: ExtraPieceSupport::Unsupported,
+                plugins: ExtraPieceSupport::Unsupported,
+                verified_version: "not applicable",
+                last_verified: "2026-07-13",
+            },
+        }
+    }
+
+    /// The Extras-translation skill facet for this agent (version-aware via
+    /// [`extra_translation_capability`](AgentSoftware::extra_translation_capability)).
+    pub fn supports_skills(&self) -> ExtraPieceSupport {
+        self.extra_translation_capability().skills
+    }
+
+    /// The Extras-translation MCP-server facet for this agent.
+    pub fn supports_mcp(&self) -> ExtraPieceSupport {
+        self.extra_translation_capability().mcp
+    }
+
+    /// The Extras-translation plugin/extension facet for this agent.
+    pub fn supports_plugins(&self) -> ExtraPieceSupport {
+        self.extra_translation_capability().plugins
+    }
+
     /// The provider/subscription model this agent ships with.
     ///
     /// Most agents bundle their OWN hosted LLM provider/subscription — a fixed
@@ -776,6 +899,70 @@ pub struct CredentialSwitchingCapability {
     /// handled by impersonating a tested version's wire/auth behavior.
     pub requires_fixed_version_impersonation: bool,
     pub verified_version: &'static str,
+    pub last_verified: &'static str,
+}
+
+/// Whether Agent Harbor's Extras translation layer can host one Extra *piece*
+/// (a skill file, an MCP server, or a plugin) on a given agent — and, when it
+/// can, the concrete native surface it materializes to.
+///
+/// Honest-unknown discipline (Agent-Capability-Model): a piece is only
+/// [`Supported`](ExtraPieceSupport::Supported) when a verified materialization
+/// surface exists; [`Unsupported`](ExtraPieceSupport::Unsupported) is a hard
+/// "cannot host"; [`Unverified`](ExtraPieceSupport::Unverified) is an explicit
+/// "not yet confirmed" that the feasibility gate surfaces rather than
+/// pretending the piece is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtraPieceSupport {
+    /// The translator hosts this piece; `native_surface` names where it lands
+    /// (e.g. `.claude/skills/<name>/SKILL.md`, `.mcp.json`, `config.toml`).
+    Supported {
+        /// A human-readable name for the native surface the piece materializes
+        /// to, used in diagnostics and provenance.
+        native_surface: &'static str,
+    },
+    /// The agent cannot host this piece at all (no local materialization
+    /// surface exists — e.g. the browser-automation cloud adapters).
+    Unsupported,
+    /// The translator has not yet verified a surface for this piece on this
+    /// agent/version. Never treated as a silent yes.
+    Unverified,
+}
+
+impl ExtraPieceSupport {
+    /// Whether the piece is hosted (has a verified native surface).
+    pub fn is_supported(&self) -> bool {
+        matches!(self, ExtraPieceSupport::Supported { .. })
+    }
+
+    /// The native surface name when [`Supported`](ExtraPieceSupport::Supported),
+    /// otherwise `None`.
+    pub fn native_surface(&self) -> Option<&'static str> {
+        match self {
+            ExtraPieceSupport::Supported { native_surface } => Some(native_surface),
+            _ => None,
+        }
+    }
+}
+
+/// Version-aware capability facet describing which Extra pieces an agent can
+/// host natively via the Extras translation layer.
+///
+/// See [`AgentSoftware::extra_translation_capability`] for the per-agent
+/// population and the honest-unknown rationale. Carries the
+/// `verified_version` the facets were validated against (mirroring
+/// [`CredentialSwitchingCapability`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtraTranslationCapability {
+    /// Skill-file (`SKILL.md`) hosting facet.
+    pub skills: ExtraPieceSupport,
+    /// MCP-server hosting facet.
+    pub mcp: ExtraPieceSupport,
+    /// Plugin/extension hosting facet.
+    pub plugins: ExtraPieceSupport,
+    /// The agent build these facets were verified against.
+    pub verified_version: &'static str,
+    /// ISO date the facets were last verified.
     pub last_verified: &'static str,
 }
 

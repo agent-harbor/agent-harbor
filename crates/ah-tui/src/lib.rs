@@ -8,7 +8,9 @@
 
 pub mod acp_client;
 pub mod agent_session_loop;
+pub mod click_to_open;
 pub mod clock;
+pub mod compositor;
 pub mod dashboard_loop;
 pub mod error;
 pub mod event;
@@ -21,6 +23,7 @@ pub mod scheduled_tasks;
 pub mod session_viewer_deps;
 pub mod settings;
 pub mod shell_completion;
+pub mod switchable;
 pub mod task;
 pub mod terminal;
 pub mod theme;

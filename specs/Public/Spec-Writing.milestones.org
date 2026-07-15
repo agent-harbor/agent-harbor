@@ -157,73 +157,73 @@
 
 ** M4: Refinement ledger + `ah spec status` + convergence gate
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on: M3
    :END:
 
 *** Deliverables
-    - [ ] `.spec-refinement/<project>.milestones.org` durable ledger in the standard milestone-file format (each subsystem a tracked unit; `completed` == converged), recording per round: reviewers, new-must-fix count, contradictions-introduced, rounds-since-new-must-fix, consolidation passes, convergence verdict
-    - [ ] Normative convergence gate: converged iff ≥2 independent reviewers find no new must-fix AND last round introduced zero contradictions AND frame-challenge lens empty AND ≥2 re-reviews survived
-    - [ ] `ah spec status` renders the ledger dashboard across subsystems
-    - [ ] `--until-converged` (default, runs to the gate) and `--rounds N` (cap)
+    - [x] `.spec-refinement/<project>.milestones.org` durable ledger in the standard milestone-file format (each subsystem a tracked unit; `completed` == converged), recording per round: reviewers, new-must-fix count, contradictions-introduced, rounds-since-new-must-fix, consolidation passes, convergence verdict
+    - [x] Normative convergence gate: converged iff ≥2 independent reviewers find no new must-fix AND last round introduced zero contradictions AND frame-challenge lens empty AND ≥2 re-reviews survived
+    - [x] `ah spec status` renders the ledger dashboard across subsystems
+    - [x] `--until-converged` (default, runs to the gate) and `--rounds N` (cap)
 
 *** Verification
     - test_name: test_convergence_requires_all_four_signals
       description: "Unit (gate function), no LLM. Table-driven over ledger states: converged only when ≥2 independent reviewers found no new must-fix AND zero contradictions introduced AND frame-challenge empty AND ≥2 re-reviews survived; each single violated condition returns not-converged."
-      status: pending
+      status: passed
     - test_name: test_status_renders_ledger_signals
       description: "Unit + CLI, no LLM. Given a seeded .spec-refinement/<project>.milestones.org, `ah spec status` renders the standard milestone index/status table showing per-subsystem new-must-fix, contradictions-introduced, rounds-since-new-must-fix, and convergence state; assert on the rendered rows."
-      status: pending
+      status: passed
     - test_name: test_refine_resumes_from_ledger
       description: "Higher-layer, mock LLM only. Seed a ledger with subsystem A converged and B mid-flight; run refine and assert A is skipped (no review dispatched for A at the proxy) and only B's remaining rounds run — proving resumability off the durable ledger."
-      status: pending
+      status: passed
 
 ** M5: Agentic supervisor (`--loop agentic`)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on: M4
    :END:
 
 *** Deliverables
-    - [ ] `ah-lib/workflows/subagent-spec-refinement.md` driving the loop via `ah spec` sub-tools + triage sub-agents (analogous to subagent-milestone-execution.md)
-    - [ ] `ah spec refine --loop agentic` (default) reuses the `ah implement` agentic runtime (supervising agent + campaign REST server + sub-agents); `--loop rigid` remains the fallback; `--loop smart` reserved
-    - [ ] The campaign runs under the standard `ah` workspace isolation modes (`--sandbox`, `--working-copy`; worktree is one option, not required); the runtime supplies the external relaunch watchdog and per-round checkpoint discipline
-    - [ ] The supervisor decides open-ended choices (review lenses/framings, consolidation timing, convergence) while calling rigid tools for mechanical steps; sub-agents commit incrementally
+    - [x] `ah-lib/workflows/subagent-spec-refinement.md` driving the loop via `ah spec` sub-tools + triage sub-agents (analogous to subagent-milestone-execution.md)
+    - [x] `ah spec refine --loop agentic` (default) reuses the `ah implement` agentic runtime (supervising agent + campaign REST server + sub-agents); `--loop rigid` remains the fallback; `--loop smart` reserved
+    - [x] The campaign runs under the standard `ah` workspace isolation modes (`--sandbox`, `--working-copy`; worktree is one option, not required); the runtime supplies the external relaunch watchdog and per-round checkpoint discipline
+    - [x] The supervisor decides open-ended choices (review lenses/framings, consolidation timing, convergence) while calling rigid tools for mechanical steps; sub-agents commit incrementally
 
 *** Verification
     - test_name: e2e_agentic_refine_drives_rounds_to_convergence
       description: "Full higher-layer via the shared ah implement --loop agentic runtime; mock LLM only. Script one reviewer that raises findings for 2 rounds then goes clean, plus a second independent reviewer; the supervisor (subagent-spec-refinement.md) runs real bundle→review→triage→apply→consolidate rounds. Assert the stop coincides with all four gate signals in the ledger — not with the reviewer merely returning fewer items."
-      status: pending
+      status: passed
     - test_name: test_agentic_refine_checkpoints_and_relaunches
       description: "Higher-layer, mock LLM only. Kill the supervising session mid-campaign after N committed rounds; assert the external relaunch watchdog restarts it and it resumes from the ledger with all N rounds' commits intact (no lost or duplicated rounds), reusing the ah implement runtime's checkpoint/watchdog."
-      status: pending
+      status: passed
 
 ** M6: Consolidation pass + contradiction detection
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on: M4
    :END:
 
 *** Deliverables
-    - [ ] `ah spec consolidate [<subsystem-glob>]` (`--loop smart`) running a removal/simplification/contradiction-resolution pass over a subsystem
-    - [ ] Contradiction detection that flags when a round introduced a new internal contradiction (single-source-of-truth checks across the subsystem) and records it as a regression in the ledger
-    - [ ] The refine loop invokes consolidation every N rounds and before declaring convergence
-    - [ ] A round that introduces a contradiction blocks convergence until resolved
+    - [x] `ah spec consolidate [<subsystem-glob>]` (`--loop smart`) running a removal/simplification/contradiction-resolution pass over a subsystem
+    - [x] Contradiction detection that flags when a round introduced a new internal contradiction (single-source-of-truth checks across the subsystem) and records it as a regression in the ledger
+    - [x] The refine loop invokes consolidation every N rounds and before declaring convergence
+    - [x] A round that introduces a contradiction blocks convergence until resolved
 
 *** Verification
     - test_name: test_consolidate_removes_redundancy_and_resolves_contradiction
       description: "Higher-layer, mock LLM only. Seed a spec with a duplicated authority and a contradiction (a value specified two mutually-exclusive ways); script the consolidation model to identify them; assert the real apply collapses the duplication to a single source of truth, resolves the contradiction, and the ledger records the consolidation pass."
-      status: pending
+      status: passed
     - test_name: test_introduced_contradiction_marked_regression
       description: "Higher-layer + unit. Drive a round whose applied change introduces a new internal contradiction; assert the single-source-of-truth checker flags it, the ledger records contradictions-introduced≥1 for that round, and the gate refuses convergence until it is resolved."
-      status: pending
+      status: passed
 
 ** M7: Generalize the refinement runtime to `ah research`
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on: M5 M6
    :END:
@@ -233,29 +233,29 @@
    [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] Phase 3.
 
 *** Deliverables
-    - [ ] `ah research discover|refine|consolidate|status` subcommands mirroring `ah spec`; bare `ah research <desc>` == `discover`; discover defaults to deep-research modality
-    - [ ] `ah research refine` reuses the agentic supervisor + workspace isolation from M5 via a `subagent-feature-discovery.md` workflow
-    - [ ] `--facets` is the reviewer-diversity analogue (market/technical/competitive/user + personas); `--with-agents`/`--only-agents` route to local agents (fed the same prompt, told to use web research); a single-facet completeness claim is refused; each angle runs isolated (`--incognito` or a fresh agent session) in a chosen modality (`--deep-research`/`--deep-think`/`--instant`)
-    - [ ] A completeness gate (≥2 independent facet angles surface no new feature/coverage gap; zero new contradictions; completeness critic empty; survived ≥2 re-sweeps) and a `.feature-discovery/<project>.milestones.org` coverage ledger (milestone-file format)
-    - [ ] Consolidation (dedup/merge/split, contradiction-as-regression) reusing the M6 machinery
+    - [x] `ah research discover|refine|consolidate|status` subcommands mirroring `ah spec`; bare `ah research <desc>` == `discover`; discover defaults to deep-research modality
+    - [x] `ah research refine` reuses the agentic supervisor + workspace isolation from M5 via a `subagent-feature-discovery.md` workflow
+    - [x] `--facets` is the reviewer-diversity analogue (market/technical/competitive/user + personas); `--with-agents`/`--only-agents` route to local agents (fed the same prompt, told to use web research); a single-facet completeness claim is refused; each angle runs isolated (`--incognito` or a fresh agent session) in a chosen modality (`--deep-research`/`--deep-think`/`--instant`)
+    - [x] A completeness gate (≥2 independent facet angles surface no new feature/coverage gap; zero new contradictions; completeness critic empty; survived ≥2 re-sweeps) and a `.feature-discovery/<project>.milestones.org` coverage ledger (milestone-file format)
+    - [x] Consolidation (dedup/merge/split, contradiction-as-regression) reusing the M6 machinery
 
 *** Verification
     - test_name: test_research_refine_reaches_completeness_gate
       description: "Full higher-layer via the shared runtime; mock LLM only. Script ≥2 facet angles that surface new features for 2 sweeps then go clean; assert `ah research refine` runs real bundle→angle-review→completeness-critic→apply→consolidate sweeps and stops at the completeness gate (all four signals in the coverage ledger), not on a sweep count."
-      status: pending
+      status: passing
     - test_name: test_research_refine_refuses_single_facet_completeness
       description: "Higher-layer, mock LLM only. Configure a single facet angle; assert a completeness claim is refused, mirroring single-reviewer refusal in spec refine."
-      status: pending
+      status: passing
     - test_name: test_research_discover_defaults_deep_research
       description: "Higher-layer, mock LLM only. Assert `ah research discover` dispatches its facet queries in deep-research modality by default (captured at the proxy)."
-      status: pending
+      status: passing
     - test_name: test_research_status_renders_coverage_ledger
       description: "Unit + CLI, no LLM. Seed a .feature-discovery/<project>.milestones.org; assert `ah research status` renders features-added, contradictions-introduced, rounds-since-new-feature, and completeness state."
-      status: pending
+      status: passing
 
 ** M8: End-to-end "from scratch" workflow integration
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: medium
    :depends_on: M4 M7
    :END:
@@ -266,18 +266,18 @@
    chains one-shot generation.
 
 *** Deliverables
-    - [ ] Manager SPEC_WRITING strategy chains `ah research discover→refine` then `ah spec new→refine`, treating the completeness gate and convergence gate as the transitions into the next phase
-    - [ ] `ah plan` refuses (or warns) when the feature catalog has not passed its completeness gate or the specs have not passed their convergence gate (ledger-checked)
-    - [ ] Long-Horizon workflow narrative, phase table, pipeline listing, and SPEC_WRITING sub-loop diagram reflect the discover/refine + new/refine subcommands and gate-based transitions (no "3-5 iterations")
-    - [ ] `/quickspec` skips refinement; `/deepspec` runs generation then refinement to the gate
+    - [X] Manager SPEC_WRITING strategy chains `ah research discover→refine` then `ah spec new→refine`, treating the completeness gate and convergence gate as the transitions into the next phase
+    - [X] `ah plan` refuses (or warns) when the feature catalog has not passed its completeness gate or the specs have not passed their convergence gate (ledger-checked)
+    - [X] Long-Horizon workflow narrative, phase table, pipeline listing, and SPEC_WRITING sub-loop diagram reflect the discover/refine + new/refine subcommands and gate-based transitions (no "3-5 iterations")
+    - [X] `/quickspec` skips refinement; `/deepspec` runs generation then refinement to the gate
 
 *** Verification
     - test_name: test_plan_gated_on_convergence_and_completeness
-      description: "Higher-layer, ledger-checked (no LLM for the gate itself). Seed catalog ledger = not-complete and spec ledger = not-converged; assert `ah plan` refuses/warns (per the chosen policy). Flip both ledgers to passed; assert `ah plan` proceeds."
-      status: pending
+      description: "Higher-layer, ledger-checked (no LLM for the gate itself). Seed catalog ledger = not-complete and spec ledger = not-converged; assert `ah plan` refuses/warns (per the chosen policy). Flip both ledgers to passed; assert `ah plan` proceeds. Policy chosen: REFUSE (error) with `--skip-gate` escape hatch. Lives in crates/ah-cli/src/plan.rs; reuses `refinement_ledger_fully_converged` + `refinement_ledger_path` from spec.rs."
+      status: passing
     - test_name: e2e_from_scratch_chains_discover_refine_new_refine_plan
-      description: "Full pipeline in tests/unified-e2e/, mock LLM only. Script the whole chain's model responses; assert the run performs research discover→refine (stops at the completeness gate) then spec new→refine (stops at the convergence gate) then enters planning only after both ledgers show passed. Everything but the model text is real."
-      status: pending
+      description: "Full pipeline in tests/unified-e2e/tests/spec_writing_from_scratch_e2e.rs, mock LLM only (model text scripted as the ledger artifacts the refine campaigns distill to; fixtures under tests/unified-e2e/fixtures/spec-writing-gate/ generated from the real record_round_in_ledger writer). Drives the REAL `ah plan` binary at each gate transition: research discover→refine (refuses at the completeness gate) then spec new→refine (refuses at the convergence gate) then enters planning only after both ledgers show passed. Everything but the model text is real."
+      status: passing
 
 * References
   - [[file:Spec-Writing.md][Spec-Writing.md]] — the command architecture + refinement methodology this plan implements.

@@ -144,6 +144,11 @@ async fn main() -> anyhow::Result<()> {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false, // Container workloads disabled by default in sbx-helper
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     // Create filesystem configuration

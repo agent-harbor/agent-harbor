@@ -74,7 +74,11 @@ Configuration keys are therefore split into two classes:
   - `[secret-shielding] mode`, `patterns`, and its `secrets[]` **sources** (see
     [Trust-tiered secret-shielding sources](#trust-tiered-secret-shielding-sources));
   - request-capture / plaintext-artifact writers and `record_llm_bodies`-style options;
-  - third-party mode and any monitoring-profile selection.
+  - third-party mode and any monitoring-profile selection;
+  - `[network] allow-dynamic-domains` — arming the egress broker lets the agent
+    request runtime network domains, which _widens_ egress, so a lower scope may
+    only turn it off, never self-grant it (see
+    [Sandboxing/Egress-Broker.md](Sandboxing/Egress-Broker.md)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -678,6 +682,30 @@ log-level = "info"
 terminal-multiplexer = "tmux"
 
 editor = "nvim"
+
+# Click-to-open-file (see Click-To-Open-File.md). `open-command` is the single
+# template a user overrides to change what runs; `placement` decides where the
+# file opens (existing editor / new pane / new window / split). When Agent Harbor
+# runs under its own multiplexer or none, the split opens as an in-viewer view.
+[editor]
+open-command = "nvim +{line} {file}"   # placeholders: {file} {line} {col}
+placement = "new-pane"                   # existing | new-pane | new-window | split-horizontal | split-vertical
+
+# New session windows opened from the TUI dashboard use this split mode
+# (SplitMode: none | horizontal | vertical | auto; `none` = new full window).
+default-split-mode = "auto"
+
+# Session viewer + Agent Harbor built-in multiplexer behavior. These apply when a
+# file opens inside the viewer (the `ah` built-in multiplexer, or no external
+# multiplexer); under an external multiplexer, `editor.placement` governs instead.
+[session-viewer]
+click-to-open = "on"                     # on | off — clickable file paths in the terminal viewer
+# Reuses the same SplitMode algorithm as dashboard windows. When unset it
+# INHERITS `default-split-mode` (above); set it only to override for file-opens.
+# `none` opens the file full-screen; horizontal/vertical/auto open a split.
+# file-open-split-mode = "vertical"      # none | horizontal | vertical | auto (default: inherit default-split-mode)
+view-switcher = "on"                     # on | off — status-bar switcher between session views and opened files
+focus-new-view = true                    # move focus to a newly opened split/full-screen view
 
 service-base-url = "https://ah.office-1.corp/api"  # WebUI fetch base; browser calls this URL
 

@@ -304,6 +304,8 @@ impl AgentStartArgs {
             with_desktop: None,
             allow_desktop_sharing: false,
             use_desktop_skill: false,
+            with_extras: Vec::new(),
+            without_extras: Vec::new(),
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: vec![],
             no_record: true,
@@ -313,6 +315,7 @@ impl AgentStartArgs {
             allow_dynamic_sudo: false,
             sudo_run_as: None,
             no_sudo_daemon: false,
+            allow_dynamic_domains: false,
         }
     }
 }

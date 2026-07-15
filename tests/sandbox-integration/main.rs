@@ -73,6 +73,11 @@ async fn test_sandbox_integration() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     // Create filesystem configuration
@@ -233,6 +238,11 @@ async fn test_cgroups_integration() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let mut sandbox = Sandbox::with_namespace_config(namespace_config)
@@ -572,6 +582,11 @@ async fn test_filesystem_isolation_overlay() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let fs_config = FilesystemConfig {
@@ -719,6 +734,11 @@ async fn test_filesystem_isolation_readonly_mount() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let fs_config = FilesystemConfig {
@@ -891,6 +911,11 @@ async fn test_init_files_visible_in_sandbox() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![(context_path.to_string(), context_content.to_string())],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let mut sandbox =
@@ -1016,6 +1041,11 @@ async fn test_init_files_do_not_shadow_host_run() {
         agentfs_interpose_runtime_dir: None,
         allow_containers: false,
         init_files: vec![(context_path.to_string(), context_content.to_string())],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let mut sandbox =

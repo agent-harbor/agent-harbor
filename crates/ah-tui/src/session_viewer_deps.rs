@@ -50,6 +50,11 @@ pub struct AgentSessionDependencies {
     /// Whether to show the task entry card. When false (non-interactive mode), the task
     /// entry is hidden and only agent activity rows are displayed.
     pub show_task_entry: bool,
+    /// Terminal file-link source map (Session-Viewer-UI-Extensions M5): the
+    /// `SPAN_TERMINAL` link spans (M4) for the native viewer's click-to-open.
+    pub terminal_link_spans: Vec<ah_rest_api_contract::LinkSpan>,
+    /// Workspace root, used to read files opened in-viewer via click-to-open.
+    pub workspace_root: Option<std::path::PathBuf>,
 }
 
 impl Clone for AgentSessionDependencies {
@@ -67,6 +72,8 @@ impl Clone for AgentSessionDependencies {
             live_activity_rx: None, // Receivers cannot be cloned, so we set to None
             prompt_tx: None,
             show_task_entry: self.show_task_entry,
+            terminal_link_spans: self.terminal_link_spans.clone(),
+            workspace_root: self.workspace_root.clone(),
         }
     }
 }
@@ -92,6 +99,8 @@ impl AgentSessionDependencies {
             live_activity_rx: None,
             prompt_tx: None,
             show_task_entry: true,
+            terminal_link_spans: Vec::new(),
+            workspace_root: None,
         }
     }
 
@@ -118,6 +127,8 @@ impl AgentSessionDependencies {
             live_activity_rx: None,
             prompt_tx: None,
             show_task_entry: true,
+            terminal_link_spans: Vec::new(),
+            workspace_root: None,
         }
     }
 }

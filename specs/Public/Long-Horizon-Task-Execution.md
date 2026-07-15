@@ -867,14 +867,24 @@ interface CuratedBacklogConfig extends CustomLoopConfig {
 
 For new products or complex features that require comprehensive specification before implementation. This strategy invokes the automated specification writing process described in [Spec-Writing.md](Spec-Writing.md).
 
+The from-scratch pipeline is **chained through its gates**: the Manager runs
+`ah research discover` → `ah research refine` (driving the feature catalog to its
+**completeness gate**), then `ah spec new` → `ah spec refine` (driving the spec
+suite to its **convergence gate**), and only then enters `ah plan`. Each gate is
+the phase transition into the next stage — not a fixed iteration count. `ah plan`
+refuses to enter the planning phase until the `.feature-discovery` catalog has
+passed completeness and the `.spec-refinement` suite has passed convergence
+(ledger-checked; `--skip-gate` overrides).
+
 **Characteristics:**
 
-- Triggers the `/quickspec` or `/deepspec` workflow based on project complexity
+- Chains `ah research discover→refine` (completeness gate) then `ah spec new→refine` (convergence gate) as first-class phases, with the gates as the transitions
+- `/quickspec` skips refinement (single-pass generation); `/deepspec` generates then refines to the convergence gate
 - Performs market research and technical research using external AI services (Perplexity, ChatGPT, Gemini)
 - Generates a complete specification suite (PRD, Architecture, API Contracts, etc.)
-- Runs specialized **spec review agents** for critical assessment
-- Multiple error correction iterations (1 for quickspec, 3-5 for deepspec)
-- Upon completion, automatically transitions to PLANNING with the generated spec
+- Runs specialized **spec review agents** for critical assessment as part of the refinement campaign
+- Refines to the gate (not a fixed round count): quickspec skips refinement, deepspec runs `ah spec refine` until convergence
+- Upon completion, automatically transitions to PLANNING with the gate-passed catalog and specs
 
 **Example tasks:**
 
@@ -886,7 +896,7 @@ For new products or complex features that require comprehensive specification be
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
-│  SPEC_WRITING: Automated Specification Generation                        │
+│  SPEC_WRITING: From-Scratch Pipeline, Chained Through the Gates          │
 ├─────────────────────────────────────────────────────────────────────────┤
 │                                                                          │
 │  1. Context Gathering                                                    │
@@ -894,26 +904,30 @@ For new products or complex features that require comprehensive specification be
 │     - Identify project scope (new product, subsystem, or feature)        │
 │     - Find related documents and potential conflicts                     │
 │                                                                          │
-│  2. Research Phase (deepspec only)                                       │
-│     - Market research via Perplexity Deep Research                       │
-│     - Technical research via web search                                  │
-│     - Competitive analysis                                               │
-│     - Industry standards identification                                  │
+│  2. Feature Discovery (rigid seed — `ah research discover`)              │
+│     - Discover table-stakes features via external deep research          │
+│     - Seed the .feature-discovery coverage ledger                        │
 │                                                                          │
-│  3. Document Generation (rigid pipeline — `ah spec new`)                 │
+│  3. Discovery Refinement (agentic — `ah research refine`)                │
+│     - Drive the catalog to the COMPLETENESS gate                         │
+│  ── completeness gate ──▶ transition into the spec phase                 │
+│                                                                          │
+│  4. Document Generation (rigid pipeline — `ah spec new`)                 │
 │     - Generate Tier 1-5 documents per Document Taxonomy                  │
+│     - `--quick` stops here (skips refinement); `--deep` continues        │
 │     - Each document informed by all previously generated documents       │
 │     - Collect human feedback asynchronously (via Feedback API)           │
 │                                                                          │
-│  4. Refinement Campaign (agentic — `ah spec refine`)                     │
+│  5. Spec Refinement Campaign (agentic — `ah spec refine`)                │
 │     - Bundle by subsystem; >=2 independent isolated reviewers            │
 │     - Un-primed triage; apply in design-as-planned voice; consolidate    │
 │     - Run to the CONVERGENCE gate (not a fixed iteration count)          │
+│  ── convergence gate ──▶ transition into the planning phase             │
 │                                                                          │
-│  5. Finalization                                                         │
+│  6. Finalization                                                         │
 │     - Generate Spec-Index.md with document map                           │
-│     - Create initial .milestones.org for implementation                      │
-│     - Transition to PLANNING strategy (specs past the convergence gate)  │
+│     - `ah plan` proceeds only once BOTH ledgers show passed              │
+│     - Transition to PLANNING strategy (catalog + specs past their gates) │
 │                                                                          │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -1132,6 +1146,8 @@ ah spec refine                                      # agentic; runs to the CONVE
     -> refined suite + .spec-refinement/<project>.milestones.org (refinement ledger)
 
 ah plan --from-spec specs/Public/<project>/ --from-features specs/Public/<project>/features/
+    -> REFUSES until both ledgers show passed (completeness + convergence);
+       --skip-gate downgrades the refusal to a warning
     -> plan.milestones.org
 
 ah implement

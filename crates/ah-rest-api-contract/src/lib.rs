@@ -9,6 +9,7 @@
 
 pub mod error;
 pub mod fleet;
+pub mod link_map;
 pub mod recording;
 pub mod sudo;
 pub mod types;
@@ -17,6 +18,10 @@ pub mod validation;
 pub use ah_domain_types::{AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel};
 pub use error::*;
 pub use fleet::*;
+pub use link_map::{
+    LinkResolution, LinkSpan, LinkTarget, ResolvePathRequest, ResolvePathResponse, SPAN_ACTIVITY,
+    SPAN_TERMINAL, SessionLinkSpansEvent,
+};
 pub use recording::*;
 pub use sudo::*;
 pub use types::*;
@@ -107,6 +112,13 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionAgentQuestionOption,
             SessionAgentQuestionEvent,
             SessionEvent,
+            // M4 click-to-open source map + resolve-path fallback
+            LinkTarget,
+            LinkSpan,
+            LinkResolution,
+            SessionLinkSpansEvent,
+            ResolvePathRequest,
+            ResolvePathResponse,
             StartingPointSelection,
             StartingPointSelectionKind,
             HostResult,
@@ -149,6 +161,17 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             NodejsInterpreterConfig,
             TaskExecutorRequest,
             ManagerRequest,
+            ExtrasRequest,
+            ExtraInfo,
+            ExtraMcpServerInfo,
+            ExtraCredentialInfo,
+            ExtrasListResponse,
+            AddExtraRequest,
+            ExtrasMutationResponse,
+            PublishExtraRequest,
+            PublishExtraResponse,
+            MarketplaceExtraSummary,
+            MarketplaceBrowseResponse,
             ah_domain_types::AutoAnswerCategory,
             LoopType,
             TaskStatus,

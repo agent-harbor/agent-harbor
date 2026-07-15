@@ -31,6 +31,7 @@ dependencies = [
  "ah-config-types",
  "ah-core",
  "ah-domain-types",
+ "ah-extras",
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
  "ah-ipc",
@@ -44,7 +45,9 @@ dependencies = [
  "ah-rest-server",
  "ah-running-agent",
  "ah-scenario-format",
+ "ah-tui",
  "ah-tui-multiplexer",
+ "ah-vault",
  "anthropic-ai-sdk",
  "anyhow",
  "async-openai",
@@ -76,6 +79,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tokio-util",
+ "toml 0.8.2",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -802,6 +806,7 @@ dependencies = [
  "ah-config-types",
  "ah-core",
  "ah-domain-types",
+ "ah-extras",
  "ah-fs-snapshots-traits",
  "ah-ipc",
  "ah-logging",
@@ -1113,8 +1118,10 @@ dependencies = [
  "ah-daemon",
  "ah-devcontainer",
  "ah-domain-types",
+ "ah-egress-broker",
  "ah-enroll-config",
  "ah-executor-control-proto",
+ "ah-extras",
  "ah-fleetctl",
  "ah-followerd",
  "ah-fs-snapshots",
@@ -1183,6 +1190,7 @@ dependencies = [
  "ethereum_ssz",
  "ethereum_ssz_derive",
  "flate2",
+ "fs2",
  "futures-core",
  "futures-util",
  "gethostname 0.5.0",
@@ -1193,6 +1201,7 @@ dependencies = [
  "http-body 1.0.1",
  "http-body-util",
  "hyper-util",
+ "keyring-core",
  "libc",
  "llm-api-proxy",
  "nix 0.30.1",
@@ -1229,7 +1238,9 @@ dependencies = [
  "signal-hook",
  "spiffe",
  "sqlx",
+ "syn 2.0.117",
  "sysinfo",
+ "tar",
  "tempdir",
  "tempfile",
  "thiserror 1.0.69",
@@ -1725,6 +1736,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-egress-broker"
+version = "0.4.0"
+dependencies = [
+ "ah-sudo-broker",
+ "anyhow",
+ "libc",
+ "nix 0.30.1",
+ "sandbox-core",
+ "serde",
+ "serde_json",
+ "shlex 1.3.0",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "ah-enroll-config"
 version = "0.4.0"
 dependencies = [
@@ -1770,6 +1797,26 @@ dependencies = [
  "tokio",
  "tracing",
  "which 7.0.3",
+]
+
+[[package]]
+name = "ah-extras"
+version = "0.4.0"
+dependencies = [
+ "ah-domain-types",
+ "ah-vault-crypto",
+ "anyhow",
+ "blake3",
+ "chrono",
+ "config-core",
+ "dirs 5.0.1",
+ "hex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "toml 0.8.2",
+ "tracing",
 ]
 
 [[package]]
@@ -2694,6 +2741,7 @@ dependencies = [
  "ah-devcontainer",
  "ah-domain-types",
  "ah-executor-control-proto",
+ "ah-extras",
  "ah-followerd",
  "ah-fs-snapshots",
  "ah-fs-snapshots-traits",
@@ -2732,6 +2780,7 @@ dependencies = [
  "chrono",
  "ci-skip-tracker",
  "clap",
+ "config-core",
  "dashmap 6.2.1",
  "data-encoding",
  "dirs 5.0.1",
@@ -3163,6 +3212,7 @@ dependencies = [
  "ah-ipc",
  "ah-logging",
  "ah-mux",
+ "ah-mux-ah",
  "ah-mux-core",
  "ah-recorder",
  "ah-repo",
@@ -3330,6 +3380,7 @@ dependencies = [
  "ah-cloud-bootstrap",
  "chrono",
  "fs2",
+ "libc",
  "scopeguard",
  "serde",
  "serde_json",
@@ -3391,6 +3442,9 @@ dependencies = [
  "chrono",
  "fs2",
  "glob",
+ "hex",
+ "libc",
+ "rand_core 0.6.4",
  "regex",
  "serde",
  "serde_json",
@@ -15240,6 +15294,7 @@ dependencies = [
 name = "sandbox-core"
 version = "0.4.0"
 dependencies = [
+ "ah-egress-broker",
  "anyhow",
  "ci-skip-tracker",
  "nix 0.27.1",

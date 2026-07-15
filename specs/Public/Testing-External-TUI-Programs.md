@@ -92,6 +92,39 @@ runner.send_control('c').await?;  // Ctrl+C
 runner.send_control('d').await?;  // Ctrl+D
 ```
 
+### Mouse Input
+
+The runner emits SGR (mode 1006) mouse sequences, which crossterm parses when the
+program enables mouse capture. Available today:
+
+```rust
+runner.send_mouse_click(col, row).await?;   // 1-based coordinates
+runner.send_mouse_scroll_up(col, row).await?;
+runner.send_mouse_scroll_down(col, row).await?;
+```
+
+**Planned primitives** (required for the mouse-driven session-viewer features —
+click-to-open, footer switch, status-bar view switcher; see
+[Click-To-Open-File.md](Click-To-Open-File.md)):
+
+```rust
+// Mouse motion / hover — exercises hover-underline and overlay affordances
+runner.send_mouse_move(col, row).await?;
+// Button-held drag (press → move → release)
+runner.send_mouse_drag((c0, r0), (c1, r1)).await?;
+
+// Match-by-screen-content clicking — locate rendered text in the vt100 grid and
+// click it, without hard-coding coordinates that shift with layout.
+let (col, row) = runner.find_text("src/main.rs").expect("path on screen");
+runner.click_text("src/main.rs").await?;              // first occurrence
+runner.click_text_occurrence("RAN", 2).await?;        // Nth occurrence
+```
+
+These build on the existing `screen()` / `screen_contents()` vt100 inspection and
+back the real-agent E2E tests for the session-viewer surfaces. The WebUI E2E uses
+Playwright's native equivalents (`mouse.move`, coordinate `click`, `getByText`) so
+the **same scenario files** can assert click-to-open on every surface.
+
 ### Capturing Screenshots
 
 From the test runner side:

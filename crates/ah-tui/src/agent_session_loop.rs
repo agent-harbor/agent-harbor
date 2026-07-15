@@ -10,19 +10,20 @@
 //! viewer without reaching into internal constructors.
 
 use crate::session_viewer_deps::{AgentSessionDependencies, AgentSessionUiMode};
+use crate::switchable::ActiveUi;
 use crate::view::Theme;
-use crate::view::agent_session_view::render_agent_session;
-use crate::view::hit_test::HitTestRegistry;
-use crate::view_model::agent_session_model::AgentSessionMouseAction;
 use crate::view_model::agent_session_model::{AgentSessionMsg, AgentSessionViewModel};
 use crate::view_model::task_execution::{AgentActivityRow, InputType};
-use crate::viewer::{ViewerConfig, ViewerEventLoop, build_session_viewer_view_model};
+use crate::viewer::ViewerConfig;
 use ah_core::TaskManager;
+use ah_recorder::TerminalState;
 use crossbeam_channel as chan;
 use crossterm::event::Event;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use std::cell::RefCell;
 use std::mem::ManuallyDrop;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -57,41 +58,97 @@ pub(crate) fn spawn_activity_scheduler(
     })
 }
 
-/// Run an agent session UI (session viewer or Agent Activity mock).
+/// Snapshot a recorded vt100 [`TerminalState`] to a byte stream that recreates
+/// the same visible grid when replayed into a fresh parser. Used to seed the
+/// co-owned native SessionViewer across the `spawn_blocking` boundary (the
+/// `Rc<RefCell<TerminalState>>` itself is not `Send`).
+fn dump_terminal_state_bytes(state: &Rc<RefCell<TerminalState>>) -> Vec<u8> {
+    let ts = state.borrow();
+    let total = ts.total_output_lines_in_memory();
+    let mut out: Vec<u8> = Vec::new();
+    for i in 0..total {
+        if i > 0 {
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(&ts.line_content_formatted(ah_recorder::InMemoryLineIndex(i)));
+    }
+    out
+}
+
+/// Run an agent session UI. Session-Viewer-UI-Extensions M2 de-branches this
+/// dispatch: instead of choosing one of two loops for the whole session, it
+/// always runs the switchable loop and uses `deps.ui_mode` only to pick the
+/// *initial* active view. Both the native SessionViewer and the Agent Activity
+/// UI remain reachable at runtime via the F4 toggle / footer switch.
 pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Result<()> {
-    match deps.ui_mode {
-        AgentSessionUiMode::SessionViewer => {
-            let vm = build_session_viewer_view_model(
-                deps.recording_terminal_state.clone(),
-                &deps.viewer_config,
-                deps.autocomplete.clone(),
-                &deps.theme,
-            );
-            let mut loop_state = ViewerEventLoop::new_with_config(
-                vm,
-                deps.viewer_config.clone(),
-                deps.task_manager,
-                deps.terminal_config,
-                deps.theme.clone(),
-            )?;
-            loop_state.run().await?;
-            Ok(())
+    let initial_active = match deps.ui_mode {
+        AgentSessionUiMode::SessionViewer => ActiveUi::Native,
+        AgentSessionUiMode::AgentActivity => ActiveUi::Activity,
+    };
+    // Seed the co-owned native SessionViewer from the recorded terminal so it
+    // shows real content the moment the user switches to it.
+    let native_seed = dump_terminal_state_bytes(&deps.recording_terminal_state);
+    run_agent_activity_loop(
+        deps.viewer_config.clone(),
+        deps.task_manager,
+        deps.activity_entries,
+        deps.terminal_config,
+        deps.settings.clone(),
+        deps.autocomplete.clone(),
+        deps.theme.clone(),
+        deps.live_activity_rx,
+        deps.prompt_tx,
+        deps.show_task_entry,
+        Some(native_seed),
+        initial_active,
+        deps.terminal_link_spans,
+        deps.workspace_root,
+    )
+    .await
+}
+
+/// Dispatch an external-multiplexer editor launch decided by a click-to-open
+/// click (Session-Viewer-UI-Extensions M5). New-window placements open a window;
+/// pane/split placements split the current pane. Best-effort — failures (e.g. no
+/// mux server) are logged, not fatal.
+fn dispatch_external_editor_open(open: &crate::switchable::ExternalOpen) {
+    use ah_mux_core::{CommandOptions, Multiplexer, SplitDirection, WindowOptions};
+
+    if open.command.is_empty() {
+        return;
+    }
+    let command_line = open.command.join(" ");
+    let cwd = open.cwd.as_deref();
+    let mux = match ah_mux::multiplexer_by_name(&open.backend) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(backend = %open.backend, error = %e, "click-to-open: no mux backend");
+            return;
         }
-        AgentSessionUiMode::AgentActivity => {
-            run_agent_activity_loop(
-                deps.viewer_config.clone(),
-                deps.task_manager,
-                deps.activity_entries,
-                deps.terminal_config,
-                deps.settings.clone(),
-                deps.autocomplete.clone(),
-                deps.theme.clone(),
-                deps.live_activity_rx,
-                deps.prompt_tx,
-                deps.show_task_entry,
-            )
-            .await
-        }
+    };
+    let result = if open.placement.is_new_window() {
+        mux.open_window(&WindowOptions {
+            title: Some("editor"),
+            cwd,
+            init_command: Some(&command_line),
+            focus: true,
+            ..WindowOptions::default()
+        })
+        .map(|_| ())
+    } else {
+        let dir = open.placement.split_direction().unwrap_or(SplitDirection::Auto);
+        mux.split_pane(
+            None,
+            None,
+            dir,
+            None,
+            &CommandOptions { cwd, env: None },
+            Some(&command_line),
+        )
+        .map(|_| ())
+    };
+    if let Err(e) = result {
+        tracing::warn!(backend = %open.backend, error = %e, "click-to-open: editor launch failed");
     }
 }
 
@@ -120,6 +177,19 @@ pub struct AgentActivityParams {
     /// and, on a decision, calls `resolve(id, outcome)` here to unblock it.
     /// `None` when the broker is disarmed (the default) — no dialog ever shows.
     pub sudo_registry: Option<ah_sudo_broker::PendingRegistry>,
+    /// Recorded terminal dump used to seed the co-owned native SessionViewer
+    /// (Session-Viewer-UI-Extensions M2). `None` for structured-only sessions
+    /// (e.g. the ACP interactive path) where the native view starts empty.
+    pub native_terminal_seed: Option<Vec<u8>>,
+    /// Which view is active when the loop starts. Both remain reachable at
+    /// runtime via the F4 toggle / footer switch affordance.
+    pub initial_active: ActiveUi,
+    /// Terminal file-link source map (Session-Viewer-UI-Extensions M5): the
+    /// `SPAN_TERMINAL` link spans (M4) consumed by the native viewer's
+    /// click-to-open. Empty when no spans are available.
+    pub terminal_link_spans: Vec<ah_rest_api_contract::LinkSpan>,
+    /// Workspace root, used to read files opened in-viewer via click-to-open.
+    pub workspace_root: Option<std::path::PathBuf>,
 }
 
 /// Run the Agent Activity loop. This function is designed to be called from a separate thread.
@@ -139,6 +209,10 @@ pub fn run_agent_activity_on_thread(params: AgentActivityParams) -> anyhow::Resu
         params.show_task_entry,
         params.shutdown_tx,
         params.sudo_registry,
+        params.native_terminal_seed,
+        params.initial_active,
+        params.terminal_link_spans,
+        params.workspace_root,
     )
 }
 
@@ -178,21 +252,121 @@ fn run_agent_activity_loop_sync(
     show_task_entry: bool,
     shutdown_tx: Option<chan::Sender<()>>,
     sudo_registry: Option<ah_sudo_broker::PendingRegistry>,
+    // Session-Viewer-UI-Extensions M2: the co-owned native SessionViewer starts
+    // from this recorded terminal dump (bytes replayed into a fresh vt100 grid)
+    // and the initial active view is selected here. Both remain reachable at
+    // runtime via the F4 toggle / footer switch affordance.
+    native_terminal_seed: Option<Vec<u8>>,
+    initial_active: crate::switchable::ActiveUi,
+    terminal_link_spans: Vec<ah_rest_api_contract::LinkSpan>,
+    workspace_root: Option<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
-    crate::terminal::setup_terminal(terminal_config)
+    use crate::switchable::{
+        ActiveUi, CrosstermModeSwitch, NativeKeyOutcome, SwitchKeyOutcome, SwitchMouseOutcome,
+        SwitchableSession,
+    };
+
+    // The two UIs may want different terminal modes. The Agent Activity playback
+    // keeps native scrollback/selection (no alternate screen), while the native
+    // SessionViewer takes over the alternate screen with mouse capture. Set up
+    // the terminal for whichever view starts active.
+    let activity_config = terminal_config.clone();
+    let native_config = crate::terminal::TerminalConfig {
+        alternate_screen: true,
+        mouse_capture: true,
+        bracketed_paste: terminal_config.bracketed_paste,
+        ..crate::terminal::TerminalConfig::minimal()
+    };
+    let initial_config = match initial_active {
+        ActiveUi::Native => native_config.clone(),
+        ActiveUi::Activity => activity_config.clone(),
+    };
+    crate::terminal::setup_terminal(initial_config)
         .map_err(|e| anyhow::anyhow!("failed to setup terminal: {e}"))?;
     let backend = CrosstermBackend::new(std::io::stdout());
     // Wrap in ManuallyDrop to prevent ratatui's Terminal::drop() from panicking
     // when stdout/stderr are already closed (e.g. tmux pane killed during shutdown).
     // Terminal::drop() calls show_cursor() → eprintln!() on error → SIGABRT.
     let mut terminal = ManuallyDrop::new(Terminal::new(backend)?);
-    let mut hit_registry: HitTestRegistry<AgentSessionMouseAction> = HitTestRegistry::new();
+    let mut switch = CrosstermModeSwitch;
 
-    let mut view_model =
-        build_agent_activity_view_model(&viewer_config, settings, autocomplete, theme.clone());
+    // Build the native SessionViewer model over a fresh vt100 grid, seeded from
+    // the recorded terminal dump when available (M2 co-ownership). The Agent
+    // Activity model is built as before.
+    let native_terminal_state = Rc::new(RefCell::new(TerminalState::new_with_scrollback(
+        viewer_config.terminal_rows,
+        viewer_config.terminal_cols,
+        viewer_config.scrollback.max(1000),
+    )));
+    if let Some(seed) = native_terminal_seed {
+        native_terminal_state.borrow_mut().process_data(&seed);
+    }
+    let native_model = crate::viewer::build_session_viewer_view_model(
+        native_terminal_state,
+        &viewer_config,
+        autocomplete.clone(),
+        &theme,
+    );
+
+    let mut activity_model = build_agent_activity_view_model(
+        &viewer_config,
+        settings.clone(),
+        autocomplete,
+        theme.clone(),
+    );
 
     // Configure task entry visibility based on show_task_entry flag
-    view_model.set_show_task_entry(show_task_entry);
+    activity_model.set_show_task_entry(show_task_entry);
+
+    // Follower-pane split mode from config (Session-Viewer-UI-Extensions M3).
+    let follower_split_mode = settings.default_split_mode();
+    // Snapshot the settings for the M5 click-to-open configuration below, before
+    // `settings` is moved into the switchable session.
+    let session_settings = settings.clone();
+
+    let mut session = SwitchableSession::new(
+        initial_active,
+        native_model,
+        activity_model,
+        native_config,
+        activity_config,
+        settings,
+        theme.clone(),
+    );
+    session.set_follower_split_mode(follower_split_mode);
+
+    // Outer/new-pane multiplexer backend selection (Session-Viewer-UI-Extensions
+    // M3, ah-agent-record §6.0.4): prefer an already-active external multiplexer
+    // (so new top-level panes/windows are launched there), else the built-in
+    // `ah`. This governs only the outer/new-pane launch path; the session
+    // viewer's own internal splits/overlays always compose from `ah-mux-ah`.
+    let external_mux = ah_mux::detect_active_external_multiplexer();
+    let outer_backend = ah_mux::select_backend(external_mux.as_deref(), None);
+    tracing::debug!(
+        %outer_backend,
+        external = ?external_mux,
+        "session-viewer(M3): selected outer multiplexer backend for new top-level panes"
+    );
+    session.set_outer_backend(outer_backend);
+
+    // Click-to-open-file configuration (Session-Viewer-UI-Extensions M5).
+    // The native viewer draws the clickable file-path overlay and hit-tests
+    // clicks against the M4 source map; opened files land in the editor (under
+    // an external mux) or as an in-viewer view (built-in `ah`).
+    {
+        let settings = session_settings.clone();
+        session.set_click_to_open(settings.click_to_open());
+        session.set_file_open_split_mode(settings.file_open_split_mode());
+        session.set_editor_placement(settings.editor_placement());
+        session.set_editor_open_command(settings.editor_open_command());
+        session.set_editor_program(settings.editor_program());
+        if let Some(root) = workspace_root.clone() {
+            session.set_workspace_root(root);
+        }
+        if !terminal_link_spans.is_empty() {
+            session.set_terminal_link_spans(terminal_link_spans);
+        }
+    }
 
     // Use crossbeam channels for the main loop (like the dashboard).
     let (tx_input, rx_input) = chan::unbounded::<Event>();
@@ -270,14 +444,108 @@ fn run_agent_activity_loop_sync(
     // when no ticker thread runs; dropping it here would close the channel.
     let _sudo_tick_keepalive = tx_sudo_tick;
 
+    // Live-PTY pump (Session-Viewer-UI-Extensions M5): an in-viewer click-to-open
+    // opens a real `$EDITOR` process in a hosted pane's PTY. The blocking
+    // `chan::select_biased!` below would never notice the editor's output without
+    // a wakeup, so a lightweight ticker feeds a periodic signal into the select;
+    // on each tick we non-blockingly drain the interactive hosted pane(s) and
+    // close any whose child has exited. The pump is a cheap no-op when no editor
+    // pane is open (the read-only follower / no-hosted-view cases are untouched,
+    // preserving snapshot parity), so it is safe to run unconditionally.
+    let (tx_pty_tick, rx_pty_tick) = chan::unbounded::<()>();
+    {
+        let tx_pty_tick = tx_pty_tick.clone();
+        thread::spawn(move || {
+            while tx_pty_tick.send(()).is_ok() {
+                thread::sleep(Duration::from_millis(16));
+            }
+        });
+    }
+    let _pty_tick_keepalive = tx_pty_tick;
+
+    // Handle an Agent Activity message surfaced while the Activity UI is active.
+    // Returns `true` when the loop should quit. Kept as a closure-free helper via
+    // a macro-like block so the same handling runs for keyboard- and mouse-driven
+    // messages without duplicating the (borrow-sensitive) logic.
+    macro_rules! handle_activity_msg {
+        ($msg:expr) => {{
+            let mut should_quit = false;
+            match $msg {
+                AgentSessionMsg::QuitRequested => {
+                    if let Some(ref tx) = shutdown_tx {
+                        let _ = tx.send(());
+                    }
+                    should_quit = true;
+                }
+                AgentSessionMsg::RedrawRequested => needs_redraw = true,
+                // The runtime UI switch is intercepted by `handle_key` /
+                // `handle_mouse_click`; if it ever reaches here just redraw.
+                AgentSessionMsg::ToggleAgentActivityUi => needs_redraw = true,
+                AgentSessionMsg::TaskEntry(op) => {
+                    tracing::info!(?op, "agent_session_loop: TaskEntry message");
+                    if let Some(tx) = prompt_tx.as_ref() {
+                        let vm = session.activity_mut();
+                        let text = vm.task_entry().description.lines().join("\n");
+                        let text = text.trim();
+                        tracing::info!(?text, "agent_session_loop: sending prompt");
+                        if !text.is_empty() {
+                            vm.push_row(AgentActivityRow::UserInput {
+                                author: "YOU".to_string(),
+                                content: text.to_string(),
+                                input_type: InputType::Text,
+                                confirmed: false,
+                                timestamp: std::time::Instant::now(),
+                            });
+                            vm.task_entry_mut().clear();
+                            match tx.send(text.to_string()) {
+                                Ok(()) => tracing::info!("agent_session_loop: prompt sent successfully to channel"),
+                                Err(e) => tracing::error!(?e, "agent_session_loop: failed to send prompt to channel"),
+                            }
+                        }
+                    } else {
+                        tracing::warn!("agent_session_loop: prompt_tx is None");
+                    }
+                    needs_redraw = true;
+                }
+                AgentSessionMsg::ActivateControl { .. } => needs_redraw = true,
+                AgentSessionMsg::ForkAt(_) => needs_redraw = true,
+                AgentSessionMsg::AnswerQuestion { request, answer } => {
+                    tracing::info!(
+                        %request,
+                        %answer,
+                        "agent_session_loop: delivering inline question answer"
+                    );
+                    if let Some(tx) = prompt_tx.as_ref() {
+                        if let Err(e) = tx.send(answer) {
+                            tracing::error!(?e, "agent_session_loop: failed to deliver question answer");
+                        }
+                    } else {
+                        tracing::warn!("agent_session_loop: prompt_tx is None; cannot deliver question answer");
+                    }
+                    needs_redraw = true;
+                }
+                AgentSessionMsg::SudoDecision { id, outcome } => {
+                    if let Some(registry) = sudo_registry.as_ref() {
+                        let resolved = registry.resolve(id, outcome);
+                        tracing::info!(id, resolved, "agent_session_loop: posted sudo decision to broker");
+                    } else {
+                        tracing::warn!(id, "agent_session_loop: sudo decision with no broker registry");
+                    }
+                    needs_redraw = true;
+                }
+            }
+            should_quit
+        }};
+    }
+
     // Main event loop using blocking crossbeam select (like the dashboard).
     loop {
-        // Redraw before waiting if needed
+        // Redraw the ACTIVE UI before waiting if needed. The hidden model keeps
+        // ingesting its source (PTY bytes / SessionEvents) so it is up to date
+        // whenever it becomes visible again.
         if needs_redraw {
             needs_redraw = false;
-            terminal.draw(|f| {
-                render_agent_session(f, &view_model, &theme, Some(&mut hit_registry));
-            })?;
+            session.render(&mut *terminal)?;
         }
 
         chan::select_biased! {
@@ -296,113 +564,64 @@ fn run_agent_activity_loop_sync(
                             continue;
                         }
 
-                        if let Some(msg) = view_model.handle_key_with_minor_modes(key) {
-                            tracing::debug!(?msg, "agent_session_loop: received message");
-                            match msg {
-                                AgentSessionMsg::QuitRequested => {
-                                    // Signal shutdown to the main async loop before exiting.
+                        match session.handle_key(key, &mut switch)? {
+                            SwitchKeyOutcome::Toggled => needs_redraw = true,
+                            SwitchKeyOutcome::Composited => needs_redraw = true,
+                            SwitchKeyOutcome::Activity(msg) => {
+                                tracing::debug!(?msg, "agent_session_loop: received message");
+                                if handle_activity_msg!(msg) {
+                                    crate::terminal::cleanup_terminal();
+                                    return Ok(());
+                                }
+                            }
+                            SwitchKeyOutcome::Native(outcome) => match outcome {
+                                NativeKeyOutcome::Quit => {
                                     if let Some(ref tx) = shutdown_tx {
                                         let _ = tx.send(());
                                     }
                                     crate::terminal::cleanup_terminal();
                                     return Ok(());
                                 }
-                                AgentSessionMsg::RedrawRequested => needs_redraw = true,
-                                AgentSessionMsg::TaskEntry(op) => {
-                                    tracing::info!(?op, "agent_session_loop: TaskEntry message");
-                                    if let Some(tx) = prompt_tx.as_ref() {
-                                        let text =
-                                            view_model.task_entry().description.lines().join("\n");
-                                        let text = text.trim();
-                                        tracing::info!(?text, "agent_session_loop: sending prompt");
-                                        if !text.is_empty() {
-                                            // Create an unconfirmed user input row immediately
-                                            // for optimistic UI feedback
-                                            view_model.push_row(AgentActivityRow::UserInput {
-                                                author: "YOU".to_string(),
-                                                content: text.to_string(),
-                                                input_type: InputType::Text,
-                                                confirmed: false,
-                                                timestamp: std::time::Instant::now(),
-                                            });
-
-                                            // Clear the task entry after submission
-                                            view_model.task_entry_mut().clear();
-
-                                            // Send the prompt to the ACP client
-                                            match tx.send(text.to_string()) {
-                                                Ok(()) => tracing::info!("agent_session_loop: prompt sent successfully to channel"),
-                                                Err(e) => tracing::error!(?e, "agent_session_loop: failed to send prompt to channel"),
-                                            }
-                                        }
-                                    } else {
-                                        tracing::warn!("agent_session_loop: prompt_tx is None");
-                                    }
-                                    needs_redraw = true
-                                }
-                                AgentSessionMsg::ActivateControl { .. } => needs_redraw = true,
-                                AgentSessionMsg::ForkAt(_) => needs_redraw = true,
-                                AgentSessionMsg::AnswerQuestion { request, answer } => {
-                                    // Deliver the human's inline answer to a
-                                    // blocking AGENT QUESTION through the SAME
-                                    // answer/input channel the follow-up prompt
-                                    // uses (→ Session::deliver → the M4
-                                    // answer_question sink). No parallel path.
-                                    // Agent-Question-Automation M7.
-                                    tracing::info!(
-                                        %request,
-                                        %answer,
-                                        "agent_session_loop: delivering inline question answer"
-                                    );
-                                    if let Some(tx) = prompt_tx.as_ref() {
-                                        if let Err(e) = tx.send(answer) {
-                                            tracing::error!(?e, "agent_session_loop: failed to deliver question answer");
-                                        }
-                                    } else {
-                                        tracing::warn!("agent_session_loop: prompt_tx is None; cannot deliver question answer");
-                                    }
-                                    needs_redraw = true;
-                                }
-                                AgentSessionMsg::SudoDecision { id, outcome } => {
-                                    // Post the human decision back to the blocked
-                                    // broker, unblocking the escalated invocation.
-                                    if let Some(registry) = sudo_registry.as_ref() {
-                                        let resolved = registry.resolve(id, outcome);
-                                        tracing::info!(
-                                            id,
-                                            resolved,
-                                            "agent_session_loop: posted sudo decision to broker"
-                                        );
-                                    } else {
-                                        tracing::warn!(
-                                            id,
-                                            "agent_session_loop: sudo decision with no broker registry"
-                                        );
-                                    }
-                                    needs_redraw = true;
-                                }
-                            }
+                                NativeKeyOutcome::Redraw => needs_redraw = true,
+                                NativeKeyOutcome::None => {}
+                            },
+                            SwitchKeyOutcome::Ignored => {}
                         }
                     }
                     Event::Mouse(mouse) => {
-                        if let Some(hit) = hit_registry.hit_test(mouse.column, mouse.row) {
-                            if let Some(msg) = view_model.handle_mouse_action(hit.action) {
-                                match msg {
-                                    AgentSessionMsg::QuitRequested => {
-                                        // Signal shutdown to the main async loop before exiting.
-                                        if let Some(ref tx) = shutdown_tx {
-                                            let _ = tx.send(());
-                                        }
+                        use crossterm::event::{MouseButton, MouseEventKind};
+                        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                            match session.handle_mouse_click(mouse.column, mouse.row, &mut switch)? {
+                                SwitchMouseOutcome::Toggled => needs_redraw = true,
+                                SwitchMouseOutcome::Activity(Some(msg)) => {
+                                    if handle_activity_msg!(msg) {
                                         crate::terminal::cleanup_terminal();
                                         return Ok(());
                                     }
-                                    _ => needs_redraw = true,
                                 }
+                                SwitchMouseOutcome::Activity(None)
+                                | SwitchMouseOutcome::Native
+                                | SwitchMouseOutcome::Composited
+                                | SwitchMouseOutcome::Ignored => needs_redraw = true,
+                            }
+                            // M5: dispatch any external-mux editor launch decided
+                            // by the click (kept off the switchable session so it
+                            // stays side-effect free / unit-testable).
+                            if let Some(open) = session.take_pending_external_open() {
+                                dispatch_external_editor_open(&open);
+                            }
+                        } else if matches!(mouse.kind, MouseEventKind::Moved) {
+                            // M5: hover-underline the file-path link under the mouse.
+                            if session.handle_mouse_move(mouse.column, mouse.row) {
+                                needs_redraw = true;
                             }
                         }
                     }
-                    Event::Resize(_width, _height) => {
+                    Event::Resize(width, height) => {
                         let _ = terminal.autoresize();
+                        // M5: keep any live editor pane's PTY in step with the new
+                        // terminal geometry (SIGWINCH).
+                        session.resize_interactive_panes(width, height);
                         needs_redraw = true;
                     }
                     _ => {}
@@ -412,7 +631,9 @@ fn run_agent_activity_loop_sync(
             recv(rx_activity) -> msg => {
                 match msg {
                     Ok(row) => {
-                        view_model.push_row(row);
+                        // The Agent Activity model keeps ingesting rows whether or
+                        // not it is the active view (M2 hidden-model catch-up).
+                        session.activity_mut().push_row(row);
                         needs_redraw = true;
                     }
                     Err(_) => {
@@ -426,9 +647,18 @@ fn run_agent_activity_loop_sync(
                 // Poll the broker's pending-request registry and auto-raise the
                 // approval dialog when a request is pending and none is shown.
                 if let Some(registry) = sudo_registry.as_ref() {
-                    if maybe_open_pending_sudo(&mut view_model, registry) {
+                    if maybe_open_pending_sudo(session.activity_mut(), registry) {
                         needs_redraw = true;
                     }
+                }
+            }
+
+            recv(rx_pty_tick) -> _ => {
+                // M5 live-PTY pump: drain any hosted click-to-open editor pane and
+                // close it (returning focus to the session view) when its child
+                // exits. No-op when no editor pane is open.
+                if session.pump_and_reap_editors() {
+                    needs_redraw = true;
                 }
             }
         }
@@ -483,6 +713,10 @@ async fn run_agent_activity_loop(
     >,
     prompt_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     show_task_entry: bool,
+    native_terminal_seed: Option<Vec<u8>>,
+    initial_active: ActiveUi,
+    terminal_link_spans: Vec<ah_rest_api_contract::LinkSpan>,
+    workspace_root: Option<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
     // Convert tokio mpsc to crossbeam channel via a bridge thread if needed
     let crossbeam_rx = if let Some(rx_live) = live_activity_rx {
@@ -521,6 +755,10 @@ async fn run_agent_activity_loop(
             show_task_entry,
             None, // No shutdown_tx for async version
             None, // No sudo broker bridge for the async wrapper
+            native_terminal_seed,
+            initial_active,
+            terminal_link_spans,
+            workspace_root,
         )
     })
     .await?

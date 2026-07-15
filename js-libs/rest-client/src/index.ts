@@ -70,6 +70,16 @@ export type {
   FleetShape,
   LeaderPreference,
   FleetConfig,
+  // Extras management types (EX5)
+  ExtraMcpServerInfo,
+  ExtraCredentialInfo,
+  ExtraInfo,
+  ExtrasListResponse,
+  AddExtraRequest,
+  ExtrasMutationResponse,
+  // Marketplace catalog browse types (D10)
+  MarketplaceExtraSummary,
+  MarketplaceBrowseResponse,
   // Task types
   CreateTaskRequest,
   CreateTaskResponse,
@@ -138,6 +148,9 @@ export type {
   LlmRequestEvent,
   ContextFilesEvent,
   SessionAgentQuestionEvent,
+  LinkSpansEvent,
+  LinkSpanWire,
+  LinkTargetWire,
   SessionAgentQuestionKind,
   SessionAgentQuestionOption,
   AgentQuestionAnswer,
@@ -519,4 +532,5 @@ export {
   isLlmRequestEvent,
   isContextFilesEvent,
   isAgentQuestionEvent,
+  isLinkSpansEvent,
 } from './types.js';

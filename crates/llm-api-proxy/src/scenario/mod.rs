@@ -566,6 +566,40 @@ pub fn write_tool_definitions_fixture(
 /// — rather than the volatile request it was extracted from.
 pub const AGENT_REQUEST_FIXTURE_FILE: &str = "tools.json";
 
+/// The file name of the full-request fixture written alongside
+/// [`AGENT_REQUEST_FIXTURE_FILE`] ONLY when the archive is redirected to a
+/// throwaway directory (the `LLM_API_PROXY_AGENT_REQUESTS_DIR` seam that e2e
+/// tests use).
+///
+/// Unlike `tools.json` — which is the canonicalized tool-definition set only —
+/// `request.json` carries the FULL captured request body (`tools` + `system` +
+/// `messages`/`input`), so tests that must assert on the system prompt (the
+/// Extras skill-in-`system` proof, EX2b) can read it directly without any new
+/// proxy introspection endpoint. It is deliberately NEVER written into the
+/// git-tracked canonical corpus: the offline capture path
+/// ([`capture_agent_request`]) does not touch it.
+pub const AGENT_REQUEST_FULL_FIXTURE_FILE: &str = "request.json";
+
+/// Persist the full request body to `request_file` (typically
+/// `<base_dir>/{agent}/{version}/request.json`).
+///
+/// The companion to [`write_tool_definitions_fixture`], used only by the
+/// runtime save path when the archive has been redirected to a throwaway
+/// directory. It always rewrites (the body is small and the directory is a
+/// per-run temp), so the latest captured request is always readable by a test.
+pub fn write_full_request_fixture(
+    request_file: &std::path::Path,
+    request_body: &JsonValue,
+) -> Result<()> {
+    let json = serde_json::to_string_pretty(request_body).map_err(|e| Error::Scenario {
+        message: format!("Failed to serialize full request: {}", e),
+    })?;
+    std::fs::write(request_file, json).map_err(|e| Error::Scenario {
+        message: format!("Failed to write full agent request: {}", e),
+    })?;
+    Ok(())
+}
+
 /// Resolve the single canonical root under which agent-request fixtures live.
 ///
 /// Every consumer resolves the fixture location through this one function, so
@@ -1321,6 +1355,25 @@ impl ScenarioPlayer {
             let fixture_file =
                 base_dir.join(&agent_type).join(&agent_version).join(AGENT_REQUEST_FIXTURE_FILE);
             tracing::info!("SAVED AGENT REQUEST: {}", fixture_file.display());
+        }
+
+        // When the archive is redirected to a throwaway directory (the
+        // `LLM_API_PROXY_AGENT_REQUESTS_DIR` seam e2e tests use), ALSO persist
+        // the full request body alongside `tools.json`. `tools.json` carries
+        // only the canonicalized tool definitions, so a test that must assert
+        // on the system prompt (the Extras skill-in-`system` proof, EX2b) needs
+        // the full body. This is gated on the override so it never lands in the
+        // git-tracked canonical corpus, and never disturbs `tools.json`
+        // consumers (`capability_registry_fixtures`).
+        if self.agent_request_archive_override_set() {
+            let version_dir = base_dir.join(&agent_type).join(&agent_version);
+            std::fs::create_dir_all(&version_dir).map_err(|e| Error::Scenario {
+                message: format!("Failed to create agent-requests directory: {}", e),
+            })?;
+            write_full_request_fixture(
+                &version_dir.join(AGENT_REQUEST_FULL_FIXTURE_FILE),
+                request_body,
+            )?;
         }
         Ok(())
     }

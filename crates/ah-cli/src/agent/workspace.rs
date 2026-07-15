@@ -485,20 +485,16 @@ impl WorkspacePrepareArgs {
                 // macOS has the infrastructure on paper (DYLD_INSERT_LIBRARIES)
                 // but the provider plumbing isn't wired up yet, so we
                 // still bail there.
-                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 {
+                    // macOS interpose is wired up in the provider layer
+                    // (`prepare_writable_workspace` handles `AgentFsMode::Interpose`
+                    // via the ah-fs-snapshots daemon); the original macOS bail
+                    // predates that. Requires a running AgentFS interpose daemon.
                     tracing::debug!("Selected AgentFS Interpose provider");
                     Box::new(ah_fs_snapshots::AgentFsProvider::with_mode(
                         ah_fs_snapshots::AgentFsMode::Interpose,
                     ))
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    tracing::error!("AgentFS Interpose provider not yet wired up on macOS");
-                    anyhow::bail!(
-                        "Provider 'agentfs-interpose' is not yet wired up on macOS. \
-                         Try --fs-snapshots=agentfs-fskit or --fs-snapshots=auto"
-                    );
                 }
                 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
                 {
@@ -510,13 +506,19 @@ impl WorkspacePrepareArgs {
                 }
             }
             FsSnapshotsType::AgentfsFskit => {
+                // Explicit FSKit request. The production FSKit backend
+                // (`prepare_fskit_workspace`) is what `AgentFsMode::Auto`
+                // already selects on macOS, so pin the mode explicitly here
+                // rather than bailing — the original stub predates the FSKit
+                // implementation. Requires macOS 15.4+ with the AgentHarbor
+                // FSKit extension activated (the provider surfaces a clear
+                // error otherwise).
                 #[cfg(target_os = "macos")]
                 {
-                    tracing::error!("AgentFS FSKit provider not yet implemented for macOS");
-                    anyhow::bail!(
-                        "Provider 'agentfs-fskit' is not yet implemented. \
-                         Try --fs-snapshots=git or --fs-snapshots=auto"
-                    );
+                    tracing::debug!("Selected AgentFS FSKit provider");
+                    Box::new(ah_fs_snapshots::AgentFsProvider::with_mode(
+                        ah_fs_snapshots::AgentFsMode::FSKit,
+                    ))
                 }
                 #[cfg(not(target_os = "macos"))]
                 {

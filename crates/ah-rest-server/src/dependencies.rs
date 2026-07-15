@@ -77,6 +77,15 @@ pub trait TaskController: Send + Sync {
         Ok(())
     }
 
+    /// Forward an explicit terminal resize (cols, rows) to the running agent's
+    /// PTY. This is the opt-in "resize agent to fit" path used by the WebUI live
+    /// terminal — it is never invoked automatically (see the M8 layout rule that
+    /// the browser adapts to the agent's fixed grid rather than resizing it).
+    /// Default no-op for backends that do not expose PTY resize.
+    async fn inject_resize(&self, _session_id: &str, _cols: u16, _rows: u16) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Optional follower session socket path for attaching terminals.
     async fn session_socket_path(&self, _session_id: &str) -> anyhow::Result<Option<PathBuf>> {
         Ok(None)
@@ -122,6 +131,10 @@ impl TaskController for TaskExecutor {
 
     async fn inject_bytes(&self, session_id: &str, bytes: &[u8]) -> anyhow::Result<()> {
         self.inject_bytes(session_id, bytes).await
+    }
+
+    async fn inject_resize(&self, session_id: &str, cols: u16, rows: u16) -> anyhow::Result<()> {
+        self.inject_resize(session_id, cols, rows).await
     }
 
     async fn session_socket_path(&self, session_id: &str) -> anyhow::Result<Option<PathBuf>> {

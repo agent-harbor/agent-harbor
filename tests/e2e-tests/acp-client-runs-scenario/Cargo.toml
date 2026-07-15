@@ -60,6 +60,25 @@ harness = true
 [[test]]
 name = "live_tools"
 path = "tests/live_tools.rs"
+
+[[test]]
+name = "extras_proxy_surface"
+path = "tests/extras_proxy_surface.rs"
+harness = true
+
+[[test]]
+name = "extras_live_launch"
+path = "tests/extras_live_launch.rs"
+harness = true
+
+[[test]]
+name = "extras_cli_add_from_file"
+path = "tests/extras_cli_add_from_file.rs"
+harness = true
+
+[[test]]
+name = "extras_marketplace_roundtrip"
+path = "tests/extras_marketplace_roundtrip.rs"
 harness = true
 
 [[test]]
@@ -321,6 +340,9 @@ ah-core = { workspace = true }
 # Scenario format support
 ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
+# Extras model (EX0) — consumed by the EX2b proxy-surface e2e to build the
+# hermetic fixture Extra it materializes for each agent.
+ah-extras = { workspace = true }
 ah-ipc = { workspace = true }
 # Manager-Decision-Making M1: the decision framework (driven by a production
 # HTTP LLM against the proxy) and the delivery layer under test.
@@ -329,7 +351,12 @@ ah-local-db = { workspace = true }
 ah-manager-agent = { workspace = true }
 ah-mux-core = { workspace = true }
 ah-running-agent = { workspace = true }
+# Agent Activity UI view model + catch-up hydration (Session-Viewer-UI-Extensions M1).
+ah-tui = { workspace = true }
 ah-tui-multiplexer = { workspace = true }
+# EX4b flagship: seal the figma-pat service credential into a test vault so the
+# real `ah` launch injects it from the vault into the agent session sandbox.
+ah-vault = { workspace = true }
 
 # REST API support (for RestTaskManager)
 ah-rest-api-contract = { workspace = true }
@@ -432,6 +459,9 @@ stuck-binaries = { workspace = true }
 mock-agent = { workspace = true }
 # Additional test dependencies if needed
 serial_test = { workspace = true }
+# EX5b (`extras_cli_add_from_file`): parse the user-scope `[extras] default`
+# array to assert `ah extras add --from` appended the Extra.
+toml = { workspace = true }
 
 # Stuck command scenario tests (M33)
 [[test]]

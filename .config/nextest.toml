@@ -661,10 +661,11 @@ package(ah-mux) & (
 )
 | package(ah-recorder) & test(/^(passthrough_recorder|pty_utils)::tests::/)
 | package(ah-recorder) & binary(passthrough_recorder_windows_piped)
-| package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test))
+| package(ah-recorder) & binary(link_spans_persist)
+| package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test) | binary(mouse_primitives_test))
 | package(ah-core) & test(/local_task_manager::tests::tmux_/)
 | package(ah-tui) & (
-  binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests)$/)
+  binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open)$/)
   | test(/session_viewer_model::tests::dashboard_switch_(command_resolves_target_and_uses_explicit_client|ignores_stale_session_option)$/)
 )
 | package(ah-cli) & (
@@ -688,6 +689,7 @@ package(ah-mux) & (
 | package(acp-client-runs-scenario) & (
   binary(/native_tui/)
   | binary(/^(matrix_harness_parity|opencode_native_tui|retry_after_long_wait)$/)
+  | binary(dual_ui_fixture_gen)
 )
 | package(ide-e2e-harness) & binary(/^(cli_provisioning|page_object_.*|emacs_cold_start_bench|neovim_cold_start_bench|scenarios_)/)
 | package(ide-e2e-emacs) & binary(multiplexer_dispatch)
@@ -728,6 +730,39 @@ slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 # `ah daemon serve` + recorder UDS clients), so under unrestricted workspace
 # parallelism they race the access-point's per-upstream initialization or the
 # daemon's PID-file write. Cap concurrency to keep them deterministic.
+[[profile.default.overrides]]
+# EX4b flagship: `extras_live_launch` drives the REAL `ah <agent>` binary
+# end-to-end (build `ah` + fixture MCP, then launch a real agent through the LLM
+# API Proxy) once per matrix cell (Codex / Claude Code / OpenCode) and TWICE per
+# cell (the active + `--without` launches). Claude's headless turn alone runs
+# tens of seconds, so the whole matrix needs a generous budget well beyond the
+# default 60s ceiling. Serialize under acp-spawn-heavy so the many proxy/agent
+# forks do not flood the host.
+filter = 'package(acp-client-runs-scenario) & binary(extras_live_launch)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "120s", terminate-after = 6, grace-period = "20s" }
+
+[[profile.default.overrides]]
+# EX5b: `extras_cli_add_from_file` drives the REAL `ah extras add --from` CLI
+# and then the REAL `ah <agent>` binary end-to-end through the LLM API Proxy,
+# once per matrix cell (Codex / Claude Code / OpenCode) and TWICE per cell (the
+# active + `--without` launches) — same forking/time profile as the EX4b
+# flagship, so it shares the flagship's generous budget and serialization.
+filter = 'package(acp-client-runs-scenario) & binary(extras_cli_add_from_file)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "120s", terminate-after = 6, grace-period = "20s" }
+
+[[profile.default.overrides]]
+# EX6b: `extras_marketplace_roundtrip` drives the REAL `ah extras publish` +
+# `ah extras install --marketplace` CLIs and then the REAL `ah <agent>` binary
+# end-to-end through the LLM API Proxy, once per matrix cell (Codex / Claude
+# Code / OpenCode) and TWICE per cell (the active + `--without` launches) —
+# same forking/time profile as the EX4b flagship and EX5b, so it shares their
+# generous budget and serialization.
+filter = 'package(acp-client-runs-scenario) & binary(extras_marketplace_roundtrip)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "120s", terminate-after = 6, grace-period = "20s" }
+
 [[profile.default.overrides]]
 filter = 'package(acp-client-runs-scenario) & binary(session_file_ahr_agreement) & test(session_file_agreement_grok)'
 test-group = 'acp-spawn-heavy'
@@ -934,10 +969,11 @@ package(ah-mux) & (
 )
 | package(ah-recorder) & test(/^(passthrough_recorder|pty_utils)::tests::/)
 | package(ah-recorder) & binary(passthrough_recorder_windows_piped)
-| package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test))
+| package(ah-recorder) & binary(link_spans_persist)
+| package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test) | binary(mouse_primitives_test))
 | package(ah-core) & test(/local_task_manager::tests::tmux_/)
 | package(ah-tui) & (
-  binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests)$/)
+  binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open)$/)
   | test(/session_viewer_model::tests::dashboard_switch_(command_resolves_target_and_uses_explicit_client|ignores_stale_session_option)$/)
 )
 | package(ah-cli) & (
@@ -961,6 +997,7 @@ package(ah-mux) & (
 | package(acp-client-runs-scenario) & (
   binary(/native_tui/)
   | binary(/^(matrix_harness_parity|opencode_native_tui|retry_after_long_wait)$/)
+  | binary(dual_ui_fixture_gen)
 )
 | package(ide-e2e-harness) & binary(/^(cli_provisioning|page_object_.*|emacs_cold_start_bench|neovim_cold_start_bench|scenarios_)/)
 | package(ide-e2e-emacs) & binary(multiplexer_dispatch)

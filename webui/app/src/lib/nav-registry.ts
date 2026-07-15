@@ -115,6 +115,13 @@ const PORTAL_BILLING_SECTION: NavSection = {
       requires: 'billing',
     },
     {
+      name: 'Marketplace',
+      href: '/portal/marketplace',
+      icon: 'M16 11V7a4 4 0 00-8 0v4M5 9h14l1 12H4L5 9z',
+      exact: true,
+      requires: 'billing',
+    },
+    {
       name: 'Executors',
       href: '/portal/executors',
       icon: 'M5 12h14M5 12a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v4a2 2 0 01-2 2M5 12a2 2 0 00-2 2v4a2 2 0 002 2h14a2 2 0 002-2v-4a2 2 0 00-2-2m-2-4h.01M17 16h.01',

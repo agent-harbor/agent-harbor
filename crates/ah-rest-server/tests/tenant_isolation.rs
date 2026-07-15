@@ -417,6 +417,7 @@ fn sample_task_request(tenant_id: &str, prompt: &str) -> CreateTaskRequest {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
+        extras: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),

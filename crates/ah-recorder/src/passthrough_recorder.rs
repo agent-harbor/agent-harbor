@@ -211,6 +211,16 @@ pub struct PassthroughRecorderConfig {
     /// See specs/Public/Command-Execution-Tracing.md for the shim's
     /// contract.
     pub trace_shim_path: Option<PathBuf>,
+
+    /// M4: workspace root for the executor-side eager file-link resolver.
+    ///
+    /// When set, the recorder builds a workspace filename index (honoring
+    /// ignore rules) at start and scans PTY output for path tokens, appending
+    /// resolved link spans to the AHR as `RecAgentEvent` (`EVENT_TAG_LINK_SPANS`)
+    /// records alongside the `RecData`. When `None`, no link resolution is
+    /// performed and recordings stay byte-identical. See
+    /// `specs/Public/Click-To-Open-File.md`.
+    pub link_resolver_root: Option<PathBuf>,
 }
 
 /// Sendable handle used to stop a running [`PassthroughRecorder`].
@@ -255,6 +265,7 @@ impl Default for PassthroughRecorderConfig {
             mitm_proxy_listen: None,
             mitm_proxy_env: None,
             trace_shim_path: None,
+            link_resolver_root: None,
         }
     }
 }
@@ -1070,6 +1081,27 @@ impl PassthroughRecorder {
             workspace_root,
             ..Default::default()
         });
+
+        // M4: install the executor-side eager file-link scanner when a workspace
+        // root is configured. The workspace filename index is built once here
+        // (at the viewed snapshot) and reused for the whole recording.
+        if let Some(ref root) = config.link_resolver_root {
+            match crate::link_resolver::WorkspaceIndex::build(root) {
+                Ok(index) => {
+                    let resolver = crate::link_resolver::LinkResolver::new(
+                        index,
+                        None,
+                        std::collections::HashSet::new(),
+                    );
+                    recording_session
+                        .set_link_scanner(crate::link_resolver::TerminalLinkScanner::new(resolver));
+                    info!(root = %root.display(), "Installed eager file-link scanner");
+                }
+                Err(e) => {
+                    warn!(root = %root.display(), error = %e, "Failed to build workspace index for link resolver");
+                }
+            }
+        }
 
         let running = Arc::new(AtomicBool::new(true));
         let shutdown_notify = Arc::new(Notify::new());

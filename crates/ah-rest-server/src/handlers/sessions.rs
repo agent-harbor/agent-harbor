@@ -42,7 +42,10 @@ use ah_rest_api_contract::*;
 use axum::{
     Extension, Json,
     body::Body,
-    extract::{Path, Query, State},
+    extract::{
+        Path, Query, State,
+        ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
+    },
     http::{
         HeaderMap, HeaderValue, StatusCode,
         header::{CONTENT_DISPOSITION, CONTENT_TYPE},
@@ -53,7 +56,7 @@ use axum::{
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use chrono::{DateTime, Utc};
-use futures::{Stream, StreamExt, stream};
+use futures::{SinkExt, Stream, StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{self, json};
 use std::collections::{HashMap, HashSet};
@@ -443,6 +446,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
         SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
         SessionEvent::AgentQuestion(_) => "agent_question",
+        SessionEvent::LinkSpans(_) => "link_spans",
     }
 }
 
@@ -562,6 +566,9 @@ fn event_label(event: &SessionEvent) -> String {
                 "Agent question: {}",
                 prompt.trim().chars().take(80).collect::<String>()
             )
+        }
+        SessionEvent::LinkSpans(event) => {
+            format!("Link spans: {} span(s)", event.spans.len())
         }
     }
 }
@@ -3893,6 +3900,51 @@ struct SessionFileContext {
 }
 
 /// List files modified between a session's base and selected/head snapshot.
+/// On-demand fallback path resolution for manually selected text (M4).
+///
+/// `POST /api/v1/sessions/{id}/resolve-path`. The broker forwards to the
+/// executor that owns the workspace; here (local mode) we resolve against the
+/// session's workspace using the same eager filter the recorder uses, reusing
+/// the file-index machinery behind `list_session_files`. Returns ranked
+/// candidates + a `none | unique | ambiguous` resolution outcome. Off the hot
+/// path (see `specs/Public/Click-To-Open-File.md` §Transport).
+pub async fn resolve_session_path(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<ah_rest_api_contract::ResolvePathRequest>,
+) -> ServerResult<Json<ah_rest_api_contract::ResolvePathResponse>> {
+    let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let workspace_root = PathBuf::from(&internal_session.session.workspace.mount_path);
+
+    // Build the workspace filename index at the viewed snapshot (whole
+    // workspace, honoring ignore rules) and resolve the token.
+    let index = ah_recorder::link_resolver::WorkspaceIndex::build(&workspace_root)
+        .map_err(|e| ServerError::Internal(format!("failed to index workspace: {e}")))?;
+    let resolver = ah_recorder::link_resolver::LinkResolver::new(
+        index,
+        request.cwd.clone(),
+        std::collections::HashSet::new(),
+    );
+    let mut candidates = resolver.resolve(&request.token);
+
+    // Explicit line/col hints from the request override any suffix on the token.
+    if request.line.is_some() || request.col.is_some() {
+        for target in candidates.iter_mut() {
+            if let Some(line) = request.line {
+                target.line = line;
+            }
+            if let Some(col) = request.col {
+                target.col = col;
+            }
+        }
+    }
+
+    Ok(Json(
+        ah_rest_api_contract::ResolvePathResponse::from_candidates(candidates),
+    ))
+}
+
 pub async fn list_session_files(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
@@ -7188,6 +7240,237 @@ pub async fn stream_session_pty(
 
     Ok(Sse::new(combined)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")))
+}
+
+/// Query parameters for the live-terminal WebSocket.
+#[derive(Debug, Default, Deserialize)]
+pub struct TerminalWsQuery {
+    /// When set to a truthy value (`1`, `true`, `observer`, `readonly`), the
+    /// connection is a **read-only observer**: it receives PTY output but any
+    /// input frame it sends is dropped, never reaching the agent. Interactive
+    /// input is otherwise gated by session ownership (the tenant must own the
+    /// session, enforced by `require_tenant_session` before the upgrade).
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub observer: Option<String>,
+    #[serde(default)]
+    pub readonly: Option<String>,
+}
+
+impl TerminalWsQuery {
+    fn is_observer(&self) -> bool {
+        let truthy = |v: &Option<String>| {
+            matches!(
+                v.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+                Some("1") | Some("true") | Some("yes") | Some("observer") | Some("readonly")
+            )
+        };
+        matches!(
+            self.mode.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("observer") | Some("readonly") | Some("read-only")
+        ) || truthy(&self.observer)
+            || truthy(&self.readonly)
+    }
+}
+
+/// `GET /api/v1/sessions/{id}/terminal` — the bidirectional live-terminal
+/// WebSocket that backs the WebUI xterm.js panel (M8).
+///
+/// This is the single genuinely-new endpoint for M8. It is modelled on the
+/// noVNC reverse-proxy relay ([`crate::handlers::novnc_proxy`]): after the
+/// upgrade it runs two concurrent directions:
+///
+/// - **Outbound** (agent → browser): the existing [`TaskSocketHub`] backlog +
+///   live PTY broadcast (via `TaskController::subscribe_pty`, the same source
+///   the `/pty` SSE uses) is serialized to text JSON frames — `{"type":"pty",
+///   "data":<base64>}` for [`TaskManagerMessage::PtyData`] and `{"type":
+///   "resize","cols":c,"rows":r}` for [`TaskManagerMessage::PtyResize`] — so
+///   the browser can `term.write()` bytes and size its grid. Backlog frames are
+///   flushed first, then live frames follow, so a late viewer catches up.
+/// - **Inbound** (browser → agent): keystrokes arrive as binary frames (raw
+///   bytes) or `{"type":"input","data":<base64>}` text frames and are forwarded
+///   via [`TaskController::inject_bytes`]; an explicit `{"type":"resize",...}`
+///   forwards via [`TaskController::inject_resize`] (the opt-in "resize agent to
+///   fit"). No new fan-out or persistence is introduced.
+///
+/// Authorization: `require_tenant_session` gates *access* (the tenant must own
+/// the session) before the upgrade — an unauthorized tenant gets a REST error
+/// and never opens the socket. A connection that opts into observer mode
+/// (`?mode=observer`) is **output-only**: its input frames are dropped and
+/// never reach the agent, supporting multiple concurrent viewers where only the
+/// owner drives the terminal.
+pub async fn stream_session_terminal(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Query(query): Query<TerminalWsQuery>,
+    ws: WebSocketUpgrade,
+) -> ServerResult<Response> {
+    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+
+    let controller = state
+        .task_controller
+        .as_ref()
+        .ok_or_else(|| ServerError::NotImplemented("terminal streaming not available".into()))?
+        .clone();
+
+    let (backlog, receiver) = controller.subscribe_pty(&session_id).await.map_err(|_| {
+        ServerError::NotImplemented("terminal streaming not available for this session".into())
+    })?;
+
+    let can_inject = !query.is_observer();
+
+    Ok(ws.on_upgrade(move |socket| async move {
+        relay_terminal_ws(
+            socket, controller, session_id, backlog, receiver, can_inject,
+        )
+        .await;
+    }))
+}
+
+/// Serialize a PTY frame to the text JSON envelope the xterm.js client consumes.
+/// Returns `None` for frames the terminal panel does not render.
+fn pty_to_ws_message(msg: &TaskManagerMessage) -> Option<WsMessage> {
+    let payload = match msg {
+        TaskManagerMessage::PtyData(bytes) => {
+            json!({ "type": "pty", "encoding": "base64", "data": B64.encode(bytes) })
+        }
+        TaskManagerMessage::PtyResize((cols, rows)) => {
+            json!({ "type": "resize", "cols": cols, "rows": rows })
+        }
+        TaskManagerMessage::CommandChunk(chunk) => {
+            json!({
+                "type": "pty",
+                "encoding": "base64",
+                "data": B64.encode(&chunk.data),
+                "stream": if chunk.stream == 1 { "stderr" } else { "stdout" },
+            })
+        }
+        TaskManagerMessage::PtyExit(code) => {
+            json!({ "type": "exit", "code": code })
+        }
+        _ => return None,
+    };
+    Some(WsMessage::Text(payload.to_string()))
+}
+
+/// Bridge a browser terminal WebSocket to the session's PTY: backlog + live
+/// output outbound, keystrokes/resize inbound. `can_inject` gates the input
+/// direction so observers are output-only.
+async fn relay_terminal_ws(
+    socket: WebSocket,
+    controller: Arc<dyn crate::dependencies::TaskController>,
+    session_id: String,
+    backlog: Vec<TaskManagerMessage>,
+    mut receiver: tokio::sync::broadcast::Receiver<TaskManagerMessage>,
+    can_inject: bool,
+) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    // Outbound: flush backlog, then follow the live broadcast.
+    let outbound_session = session_id.clone();
+    let outbound = async move {
+        for msg in backlog {
+            if let Some(frame) = pty_to_ws_message(&msg) {
+                if ws_tx.send(frame).await.is_err() {
+                    return;
+                }
+            }
+        }
+        loop {
+            match receiver.recv().await {
+                Ok(msg) => {
+                    if let Some(frame) = pty_to_ws_message(&msg) {
+                        if ws_tx.send(frame).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    warn!(
+                        session_id = %outbound_session,
+                        skipped,
+                        "Terminal WS subscriber lagged; continuing"
+                    );
+                }
+                Err(RecvError::Closed) => return,
+            }
+        }
+    };
+
+    // Inbound: forward keystrokes/resize (only when authorized to inject).
+    let inbound_controller = Arc::clone(&controller);
+    let inbound_session = session_id.clone();
+    let inbound = async move {
+        while let Some(Ok(msg)) = ws_rx.next().await {
+            match msg {
+                WsMessage::Binary(bytes) => {
+                    if can_inject && !bytes.is_empty() {
+                        let _ = inbound_controller.inject_bytes(&inbound_session, &bytes).await;
+                    }
+                }
+                WsMessage::Text(text) => {
+                    handle_terminal_ws_text(
+                        inbound_controller.as_ref(),
+                        &inbound_session,
+                        &text,
+                        can_inject,
+                    )
+                    .await;
+                }
+                WsMessage::Close(_) => break,
+                _ => {}
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = outbound => {}
+        _ = inbound => {}
+    }
+}
+
+/// Decode and dispatch a text control frame from the terminal WS. Observer
+/// connections (`can_inject == false`) silently drop every input/resize frame.
+async fn handle_terminal_ws_text(
+    controller: &dyn crate::dependencies::TaskController,
+    session_id: &str,
+    text: &str,
+    can_inject: bool,
+) {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return;
+    };
+    match value.get("type").and_then(|v| v.as_str()) {
+        Some("input") => {
+            if !can_inject {
+                return;
+            }
+            let bytes = match value.get("encoding").and_then(|v| v.as_str()) {
+                Some("base64") => {
+                    value.get("data").and_then(|v| v.as_str()).and_then(|s| B64.decode(s).ok())
+                }
+                _ => value.get("data").and_then(|v| v.as_str()).map(|s| s.as_bytes().to_vec()),
+            };
+            if let Some(bytes) = bytes {
+                if !bytes.is_empty() {
+                    let _ = controller.inject_bytes(session_id, &bytes).await;
+                }
+            }
+        }
+        Some("resize") => {
+            if !can_inject {
+                return;
+            }
+            let cols = value.get("cols").and_then(|v| v.as_u64());
+            let rows = value.get("rows").and_then(|v| v.as_u64());
+            if let (Some(cols), Some(rows)) = (cols, rows) {
+                let _ = controller.inject_resize(session_id, cols as u16, rows as u16).await;
+            }
+        }
+        _ => {}
+    }
 }
 
 fn legacy_ahr_tail_stream(

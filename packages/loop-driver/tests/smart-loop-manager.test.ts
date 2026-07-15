@@ -19,6 +19,7 @@ import { describe, it, expect } from 'vitest';
 
 import {
   ManagerHeartbeatRunner,
+  consentBoundaryFromCategories,
   parseManagerDecision,
   renderHeartbeatDecisionPrompt,
   renderAnswerQuestionPrompt,
@@ -325,6 +326,134 @@ describe('ManagerHeartbeatRunner — Answer-Implementer-Question (parked session
 
     // Falls through to the active-session path
     expect(results[0]!.sessionId).toBe('sess-103');
+    expect(results[0]!.deliveredVia).toBe('session-prompt');
+    expect(capturedPrompts).toHaveLength(1);
+  });
+});
+
+// =============================================================================
+// Consent boundary — `ah implement --auto-answer` category gate
+// =============================================================================
+
+describe('consentBoundaryFromCategories', () => {
+  it('treats an empty/undefined set as fully permissive (legacy behaviour)', () => {
+    for (const cats of [[], undefined]) {
+      const b = consentBoundaryFromCategories(cats);
+      expect(b).toEqual({
+        allowContinue: true,
+        allowAsyncFeedback: true,
+        allowAnswerBlocking: true,
+        allowProductDecision: true,
+      });
+    }
+  });
+
+  it('maps `none` to continue-only', () => {
+    expect(consentBoundaryFromCategories(['none'])).toEqual({
+      allowContinue: true,
+      allowAsyncFeedback: false,
+      allowAnswerBlocking: false,
+      allowProductDecision: false,
+    });
+  });
+
+  it('maps `questions` / `permissions` to answer-blocking only', () => {
+    expect(consentBoundaryFromCategories(['questions']).allowAnswerBlocking).toBe(true);
+    expect(consentBoundaryFromCategories(['questions']).allowAsyncFeedback).toBe(false);
+    expect(consentBoundaryFromCategories(['permissions']).allowAnswerBlocking).toBe(true);
+  });
+
+  it('maps `feedback` to async-feedback only, and `all` to everything', () => {
+    expect(consentBoundaryFromCategories(['feedback'])).toMatchObject({
+      allowAsyncFeedback: true,
+      allowAnswerBlocking: false,
+    });
+    expect(consentBoundaryFromCategories(['all'])).toEqual({
+      allowContinue: true,
+      allowAsyncFeedback: true,
+      allowAnswerBlocking: true,
+      allowProductDecision: true,
+    });
+  });
+});
+
+describe('ManagerHeartbeatRunner — consent boundary gate', () => {
+  it('defers a parked question when `--auto-answer none` even with high bias', async () => {
+    const sessions: SessionSummary[] = [
+      { id: 'sess-201', state: 'parked', recentMessages: 'Which database?' },
+    ];
+    const feedbackRequests: FeedbackRequest[] = [
+      {
+        id: 'req-201',
+        sessionId: 'sess-201',
+        question: 'Which database should I use?',
+        options: ['Postgres', 'MySQL'],
+        createdAt: new Date(Date.now() - 3_600_000), // 1h ago → bias fully ramped
+      },
+    ];
+    const capturedResponds: Array<{ requestId: string; answer: string }> = [];
+
+    const runner = makeRunner({
+      sessions,
+      feedbackRequests,
+      llmResponse: 'Answer: Use Postgres.',
+      capturedResponds,
+    });
+
+    // High bias would normally answer; `none` forbids answering blocking questions.
+    const results = await runner.run({ autonomyBias: 0.9, autoAnswerCategories: ['none'] });
+
+    expect(results[0]!.action).toBe('defer');
+    expect(results[0]!.deliveredVia).toBe('none');
+    expect(capturedResponds).toHaveLength(0);
+  });
+
+  it('answers a parked question when `--auto-answer questions` permits it', async () => {
+    const sessions: SessionSummary[] = [
+      { id: 'sess-202', state: 'parked', recentMessages: 'Which database?' },
+    ];
+    const feedbackRequests: FeedbackRequest[] = [
+      {
+        id: 'req-202',
+        sessionId: 'sess-202',
+        question: 'Which database should I use?',
+        options: ['Postgres', 'MySQL'],
+        createdAt: new Date(Date.now() - 3_600_000),
+      },
+    ];
+    const capturedResponds: Array<{ requestId: string; answer: string }> = [];
+
+    const runner = makeRunner({
+      sessions,
+      feedbackRequests,
+      llmResponse: 'Answer: Use Postgres, the project standard.',
+      capturedResponds,
+    });
+
+    const results = await runner.run({ autonomyBias: 0.9, autoAnswerCategories: ['questions'] });
+
+    expect(results[0]!.action).toBe('answer');
+    expect(results[0]!.deliveredVia).toBe('feedback-respond');
+    expect(capturedResponds).toHaveLength(1);
+  });
+
+  it('downgrades async-feedback to continue when `--auto-answer` excludes feedback', async () => {
+    const sessions: SessionSummary[] = [
+      { id: 'sess-203', state: 'active', recentMessages: 'Should I use Postgres or MySQL?' },
+    ];
+    const capturedPrompts: Array<{ sessionId: string; message: string }> = [];
+
+    const runner = makeRunner({
+      sessions,
+      llmResponse:
+        'I will open a feedback request to ask the user and steer the implementer meanwhile.',
+      capturedPrompts,
+    });
+
+    // `questions` permits answering blocking questions but NOT opening async feedback.
+    const results = await runner.run({ autonomyBias: 0.5, autoAnswerCategories: ['questions'] });
+
+    expect(results[0]!.action).toBe('continue');
     expect(results[0]!.deliveredVia).toBe('session-prompt');
     expect(capturedPrompts).toHaveLength(1);
   });

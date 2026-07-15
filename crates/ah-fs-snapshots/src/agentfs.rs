@@ -1662,9 +1662,20 @@ impl FsSnapshotProvider for AgentFsProvider {
                             .branch_bind(&branch.id, Some(std::process::id()))
                             .map_err(|e| Error::provider(e.to_string()))?;
 
+                        // Mirror `prepare_agentfs_workspace`: expose the HostFs
+                        // backstore upper-layer root as `exec_path` so the sandbox's
+                        // `workspace_path != exec_dir` check fires and bind-mounts the
+                        // backstore over the application's workspace path. Returning the
+                        // plain workspace path here would make branch writes land in the
+                        // source tree (CoW isolation broken). Falls back to the workspace
+                        // path only when the harness can't surface a distinct backstore.
+                        // See AgentFS.md §"Interpose Mode Critical Requirements".
+                        let exec_path =
+                            harness.backstore_root().unwrap_or_else(|| workspace_path.clone());
+
                         let cleanup_token = generate_unique_id();
                         let session = AgentFsSession {
-                            harness,
+                            harness: harness.clone(),
                             cleanup_token: cleanup_token.clone(),
                             workspace_path: workspace_path.clone(),
                             source_repo,
@@ -1674,6 +1685,14 @@ impl FsSnapshotProvider for AgentFsProvider {
                             readonly_exports: Vec::new(),
                         };
 
+                        // Bind subsequent interposed processes to this branch and
+                        // forward the workspace/backstore roots, exactly as the initial
+                        // workspace preparation does, so a launched branch session is
+                        // isolated the same way.
+                        harness.set_branch_id_env(&branch.id);
+                        std::env::set_var("AGENTFS_INTERPOSE_WORKSPACE_ROOT", &workspace_path);
+                        std::env::set_var("AGENTFS_INTERPOSE_BACKSTORE_ROOT", &exec_path);
+
                         self._state
                             .lock()
                             .expect("AgentFS provider state poisoned")
@@ -1681,7 +1700,7 @@ impl FsSnapshotProvider for AgentFsProvider {
                             .insert(cleanup_token.clone(), MacOsSession::Interpose(session));
 
                         return Ok(PreparedWorkspace {
-                            exec_path: workspace_path,
+                            exec_path,
                             working_copy: requested_mode,
                             provider: SnapshotProviderKind::AgentFs,
                             cleanup_token,
@@ -2299,9 +2318,21 @@ impl FsSnapshotProvider for AgentFsProvider {
 
             match session {
                 Some(MacOsSession::Fuse(_)) => Ok(()),
+                // Interpose branches are daemon-backed and cross-process
+                // handoff-able: the returned cleanup token encodes the daemon
+                // token (`interpose_cleanup_token_for_daemon_token`), and a later
+                // process's `cleanup(token)` tears the branch down via the daemon
+                // (`cleanup_interpose_branch_from_env`) even with no in-memory
+                // session. Removing the session from the map above already
+                // disarms provider-drop teardown, so returning Ok leaves the
+                // daemon branch alive for the token-based owner — exactly the
+                // FUSE handoff contract. Without this, `ah branch create
+                // --fs-snapshots agentfs-interpose` fails to hand off.
+                Some(MacOsSession::Interpose(_)) => Ok(()),
                 #[cfg(target_os = "macos")]
                 Some(MacOsSession::FSKit(session)) if !session.owns_mount => Ok(()),
-                Some(session) => {
+                #[cfg(target_os = "macos")]
+                Some(session @ MacOsSession::FSKit(_)) => {
                     self._state
                         .lock()
                         .expect("AgentFS provider state poisoned")
