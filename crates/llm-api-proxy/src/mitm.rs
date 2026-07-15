@@ -586,6 +586,20 @@ where
         None => None,
     };
 
+    // Tool results are carried by the next request, so record that evidence
+    // before forwarding upstream. Codex may reset an HTTP/2 response stream
+    // after it has received enough output to continue; tying request evidence
+    // to response completion would then leave the preceding tool unresolved.
+    if let Some(tx) = context.event_tx.as_ref().filter(|_| inference_endpoint) {
+        emit_mitm_request_events(
+            tx,
+            &context.expected_tools,
+            &context.completed_tools,
+            &request.target,
+            &request_body,
+        );
+    }
+
     // Session-Analytics M0 agent-wait-time capture: measure the live request
     // window (wall-clock start + total latency) around the upstream forward so
     // the emitted `LlmApiCallData` carries real timing, not zeros.
@@ -771,6 +785,19 @@ async fn handle_h2_request(
         ),
         None => None,
     };
+
+    // Request-side tool-result evidence must not depend on the lifetime of the
+    // response stream. In particular, Codex legitimately resets completed SSE
+    // streams while moving on to its next turn.
+    if let Some(tx) = context.event_tx.as_ref().filter(|_| inference_endpoint) {
+        emit_mitm_request_events(
+            tx,
+            &context.expected_tools,
+            &context.completed_tools,
+            target,
+            &request_body,
+        );
+    }
 
     // Session-Analytics M0 agent-wait-time capture (see the HTTP/1.1 path).
     let request_started_at_ns = now_unix_nanos();
@@ -1794,10 +1821,26 @@ async fn send_h2_upstream_response_stream(
     let mut stream_rehydrate = rehydrator.filter(|r| !r.is_noop()).map(|r| r.stream());
     let mut terminal_detector = terminate_on_sse_terminal.then(SseTerminalDetector::default);
     let mut allowlist_scan = allowlist.map(|list| AllowlistPopulator::new(list.clone()));
-    while let Some(chunk) = upstream_stream.next().await {
-        let chunk = chunk.context("read upstream response chunk")?;
+    let mut saw_sse_terminal = false;
+    let mut saw_complete_responses_tool_call = false;
+    while let Some(chunk_result) = upstream_stream.next().await {
+        let chunk = match chunk_result {
+            Ok(chunk) => chunk,
+            Err(error) if saw_complete_responses_tool_call => {
+                tracing::debug!(
+                    %error,
+                    "upstream HTTP/2 SSE ended after a complete Responses tool call"
+                );
+                break;
+            }
+            Err(error) => return Err(error).context("read upstream response chunk"),
+        };
         response_body_bytes += chunk.len();
         append_response_summary(&mut response_summary, &chunk);
+        saw_complete_responses_tool_call = terminate_on_sse_terminal
+            && std::str::from_utf8(&response_summary)
+                .ok()
+                .is_some_and(sse_text_has_complete_responses_tool_call);
         // Happens-before handshake: register any complete tool_use command before
         // releasing this chunk to the agent (see the HTTP/1.1 path).
         if let Some(populator) = allowlist_scan.as_mut() {
@@ -1811,21 +1854,62 @@ async fn send_h2_upstream_response_stream(
             Some(state) => state.push(&chunk),
             None => chunk.to_vec(),
         };
+        let chunk_has_sse_terminal =
+            terminal_detector.as_mut().is_some_and(|detector| detector.observe(&chunk));
         if !outbound.is_empty() {
-            send_h2_data(send_stream, Bytes::from(outbound), false).await?;
+            if let Err(error) = send_h2_data(send_stream, Bytes::from(outbound), false).await {
+                if !chunk_has_sse_terminal && !saw_complete_responses_tool_call {
+                    return Err(error);
+                }
+                // Codex treats the Responses API's `[DONE]` marker as the
+                // authoritative end of an SSE turn and may reset the HTTP/2
+                // stream immediately after consuming it. The complete
+                // upstream response is still valid capture evidence, so let
+                // the caller emit its expected/tool-result events instead of
+                // discarding them because the redundant downstream END_STREAM
+                // raced with that reset.
+                tracing::debug!(
+                    %error,
+                    "downstream reset HTTP/2 stream after complete SSE response evidence"
+                );
+                break;
+            }
         }
-        if terminal_detector.as_mut().is_some_and(|detector| detector.observe(&chunk)) {
+        if chunk_has_sse_terminal {
+            saw_sse_terminal = true;
             break;
         }
     }
+    // Codex may dispatch a Responses tool as soon as its streamed argument
+    // deltas form valid JSON, without waiting for the redundant
+    // arguments.done/response.completed/[DONE] trailers. Retaining this
+    // evidence lets the MITM emit the expected event and correlate the later
+    // ToolResult even when the downstream stream reset wins that race.
+    let has_terminal_capture_evidence = saw_sse_terminal || saw_complete_responses_tool_call;
     if let Some(state) = stream_rehydrate {
         let (tail, outcome) = state.finish();
         if !tail.is_empty() {
-            send_h2_data(send_stream, Bytes::from(tail), false).await?;
+            if let Err(error) = send_h2_data(send_stream, Bytes::from(tail), false).await {
+                if !has_terminal_capture_evidence {
+                    return Err(error);
+                }
+                tracing::debug!(
+                    %error,
+                    "downstream reset HTTP/2 stream while flushing terminal SSE rehydration tail"
+                );
+            }
         }
         emit_rehydration_events(context, session_id, &outcome);
     }
-    send_h2_data(send_stream, Bytes::new(), true).await?;
+    if let Err(error) = send_h2_data(send_stream, Bytes::new(), true).await {
+        if !has_terminal_capture_evidence {
+            return Err(error);
+        }
+        tracing::debug!(
+            %error,
+            "downstream reset HTTP/2 stream before redundant terminal END_STREAM"
+        );
+    }
     Ok((response_body_bytes, response_summary))
 }
 
@@ -2373,6 +2457,10 @@ fn sse_text_has_terminal_event(text: &str) -> bool {
     })
 }
 
+fn sse_text_has_complete_responses_tool_call(text: &str) -> bool {
+    complete_responses_sse_tool_calls(text).next().is_some()
+}
+
 async fn write_error_response<W>(writer: &mut W, status: u16, reason: &str) -> Result<()>
 where
     W: AsyncWrite + Unpin,
@@ -2813,6 +2901,86 @@ fn emit_shield_decision(
     }
 }
 
+fn emit_mitm_request_events(
+    tx: &broadcast::Sender<ExpectedEventRequest>,
+    expected_tools: &Arc<Mutex<HashMap<String, ExpectedEventData>>>,
+    completed_tools: &Arc<Mutex<HashSet<String>>>,
+    path: &str,
+    request_body: &[u8],
+) {
+    emit_cursor_tool_results(tx, expected_tools, completed_tools, path, request_body);
+
+    if let Ok(request_json) = serde_json::from_slice::<serde_json::Value>(request_body) {
+        for tool_use_id in tool_result_ids_from_request(&request_json, path) {
+            let event =
+                expected_tools.lock().ok().and_then(|tools| tools.get(&tool_use_id).cloned());
+            let is_new_result =
+                completed_tools.lock().ok().is_none_or(|mut tools| tools.insert(tool_use_id));
+            if let Some(event) = event.filter(|_| is_new_result) {
+                let _ = tx.send(ExpectedEventRequest::ToolResult(event));
+            }
+        }
+
+        emit_codex_implicit_interrupt_result(
+            tx,
+            expected_tools,
+            completed_tools,
+            path,
+            &request_json,
+        );
+    }
+}
+
+/// Codex keeps most tool calls and results in the next Responses request, but
+/// local collaboration cancellation is represented differently: after an
+/// `interrupt_agent` call it resumes the parent with an `agent_message` from
+/// the child and omits the manager call/result pair from model history. That
+/// resumed-parent message is still positive evidence that the manager tool
+/// finished. Complete only the newest unresolved interrupt so an unrelated
+/// sub-agent request cannot close a parent lifecycle boundary prematurely.
+fn emit_codex_implicit_interrupt_result(
+    tx: &broadcast::Sender<ExpectedEventRequest>,
+    expected_tools: &Arc<Mutex<HashMap<String, ExpectedEventData>>>,
+    completed_tools: &Arc<Mutex<HashSet<String>>>,
+    path: &str,
+    request: &serde_json::Value,
+) {
+    if !path.contains("/responses")
+        || !request.get("input").and_then(serde_json::Value::as_array).is_some_and(|input| {
+            input.iter().any(|item| {
+                item.get("type").and_then(serde_json::Value::as_str) == Some("agent_message")
+            })
+        })
+    {
+        return;
+    }
+
+    let completed = completed_tools.lock().ok().map(|tools| tools.clone()).unwrap_or_default();
+    let pending_interrupt = expected_tools.lock().ok().and_then(|tools| {
+        tools
+            .values()
+            .filter(|event| {
+                event.tool_name_str().ok() == Some("interrupt_agent")
+                    && event.tool_use_id_str().ok().is_some_and(|id| !completed.contains(id))
+            })
+            .max_by_key(|event| event.received_at_ns)
+            .cloned()
+    });
+    let Some(event) = pending_interrupt else {
+        return;
+    };
+    let Ok(tool_use_id) = event.tool_use_id_str() else {
+        return;
+    };
+    let is_new_result = completed_tools
+        .lock()
+        .ok()
+        .is_none_or(|mut tools| tools.insert(tool_use_id.to_string()));
+    if is_new_result {
+        let _ = tx.send(ExpectedEventRequest::ToolResult(event));
+    }
+}
+
 fn emit_mitm_events(
     tx: &broadcast::Sender<ExpectedEventRequest>,
     expected_tools: &Arc<Mutex<HashMap<String, ExpectedEventData>>>,
@@ -2823,24 +2991,6 @@ fn emit_mitm_events(
 ) {
     let session_id = capture.origin_host.as_str();
     let request_json = serde_json::from_slice::<serde_json::Value>(request_body).ok();
-
-    emit_cursor_tool_results(
-        tx,
-        expected_tools,
-        completed_tools,
-        &capture.path,
-        request_body,
-    );
-
-    if let Some(request_json) = request_json.as_ref() {
-        for tool_use_id in tool_result_ids_from_request(request_json, &capture.path) {
-            let event =
-                expected_tools.lock().ok().and_then(|tools| tools.get(&tool_use_id).cloned());
-            if let Some(event) = event {
-                let _ = tx.send(ExpectedEventRequest::ToolResult(event));
-            }
-        }
-    }
 
     let cursor_request_id = crate::cursor_proto::parse_bidi_request_id_body(request_body)
         .unwrap_or_else(|| session_id.to_string());
@@ -3090,7 +3240,160 @@ fn expected_events_from_response(
             starting_index,
         ));
     }
+
+    // Codex dispatches a Responses function call once its streamed argument
+    // deltas form valid JSON; it does not have to wait for the optional
+    // response.output_item.done trailer. Reconstruct those calls so a client
+    // reset at that legitimate dispatch point still produces expected-event
+    // evidence for the recorder's later ToolResult correlation.
+    if path.contains("/responses") {
+        let mut seen_tool_use_ids = events
+            .iter()
+            .filter_map(|event| event.tool_use_id_str().ok().map(ToOwned::to_owned))
+            .collect::<HashSet<_>>();
+        for call in complete_responses_sse_tool_calls(text) {
+            if !seen_tool_use_ids.insert(call.id.clone()) {
+                continue;
+            }
+            let event = ah_core::expected_events::ExpectedEvent::new(
+                call.id,
+                events.len(),
+                call.name,
+                call.args,
+                ah_core::expected_events::ApiFormat::OpenAi,
+            );
+            events.push(ExpectedEventData::from_expected_event(&event, session_id));
+        }
+    }
     events
+}
+
+struct CompleteResponsesToolCall {
+    id: String,
+    name: String,
+    args: serde_json::Value,
+}
+
+#[derive(Default)]
+struct PendingResponsesToolCall {
+    item_id: String,
+    call_id: String,
+    name: String,
+    arguments: String,
+}
+
+fn complete_responses_sse_tool_calls(
+    text: &str,
+) -> impl Iterator<Item = CompleteResponsesToolCall> {
+    let mut pending = Vec::<PendingResponsesToolCall>::new();
+
+    for line in text.lines() {
+        let Some(data) = line.trim_start().strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+
+        match event.get("type").and_then(serde_json::Value::as_str) {
+            Some("response.output_item.added") => {
+                let Some(item) = event.get("item") else {
+                    continue;
+                };
+                if !matches!(
+                    item.get("type").and_then(serde_json::Value::as_str),
+                    Some("function_call" | "custom_tool_call")
+                ) {
+                    continue;
+                }
+                let item_id = item
+                    .get("id")
+                    .or_else(|| item.get("call_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if item_id.is_empty() {
+                    continue;
+                }
+                let call = pending_responses_tool_call(&mut pending, item_id);
+                call.call_id = item
+                    .get("call_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(item_id)
+                    .to_string();
+                call.name = item
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                call.arguments.push_str(
+                    item.get("arguments")
+                        .or_else(|| item.get("input"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default(),
+                );
+            }
+            Some("response.function_call_arguments.delta") => {
+                let item_id = event
+                    .get("item_id")
+                    .or_else(|| event.get("call_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let delta =
+                    event.get("delta").and_then(serde_json::Value::as_str).unwrap_or_default();
+                if !item_id.is_empty() && !delta.is_empty() {
+                    pending_responses_tool_call(&mut pending, item_id).arguments.push_str(delta);
+                }
+            }
+            Some("response.function_call_arguments.done") => {
+                let item_id = event
+                    .get("item_id")
+                    .or_else(|| event.get("call_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let arguments =
+                    event.get("arguments").and_then(serde_json::Value::as_str).unwrap_or_default();
+                if !item_id.is_empty() && !arguments.is_empty() {
+                    pending_responses_tool_call(&mut pending, item_id).arguments =
+                        arguments.to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pending.into_iter().filter_map(|call| {
+        if call.name.is_empty() || call.arguments.is_empty() {
+            return None;
+        }
+        let args = serde_json::from_str(&call.arguments).ok()?;
+        Some(CompleteResponsesToolCall {
+            id: if call.call_id.is_empty() {
+                call.item_id
+            } else {
+                call.call_id
+            },
+            name: call.name,
+            args,
+        })
+    })
+}
+
+fn pending_responses_tool_call<'a>(
+    pending: &'a mut Vec<PendingResponsesToolCall>,
+    item_id: &str,
+) -> &'a mut PendingResponsesToolCall {
+    if let Some(index) = pending.iter().position(|call| call.item_id == item_id) {
+        return &mut pending[index];
+    }
+    pending.push(PendingResponsesToolCall {
+        item_id: item_id.to_string(),
+        ..Default::default()
+    });
+    pending.last_mut().expect("pushed pending Responses tool call")
 }
 
 fn expected_events_from_json(
@@ -4121,6 +4424,13 @@ data: [DONE]
                 }
             ]
         }"#;
+        emit_mitm_request_events(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &capture.path,
+            tool_result_request,
+        );
         emit_mitm_events(
             &tx,
             &expected_tools,
@@ -4198,6 +4508,13 @@ data: [DONE]
                 }
             ]
         }"#;
+        emit_mitm_request_events(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &capture.path,
+            tool_result_request,
+        );
         emit_mitm_events(
             &tx,
             &expected_tools,
@@ -4359,12 +4676,20 @@ data: [DONE]
             &crate::cursor_proto::encode_agent_write_command(&command),
         ));
 
+        let run_request = test_cursor_run_request_body("cursor-request");
+        emit_mitm_request_events(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &capture.path,
+            &run_request,
+        );
         emit_mitm_events(
             &tx,
             &expected_tools,
             &completed_tools,
             &capture,
-            &test_cursor_run_request_body("cursor-request"),
+            &run_request,
             &response,
         );
 
@@ -4382,12 +4707,20 @@ data: [DONE]
         let _ = rx.try_recv().expect("llm api call event");
 
         capture.path = "/aiserver.v1.BidiService/BidiAppend".to_string();
+        let append_request = test_cursor_write_success_append_body("cursor-request", 7, "test.txt");
+        emit_mitm_request_events(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &capture.path,
+            &append_request,
+        );
         emit_mitm_events(
             &tx,
             &expected_tools,
             &completed_tools,
             &capture,
-            &test_cursor_write_success_append_body("cursor-request", 7, "test.txt"),
+            &append_request,
             b"",
         );
 
@@ -4413,12 +4746,20 @@ data: [DONE]
         capture.origin_host = "api2.cursor.sh".to_string();
         capture.path = "/aiserver.v1.BidiService/BidiAppend".to_string();
 
+        let append_request = test_cursor_write_success_append_body("cursor-request", 7, "test.txt");
+        emit_mitm_request_events(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &capture.path,
+            &append_request,
+        );
         emit_mitm_events(
             &tx,
             &expected_tools,
             &completed_tools,
             &capture,
-            &test_cursor_write_success_append_body("cursor-request", 7, "test.txt"),
+            &append_request,
             b"",
         );
         assert!(
@@ -4443,12 +4784,20 @@ data: [DONE]
             &crate::cursor_proto::encode_agent_write_command(&command),
         );
 
+        let run_request = test_cursor_run_request_body("cursor-request");
+        emit_mitm_request_events(
+            &tx,
+            &expected_tools,
+            &completed_tools,
+            &capture.path,
+            &run_request,
+        );
         emit_mitm_events(
             &tx,
             &expected_tools,
             &completed_tools,
             &capture,
-            &test_cursor_run_request_body("cursor-request"),
+            &run_request,
             &response,
         );
 
