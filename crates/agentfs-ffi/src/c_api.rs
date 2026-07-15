@@ -26,12 +26,22 @@ use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::path::Path;
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 // Global registry for filesystem instances
 lazy_static::lazy_static! {
-    pub(crate) static ref FS_INSTANCES: Mutex<HashMap<u64, FsCore>> = Mutex::new(HashMap::new());
+    pub(crate) static ref FS_INSTANCES: Mutex<HashMap<u64, Arc<FsCore>>> = Mutex::new(HashMap::new());
     static ref NEXT_ID: Mutex<u64> = Mutex::new(1);
+}
+
+/// Clone out the `Arc<FsCore>` for `fs` and release the global `FS_INSTANCES`
+/// lock BEFORE doing any work on the core. Holding the global map lock across a
+/// core call is what previously wedged the whole extension: a single blocking
+/// host `stat` in the overlay lower-fs fallback pinned the lock and stalled every
+/// operation on every mount. Returning an owned `Arc` lets each operation run
+/// without the global lock; per-mount synchronization lives inside `FsCore`.
+fn get_core(fs: AfFs) -> Option<Arc<FsCore>> {
+    FS_INSTANCES.lock().unwrap().get(&fs).map(Arc::clone)
 }
 
 /// Opaque filesystem handle (just an ID)
@@ -88,8 +98,7 @@ pub unsafe extern "C" fn af_register_process(
         return AfResult::AfErrInval;
     }
 
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -113,8 +122,7 @@ pub unsafe extern "C" fn af_register_process_identity(
         return AfResult::AfErrInval;
     }
 
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -215,7 +223,7 @@ pub unsafe extern "C" fn af_fs_create(config_json: *const c_char, out_fs: *mut A
     let id = *next_id;
     *next_id += 1;
 
-    instances.insert(id, fs_core);
+    instances.insert(id, Arc::new(fs_core));
     unsafe { *out_fs = id };
 
     AfResult::AfOk
@@ -240,7 +248,7 @@ pub unsafe extern "C" fn af_set_overlay_root(fs: AfFs, lower_root: *const c_char
         Err(_) => return AfResult::AfErrInval,
     };
     let mut instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get_mut(&fs) {
+    let core = match instances.get_mut(&fs).and_then(Arc::get_mut) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -272,7 +280,7 @@ pub unsafe extern "C" fn af_set_backstore(
         Err(_) => return AfResult::AfErrInval,
     };
     let mut instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get_mut(&fs) {
+    let core = match instances.get_mut(&fs).and_then(Arc::get_mut) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -305,7 +313,7 @@ pub unsafe extern "C" fn af_set_backstore_create(
         block_size
     );
     let mut instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get_mut(&fs) {
+    let core = match instances.get_mut(&fs).and_then(Arc::get_mut) {
         Some(c) => c,
         None => {
             tracing::error!("af_set_backstore_create: invalid fs handle {}", fs);
@@ -360,7 +368,7 @@ pub unsafe extern "C" fn af_set_backstore_create_in_dir(
     );
 
     let mut instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get_mut(&fs) {
+    let core = match instances.get_mut(&fs).and_then(Arc::get_mut) {
         Some(c) => c,
         None => {
             tracing::error!("af_set_backstore_create_in_dir: invalid fs handle {}", fs);
@@ -578,8 +586,7 @@ pub unsafe extern "C" fn af_resolve_id(
         Ok(s) => s,
         Err(_) => return AfResult::AfErrInval,
     };
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -666,8 +673,7 @@ pub unsafe extern "C" fn af_snapshot_create(
         }
     };
 
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -708,8 +714,7 @@ pub unsafe extern "C" fn af_control_request(
         }
     };
 
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => {
             let resp = Response::error("Invalid filesystem handle".into(), Some(22));
@@ -717,7 +722,7 @@ pub unsafe extern "C" fn af_control_request(
         }
     };
 
-    let response = handle_control_request(core, request);
+    let response = handle_control_request(&core, request);
     write_response(
         response,
         response_data,
@@ -944,8 +949,7 @@ pub unsafe extern "C" fn af_branch_create_from_snapshot(
         }
     };
 
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -968,8 +972,7 @@ pub unsafe extern "C" fn af_bind_process_to_branch_for_interpose(
     pid: u32,
     branch: AfBranchId,
 ) -> AfResult {
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -993,8 +996,7 @@ pub unsafe extern "C" fn af_branch_exists(
         return AfResult::AfErrInval;
     }
 
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -1017,8 +1019,7 @@ pub unsafe extern "C" fn af_branch_list(
         return AfResult::AfErrInval;
     }
 
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -1068,8 +1069,7 @@ pub unsafe extern "C" fn af_mkdir(fs: AfFs, pid: u32, path: *const c_char, mode:
         Err(_) => return AfResult::AfErrInval,
     };
 
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -1125,8 +1125,7 @@ pub unsafe extern "C" fn af_open(
         stream: None,  // macOS uses xattrs instead
     };
 
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -1174,8 +1173,7 @@ pub unsafe extern "C" fn af_create_child_by_id(
     if name_ptr.is_null() || out_node_id.is_null() {
         return AfResult::AfErrInval;
     }
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -1212,8 +1210,7 @@ pub unsafe extern "C" fn af_read(
         return AfResult::AfErrInval;
     }
 
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -1244,8 +1241,7 @@ pub unsafe extern "C" fn af_write(
         return AfResult::AfErrInval;
     }
 
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -1264,8 +1260,7 @@ pub unsafe extern "C" fn af_write(
 
 #[no_mangle]
 pub unsafe extern "C" fn af_close(fs: AfFs, pid: u32, h: AfHandleId) -> AfResult {
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -1308,8 +1303,7 @@ pub unsafe extern "C" fn af_open_by_id(
         stream: None,
     };
 
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -1333,8 +1327,7 @@ pub unsafe extern "C" fn af_stats(fs: AfFs, out_stats: *mut u8, stats_size: usiz
         return AfResult::AfErrInval;
     }
 
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -1381,8 +1374,7 @@ pub unsafe extern "C" fn af_getattr(
         Err(_) => return AfResult::AfErrInval,
     };
 
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -1556,8 +1548,7 @@ pub unsafe extern "C" fn af_set_times(
         Ok(s) => s,
         Err(_) => return AfResult::AfErrInval,
     };
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -1602,8 +1593,7 @@ pub unsafe extern "C" fn af_set_mode(
         Ok(s) => s,
         Err(_) => return AfResult::AfErrInval,
     };
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -1640,8 +1630,7 @@ pub unsafe extern "C" fn af_truncate(
         Ok(s) => s,
         Err(_) => return AfResult::AfErrInval,
     };
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -1676,8 +1665,7 @@ pub unsafe extern "C" fn af_set_owner(
         Ok(s) => s,
         Err(_) => return AfResult::AfErrInval,
     };
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -1721,8 +1709,7 @@ pub unsafe extern "C" fn af_rename(
         Ok(s) => s,
         Err(_) => return AfResult::AfErrInval,
     };
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -1778,8 +1765,7 @@ pub unsafe extern "C" fn af_readdir(
         Ok(s) => s,
         Err(_) => return AfResult::AfErrInval,
     };
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core_ref: &agentfs_core::vfs::FsCore = match instances.get(&fs) {
+    let core_ref = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -1965,8 +1951,7 @@ pub unsafe extern "C" fn af_xattr_get(
         Ok(s) => s,
         Err(_) => return AfResult::AfErrInval,
     };
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -2005,8 +1990,7 @@ pub unsafe extern "C" fn af_xattr_set(
         Ok(s) => s,
         Err(_) => return AfResult::AfErrInval,
     };
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -2039,8 +2023,7 @@ pub unsafe extern "C" fn af_xattr_list(
         Ok(s) => s,
         Err(_) => return AfResult::AfErrInval,
     };
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -2084,8 +2067,7 @@ pub unsafe extern "C" fn af_rmdir(fs: AfFs, pid: u32, path: *const c_char) -> Af
         Err(_) => return AfResult::AfErrInval,
     };
 
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -2117,8 +2099,7 @@ pub unsafe extern "C" fn af_unlink(fs: AfFs, pid: u32, path: *const c_char) -> A
         Err(_) => return AfResult::AfErrInval,
     };
 
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -2160,8 +2141,7 @@ pub unsafe extern "C" fn af_link(
         Err(_) => return AfResult::AfErrInval,
     };
 
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -2220,8 +2200,7 @@ pub unsafe extern "C" fn af_mknod(
         Err(_) => return AfResult::AfErrInval,
     };
 
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -2255,8 +2234,7 @@ pub unsafe extern "C" fn af_symlink(
         Err(_) => return AfResult::AfErrInval,
     };
 
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -2299,8 +2277,7 @@ pub unsafe extern "C" fn af_readlink(
         Err(_) => return AfResult::AfErrInval,
     };
 
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -2375,8 +2352,7 @@ pub unsafe extern "C" fn af_get_file_extents(
         Err(_) => return AfResult::AfErrInval,
     };
 
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -2439,8 +2415,7 @@ pub unsafe extern "C" fn af_blockmap_file(
         Err(_) => return AfResult::AfErrInval,
     };
 
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -2503,8 +2478,7 @@ pub unsafe extern "C" fn af_complete_io(
         Err(_) => return AfResult::AfErrInval,
     };
 
-    let instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get(&fs) {
+    let core = match get_core(fs) {
         Some(c) => c,
         None => return AfResult::AfErrInval,
     };
@@ -2540,7 +2514,7 @@ pub unsafe extern "C" fn af_init_device_allocator(
     );
 
     let mut instances = FS_INSTANCES.lock().unwrap();
-    let core = match instances.get_mut(&fs) {
+    let core = match instances.get_mut(&fs).and_then(Arc::get_mut) {
         Some(c) => c,
         None => {
             tracing::error!("af_init_device_allocator: fs handle {} not found", fs);
@@ -2768,7 +2742,7 @@ mod tests {
             let mut next_id = NEXT_ID.lock().unwrap();
             let id = *next_id;
             *next_id += 1;
-            instances.insert(id, fs_core);
+            instances.insert(id, Arc::new(fs_core));
             id
         };
 
