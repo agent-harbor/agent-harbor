@@ -121,6 +121,31 @@ neither leaves `sudo` unavailable (the default, unchanged behavior).
 
 **Subsystem Config Type**: `SudoConfig`
 
+### 4a-egress. Egress Broker Configuration (ah-egress-broker, ah-cli crates)
+
+**Primary Crates**: `ah-egress-broker`, `ah-cli`
+
+Configuration keys (under the `[network]` section):
+
+- `network.allow-dynamic-domains` (bool, default false) - Permit the agent to
+  request runtime access to a network domain via `ah agent request-domain`; arms
+  the egress broker. **Security-critical / monotonic policy floor**: because
+  granting a domain widens egress, this key participates in the monotonic policy
+  floor — a lower-trust scope (repo/repo-user) may turn it _off_ (narrow) but may
+  not self-grant the dynamic-domain capability above the user/org floor. It is in
+  `SECURITY_CRITICAL_KEYS` (`network.allow-dynamic-domains`) and reported by
+  `ah config --explain-security`.
+  - **CLI**: `--allow-dynamic-domains` · **Env**: `AH_NET_ALLOW_DYNAMIC_DOMAINS`
+  - **Sources**: Sandboxing/Egress-Broker.md ("The config knob", "Session
+    modification"), Configuration.md ("Security-critical keys and the monotonic
+    policy floor")
+
+Precedence: CLI flag > env var > config file (system/user/repo/...), then clamped
+by the monotonic policy floor. Supplying nothing leaves the dynamic-domain request
+path unavailable (the default, unchanged behavior).
+
+**Subsystem Config Type**: `NetworkAccessConfig`
+
 ### 4b. Manager Autonomy Configuration (ah-manager-agent, ah-cli crates)
 
 **Primary Crates**: `ah-manager-agent`, `ah-cli`

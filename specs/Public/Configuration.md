@@ -74,7 +74,11 @@ Configuration keys are therefore split into two classes:
   - `[secret-shielding] mode`, `patterns`, and its `secrets[]` **sources** (see
     [Trust-tiered secret-shielding sources](#trust-tiered-secret-shielding-sources));
   - request-capture / plaintext-artifact writers and `record_llm_bodies`-style options;
-  - third-party mode and any monitoring-profile selection.
+  - third-party mode and any monitoring-profile selection;
+  - `[network] allow-dynamic-domains` — arming the egress broker lets the agent
+    request runtime network domains, which _widens_ egress, so a lower scope may
+    only turn it off, never self-grant it (see
+    [Sandboxing/Egress-Broker.md](Sandboxing/Egress-Broker.md)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -284,6 +288,13 @@ resolved — never a clap default):
 Because `ah task` / `ah implement` / `ah plan` / `ah research` default their execution engine to
 `agent-harbor` (see [CLI.md](CLI.md)), those commands default to `auto-answer = all`; the direct
 agent launchers (`ah agent start`, `ah <agent>`) default to `native` and therefore `none`.
+
+The boundary applies to **every** mode of these commands, including the one-shot generation
+phases (`ah spec new`, `ah research new`, `ah plan new`) — not only the agentic `refine`
+campaigns. A one-shot phase runs no standing Manager loop, so the boundary is evaluated lazily:
+the first time the phase raises a blocking question, the Manager's context is assembled on
+demand and `auto-answer` decides whether that question is answered automatically or escalated
+to a human. See [Agent-Question-Automation.md](Agent-Question-Automation.md#answering-policy-the---auto-answer-knob).
 
 The `manager.auto-answer` knob is the **hard capability gate**; the Manager's autonomy **curve**
 (the timing bias in [Manager-Agent.md](Manager-Agent.md#autonomy-bias)) is an orthogonal

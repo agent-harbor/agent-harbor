@@ -33,9 +33,11 @@
 //! brokered egress).
 
 use std::collections::HashSet;
+use std::io::BufRead;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::process::Command as StdCommand;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 /// nftables object names shared between the ruleset builder and the resolver's
@@ -73,6 +75,115 @@ pub struct ResolverConfig {
     /// the nftables set for at least this long, to avoid a gap between a short
     /// upstream TTL expiring and the next re-resolution.
     pub min_ttl_secs: u32,
+    /// **EG0 — the egress-broker grant control channel.** An optional raw file
+    /// descriptor for one end of a pre-connected Unix socket (a `socketpair`)
+    /// that the *trusted* launcher/broker holds the other end of. When present,
+    /// the resolver spawns a control thread that reads newline-delimited
+    /// [`ResolverControlMessage`]s from this fd and applies them to a *mutable*
+    /// allowlist (`AddHost` → [`AllowlistMatcher::add`]).
+    ///
+    /// **Authentication is by capability, not by port or path**: the control
+    /// channel is an inherited fd created before the guest `exec`, so the guest
+    /// (which `exec`s with only stdin/stdout/stderr and never inherits this fd)
+    /// cannot reach it and therefore cannot self-grant egress. Only the
+    /// broker/supervisor holding the peer fd may send `AddHost`. `None` ⇒ the
+    /// allowlist is fixed for the session (the EX8b static behavior).
+    pub control_fd: Option<RawFd>,
+}
+
+/// A control message sent by the trusted egress broker to the in-netns filtering
+/// resolver over the [`ResolverConfig::control_fd`] channel (EG0).
+///
+/// The wire form is a single newline-terminated text line (`add-host <fqdn>`),
+/// deliberately dependency-free and trivially auditable — the channel is a
+/// capability-authenticated fd, so a compact text protocol is sufficient.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolverControlMessage {
+    /// Admit `host` to the running allowlist (widen egress). The resolver's next
+    /// lookup of `host` then forwards upstream and populates the nft set, so the
+    /// guest's retried connection succeeds.
+    AddHost {
+        /// The fully-qualified hostname (or `*.suffix` / `*`) to admit.
+        host: String,
+    },
+}
+
+impl ResolverControlMessage {
+    /// The control-line prefix for an [`AddHost`](Self::AddHost) message.
+    const ADD_HOST_PREFIX: &'static str = "add-host ";
+
+    /// Encode this message as a single newline-terminated control line.
+    pub fn encode(&self) -> String {
+        match self {
+            ResolverControlMessage::AddHost { host } => {
+                format!("{}{}\n", Self::ADD_HOST_PREFIX, host.trim())
+            }
+        }
+    }
+
+    /// Decode a single control line (without its trailing newline). Returns
+    /// `None` for an empty or unrecognized line (fail-closed: an unknown control
+    /// verb is ignored rather than mis-applied).
+    pub fn decode(line: &str) -> Option<Self> {
+        let line = line.trim();
+        if line.is_empty() {
+            return None;
+        }
+        if let Some(host) = line.strip_prefix(Self::ADD_HOST_PREFIX) {
+            let host = host.trim();
+            if host.is_empty() {
+                return None;
+            }
+            return Some(ResolverControlMessage::AddHost {
+                host: host.to_string(),
+            });
+        }
+        None
+    }
+}
+
+/// Serve the resolver's runtime control channel: read newline-delimited
+/// [`ResolverControlMessage`]s from `control_fd` and apply each to `matcher`.
+///
+/// Runs on its own thread for the resolver's lifetime. The fd is taken over as a
+/// [`UnixStream`](std::os::unix::net::UnixStream); on EOF or a read error the
+/// loop ends (the allowlist keeps whatever grants it accumulated — add-only, so
+/// a dropped control channel can never *narrow* egress). Applying a grant is a
+/// write-lock on the shared matcher, held only briefly.
+fn run_control_channel(control_fd: RawFd, matcher: Arc<RwLock<AllowlistMatcher>>) {
+    // SAFETY: `control_fd` is one end of a socketpair created by the trusted
+    // launcher and handed to this resolver exclusively; we take sole ownership
+    // here and never dup/close it elsewhere.
+    let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(control_fd) };
+    let reader = std::io::BufReader::new(stream);
+    for line in reader.lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        match ResolverControlMessage::decode(&line) {
+            Some(ResolverControlMessage::AddHost { host }) => {
+                if let Ok(mut m) = matcher.write() {
+                    m.add(&host);
+                }
+                tracing::info!(
+                    target: "ah::sandbox::dns",
+                    host = %host,
+                    "EG0: egress broker granted a domain — admitted to the running allowlist"
+                );
+            }
+            None => {
+                tracing::warn!(
+                    target: "ah::sandbox::dns",
+                    line = %line,
+                    "EG0: ignoring unrecognized resolver control line"
+                );
+            }
+        }
+    }
+    tracing::debug!(
+        target: "ah::sandbox::dns",
+        "EG0: resolver control channel closed"
+    );
 }
 
 /// Case-insensitive hostname allowlist supporting exact matches and `*.suffix`
@@ -115,6 +226,31 @@ impl AllowlistMatcher {
             exact,
             suffixes,
             allow_all,
+        }
+    }
+
+    /// Admit an additional host at runtime (the EG0 egress-broker grant path).
+    ///
+    /// This is the mutation the resolver's control channel applies when the
+    /// domain broker approves an `AddHost` grant: it **widens** the allowlist
+    /// (add-only — it never removes an entry, so a grant can only open egress,
+    /// never silently close it). A `*.suffix` host becomes a suffix rule, a bare
+    /// `*` flips `allow_all`, anything else is an exact host. An empty/whitespace
+    /// host is ignored.
+    pub fn add(&mut self, host: &str) {
+        let host = normalize_name(host);
+        if host.is_empty() {
+            return;
+        }
+        if host == "*" {
+            self.allow_all = true;
+        } else if let Some(rest) = host.strip_prefix("*.") {
+            let suffix = format!(".{rest}");
+            if !self.suffixes.contains(&suffix) {
+                self.suffixes.push(suffix);
+            }
+        } else {
+            self.exact.insert(host);
         }
     }
 
@@ -474,8 +610,17 @@ fn add_elements(set: &str, elems: &[String]) {
 /// `Err` only when the initial bind fails (before the readiness signal), so the
 /// caller can fail the session closed.
 pub fn run_filtering_resolver(cfg: &ResolverConfig, ready_fd: RawFd) -> std::io::Result<()> {
-    let matcher = AllowlistMatcher::new(&cfg.allow_hosts);
+    // The allowlist is shared behind an `RwLock` so the EG0 control channel can
+    // widen it at runtime (grant application) while the DNS loop reads it.
+    let matcher = Arc::new(RwLock::new(AllowlistMatcher::new(&cfg.allow_hosts)));
     let sock = UdpSocket::bind(cfg.bind_addr)?;
+
+    // Spawn the runtime control channel (EG0) if the trusted launcher wired one:
+    // a background thread applies `AddHost` grants from the egress broker.
+    if let Some(control_fd) = cfg.control_fd {
+        let matcher = Arc::clone(&matcher);
+        std::thread::spawn(move || run_control_channel(control_fd, matcher));
+    }
 
     // Signal readiness: the resolver is now listening.
     let _ = nix::unistd::write(ready_fd, b"R");
@@ -503,7 +648,9 @@ pub fn run_filtering_resolver(cfg: &ResolverConfig, ready_fd: RawFd) -> std::io:
             continue;
         };
 
-        if !matcher.is_allowed(&question.name) {
+        // Read the (possibly runtime-widened) allowlist under the shared lock.
+        let allowed = matcher.read().map(|m| m.is_allowed(&question.name)).unwrap_or(false);
+        if !allowed {
             // Denied: the guest cannot resolve this name.
             if let Some(resp) = build_nxdomain(query) {
                 let _ = sock.send_to(&resp, client);
@@ -619,6 +766,110 @@ mod tests {
     fn matcher_star_admits_all() {
         let m = AllowlistMatcher::new(&["*".to_string()]);
         assert!(m.is_allowed("anything.example.org"));
+    }
+
+    // EG0: the runtime grant path widens (never narrows) the allowlist.
+    #[test]
+    fn matcher_add_admits_new_host_at_runtime() {
+        let mut m = AllowlistMatcher::new(&["api.example.com".to_string()]);
+        assert!(!m.is_allowed("granted.test"));
+        // Grant an exact host.
+        m.add("granted.test");
+        assert!(m.is_allowed("granted.test"));
+        // The original entry is preserved (add-only).
+        assert!(m.is_allowed("api.example.com"));
+        // Grant a wildcard suffix.
+        m.add("*.cdn.granted.test");
+        assert!(m.is_allowed("a.cdn.granted.test"));
+        assert!(!m.is_allowed("cdn.granted.test"));
+        // Case + trailing dot are normalized on add.
+        m.add("Other.TEST.");
+        assert!(m.is_allowed("other.test"));
+        // Empty/whitespace grants are ignored.
+        m.add("   ");
+        assert!(!m.is_allowed(""));
+    }
+
+    // EG0: the resolver control-line protocol round-trips and fails closed on
+    // unrecognized/empty lines.
+    #[test]
+    fn resolver_control_message_roundtrip() {
+        let msg = ResolverControlMessage::AddHost {
+            host: "granted.test".to_string(),
+        };
+        assert_eq!(msg.encode(), "add-host granted.test\n");
+        // Decode tolerates the trailing newline being stripped by a line reader.
+        assert_eq!(
+            ResolverControlMessage::decode("add-host granted.test"),
+            Some(msg)
+        );
+        // Surrounding whitespace is trimmed.
+        assert_eq!(
+            ResolverControlMessage::decode("  add-host  spaced.test  "),
+            Some(ResolverControlMessage::AddHost {
+                host: "spaced.test".to_string()
+            })
+        );
+        // Unknown verbs and empty lines decode to None (ignored, fail-closed).
+        assert_eq!(ResolverControlMessage::decode(""), None);
+        assert_eq!(ResolverControlMessage::decode("remove-host x"), None);
+        assert_eq!(ResolverControlMessage::decode("add-host "), None);
+    }
+
+    // EG0: end-to-end over a real socketpair — a control `AddHost` written to the
+    // trusted end flips a previously-denied host to allowed on the resolver's
+    // shared matcher (the exact grant-application the egress broker performs).
+    #[test]
+    fn control_channel_grant_widens_shared_matcher() {
+        use std::io::Write;
+        use std::os::unix::io::IntoRawFd;
+
+        let (broker_end, resolver_end) =
+            std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let matcher = Arc::new(RwLock::new(AllowlistMatcher::new(&[
+            "fixed.test".to_string()
+        ])));
+        assert!(!matcher.read().unwrap().is_allowed("granted.test"));
+
+        let control_fd = resolver_end.into_raw_fd();
+        let matcher_bg = Arc::clone(&matcher);
+        let handle = std::thread::spawn(move || run_control_channel(control_fd, matcher_bg));
+
+        // The broker grants the domain.
+        let mut broker_end = broker_end;
+        broker_end
+            .write_all(
+                ResolverControlMessage::AddHost {
+                    host: "granted.test".to_string(),
+                }
+                .encode()
+                .as_bytes(),
+            )
+            .expect("send grant");
+        broker_end.flush().ok();
+
+        // Wait for the control thread to apply the grant.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if matcher.read().unwrap().is_allowed("granted.test") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            matcher.read().unwrap().is_allowed("granted.test"),
+            "control AddHost must widen the shared matcher"
+        );
+        assert!(
+            matcher.read().unwrap().is_allowed("fixed.test"),
+            "the original allowlist entry must be preserved"
+        );
+
+        // Closing the broker end ends the control thread cleanly (add-only, so no
+        // narrowing on close).
+        drop(broker_end);
+        handle.join().expect("control thread joins on channel close");
+        assert!(matcher.read().unwrap().is_allowed("granted.test"));
     }
 
     /// Encode a QNAME as wire-format labels.

@@ -515,12 +515,11 @@ fn try_reflink_windows(src: &Path, dst: &Path) -> ReflinkResult<()> {
 
     // Trim destination file back to the source's actual size (since
     // we rounded up for cluster-alignment).
-    if aligned_size != src_size {
-        if unsafe { SetFilePointerEx(h_dst, src_size, &mut _new_pos, FILE_BEGIN) } == 0
-            || unsafe { SetEndOfFile(h_dst) } == 0
-        {
-            return Err(ReflinkError::Io(std::io::Error::last_os_error()));
-        }
+    if aligned_size != src_size
+        && (unsafe { SetFilePointerEx(h_dst, src_size, &mut _new_pos, FILE_BEGIN) } == 0
+            || unsafe { SetEndOfFile(h_dst) } == 0)
+    {
+        return Err(ReflinkError::Io(std::io::Error::last_os_error()));
     }
 
     Ok(())

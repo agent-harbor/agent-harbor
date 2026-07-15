@@ -2171,6 +2171,15 @@
     - `crates/ah-cli/src/agent/start.rs` — `resolve_extras_egress` now passes the
       HOST allowlist into `ProcessConfig.egress_allowlist_hosts`.
 
+*** Follow-up Tasks
+    - The human-in-the-loop egress expansion built ON this EX8b resolver is the
+      **Egress Broker** (EG0), which adds a runtime control channel to the
+      filtering resolver so an approved `ah agent request-domain` grant widens the
+      running allowlist live. See
+      [[file:Sandboxing/Egress-Broker.md][Sandboxing/Egress-Broker.md]] and
+      [[file:Sandboxing/Egress-Broker.milestones.org][Sandboxing/Egress-Broker.milestones.org]]
+      (realizes the D5 human-approved egress expansion).
+
 ** EX9: Paid Extras Install/Launch Entitlement Gate (Client-Side)
    :PROPERTIES:
    :status: completed

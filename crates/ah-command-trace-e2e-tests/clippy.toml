@@ -1,0 +1,16 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Clippy configuration for ah-command-trace-e2e-tests
+#
+# This crate hosts test-helper binaries (e.g. `fork_writer`) whose whole
+# purpose is to produce fixed stdout / stderr output that the trace-shim
+# under test then captures and compares against golden traces. The
+# stdout / stderr writes are the payload of the test, not diagnostic
+# logging, so route them through `println!` / `eprintln!` directly.
+# Override the workspace-level ban on `println!` / `eprintln!`.
+
+disallowed-methods = []
+
+allow-expect-in-tests = true
+allow-unwrap-in-tests = true

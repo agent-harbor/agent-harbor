@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
+#[cfg(unix)]
 const CURRENT_POINTER: &str = "current";
 const CURRENT_JSON: &str = "current.json";
 const LIVE_REFERENCES: &str = "live-references";
@@ -842,40 +843,27 @@ fn write_json_atomically<T: Serialize>(path: &Path, value: &T) -> Result<(), Act
     })
 }
 
+#[cfg(unix)]
 fn replace_symlink_or_manifest(path: &Path, target: &Path) -> Result<(), ActivationStoreError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::symlink;
+    use std::os::unix::fs::symlink;
 
-        let tmp = path.with_extension(format!(
-            "tmp.{}.{}",
-            std::process::id(),
-            NONCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        remove_file_if_exists(&tmp)?;
-        symlink(target, &tmp).map_err(|source| ActivationStoreError::Io {
-            op: "create temporary symlink",
-            path: tmp.clone(),
-            source,
-        })?;
-        fs::rename(&tmp, path).map_err(|source| ActivationStoreError::Io {
-            op: "commit symlink",
-            path: path.to_path_buf(),
-            source,
-        })?;
-        Ok(())
-    }
-
-    #[cfg(not(unix))]
-    {
-        write_json_atomically(
-            path,
-            &serde_json::json!({
-                "schema_version": SCHEMA_VERSION,
-                "target": target,
-            }),
-        )
-    }
+    let tmp = path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        NONCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    remove_file_if_exists(&tmp)?;
+    symlink(target, &tmp).map_err(|source| ActivationStoreError::Io {
+        op: "create temporary symlink",
+        path: tmp.clone(),
+        source,
+    })?;
+    fs::rename(&tmp, path).map_err(|source| ActivationStoreError::Io {
+        op: "commit symlink",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(())
 }
 
 fn validate_runtime_root(runtime_root: &RuntimeRoot) -> Result<(), ActivationStoreError> {
