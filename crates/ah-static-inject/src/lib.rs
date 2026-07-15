@@ -53,6 +53,14 @@ pub use elf_sniff::{
     resolve_terminal_elf,
 };
 
+/// SBI-macOS (Tier 1) Mach-O DYLD-injection-immunity sniff — the macOS analogue
+/// of [`elf_sniff`]. A static (no `LC_LOAD_DYLINKER`) or hardened-runtime Mach-O
+/// silently ignores `DYLD_INSERT_LIBRARIES`, so the leak guard must fail loud
+/// for it. Pure byte parse, compiles on every host, unit-testable off-target.
+pub mod macho_sniff;
+
+pub use macho_sniff::{MachoInfo, is_dyld_immune, parse_is_dyld_immune, parse_macho_info};
+
 /// Result alias for this crate.
 pub type Result<T> = std::result::Result<T, StaticInjectError>;
 
@@ -61,12 +69,22 @@ pub type Result<T> = std::result::Result<T, StaticInjectError>;
 /// byte parse), so it compiles everywhere and is unit-testable off-target.
 pub mod syscall_scan;
 
-pub use syscall_scan::{ScanStats, SyscallSite, scan_stats, scan_syscall_sites};
+pub use syscall_scan::{
+    ScanStats, SyscallSite, scan_stats, scan_stats_aarch64, scan_syscall_sites,
+    scan_syscall_sites_aarch64,
+};
 
 /// SBI-H1 FFI to the vendored (nim-stackable-hooks) absolute-jump body-patch +
-/// instruction-aware trampoline + x86-64 length-decoder C primitives. Only
-/// present on x86_64-linux (the vendored C is x86_64-only).
+/// instruction-aware trampoline + length-decoder C primitives. The x86_64 and
+/// aarch64 (SBI-A) implementations live in separate source files but are mapped
+/// to the same `bodypatch` module path so the rest of the crate is arch-agnostic.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod bodypatch;
+
+/// SBI-A aarch64 sibling of [`bodypatch`] (16-byte `ldr x16` abs-jump, fixed
+/// 4-byte decode, A64 branch relocation). Mapped to the `bodypatch` path.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[path = "bodypatch_aarch64.rs"]
 pub mod bodypatch;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

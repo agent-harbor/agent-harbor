@@ -72,8 +72,19 @@
 
 ** M5: SBI-A aarch64 port (REQUIRES ARM64 hardware)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :END:
+
+   H1 (the reusable A64 hooking primitive: svc scanner + fixed-width decoder +
+   branch relocator + 16-byte abs-jump body-patch + trampoline) is DONE and
+   proven on real aarch64 hardware — landed upstream in nim-stackable-hooks dev
+   (~linux_raw_syscalls_aarch64.nim~, commit 20085ca) and vendored into
+   ~csrc/stackable_linux_bodypatch_aarch64.c~ + ~src/bodypatch_aarch64.rs~ +
+   ~src/syscall_scan.rs~ (aarch64). ~cargo test -p ah-static-inject --lib~ = 19
+   passed in an aarch64 Linux VM (incl. 4 execute-on-HW bodypatch tests). The
+   REMAINDER (driver GETREGSET, seccomp, ucontext, brk trap, ELF relocs, shim
+   asm, and the end-to-end inject→patch→arm→detach→route fixture) is the
+   larger, still-open part below.
 
    Everything is host-gated: on non-x86_64 the C compile is skipped
    (~build.rs~ L45), tests skip, ~StaticInjectError::PlatformUnsupported~ is
@@ -83,11 +94,11 @@
    ~dev~ first (mirroring the x86_64 ones), then vendor into ~ah-static-inject/csrc/~.
 *** Deliverables
     The x86_64 reference maps to the following aarch64 equivalents:
-    - [ ] Syscall instruction: ~0f 05~ → ~svc #0~ (~d4 00 00 01~) in the ~.text~ scanner (~src/syscall_scan.rs~, ~csrc/h1_installer.c~). A64 is fixed 4-byte (no variable-length decode).
-    - [ ] Syscall reg ABI: nr ~rax~/args ~rdi rsi rdx r10 r8 r9~/ret ~rax~ → nr ~x8~/args ~x0..x5~/ret ~x0~ (all in-tracee policies: ~csrc/h1_installer.c~, ~agentfs_fs_client.c~).
-    - [ ] Decoder + branch relocation: ~decode_one_x86_64~ + ~relocate_window~ (rel32/rel8) → A64 fixed-width; relocate ~b~/~bl~ (imm26 ±128 MB), ~b.cond~/~cbz~/~tbz~ (~csrc/stackable_linux_bodypatch.c~).
-    - [ ] Absolute-jump body-patch: ~movabs r11,hook; jmp r11~ (13 B) → ~ldr x16,#8; br x16; .quad target~ (16 B).
-    - [ ] ptrace registers: ~PTRACE_GETREGS/SETREGS~ ~user_regs_struct~ → ~PTRACE_GETREGSET~ + ~NT_PRSTATUS~ iovec, aarch64 layout (pc/sp/regs[31]) (~src/driver.rs~, ~exec_follow.rs~, ~notifier.rs~).
+    - [X] Syscall instruction: ~0f 05~ → ~svc #0~ (~d4 00 00 01~) in the ~.text~ scanner (~src/syscall_scan.rs~ ~scan_syscall_sites_aarch64~). A64 is fixed 4-byte (no variable-length decode). DONE + unit-tested.
+    - [ ] Syscall reg ABI: nr ~rax~/args ~rdi rsi rdx r10 r8 r9~/ret ~rax~ → nr ~x8~/args ~x0..x5~/ret ~x0~. PARTIAL: the scanner already classifies by ~movz x8,#nr~; the in-tracee policies (~csrc/h1_installer.c~, ~agentfs_fs_client.c~) are NOT yet A64-ported (belongs to H2/F1).
+    - [X] Decoder + branch relocation: ~decode_one_x86_64~ + ~relocate_window~ (rel32/rel8) → A64 fixed-width decode + relocate ~b~/~bl~ (imm26 ±128 MB), ~b.cond~/~cbz~/~cbnz~ (imm19), ~tbz~/~tbnz~ (imm14); refuses ~adr~/~adrp~/~ldr~-literal (~csrc/stackable_linux_bodypatch_aarch64.c~). DONE + proven on HW.
+    - [X] Absolute-jump body-patch: ~movabs r11,hook; jmp r11~ (13 B) → ~ldr x16,#8; br x16; .quad target~ (16 B) + ~__clear_cache~. DONE + proven on HW (patched fn routes to hook).
+    - [ ] ptrace registers: ~PTRACE_GETREGS/SETREGS~ ~user_regs_struct~ → ~PTRACE_GETREGSET~ + ~NT_PRSTATUS~ iovec, aarch64 layout (pc/sp/regs[31]) (~src/driver.rs~, ~exec_follow.rs~, ~notifier.rs~). NOT started — the linchpin for M2/M3 + F1/F2/F3.
     - [ ] seccomp filter: ~AUDIT_ARCH_X86_64~ → ~AUDIT_ARCH_AARCH64~; same PC-range logic (~csrc/h3_backstop.c~ L104).
     - [ ] Signal ucontext: fixed x86_64 ~mcontext.gregs[]~ offsets → aarch64 ~mcontext_t~ (pc/regs[]) (~csrc/h3_backstop.c~ ~L294).
     - [ ] Breakpoint trap: ~0xCC~ (INT3) → ~brk #0~ (~d4 20 00 00~); ~SIGTRAP~ on both (~driver.rs~ ~run_blob_with_trap~, elf_loader ctor).
@@ -116,3 +127,41 @@
     - [ ] Move the shim's ~raw_syscall~ layer into ~crates/stackable-hooks~ once a second ~no_std~ consumer exists (that crate currently pulls in ~libc~/~ctor~ and is not ~no_std~). Pointers: ~ah-command-trace-shim-static/src/raw_syscall.rs~ (~L24) + README.
 *** Verification
     - [ ] Verify the extracted layer with both ~no_std~ consumers, retain the shim's zero-~DT_NEEDED~ invariant, and rerun ~just check-static-shim~ plus the static-inject suite.
+
+** M8: SBI-macOS — macOS strategy + Tier-1 static-binary guard
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+   macOS has NO transparent syscall-trap parity (no ~PTRACE_SYSCALL~, no
+   ~seccomp~, no ~EXC_SYSCALL~), so this is strategy-first, not a port. The
+   chosen mechanism + rationale live in
+   [[file:Static-Binary-Command-Interception.macOS.md]] (tiered: (1) static-binary
+   GUARD, shipped default; (2) cooperative compile-time link for first-party
+   agents; (3) EndpointSecurity ~AUTH_EXEC~ observe/deny, gated on the Apple
+   ~com.apple.developer.endpoint-security.client~ entitlement; (4) cross-process
+   inject, dev-only SIP-off + the private ~com.apple.private.thread-set-state~).
+   Honest bound: no macOS mechanism transparently REWRITES an unmodified hardened
+   third-party agent's commands and ships SIP-on — a platform limitation.
+*** Deliverables
+    - [X] macOS strategy doc that PICKS the mechanism per the MCR analysis
+      (~Static-Binary-Command-Interception.macOS.md~).
+    - [X] Tier-1 Mach-O DYLD-immunity sniffer (~crates/ah-static-inject/src/macho_sniff.rs~):
+      immune iff a Mach-O has no ~LC_LOAD_DYLINKER~ (static) or is hardened
+      without ~allow-dyld-environment-variables~; fat-binary aware; fail-safe
+      non-immune on unparseable input. Native unit tests on Apple-Silicon.
+    - [X] Wire the Mach-O sniffer into the macOS branch of the leak guard:
+      ~is_ld_preload_immune_resolving_wrappers~ now consults ~macho_sniff~ under
+      ~cfg(target_os = "macos")~, so every guard call site (~start.rs~,
+      ~static_supervise.rs~, ~static_hybrid.rs~, ~pty_running_agent.rs~) inherits
+      it and a DYLD-immune macOS agent FAILS LOUD → ACP instead of silently
+      leaking (previously the ELF-only sniff returned not-immune for every
+      Mach-O). Ties into SSH-Remote-Sessions M5.
+    - [ ] Tier 2 (cooperative link) / Tier 3 (ES observer) / Tier 4 (inject):
+      gated on build control / the Apple ES entitlement / a SIP-off host — see
+      the strategy doc's Acceptance.
+*** Verification
+    - [X] ~macho_sniff~ flags a real static / hardened Mach-O as immune and a
+      normal dynamic Mach-O as not-immune (native tests on Apple-Silicon).
+    - [ ] The guard fires (loud fallback, no host leak) for a DYLD-immune macOS
+      agent on the SSH-remote macOS-target path (SSH-Remote-Sessions M5).

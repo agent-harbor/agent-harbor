@@ -4,7 +4,7 @@ status: Implemented (Linux x86_64) — grok-native GREEN
 last_updated: 2026-07-12
 ---
 
-<!-- cspell:ignore ptrace seccomp preload cdylib PT_INTERP DT_NEEDED execve posix_spawn statically vfork TPOFF arch_prctl procfs libc musl ctor initarray relro rt0 goroutine svc EndpointSecurity dyld interpose fishhook amfi entitlement notarize -->
+<!-- cspell:ignore ptrace seccomp preload cdylib PT_INTERP DT_NEEDED execve posix_spawn statically vfork TPOFF arch_prctl procfs libc musl ctor initarray relro rt0 goroutine svc EndpointSecurity dyld DYLD interpose fishhook amfi entitlement notarize shippably DYLINKER -->
 
 # Static-Binary Command Interception
 
@@ -261,9 +261,27 @@ endorsed macOS options are **cooperative compile-time linking** (needs build
 control we lack for third-party agents) or the higher-level **EndpointSecurity**
 `AUTH_EXEC` events (observe/allow/deny, but cannot _rewrite_ an exec).
 
-**Decision:** static-binary command interception is a **Linux-only** capability.
-On macOS, LD_PRELOAD-immune agents remain limited (documented per-agent under
-Known Limitations); a future EndpointSecurity-based observer is a separate effort.
+**Decision:** transparent command _rewrite_ of an unmodified, hardened,
+third-party agent is a **Linux-only** capability — no macOS mechanism provides
+it shippably (a platform limitation, not an implementation gap). On macOS we
+adopt a **tiered** strategy instead, detailed in the sibling doc
+[Static-Binary-Command-Interception.macOS.md](Static-Binary-Command-Interception.macOS.md):
+
+1. **Tier 1 — the static-binary GUARD (shipped default).** A Mach-O sniffer
+   (`crates/ah-static-inject/src/macho_sniff.rs`) flags a DYLD-immune agent
+   (static / no `LC_LOAD_DYLINKER`, or hardened-runtime `CS_RUNTIME`) so the
+   leak guard **fails loud → ACP** instead of silently leaking file I/O to the
+   host — the macOS analogue of the ELF `PT_INTERP` guard. Zero entitlement.
+2. **Tier 2 — cooperative compile-time link** for agents we build (zero
+   entitlement, full rewrite, works SIP-on/hardened/static-Go).
+3. **Tier 3 — EndpointSecurity `AUTH_EXEC`** observe/allow/**deny** for
+   unmodified agents (needs the Apple-granted
+   `com.apple.developer.endpoint-security.client` entitlement; cannot rewrite).
+4. **Tier 4 — cross-process inject** (dev/CI only; SIP-off + the private
+   `com.apple.private.thread-set-state`; our own `get-task-allow` builds).
+
+Per-agent Known Limitations still document the residual (no transparent rewrite
+of a stock hardened third-party agent). Milestone **M8: SBI-macOS**.
 
 ## Constraints & risks
 

@@ -33,6 +33,7 @@ fn main() {
 
     for f in [
         "csrc/stackable_linux_bodypatch.c",
+        "csrc/stackable_linux_bodypatch_aarch64.c",
         "csrc/h1_installer.c",
         "csrc/agentfs_fs_client.c",
         "csrc/h3_backstop.c",
@@ -40,6 +41,25 @@ fn main() {
         "csrc/VENDORED.md",
     ] {
         println!("cargo:rerun-if-changed={f}");
+    }
+
+    // SBI-A (aarch64-linux): compile the vendored A64 body-patch + fixed-width
+    // decoder + branch-relocator primitives into the rlib so the host-side
+    // [`crate::bodypatch`] FFI (and its execute-on-hardware tests) can exercise
+    // them. The full injectable hybrid shim (h1_installer/h3_backstop/... svc
+    // ports) is NOT yet ported to A64, so `AH_HYBRID_SHIM_SO` stays empty and
+    // the runtime reports the hybrid unavailable (loud supervisor/ACP fallback),
+    // exactly as on any other host without a shim. The x86_64 path below is
+    // untouched (byte-identical).
+    if target_os == "linux" && target_arch == "aarch64" {
+        cc::Build::new()
+            .file("csrc/stackable_linux_bodypatch_aarch64.c")
+            .flag_if_supported("-fno-stack-protector")
+            .flag_if_supported("-fno-builtin")
+            .warnings(true)
+            .compile("ah_static_inject_bodypatch_aarch64");
+        println!("cargo:rustc-env=AH_HYBRID_SHIM_SO=");
+        return;
     }
 
     if target_os != "linux" || target_arch != "x86_64" {
