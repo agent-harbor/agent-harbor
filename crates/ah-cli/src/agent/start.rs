@@ -13817,7 +13817,7 @@ trust_level = "trusted"
     /// known campaign-hijack variables.
     #[test]
     fn agent_start_removes_internal_env_vars() {
-        let _log = std::fs::File::create("/tmp/ah-test-agent-start-removes-env-vars.log").unwrap();
+        let _log = tempfile::tempfile().expect("create isolated agent-start test log");
 
         let sentinel = "ds159-test-sentinel";
 

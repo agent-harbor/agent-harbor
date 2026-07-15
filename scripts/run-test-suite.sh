@@ -124,7 +124,20 @@ fi
 if [[ -n "${_wt_root:-}" ]]; then
   _default_test_tmpdir=""
   if [[ -z "${AH_TEST_TMPDIR:-}" ]]; then
-    _test_tmp_base="${AH_TEST_TMPDIR_BASE:-${HOME:-$(dirname "$_wt_root")}}"
+    if [[ -n "${AH_TEST_TMPDIR_BASE:-}" ]]; then
+      _test_tmp_base="$AH_TEST_TMPDIR_BASE"
+    elif [[ "$(uname -s)" == "Darwin" ]]; then
+      # macOS sockaddr_un paths are limited to roughly 104 bytes. Persistent
+      # runners commonly have a long HOME path, so tempfile-created sockets
+      # fail before the test can exercise product behavior. /Users/Shared is
+      # short and writable on standard macOS installations without placing the
+      # whole suite below /tmp; AgentFS deliberately routes conventional temp
+      # roots outside its logical workspace. Linux keeps using HOME because its
+      # full suite can outgrow a rootfs-sized /tmp.
+      _test_tmp_base="/Users/Shared"
+    else
+      _test_tmp_base="${HOME:-$(dirname "$_wt_root")}"
+    fi
     _test_tmp_base="${_test_tmp_base%/}"
     _test_tmp_root="$_test_tmp_base/.aht-${_wt_hash}"
     mkdir -p "$_test_tmp_root"
@@ -161,11 +174,19 @@ if [[ -n "${_wt_root:-}" ]]; then
   if [[ -z "${AH_SOCKET_DIR:-}" ]]; then
     export AH_SOCKET_DIR="$AH_TEST_TMPDIR/sockets"
   fi
-  mkdir -p "$AH_HOME" "$(dirname "$AH_DAEMON_CONTROL_SOCK")" "$AH_SOCKET_DIR"
+  if [[ -z "${AH_SANDBOX_CHROOT_STAGING:-}" ]]; then
+    export AH_SANDBOX_CHROOT_STAGING="$AH_TEST_TMPDIR/ah-sandbox-chroot"
+  fi
+  mkdir -p \
+    "$AH_HOME" \
+    "$(dirname "$AH_DAEMON_CONTROL_SOCK")" \
+    "$AH_SOCKET_DIR" \
+    "$AH_SANDBOX_CHROOT_STAGING"
   echo "AH_HOME=$AH_HOME"
   echo "AH_DAEMON_PID_FILE=$AH_DAEMON_PID_FILE"
   echo "AH_DAEMON_CONTROL_SOCK=$AH_DAEMON_CONTROL_SOCK"
   echo "AH_SOCKET_DIR=$AH_SOCKET_DIR"
+  echo "AH_SANDBOX_CHROOT_STAGING=$AH_SANDBOX_CHROOT_STAGING"
 fi
 
 # ── Guard env var ─────────────────────────────────────────────────────────

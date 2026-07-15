@@ -1884,6 +1884,7 @@ fn run_test_suite_defaults_isolate_ah_daemon_paths() {
         .env_remove("AH_DAEMON_CONTROL_SOCK")
         .env_remove("AH_WEBUI_PID_FILE")
         .env_remove("AH_SOCKET_DIR")
+        .env_remove("AH_SANDBOX_CHROOT_STAGING")
         .output()
         .expect("run test suite wrapper");
     assert!(
@@ -1901,6 +1902,8 @@ fn run_test_suite_defaults_isolate_ah_daemon_paths() {
     let control_sock = env_line(&stdout, "AH_DAEMON_CONTROL_SOCK")
         .expect("AH_DAEMON_CONTROL_SOCK should be exported");
     let socket_dir = env_line(&stdout, "AH_SOCKET_DIR").expect("AH_SOCKET_DIR should be exported");
+    let chroot_staging = env_line(&stdout, "AH_SANDBOX_CHROOT_STAGING")
+        .expect("AH_SANDBOX_CHROOT_STAGING should be exported");
 
     let temp_base_raw = temp_base.to_string_lossy();
     assert!(
@@ -1920,6 +1923,15 @@ fn run_test_suite_defaults_isolate_ah_daemon_paths() {
     assert!(
         socket_dir.starts_with(temp_base_raw.as_ref()) && socket_dir.ends_with("/sockets"),
         "default task-manager socket dir must be isolated, got {socket_dir}"
+    );
+    assert!(
+        chroot_staging.starts_with(temp_base_raw.as_ref())
+            && chroot_staging.ends_with("/ah-sandbox-chroot"),
+        "sandbox chroot staging must use the isolated test namespace, got {chroot_staging}"
+    );
+    assert!(
+        Path::new(chroot_staging).is_dir(),
+        "sandbox chroot staging directory must be prepared by the wrapper"
     );
 }
 
@@ -2122,6 +2134,13 @@ fn static_command_trace_cdylib_is_not_a_nextest_runnable_target() {
          default test=true makes nextest execute a cdylib-only shim harness \
          during discovery, producing a PIE with entry point 0 that segfaults \
          before the suite can list tests."
+    );
+
+    let justfile = fs::read_to_string(root.join("Justfile")).expect("read workspace Justfile");
+    assert!(
+        justfile.contains("RUST_TEST_UNIT_EXCLUDES := \"--exclude ah-command-trace-shim-static\""),
+        "the generic --lib recipe must exclude the cdylib before nextest discovery; \
+         Cargo's explicit --lib selector overrides the manifest's test=false default"
     );
 }
 
