@@ -614,6 +614,35 @@ fn ensure_fs_snapshots_arg(extra_cli_args: &mut Vec<String>, provider: &str) {
     }
 }
 
+/// Resolve the shared, daemon-provisioned FSKit mount so a delegated
+/// `overlay_fskit` agent can REUSE it instead of creating a throwaway *owned*
+/// mount.
+///
+/// An owned FSKit mount cannot hand off cleanup ownership across the
+/// launcher/agent process boundary (see
+/// `AgentFsProvider::release_cleanup_ownership`), so `ah branch create` fails
+/// with "this AgentFS session owns process-local resources and cannot be handed
+/// off". The reusable mount, by contrast, is `owns_mount == false` and hands off
+/// cleanly. The agent launcher runs with an isolated `HOME`, so the
+/// `~/.cache/agent-harbor/fskit_mount.current` pointer it would normally resolve
+/// is invisible to it — we resolve it here (in the executor's real `HOME`) and
+/// pin the result via `AGENTFS_FSKIT_MOUNT_POINT`, which is the highest-priority
+/// discovery source (mirrors the canonical `branch_m14_e2e` handoff test).
+fn resolve_shared_fskit_mount() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("AGENTFS_FSKIT_MOUNT_POINT") {
+        if !explicit.is_empty() {
+            return Some(PathBuf::from(explicit));
+        }
+    }
+    let home = std::env::var_os("HOME")?;
+    let cache = PathBuf::from(home).join(".cache").join("agent-harbor");
+    ah_fs_snapshots::fskit_mount_paths::resolve_current_mount_point(
+        &cache.join("fskit_mount.current"),
+        Some(&cache.join("fskit_mount")),
+        |p| p.is_dir(),
+    )
+}
+
 fn append_direct_launcher_agent_flag(extra_cli_args: &mut Vec<String>, flag: String) {
     if !extra_cli_args.iter().any(|arg| arg == "--") {
         extra_cli_args.push("--".to_string());
@@ -2511,6 +2540,43 @@ impl TaskExecutor {
             } else {
                 "agentfs"
             };
+
+            // FSKit-selecting modes ("agentfs-fskit", or "agentfs" which resolves
+            // to FSKit on macOS) delegate `ah branch create` to the agent. Pin the
+            // shared, daemon-provisioned FSKit mount so the agent REUSES it (a
+            // handoff-able `owns_mount == false` branch) instead of creating a
+            // throwaway *owned* mount it cannot hand off across the launcher/agent
+            // process boundary — see `AgentFsProvider::release_cleanup_ownership`
+            // and `resolve_shared_fskit_mount`. Harmless for interpose (which
+            // ignores this env var), so we skip only the explicit interpose case.
+            if fs_snapshots_arg != "agentfs-interpose" {
+                match resolve_shared_fskit_mount() {
+                    Some(mount) => {
+                        env_vars.retain(|(k, _)| k != "AGENTFS_FSKIT_MOUNT_POINT");
+                        env_vars.push((
+                            "AGENTFS_FSKIT_MOUNT_POINT".to_string(),
+                            mount.to_string_lossy().into_owned(),
+                        ));
+                        info!(
+                            session_id = %session_id,
+                            mount = %mount.display(),
+                            fs_snapshots = fs_snapshots_arg,
+                            "Pinned shared FSKit mount for delegated overlay agent"
+                        );
+                    }
+                    None => {
+                        warn!(
+                            session_id = %session_id,
+                            fs_snapshots = fs_snapshots_arg,
+                            "FSKit overlay requested but no shared FSKit mount found \
+                             (provision via `just create-test-filesystems` or the \
+                             ah-fs-snapshots daemon); the agent will attempt an owned \
+                             mount and fail to hand off cleanup ownership"
+                        );
+                    }
+                }
+            }
+
             extra_cli_args.push("--fs-snapshots".to_string());
             extra_cli_args.push(fs_snapshots_arg.to_string());
             debug!(

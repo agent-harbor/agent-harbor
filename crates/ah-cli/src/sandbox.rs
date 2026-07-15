@@ -4033,6 +4033,10 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
             mitm_proxy_listen: None,
             mitm_proxy_env: None,
             trace_shim_path: None,
+            // External-PTY mode does no executor-side file-link resolution
+            // (like the MITM/trace-shim injection above, it doesn't own the
+            // agent's environment here), so no link-resolver root.
+            link_resolver_root: None,
         };
 
         // Spawn recorder in a separate thread with its own Tokio runtime
