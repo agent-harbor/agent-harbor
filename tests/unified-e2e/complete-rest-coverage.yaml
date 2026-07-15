@@ -73,6 +73,16 @@ endpoints:
     scenarios: [complete-rest-m17-custom-form-feedback]
   - endpoint: GET /api/v1/feedback-client.js
     scenarios: [complete-rest-m17-custom-form-feedback]
+  - endpoint: GET /api/v1/login-requests
+    scenarios: [e2e_login_request_rest_resource]
+  - endpoint: GET /api/v1/login-requests/{param}
+    scenarios: [e2e_login_request_rest_resource]
+  - endpoint: POST /api/v1/login-requests
+    scenarios: [e2e_login_request_rest_resource]
+  - endpoint: POST /api/v1/login-requests/{param}/transition
+    scenarios: [e2e_login_request_rest_resource]
+  - endpoint: POST /api/v1/tasks/{param}/login-requests
+    scenarios: [e2e_login_request_rest_resource]
   - endpoint: GET /api/v1/tasks/{id}/research-threads
     scenarios: [complete-rest-m1-task-details-prompt-and-stop]
   - endpoint: GET /api/v1/tasks/{id}/features
@@ -235,6 +245,10 @@ endpoints:
   - endpoint: POST /api/v1/sessions/{id}/prompt
     scenarios:
       [complete-rest-m1-task-details-prompt-and-stop, complete-rest-m18-cli-blackbox-against-server]
+  - endpoint: GET /api/v1/sessions/{param}/domain-approvals
+    scenarios: [verify_domain_approvals_rest_list_and_resolve]
+  - endpoint: POST /api/v1/sessions/{param}/domain-approvals/{param}/decision
+    scenarios: [verify_domain_approvals_rest_list_and_resolve]
   # SC32 RunningAgent — typed input / model selection / permission responses.
   # Commit 7bd056b3a landed the wire protocol, ah-rest-client helpers, and the
   # typed request envelopes for these three routes, but the server-side dispatch
