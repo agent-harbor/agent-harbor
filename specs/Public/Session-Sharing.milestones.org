@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Land M0 (participant model + attributed delivery) as the foundation of the messaging track; M4 (read-only viewer) can start in parallel as the head of the sharing track.
-  :last_updated: 2026-07-14
-  :current_milestone: M0
+  :next_steps: All milestones M0–M11 are landed; M11 (the final one) draws the OSS/commercial boundary and closes the initiative on the open-source side. Remaining work is commercial-package only (metering backend, enforced-SSO enforcement, per-tenant share_policy overlay — see M11 Outstanding Tasks) plus the pre-existing partial items in M5/M6.
+  :last_updated: 2026-07-15
+  :current_milestone: M11
   :executive_summary: Deliver attributed multi-participant messages into a single session, then build read-only, moderated, and collaborative session sharing on top via permalinks.
   :status: planned
   :END:
@@ -711,7 +711,7 @@
 
 ** M11: Hosted-Platform Layer and OSS/Platform Boundary
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M8 M9
    :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Deployment: OSS Server and the Hosted Platform" / §"Access Control"]]
    :END:
@@ -723,24 +723,50 @@
     M9 so metering/policy cover drive and suggest, not only view.
 
 *** Deliverables
-    - [ ] Sharing mechanism (modes, permalink resolution, tokens, viewer / co-driving / moderated runtimes, access-control baseline) lives in the open-source server; no platform package required to share within one server.
-    - [ ] WebUI Share control + Manage panel ship in the core app; commercial-only chrome (viewer metering, tenant =share_policy= editor) is thin-shell/upgrade-gated per the Feature-Slots pattern.
-    - [ ] Tenant =share_policy= scope ceiling; "Anyone with the link" is an explicit tenant opt-in (enterprise may forbid or force a TTL); cross-org reach is a deliberate, scoped grant, preserving tenant isolation.
-    - [ ] Enforced SSO / hosted identity applies to =signed_in= / =org_members= grantee logins; entitlement gating + concurrent-viewer/driver metering per commercial tier.
+    - [X] Sharing mechanism (modes, permalink resolution, tokens, viewer / co-driving / moderated runtimes, access-control baseline) lives in the open-source server; no platform package required to share within one server. Confirmed end-to-end: an OSS server with =platform.enabled = false= (=/api/v1/platform/capabilities= reports =mode: local=, every commercial capability off) mints (=POST /sessions/{id}/shares=), resolves (=GET /shared/{id}?st==), serves the viewer over the stable =/s/<id>?st== SSE route, and revokes — all in the AGPL crates (M0–M10), with no coupling to a =@agent-harbor/platform= package (=crates/ah-rest-server/tests/session_sharing_platform_boundary_m11.rs=, =e2e_oss_server_shares_without_platform_package=).
+    - [X] WebUI Share control + Manage panel ship in the core app; commercial-only chrome (viewer metering, tenant =share_policy= editor) is thin-shell/upgrade-gated per the Feature-Slots pattern. The working =ShareControl= (mint / Manage / revoke / roster) is unchanged and un-gated in =webui/shared=; two new thin-shell slots — =ShareMeteringReadout= (concurrent external viewer/driver readout) and =TenantSharePolicyEditor= (scope-ceiling + "Anyone with the link" opt-in) — render their bodies only under the new =sessionSharingPolicy= capability and otherwise degrade to =UpgradeCTA= via =PlatformOnly=, so the OSS build renders the working Share control and gates only the platform chrome. (=webui/app/src/components/platform/ShareMeteringReadout.tsx=, =webui/app/src/components/platform/TenantSharePolicyEditor.tsx=, =webui/app/src/contexts/PlatformContext.tsx=.)
+    - [X] Tenant =share_policy= scope ceiling; "Anyone with the link" is an explicit tenant opt-in (enterprise may forbid or force a TTL); cross-org reach is a deliberate, scoped grant, preserving tenant isolation. Wired the M5 =sharing.max-scope= / =sharing.default-scope= (and =share-base-url=) into the server =ServerConfig= and enforced at mint: a mint of a scope broader than =sharing.max-scope= is refused (=403=) and audited; the narrowest =default-scope= keeps "Anyone with the link" a deliberate choice, and raising =max-scope= to =anyone_with_link= is the explicit operator opt-in. On a single-server OSS deployment this is an operator config (one trust domain); the per-tenant multi-tenant policy is a commercial overlay layered on this OSS-enforced baseline. (=crates/ah-rest-server/src/config.rs=, =crates/ah-rest-server/src/handlers/sharing.rs=; =test_tenant_policy_caps_share_scope=.)
+    - [X] Enforced SSO / hosted identity applies to =signed_in= / =org_members= grantee logins; entitlement gating + concurrent-viewer/driver metering per commercial tier. The **OSS-side seams** are implemented and invoked on every external open: a =ConcurrentShareMeter= metering seam (reports viewer/driver opens; OSS default =None= = no metering, like M9's =suggestion_notifier=) and a =GranteeSsoGate= enforced-SSO seam (OSS default =None= = permit). The **commercial backends** (concurrency accounting + billing, and hosted front-door SSO/domain-policy enforcement) are deliberately deferred to the =@agent-harbor/platform= package — see *Outstanding Tasks*. (=crates/ah-rest-server/src/share_metering.rs=, =crates/ah-rest-server/src/state.rs=, =crates/ah-rest-server/src/handlers/sharing.rs=; =test_hosted_meters_concurrent_viewers_and_drivers=.)
 
 *** Verification
     - test_name: e2e_oss_server_shares_without_platform_package
       description: An open-source server with no platform package mints, resolves, and revokes a share link and serves the viewer.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_platform_boundary_m11.rs
     - test_name: test_tenant_policy_caps_share_scope
       description: A member cannot mint a scope broader than the tenant share_policy allows; enterprise can forbid anyone-with-link.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_platform_boundary_m11.rs
     - test_name: test_hosted_meters_concurrent_viewers_and_drivers
-      description: Concurrent external viewers and drivers are metered per tier; the OSS-only build applies no metering.
-      status: pending
+      description: Concurrent external viewers and drivers are metered per tier; the OSS-only build applies no metering. Tests the OSS-side metering SEAM (opens are reported, OSS default is a no-op), not the commercial billing backend.
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_platform_boundary_m11.rs
     - test_name: e2e_share_actions_audited_across_modes
       description: Mint, open, view, suggest, drive, approve, downgrade, and revoke each produce an audit record naming actor, grant, time, and origin.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_platform_boundary_m11.rs
+    - test_name: e2e_oss_build_renders_share_control_and_gates_commercial_chrome
+      description: The commercial-only session-sharing chrome (viewer metering readout, tenant share_policy editor) is upgrade-gated via PlatformOnly/UpgradeCTA in the OSS build, while the working Share control renders unchanged.
+      status: passing
+      file: webui/app/src/components/platform/__tests__/ShareCommercialChrome.test.tsx
+
+*** Outstanding Tasks
+    The OSS-side boundary, seams, and enforcement are complete and green. The
+    following are **commercial-package** responsibilities, deliberately deferred
+    (they live in the pinned =@agent-harbor/platform= submodule, out of scope for
+    the AGPL server):
+    - Concurrent viewer/driver **metering backend** — the concurrency accounting
+      and billing that consume the OSS =ConcurrentShareMeter= seam. The OSS server
+      only reports opens through the seam (no-op default); it does not compute
+      tiers, caps, or billing records.
+    - **Enforced-SSO / hosted-identity enforcement** — the front-door SSO /
+      domain-policy gate that consumes the OSS =GranteeSsoGate= seam for
+      =signed_in= / =org_members= grantee logins. The OSS default permits (one
+      trust domain); the commercial package injects the real gate.
+    - **Per-tenant =share_policy= overlay** — the multi-tenant policy plane that
+      sets per-tenant scope ceilings above the single-server operator config the
+      OSS server enforces (=sharing.max-scope=). The =TenantSharePolicyEditor=
+      thin shell is the OSS-side placement; the tenant-policy store is commercial.
 
 * References
   - [[file:Multi-Participant-Sessions.md][Multi-Participant Sessions]]

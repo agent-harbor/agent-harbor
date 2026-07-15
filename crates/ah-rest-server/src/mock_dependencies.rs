@@ -454,6 +454,9 @@ impl MockServerDependencies {
             // sender via post-construction `AppState` mutation.
             cost_budget_notifier: None,
             suggestion_notifier: None,
+            // Session-Sharing M11: OSS default = no metering / no enforced-SSO.
+            share_meter: None,
+            grantee_sso_gate: None,
             scheduled_tasks_wakeup_tx: None,
             scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             // LR3: tests that exercise the `/vm-sessions/launch`
@@ -1901,6 +1904,9 @@ impl RealAgentDependencies {
             // flavor mock deps don't spawn a Runner.
             cost_budget_notifier: None,
             suggestion_notifier: None,
+            // Session-Sharing M11: OSS default = no metering / no enforced-SSO.
+            share_meter: None,
+            grantee_sso_gate: None,
             scheduled_tasks_wakeup_tx: None,
             scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             // LR3: default launcher; tests inject a stub via post-build

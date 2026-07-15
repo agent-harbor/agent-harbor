@@ -707,6 +707,10 @@ impl DefaultServerDependencies {
             // mutation.
             cost_budget_notifier: None,
             suggestion_notifier: None,
+            // Session-Sharing M11: OSS default = no metering / no enforced-SSO
+            // overlay. The commercial platform package injects these seams.
+            share_meter: None,
+            grantee_sso_gate: None,
             // Phase S.4: wakeup channel for the Scheduled Tasks
             // runtime.  `None` at boot; populated by `Server::bind`
             // when it spawns the Runner.  PATCH handlers skip the

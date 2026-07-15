@@ -35,8 +35,9 @@ use ah_fs_snapshots_traits::{
     SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
 };
 use ah_local_db::{
-    FsSnapshotRecord, FsSnapshotStore, RecordingsIndexStore, TaskId, TaskLaunchParamsRecord,
-    TaskLaunchParamsStore, TaskStore, TenantContext,
+    AuditEventStore, AuditEventType, CreateAuditEventParams, FsOperation, FsSnapshotRecord,
+    FsSnapshotStore, RecordingsIndexStore, TaskId, TaskLaunchParamsRecord, TaskLaunchParamsStore,
+    TaskStore, TenantContext,
 };
 use ah_rest_api_contract::*;
 use axum::{
@@ -5836,6 +5837,7 @@ pub async fn downgrade_session_participant(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path((session_id, participant_id)): Path<(String, String)>,
+    headers: HeaderMap,
     body: Option<Json<DowngradeParticipantRequest>>,
 ) -> ServerResult<Json<RosterEntry>> {
     let _req = body.map(|Json(b)| b).unwrap_or_default();
@@ -5861,10 +5863,69 @@ pub async fn downgrade_session_participant(
         )
         .await?;
 
+    // Cross-mode audit (Session-Sharing M11, §"Access Control" → Audit):
+    // downgrading a participant's authority is recorded naming the actor (the
+    // owner performing it), the affected grant/participant, time, and origin —
+    // the same audit posture mint/open/view/suggest/drive/approve/revoke carry.
+    let actor = headers.get("x-ah-user-id").and_then(|v| v.to_str().ok());
+    audit_participant_authority_change(
+        &state,
+        &tenant_ctx,
+        "downgrade",
+        &session_id,
+        &participant_id,
+        actor,
+    )
+    .await;
+
     Ok(Json(RosterEntry {
         participant: downgraded,
         state: ParticipantState::Active,
     }))
+}
+
+/// Record a participant authority-change (downgrade / remove) audit event with
+/// actor, subject participant (the "grant" whose authority changed), time, and
+/// origin — Session-Sharing M11 cross-mode audit parity with the share
+/// mint/open/view/suggest/drive/approve/revoke records.
+async fn audit_participant_authority_change(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    action: &str,
+    session_id: &str,
+    participant_id: &str,
+    actor: Option<&str>,
+) {
+    let origin = ah_rest_api_contract::sharing::resolve_origins(
+        state.config.public_base_url.as_deref(),
+        state.config.sharing.share_base_url.as_deref(),
+        state.server_port.unwrap_or_else(|| state.config.bind_addr.port()),
+    )
+    .ok()
+    .map(|o| o.share_origin().as_str().to_string());
+    let store = AuditEventStore::new(state.db.pool(), tenant_ctx);
+    let params = CreateAuditEventParams {
+        session_id: Some(session_id.to_string()),
+        timestamp: chrono::Utc::now().timestamp(),
+        event_type: AuditEventType::ApiAccess,
+        path: format!("share:{action}:{participant_id}"),
+        operation: FsOperation::Other(action.to_string()),
+        pid: 0,
+        allowed: true,
+        reason: None,
+        details: Some(serde_json::json!({
+            "action": action,
+            "session_id": session_id,
+            "grant_id": participant_id,
+            "participant_id": participant_id,
+            "actor": actor,
+            "origin": origin,
+            "tenant_id": tenant_ctx.tenant_id().as_str(),
+        })),
+    };
+    if let Err(err) = store.create(&params).await {
+        tracing::warn!(error = %err, action, "failed to record participant authority-change audit event");
+    }
 }
 
 /// Get session logs

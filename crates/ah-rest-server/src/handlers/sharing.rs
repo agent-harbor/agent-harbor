@@ -70,6 +70,7 @@ use crate::handlers::sessions::{
 };
 use crate::models::InternalSession;
 use crate::session_delivery::deliver_to_session_as;
+use crate::share_metering::{ShareOpenEvent, ShareParticipantClass};
 use crate::state::AppState;
 
 // ── Header seams (stand in for unbuilt RBAC / org-context identity) ──────────
@@ -187,6 +188,20 @@ fn share_local_port(state: &AppState) -> u16 {
     state.server_port.unwrap_or_else(|| state.config.bind_addr.port())
 }
 
+/// The configured share origin (`sharing.share-base-url` → `service-base-url` →
+/// loopback default) as a string, for the audit `origin` field. Best-effort: a
+/// misconfigured origin yields `None` rather than failing the read/stream path
+/// (the mint path is where a bad origin fails closed).
+fn resolved_share_origin(state: &AppState) -> Option<String> {
+    resolve_origins(
+        state.config.public_base_url.as_deref(),
+        state.config.sharing.share_base_url.as_deref(),
+        share_local_port(state),
+    )
+    .ok()
+    .map(|o| o.share_origin().as_str().to_string())
+}
+
 // ── Audit ────────────────────────────────────────────────────────────────────
 
 /// Record a share lifecycle event (mint / open / view / revoke) with actor,
@@ -233,6 +248,50 @@ async fn audit_share(
     }
 }
 
+// ── Metering + enforced-SSO seams (M11) ──────────────────────────────────────
+//
+// The OSS server invokes both seams on every external-share open but ships an
+// inert default: `share_meter`/`grantee_sso_gate` are `None`, so metering is a
+// no-op and grantee logins are permitted (one trust domain). The commercial
+// `@agent-harbor/platform` package injects real implementations — concurrent
+// viewer/driver metering for billing, and enforced-SSO / hosted identity on the
+// grantee login. Those backends are deliberately NOT implemented here.
+
+/// Build the [`ShareOpenEvent`] describing an external open of `rec`.
+fn share_open_event(
+    rec: &ShareGrantRecord,
+    actor: Option<&str>,
+    mode: ShareMode,
+    class: ShareParticipantClass,
+) -> ShareOpenEvent {
+    ShareOpenEvent {
+        tenant_id: rec.tenant_id.clone(),
+        session_id: rec.session_id.clone(),
+        grant_id: rec.id.clone(),
+        actor: actor.map(str::to_string),
+        scope: parse_scope(&rec.scope),
+        mode,
+        class,
+    }
+}
+
+/// Report an external viewer/driver open to the commercial metering seam. No-op
+/// on the OSS build (`share_meter` is `None`).
+async fn meter_share_open(state: &AppState, event: &ShareOpenEvent) {
+    if let Some(meter) = state.share_meter.clone() {
+        meter.record_open(event).await;
+    }
+}
+
+/// Apply the enforced-SSO seam to a grantee login. Permits on the OSS build
+/// (`grantee_sso_gate` is `None`). A denial from an installed gate maps to 403.
+async fn enforce_grantee_sso(state: &AppState, event: &ShareOpenEvent) -> ServerResult<()> {
+    if let Some(gate) = state.grantee_sso_gate.clone() {
+        gate.check_grantee_login(event).await.map_err(ServerError::Forbidden)?;
+    }
+    Ok(())
+}
+
 // ── Handlers ─────────────────────────────────────────────────────────────────
 
 /// `POST /api/v1/sessions/{id}/shares` — mint a capability grant.
@@ -270,13 +329,49 @@ pub async fn mint_share(
     // Resolve the configured origin (M5) and fail closed on a bad external one.
     let origins = resolve_origins(
         state.config.public_base_url.as_deref(),
-        None,
+        state.config.sharing.share_base_url.as_deref(),
         share_local_port(&state),
     )
     .map_err(|e| ServerError::Internal(format!("share origin misconfigured: {e}")))?;
 
     check_mint(origins.share_origin(), req.scope)
         .map_err(|e| ServerError::BadRequest(format!("cannot mint a {:?} link: {e}", req.scope)))?;
+
+    // Tenant / operator scope ceiling (Session-Sharing M11, `Session-Sharing.md`
+    // §"Access Control" → "Scope ceiling by tenant policy"). `sharing.max-scope`
+    // is the broadest audience an operator permits on this server; a mint of a
+    // broader scope is refused. Because the narrowest `default-scope` is what the
+    // Share control pre-selects, *Anyone with the link* is never a default — it is
+    // an explicit opt-in the operator must both allow (`max-scope`) and the user
+    // must deliberately choose. When `max-scope` is unset there is no operator
+    // ceiling (a single-server OSS deployment has one trust domain); the hosted
+    // per-tenant `share_policy` (default ceiling *Signed-in users*) is a
+    // commercial overlay layered on this OSS-enforced baseline.
+    if let Some(ceiling) = state.config.sharing.max_scope {
+        if req.scope > ceiling {
+            audit_share(
+                &state,
+                &tenant_ctx,
+                "mint",
+                &session_id,
+                "-",
+                header_str(&headers, HDR_USER_ID),
+                Some(origins.share_origin().as_str()),
+                false,
+                Some(format!(
+                    "scope {:?} exceeds the configured share_policy ceiling {ceiling:?}",
+                    req.scope
+                )),
+            )
+            .await;
+            return Err(ServerError::Forbidden(format!(
+                "share scope {:?} exceeds this server's sharing.max-scope ceiling of {ceiling:?}; \
+                 broadening it (e.g. enabling \"Anyone with the link\") is an explicit operator \
+                 opt-in",
+                req.scope
+            )));
+        }
+    }
 
     // Forced-redaction preview for scopes broader than org_members.
     let preview = visibility_preview(req.scope);
@@ -410,6 +505,7 @@ pub async fn revoke_share(
         .await
         .map_err(|e| ServerError::Internal(format!("failed to revoke share grant: {e}")))?;
 
+    let origin = resolved_share_origin(&state);
     audit_share(
         &state,
         &tenant_ctx,
@@ -417,7 +513,7 @@ pub async fn revoke_share(
         &session_id,
         &grant_id,
         header_str(&headers, HDR_USER_ID),
-        None,
+        origin.as_deref(),
         true,
         (!revoked).then(|| "grant was already revoked".to_string()),
     )
@@ -499,14 +595,20 @@ pub async fn resolve_shared(
     // External scopes force redaction on the grantee stream.
     let redacted = grant_scope.is_external();
 
+    // Enforced-SSO seam (M11): gate the grantee login (no-op on OSS).
+    let actor = header_str(&headers, HDR_USER_ID);
+    let open = share_open_event(&rec, actor, effective, ShareParticipantClass::Viewer);
+    enforce_grantee_sso(&state, &open).await?;
+
+    let origin = resolved_share_origin(&state);
     audit_share(
         &state,
         &grant_tenant,
         "open",
         &session_id,
         &rec.id,
-        header_str(&headers, HDR_USER_ID),
-        None,
+        actor,
+        origin.as_deref(),
         true,
         None,
     )
@@ -550,14 +652,22 @@ pub async fn stream_permalink(
     // unredacted stream.
     let redact = grant_scope.is_external();
 
+    // Enforced-SSO + metering seams (M11): gate the grantee login (no-op on OSS)
+    // and report the viewer open to the metering seam (no-op on OSS).
+    let actor = header_str(&headers, HDR_USER_ID);
+    let open = share_open_event(&rec, actor, ShareMode::View, ShareParticipantClass::Viewer);
+    enforce_grantee_sso(&state, &open).await?;
+    meter_share_open(&state, &open).await;
+
+    let origin = resolved_share_origin(&state);
     audit_share(
         &state,
         &grant_tenant,
         "view",
         &session_id,
         &rec.id,
-        header_str(&headers, HDR_USER_ID),
-        None,
+        actor,
+        origin.as_deref(),
         true,
         None,
     )
@@ -700,6 +810,16 @@ async fn authorize_drive(
         ));
     }
 
+    // Enforced-SSO seam (M11): a drive grantee's login is gated on hosted
+    // deployments (no-op on OSS — one trust domain).
+    let open = share_open_event(
+        &rec,
+        Some(&grantee_id),
+        effective,
+        ShareParticipantClass::Driver,
+    );
+    enforce_grantee_sso(state, &open).await?;
+
     Ok((rec, grantee_id, grant_tenant))
 }
 
@@ -783,6 +903,16 @@ pub async fn join_shared_drive(
             .await?;
     }
 
+    // Metering seam (M11): report the driver open (no-op on OSS).
+    let open = share_open_event(
+        &rec,
+        Some(&grantee_id),
+        ShareMode::Drive,
+        ShareParticipantClass::Driver,
+    );
+    meter_share_open(&state, &open).await;
+
+    let origin = resolved_share_origin(&state);
     audit_share(
         &state,
         &grant_tenant,
@@ -790,7 +920,7 @@ pub async fn join_shared_drive(
         &session_id,
         &rec.id,
         Some(&grantee_id),
-        None,
+        origin.as_deref(),
         true,
         None,
     )
@@ -914,6 +1044,16 @@ pub async fn drive_shared(
     )
     .await?;
 
+    // Metering seam (M11): report the driver steering open (no-op on OSS).
+    let open = share_open_event(
+        &rec,
+        Some(&grantee_id),
+        ShareMode::Drive,
+        ShareParticipantClass::Driver,
+    );
+    meter_share_open(&state, &open).await;
+
+    let origin = resolved_share_origin(&state);
     audit_share(
         &state,
         &grant_tenant,
@@ -921,7 +1061,7 @@ pub async fn drive_shared(
         &session_id,
         &rec.id,
         Some(&grantee_id),
-        None,
+        origin.as_deref(),
         true,
         None,
     )

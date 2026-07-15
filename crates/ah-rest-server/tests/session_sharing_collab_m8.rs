@@ -454,6 +454,7 @@ async fn test_owner_downgrade_removes_drive_capability() {
         Extension(TenantContext::default()),
         State(state.clone()),
         Path((session_id.clone(), "bob".to_string())),
+        HeaderMap::new(),
         Some(Json(DowngradeParticipantRequest::default())),
     )
     .await

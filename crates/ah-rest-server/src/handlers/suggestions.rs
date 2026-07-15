@@ -187,9 +187,24 @@ async fn audit_suggestion(
     mut details: serde_json::Value,
     allowed: bool,
 ) {
-    if let (Some(actor), Some(obj)) = (actor, details.as_object_mut()) {
-        obj.entry("actor")
-            .or_insert_with(|| serde_json::Value::String(actor.to_string()));
+    if let Some(obj) = details.as_object_mut() {
+        if let Some(actor) = actor {
+            obj.entry("actor")
+                .or_insert_with(|| serde_json::Value::String(actor.to_string()));
+        }
+        // Session-Sharing M11 cross-mode audit: every share-lifecycle record
+        // (including suggest / approve / dismiss) names the origin the link was
+        // served from, matching the mint/open/view/drive/downgrade/revoke records.
+        obj.entry("origin").or_insert_with(|| {
+            ah_rest_api_contract::sharing::resolve_origins(
+                state.config.public_base_url.as_deref(),
+                state.config.sharing.share_base_url.as_deref(),
+                state.server_port.unwrap_or_else(|| state.config.bind_addr.port()),
+            )
+            .ok()
+            .map(|o| serde_json::Value::String(o.share_origin().as_str().to_string()))
+            .unwrap_or(serde_json::Value::Null)
+        });
     }
     let store = AuditEventStore::new(state.db.pool(), tenant_ctx);
     let event_type = match action {

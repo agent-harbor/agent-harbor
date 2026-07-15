@@ -68,6 +68,7 @@ pub mod server;
 pub mod service_activator;
 pub mod services;
 pub mod session_delivery;
+pub mod share_metering;
 pub mod slack_inbound;
 pub mod starting_point_image_launcher;
 pub mod state;
