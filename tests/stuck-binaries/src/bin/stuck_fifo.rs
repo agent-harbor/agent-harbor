@@ -34,9 +34,16 @@
 //! - File descriptor type: FIFO/pipe
 //! - wchan: `pipe_read` or similar
 
+// FIFO fixtures are Unix-only (mkfifo / blocking-open semantics do not exist
+// on Windows). Gate the supporting imports to unix so the Windows build of
+// this binary is a simple "not supported" stderr message.
+#[cfg(unix)]
 use ah_hang_diag_fixtures::signal_ready;
+#[cfg(unix)]
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::Write;
 
 /// Write an error message to stderr
 fn write_error(msg: &str) {
@@ -46,6 +53,7 @@ fn write_error(msg: &str) {
 
 fn main() {
     // Create a unique FIFO path in a temp directory
+    #[cfg(unix)]
     let fifo_path = std::env::temp_dir().join(format!("stuck_fifo_{}", std::process::id()));
 
     // Create the FIFO

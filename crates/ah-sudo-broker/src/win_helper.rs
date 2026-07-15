@@ -161,7 +161,7 @@ mod windows_impl {
         info.lpVerb = verb.as_ptr();
         info.lpFile = file.as_ptr();
         info.lpParameters = params.as_ptr();
-        info.nShow = SW_HIDE as i32;
+        info.nShow = SW_HIDE;
 
         // SAFETY: `info` is fully initialized; the wide strings outlive the call.
         let ok = unsafe { ShellExecuteExW(&mut info) };
@@ -210,7 +210,9 @@ mod windows_impl {
 
         // SAFETY: `user_token` is a valid token; `cmdline_w` is a mutable,
         // NUL-terminated wide buffer as CreateProcessAsUserW requires; si/pi are
-        // valid out-params.
+        // valid out-params. `si` is passed as `*const` because
+        // CreateProcessAsUserW's `lpStartupInfo` is documented `[in]`, even
+        // though `windows-sys`'s Rust signature accepts either.
         let ok = unsafe {
             CreateProcessAsUserW(
                 user_token,
@@ -222,7 +224,7 @@ mod windows_impl {
                 CREATE_NO_WINDOW,
                 std::ptr::null(),
                 std::ptr::null(),
-                &mut si,
+                &si,
                 &mut pi,
             )
         };

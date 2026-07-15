@@ -449,14 +449,13 @@ mod windows_impl {
     use super::*;
     use std::collections::HashMap;
     use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
     use tokio::process::Command;
     use tokio::time::sleep;
-    use tracing::{debug, info, warn};
+    use tracing::{debug, info};
 
     use crate::config::BackstoreSpec;
 
@@ -464,14 +463,18 @@ mod windows_impl {
     struct InterposeState {
         /// Daemon child process handle
         daemon: tokio::process::Child,
-        /// Named pipe path for daemon communication
+        /// Named pipe path for daemon communication. Retained for
+        /// diagnostics and future reconnect flows.
+        #[allow(dead_code)]
         pipe_path: PathBuf,
         /// Working directory (lower dir for interpose)
         #[allow(dead_code)]
         working_dir: PathBuf,
         /// Temporary directory (kept alive for cleanup)
         _temp_dir: TempDir,
-        /// Path to the interpose shim DLL
+        /// Path to the interpose shim DLL. Retained for diagnostics
+        /// and future re-injection flows.
+        #[allow(dead_code)]
         dll_path: PathBuf,
         /// Environment variables to set when running commands
         env_vars: HashMap<String, String>,

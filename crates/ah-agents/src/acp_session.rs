@@ -3468,8 +3468,12 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io::Write as _;
+    // `StdCommand` (line 4242) and `Instant` (line 3725) are only used
+    // by `#[cfg(unix)]` tests below.
+    #[cfg(unix)]
     use std::process::Command as StdCommand;
     use std::process::Stdio;
+    #[cfg(unix)]
     use std::time::Instant;
     use tokio::process::Command;
     use tokio_util::codec::FramedWrite;
@@ -3724,7 +3728,7 @@ done
                 .expect("create timeout test session");
             let started = Instant::now();
             let error = session
-                .start_with_handshake_timeout(Duration::from_millis(150))
+                .start_with_handshake_timeout(Duration::from_secs(1))
                 .await
                 .expect_err("unresponsive handshake stage must time out");
             let elapsed = started.elapsed();
@@ -3734,7 +3738,7 @@ done
             let log_size = log.len();
 
             assert!(
-                elapsed < Duration::from_secs(2),
+                elapsed < Duration::from_secs(3),
                 "{} handshake exceeded bounded test window ({elapsed:?}); full log: {} ({} bytes)",
                 case.name,
                 log_path.display(),

@@ -4,7 +4,9 @@
 //! Simple command-line client for sending commands to TUI test runner
 
 use clap::Parser;
+#[cfg(unix)]
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::time::Duration;
 #[cfg(unix)]
 use tmq::{Context as TmqContext, request};

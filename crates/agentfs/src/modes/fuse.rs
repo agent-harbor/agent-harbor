@@ -971,11 +971,6 @@ fn is_macfuse() -> bool {
     true
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn is_macfuse() -> bool {
-    false
-}
-
 // Non-Linux/macOS stub implementation
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[derive(Debug, Default)]
@@ -1043,6 +1038,11 @@ mod tests {
     }
 
     /// Verifies that querying ioctl capability support does not panic.
+    ///
+    /// Gated to linux/macos because FuseMode's `supports(Capability::Ioctl)`
+    /// only inspects platform state on those targets; on Windows the FUSE
+    /// backend is a stub and the query has no meaningful contract to test.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn test_fuse_mode_ioctl_support() {
         let mode = FuseMode::new();
@@ -1050,11 +1050,9 @@ mod tests {
         // - macFUSE: supports ioctl
         // - FUSE-T: does not support ioctl
         // - Linux libfuse: supports ioctl
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            // Just verify we can call supports() without panic
-            let _supports_ioctl = mode.supports(Capability::Ioctl);
-        }
+        //
+        // Just verify we can call supports() without panic.
+        let _supports_ioctl = mode.supports(Capability::Ioctl);
     }
 
     /// Verifies that macFUSE detection logic executes without panicking.

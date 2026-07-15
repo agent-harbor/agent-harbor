@@ -106,6 +106,8 @@ import { fileInspectionEmptyState } from '../../../lib/session-inspection-errors
 import { timelineMomentsToSessionEvents } from '../../../lib/session-timeline-events';
 import { useSudoApprovals } from '../../../hooks/useSudoApprovals';
 import { SudoApprovalCard } from '../../../components/task-details/cards/SudoApprovalCard';
+import { useDomainApprovals } from '../../../hooks/useDomainApprovals';
+import { DomainApprovalCard } from '../../../components/task-details/cards/DomainApprovalCard';
 import type { StatusFilter } from '../../../viewmodel/modified-files-vm';
 import { TaskDetailsLayoutVM } from '../../../viewmodel/task-details-layout-vm';
 import type { DiffSummaryStats } from '../../../viewmodel/task-diff-summary-vm';
@@ -1505,6 +1507,12 @@ export default function TaskDetailsPage() {
   // is live, removing it once every request is resolved.
   const sudoApprovals = useSudoApprovals({ sessionId: liveFocusedSessionId });
 
+  // Egress (domain) broker approval (EG1 auto-mount): polls the focused
+  // session's pending network-access requests and surfaces the
+  // `DomainApprovalCard` whenever one is live, removing it once every request is
+  // resolved. The analog of the sudo auto-mount above.
+  const domainApprovals = useDomainApprovals({ sessionId: liveFocusedSessionId });
+
   const sessionInfos = createMemo((): SessionInfo[] => {
     const resp = taskSessionGraph();
     if (!resp) return [];
@@ -2165,7 +2173,9 @@ export default function TaskDetailsPage() {
                       initialEvents={initialActivityEvents}
                       class="min-h-0 flex-1"
                       onHeroStop={handleStopFocusedSession}
-                      onSessionTerminal={() => setStreamTerminalSessionId(focusedSessionId() ?? null)}
+                      onSessionTerminal={() =>
+                        setStreamTerminalSessionId(focusedSessionId() ?? null)
+                      }
                       onBranch={handleTimelineBranch}
                       onOpenFileLink={handleOpenFileLink}
                     />
@@ -2198,6 +2208,14 @@ export default function TaskDetailsPage() {
               <Show when={sudoApprovals.hasPending()}>
                 <div class="border-t border-bdr px-3 py-2" data-testid="sudo-approval-host">
                   <SudoApprovalCard vm={sudoApprovals.vm} onResolved={() => sudoApprovals.sync()} />
+                </div>
+              </Show>
+              <Show when={domainApprovals.hasPending()}>
+                <div class="border-t border-bdr px-3 py-2" data-testid="domain-approval-host">
+                  <DomainApprovalCard
+                    vm={domainApprovals.vm}
+                    onResolved={() => domainApprovals.sync()}
+                  />
                 </div>
               </Show>
               <div class="hidden border-t border-bdr sm:block">

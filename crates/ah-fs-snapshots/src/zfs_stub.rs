@@ -7,6 +7,7 @@ use crate::*;
 use std::path::PathBuf;
 
 /// Stub ZFS provider that returns an error when used without the zfs feature.
+#[derive(Default)]
 pub struct ZfsProvider;
 
 impl ZfsProvider {

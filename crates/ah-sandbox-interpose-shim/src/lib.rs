@@ -44,21 +44,25 @@ pub struct PortWindow {
 }
 
 // Global state used by hook modules and public query functions.
-// On non-Windows these are unused but must exist for the public API to compile.
-#[cfg_attr(not(windows), allow(unused_imports))]
+// The hook modules are only compiled for the cdylib target
+// (`cfg(all(windows, not(test)))`), so on non-Windows targets AND in
+// Windows test builds these statics have no live reader. We keep them
+// defined unconditionally so the crate exposes a stable API surface,
+// and gate `dead_code` accordingly.
+#[cfg_attr(not(all(windows, not(test))), allow(unused_imports))]
 use config::NetPolicy;
 use once_cell::sync::OnceCell;
-#[cfg_attr(not(windows), allow(unused_imports))]
+#[cfg_attr(not(all(windows, not(test))), allow(unused_imports))]
 use path_rewrite::PathRewriter;
-#[cfg_attr(not(windows), allow(unused_imports))]
+#[cfg_attr(not(all(windows, not(test))), allow(unused_imports))]
 use supervisor_client::SupervisorClient;
 
 /// Global path rewriter, initialized from env vars during DLL attach.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(all(windows, not(test))), allow(dead_code))]
 static REWRITER: OnceCell<PathRewriter> = OnceCell::new();
 
 /// Global network policy, initialized from env vars during DLL attach.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(all(windows, not(test))), allow(dead_code))]
 static NET_POLICY: OnceCell<NetPolicy> = OnceCell::new();
 
 /// Global port window configuration for session port isolation (M4).
@@ -69,7 +73,7 @@ static PORT_WINDOW: OnceCell<Option<PortWindow>> = OnceCell::new();
 /// `None` when dynamic approval is disabled (backward compatible with M0/M1/M2).
 static SUPERVISOR_CLIENT: OnceCell<Option<SupervisorClient>> = OnceCell::new();
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(all(windows, not(test))), allow(dead_code))]
 #[allow(clippy::disallowed_methods)] // DLL shim uses eprintln for debug output
 fn debug(msg: &str) {
     let enabled = std::env::var("AH_SANDBOX_LOG")

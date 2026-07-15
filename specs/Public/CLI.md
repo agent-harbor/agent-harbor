@@ -3007,6 +3007,17 @@ ah acp --remote-server staging --daemonize=disabled
 
 Top-level commands for querying AI services and driving phase-oriented workflows from the CLI. These are user-facing commands (as opposed to `ah agent ask-expert` which is pipeline-oriented). See [Long-Horizon-Task-Execution.md SS Phase-Oriented CLI Commands](Long-Horizon-Task-Execution.md#phase-oriented-cli-commands) for how these commands map to execution phases.
 
+**Uniform command shape.** The phase commands `ah research`, `ah spec`, and `ah plan`
+share one shape and one knob vocabulary: **`new`** creates the artifact (a rigid/quick
+pass), **`refine`** drives an existing artifact to its convergence gate (a first-class
+agentic campaign), and `consolidate` / `status` support them. All expose the same knobs —
+`--loop {rigid|smart|agentic|program}`, `--until-converged` (default) / `--rounds N`,
+`--auto-answer`, the `--deep-research|--deep-think|--instant` modality, reviewers/facets,
+and the standard workspace-isolation flags. The **only** legitimate difference between them
+is the artifact and its convergence criterion: features → completeness, spec → soundness,
+plan → milestone-graph coherence, and (for `ah implement`) code → milestone completion.
+`ah task`/`ah implement` share the same `--loop` spectrum and `--auto-answer` boundary.
+
 #### ah bundle
 
 ```text
@@ -3172,41 +3183,42 @@ and the standard workspace isolation modes (isolation-agnostic — worktree
 optional).
 
 ```text
-ah research discover [OPTIONS] <DESCRIPTION>   # rigid — broad multi-facet fan-out
-ah research refine [OPTIONS] [<facet-glob>]    # agentic (default) — to the completeness gate
+ah research new [OPTIONS] <DESCRIPTION>        # rigid — broad multi-facet fan-out
+ah research refine [OPTIONS] [<facet-glob>]    # agentic (default) — to the convergence gate
 ah research consolidate [OPTIONS] [<glob>]     # smart — dedup/merge/split, resolve contradictions
 ah research status                             # render the coverage ledger
 
 SYNOPSIS
-  ah research "Build me a clone of product P"        # shortcut for `ah research discover`
+  ah research "Build me a clone of product P"        # shortcut for `ah research new`
   ah research refine --facets market,technical,competitive,user
   ah research status
 
 DESCRIPTION
-  discover     Broad feature discovery (rigid): fan research queries across
+  new          Broad feature discovery (rigid): fan research queries across
                facets and services into a feature catalog of small org-mode
                files (ah-lib/specs/Feature-Catalog.md format) + Feature-Index.org.
                Defaults to deep-research modality. (Old deep-research behavior
                moved to `ah ask --deep-research`.)
-  refine       Drive the catalog to the completeness gate (agentic by default):
-               bundle -> >=2 independent isolated facet angles -> completeness
-               critic -> apply -> consolidate -> gate. Resumable via a durable
-               coverage ledger. Each angle runs in a chosen modality
+  refine       Drive the catalog to the convergence gate (completeness is the
+               research convergence criterion; agentic by default): bundle ->
+               >=2 independent isolated facet angles -> completeness critic ->
+               apply -> consolidate -> gate. Resumable via a durable coverage
+               ledger. Each angle runs in a chosen modality
                (deep-research | deep-think | plain ask).
   consolidate  Dedup/merge/split features and resolve contradictions only.
   status       Render coverage signals from the ledger.
 
 ARGUMENTS
-  DESCRIPTION           Project description (discover)
+  DESCRIPTION           Project description (new)
   facet-glob            Select facet angles by name (refine/consolidate)
 
-OPTIONS (discover)
+OPTIONS (new)
   --output-dir <DIR>    Feature catalog dir (default: specs/Public/<Project>/features/)
   --service <SERVICE>   Use specific service for research queries
   --all                 Fan out to all online services (default)
   --include <SERVICES>  Restrict to named services (comma-separated)
   --exclude <SERVICES>  Skip named services (comma-separated)
-  --deep-research       Deep-research modality (default for discover)
+  --deep-research       Deep-research modality (default for new)
 
 OPTIONS (refine / consolidate)
   --facets <SPEC>       Independent angles (market,technical,competitive,user
@@ -3218,7 +3230,7 @@ OPTIONS (refine / consolidate)
                         (default: deep-research). Orthogonal to angle identity.
   --attach-bundle <NAMES>   Attach named context bundles as query context
   --loop <MODE>         agentic (default) | rigid (weaker deterministic fallback)
-  --until-complete      Run to the completeness gate (default)
+  --until-converged     Run to the convergence (completeness) gate (default)
   --rounds <N>          Cap the number of rounds instead
   --sandbox / --working-copy  Standard workspace isolation (see `ah implement`)
 
@@ -3240,7 +3252,7 @@ CONFIGURATION
 ```
 
 ```bash
-# Discover features for a project idea (shortcut for `ah research discover`)
+# Discover features for a project idea (shortcut for `ah research new`)
 ah research "Build me a clone of product P with features X, Y, Z"
 
 # Drive the catalog to completeness with independent facet angles
@@ -3335,26 +3347,56 @@ ah spec refine commercial-model --reviewers chatgpt,gemini
 ah spec status
 ```
 
-#### ah plan (milestone plan generation)
+#### ah plan (milestone plan lifecycle)
+
+`ah plan` follows the same lifecycle shape as `ah spec` and `ah research`:
+**generation** (`new`) is a rigid/quick pass, **refinement** (`refine`) is a first-class
+agentic campaign that drives an existing plan to its convergence gate. The plan's
+convergence criterion is milestone-graph coherence (dependencies sound, every deliverable
+covered by a verification, ordering respects priorities). `ah plan refine` reuses the
+`ah implement --loop agentic` runtime exactly as `ah spec refine` does.
 
 ```text
-ah plan [OPTIONS]
+ah plan new [OPTIONS]                       # rigid/quick — generate a milestone plan
+ah plan refine [OPTIONS] [<milestone-glob>] # agentic (default) — drive to the coherence gate
+ah plan status                              # render the plan-refinement ledger
 
 SYNOPSIS
-  ah plan --from-spec specs/Public/figma-clone/ --from-features specs/features/
-  ah plan --milestones 5
+  ah plan --from-spec specs/Public/figma-clone/ --from-features specs/features/  # == plan new
+  ah plan new --milestones 5
+  ah plan refine --until-converged
 
 DESCRIPTION
-  Generate a .milestones.org file from feature catalogs and specifications.
-  Uses an AI agent to analyze the feature graph, determine implementation
-  order based on dependencies and priorities, and produce a structured
-  milestone plan.
+  new          Generate a .milestones.org file from feature catalogs and
+               specifications: an AI agent analyzes the feature graph,
+               determines implementation order from dependencies/priorities,
+               and produces a structured milestone plan.
+  refine       Review an existing plan against its specs/features and drive it
+               to the coherence gate (agentic by default): re-review for gaps,
+               apply fixes, consolidate, gate. Resumable via a durable ledger.
+  status       Render coherence signals from the ledger.
 
-OPTIONS
+OPTIONS (new)
   --from-spec <DIR>          Directory containing spec files
   --from-features <DIR>      Directory containing feature catalog files
   --milestones <N>           Target milestone count (default: auto)
   --output <FILE>            Output file (default: plan.milestones.org)
+
+OPTIONS (refine)
+  --loop <MODE>              agentic (default) | rigid (weaker deterministic fallback)
+  --until-converged          Run to the coherence gate (default)
+  --rounds <N>               Cap the number of rounds instead
+  --sandbox / --working-copy Standard workspace isolation (see `ah implement`)
+
+  # `--iterations {1|auto|N}` is a backward-compatible shorthand spanning new+refine:
+  #   1    == `new` only, no refine pass         (equivalent to `--loop rigid`, draft-only)
+  #   auto == generate then refine to the gate   (equivalent to `--loop agentic --until-converged`)
+  #   N    == generate then N refine rounds       (equivalent to `--rounds N`)
+
+SHARED
+  --task-executor <ENGINE>   native | agent-harbor (ah) | manager-harness (mh).
+                             Default: agent-harbor (so --auto-answer defaults to `all`).
+  --auto-answer <CATEGORIES> Categories AH may answer automatically (all modes; see note).
 
 OUTPUT FILES
   plan.milestones.org        Milestone plan with deliverables and verification
@@ -3365,18 +3407,26 @@ CONFIGURATION
 ```
 
 ```bash
-# Generate plan from specs and features
+# Generate a plan from specs and features (bare `ah plan` == `ah plan new`)
 ah plan --from-spec specs/Public/figma-clone/ \
        --from-features specs/Public/figma-clone/features/
 
-# Generate plan with specific milestone count
-ah plan --from-spec specs/Public/my-project/ --milestones 8
+# Generate with a specific milestone count
+ah plan new --from-spec specs/Public/my-project/ --milestones 8
+
+# Drive an existing plan to its coherence gate
+ah plan refine --until-converged
 ```
 
 Like `ah task`, `ah plan` defaults its execution engine to `agent-harbor` (`--task-executor`)
-and therefore defaults `--auto-answer` to `all`. See the `ah task` notes above,
-[Configuration.md](Configuration.md#manager-section), and
+and therefore defaults `--auto-answer` to `all`. The consent boundary applies to **all**
+modes, including the one-shot `ah plan new`: if generation raises a blocking question, the
+Manager's context is assembled on demand at that point and the boundary is applied. See the
+`ah task` notes above, [Configuration.md](Configuration.md#manager-section), and
 [Agent-Question-Automation.md](Agent-Question-Automation.md#answering-policy-the---auto-answer-knob).
+
+> Implementation note: the `ah plan` clap surface currently exposes the single-command form;
+> the `new`/`refine` split above is the target shape shared with `ah spec`/`ah research`.
 
 #### ah implement (milestone execution)
 

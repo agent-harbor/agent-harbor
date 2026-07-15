@@ -1204,6 +1204,7 @@ impl FsCore {
         // equivalent — does NOT follow symlinks.
         let meta = std::fs::symlink_metadata(&upper_path).ok()?;
 
+        #[cfg(not(target_os = "windows"))]
         let attrs = Self::attributes_from_host_metadata(&meta);
 
         #[cfg(target_os = "windows")]
@@ -11117,7 +11118,7 @@ impl FsCore {
             st_rdev: 0,
             st_size: metadata.len(),
             st_blksize: 4096,
-            st_blocks: (metadata.len() + 511) / 512,
+            st_blocks: metadata.len().div_ceil(512),
             st_atime: modified,
             st_atime_nsec: 0,
             st_mtime: modified,
@@ -13398,6 +13399,12 @@ mod tests {
     /// that creates `link -> <blacklisted host file>` inside its workspace
     /// and then reads `link` must be denied, because in interpose mode the
     /// kernel resolves the link against the real host FS.
+    ///
+    /// Symlink semantics differ on Windows (privileged operation without
+    /// developer mode, no unix `symlink` primitive on `std::fs`), so this
+    /// probe is Unix-only. The equivalent Windows guarantee is covered by
+    /// the WinFsp-host blacklist path in `agentfs-winfsp-host` E2E tests.
+    #[cfg(unix)]
     #[test]
     fn interpose_symlink_to_blacklisted_target_is_denied() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -13412,10 +13419,7 @@ mod tests {
         let work = tmp.path().join("work");
         std::fs::create_dir_all(&work).unwrap();
         let link = work.join("link");
-        #[cfg(unix)]
         std::os::unix::fs::symlink(&secret_file, &link).unwrap();
-        #[cfg(not(unix))]
-        return; // symlink semantics differ; the probe is Unix-focused.
 
         // Build an interpose-mode FsCore whose blacklist names the secret
         // directory by its real path.

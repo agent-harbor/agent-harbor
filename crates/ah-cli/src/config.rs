@@ -11,6 +11,7 @@ use ah_config_types::ask::AskConfig;
 use ah_config_types::branch::BranchConfig;
 use ah_config_types::bundles::BundlesConfig;
 use ah_config_types::extras::ExtrasConfig;
+use ah_config_types::network::NetworkAccessConfig;
 use ah_config_types::rendezvous::RendezvousConfig;
 use ah_config_types::repositories::RepositoriesConfig;
 use ah_config_types::research::ResearchConfig;
@@ -96,6 +97,15 @@ pub struct Config {
     /// Sudo-broker configuration (scoped, audited on-the-fly privileged access).
     /// See specs/Public/Sandboxing/Sudo-Broker.md
     pub sudo: Option<SudoConfig>,
+
+    /// Egress-broker configuration (`[network]`) — scoped, audited, human-approved
+    /// on-the-fly network-domain grants. Security-critical (monotonic policy
+    /// floor). See specs/Public/Sandboxing/Egress-Broker.md
+    ///
+    /// Bound to the `[network]` TOML table; the Rust field is `network_access`
+    /// because the flattened REST `network` field already owns the identifier.
+    #[serde(rename = "network", default, skip_serializing_if = "Option::is_none")]
+    pub network_access: Option<NetworkAccessConfig>,
 
     /// Research/ask-expert configuration.
     /// See `ah agent ask-expert --help` for usage details.
@@ -431,6 +441,11 @@ impl Config {
         self.sudo.as_ref()
     }
 
+    /// Get egress-broker (network domain) configuration (`[network]` section).
+    pub fn network_access(&self) -> Option<&NetworkAccessConfig> {
+        self.network_access.as_ref()
+    }
+
     /// Get research/ask-expert configuration
     pub fn research(&self) -> Option<&ResearchConfig> {
         self.research.as_ref()
@@ -612,6 +627,7 @@ mod tests {
             sandbox: None,
             secret_shielding: None,
             sudo: None,
+            network_access: None,
             research: Some(ResearchConfig {
                 service: Some(ah_config_types::research::ResearchService::Claude),
                 browser_profile: Some("research-profile".to_string()),

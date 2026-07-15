@@ -678,6 +678,30 @@ impl Server {
                 "/feedback-client.js",
                 get(handlers::feedback::serve_feedback_client_js),
             )
+            // Interactive login requests (Interactive-Login-Requests M0):
+            // a top-level durable resource mirroring the feedback resource.
+            // POST /login-requests - create a top-level login request
+            .route(
+                "/login-requests",
+                post(handlers::login::create_login_request),
+            )
+            // GET /login-requests - list login requests
+            .route("/login-requests", get(handlers::login::list_login_requests))
+            // GET /login-requests/{id} - get login request details
+            .route(
+                "/login-requests/:id",
+                get(handlers::login::get_login_request),
+            )
+            // POST /login-requests/{id}/transition - complete/withdraw/expire
+            .route(
+                "/login-requests/:id/transition",
+                post(handlers::login::transition_login_request),
+            )
+            // POST /tasks/{id}/login-requests - create a task-linked login request
+            .route(
+                "/tasks/:id/login-requests",
+                post(handlers::login::create_login_request_for_task),
+            )
             // Research threads (sessions as research threads)
             .route(
                 "/tasks/:id/research-threads",
@@ -939,6 +963,17 @@ impl Server {
             .route(
                 "/sessions/:id/sudo-approvals/:rid/decision",
                 post(handlers::sudo_approvals::resolve_sudo_approval),
+            )
+            // Configurable Egress (Domain) Broker (EG1): list a session's pending
+            // domain approvals and resolve one with a DomainDecision (no
+            // credential) via the broker's PendingRegistry seam.
+            .route(
+                "/sessions/:id/domain-approvals",
+                get(handlers::domain_approvals::list_domain_approvals),
+            )
+            .route(
+                "/sessions/:id/domain-approvals/:rid/decision",
+                post(handlers::domain_approvals::resolve_domain_approval),
             )
             // Session control
             .route("/sessions/:id/stop", post(handlers::sessions::stop_session))

@@ -462,6 +462,7 @@ impl ImplementArgs {
             // probe here, so a single supervisor run is authoritative.
             is_campaign_complete: None,
             max_relaunches: 0,
+            auto_answer: self.auto_answer.as_deref(),
         });
 
         // Tear down the campaign server we own (if any) regardless of outcome.
@@ -698,6 +699,14 @@ const CAMPAIGN_SERVER_ENV_ALT: &str = "AH_REST_BASE_URL";
 /// takes precedence over this env default.
 const AGENT_ENV: &str = "AH_AGENT";
 
+/// The environment variable carrying the Manager consent boundary (the
+/// `--auto-answer` category set) down a campaign. An agentic supervisor exports
+/// it so every inner `ah implement` / `ah task` it spawns resolves the SAME
+/// boundary through the standard precedence chain (env outranks the config file
+/// but is itself outranked by an inner explicit `--auto-answer`). See
+/// [`crate::auto_answer`] and `ah-cli/src/config.rs` (`reconcile_auto_answer_key`).
+const AUTO_ANSWER_ENV: &str = "AH_AUTO_ANSWER";
+
 /// The hidden environment variable that PINS the agent as a hard restriction.
 /// Unlike `AH_AGENT` (a default that an explicit `--agent` overrides),
 /// `AH_FORCE_AGENT` overrides even an explicit `--agent` on `ah implement`.
@@ -773,6 +782,14 @@ pub struct AgenticSupervisorLaunch<'a> {
     /// Maximum number of external relaunches after an unclean supervisor exit.
     /// `0` disables the watchdog (a single supervisor run is authoritative).
     pub max_relaunches: u32,
+    /// The EXPLICIT `--auto-answer` category set (the Manager consent boundary),
+    /// or `None` when the user did not set it. When present it is exported as
+    /// `AH_AUTO_ANSWER` so every inner `ah implement` the supervisor spawns
+    /// enforces the same boundary. Deliberately the explicit set — NOT the
+    /// engine-resolved default — so an unset boundary lets each inner command
+    /// resolve through its own precedence chain instead of clobbering its
+    /// config-file `[manager] auto-answer` with the campaign engine default.
+    pub auto_answer: Option<&'a [ah_domain_types::AutoAnswerCategory]>,
 }
 
 /// Launch the agentic supervisor and, if configured, supervise it with an
@@ -841,6 +858,16 @@ pub fn launch_agentic_supervisor(cfg: &AgenticSupervisorLaunch<'_>) -> anyhow::R
         cmd.env(AGENT_ENV, cfg.agent);
         if cfg.pin_agent {
             cmd.env(FORCE_AGENT_ENV, cfg.agent);
+        }
+        // Bridge an explicit `--auto-answer` into the campaign environment so every
+        // inner `ah implement` inherits the same Manager consent boundary. Skipped
+        // when unset (so inner config-file settings are not clobbered) or when the
+        // joined set is empty.
+        if let Some(categories) = cfg.auto_answer {
+            let joined = categories.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(",");
+            if !joined.is_empty() {
+                cmd.env(AUTO_ANSWER_ENV, joined);
+            }
         }
         if let Some(ref joined) = launch_path {
             cmd.env("PATH", joined);

@@ -77,6 +77,7 @@ fn test_sandbox_process_is_pid_1() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -160,6 +161,7 @@ fn test_sandbox_proc_shows_only_sandbox_pids() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -262,6 +264,7 @@ fn test_sandbox_user_has_real_uid() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -326,6 +329,7 @@ fn test_sandbox_basic_command_execution() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -390,6 +394,7 @@ fn test_sandbox_environment_variables() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -463,6 +468,7 @@ fn test_sandbox_tmp_isolation() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -544,6 +550,7 @@ fn test_sandbox_secrets_protection() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -641,6 +648,7 @@ fn test_sandbox_cannot_write_to_etc() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -764,6 +772,7 @@ fn test_sandbox_can_write_to_project_directory() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -871,6 +880,7 @@ fn test_sandbox_getpwuid_works() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1011,6 +1021,7 @@ fn test_sandbox_getgrgid_works() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1109,6 +1120,7 @@ fn test_sandbox_user_env_vars() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1192,6 +1204,7 @@ fn test_sandbox_not_running_as_root_with_subuid() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1262,6 +1275,7 @@ fn test_sandbox_no_new_privs_set() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1346,6 +1360,7 @@ fn test_sandbox_sudo_blocked_by_no_new_privs() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1428,6 +1443,7 @@ fn test_sandbox_capbnd_is_empty() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1508,6 +1524,7 @@ fn test_sandbox_capamb_is_empty() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1590,6 +1607,7 @@ fn test_sandbox_sensitive_paths_survive_remount_attempt() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1670,6 +1688,7 @@ fn test_sandbox_docker_socket_inaccessible() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1756,6 +1775,7 @@ fn test_sandbox_docker_socket_symlink_blocked() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1857,6 +1877,7 @@ fn test_sandbox_dev_fuse_hidden_without_allow_containers() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {
@@ -1973,6 +1994,7 @@ fn test_sandbox_escape_blocked_by_no_new_privs() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let namespace_config = NamespaceConfig {

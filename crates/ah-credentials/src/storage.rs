@@ -35,6 +35,10 @@ pub async fn ensure_credentials_dirs(config: &CredentialsConfig) -> Result<()> {
 
 /// Create a directory with specific permissions
 async fn create_dir_with_permissions(path: &Path, mode: u32) -> Result<()> {
+    // Silence unused-variable on non-unix: `mode` is only consulted on unix
+    // where PermissionsExt exists.
+    #[cfg(not(unix))]
+    let _ = mode;
     match async_fs::symlink_metadata(path).await {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -67,8 +71,7 @@ async fn create_dir_with_permissions(path: &Path, mode: u32) -> Result<()> {
         // For now, just ensure the directory was created successfully
         // Windows permission handling would need more complex ACL management
         if !path.exists() {
-            return Err(Error::Io(std::io::Error::new(
-                std::io::ErrorKind::Other,
+            return Err(Error::Io(std::io::Error::other(
                 "Failed to create directory on non-Unix platform",
             )));
         }

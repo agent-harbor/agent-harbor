@@ -23,6 +23,7 @@ ah-client-api = { workspace = true }
 ah-core = { workspace = true }
 ah-daemon = { workspace = true }
 ah-domain-types = { workspace = true }
+ah-egress-broker = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 ah-logging = { workspace = true }
 ah-mux = { workspace = true }

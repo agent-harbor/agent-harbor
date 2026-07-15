@@ -6,13 +6,20 @@
 //! This program attempts to use ptrace to attach to a target process.
 //! In debug mode, this should succeed. In normal mode, it should fail with EPERM.
 
+// `clap::Parser`, `std::process`, and `error!` are only used by the unix
+// implementation below; the non-unix `main` just logs an `info!` skip
+// line.
+#[cfg(unix)]
 use clap::Parser;
 #[cfg(unix)]
 use nix::sys::ptrace;
 #[cfg(unix)]
 use nix::unistd::Pid;
+#[cfg(unix)]
 use std::process;
-use tracing::{error, info};
+#[cfg(unix)]
+use tracing::error;
+use tracing::info;
 
 #[cfg(unix)]
 #[derive(Parser, Debug)]

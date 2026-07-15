@@ -74,7 +74,11 @@ Configuration keys are therefore split into two classes:
   - `[secret-shielding] mode`, `patterns`, and its `secrets[]` **sources** (see
     [Trust-tiered secret-shielding sources](#trust-tiered-secret-shielding-sources));
   - request-capture / plaintext-artifact writers and `record_llm_bodies`-style options;
-  - third-party mode and any monitoring-profile selection.
+  - third-party mode and any monitoring-profile selection;
+  - `[network] allow-dynamic-domains` — arming the egress broker lets the agent
+    request runtime network domains, which _widens_ egress, so a lower scope may
+    only turn it off, never self-grant it (see
+    [Sandboxing/Egress-Broker.md](Sandboxing/Egress-Broker.md)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -284,6 +288,16 @@ resolved — never a clap default):
 Because `ah task` / `ah implement` / `ah plan` / `ah research` default their execution engine to
 `agent-harbor` (see [CLI.md](CLI.md)), those commands default to `auto-answer = all`; the direct
 agent launchers (`ah agent start`, `ah <agent>`) default to `native` and therefore `none`.
+
+The resolved boundary is **carried on every mode** of these commands, but it is only
+_consulted_ where an agent can actually raise a blocking question. Under the `agent-harbor`
+engine (the task path and the agentic `refine` campaigns) a Manager is available and answers on
+demand — its context is assembled the first time a question arises and `auto-answer` decides
+whether to answer or escalate. The rigid provider fan-out generation (`ah spec new`,
+`ah research new`, `ah plan new`) is single-turn and cannot pause to ask, so the carried
+boundary is latent there — never consulted, but retained so a later hand-off to a
+Manager-supervised session honours it. See
+[Agent-Question-Automation.md](Agent-Question-Automation.md#answering-policy-the---auto-answer-knob).
 
 The `manager.auto-answer` knob is the **hard capability gate**; the Manager's autonomy **curve**
 (the timing bias in [Manager-Agent.md](Manager-Agent.md#autonomy-bias)) is an orthogonal

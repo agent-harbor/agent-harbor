@@ -2001,6 +2001,12 @@ pub fn render_agent_session(
     if let Some(sudo_vm) = vm.sudo_approval() {
         crate::view::sudo_approval_view::render_sudo_approval(frame, sudo_vm, area, theme);
     }
+
+    // Egress-broker domain approval dialog (EG1) — same highest-priority overlay
+    // treatment as sudo. Only one of the two is ever shown at a time.
+    if let Some(domain_vm) = vm.domain_approval() {
+        crate::view::domain_approval_view::render_domain_approval(frame, domain_vm, area, theme);
+    }
 }
 
 #[cfg(test)]

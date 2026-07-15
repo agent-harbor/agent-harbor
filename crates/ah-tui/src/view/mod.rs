@@ -88,6 +88,7 @@ pub mod card_rendering; // Specialized card rendering (markdown, code blocks, di
 pub mod colors; // Color manipulation utilities
 pub mod dashboard_view; // Dashboard rendering components
 pub mod dialogs;
+pub mod domain_approval_view; // Egress-broker domain approval dialog rendering (EG1)
 pub mod draft_card; // Draft card rendering components
 pub mod filter_bar; // Filter bar rendering components
 pub mod fleet_status_view; // Fleet status display for fence and host summaries

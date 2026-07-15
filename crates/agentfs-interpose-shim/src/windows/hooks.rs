@@ -228,6 +228,19 @@ unsafe fn attach_detour(
     }
 
     let mut target = proc_addr;
+    // The destination type is `windows::Win32::Foundation::HANDLE`, a
+    // `#[repr(transparent)]` newtype over `*mut c_void` that this crate does
+    // not import directly (it comes in transitively via `detours-rs`). We use
+    // `_` for the target and let inference resolve it from the
+    // `DetourUpdateThread` call below.
+    //
+    // SAFETY: The Detours API documents the pseudo-handle `-2` as
+    // "current thread" (identical to what `GetCurrentThread()` returns on
+    // Win32). `DetourUpdateThread` accepts that pseudo-handle by value
+    // rather than dereferencing it, so any HANDLE-shaped pointer with the
+    // bit pattern `usize::MAX - 1` is sound. On every Windows target `isize`
+    // is pointer-sized, matching `HANDLE`'s size and provenance requirements.
+    #[allow(clippy::missing_transmute_annotations)]
     let current_thread = ::core::mem::transmute::<isize, _>(-2isize);
     let begin_rc = unsafe { ::detours_rs::DetourTransactionBegin() };
     if begin_rc != 0 {
@@ -253,7 +266,7 @@ unsafe fn attach_detour(
         return;
     }
     let attach_rc =
-        unsafe { ::detours_rs::DetourAttach(&mut target as *mut _ as *mut *mut c_void, detour) };
+        unsafe { ::detours_rs::DetourAttach(&mut target as *mut _, detour) };
     if attach_rc != 0 {
         let _ = unsafe { ::detours_rs::DetourTransactionAbort() };
         log_hook_str(

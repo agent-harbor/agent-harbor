@@ -30,7 +30,9 @@ use nix::sys::signal::{self, Signal};
 #[cfg(unix)]
 use nix::unistd::{self, ForkResult, Pid};
 use tokio::sync::mpsc;
-use tracing::{debug, info, instrument, warn};
+use tracing::instrument;
+#[cfg(unix)]
+use tracing::{debug, info, warn};
 
 use crate::layout::PaneId;
 

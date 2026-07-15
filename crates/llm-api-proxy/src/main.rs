@@ -2084,6 +2084,15 @@ fn inject_command_trace_shim(command: &mut tokio::process::Command, shim_path: &
         let value = prepend_env_path("DYLD_INSERT_LIBRARIES", shim_path);
         command.env("DYLD_INSERT_LIBRARIES", value);
     }
+
+    // Silence unused-parameter warnings on platforms where the shim isn't
+    // wired (Windows uses Detours-based injection at spawn time, not env
+    // var preload). The function is still called from cross-platform code.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = command;
+        let _ = shim_path;
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

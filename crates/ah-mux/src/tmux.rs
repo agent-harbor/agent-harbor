@@ -309,6 +309,7 @@ fn tmux_remain_on_exit_command(cmd: &str) -> String {
     format!("tmux set-option -p remain-on-exit on; {}", cmd)
 }
 
+#[cfg(not(windows))]
 fn tmux_command_timeout() -> Duration {
     std::env::var("AH_TMUX_COMMAND_TIMEOUT_SECS")
         .ok()
@@ -1628,7 +1629,11 @@ impl TestMultiplexer for TmuxMultiplexer {
 mod tests {
     use super::*;
     use ci_skip_tracker::skip_in_ci;
-    use std::ffi::{OsStr, OsString};
+    // OsStr is only referenced by `EnvVarGuard::set`, which is #[cfg(unix)];
+    // OsString is used unconditionally (by `EnvVarGuard::previous`).
+    #[cfg(unix)]
+    use std::ffi::OsStr;
+    use std::ffi::OsString;
     use std::io::Write;
 
     macro_rules! skip_tmux_runtime_tests_on_windows {
@@ -1904,6 +1909,11 @@ mod tests {
     }
 
     impl EnvVarGuard {
+        // Only referenced by the `#[cfg(any(target_os = "linux", target_os = "macos"))]`
+        // and `#[cfg(unix)]` regression tests below. tmux's fake-shell fixture
+        // needs a shebang-executable script, which Windows lacks — see the
+        // per-test cfg gates.
+        #[cfg(unix)]
         fn set(key: &'static str, value: impl AsRef<OsStr>) -> Self {
             let previous = std::env::var_os(key);
             #[allow(clippy::disallowed_methods)]
@@ -4387,10 +4397,9 @@ set-environment -g ZDOTDIR ""
                     .arg(session_name.to_string()),
             )
             .ok()
-            .map(|mut p| {
+            .inspect(|p| {
                 p.set_echo(false).expect("disable tmux echo on Windows");
                 std::thread::sleep(Duration::from_millis(200));
-                p
             });
             #[cfg(not(windows))]
             let attached_session = Session::spawn({

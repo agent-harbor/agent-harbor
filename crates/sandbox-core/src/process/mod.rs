@@ -38,7 +38,7 @@ use crate::namespaces::NamespaceConfig;
 
 /// DNS-informed dynamic egress allowlist (EX8b): the in-netns filtering
 /// resolver and the deny-by-default dynamic-set nftables ruleset.
-mod dns_filter;
+pub mod dns_filter;
 
 /// Parsed subordinate UID/GID range from /etc/subuid or /etc/subgid.
 ///
@@ -77,6 +77,10 @@ fn read_inside_id_from_proc(path: &str) -> Option<u32> {
         .next()
         .and_then(|line| line.split_whitespace().next())
         .and_then(|tok| tok.parse::<u32>().ok())
+}
+
+fn identity_id_map(id: u32) -> String {
+    format!("{id} {id} 1")
 }
 
 /// Parse /etc/subuid or /etc/subgid to find subordinate ranges for a user.
@@ -190,6 +194,19 @@ pub struct ProcessConfig {
     /// between a short upstream TTL expiring and the next re-resolution. `None`
     /// ⇒ [`DEFAULT_DNS_MIN_TTL_SECS`].
     pub dns_min_ttl_secs: Option<u32>,
+    /// **EG0 — the egress-broker grant control channel.** An optional raw file
+    /// descriptor for one end of a pre-connected `socketpair` whose *other* end
+    /// is held by the trusted egress broker / supervisor. When set (and the
+    /// DNS-informed allowlist is active), the in-netns filtering resolver spawns
+    /// a control thread that applies runtime `AddHost` grants to a **mutable**
+    /// allowlist (see [`dns_filter::ResolverControlMessage`]), so an approved
+    /// domain request opens egress live.
+    ///
+    /// The fd is a *capability*: it is inherited by the resolver (which forks,
+    /// never `exec`s) but never by the guest (which `exec`s with only
+    /// stdin/stdout/stderr), so the untrusted guest cannot reach it and cannot
+    /// self-grant egress. `None` ⇒ the session allowlist is fixed (EX8b default).
+    pub resolver_control_fd: Option<std::os::unix::io::RawFd>,
 }
 
 /// Default minimum element-timeout floor (seconds) for dynamically admitted
@@ -294,6 +311,7 @@ impl Default for ProcessConfig {
             egress_allowlist_hosts: Vec::new(),  // No DNS-informed allowlist by default (EX8b)
             dns_upstream: None,                  // Default to slirp's 10.0.2.3:53
             dns_min_ttl_secs: None,              // Default floor (DEFAULT_DNS_MIN_TTL_SECS)
+            resolver_control_fd: None, // No egress-broker control channel by default (EG0)
         }
     }
 }
@@ -654,6 +672,8 @@ impl ProcessManager {
 
                 // Check if we need to set up namespaces
                 let has_pid_ns = self.namespace_config.as_ref().map(|c| c.pid_ns).unwrap_or(false);
+                let has_mount_ns =
+                    self.namespace_config.as_ref().map(|c| c.mount_ns).unwrap_or(false);
 
                 // Create namespaces in this child process
                 // Returns true if 2 UIDs are mapped (privilege dropping to UID 1 is possible)
@@ -718,8 +738,11 @@ impl ProcessManager {
                             // NOTE: mount_proc() now handles bind mount setup internally, BEFORE
                             // mounting tmpfs on /tmp, to prevent shadowing of mounts under /tmp
                             if let Err(e) = self.mount_proc() {
-                                warn!("Failed to mount /proc in grandchild (PID 1): {}", e);
-                                // Continue execution - some functionality may be limited
+                                error!(
+                                    "Failed to establish the sandbox's private mount tree: {}",
+                                    e
+                                );
+                                std::process::exit(1);
                             }
 
                             // Set up network isolation if network namespace is enabled
@@ -746,7 +769,15 @@ impl ProcessManager {
                                 // the EX8 static-IP path remains as the fallback
                                 // for a launch that passed only pre-resolved IPs.
                                 if self.config.allow_internet {
-                                    let dynamic = !self.config.egress_allowlist_hosts.is_empty();
+                                    // EG1: an armed egress broker wires a resolver
+                                    // control channel (`resolver_control_fd`). Its
+                                    // presence forces the deny-by-default dynamic
+                                    // path — even with an initially-empty host
+                                    // allowlist — so the in-netns filtering
+                                    // resolver runs and an approved `AddHost` grant
+                                    // can widen it live.
+                                    let dynamic = !self.config.egress_allowlist_hosts.is_empty()
+                                        || self.config.resolver_control_fd.is_some();
                                     let static_ip =
                                         !dynamic && !self.config.egress_allowlist_ips.is_empty();
                                     let outcome = if dynamic {
@@ -776,12 +807,17 @@ impl ProcessManager {
                         }
                     }
                 } else {
-                    // No PID namespace, just try to mount /proc (will likely fail without privileges)
-                    if let Err(e) = self.mount_proc() {
-                        warn!(
-                            "Failed to mount /proc (expected without PID namespace): {}",
-                            e
-                        );
+                    // A requested mount namespace carries the same fail-closed
+                    // contract even when PID isolation is disabled. Without a
+                    // mount namespace there is nothing private to initialize.
+                    if has_mount_ns {
+                        if let Err(e) = self.mount_proc() {
+                            error!(
+                                "Failed to establish the sandbox's private mount tree: {}",
+                                e
+                            );
+                            std::process::exit(1);
+                        }
                     }
                 }
 
@@ -1237,13 +1273,13 @@ impl ProcessManager {
             );
         }
 
-        // Fallback: Simple single-UID mapping
-        // namespace UID 0 → host UID parent_uid
+        // Fallback: identity-map the caller's single available UID/GID.
+        // namespace UID parent_uid → host UID parent_uid
         //
         // Without CAP_SETUID or proper subuid allocation, we can only map our own UID.
-        // This means inside the namespace, UID 0 (root) will actually be the unprivileged user.
-        // The EUID inside will be 0, but it's mapped to the real user outside.
-        // Privilege dropping will NOT work with this mapping.
+        // Keeping the numeric identity prevents sandboxed tools from treating
+        // the caller as root while retaining the kernel's user-namespace
+        // isolation. Privilege dropping is unnecessary with this mapping.
         debug!(
             "UID mapping preparation: username={} parent_uid={} (single UID mapping, privilege drop disabled)",
             username, parent_uid
@@ -1258,11 +1294,11 @@ impl ProcessManager {
         }
 
         let uid_map_path = format!("{}/uid_map", proc_path);
-        let uid_map = format!("0 {} 1", parent_uid);
+        let uid_map = identity_id_map(parent_uid);
         self.write_mapping_file(&uid_map_path, &uid_map)?;
 
         let gid_map_path = format!("{}/gid_map", proc_path);
-        let gid_map = format!("0 {} 1", parent_gid);
+        let gid_map = identity_id_map(parent_gid);
         self.write_mapping_file(&gid_map_path, &gid_map)?;
 
         debug!(
@@ -1382,19 +1418,21 @@ impl ProcessManager {
             let inside_uid = read_inside_id_from_proc("/proc/self/uid_map").unwrap_or(0);
             let inside_gid = read_inside_id_from_proc("/proc/self/gid_map").unwrap_or(0);
 
-            let target_uid = Uid::from_raw(inside_uid);
-            setresuid(target_uid, target_uid, target_uid).map_err(|e| {
-                Error::Namespace(format!(
-                    "Failed to setresuid to inside-ns UID {}: {}",
-                    inside_uid, e
-                ))
-            })?;
-
+            // Set GID before UID: dropping/changing UID can remove the
+            // capability needed to finish the group transition.
             let target_gid = Gid::from_raw(inside_gid);
             setresgid(target_gid, target_gid, target_gid).map_err(|e| {
                 Error::Namespace(format!(
                     "Failed to setresgid to inside-ns GID {}: {}",
                     inside_gid, e
+                ))
+            })?;
+
+            let target_uid = Uid::from_raw(inside_uid);
+            setresuid(target_uid, target_uid, target_uid).map_err(|e| {
+                Error::Namespace(format!(
+                    "Failed to setresuid to inside-ns UID {}: {}",
+                    inside_uid, e
                 ))
             })?;
 
@@ -2064,12 +2102,17 @@ impl ProcessManager {
         let mut hidden_count = 0;
         for path_str in prohibited_iter {
             // Resolve symlinks to find the real path (e.g., /var/run -> /run)
+            let declared_path = PathBuf::from(path_str);
             let real_path =
-                std::fs::canonicalize(path_str).unwrap_or_else(|_| PathBuf::from(path_str));
+                std::fs::canonicalize(path_str).unwrap_or_else(|_| declared_path.clone());
+            let mut targets = vec![declared_path.clone()];
+            if real_path != declared_path {
+                targets.push(real_path);
+            }
 
             // Try to hide both the declared path and the resolved path to prevent
             // bypasses through either the symlink or the real path.
-            for target in &[PathBuf::from(path_str), real_path.clone()] {
+            for target in targets {
                 if !target.exists() {
                     continue;
                 }
@@ -2103,16 +2146,15 @@ impl ProcessManager {
                     )
                 };
 
-                match mount_result {
-                    Ok(()) => {
-                        debug!("Hidden prohibited device: {}", target.display());
-                        hidden_count += 1;
-                    }
-                    Err(e) => {
-                        // Non-fatal: the device might have unusual permissions or mount state
-                        debug!("Could not hide {}: {} (non-fatal)", target.display(), e);
-                    }
-                }
+                mount_result.map_err(|e| {
+                    Error::Execution(format!(
+                        "Failed to hide prohibited device {}: {}",
+                        target.display(),
+                        e
+                    ))
+                })?;
+                debug!("Hidden prohibited device: {}", target.display());
+                hidden_count += 1;
             }
         }
 
@@ -2560,6 +2602,9 @@ impl ProcessManager {
             upstream,
             allow_hosts: self.config.egress_allowlist_hosts.clone(),
             min_ttl_secs: min_ttl,
+            // EG0: hand the resolver the egress-broker grant control channel (if
+            // the trusted launcher wired one) so approved domains open live.
+            control_fd: self.config.resolver_control_fd,
         };
         self.spawn_filtering_resolver(resolver_cfg)?;
 
@@ -3001,6 +3046,7 @@ mod tests {
             egress_allowlist_hosts: vec![],
             dns_upstream: None,
             dns_min_ttl_secs: None,
+            resolver_control_fd: None,
         };
         let manager = ProcessManager::with_config(config.clone());
         assert_eq!(manager.config().command, config.command);
@@ -3034,6 +3080,7 @@ mod tests {
             egress_allowlist_hosts: vec![],
             dns_upstream: None,
             dns_min_ttl_secs: None,
+            resolver_control_fd: None,
         };
         let manager = ProcessManager::with_config(config);
         let overlay = manager.config().agentfs_overlay.as_ref().unwrap();
@@ -3063,6 +3110,7 @@ mod tests {
             egress_allowlist_hosts: vec![],
             dns_upstream: None,
             dns_min_ttl_secs: None,
+            resolver_control_fd: None,
         };
 
         assert!(
@@ -3092,6 +3140,7 @@ mod tests {
             egress_allowlist_hosts: vec![],
             dns_upstream: None,
             dns_min_ttl_secs: None,
+            resolver_control_fd: None,
         };
 
         assert!(
@@ -3132,5 +3181,10 @@ mod tests {
     #[test]
     fn read_inside_id_from_proc_returns_none_for_missing_file() {
         assert_eq!(read_inside_id_from_proc("/does/not/exist/uid_map"), None);
+    }
+
+    #[test]
+    fn single_id_fallback_preserves_the_callers_numeric_identity() {
+        assert_eq!(identity_id_map(1001), "1001 1001 1");
     }
 }

@@ -28,7 +28,7 @@ use tracing::debug;
 /// `ah research` subcommands mirroring `ah spec new/refine/consolidate/status`.
 ///
 /// M7 generalizes the `ah spec` refinement runtime to `ah research`, where
-/// **completeness is the analogue of soundness**. `discover` is the analogue of
+/// **completeness is the analogue of soundness**. `new` is the analogue of
 /// `ah spec new`; `refine`/`consolidate`/`status` reuse the M4/M5/M6 runtime
 /// verbatim through [`RefinementDomain::Research`], which only re-points the
 /// ledger root (`.feature-discovery`), the review-dispatch framing (facet angles
@@ -38,8 +38,8 @@ use tracing::debug;
 /// ledger bookkeeping — is shared with `ah spec`.
 /// Top-level `ah research` argument surface.
 ///
-/// Bare `ah research <desc>` is a shortcut for `ah research discover <desc>`
-/// (the discover fields are flattened in). `discover`/`refine`/`consolidate`/
+/// Bare `ah research <desc>` is a shortcut for `ah research new <desc>`
+/// (the discover fields are flattened in). `new`/`refine`/`consolidate`/
 /// `status` mirror `ah spec new/refine/consolidate/status`. This is the exact
 /// shape `SpecArgs` uses — a subcommand plus the bare-form flattened args — so
 /// the discover fields do not create a recursive command tree.
@@ -50,12 +50,12 @@ use tracing::debug;
     subcommand_negates_reqs = true
 )]
 pub struct ResearchArgs {
-    /// Lifecycle subcommand. When absent, the bare form runs `discover`.
+    /// Lifecycle subcommand. When absent, the bare form runs `new`.
     #[command(subcommand)]
     pub command: Option<ResearchCommand>,
 
-    /// Bare-form `discover` arguments (`ah research <desc>` == `ah research
-    /// discover <desc>`).
+    /// Bare-form `new` arguments (`ah research <desc>` == `ah research
+    /// new <desc>`).
     #[command(flatten)]
     pub discover: DiscoverArgs,
 }
@@ -78,10 +78,10 @@ impl ResearchArgs {
 
     /// Execute the `ah research` command, dispatching lifecycle subcommands to
     /// the shared spec-refinement runtime via [`RefinementDomain::Research`] and
-    /// the bare form (and explicit `discover`) to the feature-discovery pipeline.
+    /// the bare form (and explicit `new`) to the feature-discovery pipeline.
     pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
         match self.command {
-            Some(ResearchCommand::Discover(args)) => args.run(config, ah_lib).await,
+            Some(ResearchCommand::New(args)) => args.run(config, ah_lib).await,
             Some(ResearchCommand::Refine(args)) => args.run(config).await,
             Some(ResearchCommand::Consolidate(args)) => args.run(config).await,
             Some(ResearchCommand::Status(args)) => args.run().await,
@@ -93,7 +93,7 @@ impl ResearchArgs {
 #[derive(Subcommand, Clone)]
 pub enum ResearchCommand {
     /// Discover features for a new project (deep-research modality by default).
-    Discover(DiscoverArgs),
+    New(DiscoverArgs),
     /// Start or resume the feature-discovery completeness campaign.
     Refine(ResearchRefineArgs),
     /// Run a standalone consolidation pass (dedup/merge/split, resolve contradictions).
@@ -181,12 +181,26 @@ pub struct ResearchRefineArgs {
     pub instant: bool,
 
     /// Continue until every tracked catalog area satisfies the completeness gate.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    pub until_complete: bool,
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set
+    )]
+    pub until_converged: bool,
 
     /// Maximum number of campaign rounds to run before stopping.
     #[arg(long, value_name = "N")]
     pub rounds: Option<usize>,
+
+    /// Manager consent boundary for the agentic campaign — the categories the
+    /// Manager may auto-answer instead of escalating to a human
+    /// (`questions,permissions,feedback,product-decisions | all | none`).
+    /// Propagated to inner implementers via `AH_AUTO_ANSWER`. See
+    /// [`crate::auto_answer`].
+    #[arg(long, value_delimiter = ',', value_name = "SET")]
+    pub auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
 }
 
 impl ResearchRefineArgs {
@@ -212,8 +226,9 @@ impl ResearchRefineArgs {
             deep_research: self.deep_research,
             deep_think: self.deep_think,
             instant: self.instant,
-            until_converged: self.until_complete,
+            until_converged: self.until_converged,
             rounds: self.rounds,
+            auto_answer: self.auto_answer,
             domain: RefinementDomain::Research,
         }
     }
@@ -316,9 +331,9 @@ impl ResearchStatusArgs {
     }
 }
 
-/// Arguments for the `ah research discover` pipeline (also the bare
+/// Arguments for the `ah research new` pipeline (also the bare
 /// `ah research <desc>` form). Flattened into [`ResearchArgs`] for the bare form
-/// and carried by [`ResearchCommand::Discover`] for the explicit subcommand.
+/// and carried by [`ResearchCommand::New`] for the explicit subcommand.
 #[derive(Args, Clone)]
 #[command(
     about = "Discover features for a new project",
@@ -517,7 +532,7 @@ impl DiscoverArgs {
             || self.filename_template.is_some()
     }
 
-    /// Execute `ah research discover` (also the bare `ah research <desc>` form).
+    /// Execute `ah research new` (also the bare `ah research <desc>` form).
     ///
     /// Runs the feature-discovery pipeline; when legacy deep-research flags are
     /// detected it delegates to `ah ask --deep-research`.
@@ -1748,17 +1763,17 @@ That's it!"#;
     }
 
     // ---------------------------------------------------------------------
-    // M7: `ah research discover` + `ah research status`.
+    // M7: `ah research new` + `ah research status`.
     //
-    // `discover` mirrors `ah spec new` and defaults to the deep-research
+    // `new` mirrors `ah spec new` and defaults to the deep-research
     // modality; `status` renders the `.feature-discovery` coverage ledger in
     // completeness vocabulary. Both mock the LLM only (status uses none).
     // ---------------------------------------------------------------------
 
-    /// A bare-form `ah research discover` args value pointed at `output_dir` with
+    /// A bare-form `ah research new` args value pointed at `output_dir` with
     /// a single mock provider (so no browser/agent discovery is needed) and the
     /// pipeline defaults (deep-research modality) intact.
-    fn discover_args(question: &str, output_dir: PathBuf) -> DiscoverArgs {
+    fn new_args(question: &str, output_dir: PathBuf) -> DiscoverArgs {
         DiscoverArgs {
             question: Some(question.to_string()),
             output_dir: Some(output_dir),
@@ -1793,16 +1808,47 @@ That's it!"#;
         }
     }
 
-    /// M7: `ah research discover` dispatches its facet queries in DEEP-RESEARCH
+    /// M7: `ah research new` dispatches its facet queries in DEEP-RESEARCH
     /// modality by default (the deep-research analogue of `ah spec new`). Mock LLM
     /// only — the captured query config proves the modality, and the real
     /// parse/merge/write pipeline runs end to end.
     #[tokio::test]
-    async fn test_research_discover_defaults_deep_research() {
+    async fn test_research_new_defaults_deep_research() {
+        use clap::Parser;
+
+        // Test-only wrapper so `ResearchArgs` (an `Args` derive) can be parsed
+        // as if it were `ah research …`.
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            research: ResearchArgs,
+        }
+
+        // The explicit `ah research new <desc>` form and the bare
+        // `ah research <desc>` form must both dispatch to the feature-discovery
+        // (`New`) handler and expose the same description.
+        let explicit = Cli::parse_from(["ah", "new", "Build a task management app"]).research;
+        let question = match explicit.command {
+            Some(ResearchCommand::New(a)) => a.question.clone(),
+            _ => panic!("`new <desc>` should parse to ResearchCommand::New"),
+        };
+        assert_eq!(question.as_deref(), Some("Build a task management app"));
+
+        let bare = Cli::parse_from(["ah", "Build a task management app"]).research;
+        assert!(
+            bare.command.is_none(),
+            "bare `ah research <desc>` should carry no subcommand (runs the flattened `new` path)"
+        );
+        assert_eq!(
+            bare.discover.question.as_deref(),
+            Some("Build a task management app"),
+            "bare form flattens the description into the `new`/discover carrier"
+        );
+
         let tmp = tempfile::tempdir().unwrap();
         let output_dir = tmp.path().join("specs/features");
         std::fs::create_dir_all(&output_dir).unwrap();
-        let args = discover_args("Build a task management app", output_dir.clone());
+        let args = new_args("Build a task management app", output_dir.clone());
 
         // The query config the pipeline builds for its facet queries.
         let query_config = QueryConfig {
@@ -1869,6 +1915,43 @@ That's it!"#;
         // The real pipeline parsed and persisted the discovered feature.
         assert!(output_dir.join("user-authentication.org").exists());
         assert!(output_dir.join("Feature-Index.org").exists());
+    }
+
+    /// M1: `ah research refine --until-converged` parses to the renamed
+    /// `until_converged` field and `into_spec_refine` forwards it verbatim.
+    /// The old `--until-complete` spelling is no longer accepted. Pure parse
+    /// test — no LLM, no network.
+    #[test]
+    fn test_research_until_converged_flag_parses() {
+        use clap::Parser;
+
+        // Test-only wrapper so `ResearchRefineArgs` (an `Args` derive) parses as
+        // if it were `ah research refine …`.
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            refine: ResearchRefineArgs,
+        }
+
+        // `--until-converged=false` parses into the renamed field and is
+        // forwarded by `into_spec_refine`.
+        let args = Cli::parse_from(["ah", "--until-converged", "false"]).refine;
+        assert!(!args.until_converged, "flag parsed into the renamed field");
+        assert!(
+            !args.into_spec_refine().until_converged,
+            "into_spec_refine forwards until_converged verbatim"
+        );
+
+        // Default (flag omitted) stays true and is forwarded true.
+        let defaulted = Cli::parse_from(["ah"]).refine;
+        assert!(defaulted.until_converged, "defaults to true");
+        assert!(defaulted.into_spec_refine().until_converged);
+
+        // The legacy `--until-complete` spelling is rejected.
+        assert!(
+            Cli::try_parse_from(["ah", "--until-complete", "false"]).is_err(),
+            "`--until-complete` is no longer accepted"
+        );
     }
 
     /// M7: `ah research status` renders the seeded `.feature-discovery` coverage

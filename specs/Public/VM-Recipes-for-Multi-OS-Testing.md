@@ -1409,7 +1409,7 @@ jobs:
           path: target/test-logs/
 ```
 
-#### 6.2 Cachix Binary Cache Strategy
+#### 6.2 Binary Cache Strategy
 
 **Challenge**: VM images are large (20-60 GB).
 
@@ -1419,11 +1419,17 @@ jobs:
 2. **Built VM images**: Cached for 30 days, rebuilt monthly
 3. **Test snapshots**: Ephemeral, CI-only
 
-File: `cachix.dhall`
+> **Note**: The original public Cachix cache (`agent-harbor.cachix.org`) was
+> migrated to Attic and the public buckets were subsequently decommissioned.
+> There is no public Agent Harbor binary cache today; large-image caching, when
+> used, relies on a private/self-hosted substituter. The `cachix.dhall` example
+> below is retained only to illustrate the multi-tier priority scheme.
+
+File: `cachix.dhall` (illustrative)
 
 ```dhall
 { name = "agent-harbor"
-, publicKey = "agent-harbor.cachix.org-1:..."
+, publicKey = "<cache-public-key>"
 , compressionLevel = 3  -- Balance size vs. speed
 , priorityRegex =
     [ (".*-follower$", 90)        -- VM images: high priority

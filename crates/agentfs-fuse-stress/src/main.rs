@@ -11,6 +11,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+// `thread::sleep` is only called inside the unix `kill_host_process`.
+// (The `spawn` call at 318 uses the fully-qualified `std::thread::spawn`.)
+#[cfg(unix)]
 use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -1038,6 +1041,9 @@ fn kill_host_process(_pid: ProcessId, _signal: i32, _timeout_sec: u64) -> Result
     bail!("crash workload kill_host is only supported on Unix platforms")
 }
 
+// Only reachable from the unix `kill_host_process` above. The Windows
+// stub bails immediately without polling for exit.
+#[cfg(unix)]
 fn process_exists(pid: ProcessId) -> bool {
     Path::new("/proc").join(pid.to_string()).exists()
 }

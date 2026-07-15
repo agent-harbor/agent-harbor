@@ -1,0 +1,16 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Clippy configuration for ah-sandbox-interpose-shim
+#
+# This crate builds a DLL/dylib injected into sandboxed target processes
+# via Detours / DYLD_INSERT_LIBRARIES / LD_PRELOAD. The host process has
+# no tracing subscriber, so the shim emits its opt-in stderr debug channel
+# via `eprintln!` directly. Same rationale as agentfs-interpose-shim and
+# ah-command-trace-shim (sibling DLL-injection crates).
+# Override the workspace-level ban on `println!` / `eprintln!`.
+
+disallowed-methods = []
+
+allow-expect-in-tests = true
+allow-unwrap-in-tests = true

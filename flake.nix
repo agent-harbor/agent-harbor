@@ -182,11 +182,4 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
-
-  nixConfig = {
-    extra-substituters = [ "https://agent-harbor.cachix.org" ];
-    extra-trusted-public-keys = [
-      "agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA="
-    ];
-  };
 }

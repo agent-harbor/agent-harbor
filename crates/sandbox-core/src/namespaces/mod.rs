@@ -185,16 +185,18 @@ impl NamespaceManager {
         // (the kernel already mapped the outside UID to itself), for
         // 0-to-real_uid mappings this drops to UID 0 inside the ns just as the
         // original code did.
-        let target_uid = Uid::from_raw(inside_uid);
-        setresuid(target_uid, target_uid, target_uid).map_err(|e| {
-            warn!("Failed to set uid to {}: {}", inside_uid, e);
-            Error::Namespace(format!("Failed to set uid to {}: {}", inside_uid, e))
-        })?;
-
+        // Complete the group transition before the UID transition can remove
+        // CAP_SETGID from the namespace credentials.
         let target_gid = Gid::from_raw(inside_gid);
         setresgid(target_gid, target_gid, target_gid).map_err(|e| {
             warn!("Failed to set gid to {}: {}", inside_gid, e);
             Error::Namespace(format!("Failed to set gid to {}: {}", inside_gid, e))
+        })?;
+
+        let target_uid = Uid::from_raw(inside_uid);
+        setresuid(target_uid, target_uid, target_uid).map_err(|e| {
+            warn!("Failed to set uid to {}: {}", inside_uid, e);
+            Error::Namespace(format!("Failed to set uid to {}: {}", inside_uid, e))
         })?;
 
         debug!(
