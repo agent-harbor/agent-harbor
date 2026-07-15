@@ -378,6 +378,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # Setup Nix evaluates the dev shell and needs TMPDIR to exist already.
+      - name: Prepare repo-local temp dirs
+        run: mkdir -p "$TMPDIR" "$PREK_HOME"
+
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
         with:
@@ -386,9 +390,6 @@ jobs:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
           devshell: default
-
-      - name: Prepare repo-local temp dirs
-        run: mkdir -p "$TMPDIR" "$PREK_HOME"
 
       - name: Install JS deps
         run: yarn install
