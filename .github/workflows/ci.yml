@@ -98,9 +98,10 @@ jobs:
           # Generate matrix JSON
           matrix='{"include":['
 
-          # Linux shards
+          # Linux shards use the one-shot GARM scale set. Each job gets a
+          # fresh Incus runner that is destroyed after completion.
           for i in $(seq 1 $LINUX_SHARDS); do
-            matrix+='{"name":"x86_64-linux","runner":["self-hosted","nixos","x86-64-v3","microvm"],"shard":'$i',"total":'$LINUX_SHARDS',"allowedToFail":false},'
+            matrix+='{"name":"x86_64-linux","runner":["eph-linux-x64"],"shard":'$i',"total":'$LINUX_SHARDS',"allowedToFail":false},'
           done
 
           # macOS shards
