@@ -4467,6 +4467,73 @@ export interface ResolveSudoApprovalResponse {
   resolved: boolean;
 }
 
+// =============================================================================
+// Egress (Domain) Broker Approval Types (EG1 — Configurable Egress Broker)
+// =============================================================================
+
+/**
+ * The scope at which a domain decision is persisted. Mirrors `SudoPolicyScope`
+ * and the broker's `PolicyScope`.
+ */
+export type DomainPolicyScope = 'session' | 'user' | 'project' | 'organization';
+
+/**
+ * A decision about a pending domain approval. Mirrors the broker's `Decision`.
+ * Unlike {@link SudoDecision} it never carries a credential — a domain grant
+ * needs no OS credential.
+ */
+export type DomainDecision =
+  | { action: 'allow' }
+  | { action: 'deny' }
+  | { action: 'allow-persist'; scope: DomainPolicyScope }
+  | { action: 'deny-persist'; scope: DomainPolicyScope };
+
+/** Verified credentials of the requesting peer (read-only to the approval UI). */
+export interface DomainRequester {
+  uid?: number;
+  gid?: number;
+  sid?: string;
+}
+
+/**
+ * A pending domain approval surfaced to REST clients. Mirrors the broker's
+ * `DomainApprovalRequest`: it carries the requested `host` instead of a command
+ * and has no `runAs`/`armed` fields (a domain grant needs no OS credential).
+ */
+export interface DomainApproval {
+  id: number;
+  sessionId: string;
+  requester: DomainRequester;
+  /** The fully-qualified hostname the agent is requesting egress to. */
+  host: string;
+  reason?: string;
+  cwd: string;
+}
+
+/** Response body for `GET /sessions/{id}/domain-approvals`. */
+export interface DomainApprovalListResponse {
+  items: DomainApproval[];
+}
+
+/**
+ * Request body for `POST /sessions/{id}/domain-approvals/{rid}/decision`.
+ * Carries only the decision — a domain grant needs no credential.
+ */
+export interface ResolveDomainApprovalRequest {
+  decision: DomainDecision;
+}
+
+/** Response body for the domain-approval decision endpoint. */
+export interface ResolveDomainApprovalResponse {
+  /** The request id that was resolved. */
+  id: number;
+  /**
+   * Whether a pending request with this id was found and resolved. `false`
+   * when the id was unknown or already resolved.
+   */
+  resolved: boolean;
+}
+
 /**
  * Metadata for one feedback content file.
  */

@@ -474,6 +474,12 @@ CONFIGURATION:
     /// approves or denies. On approval, run `sudo <cmd>` normally afterward.
     /// See `specs/Public/Sandboxing/Sudo-Broker.md`.
     RequestSudo(agent::request_sudo::RequestSudoArgs),
+    /// Request runtime access to a network domain via the egress broker.
+    ///
+    /// Grants (does not perform) egress to a domain: blocks until a human
+    /// approves or denies. On approval, retry the connection normally afterward.
+    /// See `specs/Public/Sandboxing/Egress-Broker.md`.
+    RequestDomain(agent::request_domain::RequestDomainArgs),
     /// Fleet follower operations
     Followers {
         #[command(subcommand)]

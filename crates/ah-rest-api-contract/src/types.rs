@@ -5747,6 +5747,288 @@ pub struct FeedbackContentPutResponse {
 }
 
 // =============================================================================
+// Interactive Login Request API Types
+// =============================================================================
+// A LoginRequest is a first-class durable resource — a login-specific sibling of
+// the feedback request. It turns a missing/expired provider session into a
+// user-visible, resumable Inbox task. See:
+//   specs/Public/Interactive-Login-Requests.md (M0: record + REST + lifecycle)
+// Its status enum mirrors `FeedbackStatus` (`Pending → Completed | Expired |
+// Withdrawn`) and its create/response shapes mirror `CreateFeedbackRequest` /
+// `FeedbackResponse`.
+
+/// Status of a login request in its lifecycle.
+///
+/// Mirrors [`FeedbackStatus`] with `Answered` replaced by `Completed`: a login
+/// request is `Pending` while the browser surface is alive and the requester is
+/// blocked, and resolves to exactly one of the three terminal states.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum LoginStatus {
+    /// Login is needed and not yet completed. The browser surface is alive and
+    /// the requester is blocked.
+    #[default]
+    Pending,
+    /// `verifyLogin` observed an authenticated session (or the user confirmed
+    /// completion). The surface is torn down and the requester resumes. This is
+    /// the analog of `FeedbackStatus::Answered`.
+    Completed,
+    /// A generous keep-alive elapsed with the requester still absent, or an
+    /// explicit outer bound was reached. Surface torn down.
+    Expired,
+    /// The requester died, or the user cancelled from the card. Surface torn
+    /// down; the requester (if alive) observes withdrawal and fails cleanly.
+    Withdrawn,
+}
+
+impl std::fmt::Display for LoginStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoginStatus::Pending => write!(f, "pending"),
+            LoginStatus::Completed => write!(f, "completed"),
+            LoginStatus::Expired => write!(f, "expired"),
+            LoginStatus::Withdrawn => write!(f, "withdrawn"),
+        }
+    }
+}
+
+impl LoginStatus {
+    /// Whether this status is terminal (no further transition is permitted).
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            LoginStatus::Completed | LoginStatus::Expired | LoginStatus::Withdrawn
+        )
+    }
+
+    /// Whether a transition from this status to `next` is permitted.
+    ///
+    /// Only `Pending` may transition, and only into one of the three terminal
+    /// states; every transition out of a terminal state is rejected.
+    pub fn can_transition_to(&self, next: LoginStatus) -> bool {
+        matches!(self, LoginStatus::Pending) && next.is_terminal()
+    }
+}
+
+/// Request body for creating a new login request.
+///
+/// POST /api/v1/login-requests (top-level) or
+/// POST /api/v1/tasks/{id}/login-requests (task-linked).
+///
+/// Modeled on [`CreateFeedbackRequest`]. Unlike feedback (which is
+/// task-centric), a login request is a top-level resource: `task_id` and
+/// `session_id` are both optional so a bare `ah ask` can raise and block on one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Validate)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct CreateLoginRequest {
+    /// Target chat service to sign into (`chatgpt` / `gemini` / `claude` / …).
+    #[validate(length(min = 1, message = "Provider cannot be empty"))]
+    pub provider: String,
+
+    /// Optional owning task (absent for a bare `ah ask`).
+    #[serde(
+        rename = "taskId",
+        alias = "task_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub task_id: Option<String>,
+
+    /// Optional parked session to resume through `Session::deliver`.
+    #[serde(
+        rename = "sessionId",
+        alias = "session_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub session_id: Option<String>,
+
+    /// The managed automation profile the login must land in.
+    #[serde(rename = "profilePath", alias = "profile_path")]
+    #[validate(length(min = 1, message = "Profile path cannot be empty"))]
+    pub profile_path: String,
+
+    /// Optional generous outer bound (ISO 8601). Absent = "alive while the
+    /// requester waits".
+    #[serde(
+        rename = "expiresAt",
+        alias = "expires_at",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expires_at: Option<String>,
+}
+
+impl CreateLoginRequest {
+    /// Validate login-request fields that field-level validators cannot express.
+    pub fn validate_contract(&self) -> Result<(), String> {
+        if self.provider.trim().is_empty() {
+            return Err("Provider cannot be empty".to_string());
+        }
+        if self.profile_path.trim().is_empty() {
+            return Err("Profile path cannot be empty".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// Links for login request resources.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LoginRequestLinks {
+    /// Link to this login request resource.
+    #[serde(rename = "self")]
+    pub self_link: String,
+    /// Link to transition (complete/withdraw) this login request.
+    pub transition: String,
+}
+
+/// Response body for login request creation.
+///
+/// POST /api/v1/login-requests response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct CreateLoginResponse {
+    /// Unique identifier for the created login request.
+    pub id: String,
+    /// Target provider to sign into.
+    pub provider: String,
+    /// Current status of the login request (initially "pending").
+    pub status: LoginStatus,
+    /// Links to related resources.
+    pub links: LoginRequestLinks,
+}
+
+/// Login request details response — the durable record mirror.
+///
+/// GET /api/v1/login-requests/{id} response. Fields follow the data-model table
+/// in Interactive-Login-Requests.md §"Lifecycle and data model".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LoginRequest {
+    /// Stable request id; the registry key for the owned surface.
+    pub id: String,
+    /// Target chat service.
+    pub provider: String,
+    /// Current status of this login request.
+    pub status: LoginStatus,
+    /// Optional owning task (absent for a bare `ah ask`).
+    #[serde(
+        rename = "taskId",
+        alias = "task_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub task_id: Option<String>,
+    /// Optional parked session to resume through `Session::deliver`.
+    #[serde(
+        rename = "sessionId",
+        alias = "session_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub session_id: Option<String>,
+    /// Identity permitted to drive the surface (the WebUI session/user that owns
+    /// the request). Placeholder in M0; fleshed out in later milestones.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// The surface descriptor. Placeholder in M0; the surface provider model is
+    /// implemented in later milestones.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    /// The managed automation profile the login must land in.
+    #[serde(rename = "profilePath", alias = "profile_path")]
+    pub profile_path: String,
+    /// Timestamp when this request was created (ISO 8601 format).
+    #[serde(rename = "createdAt", alias = "created_at")]
+    pub created_at: String,
+    /// Timestamp when this request reached a terminal state (ISO 8601 format).
+    #[serde(
+        rename = "completedAt",
+        alias = "completed_at",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub completed_at: Option<String>,
+    /// Optional generous outer bound (ISO 8601 format).
+    #[serde(
+        rename = "expiresAt",
+        alias = "expires_at",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expires_at: Option<String>,
+    /// Links to related resources.
+    pub links: LoginRequestLinks,
+}
+
+/// Response body for listing login requests.
+///
+/// GET /api/v1/login-requests response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LoginRequestListResponse {
+    /// List of login requests.
+    pub items: Vec<LoginRequest>,
+    /// Total number of login requests returned.
+    pub total: i64,
+}
+
+/// Request body for transitioning a login request to a terminal state.
+///
+/// POST /api/v1/login-requests/{id}/transition. Only `Pending` may transition;
+/// the target must be one of `completed` / `expired` / `withdrawn`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct TransitionLoginRequest {
+    /// Target terminal status.
+    pub status: LoginStatus,
+}
+
+/// Response body for a login request transition.
+///
+/// POST /api/v1/login-requests/{id}/transition response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct TransitionLoginResponse {
+    /// Login request ID.
+    pub id: String,
+    /// New status.
+    pub status: LoginStatus,
+    /// Human-readable message about the operation result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Query parameters for filtering login requests.
+///
+/// GET /api/v1/login-requests query parameters.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LoginRequestFilterQuery {
+    /// Filter by status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Filter by provider.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Filter by task ID.
+    #[serde(
+        rename = "taskId",
+        alias = "task_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub task_id: Option<String>,
+    /// Filter by session ID.
+    #[serde(
+        rename = "sessionId",
+        alias = "session_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub session_id: Option<String>,
+    /// Maximum number of results to return (pagination).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i64>,
+    /// Number of results to skip (pagination).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<i64>,
+}
+
+// =============================================================================
 // Fleet Availability API Types (M12.3)
 // =============================================================================
 // These types support fleet availability endpoints for checking executor
@@ -7827,6 +8109,56 @@ pub struct UpdatePreferencesRequest {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn test_login_status_lifecycle_transitions() {
+        // Pending may transition to each of the three terminal states.
+        assert!(LoginStatus::Pending.can_transition_to(LoginStatus::Completed));
+        assert!(LoginStatus::Pending.can_transition_to(LoginStatus::Expired));
+        assert!(LoginStatus::Pending.can_transition_to(LoginStatus::Withdrawn));
+
+        // Pending is not terminal; the three resolutions are.
+        assert!(!LoginStatus::Pending.is_terminal());
+        assert!(LoginStatus::Completed.is_terminal());
+        assert!(LoginStatus::Expired.is_terminal());
+        assert!(LoginStatus::Withdrawn.is_terminal());
+
+        // Pending → Pending is not a valid transition (target must be terminal).
+        assert!(!LoginStatus::Pending.can_transition_to(LoginStatus::Pending));
+
+        // Every transition OUT of a terminal state is rejected, including to
+        // other terminal states and back to Pending.
+        for terminal in [
+            LoginStatus::Completed,
+            LoginStatus::Expired,
+            LoginStatus::Withdrawn,
+        ] {
+            for next in [
+                LoginStatus::Pending,
+                LoginStatus::Completed,
+                LoginStatus::Expired,
+                LoginStatus::Withdrawn,
+            ] {
+                assert!(
+                    !terminal.can_transition_to(next),
+                    "terminal {terminal} must reject transition to {next}"
+                );
+            }
+        }
+
+        // Serde wire format mirrors FeedbackStatus (lowercase, `completed`
+        // replacing `answered`).
+        assert_eq!(
+            serde_json::to_value(LoginStatus::Pending).unwrap(),
+            json!("pending")
+        );
+        assert_eq!(
+            serde_json::to_value(LoginStatus::Completed).unwrap(),
+            json!("completed")
+        );
+        assert_eq!(LoginStatus::Completed.to_string(), "completed");
+        assert_eq!(LoginStatus::Withdrawn.to_string(), "withdrawn");
+    }
 
     #[test]
     fn autocomplete_command_serializes_missing_description_as_null() {

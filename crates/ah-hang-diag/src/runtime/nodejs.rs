@@ -42,9 +42,9 @@
 //! - https://nodejs.org/api/cli.html#--report-signal
 
 use super::error::ProbeError;
-use super::probe::{RuntimeDiagnostic, RuntimeProbe};
 #[cfg(unix)]
 use super::probe::DiagnosticType;
+use super::probe::{RuntimeDiagnostic, RuntimeProbe};
 use ah_proc_inspect::ProcessInfo;
 use std::time::Duration;
 

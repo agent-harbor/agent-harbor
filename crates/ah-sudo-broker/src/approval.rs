@@ -58,6 +58,25 @@ pub struct SudoApprovalRequest {
     pub armed: bool,
 }
 
+/// The trait a request payload must satisfy to ride the generic approval bus.
+///
+/// The bus ([`PendingRegistry`], [`ApprovalDecider`], [`MockDecider`]) is generic
+/// over the request type so it can be reused by other brokers (e.g. the EG0
+/// egress/domain broker in `ah-egress-broker`) without duplicating the
+/// Condvar-parked pending-registry machinery — the only per-broker piece is the
+/// request struct. The single requirement is a stable per-request id so the
+/// registry can key pending slots and a surface can resolve them.
+pub trait ApprovalRequest: Clone + Send + Sync + 'static {
+    /// The request's unique-within-session id.
+    fn id(&self) -> u64;
+}
+
+impl ApprovalRequest for SudoApprovalRequest {
+    fn id(&self) -> u64 {
+        self.id
+    }
+}
+
 /// The full outcome of an approval: a [`Decision`] plus, when the response
 /// arms the fallback backend, optional transient credential material.
 ///
@@ -101,15 +120,15 @@ impl ApprovalOutcome {
 /// Fail-closed contract: an implementation that cannot obtain a decision (closed
 /// channel, transport error, timeout) returns `Err`; the broker treats any `Err`
 /// as a deny.
-pub trait ApprovalDecider: Send + Sync {
+pub trait ApprovalDecider<R: ApprovalRequest = SudoApprovalRequest>: Send + Sync {
     /// Block until a decision for `request` is available.
-    fn decide(&self, request: &SudoApprovalRequest) -> std::io::Result<ApprovalOutcome>;
+    fn decide(&self, request: &R) -> std::io::Result<ApprovalOutcome>;
 }
 
 /// One entry in the pending-request registry: the request plus the slot the
 /// out-of-process surface posts its decision into.
-struct PendingSlot {
-    request: SudoApprovalRequest,
+struct PendingSlot<R> {
+    request: R,
     /// Set once the surface resolves the request; the blocked `decide` reads it.
     outcome: Option<ApprovalOutcome>,
 }
@@ -120,19 +139,28 @@ struct PendingSlot {
 ///
 /// This is the production decider seam: M4–M6 list pending requests over their
 /// own transport and post decisions back here. Clone-cheap (`Arc` inside).
-#[derive(Clone)]
-pub struct PendingRegistry {
-    inner: Arc<RegistryInner>,
+pub struct PendingRegistry<R: ApprovalRequest = SudoApprovalRequest> {
+    inner: Arc<RegistryInner<R>>,
 }
 
-struct RegistryInner {
-    pending: Mutex<HashMap<u64, PendingSlot>>,
+// Manual `Clone` (derive would demand `R: Clone` on the struct, which the
+// `Arc` makes unnecessary).
+impl<R: ApprovalRequest> Clone for PendingRegistry<R> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+struct RegistryInner<R> {
+    pending: Mutex<HashMap<u64, PendingSlot<R>>>,
     cv: Condvar,
     /// Optional bound on how long `decide` parks before failing closed.
     timeout: Option<Duration>,
 }
 
-impl PendingRegistry {
+impl<R: ApprovalRequest> PendingRegistry<R> {
     /// Create an empty registry that blocks indefinitely until resolved.
     pub fn new() -> Self {
         Self {
@@ -158,14 +186,14 @@ impl PendingRegistry {
 
     /// Snapshot of all currently-pending (unresolved) requests, for a surface to
     /// render. Ordered by id (request order).
-    pub fn list_pending(&self) -> Vec<SudoApprovalRequest> {
+    pub fn list_pending(&self) -> Vec<R> {
         let guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let mut reqs: Vec<SudoApprovalRequest> = guard
+        let mut reqs: Vec<R> = guard
             .values()
             .filter(|slot| slot.outcome.is_none())
             .map(|slot| slot.request.clone())
             .collect();
-        reqs.sort_by_key(|r| r.id);
+        reqs.sort_by_key(|r| r.id());
         reqs
     }
 
@@ -185,19 +213,19 @@ impl PendingRegistry {
     }
 }
 
-impl Default for PendingRegistry {
+impl<R: ApprovalRequest> Default for PendingRegistry<R> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl ApprovalDecider for PendingRegistry {
-    fn decide(&self, request: &SudoApprovalRequest) -> std::io::Result<ApprovalOutcome> {
+impl<R: ApprovalRequest> ApprovalDecider<R> for PendingRegistry<R> {
+    fn decide(&self, request: &R) -> std::io::Result<ApprovalOutcome> {
         // Register the request as pending.
         {
             let mut guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
             guard.insert(
-                request.id,
+                request.id(),
                 PendingSlot {
                     request: request.clone(),
                     outcome: None,
@@ -209,9 +237,9 @@ impl ApprovalDecider for PendingRegistry {
         // Park until resolved (or timed out → fail closed).
         let mut guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(slot) = guard.get(&request.id) {
+            if let Some(slot) = guard.get(&request.id()) {
                 if let Some(outcome) = slot.outcome.clone() {
-                    guard.remove(&request.id);
+                    guard.remove(&request.id());
                     return Ok(outcome);
                 }
             } else {
@@ -228,7 +256,7 @@ impl ApprovalDecider for PendingRegistry {
                         .unwrap_or_else(|e| e.into_inner());
                     guard = g;
                     if wait.timed_out() {
-                        guard.remove(&request.id);
+                        guard.remove(&request.id());
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "approval request timed out",
@@ -249,18 +277,25 @@ impl ApprovalDecider for PendingRegistry {
 /// It can also gate the response on an externally-signalled latch (via
 /// [`MockDecider::with_gate`]) so a test can assert the caller stays blocked
 /// until the gate is opened — exercising the real blocking path.
-#[derive(Clone)]
-pub struct MockDecider {
-    inner: Arc<MockInner>,
+pub struct MockDecider<R: ApprovalRequest = SudoApprovalRequest> {
+    inner: Arc<MockInner<R>>,
 }
 
-struct MockInner {
+impl<R: ApprovalRequest> Clone for MockDecider<R> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+struct MockInner<R> {
     /// The outcome returned for every `decide` call.
     outcome: ApprovalOutcome,
     /// Whether `decide` should return an error (to exercise fail-closed).
     fail: bool,
     /// Recorded requests, in call order.
-    asked: Mutex<Vec<SudoApprovalRequest>>,
+    asked: Mutex<Vec<R>>,
     /// How many times `decide` has been called.
     call_count: AtomicU64,
     /// Optional gate: when present, `decide` blocks until it is opened.
@@ -299,7 +334,7 @@ impl Gate {
     }
 }
 
-impl MockDecider {
+impl<R: ApprovalRequest> MockDecider<R> {
     /// A decider that always returns `outcome`.
     pub fn new(outcome: ApprovalOutcome) -> Self {
         Self {
@@ -346,13 +381,13 @@ impl MockDecider {
     }
 
     /// Snapshot of every request the decider was asked about, in order.
-    pub fn asked(&self) -> Vec<SudoApprovalRequest> {
+    pub fn asked(&self) -> Vec<R> {
         self.inner.asked.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
-impl ApprovalDecider for MockDecider {
-    fn decide(&self, request: &SudoApprovalRequest) -> std::io::Result<ApprovalOutcome> {
+impl<R: ApprovalRequest> ApprovalDecider<R> for MockDecider<R> {
+    fn decide(&self, request: &R) -> std::io::Result<ApprovalOutcome> {
         self.inner.call_count.fetch_add(1, Ordering::SeqCst);
         self.inner.asked.lock().unwrap_or_else(|e| e.into_inner()).push(request.clone());
         if let Some(gate) = &self.inner.gate {
@@ -418,7 +453,7 @@ mod tests {
 
     #[test]
     fn pending_registry_blocks_until_resolved() {
-        let registry = PendingRegistry::new();
+        let registry: PendingRegistry = PendingRegistry::new();
         let req = sample_request(7);
         let reg2 = registry.clone();
 
@@ -454,13 +489,13 @@ mod tests {
 
     #[test]
     fn pending_registry_resolve_unknown_id_is_false() {
-        let registry = PendingRegistry::new();
+        let registry: PendingRegistry = PendingRegistry::new();
         assert!(!registry.resolve(999, ApprovalOutcome::allow()));
     }
 
     #[test]
     fn pending_registry_times_out_fail_closed() {
-        let registry = PendingRegistry::with_timeout(Duration::from_millis(30));
+        let registry: PendingRegistry = PendingRegistry::with_timeout(Duration::from_millis(30));
         let err = registry.decide(&sample_request(1)).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }

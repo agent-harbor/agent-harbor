@@ -284,6 +284,14 @@ export type {
   SudoApprovalListResponse,
   ResolveSudoApprovalRequest,
   ResolveSudoApprovalResponse,
+  // Egress (domain) broker approval types (EG1)
+  DomainPolicyScope,
+  DomainDecision,
+  DomainRequester,
+  DomainApproval,
+  DomainApprovalListResponse,
+  ResolveDomainApprovalRequest,
+  ResolveDomainApprovalResponse,
   // Feature catalog types
   FeatureEntry,
   FeatureStatusCounts,

@@ -432,6 +432,13 @@ const SECURITY_CRITICAL_KEYS: &[&str] = &[
     // lower-trust scope may only tighten it.
     "extras.trust.unsigned",
     "extras.trust.require-signature",
+    // EG0: granting a network domain WIDENS egress (the agent may request a
+    // host at runtime via the egress broker), so `[network] allow-dynamic-domains`
+    // is security-critical and obeys the monotonic policy floor — a lower-trust
+    // scope (repo/repo-user) may turn it OFF (narrow) but may not self-grant the
+    // dynamic-domain capability above the user/org floor. See
+    // `specs/Public/Sandboxing/Egress-Broker.md`.
+    "network.allow-dynamic-domains",
 ];
 
 /// Whether the winning scope is an untrusted workspace scope (repo/repo-user)
