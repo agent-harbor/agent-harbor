@@ -28,6 +28,8 @@ const IDE_EDITOR_E2E_GROUP: &str = "ide-editor-e2e";
 const ACTIVATION_STORE_GROUP: &str = "activation-store-e2e";
 const DAEMON_SPAWN_HEAVY_GROUP: &str = "daemon-spawn-heavy";
 const REST_CHAT_NOTIFICATION_GROUP: &str = "rest-chat-notification-e2e";
+const VM_STARTING_POINT_GROUP: &str = "vm-starting-point-contract";
+const VM_STARTING_POINT_SELECTOR: &str = "package(ah-cli) & test(/^vm::recipe::tests::(e2e_dirty_starting_point_reuses_only_identical_materialization|e2e_image_backed_starting_points_qemu)$/)";
 const COMMAND_TRACE_PASSTHROUGH_SELECTOR: &str =
     "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)";
 const DELEGATED_AGENT_LIFECYCLE_SELECTOR: &str =
@@ -2113,6 +2115,62 @@ fn static_command_trace_cdylib_is_not_a_nextest_runnable_target() {
         "the generic --lib recipe must exclude the cdylib before nextest discovery; \
          Cargo's explicit --lib selector overrides the manifest's test=false default"
     );
+}
+
+#[test]
+fn generic_unit_lane_excludes_host_capability_suites() {
+    let root = workspace_root();
+    let justfile = fs::read_to_string(root.join("Justfile")).expect("read workspace Justfile");
+
+    for expected in [
+        "package(agent-activity-integration)",
+        "package(sandbox-core)",
+        "test(/cloud_coding::performance_tests::/)",
+        "test(vm::recipe::tests::e2e_image_backed_starting_points_devcontainer)",
+    ] {
+        assert!(
+            justfile.contains(expected),
+            "the generic library lane must exclude capability selector {expected}"
+        );
+    }
+}
+
+#[test]
+fn mock_vm_starting_point_contracts_remain_required_with_a_bounded_budget() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+
+    let max_threads = config
+        .get("test-groups")
+        .and_then(toml::Value::as_table)
+        .and_then(|groups| groups.get(VM_STARTING_POINT_GROUP))
+        .and_then(toml::Value::as_table)
+        .and_then(|group| group.get("max-threads"))
+        .and_then(toml::Value::as_integer)
+        .unwrap_or_else(|| panic!("{VM_STARTING_POINT_GROUP} must declare max-threads"));
+    assert_eq!(max_threads, 1);
+
+    let overrides = overrides_for_group(&config, "default", VM_STARTING_POINT_GROUP);
+    let override_table = overrides
+        .into_iter()
+        .find(|table| {
+            table.get("filter").and_then(toml::Value::as_str) == Some(VM_STARTING_POINT_SELECTOR)
+        })
+        .expect("mock VM starting-point selector must have a default-profile override");
+    let slow_timeout = override_table
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .expect("mock VM starting-point override must set slow-timeout");
+    let period = slow_timeout
+        .get("period")
+        .and_then(toml::Value::as_str)
+        .and_then(|value| parse_timeout_duration(value).ok())
+        .expect("mock VM starting-point slow-timeout period must parse");
+    let terminate_after = slow_timeout
+        .get("terminate-after")
+        .and_then(toml::Value::as_integer)
+        .expect("mock VM starting-point terminate-after missing");
+    assert!(period.as_secs().saturating_mul(terminate_after as u64) >= 180);
 }
 
 fn workspace_root() -> PathBuf {

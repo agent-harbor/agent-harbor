@@ -237,18 +237,22 @@ RUST_TEST_UNIT_EXCLUDES := "--exclude ah-command-trace-shim-static"
 # The generic PR baseline intentionally excludes tests that spawn separately
 # built product binaries or require host services. Some of those suites live in
 # library modules, so Cargo's --lib target selector alone cannot distinguish
-# them from hermetic unit tests. Dedicated capability workflows remain
-# responsible for these packages and test families.
+# them from hermetic unit tests. These packages and test families must run in
+# capability-specific workflows; the generic PR gate makes no claim about them.
 RUST_TEST_UNIT_FILTER := \
   "not (" + \
   "package(acp-client-runs-scenario) " + \
+  "| package(agent-activity-integration) " + \
   "| package(agentfs-backstore-macos) " + \
   "| package(agentfs-daemon-backstore-integration) " + \
   "| package(agentfs-e2e-tests) " + \
+  "| package(sandbox-core) " + \
   "| package(ah-agents) & test(/^acp_pool::tests::test_(create|get|multiple|remove)_sessions?$/) " + \
+  "| package(ah-cli) & test(/cloud_coding::performance_tests::/) " + \
   "| package(ah-cli) & test(/task::tests::integration_/) " + \
   "| package(ah-cli) & test(review::tests::reviewer_process_cancelled_session_cleans_up_child_process_tree) " + \
   "| package(ah-cli) & test(use_cmd::desktop::script_runner::tests::desktop_script_defaults_to_root_app_for_tree_sessions) " + \
+  "| package(ah-cli) & test(vm::recipe::tests::e2e_image_backed_starting_points_devcontainer) " + \
   "| package(sandbox-integration)" + \
   ")"
 

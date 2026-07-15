@@ -190,6 +190,13 @@ pub(crate) fn build_review_accepted_report_wrapper_script(
   done
   printf '%s\n' $seen
 }}
+review_process_is_live() {{
+  state=$(ps -o stat= -p "$1" 2>/dev/null | tr -d '[:space:]' || true)
+  case "$state" in
+    ''|Z*) return 1 ;;
+    *) return 0 ;;
+  esac
+}}
 terminate_review_process_tree() {{
   root_pid="$1"
   tracked=$(collect_review_process_tree "$root_pid" | tr '\n' ' ')
@@ -206,7 +213,7 @@ terminate_review_process_tree() {{
       case " $survivors " in
         *" $pid "*) continue ;;
       esac
-      if kill -0 "$pid" 2>/dev/null; then
+      if review_process_is_live "$pid"; then
         survivors="$survivors $pid"
       fi
     done
@@ -217,6 +224,23 @@ terminate_review_process_tree() {{
     if [ $((now - cleanup_start)) -ge "$cleanup_timeout_seconds" ]; then
       for pid in $survivors; do
         kill -KILL "$pid" 2>/dev/null || true
+      done
+      kill_wait_start=$(date +%s)
+      while :; do
+        kill_survivors=
+        for pid in $tracked; do
+          if review_process_is_live "$pid"; then
+            kill_survivors="$kill_survivors $pid"
+          fi
+        done
+        if [ -z "$kill_survivors" ]; then
+          break
+        fi
+        now=$(date +%s)
+        if [ $((now - kill_wait_start)) -ge "$cleanup_timeout_seconds" ]; then
+          break
+        fi
+        sleep 1
       done
       break
     fi
