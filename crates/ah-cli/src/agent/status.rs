@@ -490,6 +490,10 @@ impl AgentStatusArgs {
                     timestamp, e.kind, prompt, request
                 );
             }
+            SessionEvent::LinkSpans(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!("[{}] LINK_SPANS ({} span(s))", timestamp, e.spans.len());
+            }
         }
     }
 }

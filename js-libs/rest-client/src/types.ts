@@ -1227,7 +1227,70 @@ export type SessionEvent =
   | OrchestrationEvent
   | LlmRequestEvent
   | ContextFilesEvent
-  | SessionAgentQuestionEvent;
+  | SessionAgentQuestionEvent
+  | LinkSpansEvent;
+
+/**
+ * One resolved target of a click-to-open link span (wire shape).
+ *
+ * Produced eagerly by the executor's path resolver and serialized by the Rust
+ * `ah_rest_api_contract::link_map::LinkTarget` type (snake_case fields). See
+ * `specs/Public/Click-To-Open-File.md`.
+ */
+export interface LinkTargetWire {
+  /** Workspace-relative path (POSIX separators). */
+  path: string;
+  /** Whether the target existed at the viewed snapshot. */
+  exists: boolean;
+  /** Whether the target is a directory. */
+  is_dir: boolean;
+  /** Whether the file was modified during this session. */
+  modified_in_session: boolean;
+  /** Optional 1-based line location parsed off a `:line[:col]` suffix. */
+  line?: number | null;
+  /** Optional 1-based column location. */
+  col?: number | null;
+}
+
+/**
+ * One `(span, targets)` entry of the click-to-open source map (wire shape).
+ *
+ * Serialized by `ah_rest_api_contract::link_map::LinkSpan`. `kind` is
+ * `0` (activity char-range) or `1` (terminal grid range).
+ */
+export interface LinkSpanWire {
+  /** `0` = activity char range, `1` = terminal grid range. */
+  kind: number;
+  /** Inclusive start (char offset for activity, column for terminal). */
+  start: number;
+  /** Exclusive end. */
+  end: number;
+  /** Absolute vt100 line index for terminal spans; `null` for activity. */
+  line?: number | null;
+  /** PTY byte offset of the anchored line's first byte (terminal only). */
+  anchor_byte?: number;
+  /** One or more resolved targets (already ranked). */
+  targets: LinkTargetWire[];
+}
+
+/**
+ * Click-to-open source-map event.
+ *
+ * A batch of resolved link spans produced eagerly by the executor's path
+ * resolver and carried as an ordinary session event (`SessionEvent::LinkSpans`
+ * in the Rust contract, `#[serde(tag = "type")]` → `link_spans`). `source` is
+ * `0` for activity-text spans or `1` for terminal-grid spans. Clients hit-test
+ * these spans to linkify content — no client-side path detection.
+ */
+export interface LinkSpansEvent {
+  type: 'link_spans';
+  /** `0` = activity text, `1` = terminal grid. */
+  source: number;
+  /** The resolved link spans (source-map entries). */
+  spans: LinkSpanWire[];
+  /** Unix timestamp. */
+  timestamp: number;
+}
 
 /**
  * Event indicating a session status change.
@@ -1611,6 +1674,12 @@ export const isContextFilesEvent = (e: SessionEvent): e is ContextFilesEvent =>
 export const isAgentQuestionEvent = (e: SessionEvent): e is SessionAgentQuestionEvent =>
   e.type === 'agent_question';
 
+/**
+ * Type guard for LinkSpansEvent — a click-to-open source-map batch produced by
+ * the executor's eager path resolver.
+ */
+export const isLinkSpansEvent = (e: SessionEvent): e is LinkSpansEvent => e.type === 'link_spans';
+
 // =============================================================================
 // Log Types
 // =============================================================================
@@ -1847,6 +1916,50 @@ export interface MarketplaceBrowseResponse {
   registry: string;
   /** The published Extras, sorted by name (matching `q` when provided). */
   extras?: MarketplaceExtraSummary[];
+}
+
+// =============================================================================
+// Per-Extra SKU catalog + entitlement surface (PM1) — `/api/v1/catalog/extras`,
+// `/api/v1/orgs/:org/entitlements/:sku`, `/api/v1/orgs/:org/extras/:sku/checkout`
+// =============================================================================
+// Mirror the Rust `ExtraSku` (`ah-platform-api/src/extra_catalog.rs`) and
+// `EntitlementCheck` (`ah-platform-api/src/entitlements.rs`), both camelCase
+// serde. Consumed by the in-product Marketplace feature-slot (PM2).
+
+/**
+ * A per-Extra SKU catalog entry — the price-book row a PAID Extra entitles
+ * against. `id` is the stable `extra-*` SKU carried in the entitlement check URL
+ * and the checkout body. Served (unauthenticated) by `GET /api/v1/catalog/extras`.
+ */
+export interface ExtraSku {
+  /** The stable price-catalog SKU (e.g. `extra-figma-pro`). */
+  id: string;
+  /** Human-readable Extra name for the catalog UI. */
+  name: string;
+  /** A short description of what the paid Extra provides. */
+  description: string;
+  /** The billing unit for the price (e.g. `seat/month`, `org/month`). */
+  unit: string;
+  /** The recurring price in whole US cents per `unit` (always > 0 for a paid Extra). */
+  priceCents: number;
+  /** Whether a customer can self-serve subscribe to the Extra (vs contact-sales). */
+  selfServe: boolean;
+}
+
+/**
+ * The per-SKU entitlement check response — the payload of
+ * `GET /api/v1/orgs/:org/entitlements/:sku`. Fail-safe: a stale, non-active, or
+ * absent entitlement ⇒ `entitled: false` carrying a `reason`.
+ */
+export interface EntitlementCheck {
+  /** The queried SKU, echoed back. */
+  sku: string;
+  /** Whether the org is entitled to the Extra right now (fail-safe). */
+  entitled: boolean;
+  /** The underlying state (`active`/`revoked`/`expired`/`suspended`/`none`/`unknown`). */
+  state: string;
+  /** A denial reason, present only when `entitled === false`. */
+  reason?: string;
 }
 
 // =============================================================================

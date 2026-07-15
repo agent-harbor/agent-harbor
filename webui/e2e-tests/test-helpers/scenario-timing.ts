@@ -57,6 +57,19 @@ export class ScenarioTimingValidator {
   }
 
   /**
+   * The scenario's expected events (think / tool-use / edits / complete),
+   * derived from the loaded timeline. Public so cross-surface parity tests can
+   * drive a WebUI session from the same scenario file the TUI click-to-open E2E
+   * uses. Requires {@link loadScenario} first.
+   */
+  getExpectedEvents(): Array<{ type: string; expectedDelay: number; data: any }> {
+    if (!this.scenario) {
+      throw new Error('No scenario loaded; call loadScenario() first');
+    }
+    return this.extractExpectedEvents();
+  }
+
+  /**
    * Record an event with timestamp
    */
   recordEvent(type: string, sessionId: string, data: any): void {

@@ -935,6 +935,31 @@ export class ApiClient {
         return `${this.baseUrl}/sessions/${id}/events`;
     }
     /**
+     * Builds the absolute `ws(s)://` URL for the live-terminal WebSocket
+     * (`GET /api/v1/sessions/{id}/terminal`, M8). The WebUI xterm.js panel opens
+     * this socket to stream PTY output and forward keystrokes/resize.
+     *
+     * When `observer` is set the connection is read-only (output only; the server
+     * drops its input). The base URL may be relative (`/api/v1`) in the browser,
+     * so it is resolved against `window.location` and the scheme upgraded to
+     * `ws`/`wss`.
+     */
+    getSessionTerminalWsUrl(id, opts) {
+        const path = `${this.baseUrl}/sessions/${encodeURIComponent(id)}/terminal`;
+        const query = opts?.observer ? '?mode=observer' : '';
+        // Absolute base URL: swap http(s) -> ws(s) directly.
+        if (/^https?:\/\//i.test(this.baseUrl)) {
+            return `${path.replace(/^http/i, 'ws')}${query}`;
+        }
+        // Relative base URL (browser same-origin): resolve against the page origin.
+        if (typeof window !== 'undefined' && window.location) {
+            const origin = window.location.origin.replace(/^http/i, 'ws');
+            const rel = path.startsWith('/') ? path : `/${path}`;
+            return `${origin}${rel}${query}`;
+        }
+        return `${path}${query}`;
+    }
+    /**
      * Subscribes to session events using browser EventSource.
      *
      * This method is only available in browser environments. For Node.js,
@@ -3507,6 +3532,49 @@ export class ApiClient {
             searchParams.set('q', options.q);
         const query = searchParams.toString();
         return this.request(`/marketplace/extras${query ? `?${query}` : ''}`);
+    }
+    // ===========================================================================
+    // Per-Extra SKU catalog + entitlement + checkout (PM1/PM2)
+    // ===========================================================================
+    /**
+     * Lists the paid Extra SKU catalog — the price-book rows a paid Extra entitles
+     * against. Backed by `GET /api/v1/catalog/extras` (unauthenticated static
+     * registry, mirroring `catalog/machine-classes`). Each entry carries its
+     * `id` (`extra-*` SKU), display copy, billing `unit`, `priceCents`, and whether
+     * it is `selfServe`. Consumed by the in-product Marketplace feature-slot (PM2).
+     *
+     * @returns The paid Extra SKU catalog
+     */
+    async listExtraCatalog() {
+        return this.request('/catalog/extras');
+    }
+    /**
+     * Checks an organization's entitlement for a paid Extra SKU. Backed by
+     * `GET /api/v1/orgs/:org/entitlements/:sku` (cookie-session; a non-member is
+     * denied `403`). Fail-safe: a stale, non-active, or absent entitlement yields
+     * `entitled: false` with a `reason`. This is the same endpoint the agent-harbor
+     * client gate (EX9) consumes at Extra launch.
+     *
+     * @param orgId - Organization ID
+     * @param sku - The `extra-*` SKU to check
+     * @returns The entitlement decision
+     */
+    async getEntitlement(orgId, sku) {
+        return this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/entitlements/${encodeURIComponent(sku)}`);
+    }
+    /**
+     * Creates a Stripe Checkout session for purchasing a paid Extra. Backed by
+     * `POST /api/v1/orgs/:org/extras/:sku/checkout` (cookie-session + CSRF;
+     * requires `ManageBilling`). The caller redirects the browser to the returned
+     * URL; on completion the platform reconciles the per-SKU entitlement via the
+     * signed-projection inbox (a client can never self-assign an entitlement).
+     *
+     * @param orgId - Organization ID
+     * @param sku - The self-serve `extra-*` SKU to purchase
+     * @returns Checkout session URL and ID
+     */
+    async createExtraCheckout(orgId, sku) {
+        return this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/extras/${encodeURIComponent(sku)}/checkout`, { method: 'POST' });
     }
     // ===========================================================================
     // Sudo Broker Approvals (M5/M6 — Configurable Sudo Broker)

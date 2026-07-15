@@ -31,6 +31,7 @@
 #![deny(missing_docs)]
 
 pub mod audit;
+pub mod entitlement;
 pub mod floor;
 pub mod manage;
 pub mod market;
@@ -41,6 +42,9 @@ pub mod revocation;
 pub mod schema;
 pub mod store;
 
+pub use entitlement::{
+    EntitlementDecision, EntitlementSource, InMemoryEntitlementSource, enforce_entitlement,
+};
 pub use market::{PublishedArtifact, PublisherDesignation, PublisherIdentity, Registry};
 pub use org::OrgContext;
 pub use provenance::{ExtraProvenance, InstallSource, TrustClass};
@@ -48,6 +52,6 @@ pub use resolver::{EffectiveExtraSet, ExtraRef, resolve};
 pub use revocation::{Revocation, RevocationList};
 pub use schema::{
     Credential, CredentialKind, Extra, ExtraError, ExtraManifest, InjectTarget, McpServer, Plugin,
-    Requires, Skill, VersionIdentity, load_extra,
+    Pricing, Requires, Skill, VersionIdentity, load_extra,
 };
 pub use store::{DirExtraStore, ExtraStore, extras_store_root, extras_store_roots};

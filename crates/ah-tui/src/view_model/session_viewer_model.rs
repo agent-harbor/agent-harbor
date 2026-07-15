@@ -61,6 +61,17 @@ pub static SESSION_VIEWER_MODE: crate::view_model::input::InputMinorMode =
         KeyboardOperation::MoveToPreviousField,
         KeyboardOperation::DismissOverlay,
         KeyboardOperation::DraftNewTask,
+        // Runtime switch to the Agent Activity UI (Session-Viewer-UI-Extensions
+        // M2). Resolved through this minor-mode table so the native viewer can
+        // flip to the Activity view without tearing down the session.
+        KeyboardOperation::ToggleAgentActivityUi,
+        // Status-bar view switcher sub-menu + tool-execution follower pane
+        // (Session-Viewer-UI-Extensions M3), resolved in the native viewer.
+        KeyboardOperation::OpenViewSwitcher,
+        KeyboardOperation::ShowExecutionFollower,
+        // Keyboard parity for click-to-open (Session-Viewer-UI-Extensions M5):
+        // `keys:activate-current-item` opens the current file-path link.
+        KeyboardOperation::ActivateCurrentItem,
     ]);
 
 // Minor mode active while the recorded-changes management modal is open
@@ -185,6 +196,13 @@ pub enum SessionViewerMouseAction {
     ClickLine(usize),
     /// Click on the gutter area
     ClickGutter,
+    /// Footer switch affordance click — flip to the Agent Activity UI
+    /// (Session-Viewer-UI-Extensions M2).
+    SwitchUi,
+    /// Click on a detected file-path link — opens the target(s)
+    /// (Session-Viewer-UI-Extensions M5). Carries the index into the view
+    /// model's terminal [`link_spans`](SessionViewerViewModel::link_spans).
+    OpenFileLink(usize),
 }
 
 /// UI messages for the SessionViewer interface
@@ -434,6 +452,33 @@ pub struct SessionViewerViewModel {
 
     /// Session ID used for indicator deep-links, when known.
     pub session_id: Option<String>,
+
+    /// Whether to render the footer runtime UI-switch affordance
+    /// (Session-Viewer-UI-Extensions M2). Only the switchable session loop
+    /// enables it; standalone renders leave it off so the status bar is
+    /// unchanged.
+    pub show_switch_affordance: bool,
+
+    /// Terminal file-link source map (Session-Viewer-UI-Extensions M5): the
+    /// `SPAN_TERMINAL` [`LinkSpan`]s produced by the executor's eager resolver
+    /// (M4), keyed by absolute vt100 line. Consumed to draw the clickable
+    /// overlay and hit-test clicks via the shared `hit_test_terminal`.
+    pub link_spans: Vec<ah_rest_api_contract::LinkSpan>,
+
+    /// Whether click-to-open is enabled (`session-viewer.click-to-open`). When
+    /// off, no link overlay is drawn and no hit zones are registered.
+    pub click_to_open_enabled: bool,
+
+    /// The terminal content [`Rect`] from the most recent render, used to map a
+    /// mouse cell back to an absolute vt100 line + column.
+    pub last_terminal_area: ratatui::layout::Rect,
+
+    /// The absolute vt100 line index of the first rendered row (effective scroll
+    /// offset) from the most recent render.
+    pub last_scroll_top: usize,
+
+    /// The cell the mouse currently hovers (for hover-underline), if any.
+    pub hover_cell: Option<(u16, u16)>,
 }
 
 impl SessionViewerViewModel {
@@ -496,7 +541,49 @@ impl SessionViewerViewModel {
             changes_modal: None,
             pending_nav: None,
             session_id: None,
+            show_switch_affordance: false,
+            link_spans: Vec::new(),
+            click_to_open_enabled: false,
+            last_terminal_area: ratatui::layout::Rect::default(),
+            last_scroll_top: 0,
+            hover_cell: None,
         }
+    }
+
+    /// Replace the terminal file-link source map (M5). Only `SPAN_TERMINAL`
+    /// spans are retained (activity spans belong to the Agent Activity UI).
+    pub fn set_link_spans(&mut self, spans: Vec<ah_rest_api_contract::LinkSpan>) {
+        self.link_spans = spans
+            .into_iter()
+            .filter(|s| s.kind == ah_rest_api_contract::link_map::SPAN_TERMINAL)
+            .collect();
+    }
+
+    /// The terminal link span under an absolute vt100 line + column, via the
+    /// shared M4 hit-test. `None` when click-to-open is disabled or no link is
+    /// there.
+    pub fn terminal_link_at(&self, line: u32, col: u32) -> Option<&ah_rest_api_contract::LinkSpan> {
+        if !self.click_to_open_enabled {
+            return None;
+        }
+        ah_rest_api_contract::link_map::hit_test_terminal(&self.link_spans, line, col)
+    }
+
+    /// Map a mouse cell `(col, row)` to an absolute vt100 line + column within
+    /// the last-rendered terminal area, or `None` when outside it.
+    pub fn cell_to_terminal_pos(&self, col: u16, row: u16) -> Option<(u32, u32)> {
+        let area = self.last_terminal_area;
+        if area.width == 0
+            || col < area.x
+            || row < area.y
+            || col >= area.x.saturating_add(area.width)
+            || row >= area.y.saturating_add(area.height)
+        {
+            return None;
+        }
+        let abs_line = self.last_scroll_top as u32 + (row - area.y) as u32;
+        let abs_col = (col - area.x) as u32;
+        Some((abs_line, abs_col))
     }
 
     /// Calculate the display area columns (terminal width minus horizontal padding and gutter)

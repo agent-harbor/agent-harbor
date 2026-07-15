@@ -391,6 +391,20 @@ impl AhPane {
 
                 // Set up the write reply callback for terminal queries
                 let master_raw_fd = self.master_fd.as_ref().unwrap().as_raw_fd();
+
+                // Put the master PTY in non-blocking mode so `read_and_process`
+                // honors its documented non-blocking contract (returns
+                // `WouldBlock` → `Ok(0)` instead of blocking the caller's
+                // render/pump loop while the child is alive with no pending
+                // output). Without this the `WouldBlock` branch is unreachable and
+                // a live pump would stall on the first empty read.
+                // SAFETY: `master_raw_fd` is a valid open fd owned by this pane.
+                unsafe {
+                    let flags = libc::fcntl(master_raw_fd, libc::F_GETFL);
+                    if flags >= 0 {
+                        libc::fcntl(master_raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                    }
+                }
                 self.terminal_state.set_write_reply(Arc::new(move |data| {
                     // SAFETY: We're writing to a valid file descriptor
                     unsafe {

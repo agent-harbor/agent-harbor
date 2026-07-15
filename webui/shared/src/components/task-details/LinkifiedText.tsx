@@ -1,0 +1,166 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * LinkifiedText -- renders activity text with click-to-open file links.
+ *
+ * Given a plain-text string and the click-to-open source-map spans that the
+ * executor resolved for it (delivered as `SessionEvent::LinkSpans`), this
+ * component renders the text with the linked ranges as buttons. Clicking a
+ * unique link opens the file (via `onOpenFileLink`); an ambiguous link
+ * (multiple candidate targets) opens a small popover to disambiguate. Text with
+ * no target is rendered inert. The component performs NO path detection of its
+ * own -- it only consumes the server-provided spans (see
+ * `specs/Public/Click-To-Open-File.md`).
+ */
+
+import { For, Show, createSignal, type JSX } from 'solid-js';
+
+import type { LinkSpan, LinkTarget } from '../../lib/hit-test.js';
+import { spanResolution } from '../../lib/hit-test.js';
+import { linkifyActivityText } from '../../lib/linkify.js';
+
+/** Handler invoked when the user opens a resolved file link. */
+export type OpenFileLinkHandler = (target: LinkTarget) => void;
+
+export interface LinkifiedTextProps {
+  /** The raw activity text (the coordinate system the spans index into). */
+  text: string;
+  /** Activity link spans resolved for this text. */
+  spans?: LinkSpan[];
+  /** Invoked with the chosen target when a link is opened. */
+  onOpenFileLink?: OpenFileLinkHandler;
+  /** Optional class applied to the wrapping element. */
+  class?: string;
+}
+
+/** Format a target's `path` with any `:line[:col]` suffix for display. */
+function targetLabel(target: LinkTarget): string {
+  let label = target.path;
+  if (target.line !== undefined && target.line !== null) {
+    label += `:${target.line}`;
+    if (target.col !== undefined && target.col !== null) {
+      label += `:${target.col}`;
+    }
+  }
+  return label;
+}
+
+/**
+ * A single linked run. Unique targets open directly; ambiguous targets open a
+ * candidate popover.
+ */
+function FileLink(props: {
+  span: LinkSpan;
+  text: string;
+  onOpenFileLink?: OpenFileLinkHandler;
+}): JSX.Element {
+  const [showPopover, setShowPopover] = createSignal(false);
+  const isAmbiguous = () => spanResolution(props.span) === 'ambiguous';
+
+  const handleClick = (event: MouseEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const targets = props.span.targets;
+    if (targets.length === 1) {
+      props.onOpenFileLink?.(targets[0]!);
+      return;
+    }
+    // Ambiguous: toggle the disambiguation popover.
+    setShowPopover(open => !open);
+  };
+
+  const chooseTarget = (target: LinkTarget) => {
+    setShowPopover(false);
+    props.onOpenFileLink?.(target);
+  };
+
+  return (
+    <span class="relative inline-block">
+      <button
+        type="button"
+        class={`
+          cursor-pointer break-all rounded-sm px-0.5 font-medium text-brand underline
+          decoration-brand/40 underline-offset-2
+          hover:decoration-brand focus:outline-none focus-visible:ring-1 focus-visible:ring-brand/60
+        `}
+        data-testid="activity-file-link"
+        data-file-path={props.span.targets[0]?.path ?? ''}
+        data-ambiguous={isAmbiguous() ? 'true' : 'false'}
+        aria-haspopup={isAmbiguous() ? 'menu' : undefined}
+        title={
+          isAmbiguous()
+            ? `${props.span.targets.length} candidates - click to choose`
+            : targetLabel(props.span.targets[0]!)
+        }
+        onClick={handleClick}
+      >
+        {props.text}
+      </button>
+      <Show when={isAmbiguous() && showPopover()}>
+        <div
+          class={`
+            absolute left-0 top-full z-20 mt-1 min-w-[16rem] max-w-[24rem] overflow-hidden
+            rounded-md border border-bdr bg-surface-overlay shadow-xl
+          `}
+          role="menu"
+          data-testid="activity-file-link-popover"
+        >
+          <div class="border-b border-bdr px-3 py-1.5 text-xs font-semibold text-muted">
+            Choose a file
+          </div>
+          <For each={props.span.targets}>
+            {target => (
+              <button
+                type="button"
+                role="menuitem"
+                class={`
+                  block w-full truncate px-3 py-1.5 text-left text-xs text-heading
+                  hover:bg-surface-hover focus:bg-surface-hover focus:outline-none
+                `}
+                data-testid="activity-file-link-candidate"
+                data-file-path={target.path}
+                title={targetLabel(target)}
+                onClick={event => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  chooseTarget(target);
+                }}
+              >
+                {targetLabel(target)}
+              </button>
+            )}
+          </For>
+        </div>
+      </Show>
+    </span>
+  );
+}
+
+/**
+ * Renders `text` with the linked ranges from `spans` as clickable file links.
+ * When there are no linkable spans the text renders verbatim.
+ */
+export function LinkifiedText(props: LinkifiedTextProps): JSX.Element {
+  const segments = () => linkifyActivityText(props.text, props.spans ?? []);
+
+  return (
+    <span class={props.class} data-testid="linkified-text">
+      <For each={segments()}>
+        {segment => (
+          <Show when={segment.span} fallback={<span>{segment.text}</span>}>
+            {span => (
+              <FileLink
+                span={span()}
+                text={segment.text}
+                {...(props.onOpenFileLink ? { onOpenFileLink: props.onOpenFileLink } : {})}
+              />
+            )}
+          </Show>
+        )}
+      </For>
+    </span>
+  );
+}
+
+export default LinkifiedText;

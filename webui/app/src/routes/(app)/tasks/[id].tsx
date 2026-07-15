@@ -54,8 +54,15 @@ import { useBreadcrumbs } from '../../../contexts/BreadcrumbContext';
 import { usePlatform } from '../../../contexts/PlatformContext';
 import { apiClient, ApiClientError } from '../../../lib/api.js';
 import type { ModifiedFile } from '../../../components/task-details/file-types';
+import { createFileLinkOpener, type OpenedReadonlyFile } from '../../../lib/file-link-opener';
+import { OpenedFileReadonly } from '../../../components/task-details/OpenedFileReadonly';
 import { ModifiedFiles } from '../../../components/task-details/ModifiedFiles';
 import { ActivityTimeline } from '../../../components/task-details/ActivityTimeline';
+import {
+  TerminalPanel,
+  type TerminalGridSize,
+} from '../../../components/task-details/TerminalPanel';
+import { computeTerminalViewLayout, type CellMetrics } from '../../../lib/terminal-layout';
 import { InstructionsCard } from '../../../components/task-details/InstructionsCard';
 import { FileDiff, type FilePreviewState } from '../../../components/task-details/FileDiff';
 import { TaskDiffSummary } from '../../../components/task-details/TaskDiffSummary';
@@ -415,6 +422,9 @@ export default function TaskDetailsPage() {
   } | null>(null);
   const [timelineBusyMoment, setTimelineBusyMoment] = createSignal<string | null>(null);
   const [filePreviews, setFilePreviews] = createSignal<Record<string, FilePreviewState>>({});
+  // Click-to-open (M6): an unmodified file opened read-only in the sidebar from
+  // an activity-text file link. Modified files open via the diff path instead.
+  const [openedReadonlyFile, setOpenedReadonlyFile] = createSignal<OpenedReadonlyFile | null>(null);
   const [diffError, setDiffError] = createSignal<string | null>(null);
   const [sessionFilesError, setSessionFilesError] = createSignal<string | null>(null);
   // Session-Analytics M4: recorded-changes browser panel (opened by the
@@ -431,6 +441,46 @@ export default function TaskDetailsPage() {
         initialFilesVisible: isFilesVisible(),
       }),
   );
+
+  // M8 — center-panel view switch (Activity ⇄ Terminal), mirroring the TUI
+  // native-TUI ⇄ Activity switch. Switching to Terminal collapses the files
+  // sidebar to widen the center column for the agent's fixed grid; the prior
+  // files-panel visibility is restored on switch-back. We never resize the
+  // shared agent PTY to fit — only the surrounding layout adapts.
+  const [centerView, setCenterView] = createSignal<'activity' | 'terminal'>('activity');
+  const [terminalGrid, setTerminalGrid] = createSignal<TerminalGridSize>({ cols: 80, rows: 24 });
+  let filesVisibleBeforeTerminal = true;
+
+  // Legible monospace cell metrics used to size the center column to the grid.
+  // (Deterministic default; real per-glyph measurement would refine this but is
+  // not needed for the layout policy.)
+  const TERMINAL_CELL_METRICS: CellMetrics = { cellWidthPx: 8, cellHeightPx: 17 };
+
+  const terminalViewLayout = createMemo(() =>
+    computeTerminalViewLayout({
+      grid: terminalGrid(),
+      metrics: TERMINAL_CELL_METRICS,
+      // Conservative available width (both sidebars shown); the real column is
+      // flex and widens further once the files sidebar collapses.
+      availableWidthPx: 640,
+      filesSidebarWidthPx: 384,
+    }),
+  );
+
+  const switchCenterView = (next: 'activity' | 'terminal') => {
+    if (next === centerView()) return;
+    if (next === 'terminal') {
+      filesVisibleBeforeTerminal = isFilesVisible();
+      const layout = terminalViewLayout();
+      if (layout.collapseFiles) {
+        setFilesVisible(false);
+      }
+      setCenterView('terminal');
+    } else {
+      setCenterView('activity');
+      setFilesVisible(filesVisibleBeforeTerminal);
+    }
+  };
 
   // Fetch the task's session DAG so session-scoped actions can target the
   // focused leaf session rather than the logical task id from the route.
@@ -568,6 +618,27 @@ export default function TaskDetailsPage() {
     clientOnlyResourceOptions,
   );
   const task = () => taskData.latest ?? standaloneSessionData.latest;
+
+  // M8 — terminal panel is read-only (observer) for finished/recorded sessions
+  // (replay), interactive for live sessions. Defined here so it can read the
+  // resolved `task`/`focusedSessionId` without a temporal-dead-zone hazard.
+  const terminalReadOnly = createMemo(() => {
+    const status = String(
+      (task() as { status?: unknown } | null | undefined)?.status ?? '',
+    ).toLowerCase();
+    return ['completed', 'failed', 'cancelled', 'canceled', 'stopped'].includes(status);
+  });
+  const terminalWsUrl = createMemo(() => {
+    // Only build the WS URL when the Terminal view is active — avoids opening a
+    // socket for sessions the user never inspects, and keeps the memo inert
+    // (and independent of the rest-client method) until then.
+    if (centerView() !== 'terminal') return '';
+    const sessionId = focusedSessionId();
+    if (!sessionId) return '';
+    const build = apiClient.getSessionTerminalWsUrl?.bind(apiClient);
+    return build ? build(sessionId, { observer: terminalReadOnly() }) : '';
+  });
+
   const focusedSessionStatus = createMemo<SessionStatus | undefined>(() => {
     const sessionId = focusedSessionId();
     if (!sessionId) return undefined;
@@ -1593,7 +1664,9 @@ export default function TaskDetailsPage() {
   );
 
   const handleFileClick = (filePath: string) => {
-    const file = (diffModifiedFiles() ?? []).find(candidate => candidate.path === filePath);
+    const file =
+      (diffModifiedFiles() ?? []).find(candidate => candidate.path === filePath) ??
+      filteredModifiedFiles().find(candidate => candidate.path === filePath);
     if (file) {
       requestSessionFileDiff(file);
     }
@@ -1605,6 +1678,27 @@ export default function TaskDetailsPage() {
       element.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
   };
+
+  /**
+   * Click-to-open handler wired to the activity timeline: a detected file-path
+   * link opens the file in the diff sidebar (modified files) or read-only
+   * (unmodified files). The decision + read-only fetch live in the shared
+   * {@link createFileLinkOpener} helper so the route and its tests exercise the
+   * same logic. No client-side path detection or per-click resolution
+   * round-trip — the target comes from the executor's source map.
+   */
+  const handleOpenFileLink = createFileLinkOpener({
+    getSessionId: () => focusedSessionId(),
+    getSnapshotId: () => timelineSeek()?.snapshotId,
+    isModified: target =>
+      target.modifiedInSession === true ||
+      (diffModifiedFiles() ?? []).some(candidate => candidate.path === target.path) ||
+      filteredModifiedFiles().some(candidate => candidate.path === target.path),
+    openDiff: path => handleFileClick(path),
+    setReadonly: setOpenedReadonlyFile,
+    describeError: describeApiError,
+    api: apiClient,
+  });
 
   const handleNavigateToFile = (direction: 'prev' | 'next', currentIndex: number) => {
     const files = filteredModifiedFiles();
@@ -1999,15 +2093,78 @@ export default function TaskDetailsPage() {
                   focusedSessionStatus() !== undefined
                 }
               >
-                <ActivityTimeline
-                  sessionId={focusedSessionId()!}
-                  sessionStatus={focusedSessionStatus()!}
-                  initialEvents={initialActivityEvents}
-                  class="min-h-0 flex-1"
-                  onHeroStop={handleStopFocusedSession}
-                  onSessionTerminal={() => setStreamTerminalSessionId(focusedSessionId() ?? null)}
-                  onBranch={handleTimelineBranch}
-                />
+                {/* M8 — Activity ⇄ Terminal center-panel switch. */}
+                <div
+                  class="flex items-center gap-1 border-b border-bdr bg-surface-card px-2 py-1"
+                  role="tablist"
+                  aria-label="Center panel view"
+                  data-testid="center-view-tabs"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={centerView() === 'activity'}
+                    data-testid="center-view-tab-activity"
+                    onClick={() => switchCenterView('activity')}
+                    class={`rounded px-2 py-1 text-xs font-medium transition-colors ${
+                      centerView() === 'activity'
+                        ? 'bg-brand/15 text-brand'
+                        : 'text-secondary hover:text-primary'
+                    }`}
+                  >
+                    Activity
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={centerView() === 'terminal'}
+                    data-testid="center-view-tab-terminal"
+                    onClick={() => switchCenterView('terminal')}
+                    class={`rounded px-2 py-1 text-xs font-medium transition-colors ${
+                      centerView() === 'terminal'
+                        ? 'bg-brand/15 text-brand'
+                        : 'text-secondary hover:text-primary'
+                    }`}
+                  >
+                    Terminal
+                  </button>
+                </div>
+                <Show
+                  when={centerView() === 'terminal'}
+                  fallback={
+                    <ActivityTimeline
+                      sessionId={focusedSessionId()!}
+                      sessionStatus={focusedSessionStatus()!}
+                      initialEvents={initialActivityEvents}
+                      class="min-h-0 flex-1"
+                      onHeroStop={handleStopFocusedSession}
+                      onSessionTerminal={() => setStreamTerminalSessionId(focusedSessionId() ?? null)}
+                      onBranch={handleTimelineBranch}
+                      onOpenFileLink={handleOpenFileLink}
+                    />
+                  }
+                >
+                  <div
+                    class="min-h-0 flex-1 overflow-auto"
+                    data-testid="center-view-terminal"
+                    data-terminal-grid-cols={terminalGrid().cols}
+                    data-terminal-grid-rows={terminalGrid().rows}
+                    data-terminal-scroll={terminalViewLayout().scroll ? 'true' : 'false'}
+                    data-terminal-letterbox={terminalViewLayout().letterbox ? 'true' : 'false'}
+                    style={{
+                      'min-width': `${terminalViewLayout().desiredCenterWidthPx}px`,
+                    }}
+                  >
+                    <TerminalPanel
+                      sessionId={focusedSessionId()!}
+                      wsUrl={terminalWsUrl()}
+                      readOnly={terminalReadOnly()}
+                      initialCols={terminalGrid().cols}
+                      initialRows={terminalGrid().rows}
+                      onGrid={grid => setTerminalGrid(grid)}
+                    />
+                  </div>
+                </Show>
               </Show>
               <Show when={sudoApprovals.hasPending()}>
                 <div class="border-t border-bdr px-3 py-2" data-testid="sudo-approval-host">
@@ -2045,6 +2202,14 @@ export default function TaskDetailsPage() {
                 grouped={contextFilesGrouped()}
                 totalCount={contextFilesTotalCount()}
               />
+              <Show when={openedReadonlyFile()}>
+                {opened => (
+                  <OpenedFileReadonly
+                    opened={opened()}
+                    onClose={() => setOpenedReadonlyFile(null)}
+                  />
+                )}
+              </Show>
               <Show when={displayedDiffSummary()}>
                 {summary => <TaskDiffSummary data={summary()} />}
               </Show>

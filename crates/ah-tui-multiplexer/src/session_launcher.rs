@@ -13,7 +13,7 @@
 use ah_core::agent_executor::AgentExecutor;
 use ah_core::task_manager::{PreparedSession, TaskLaunchParams, TaskLaunchResult, TaskManager};
 use ah_domain_types::{AgentChoice, SplitMode};
-use ah_mux_core::{CommandOptions, Multiplexer, SplitDirection, WindowId, WindowOptions};
+use ah_mux_core::{CommandOptions, Multiplexer, WindowId, WindowOptions};
 use std::sync::{Arc, Mutex};
 
 use crate::{AwMultiplexer, LayoutConfig, PaneRole};
@@ -295,11 +295,12 @@ where
             );
         }
 
-        let split_direction = match *params.split_mode() {
-            SplitMode::Horizontal => SplitDirection::Horizontal,
-            SplitMode::Vertical => SplitDirection::Vertical,
-            SplitMode::Auto | SplitMode::None => SplitDirection::Auto,
-        };
+        // Reuse the single shared SplitMode → placement algorithm (also used by
+        // the in-viewer view-composition layer, M3) so there is no parallel
+        // scheme. `None` opens a fresh window and has no split direction of its
+        // own, so it falls back to `Auto` here.
+        let split_direction =
+            crate::view_placement::split_direction_for_split_mode(*params.split_mode());
 
         let mut window_id: Option<String> = None;
         let mut split_source: Option<String> = None;

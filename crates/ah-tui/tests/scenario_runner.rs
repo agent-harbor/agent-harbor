@@ -34,17 +34,28 @@
 //! ```
 
 use ah_core::SessionEvent;
+use ah_recorder::TerminalState;
 use ah_test_scenarios::{Scenario, ScenarioError, Step, VmAssertion};
 use ah_tui::clock::ManualClock;
+use ah_tui::golden::{DualView, GoldenManager};
 use ah_tui::settings::Settings;
+use ah_tui::switchable::{ActiveUi, SwitchableSession, TerminalModeSwitch};
+use ah_tui::terminal::TerminalConfig;
 use ah_tui::theme::Theme;
 use ah_tui::view_model::agent_session_model::{AgentSessionViewModel, FocusArea};
+use ah_tui::view_model::autocomplete::AutocompleteDependencies;
+use ah_tui::view_model::session_viewer_model::{
+    GutterConfig, SessionViewerMode, SessionViewerViewModel,
+};
 use ah_tui::view_model::task_execution::AgentActivityRow;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -879,6 +890,313 @@ pub fn command_end_event(
         signal,
         ts: chrono::Utc::now(),
     }
+}
+
+// ===========================================================================
+// M7: Dual-UI golden snapshot parity capture — from a REAL recorder-produced
+// third-party-agent recording (`.ahr` fixture)
+// ===========================================================================
+//
+// `DualScenarioRunner` replays a committed `.ahr` recording that a real
+// third-party agent (codex / claude) produced under `ah agent record`. The
+// recording carries BOTH the agent's actual native-TUI PTY bytes (`RecData`
+// records) AND the structured session events emitted during the SAME session
+// (`RecAgentEvent` records). The runner drives BOTH UIs from that one recording
+// and captures two goldens per labeled moment:
+//
+//   __goldens__/<scenario>/<step>.native.golden     ← native vt100 SessionViewer
+//   __goldens__/<scenario>/<step>.activity.golden    ← Agent Activity timeline
+//
+// The shared state is the M2 [`SwitchableSession`], which co-owns both view
+// models (the native `SessionViewerViewModel` over a vt100 `TerminalState`, and
+// the structured `AgentSessionViewModel`). Replaying the recording in file order
+// feeds each `RecData` record into the native `TerminalState` (→ the agent's
+// ACTUAL recorded native TUI) and hydrates each `RecAgentEvent` into the Activity
+// model via the production catch-up path (contract → core
+// [`ah_core::session_event_from_contract`]). Because both views advance over the
+// identical recording prefix and neither is touched between a moment's two
+// renders, the paired goldens reflect the same moment in time — reviewable for
+// parity (does the richer Activity UI omit anything the real native TUI shows?).
+// The native bytes are NOT synthesized: they come straight from the frozen
+// recorder capture, so the goldens are deterministic.
+
+/// A no-op [`TerminalModeSwitch`] used to flip the rendered view between the two
+/// primary UIs during a dual capture without touching a real terminal. The
+/// capture only reads the two view models' renders; no alternate-screen/mouse
+/// reconfiguration is meaningful against a `TestBackend`.
+struct NoopModeSwitch;
+
+impl TerminalModeSwitch for NoopModeSwitch {
+    fn set_alternate_screen(&mut self, _on: bool) -> io::Result<()> {
+        Ok(())
+    }
+    fn set_mouse_capture(&mut self, _on: bool) -> io::Result<()> {
+        Ok(())
+    }
+    fn set_bracketed_paste(&mut self, _on: bool) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The two goldens captured for one snapshot moment.
+#[derive(Debug, Clone)]
+pub struct DualSnapshot {
+    /// The native vt100 SessionViewer render (framed ASCII).
+    pub native: String,
+    /// The Agent Activity timeline render (framed ASCII).
+    pub activity: String,
+}
+
+/// The absolute directory holding the committed real-agent `.ahr` recording
+/// fixtures the dual-UI parity goldens replay.
+pub fn dual_ui_fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dual_ui")
+}
+
+/// Replays a committed real-agent `.ahr` recording, driving BOTH the native
+/// vt100 SessionViewer (from the recording's `RecData` PTY bytes) and the Agent
+/// Activity timeline (from the SAME recording's `RecAgentEvent`s) so paired
+/// native/activity goldens can be captured at labeled moments.
+pub struct DualScenarioRunner {
+    scenario_name: String,
+    session: SwitchableSession,
+    width: u16,
+    height: u16,
+    goldens: GoldenManager,
+    /// The recording's events in file order (`RecData`, `RecAgentEvent`, …).
+    events: Vec<ah_recorder::AhrEvent>,
+    /// Index of the next event to apply.
+    cursor: usize,
+    /// Total number of `RecAgentEvent`s in the recording.
+    total_agent_events: usize,
+}
+
+impl DualScenarioRunner {
+    /// Build a dual-capture runner that replays a committed real-agent `.ahr`
+    /// recording fixture. The native view uses `LiveRecording` mode (task-entry
+    /// hidden) so the golden is the raw recorded terminal screen; a
+    /// [`ManualClock`] pins the Activity model's elapsed-time rendering so both
+    /// goldens are deterministic. No synthetic bytes are fed — the native side is
+    /// exactly the frozen recorder capture.
+    pub fn from_fixture(
+        scenario_name: impl Into<String>,
+        fixture_path: &std::path::Path,
+        width: u16,
+        height: u16,
+    ) -> Self {
+        let scenario_name = scenario_name.into();
+
+        let native = build_native_view_model(&scenario_name, width, height);
+
+        let mut activity = AgentSessionViewModel::new(
+            scenario_name.clone(),
+            Vec::new(),
+            height.saturating_sub(1) as usize,
+            Settings {
+                active_sessions_activity_rows: Some(1000),
+                ..Settings::default()
+            },
+            None,
+            Theme::default(),
+        );
+        // Deterministic clock BEFORE any event injection, mirroring ScenarioRunner.
+        activity.set_clock(Arc::new(ManualClock::new()));
+
+        let session = SwitchableSession::new(
+            ActiveUi::Native,
+            native,
+            activity,
+            dual_native_config(),
+            dual_activity_config(),
+            Settings::default(),
+            Theme::default(),
+        );
+
+        let mut reader = ah_recorder::AhrReader::new(fixture_path)
+            .unwrap_or_else(|e| panic!("open .ahr fixture {}: {e}", fixture_path.display()));
+        let events = reader
+            .read_all_events()
+            .unwrap_or_else(|e| panic!("read .ahr fixture {}: {e}", fixture_path.display()));
+        let total_agent_events = events
+            .iter()
+            .filter(|e| matches!(e, ah_recorder::AhrEvent::AgentEvent { .. }))
+            .count();
+
+        Self {
+            scenario_name,
+            session,
+            width,
+            height,
+            goldens: GoldenManager::new(std::env::var("UPDATE_GOLDENS").is_ok()),
+            events,
+            cursor: 0,
+            total_agent_events,
+        }
+    }
+
+    /// Total number of structured `RecAgentEvent`s the recording carries.
+    pub fn total_agent_events(&self) -> usize {
+        self.total_agent_events
+    }
+
+    /// Total number of `RecData` (real PTY) records the recording carries.
+    pub fn total_data_records(&self) -> usize {
+        self.events
+            .iter()
+            .filter(|e| matches!(e, ah_recorder::AhrEvent::Data { .. }))
+            .count()
+    }
+
+    /// Total number of records in the recording (all `AhrEvent`s in file order).
+    pub fn total_events(&self) -> usize {
+        self.events.len()
+    }
+
+    /// Advance the recording in file order up to (but not including) event index
+    /// `target_index` (clamped to the recording length). Every `RecData` record
+    /// is replayed into the native `TerminalState`; every `RecAgentEvent` is
+    /// folded into the Activity model. Because both views advance over the SAME
+    /// prefix of the one recording, the native and activity captures always
+    /// reflect the identical moment in time. The `RecAgentEvent` payload is the
+    /// durable contract [`SessionEvent`], lowered to its core form via the
+    /// production catch-up conversion ([`ah_core::session_event_from_contract`]).
+    fn advance_to_event_index(&mut self, target_index: usize) {
+        let target = target_index.min(self.events.len());
+        while self.cursor < target {
+            match &self.events[self.cursor] {
+                ah_recorder::AhrEvent::Data { data, .. } => self.session.feed_pty_bytes(data),
+                ah_recorder::AhrEvent::AgentEvent { payload, .. } => {
+                    if let Ok(contract) =
+                        serde_json::from_slice::<ah_rest_api_contract::SessionEvent>(payload)
+                    {
+                        let core = ah_core::session_event_from_contract(contract);
+                        self.session.feed_session_event(&core);
+                    }
+                }
+                ah_recorder::AhrEvent::Resize { .. } | ah_recorder::AhrEvent::Snapshot(_) => {}
+            }
+            self.cursor += 1;
+        }
+    }
+
+    /// Advance the recording to the prefix ending at event index
+    /// `up_to_event_index`, then capture BOTH the native and activity renders
+    /// from the shared session at that single moment.
+    pub fn snapshot(&mut self, step: &str, up_to_event_index: usize) -> DualSnapshot {
+        self.advance_to_event_index(up_to_event_index);
+        self.capture(step)
+    }
+
+    /// Advance to the end of the recording and capture both views.
+    pub fn snapshot_final(&mut self, step: &str) -> DualSnapshot {
+        self.advance_to_event_index(self.events.len());
+        self.capture(step)
+    }
+
+    /// Render BOTH views from the current shared state and write/compare the
+    /// paired `<step>.native.golden` / `<step>.activity.golden` files. Both
+    /// renders read the SAME `SwitchableSession` with no advance in between, so
+    /// they are guaranteed to be of the identical moment.
+    fn capture(&mut self, step: &str) -> DualSnapshot {
+        let mut sw = NoopModeSwitch;
+        let prev = self.session.active();
+
+        // Render the native vt100 SessionViewer view.
+        self.session.set_active(ActiveUi::Native, &mut sw).expect("set native active");
+        let mut nterm = Terminal::new(TestBackend::new(self.width, self.height)).unwrap();
+        self.session.render(&mut nterm).expect("render native");
+        let native = buffer_to_framed_ascii(nterm.backend().buffer());
+
+        // Render the Agent Activity view from the SAME session state.
+        self.session
+            .set_active(ActiveUi::Activity, &mut sw)
+            .expect("set activity active");
+        let mut aterm = Terminal::new(TestBackend::new(self.width, self.height)).unwrap();
+        self.session.render(&mut aterm).expect("render activity");
+        let activity = buffer_to_framed_ascii(aterm.backend().buffer());
+
+        // Restore the originally-active view so capture is side-effect free.
+        self.session.set_active(prev, &mut sw).expect("restore active");
+
+        self.goldens
+            .compare_dual_golden(&self.scenario_name, step, DualView::Native, &native)
+            .unwrap_or_else(|e| panic!("native golden mismatch: {e}"));
+        self.goldens
+            .compare_dual_golden(&self.scenario_name, step, DualView::Activity, &activity)
+            .unwrap_or_else(|e| panic!("activity golden mismatch: {e}"));
+
+        DualSnapshot { native, activity }
+    }
+
+    /// The absolute path of a captured golden (for existence assertions).
+    pub fn golden_path(&self, step: &str, view: DualView) -> PathBuf {
+        self.goldens.base_dir_for_tests().join(&self.scenario_name).join(format!(
+            "{}.{}.golden",
+            step,
+            view.suffix()
+        ))
+    }
+}
+
+/// Terminal-mode config for the native half of the dual capture (mirrors the
+/// production native viewer: alternate screen + mouse + bracketed paste).
+fn dual_native_config() -> TerminalConfig {
+    TerminalConfig {
+        alternate_screen: true,
+        mouse_capture: true,
+        bracketed_paste: true,
+        ..TerminalConfig::minimal()
+    }
+}
+
+/// Terminal-mode config for the Activity half (no alternate screen, matching the
+/// activity playback that keeps native scrollback).
+fn dual_activity_config() -> TerminalConfig {
+    TerminalConfig {
+        alternate_screen: false,
+        mouse_capture: false,
+        bracketed_paste: true,
+        ..TerminalConfig::minimal()
+    }
+}
+
+/// Build a native `SessionViewerViewModel` backed by a fresh vt100
+/// `TerminalState` for the dual capture. Uses `LiveRecording` mode so the
+/// task-entry draft card is hidden and the golden is the raw terminal transcript.
+fn build_native_view_model(name: &str, width: u16, height: u16) -> SessionViewerViewModel {
+    use ah_core::WorkspaceFilesEnumerator;
+    use ah_workflows::{WorkflowConfig, WorkflowProcessor, WorkspaceWorkflowsEnumerator};
+
+    let workspace_files: Arc<dyn WorkspaceFilesEnumerator> =
+        Arc::new(ah_repo::VcsRepo::new(std::path::PathBuf::from(".")).unwrap());
+    let workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator> =
+        Arc::new(WorkflowProcessor::new(WorkflowConfig::default()));
+    let workspace_terms: Arc<dyn ah_core::WorkspaceTermsEnumerator> = Arc::new(
+        ah_core::DefaultWorkspaceTermsEnumerator::new(Arc::clone(&workspace_files)),
+    );
+    let autocomplete_deps = Arc::new(AutocompleteDependencies {
+        workspace_files,
+        workspace_workflows,
+        workspace_terms,
+        settings: Settings::default(),
+    });
+    let task_entry = SessionViewerViewModel::build_task_entry_view_model(
+        &autocomplete_deps,
+        name,
+        None,
+        &Theme::default(),
+    );
+    let terminal_state = TerminalState::new_with_scrollback(height, width, 100_000);
+    SessionViewerViewModel::new(
+        task_entry,
+        Rc::new(RefCell::new(terminal_state)),
+        GutterConfig::default(),
+        width,
+        height,
+        autocomplete_deps,
+        SessionViewerMode::LiveRecording,
+        Theme::default(),
+    )
 }
 
 #[cfg(test)]

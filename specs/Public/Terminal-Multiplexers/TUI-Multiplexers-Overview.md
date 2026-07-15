@@ -81,6 +81,31 @@ pub trait Multiplexer {
 }
 ```
 
+**The session viewer composes from `ah-mux-ah` building blocks, not via this
+trait.** The low-level `Multiplexer` trait above is the AH-agnostic API for
+_driving_ an external multiplexer (or launching `ah-mux-ah` as a whole). The Agent
+Harbor session viewer is different: it is a self-contained Ratatui surface that
+**reuses `ah-mux-ah`'s building blocks directly** — the state-carrying types
+(`AhPane`, `TerminalState`), the split/layout tree (`SplitDirection`,
+`FocusDirection`, the layout nodes), and the render helpers (`render_terminal_state`,
+`render_pane_with_border`, `render_tab_bar`) — to lay out its own panes, splits, and
+overlays inside its own frame. It does not go through the `&self` trait methods (on
+`AhMultiplexer` several of those intentionally return `NotAvailable` and direct
+callers to the concrete building blocks).
+
+**Layered rendering is internal to the session viewer.** Using those building
+blocks, the viewer composes each frame in ordered passes — pane content, then chrome
+(status bar/footer), then an **overlay pass** that draws popups, the status-bar
+view-switcher menu expanding upward, and tooltips **on top of** the pane content
+(correct z-order/clipping). This holds whether the viewer runs directly in a terminal
+or as a **single sub-window (pane) of an outer multiplexer** — it splits and overlays
+inside its own pane either way, so it never composites over an outer multiplexer and
+needs no fallback. The overlay/popup is therefore a new **`ah-mux-ah` building block**
+(a floating-overlay pane type + render helper), not a new method on the low-level
+trait. An outer multiplexer is used only as a destination for **new top-level
+panes/windows** (see the AH adapter and `editor.placement` in
+[Click-To-Open-File.md](../Click-To-Open-File.md)).
+
 Design choices and rationale
 
 - AH‑agnostic surface: No task IDs, pane roles, or AH layouts leak into the trait. Callers work with generic windows/panes, titles, and commands.

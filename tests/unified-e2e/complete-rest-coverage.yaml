@@ -246,6 +246,15 @@ endpoints:
     scenarios: [complete-rest-m12-time-travel-and-branch]
   - endpoint: GET /api/v1/sessions/{id}/pty
     scenarios: [complete-rest-m1-task-details-prompt-and-stop]
+  - endpoint: GET /api/v1/sessions/{id}/terminal
+    scenarios:
+      [
+        test_webui_terminal_ws_streams_backlog_then_live,
+        test_webui_terminal_ws_forwards_input_and_resize,
+        test_webui_terminal_readonly_observer_cannot_inject,
+      ]
+  - endpoint: POST /api/v1/sessions/{id}/resolve-path
+    scenarios: [e2e_resolve_path_fallback_endpoint_returns_expected_outcomes]
   - endpoint: GET /api/v1/sessions/{id}/info
     scenarios: [complete-rest-m3-single-host-fleet-pin]
   - endpoint: GET /api/v1/sessions/{id}/conversation

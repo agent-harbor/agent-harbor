@@ -163,6 +163,40 @@ pub fn resolve_launch_extras(
     Ok(resolved)
 }
 
+/// **EX9 — the paid-Extra entitlement gate.** Refuse, fail-closed, any resolved
+/// Extra that declares a `[pricing]` `sku` the requesting org is not entitled to.
+///
+/// This is the load-bearing enforcement point for paid Extras: like the EX7
+/// revocation refusal, it runs at LAUNCH (the single production chokepoint
+/// [`crate::agent::start::AgentStartArgs::resolve_effective_extras`], shared by
+/// the local-executor materialization and the remote-executor delivery) and
+/// **before** any materialization, credential injection, or remote bundling —
+/// so an UNENTITLED paid Extra never reaches the sandbox and no secret is
+/// touched on its behalf.
+///
+/// - A **free** Extra (no `[pricing]` sku) is never checked and always passes.
+/// - A **paid** Extra consults the injectable [`EntitlementSource`]:
+///   [`Entitled`](ah_extras::EntitlementDecision::Entitled) proceeds;
+///   `NotEntitled` / `Unknown` / a transport error / a missing `org` all REFUSE
+///   (see [`ah_extras::enforce_entitlement`]).
+///
+/// The `source` is injected by the caller (production selects
+/// [`crate::agent::extras_entitlement::PlatformEntitlementSource`]; tests inject
+/// [`ah_extras::InMemoryEntitlementSource`]), so there is no test-only branch in
+/// the production path.
+pub fn gate_paid_extras(
+    resolved: &[ResolvedExtra],
+    source: &dyn ah_extras::EntitlementSource,
+    org: Option<&str>,
+) -> Result<()> {
+    for item in resolved {
+        if let Some(sku) = item.extra.paid_sku() {
+            ah_extras::enforce_entitlement(source, org, item.extra.name(), sku)?;
+        }
+    }
+    Ok(())
+}
+
 /// The launch-time materialization result: the translation outcome and the
 /// files written, so the caller can hold a teardown guard for the session.
 #[derive(Debug)]
@@ -374,18 +408,38 @@ pub enum TrustTier {
     ThirdParty,
 }
 
-/// The coarse sandbox posture derived from an effective Extra set's trust tier.
+/// The sandbox egress posture derived from an effective Extra set's trust tier.
 ///
-/// **Honest coarse limitation.** The local sandbox exposes only a single
-/// `allow_network` on/off boolean (`SandboxConfig`), NOT a per-host egress
-/// allowlist. So a third-party posture clamps network egress *entirely* off; the
-/// fine-grained "allow only the declared MCP egress hosts" enforcement from
-/// Inbound-Agent-Policies requires the (unimplemented) Sandbox-Profiles egress
-/// machinery and is tracked as an Outstanding Task — it is NOT faked here.
+/// **EX8 — per-host egress allowlist (Linux).** A third-party Extra that
+/// declares `http`/`sse` MCP servers no longer forces network *entirely* off:
+/// its declared egress hosts are collected into [`egress_hosts`](Self::egress_hosts)
+/// and, on Linux, enforced as a deny-by-default per-host allowlist inside the
+/// session's network namespace (an nftables `output` chain; see EX8 in
+/// `specs/Public/Extras.milestones.org`). Only the declared MCP hosts are
+/// reachable; all other egress is blocked.
+///
+/// **Fail-safe fallback.** A third-party set with **no** declared `http`/`sse`
+/// egress host has nothing to allow, so the posture keeps the coarse EX7 clamp
+/// ([`clamp_network`](Self::clamp_network) = `true`, network entirely off) —
+/// deny-by-default, never open. A first-party set applies nothing.
+///
+/// **Honest limitation.** The enforcement is **IP-based**: declared hostnames
+/// are resolved to IPs at launch, so CDN IP rotation after resolution is not
+/// tracked. The robust follow-up is the Sandbox-Profiles brokered SNI proxy.
+/// **macOS** has no per-host egress primitive (SBPL `network-outbound` is
+/// IP-literal, no SNI), so the macOS launch path keeps the coarse clamp for any
+/// restricted posture rather than faking per-host enforcement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtrasSandboxPosture {
-    /// Whether to clamp `allow_network` to `false` for the session.
+    /// Whether to clamp `allow_network` to `false` for the session (coarse:
+    /// network entirely off). Set for a third-party set with no per-host
+    /// allowlist to enforce.
     pub clamp_network: bool,
+    /// The third-party Extra's declared `http`/`sse` MCP egress hosts (EX8).
+    /// When non-empty, the session keeps network on (`clamp_network = false`)
+    /// but restricts egress to exactly these hosts. Empty for a first-party set
+    /// or a third-party set with no reachable MCP host.
+    pub egress_hosts: Vec<String>,
     /// Human-readable notes explaining the posture (for logs/audit).
     pub notes: Vec<String>,
 }
@@ -395,19 +449,38 @@ impl ExtrasSandboxPosture {
     pub fn unrestricted() -> Self {
         Self {
             clamp_network: false,
+            egress_hosts: Vec::new(),
             notes: Vec::new(),
         }
     }
 
-    /// The posture for `tier`. A third-party tier clamps network off (coarse).
-    pub fn for_tier(tier: TrustTier) -> Self {
+    /// The posture for `tier`, given the third-party set's declared `http`/`sse`
+    /// MCP `egress_hosts` (empty for a first-party tier or a third-party set with
+    /// no reachable MCP host).
+    ///
+    /// - First-party ⇒ unrestricted.
+    /// - Third-party **with** declared hosts ⇒ per-host allowlist: network stays
+    ///   on but egress is restricted to `egress_hosts` (EX8).
+    /// - Third-party **without** declared hosts ⇒ coarse clamp (network off),
+    ///   preserving the EX7 deny-by-default posture.
+    pub fn for_tier(tier: TrustTier, egress_hosts: Vec<String>) -> Self {
         match tier {
             TrustTier::FirstParty => Self::unrestricted(),
+            TrustTier::ThirdParty if !egress_hosts.is_empty() => Self {
+                clamp_network: false,
+                notes: vec![format!(
+                    "third-party Extra(s) present with declared MCP egress host(s) {egress_hosts:?}: \
+                     restricting session egress to those hosts only (EX8 per-host allowlist; \
+                     all other egress blocked)"
+                )],
+                egress_hosts,
+            },
             TrustTier::ThirdParty => Self {
                 clamp_network: true,
+                egress_hosts: Vec::new(),
                 notes: vec![
-                    "third-party Extra(s) present: clamping allow_network=false for the session \
-                     (coarse posture — per-host egress allowlist deferred to Sandbox-Profiles)"
+                    "third-party Extra(s) present with no declared http/sse MCP egress host: \
+                     clamping allow_network=false for the session (deny-by-default)"
                         .to_string(),
                 ],
             },
@@ -415,9 +488,20 @@ impl ExtrasSandboxPosture {
     }
 
     /// The effective `allow_network` for the session: the requested value ANDed
-    /// with "not clamped". A clamp can only ever *narrow* network access.
+    /// with "not clamped". A clamp can only ever *narrow* network access. When a
+    /// per-host allowlist is present (`egress_hosts` non-empty) the network is
+    /// kept on so the allowlist can restrict — rather than deny — egress.
     pub fn effective_allow_network(&self, requested: bool) -> bool {
         requested && !self.clamp_network
+    }
+
+    /// The effective `allow_network` for a platform WITHOUT a per-host egress
+    /// primitive (macOS): any restricted posture (a clamp or a non-empty
+    /// per-host allowlist that cannot be enforced) collapses to network-off.
+    /// This keeps macOS honest rather than granting a third-party Extra full
+    /// network when only a subset of hosts was meant to be reachable.
+    pub fn coarse_effective_allow_network(&self, requested: bool) -> bool {
+        requested && !self.clamp_network && self.egress_hosts.is_empty()
     }
 
     /// Apply the posture to a [`SandboxConfig`] in place: a clamp forces
@@ -430,6 +514,55 @@ impl ExtrasSandboxPosture {
             false
         }
     }
+}
+
+/// Collect the `http`/`sse` MCP egress hostnames declared by the resolved Extra
+/// set (EX8). Only these host transports make outbound network connections the
+/// agent runtime performs itself; `stdio`/`local` MCP servers are local
+/// subprocesses and contribute no egress host. Duplicates are removed while
+/// preserving first-seen order.
+pub fn declared_egress_hosts(resolved: &[ResolvedExtra]) -> Vec<String> {
+    use ah_domain_types::McpTransportType;
+
+    let mut hosts: Vec<String> = Vec::new();
+    for item in resolved {
+        for server in &item.extra.manifest.mcp_servers {
+            if !matches!(
+                server.transport_type,
+                McpTransportType::Http | McpTransportType::Sse
+            ) {
+                continue;
+            }
+            let Some(url) = server.url.as_deref() else {
+                continue;
+            };
+            if let Some(host) = egress_host_from_url(url) {
+                if !hosts.contains(&host) {
+                    hosts.push(host);
+                }
+            }
+        }
+    }
+    hosts
+}
+
+/// Extract the bare host (no scheme, port, or path) from an MCP server `url`.
+/// Returns `None` for a URL without an authority component.
+fn egress_host_from_url(url: &str) -> Option<String> {
+    // Strip scheme.
+    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    // Authority ends at the first '/', '?', or '#'.
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or(after_scheme);
+    // Drop any userinfo.
+    let host_port = authority.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(authority);
+    // Drop the port. Handle bracketed IPv6 literals ([::1]:443).
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        // IPv6 literal: keep up to the closing bracket.
+        rest.split_once(']').map(|(h, _)| h).unwrap_or(rest).to_string()
+    } else {
+        host_port.split(':').next().unwrap_or(host_port).to_string()
+    };
+    if host.is_empty() { None } else { Some(host) }
 }
 
 /// Determine the effective trust tier for a launch from the per-scope
@@ -1372,6 +1505,145 @@ mod tests {
         );
     }
 
+    /// A PAID credential-bearing manifest that declares a `[pricing]` sku, so its
+    /// launch would (if entitled) inject a secret — used to prove the entitlement
+    /// gate refuses BEFORE any materialization/injection.
+    fn paid_credential_manifest(name: &str, env: &str, sku: &str) -> String {
+        format!(
+            "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"paid privileged\"\n\n\
+             [pricing]\nsku = \"{sku}\"\n\n\
+             [[mcp_servers]]\nname = \"{name}-mcp\"\ntype = \"http\"\nurl = \"https://example.test/mcp\"\n\n\
+             [[credentials]]\nname = \"{name}-pat\"\nkind = \"bearer_token\"\ninject_as = {{ env = \"{env}\" }}\n"
+        )
+    }
+
+    /// EX9 — a paid Extra (declares a `[pricing]` sku) is REFUSED fail-closed
+    /// when the injected `EntitlementSource` is not entitled (or Unknown / no
+    /// org), and — crucially, mirroring the EX4 no-partial-injection guarantee —
+    /// NOTHING is materialized when the gate refuses (the production launch order
+    /// runs the gate before `materialize_and_apply`). An ENTITLED paid Extra
+    /// proceeds and materializes; a FREE Extra is unaffected regardless of source.
+    #[test]
+    fn verify_paid_extra_refused_without_entitlement() {
+        use ah_extras::InMemoryEntitlementSource;
+
+        const VERSION: &str = "Claude Code 2.1.137";
+        const SKU: &str = "extra-figma-pro";
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut store = TempStore::new(temp.path().join("extras"));
+        std::fs::create_dir_all(temp.path().join("extras")).unwrap();
+        // A PAID, credential-bearing Extra plus a FREE skills-only Extra.
+        store.add(
+            "figma-pro",
+            &paid_credential_manifest("figma-pro", "FIGMA_API_KEY", SKU),
+        );
+        store.add("free-notes", &skills_only_manifest("free-notes"));
+
+        let per_scope = vec![(Scope::User, v(&["figma-pro", "free-notes"]))];
+        let resolved =
+            resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
+        assert_eq!(resolved.len(), 2, "paid + free both resolve");
+        assert_eq!(
+            resolved.iter().find(|r| r.reference == "figma-pro").unwrap().extra.paid_sku(),
+            Some(SKU),
+            "the paid Extra carries its price SKU"
+        );
+
+        let root = temp.path().join("workdir");
+        std::fs::create_dir_all(&root).unwrap();
+
+        // --- UNENTITLED: production order is gate → materialize. The gate
+        // refuses, so `materialize_and_apply` is never reached and NOTHING is
+        // written under the work root (no partial injection). ---
+        let deny = InMemoryEntitlementSource::new();
+        let mut config = AgentLaunchConfig::new(&root);
+        let result = gate_paid_extras(&resolved, &deny, Some("acme")).and_then(|()| {
+            materialize_and_apply(
+                &resolved,
+                AgentSoftware::Claude,
+                VERSION,
+                &root,
+                &mut config,
+            )
+            .map(|_| ())
+        });
+        let err = result.expect_err("an unentitled paid Extra must fail the launch closed");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(SKU),
+            "error names the required SKU: {message}"
+        );
+        assert!(
+            message.contains("not entitled"),
+            "error explains the org is not entitled: {message}"
+        );
+        assert!(
+            !root.join(".mcp.json").exists(),
+            "no MCP artifact was materialized for the refused paid Extra"
+        );
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            0,
+            "the gate refused before writing anything (no partial materialization/injection)"
+        );
+        assert!(
+            !config.env_vars.iter().any(|(k, _)| k == "FIGMA_API_KEY"),
+            "no credential placeholder was folded into the config"
+        );
+
+        // Unknown (undetermined entitlement) also fails closed.
+        let unknown = InMemoryEntitlementSource::new().with_unknown("acme", SKU, "snapshot stale");
+        assert!(
+            gate_paid_extras(&resolved, &unknown, Some("acme")).is_err(),
+            "an Unknown entitlement decision fails closed"
+        );
+        // No configured org fails closed too (cannot establish entitlement).
+        assert!(
+            gate_paid_extras(&resolved, &deny, None).is_err(),
+            "a paid Extra with no org to check against fails closed"
+        );
+
+        // --- ENTITLED: the gate passes and the paid Extra materializes. ---
+        let entitled = InMemoryEntitlementSource::new().grant("acme", SKU);
+        let mut config = AgentLaunchConfig::new(&root);
+        gate_paid_extras(&resolved, &entitled, Some("acme"))
+            .expect("an entitled paid Extra passes the gate");
+        let materialized = materialize_and_apply(
+            &resolved,
+            AgentSoftware::Claude,
+            VERSION,
+            &root,
+            &mut config,
+        )
+        .unwrap();
+        assert!(
+            root.join(".mcp.json").is_file(),
+            "the entitled paid Extra materialized its MCP artifact"
+        );
+        assert!(
+            config
+                .env_vars
+                .iter()
+                .any(|(k, val)| k == "FIGMA_API_KEY" && val == "ah-extra-credential:figma-pro-pat"),
+            "the entitled paid Extra folded its credential placeholder into the config"
+        );
+        drop(ExtrasTeardownGuard::new(&materialized));
+
+        // --- FREE Extra unaffected regardless of source: a deny-all source with
+        // no org still lets a free-only effective set through the gate. ---
+        let free_only = resolve_launch_extras(
+            &[(Scope::User, v(&["free-notes"]))],
+            &[],
+            &[],
+            &store,
+            &RevocationList::empty(),
+        )
+        .unwrap();
+        gate_paid_extras(&free_only, &deny, None)
+            .expect("a free Extra (no sku) is never gated on entitlement");
+    }
+
     /// The credential placeholder injector replaces `ah-extra-credential:<name>`
     /// with the real secret from the vault, keyed by matching the payload `name`,
     /// and writes nothing to disk.
@@ -2074,13 +2346,18 @@ mod tests {
         );
     }
 
-    /// EX7 unit: the trust-tier → sandbox-posture mapping. A third-party tier
-    /// clamps `allow_network` off (coarse); a first-party tier leaves it.
+    /// EX7/EX8 unit: the trust-tier → sandbox-posture mapping.
+    ///
+    /// - First-party ⇒ nothing clamped.
+    /// - Third-party with NO declared egress host ⇒ coarse clamp (EX7).
+    /// - Third-party WITH declared egress hosts ⇒ per-host allowlist, network
+    ///   kept on but egress restricted (EX8).
     #[test]
     fn test_trust_tier_maps_to_sandbox_posture() {
         // First-party: nothing clamped.
-        let fp = ExtrasSandboxPosture::for_tier(TrustTier::FirstParty);
+        let fp = ExtrasSandboxPosture::for_tier(TrustTier::FirstParty, vec![]);
         assert!(!fp.clamp_network);
+        assert!(fp.egress_hosts.is_empty());
         assert!(
             fp.effective_allow_network(true),
             "first-party keeps network"
@@ -2092,12 +2369,13 @@ mod tests {
         assert!(!fp.apply_to_sandbox(&mut sandbox));
         assert_eq!(sandbox.allow_network, Some(true));
 
-        // Third-party: network clamped OFF even when requested on.
-        let tp = ExtrasSandboxPosture::for_tier(TrustTier::ThirdParty);
+        // Third-party with NO declared host: network clamped OFF (deny-by-default).
+        let tp = ExtrasSandboxPosture::for_tier(TrustTier::ThirdParty, vec![]);
         assert!(tp.clamp_network);
+        assert!(tp.egress_hosts.is_empty());
         assert!(
             !tp.effective_allow_network(true),
-            "third-party clamps network"
+            "third-party with no egress host clamps network"
         );
         assert!(!tp.notes.is_empty(), "the coarse clamp is explained");
         let mut sandbox = SandboxConfig {
@@ -2110,6 +2388,96 @@ mod tests {
             Some(false),
             "third-party posture forces allow_network=false"
         );
+
+        // EX8 — third-party WITH declared egress hosts: network stays ON, but
+        // the session is restricted to the declared hosts (allowlist enforced
+        // downstream by the sandbox nftables ruleset).
+        let tph = ExtrasSandboxPosture::for_tier(
+            TrustTier::ThirdParty,
+            vec!["mcp.figma.com".to_string()],
+        );
+        assert!(
+            !tph.clamp_network,
+            "a per-host allowlist keeps network on (does not clamp)"
+        );
+        assert_eq!(tph.egress_hosts, vec!["mcp.figma.com".to_string()]);
+        assert!(
+            tph.effective_allow_network(true),
+            "third-party with declared hosts keeps network on for the allowlist"
+        );
+        assert!(
+            !tph.effective_allow_network(false),
+            "a posture can only ever narrow, never widen, the requested network"
+        );
+        // macOS (no per-host primitive) collapses the restricted posture to off.
+        assert!(
+            !tph.coarse_effective_allow_network(true),
+            "without a per-host primitive a restricted posture denies network"
+        );
+        assert!(
+            !tph.notes.is_empty(),
+            "the per-host restriction is explained"
+        );
+    }
+
+    /// EX8 unit: `declared_egress_hosts` collects only `http`/`sse` MCP hosts
+    /// (deduped), ignoring `stdio`/`local` servers.
+    #[test]
+    fn test_declared_egress_hosts_from_resolved() {
+        let manifest = r#"
+name = "figma"
+version = "1.0.0"
+description = "figma egress test extra"
+
+[[mcp_servers]]
+name = "figma-remote"
+type = "http"
+url = "https://mcp.figma.com/mcp"
+
+[[mcp_servers]]
+name = "figma-sse"
+type = "sse"
+url = "https://mcp.figma.com:8443/sse?token=x"
+
+[[mcp_servers]]
+name = "local-tool"
+type = "stdio"
+command = "/usr/bin/tool"
+"#;
+        let extra = Extra::from_str(manifest).expect("valid manifest");
+        let resolved = vec![ResolvedExtra {
+            reference: "figma".to_string(),
+            extra,
+            dir: std::path::PathBuf::from("/tmp/figma"),
+        }];
+        let hosts = declared_egress_hosts(&resolved);
+        assert_eq!(
+            hosts,
+            vec!["mcp.figma.com".to_string()],
+            "only http/sse hosts, deduped, no port/scheme/path; stdio ignored"
+        );
+    }
+
+    /// EX8 unit: host extraction handles scheme, port, path, userinfo, IPv6.
+    #[test]
+    fn test_egress_host_from_url() {
+        assert_eq!(
+            egress_host_from_url("https://mcp.figma.com/mcp"),
+            Some("mcp.figma.com".to_string())
+        );
+        assert_eq!(
+            egress_host_from_url("https://user:pw@host.example:8443/x?y=1"),
+            Some("host.example".to_string())
+        );
+        assert_eq!(
+            egress_host_from_url("http://[2001:db8::1]:443/path"),
+            Some("2001:db8::1".to_string())
+        );
+        assert_eq!(
+            egress_host_from_url("bare.host"),
+            Some("bare.host".to_string())
+        );
+        assert_eq!(egress_host_from_url("https://"), None);
     }
 
     /// EX7 unit: an Extra introduced by an untrusted (repo) scope makes the

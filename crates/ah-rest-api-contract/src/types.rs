@@ -3033,6 +3033,12 @@ pub enum SessionEvent {
     /// `Session::deliver`. Emitted alongside `SessionAwaitingInput`. See
     /// `specs/Public/Agent-Question-Automation.md`.
     AgentQuestion(SessionAgentQuestionEvent),
+    /// Click-to-open-file source map: a batch of resolved link spans produced
+    /// eagerly by the executor's path resolver (see
+    /// `specs/Public/Click-To-Open-File.md`). Carried as an ordinary session
+    /// event and persisted as an AHR `RecAgentEvent` (event-kind tag
+    /// `EVENT_TAG_LINK_SPANS`); clients hit-test it to linkify content.
+    LinkSpans(crate::link_map::SessionLinkSpansEvent),
 }
 
 /// Text fragments that represent either the full diff or truncated head/tail sections.
@@ -3083,7 +3089,17 @@ impl SessionEvent {
             SessionEvent::AntiHaltingResumeConfirmed(event) => event.timestamp,
             SessionEvent::SessionLeadershipMigrated(event) => event.timestamp,
             SessionEvent::AgentQuestion(event) => event.timestamp,
+            SessionEvent::LinkSpans(event) => event.timestamp,
         }
+    }
+
+    /// Create a link-spans (click-to-open source map) event.
+    pub fn link_spans(source: u8, spans: Vec<crate::link_map::LinkSpan>, timestamp: u64) -> Self {
+        Self::LinkSpans(crate::link_map::SessionLinkSpansEvent {
+            source,
+            spans,
+            timestamp,
+        })
     }
 
     /// Create a status event
