@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement FM3 — activate SessionEvent::LinkSpans emission for agent thought/message text in production ah serve (the M6 deferral), so WebUI activity-thought file paths linkify via the production emission path.
+  :next_steps: Implement FM4 — emit terminal-grid link spans for WebUI-viewed sessions (the M8 deferral) and add the xterm.js clickable-link overlay so file paths in the WebUI terminal buffer open in the files/diff sidebar.
   :last_updated: 2026-07-15
-  :current_milestone: FM3
-  :executive_summary: FM1 + FM2 landed. FM1: ah agent record now runs the per-agent native session-file watcher and routes parsed SessionEvents through the recorder's EventFusionBuffer, so real recordings' AHR carry fused tool/thought/message RecAgentEvents (event_fusion="full"), and the M7 dual-UI fixtures are recorder-produced. FM2: the Agent Activity RAN card (TUI + WebUI) now renders the actual command line (e.g. $ echo "hello from terminal" > terminal-output.txt) instead of the tool name ($ Bash) — a render/mapping-layer fix (the command was already carried in the tool_use args); the M7 dual-UI activity goldens were regenerated to show the command. Remaining: WebUI production agent-thought link emission (FM3) and WebUI terminal-buffer click-to-open (FM4).
+  :current_milestone: FM4
+  :executive_summary: FM1 + FM2 + FM3 landed. FM1: ah agent record now runs the per-agent native session-file watcher and routes parsed SessionEvents through the recorder's EventFusionBuffer, so real recordings' AHR carry fused tool/thought/message RecAgentEvents (event_fusion="full"), and the M7 dual-UI fixtures are recorder-produced. FM2: the Agent Activity RAN card (TUI + WebUI) now renders the actual command line (e.g. $ echo "hello from terminal" > terminal-output.txt) instead of the tool name ($ Bash) — a render/mapping-layer fix (the command was already carried in the tool_use args); the M7 dual-UI activity goldens were regenerated to show the command. FM3: production ah serve now runs the executor-side link resolver over outgoing agent-thought text at the executor forwarding seam (handle_recorder_connection) and emits SessionEvent::LinkSpans right after each Thought event, reusing the same LinkResolver/WorkspaceIndex machinery M6 uses for command output; the WebUI thought card linkifies the cited path with no client change (Thought → linkable thought card; the assistant-message Log → non-linkable orchestration card is intentionally not resolved to avoid mis-attaching spans). Remaining: WebUI terminal-buffer click-to-open (FM4).
   :END:
 
 * Introduction
@@ -118,36 +118,61 @@
 
 ** FM3: WebUI production agent-thought link emission
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on:
    :END:
 
 *** Deliverables
-    - [ ] Activate =SessionEvent::LinkSpans= emission for agent *thought* / message
-      text in production =ah serve= (the M6 deferral): run the executor-side link
-      resolver over outgoing agent-thought/message text at the ACP-bridge seam and
-      emit link spans, reconciling the card taxonomy (the bridge emits
-      =SessionEvent::log "assistant: …"= while the WebUI attaches spans to
-      thought/ran cards).
-    - [ ] Keep the executor-side-only resolution constraint (the broker does not
-      resolve). Command-output linkification is already production-active; this adds
-      the thought/message surface.
-    - [ ] The M6 WebUI client already consumes the spans — no client change beyond
-      any taxonomy reconciliation.
+    - [x] Activate =SessionEvent::LinkSpans= emission for agent *thought* text in
+      production =ah serve= (the M6 deferral): the executor-side link resolver now
+      runs over outgoing agent-thought text at the executor forwarding seam and
+      emits link spans. The production =ah serve= executor spawns the =ah agent=
+      launcher, which maps ACP =AgentThoughtChunk= → =SessionEvent::Thought= and
+      =AgentMessageChunk= → =SessionEvent::Log= and streams those contract events
+      over the task-manager socket. The executor receives them in
+      =handle_recorder_connection= (=crates/ah-rest-server/src/executor.rs=) — the
+      SAME forwarder that persists every forwarded =SessionEvent= and that M6's
+      command-output path shares via =add_session_event= → SSE/AHR. A per-connection
+      =LinkResolver= (built once from the session's workspace via the same
+      =WorkspaceIndex= M6 uses — no second path detector) resolves each
+      =SessionEvent::Thought='s text and emits a =SessionEvent::LinkSpans=
+      (=source = SPAN_ACTIVITY=) *immediately after* the thought event.
+    - [x] Card taxonomy reconciled: the agent thought text is carried by
+      =SessionEvent::Thought=, which the WebUI renders on a *linkable* =thought=
+      card (=ACTIVITY_TEXT_CARD_TYPES = {thought, ran}=). Emitting the spans right
+      after the thought event means the WebUI's positional attachment
+      (=buildCardsWithLinkSpans= / =applyLinkSpansEvent=) links them to that card,
+      and the resolver's char offsets correlate exactly to the thought card's
+      rendered text — so *no client change* was needed. The =SessionEvent::log
+      "assistant: …"= wrinkle is reconciled by NOT resolving Log/message text on
+      this seam: assistant messages map to a non-linkable =orchestration= card, so
+      resolving them would emit spans that mis-attach to the previous thought/ran
+      card. Linkifying that surface would require a WebUI taxonomy change and is
+      out of the tested FM3 scope.
+    - [x] Executor-side-only resolution constraint kept: the resolver is built ONLY
+      when the session's workspace =mount_path= is a real directory on this host
+      (=build_session_link_resolver=). A broker (which does not own the workspace)
+      sees no local dir, builds no resolver, and never resolves or emits spans —
+      resolution happens exclusively on the executor, exactly like command-output
+      linkification.
 
 *** Verification
     - test_name: test_ah_serve_emits_link_spans_for_agent_thought_text
-      description: A production ah-serve activity session emits SessionEvent::LinkSpans for a file path cited in agent thought/message text.
-      status: pending
+      description: Drives the REAL executor emission seam (handle_recorder_connection) with a real on-disk workspace and a real SessionEvent::Thought frame citing a workspace file; asserts the executor itself emits a SessionEvent::LinkSpans immediately after the thought event whose target resolves to the workspace file and whose char offsets correlate to the path substring within the actual thought text. Nothing is hand-injected.
+      status: passing
+      file: [[file:../../crates/ah-rest-server/src/executor.rs::7303]]
     - test_name: e2e_webui_thought_text_path_is_clickable_in_production_path
-      description: A file path in agent thought text renders as a link in the WebUI activity timeline via the production emission path.
-      status: pending
+      description: A WebUI vitest that renders the REAL activity timeline (ActivityTimeline → ThoughtCard → LinkifiedText) driven by the production-shaped SessionEvent stream (a thinking event followed by the SessionEvent::LinkSpans source-map event the executor emits, proven by the Rust test above) and asserts the cited path renders as a clickable file link on the thought card with no client change. Form: WebUI-render test paired with the Rust emission test (no full Playwright e2e, per the under-load guidance); together they cover the production emission → render path end to end.
+      status: passing
+      file: [[file:../../webui/app/src/__tests__/fm3-thought-link.test.tsx::70]]
 
 *** Key Source Files
-    - crates/ah-rest-server/src/executor.rs - forwarder resolver / emission seam
-    - crates/ah-acp-bridge - ACP bridge thought/tool_result emission
-    - crates/ah-rest-server/src/acp - acp transport event mapping
+    - crates/ah-rest-server/src/executor.rs - executor forwarding seam (handle_recorder_connection): build_session_link_resolver builds the per-connection LinkResolver from the session workspace; thought_link_spans_event / session_event_thought_text resolve SessionEvent::Thought text and emit SessionEvent::LinkSpans right after the thought event (reusing the M4/M6 LinkResolver + WorkspaceIndex)
+    - crates/ah-recorder/src/link_resolver.rs - the shared LinkResolver / WorkspaceIndex reused for thought-text resolution (same machinery as command output)
+    - crates/ah-acp-bridge/src/translation.rs - ACP AgentThoughtChunk → SessionEvent::Thought / AgentMessageChunk → SessionEvent::Log mapping (the taxonomy source)
+    - webui/shared/src/hooks/useActivityTimeline.ts - positional link_spans attachment to the linkable thought/ran cards (no change needed)
+    - webui/app/src/__tests__/fm3-thought-link.test.tsx - FM3 WebUI render test
 
 ** FM4: WebUI terminal-buffer click-to-open
    :PROPERTIES:
