@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement FM4 — emit terminal-grid link spans for WebUI-viewed sessions (the M8 deferral) and add the xterm.js clickable-link overlay so file paths in the WebUI terminal buffer open in the files/diff sidebar.
+  :next_steps: All follow-up milestones (FM1–FM4) are complete. The Session Viewer UI Extensions follow-up campaign is done and ready to land: real recordings carry fused structured events, the Agent Activity RAN card shows the actual command, WebUI activity-thought text linkifies in production, and file paths in the WebUI xterm terminal are clickable and open in the diff sidebar.
   :last_updated: 2026-07-15
   :current_milestone: FM4
-  :executive_summary: FM1 + FM2 + FM3 landed. FM1: ah agent record now runs the per-agent native session-file watcher and routes parsed SessionEvents through the recorder's EventFusionBuffer, so real recordings' AHR carry fused tool/thought/message RecAgentEvents (event_fusion="full"), and the M7 dual-UI fixtures are recorder-produced. FM2: the Agent Activity RAN card (TUI + WebUI) now renders the actual command line (e.g. $ echo "hello from terminal" > terminal-output.txt) instead of the tool name ($ Bash) — a render/mapping-layer fix (the command was already carried in the tool_use args); the M7 dual-UI activity goldens were regenerated to show the command. FM3: production ah serve now runs the executor-side link resolver over outgoing agent-thought text at the executor forwarding seam (handle_recorder_connection) and emits SessionEvent::LinkSpans right after each Thought event, reusing the same LinkResolver/WorkspaceIndex machinery M6 uses for command output; the WebUI thought card linkifies the cited path with no client change (Thought → linkable thought card; the assistant-message Log → non-linkable orchestration card is intentionally not resolved to avoid mis-attaching spans). Remaining: WebUI terminal-buffer click-to-open (FM4).
+  :executive_summary: FM1–FM4 all landed; the follow-up campaign is complete. FM1: ah agent record now runs the per-agent native session-file watcher and routes parsed SessionEvents through the recorder's EventFusionBuffer, so real recordings' AHR carry fused tool/thought/message RecAgentEvents (event_fusion="full"), and the M7 dual-UI fixtures are recorder-produced. FM2: the Agent Activity RAN card (TUI + WebUI) now renders the actual command line (e.g. $ echo "hello from terminal" > terminal-output.txt) instead of the tool name ($ Bash) — a render/mapping-layer fix (the command was already carried in the tool_use args); the M7 dual-UI activity goldens were regenerated to show the command. FM3: production ah serve now runs the executor-side link resolver over outgoing agent-thought text at the executor forwarding seam (handle_recorder_connection) and emits SessionEvent::LinkSpans right after each Thought event, reusing the same LinkResolver/WorkspaceIndex machinery M6 uses for command output; the WebUI thought card linkifies the cited path with no client change. FM4: the same executor forwarding seam now also builds a per-connection TerminalLinkScanner (the same scanner the recorder's AHR-write path uses) from the session workspace, scans every relayed PtyData chunk, and emits source=terminal SessionEvent::LinkSpans (anchor_byte + line index + column range) over the existing /events stream — executor-side only, no new frame protocol; the WebUI TerminalPanel registers an xterm.js link overlay that maps those spans onto the grid by anchor_byte (a shared TerminalAnchorTracker observing the PTY byte stream) and, on click, opens the file in the diff sidebar via the same M6 createFileLinkOpener path, with no client-side path detection.
   :END:
 
 * Introduction
@@ -57,11 +57,11 @@
     - test_name: test_recorder_fuses_session_file_events_into_ahr
       description: A codex rollout sample parsed by the real CodexSessionWatcher and fed through the production RecordingSession fusion path produces tool_use/tool_result/thought RecAgentEvents in the AHR, not only SESSION_INFO.
       status: passing
-      file: [[file:../../crates/ah-tui/src/record.rs::9829]]
+      file: crates/ah-tui/src/record.rs
     - test_name: e2e_recorded_session_ahr_carries_fused_tool_events
       description: End-to-end through a real `ah agent record` subprocess (deterministic mock agent dropping a codex rollout into its native CODEX_HOME), the recording's AHR surfaces fused tool_use/tool_result/thought RecAgentEvents readable via AhrReader.
       status: passing
-      file: [[file:../../crates/ah-cli/tests/fm1_recorder_fusion_e2e.rs::51]]
+      file: crates/ah-cli/tests/fm1_recorder_fusion_e2e.rs
 
 *** Key Source Files
     - crates/ah-tui/src/record.rs - ah agent record; spawns the session-file watcher + feeds fusion (select! arm) + event_fusion="full"
@@ -106,7 +106,7 @@
     - test_name: test_activity_ran_card_renders_command_line
       description: The RAN card renders the tool_use command string (the real command), not just the tool name.
       status: passing
-      file: [[file:../../crates/ah-tui/src/view/agent_session_view.rs::2669]]
+      file: crates/ah-tui/src/view/agent_session_view.rs
 
 *** Key Source Files
     - crates/ah-tui/src/view_model/task_execution.rs - AgentActivityRow::ToolUse gains command: Option<String>; command_from_tool_args lifts tool_args["command"] for shell-like tools
@@ -161,11 +161,11 @@
     - test_name: test_ah_serve_emits_link_spans_for_agent_thought_text
       description: Drives the REAL executor emission seam (handle_recorder_connection) with a real on-disk workspace and a real SessionEvent::Thought frame citing a workspace file; asserts the executor itself emits a SessionEvent::LinkSpans immediately after the thought event whose target resolves to the workspace file and whose char offsets correlate to the path substring within the actual thought text. Nothing is hand-injected.
       status: passing
-      file: [[file:../../crates/ah-rest-server/src/executor.rs::7303]]
+      file: crates/ah-rest-server/src/executor.rs
     - test_name: e2e_webui_thought_text_path_is_clickable_in_production_path
       description: A WebUI vitest that renders the REAL activity timeline (ActivityTimeline → ThoughtCard → LinkifiedText) driven by the production-shaped SessionEvent stream (a thinking event followed by the SessionEvent::LinkSpans source-map event the executor emits, proven by the Rust test above) and asserts the cited path renders as a clickable file link on the thought card with no client change. Form: WebUI-render test paired with the Rust emission test (no full Playwright e2e, per the under-load guidance); together they cover the production emission → render path end to end.
       status: passing
-      file: [[file:../../webui/app/src/__tests__/fm3-thought-link.test.tsx::70]]
+      file: webui/app/src/__tests__/fm3-thought-link.test.tsx
 
 *** Key Source Files
     - crates/ah-rest-server/src/executor.rs - executor forwarding seam (handle_recorder_connection): build_session_link_resolver builds the per-connection LinkResolver from the session workspace; thought_link_spans_event / session_event_thought_text resolve SessionEvent::Thought text and emit SessionEvent::LinkSpans right after the thought event (reusing the M4/M6 LinkResolver + WorkspaceIndex)
@@ -176,33 +176,70 @@
 
 ** FM4: WebUI terminal-buffer click-to-open
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on:
    :END:
 
 *** Deliverables
-    - [ ] Emit terminal-grid link spans for WebUI-viewed sessions (the M8 deferral):
-      the recorder's terminal link scanner produces =source=terminal= spans mapped
-      by =anchor_byte= across the vt100 grid; deliver them to the browser over the
-      existing =/events= stream so the xterm.js buffer can overlay them.
-    - [ ] Add the xterm.js clickable-link overlay: map link spans onto the terminal
-      grid by =anchor_byte= and register clickable ranges whose handler opens the
-      file in the files/diff sidebar (reuse the M6 sidebar-open path), respecting
-      the no-client-side-detection rule.
+    - [x] Emit terminal-grid link spans for WebUI-viewed sessions (the M8 deferral):
+      the production =ah serve= executor now scans the live PTY byte stream a
+      WebUI-viewed session relays and emits =source=terminal= link spans over the
+      existing =/events= stream. The seam is the executor's recorder forwarder
+      =handle_recorder_connection= (=crates/ah-rest-server/src/executor.rs=) — the
+      SAME forwarder FM3 uses for thought text and M6 uses for command output. It
+      builds a per-connection =TerminalLinkScanner= (the SAME scanner
+      =crates/ah-recorder/src/link_resolver.rs= defines and the recorder's
+      =RecordingSession::scan_link_spans= uses at the AHR-write seam — no second
+      path detector) from the session workspace, feeds it every
+      =TaskManagerMessage::PtyData= chunk, and on each line boundary (=\n=) or
+      overwrite (=\r=) emits a =SessionEvent::LinkSpans= with =source =
+      SPAN_TERMINAL=, the =anchor_byte= (PTY byte offset of the line's first byte),
+      the vt100 line index, and the column range — delivered as an ordinary
+      session event over the existing =/events= stream (no new PTY frame kind, no
+      sidecar file). Executor-side-only: the scanner is built ONLY when the
+      workspace =mount_path= is a real local directory (reusing FM3's
+      =build_session_link_resolver=), so a broker never scans or emits. A final
+      =flush= at connection close emits spans for a path on an unterminated last
+      line.
+    - [x] Add the xterm.js clickable-link overlay: the WebUI =TerminalPanel=
+      (=webui/app/src/components/task-details/TerminalPanel.tsx=) registers an
+      xterm.js link provider that positions the server-provided terminal spans on
+      the grid *by =anchor_byte=*. A shared, dependency-free helper
+      (=webui/shared/src/lib/terminal-links.ts=) does the mapping: a
+      =TerminalAnchorTracker= observes the SAME PTY byte stream xterm renders
+      (writing it split at line boundaries) and records, per line start, the xterm
+      absolute buffer line the bytes actually landed on — so =anchor_byte= maps to
+      the live grid line even across wrap/scroll (which the server's naive line
+      index does not track); =terminalGridLinksForBufferLine= then returns the
+      clickable column ranges for a buffer line. On activation the handler calls
+      =onOpenFileLink=, wired in the route (=tasks/[id].tsx=) to the SAME
+      =createFileLinkOpener= M6 sidebar-open path the activity timeline uses
+      (diff for modified files, read-only otherwise). No-client-side-detection
+      rule respected: the client performs NO path detection — it only overlays the
+      executor-resolved spans, which the route collects from the existing
+      multiplexed =/events= subscription (=subscribeToSession=), filtering
+      =link_spans= events with =source = SPAN_TERMINAL= and normalizing them via
+      the same =normalizeLinkSpans= the activity path uses.
 
 *** Verification
     - test_name: test_terminal_link_spans_emitted_for_webui_session
-      description: A WebUI-viewed session's terminal produces anchor_byte-mapped link spans over the events stream.
-      status: pending
+      description: Drives the REAL executor emission seam (handle_recorder_connection) with a real on-disk workspace and REAL TaskManagerMessage::PtyData frames (two terminal lines; the cited path on the second). Asserts the executor itself emits a SessionEvent::LinkSpans with source=SPAN_TERMINAL whose anchor_byte (the second line's PTY byte offset) + line index (1) + column range map to the path's grid cell, and whose target resolves to the workspace file. The real TerminalLinkScanner runs over the real PtyData path — nothing is hand-injected.
+      status: passing
+      file: crates/ah-rest-server/src/executor.rs
     - test_name: e2e_webui_terminal_path_click_opens_sidebar
-      description: Playwright — clicking a file path in the xterm.js terminal buffer opens the file in the diff sidebar.
-      status: pending
+      description: A WebUI vitest render/interaction test that mounts the REAL TerminalPanel driven by production-shaped inputs — the raw PTY byte stream relayed over the terminal WebSocket plus the production-shaped source=terminal SessionEvent::LinkSpans (threaded through the same normalizeLinkSpans the route uses, proven emitted by the Rust test above) — asserts the panel registers the xterm clickable range mapped onto the grid by anchor_byte, and that activating it drives the REAL M6 sidebar-open path (createFileLinkOpener → FileDiff) to open the file's diff. Form: vitest paired with the Rust emission test (xterm.js is mocked because jsdom has no canvas, so the byte→line anchor mapping logic is additionally covered directly in webui/shared/src/lib/terminal-links.test.ts, including the wrap-divergence case); no full Playwright run, per the under-load guidance. Together they cover emission → overlay → click → sidebar end to end. No client-side path detection; nothing hand-injected beyond the production wire frames.
+      status: passing
+      file: webui/app/src/__tests__/fm4-terminal-link.test.tsx
 
 *** Key Source Files
-    - crates/ah-recorder/src/link_resolver.rs - TerminalLinkScanner (terminal spans)
-    - crates/ah-rest-server/src/handlers/sessions.rs - terminal WS + events delivery
-    - webui/app/src/components/task-details/TerminalPanel.tsx - xterm.js link overlay
+    - crates/ah-recorder/src/link_resolver.rs - TerminalLinkScanner (terminal spans), reused unchanged by the executor seam
+    - crates/ah-rest-server/src/executor.rs - handle_recorder_connection builds the per-connection TerminalLinkScanner and emits source=terminal LinkSpans over /events on each PtyData chunk (executor-side only); hosts test_terminal_link_spans_emitted_for_webui_session
+    - webui/shared/src/lib/terminal-links.ts - TerminalAnchorTracker (anchor_byte → xterm buffer line) + terminalGridLinksForBufferLine (span → clickable grid range); no client-side path detection
+    - webui/shared/src/lib/terminal-links.test.ts - anchor_byte mapping unit tests (incl. wrap divergence)
+    - webui/app/src/components/task-details/TerminalPanel.tsx - xterm.js registerLinkProvider overlay; activate → onOpenFileLink (M6 path)
+    - webui/app/src/routes/(app)/tasks/[id].tsx - collects source=terminal spans from the existing /events subscription and passes them + the M6 opener to TerminalPanel
+    - webui/app/src/__tests__/fm4-terminal-link.test.tsx - FM4 WebUI render/interaction test
 
 * References
   - [[file:Session-Viewer-UI-Extensions.milestones.org][Session-Viewer-UI-Extensions.milestones.org]] — the landed M1–M8 campaign that surfaced these follow-ups

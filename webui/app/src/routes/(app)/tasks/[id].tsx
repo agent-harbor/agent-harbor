@@ -49,6 +49,10 @@ import {
 import { useNavigate, useParams } from '@solidjs/router';
 import { isServer } from 'solid-js/web';
 import { isTerminalStatus } from '@agent-harbor/sse-client';
+import { isLinkSpansEvent } from '@agent-harbor/rest-client';
+import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
+import { SPAN_TERMINAL, type LinkSpan } from '@agent-harbor/webui-shared/lib/hit-test';
+import { subscribeToSession } from '../../../lib/sse-manager.js';
 
 import { useBreadcrumbs } from '../../../contexts/BreadcrumbContext';
 import { usePlatform } from '../../../contexts/PlatformContext';
@@ -665,6 +669,29 @@ export default function TaskDetailsPage() {
     if (!sessionId || !status || focusedSessionIsTerminal()) return undefined;
     return sessionId;
   });
+  // FM4: accumulate the executor-emitted `source=terminal` link spans for the
+  // focused session so the xterm.js TerminalPanel can overlay clickable file
+  // paths. We tap the SAME multiplexed `/events` subscription the activity
+  // timeline uses (`subscribeToSession`), filtering for terminal-source
+  // `link_spans` events — the panel does no path detection of its own. The
+  // subscription lives at the route (not inside TerminalPanel) so spans keep
+  // arriving while the user is on the Activity view and are ready when they
+  // switch to Terminal.
+  const [terminalLinkSpans, setTerminalLinkSpans] = createSignal<LinkSpan[]>([]);
+  createEffect(() => {
+    if (isServer) return;
+    const sessionId = liveFocusedSessionId();
+    setTerminalLinkSpans([]);
+    if (!sessionId) return;
+    const unsubscribe = subscribeToSession(sessionId, event => {
+      if (!isLinkSpansEvent(event) || event.source !== SPAN_TERMINAL) return;
+      const spans = normalizeLinkSpans(event.spans);
+      if (spans.length === 0) return;
+      setTerminalLinkSpans(prev => [...prev, ...spans]);
+    });
+    onCleanup(unsubscribe);
+  });
+
   const taskDetailsResolving = createMemo(() =>
     isTaskDetailsRouteResolving({
       hasResolvedTask: task() != null,
@@ -2162,6 +2189,8 @@ export default function TaskDetailsPage() {
                       initialCols={terminalGrid().cols}
                       initialRows={terminalGrid().rows}
                       onGrid={grid => setTerminalGrid(grid)}
+                      spans={terminalLinkSpans()}
+                      onOpenFileLink={handleOpenFileLink}
                     />
                   </div>
                 </Show>
