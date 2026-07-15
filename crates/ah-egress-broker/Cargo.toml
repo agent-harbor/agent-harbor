@@ -23,8 +23,10 @@ anyhow = { workspace = true }
 libc = { workspace = true }
 nix = { workspace = true, features = ["socket", "uio"] }
 # The resolver control-message wire format (single source of truth for the
-# `AddHost` grant line the resolver decodes).
-sandbox-core = { workspace = true }
+# `AddHost` grant line the resolver decodes). Lives in the cross-platform
+# `sandbox-proto` crate — the Linux-only `sandbox-core` resolver re-exports it —
+# so the broker builds on every platform.
+sandbox-proto = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 shlex = "1.3"

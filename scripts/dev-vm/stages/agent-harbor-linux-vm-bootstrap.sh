@@ -18,8 +18,12 @@ fi
 export PATH="/usr/local/bin:$USER_HOME/.nix-profile/bin:$USER_HOME/.local/bin:/nix/var/nix/profiles/default/bin:/run/wrappers/bin:/run/current-system/sw/bin:/bin:/usr/bin:$PATH"
 export NIX_CONFIG="${NIX_CONFIG:-experimental-features = nix-command flakes}"
 
-AH_NIX_CACHE_URL="${AH_NIX_CACHE_URL:-${AH_CACHIX_URL:-https://agent-harbor.cachix.org}}"
-AH_NIX_CACHE_KEY="${AH_NIX_CACHE_KEY:-${AH_CACHIX_KEY:-agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA=}}"
+# No public Agent Harbor binary cache exists (Cachix→Attic migration, then
+# public-cache decommission). Set AH_NIX_CACHE_URL/AH_NIX_CACHE_KEY (or the
+# AH_CACHIX_* aliases) to opt into a private substituter; otherwise the guest
+# builds from source / cache.nixos.org.
+AH_NIX_CACHE_URL="${AH_NIX_CACHE_URL:-${AH_CACHIX_URL:-}}"
+AH_NIX_CACHE_KEY="${AH_NIX_CACHE_KEY:-${AH_CACHIX_KEY:-}}"
 SOURCE_ROOT="${AH_PROJECT_SOURCE_ROOT:-${AH_HOST_SHARE_ROOT:-/mnt/workspaces}}"
 PROJECT_ROOT="${AH_PROJECT_BUILD_ROOT:-${AH_PROJECT_ROOT:-$USER_HOME/agent-harbor}}"
 BASE_FLAVOR="${AH_BASE_FLAVOR:-${AH_FLAVOR:-nixos}}"
@@ -109,17 +113,23 @@ ah_linux_vm_ensure_nix_cache_trust() {
   if sudo -n test -r "$nix_conf" 2>/dev/null; then
     sudo -n cat "$nix_conf" >"$tmp"
   fi
-  cat >>"$tmp" <<EOF
+  {
+    cat <<'EOF'
 
 # Agent Harbor Linux VM bootstrap compatibility repair.
 # Fresh flake-built base images set this through nix.settings; this block
 # keeps already-imported cached base images from ignoring flake cache config.
-extra-substituters = $AH_NIX_CACHE_URL
-extra-trusted-substituters = $AH_NIX_CACHE_URL
-extra-trusted-public-keys = $AH_NIX_CACHE_KEY
 extra-trusted-users = agent
 accept-flake-config = true
 EOF
+    if [[ -n "$AH_NIX_CACHE_URL" ]]; then
+      cat <<EOF
+extra-substituters = $AH_NIX_CACHE_URL
+extra-trusted-substituters = $AH_NIX_CACHE_URL
+extra-trusted-public-keys = $AH_NIX_CACHE_KEY
+EOF
+    fi
+  } >>"$tmp"
 
   sudo -n install -d -m 0755 /etc/nix
   sudo -n rm -f "$nix_conf"

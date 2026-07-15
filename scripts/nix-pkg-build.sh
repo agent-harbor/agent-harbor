@@ -300,7 +300,9 @@ EOF
 # Fetch Nix package statistics from Cachix narinfo
 # =============================================================================
 cmd_stats() {
-  local cachix_url="${CACHIX_URL:-https://agent-harbor.cachix.org}"
+  # No public Agent Harbor cache exists post-decommission; pass --cachix-url
+  # (or set CACHIX_URL) to point at a cache when one is available.
+  local cachix_url="${CACHIX_URL:-}"
   local output_format="github"
   local store_path=""
   local output_prefix=""
@@ -323,7 +325,7 @@ Fetch Nix package statistics from Cachix narinfo
 Usage: $0 stats [options] <store-path> [prefix]
 
 Options:
-  -c, --cachix-url URL   Cachix cache URL (default: https://agent-harbor.cachix.org)
+  -c, --cachix-url URL   Cachix cache URL (no default; required for stats)
   -o, --output-format    Output format: 'github' (default), 'json', or 'human'
   -h, --help             Show this help message
 

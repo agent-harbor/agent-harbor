@@ -37,8 +37,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod policy;
 pub mod policy_manager;
+pub mod resolver_control;
 pub mod supervisor;
 pub mod supervisor_service;
+
+pub use resolver_control::ResolverControlMessage;
 
 /// Global request ID counter for generating unique request IDs.
 ///

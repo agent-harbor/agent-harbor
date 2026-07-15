@@ -8,7 +8,7 @@
 #   * APFS resize (matches disk-image bump done by `tart set --disk-size`)
 #   * SSH pubkey for admin + agent users (via `tart exec`, since admin
 #     password defaults to "admin" in cirruslabs base images)
-#   * Determinate Nix install + agent-harbor.cachix.org trust
+#   * Determinate Nix install + admin trust (+ optional binary cache)
 #   * Apple Dev cert + WWDR intermediate imported into login keychain
 #   * codesign-shim that forwards to rcodesign (bypasses
 #     errSecInternalComponent in SSH sessions)
@@ -29,8 +29,11 @@ source "$SCRIPT_DIR/lib/cert-export.sh"
 WORK_VM="${1:?usage: stage1-toolchain.sh <vm-name> <ip>}"
 IP="${2:?usage: stage1-toolchain.sh <vm-name> <ip>}"
 
-CACHIX_URL="${AH_CACHIX_URL:-https://agent-harbor.cachix.org}"
-CACHIX_KEY="${AH_CACHIX_KEY:-agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA=}"
+# No public Agent Harbor binary cache exists (Cachix→Attic migration, then
+# public-cache decommission). Set AH_CACHIX_URL/AH_CACHIX_KEY to opt into a
+# private substituter; otherwise the guest builds from source / cache.nixos.org.
+CACHIX_URL="${AH_CACHIX_URL:-}"
+CACHIX_KEY="${AH_CACHIX_KEY:-}"
 
 echo "==> Stage 1 (toolchain) on $WORK_VM @ $IP" >&2
 
@@ -62,14 +65,11 @@ vm_ssh_long "$IP" 'if ! command -v nix >/dev/null 2>&1 && ! [ -d /nix/var/nix ];
     echo ">>> Nix already installed"
   fi'
 
-# ── 1.4 Cachix substituter + trust admin user ─────────────────────────────
-vm_ssh "$IP" "if ! grep -q '$CACHIX_URL' /etc/nix/nix.custom.conf 2>/dev/null; then
-    sudo tee -a /etc/nix/nix.custom.conf >/dev/null <<EOF
+# ── 1.4 Nix trust for admin (+ optional binary cache) ─────────────────────
+vm_ssh "$IP" "if ! grep -q 'added by scripts/dev-vm/stage1-toolchain.sh' /etc/nix/nix.custom.conf 2>/dev/null; then
+    sudo tee -a /etc/nix/nix.custom.conf >/dev/null <<'EOF'
 
-# Agent Harbor binary cache (added by scripts/dev-vm/stage1-toolchain.sh)
-extra-substituters = $CACHIX_URL
-extra-trusted-substituters = $CACHIX_URL
-extra-trusted-public-keys = $CACHIX_KEY
+# Agent Harbor Nix config (added by scripts/dev-vm/stage1-toolchain.sh)
 extra-trusted-users = admin
 accept-flake-config = true
 EOF
@@ -77,6 +77,22 @@ EOF
       sudo launchctl kickstart -k system/org.nixos.nix-daemon 2>/dev/null || true
     sleep 2
   fi"
+
+# Optional binary cache — only when the operator supplies AH_CACHIX_URL.
+if [[ -n "$CACHIX_URL" ]]; then
+  vm_ssh "$IP" "if ! grep -q '$CACHIX_URL' /etc/nix/nix.custom.conf 2>/dev/null; then
+      sudo tee -a /etc/nix/nix.custom.conf >/dev/null <<EOF
+
+# Agent Harbor binary cache (added by scripts/dev-vm/stage1-toolchain.sh)
+extra-substituters = $CACHIX_URL
+extra-trusted-substituters = $CACHIX_URL
+extra-trusted-public-keys = $CACHIX_KEY
+EOF
+      sudo launchctl kickstart -k system/systems.determinate.nix-daemon 2>/dev/null || \
+        sudo launchctl kickstart -k system/org.nixos.nix-daemon 2>/dev/null || true
+      sleep 2
+    fi"
+fi
 
 # ── 1.5 Apple Dev cert + WWDR + provisioning profile ─────────────────────
 echo ">>> Exporting single-identity .p12 from host login keychain..." >&2
@@ -201,8 +217,8 @@ security find-identity -v -p codesigning ~/Library/Keychains/login.keychain-db \
 test -x ~/codesign-shim/codesign || { echo "FAIL: no codesign-shim"; exit 1; }
 # 3. libfuse stub exists
 test -f /usr/local/lib/libfuse.2.dylib || { echo "FAIL: no libfuse stub"; exit 1; }
-# 4. Cachix is configured
-grep -q "agent-harbor.cachix.org" /etc/nix/nix.custom.conf || { echo "FAIL: cachix not configured"; exit 1; }
+# 4. Nix custom config was written (admin trust + accept-flake-config)
+grep -q "accept-flake-config = true" /etc/nix/nix.custom.conf || { echo "FAIL: nix custom config not written"; exit 1; }
 echo "Stage 1 verification PASSED"' ||
   {
     echo "Stage 1 verification FAILED; not snapshotting" >&2

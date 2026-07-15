@@ -18,7 +18,7 @@
 //!   is the "sudo: denied" equivalent — so no PATH shim is needed.
 //! - The **grant application** is the one piece sudo lacks an egress analog of:
 //!   on approval the broker sends an
-//!   [`AddHost`](sandbox_core::process::dns_filter::ResolverControlMessage::AddHost)
+//!   [`AddHost`](sandbox_proto::ResolverControlMessage::AddHost)
 //!   control message to the resolver (the analog of sudo's `session_store.record`
 //!   plus `sudo -v`), which widens the running allowlist so the agent's retried
 //!   connection succeeds.
