@@ -361,6 +361,45 @@ pub fn mouse_capture_enabled() -> bool {
     MOUSE_CAPTURE_ENABLED.load(Ordering::SeqCst)
 }
 
+/// Enter or leave the alternate screen at runtime, keeping the global
+/// bookkeeping (`ALTERNATE_SCREEN_ACTIVE`) in sync so `cleanup_terminal` still
+/// restores the primary screen exactly once. Used by the runtime UI switch
+/// (Session-Viewer-UI-Extensions M2) when the two UIs need different
+/// `TerminalConfig` alternate-screen settings.
+pub fn set_alternate_screen_enabled(enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let mut stdout = io::stdout();
+    if enabled {
+        stdout.execute(EnterAlternateScreen)?;
+        ALTERNATE_SCREEN_ACTIVE.store(true, Ordering::SeqCst);
+    } else {
+        stdout.execute(LeaveAlternateScreen)?;
+        ALTERNATE_SCREEN_ACTIVE.store(false, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+pub fn alternate_screen_active() -> bool {
+    ALTERNATE_SCREEN_ACTIVE.load(Ordering::SeqCst)
+}
+
+/// Enable or disable bracketed paste at runtime, keeping the global bookkeeping
+/// (`BRACKETED_PASTE_ENABLED`) in sync for clean teardown (M2 runtime switch).
+pub fn set_bracketed_paste_enabled(enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let mut stdout = io::stdout();
+    if enabled {
+        stdout.execute(EnableBracketedPaste)?;
+        BRACKETED_PASTE_ENABLED.store(true, Ordering::SeqCst);
+    } else {
+        stdout.execute(DisableBracketedPaste)?;
+        BRACKETED_PASTE_ENABLED.store(false, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+pub fn bracketed_paste_enabled() -> bool {
+    BRACKETED_PASTE_ENABLED.load(Ordering::SeqCst)
+}
+
 pub fn key_event_to_bytes(key: &crossterm::event::KeyEvent) -> Option<Vec<u8>> {
     key_event_to_bytes_with_features(key, false)
 }

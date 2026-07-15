@@ -210,6 +210,8 @@ export default defineConfig({
         '**/platform-analytics-pm3-prompt-feed.spec.ts',
         '**/complete-rest-m10-session-forking.spec.ts',
         '**/complete-rest-m11-binary-file-preview.spec.ts',
+        '**/session-viewer-m6-click-to-open.spec.ts',
+        '**/session-viewer-m8-terminal.spec.ts',
         '**/complete-rest-m12-time-travel-and-branch.spec.ts',
         '**/complete-rest-m13-open-ide-modes.spec.ts',
         '**/complete-rest-m66-task-details-starting-points.spec.ts',

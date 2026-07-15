@@ -37,6 +37,7 @@
 //! ```
 
 pub mod layout;
+pub mod overlay;
 pub mod pane;
 pub mod render;
 pub mod tab;

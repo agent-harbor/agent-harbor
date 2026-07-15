@@ -21,7 +21,7 @@ use ratatui::layout::{Alignment, Rect};
 use ratatui::prelude::Stylize;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph, Wrap};
 
 use super::Theme;
 use crate::view_model::sudo_approval_model::{
@@ -40,12 +40,8 @@ pub fn render_sudo_approval(
         .clamp(40, 96)
         .min(area.width.saturating_sub(2));
     let modal_h = 12u16.min(area.height.saturating_sub(2)).max(7);
-    let modal_area = Rect {
-        x: area.x + (area.width.saturating_sub(modal_w)) / 2,
-        y: area.y + (area.height.saturating_sub(modal_h)) / 2,
-        width: modal_w,
-        height: modal_h,
-    };
+    // Positioning shared with every other centered modal (M3 consolidation).
+    let modal_area = ah_mux_ah::overlay::centered_overlay_rect(area, modal_w, modal_h);
 
     // Drop shadow for visual consistency with other modals.
     let mut shadow_area = modal_area;
@@ -64,18 +60,20 @@ pub fn render_sudo_approval(
         Span::raw("├").fg(theme.primary),
     ]);
 
-    let modal_block = Block::default()
-        .title(title_line)
-        .title_alignment(Alignment::Left)
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.warning))
-        .padding(Padding::new(1, 1, 0, 0))
-        .style(Style::default().bg(theme.surface));
-
-    frame.render_widget(Clear, modal_area);
-    let inner = modal_block.inner(modal_area);
-    frame.render_widget(modal_block, modal_area);
+    // Draw the modal box (Clear + rounded bordered titled block) through the
+    // shared overlay-box primitive so the overlay mechanics live once (M3);
+    // the dialog content is drawn into the returned inner rect below.
+    let box_spec = ah_mux_ah::overlay::OverlayBoxSpec {
+        borders: Borders::ALL,
+        border_set: Some(ratatui::symbols::border::ROUNDED),
+        border_style: Some(Style::default().fg(theme.warning)),
+        background: Style::default().bg(theme.surface),
+        title: Some(title_line),
+        title_alignment: Some(Alignment::Left),
+        padding: Padding::new(1, 1, 0, 0),
+        ..ah_mux_ah::overlay::OverlayBoxSpec::new(modal_area)
+    };
+    let inner = ah_mux_ah::overlay::render_overlay_box(&box_spec, frame.buffer_mut());
 
     // The request summary, wrapped across the available width.
     let summary = Paragraph::new(Line::from(vec![Span::styled(

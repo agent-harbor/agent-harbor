@@ -75,6 +75,8 @@ import type {
 } from '../../viewmodel/activity-timeline-vm.js';
 import { TimelineSearchVM } from '../../viewmodel/timeline-search-vm.js';
 import { ActivityCard } from './ActivityCard.js';
+import type { OpenFileLinkHandler } from './LinkifiedText.js';
+import type { LinkSpan } from '../../lib/hit-test.js';
 import { BranchInsertionPoint } from './BranchInsertionPoint.js';
 import { HeroCard } from './HeroCard.js';
 import { TimelineSearchOverlay } from './TimelineSearchOverlay.js';
@@ -126,6 +128,11 @@ export interface ActivityTimelineProps {
    * which unblocks the agent. `requestId` is the question's originating id.
    */
   onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void;
+  /**
+   * Click-to-open handler: invoked with the resolved target when a detected
+   * file-path link in activity text (thought / command output) is clicked.
+   */
+  onOpenFileLink?: OpenFileLinkHandler;
   /** Optional class name for the container */
   class?: string;
   /** Whether to enable virtual scrolling (default: true for large lists) */
@@ -178,6 +185,8 @@ export interface ActivityTimelineViewProps {
   onBranch?: (position: number, momentId?: string) => void;
   /** Callback when a human answers an inline blocking `agentQuestion` card. */
   onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void;
+  /** Click-to-open handler for detected file-path links in activity text. */
+  onOpenFileLink?: OpenFileLinkHandler;
   /** Whether branching is disabled (e.g., during processing) */
   branchingDisabled?: boolean;
 }
@@ -301,14 +310,23 @@ function renderCardContent(
   isDimmed: boolean,
   _onSelect?: (eventId: string) => void,
   onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void,
+  onOpenFileLink?: OpenFileLinkHandler,
 ): JSX.Element {
   const timestamp = formatTimestamp(card.timestamp);
   const content = card.content as Record<string, unknown>;
+  const linkSpans = content['linkSpans'] as LinkSpan[] | undefined;
 
   switch (card.type) {
     case 'thought': {
       const thoughtText = (content['text'] as string) ?? '';
-      return <ThoughtCard thought={thoughtText} timestamp={timestamp} isDimmed={isDimmed} />;
+      const thoughtProps: import('./cards/ThoughtCard.js').ThoughtCardProps = {
+        thought: thoughtText,
+        timestamp,
+        isDimmed,
+      };
+      if (linkSpans !== undefined) thoughtProps.linkSpans = linkSpans;
+      if (onOpenFileLink !== undefined) thoughtProps.onOpenFileLink = onOpenFileLink;
+      return <ThoughtCard {...thoughtProps} />;
     }
 
     case 'ran': {
@@ -335,6 +353,8 @@ function renderCardContent(
       if (output) ranProps.output = output;
       if (exitCode !== undefined) ranProps.exitCode = exitCode;
       if (pipelineStages !== undefined) ranProps.pipelineStages = pipelineStages;
+      if (linkSpans !== undefined) ranProps.linkSpans = linkSpans;
+      if (onOpenFileLink !== undefined) ranProps.onOpenFileLink = onOpenFileLink;
 
       return <RanCard {...ranProps} />;
     }
@@ -885,7 +905,13 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                       right: '0',
                     }}
                   >
-                    {renderCardContent(card, isDimmed, props.onEventSelect, props.onAnswerQuestion)}
+                    {renderCardContent(
+                      card,
+                      isDimmed,
+                      props.onEventSelect,
+                      props.onAnswerQuestion,
+                      props.onOpenFileLink,
+                    )}
                   </div>
                 );
               }}
@@ -932,7 +958,13 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                       isFocused,
                   }}
                 >
-                  {renderCardContent(card, isDimmed, props.onEventSelect, props.onAnswerQuestion)}
+                  {renderCardContent(
+                    card,
+                    isDimmed,
+                    props.onEventSelect,
+                    props.onAnswerQuestion,
+                    props.onOpenFileLink,
+                  )}
                 </div>
               );
 
@@ -965,7 +997,10 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                       const bipProps: import('./BranchInsertionPoint.js').BranchInsertionPointProps =
                         {
                           position: index,
-                          onBranch: props.onBranch!,
+                          onBranch: position => {
+                            const forkPosition = Math.max(0, position - 1);
+                            props.onBranch?.(position, props.timeline.cards[forkPosition]?.id);
+                          },
                         };
                       if (props.branchingDisabled !== undefined) {
                         bipProps.disabled = props.branchingDisabled;
@@ -1360,6 +1395,7 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
           {...(props.onAnswerQuestion !== undefined
             ? { onAnswerQuestion: props.onAnswerQuestion }
             : {})}
+          {...(props.onOpenFileLink !== undefined ? { onOpenFileLink: props.onOpenFileLink } : {})}
           {...(classValue !== undefined ? { class: classValue } : {})}
           {...(props.enableVirtualScroll !== undefined
             ? { enableVirtualScroll: props.enableVirtualScroll }

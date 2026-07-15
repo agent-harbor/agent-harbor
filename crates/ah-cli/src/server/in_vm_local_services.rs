@@ -83,8 +83,9 @@ use ah_executor_control_proto::{
     SessionLogEntry, SessionLogsPayload,
 };
 use ah_recorder::format::{
-    EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_FILE_MODIFICATION, EVENT_TAG_SESSION_INFO,
-    EVENT_TAG_TOOL_EXECUTION, EVENT_TAG_USER_MESSAGE, RecAgentEvent, Record,
+    EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_FILE_MODIFICATION, EVENT_TAG_LINK_SPANS,
+    EVENT_TAG_SESSION_INFO, EVENT_TAG_TOOL_EXECUTION, EVENT_TAG_USER_MESSAGE, RecAgentEvent,
+    Record,
 };
 use ah_recorder::passthrough_recorder::{
     PassthroughRecorder, PassthroughRecorderConfig, PassthroughRecorderShutdown,
@@ -3701,6 +3702,7 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::AntiHaltingResumeConfirmed(_)
         | RestSessionEvent::SessionLeadershipMigrated(_)
         | RestSessionEvent::AgentQuestion(_) => EVENT_TAG_SESSION_INFO,
+        RestSessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
         RestSessionEvent::SubAgent(_) | RestSessionEvent::Delegation(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::Log(_)
         | RestSessionEvent::Error(_)

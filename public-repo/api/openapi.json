@@ -3870,6 +3870,113 @@
           }
         }
       },
+      "LinkResolution": {
+        "type": "string",
+        "description": "Outcome of resolving a token / span: how many targets it carries.",
+        "enum": [
+          "none",
+          "unique",
+          "ambiguous"
+        ]
+      },
+      "LinkSpan": {
+        "type": "object",
+        "description": "One `(span, targets)` entry of the source map.",
+        "required": [
+          "kind",
+          "start",
+          "end",
+          "line",
+          "anchor_byte",
+          "targets"
+        ],
+        "properties": {
+          "anchor_byte": {
+            "type": "integer",
+            "format": "int64",
+            "description": "PTY byte offset of the anchored line's first byte for terminal spans; `0`\nfor activity spans.",
+            "minimum": 0
+          },
+          "end": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Exclusive end of the range.",
+            "minimum": 0
+          },
+          "kind": {
+            "type": "integer",
+            "format": "int32",
+            "description": "[`SPAN_ACTIVITY`] or [`SPAN_TERMINAL`].",
+            "minimum": 0
+          },
+          "line": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Absolute vt100 line index for [`SPAN_TERMINAL`]; `NO_POS` for activity.",
+            "minimum": 0
+          },
+          "start": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Inclusive start of the range. Char offset (activity) or column\n(terminal).",
+            "minimum": 0
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LinkTarget"
+            },
+            "description": "One or more resolved targets (already ranked)."
+          }
+        }
+      },
+      "LinkTarget": {
+        "type": "object",
+        "description": "One resolved target of a link span.\n\nA span may carry `0` (never emitted — the text stays inert), `1` (a direct\nlink) or `many` (a disambiguation list) targets.",
+        "required": [
+          "path",
+          "exists",
+          "is_dir",
+          "modified_in_session",
+          "line",
+          "col"
+        ],
+        "properties": {
+          "col": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Optional 1-based column location (`NO_POS` when absent; JSON `null`).",
+            "minimum": 0
+          },
+          "exists": {
+            "type": "boolean",
+            "description": "Whether the target existed at the viewed snapshot."
+          },
+          "is_dir": {
+            "type": "boolean",
+            "description": "Whether the target is a directory."
+          },
+          "line": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Optional 1-based line location parsed off a `:line[:col]` suffix\n(`NO_POS` when absent; JSON `null`).",
+            "minimum": 0
+          },
+          "modified_in_session": {
+            "type": "boolean",
+            "description": "Whether the file was modified during this session."
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Workspace-relative path (POSIX `/` separators), UTF-8."
+          }
+        }
+      },
       "ListAgentFsBranchesQuery": {
         "type": "object",
         "description": "Query parameters for `GET /api/v1/branches`.",
@@ -5375,6 +5482,72 @@
               "$ref": "#/components/schemas/ResearchThread"
             },
             "description": "List of research threads (sessions) for the task."
+          }
+        }
+      },
+      "ResolvePathRequest": {
+        "type": "object",
+        "description": "Request body for the on-demand fallback endpoint\n`POST /api/v1/sessions/{id}/resolve-path` (for manually selected text).\n\nThe broker forwards this to the executor that owns the workspace; the\nexecutor resolves it with the same index behind `list_session_files`\n(`specs/Public/Click-To-Open-File.md` §Transport).",
+        "required": [
+          "token"
+        ],
+        "properties": {
+          "at_snapshot": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional snapshot to scope resolution to."
+          },
+          "col": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional `:col` hint.",
+            "minimum": 0
+          },
+          "cwd": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional agent cwd (workspace-relative) to bias ranking."
+          },
+          "line": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional `:line` hint (overrides any suffix on the token).",
+            "minimum": 0
+          },
+          "token": {
+            "type": "string",
+            "description": "The manually selected token to resolve."
+          }
+        }
+      },
+      "ResolvePathResponse": {
+        "type": "object",
+        "description": "Response body for `POST /api/v1/sessions/{id}/resolve-path`.",
+        "required": [
+          "candidates",
+          "resolution"
+        ],
+        "properties": {
+          "candidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LinkTarget"
+            },
+            "description": "Ranked candidate targets (empty for `none`)."
+          },
+          "resolution": {
+            "$ref": "#/components/schemas/LinkResolution",
+            "description": "The resolution outcome: `none` | `unique` | `ambiguous`."
           }
         }
       },
@@ -7582,6 +7755,29 @@
               }
             ],
             "description": "Session-lifecycle: the native/third-party agent parked on a **blocking\nquestion** of a given kind, awaiting an answer delivered via\n`Session::deliver`. Emitted alongside `SessionAwaitingInput`. See\n`specs/Public/Agent-Question-Automation.md`."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionLinkSpansEvent",
+                "description": "Click-to-open-file source map: a batch of resolved link spans produced\neagerly by the executor's path resolver (see\n`specs/Public/Click-To-Open-File.md`). Carried as an ordinary session\nevent and persisted as an AHR `RecAgentEvent` (event-kind tag\n`EVENT_TAG_LINK_SPANS`); clients hit-test it to linkify content."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "link_spans"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Click-to-open-file source map: a batch of resolved link spans produced\neagerly by the executor's path resolver (see\n`specs/Public/Click-To-Open-File.md`). Carried as an ordinary session\nevent and persisted as an AHR `RecAgentEvent` (event-kind tag\n`EVENT_TAG_LINK_SPANS`); clients hit-test it to linkify content."
           }
         ]
       },
@@ -8281,6 +8477,36 @@
             "type": "integer",
             "format": "int64",
             "description": "Unix timestamp.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionLinkSpansEvent": {
+        "type": "object",
+        "description": "The link-span session event payload.\n\nCarries a batch of spans that share a `source` (activity text or terminal\ngrid). Persisted as an AHR `RecAgentEvent` (event-kind tag\n`EVENT_TAG_LINK_SPANS`) and streamed over the existing session-event stream.",
+        "required": [
+          "source",
+          "spans",
+          "timestamp"
+        ],
+        "properties": {
+          "source": {
+            "type": "integer",
+            "format": "int32",
+            "description": "[`SPAN_ACTIVITY`] or [`SPAN_TERMINAL`] — the source surface these spans\nlinkify.",
+            "minimum": 0
+          },
+          "spans": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LinkSpan"
+            },
+            "description": "The spans (source map entries)."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp (ns).",
             "minimum": 0
           }
         }

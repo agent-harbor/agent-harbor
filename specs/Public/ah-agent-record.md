@@ -266,6 +266,7 @@ The **SessionViewer UI** is the unified interface displayed by `ah agent record`
 - **TerminalState state machine:** Processes PTY output and snapshot events in chronological order through the unified pipeline, maintaining accurate terminal state at all times.
 - **Snapshot positioning:** When a snapshot is recorded, TerminalState associates the snapshot with the line that was active at that moment in the vt100 parser.
 - **Terminal viewport preservation:** During replay mode, when the current terminal dimensions differ from the recorded session's terminal dimensions, the viewer renders the recorded terminal content within a bordered frame that preserves the original terminal dimensions. If the current terminal is larger than the recorded session, the viewport appears as a bordered rectangle of the original size, centered or positioned appropriately. If the current terminal is smaller, the viewport is truncated with scrolling controls.
+  - **Shared principle (TUI and WebUI):** The agent terminal is a **fixed grid** (cols×rows) that generally differs from the display area, so Agent Harbor **preserves the terminal's grid and adapts the surrounding viewport around it** rather than reflowing the agent. The WebUI live Terminal panel applies the same principle — switching to it resizes the center column to accommodate the fixed grid (widen/collapse sidebar, fit-scale/scroll, or letterbox) and never auto-resizes the agent PTY; see [`WebUI-PRD.md`](WebUI-PRD.md) (Task Details → Live Terminal panel → Terminal size & column layout).
 
 During live recording mode, the terminal content is displayed without a frame to provide an immersive, full-screen experience.
 
@@ -329,6 +330,91 @@ contents at the snapshot point, which the viewer renders in the main viewport.
 - Clicking a gutter `▶` marker: Jump to that snapshot
 - Lines after the current snapshot are dimmed to indicate they won't be part of the branch
 - The instructions box at the bottom always stays visible
+
+### 6.0.2 Runtime UI Switch (native TUI ⇄ Agent Activity)
+
+The SessionViewer and the Agent Activity TUI (see
+[`Agent-Activity-TUI-PRD.md`](Agent-Activity-TUI-PRD.md)) are two views of the
+**same running session**. The user switches between them at run time — pressing
+`keys:toggle-agent-activity-ui` or clicking the **switch affordance in the
+footer** (a `Native ⇄ Activity` control). The switch is not a start-up choice:
+both view models stay hydrated while hidden (the SessionViewer keeps feeding PTY
+bytes to its vt100 `TerminalState`; the Agent Activity view keeps feeding the
+structured `SessionEvent` stream), so flipping is instantaneous and loss-free.
+When the Agent Activity view is opened for an already-running or recorded
+session, it catches up by reconstructing the timeline from the recorded session
+events (the AHR `RecAgentEvent` stream, or the daemon's paginated events API per
+[`Auto-Daemonization.md`](Auto-Daemonization.md)), then follows live — the same
+catch-up path the WebUI uses.
+
+### 6.0.3 Click-to-Open-File and Multiplexer Views
+
+The SessionViewer detects file paths in the terminal grid and makes them
+clickable. Clicking a path opens the file per
+[`Click-To-Open-File.md`](Click-To-Open-File.md): in the configured `$EDITOR`
+through the active terminal multiplexer (new pane / new window / existing editor
+per config), or — when Agent Harbor runs under its own multiplexer or under no
+multiplexer — as a **third view** inside the session viewer, a split pane
+(horizontal or vertical per config) hosting the editor. Path resolution is done
+**eagerly on the executor** — the recorder driving the session, co-located with
+the workspace (filename-index match at the viewed snapshot) — and delivered as a
+**source map carried in ordinary session events**: link spans persist as existing
+AHR `RecAgentEvent` records and stream over the existing session-event API,
+correlated to the terminal by `anchor_byte` — the same AHR record type and
+correlation that snapshot indicators use (§7, [`AHR-Event-Fusion.md`](AHR-Event-Fusion.md)),
+so replaying the AHR reproduces both the native TUI and its links with no new
+mechanism. The Agent Harbor server/daemon brokers but does not resolve. The viewer
+only consumes the map to draw the clickable overlay, hit-test the mouse, and open
+on click (no per-click round-trip). Links with multiple candidate targets open a disambiguation
+popup rendered by Agent Harbor's own multiplexer. See
+[`Click-To-Open-File.md`](Click-To-Open-File.md).
+
+### 6.0.4 View Composition — one compositor, no duplicated overlay code
+
+Everything the session viewer stacks on screen — the two switchable primary
+views (native TUI and Agent Activity), the in-viewer editor split, the
+click-to-open disambiguation popup, the tool-execution follower panes
+(`show-sandbox-execution` / `Ctrl+Shift+T`), and modal overlays — is composed by
+a **single view-composition layer** built from **`ah-mux-ah`'s building blocks**:
+its state-carrying types (`AhPane`, `TerminalState`), its split/layout tree
+(`SplitDirection`, `FocusDirection`, the layout nodes), and its render helpers
+(`render_terminal_state`, `render_pane_with_border`, `render_tab_bar`) — extended
+with a floating-overlay building block for popups (see
+[Terminal-Multiplexers/TUI-Multiplexers-Overview.md](Terminal-Multiplexers/TUI-Multiplexers-Overview.md)).
+The viewer composes these blocks directly (not by driving the AH-agnostic
+`Multiplexer` trait). Splits, popups, focus movement, and z-ordering are
+implemented **once** from these blocks and reused by every feature above, rather
+than each feature carrying its own bespoke overlay/split code. New viewer surfaces
+should be added as panes or overlays composed the same way. How a new pane is laid
+out **reuses the existing `SplitMode` algorithm** (`none` = full window, else split;
+see `crates/ah-tui-multiplexer/src/session_launcher.rs`) already used to open new
+session windows from the TUI dashboard — the same modes and code, not a parallel
+scheme.
+
+When a view is opened **full-screen** (`SplitMode::None`) or several views exist
+but only one is on screen, the **status bar carries a view switcher**: it shows
+the currently displayed view (which session / native TUI / Agent Activity / opened
+file) and lets the user move between them — a keyboard shortcut cycles views, and
+clicking the switcher opens a sub-menu (an `ah-mux-ah` popup) listing the session's
+primary views and each opened file, with the active one marked. With no files open
+this switcher **is** the Native ⇄ Activity toggle from §6.0.2; as files are opened
+it grows into the full list. It is governed by `session-viewer.view-switcher` and
+also drives the tool-execution follower panes.
+
+**Layered rendering (internal to the session viewer).** The session viewer is a
+**self-contained Ratatui surface**: it always composes `ah-mux-ah`'s building
+blocks _internally_ to split its own screen and render overlays, and it draws each
+frame in ordered passes — pane content first, then chrome
+(status bar/footer), then an **overlay pass** that draws popups, tooltips, and the
+**status-bar sub-menu expanding upward** _on top of_ the pane content, with correct
+z-order and clipping. This works the same whether the session viewer runs directly
+in a terminal or, when Agent Harbor is launched under an **outer multiplexer**, as
+a single sub-window (pane) of that outer mux: the whole viewer occupies one pane and
+still splits and overlays _inside_ it. The outer multiplexer therefore only matters
+as a **destination for new top-level panes/windows** (the `editor.placement`
+new-pane/new-window file-open path, a sibling of the viewer's pane); it never hosts
+the viewer's internal splits or overlays. There is no case where Agent Harbor needs
+to composite an overlay over an external multiplexer, and no overlay fallback.
 
 **Status Bar Indicators:**
 

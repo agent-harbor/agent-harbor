@@ -131,7 +131,9 @@ pub use agent_catalog::{
 };
 
 /// REST API-based task manager implementation.
-pub use rest_task_manager::{GenericRestTaskManager, RestApiClient, RestTaskManager};
+pub use rest_task_manager::{
+    GenericRestTaskManager, RestApiClient, RestTaskManager, session_event_from_contract,
+};
 
 /// Repository catalog and discovery infrastructure.
 pub use repository::{

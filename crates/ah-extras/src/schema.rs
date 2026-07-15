@@ -245,6 +245,22 @@ pub struct Credential {
     pub inject_as: InjectTarget,
 }
 
+/// The `[pricing]` table — declares that an Extra is a **paid** Extra whose
+/// install/launch is gated by a platform entitlement for `sku` (EX9).
+///
+/// A free / skills-only Extra omits `[pricing]` entirely. When present, the
+/// launch path consults the injectable `EntitlementSource`
+/// ([`crate::entitlement`]) for the requesting org; an unentitled (or
+/// unknown/fail-closed) SKU is REFUSED before any materialization or credential
+/// injection. See `specs/Public/Extras.md` §"Extras Marketplace" (Paid Extras).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pricing {
+    /// The platform price-catalog SKU that entitles this Extra (e.g.
+    /// `extra-figma-pro`). Non-empty; validated at parse time.
+    pub sku: String,
+}
+
 /// A `[[plugins]]` entry — an optional agent-native plugin/extension.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -315,6 +331,12 @@ pub struct ExtraManifest {
     /// `[requires]` — capability facets the Extra needs.
     #[serde(default)]
     pub requires: Requires,
+
+    /// `[pricing]` — optional PAID declaration (EX9). Present only for a paid
+    /// Extra; its `sku` gates install/launch through the platform entitlement.
+    /// A free / skills-only Extra omits it (`None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<Pricing>,
 }
 
 impl ExtraManifest {
@@ -355,6 +377,15 @@ impl ExtraManifest {
     /// user/org floor already permits it.
     pub fn is_privileged(&self) -> bool {
         !self.credentials.is_empty() || !self.mcp_servers.is_empty() || !self.plugins.is_empty()
+    }
+
+    /// The platform entitlement SKU this Extra requires when it is a **paid**
+    /// Extra (declares `[pricing]`), else `None` for a free / skills-only Extra
+    /// (EX9). The launch-time entitlement gate ([`crate::entitlement`]) consults
+    /// the [`EntitlementSource`](crate::entitlement::EntitlementSource) exactly
+    /// when this is `Some`.
+    pub fn paid_sku(&self) -> Option<&str> {
+        self.pricing.as_ref().map(|p| p.sku.as_str())
     }
 
     fn validate_inner(&self) -> Result<(), ExtraError> {
@@ -436,6 +467,17 @@ impl ExtraManifest {
                     ),
                     path,
                 )?;
+            }
+        }
+
+        // A `[pricing]` declaration (a paid Extra) must carry a non-empty `sku`
+        // so the launch-time entitlement gate has a catalog key to check.
+        if let Some(pricing) = &self.pricing {
+            if pricing.sku.trim().is_empty() {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': [pricing] sku must not be empty",
+                    self.name
+                )));
             }
         }
 
@@ -535,6 +577,12 @@ impl Extra {
     /// policy floor — see [`ExtraManifest::is_privileged`].
     pub fn is_privileged(&self) -> bool {
         self.manifest.is_privileged()
+    }
+
+    /// The paid-Extra entitlement SKU, if any — see [`ExtraManifest::paid_sku`].
+    /// `None` for a free / skills-only Extra.
+    pub fn paid_sku(&self) -> Option<&str> {
+        self.manifest.paid_sku()
     }
 
     /// The version identity combining `name`, `version`, and content hash.

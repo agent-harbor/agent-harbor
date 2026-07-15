@@ -3114,11 +3114,27 @@ impl AgentStartArgs {
         // clean tree. Keep the guard mutable and in scope so those sites reach it.
         let (mut extras_teardown_guard, extras_sandbox_posture) =
             self.apply_launch_extras(agent_software, &mut config)?;
-        // EX7: the effective `allow_network` after the trust-tier posture clamp.
-        // A third-party Extra set narrows network egress to off (coarse); this
-        // can only ever narrow, never widen, the requested `--allow-network`.
-        let extras_effective_allow_network =
-            extras_sandbox_posture.effective_allow_network(self.allow_network.unwrap_or(false));
+
+        // EX7/EX8: the effective `allow_network` after the trust-tier posture.
+        // A third-party Extra set narrows network egress; this can only ever
+        // narrow, never widen, the requested `--allow-network`.
+        //
+        // Linux realizes the EX8b DNS-informed dynamic per-host allowlist
+        // (deny-by-default nftables `output` chain with dynamic timeout sets +
+        // an in-netns filtering DNS resolver in the session netns), so a
+        // third-party set with declared `http`/`sse` MCP hosts keeps network on
+        // but restricted to those hosts. `resolve_extras_egress` passes the HOST
+        // allowlist through (the in-netns resolver resolves them dynamically and
+        // tracks CDN rotation), rather than pre-resolving to static IPs.
+        // Platforms without a per-host egress primitive (macOS: SBPL
+        // `network-outbound` is IP-literal, no SNI) collapse any restricted
+        // posture to the coarse clamp instead of faking per-host enforcement.
+        #[cfg(target_os = "linux")]
+        let (extras_effective_allow_network, extras_egress_allowlist_hosts) =
+            self.resolve_extras_egress(&extras_sandbox_posture);
+        #[cfg(not(target_os = "linux"))]
+        let extras_effective_allow_network = extras_sandbox_posture
+            .coarse_effective_allow_network(self.allow_network.unwrap_or(false));
 
         // If --with-desktop is set, generate MCP config and inject env vars
         #[cfg(target_os = "linux")]
@@ -3556,6 +3572,19 @@ impl AgentStartArgs {
                     agentfs_interpose_runtime_dir: None,
                     allow_containers: false, // Container workloads not configured for agent start
                     init_files: vec![],
+                    // EX8 static-IP fallback: unused on the EX8b path (the
+                    // dynamic host allowlist below supersedes it). Kept empty so
+                    // the sandbox takes the DNS-informed dynamic path.
+                    egress_allowlist_ips: Vec::new(),
+                    // EX8b: deny-by-default DNS-informed dynamic per-host egress
+                    // allowlist. Empty unless a third-party Extra declared
+                    // reachable MCP hosts; when set, the sandbox installs the
+                    // dynamic-set nftables `output` chain + an in-netns filtering
+                    // DNS resolver that admits only these hosts' resolved IPs
+                    // (tracking CDN rotation on every re-resolution).
+                    egress_allowlist_hosts: extras_egress_allowlist_hosts.clone(),
+                    dns_upstream: None,
+                    dns_min_ttl_secs: None,
                 };
 
                 sandbox = sandbox.with_process_config(process_config);
@@ -4692,6 +4721,7 @@ impl AgentStartArgs {
             Vec<crate::agent::extras_launch::ResolvedExtra>,
         )>,
     > {
+        use crate::agent::extras_entitlement;
         use crate::agent::extras_launch::{self, DirExtraStore};
         use ah_extras::RevocationList;
 
@@ -4743,6 +4773,22 @@ impl AgentStartArgs {
         if resolved.is_empty() {
             return Ok(None);
         }
+
+        // EX9: gate PAID Extras (those declaring a `[pricing]` sku) on platform
+        // entitlement — fail-closed BEFORE any materialization / credential
+        // injection (local) or remote bundling. This is the single production
+        // chokepoint feeding both executor paths, so an UNENTITLED paid Extra is
+        // refused for either. Free Extras (no sku) never consult the source.
+        // The production source is the platform entitlement endpoint client
+        // (`GET /api/v1/orgs/:org/entitlements/:sku`, PM1), built from `[network]
+        // service-base-url` + `AH_PLATFORM_ORG` / `AH_PLATFORM_TOKEN`; with no
+        // platform configured a paid Extra resolves fail-closed and is refused.
+        let entitlement_source = extras_entitlement::PlatformEntitlementSource::new(
+            config_result.config.network().service_base_url.clone(),
+            extras_entitlement::platform_token_from_env(),
+        );
+        let org = extras_entitlement::platform_org_from_env();
+        extras_launch::gate_paid_extras(&resolved, &entitlement_source, org.as_deref())?;
 
         Ok(Some((per_scope, resolved)))
     }
@@ -4839,12 +4885,18 @@ impl AgentStartArgs {
             None => return Ok(unrestricted()),
         };
 
-        // EX7: derive the coarse sandbox posture from the effective set's trust
-        // tier. A third-party Extra (introduced by an untrusted workspace scope)
-        // clamps `allow_network` off for the session; the fine-grained per-host
-        // egress allowlist is deferred (Sandbox-Profiles). Applied by the caller
-        // before sandbox setup.
-        let posture = ExtrasSandboxPosture::for_tier(trust_tier_for_launch(&per_scope, &resolved));
+        // EX7/EX8: derive the sandbox egress posture from the effective set's
+        // trust tier. A third-party Extra (introduced by an untrusted workspace
+        // scope) that declares `http`/`sse` MCP servers restricts the session's
+        // egress to exactly those declared hosts (EX8 per-host allowlist,
+        // enforced by the sandbox nftables ruleset on Linux); a third-party set
+        // with no reachable MCP host keeps the coarse EX7 clamp (network off).
+        // Applied by the caller before sandbox setup.
+        let egress_hosts = extras_launch::declared_egress_hosts(&resolved);
+        let posture = ExtrasSandboxPosture::for_tier(
+            trust_tier_for_launch(&per_scope, &resolved),
+            egress_hosts,
+        );
         for note in &posture.notes {
             tracing::info!(target: "ah::agent::extras", "{note}");
         }
@@ -4893,6 +4945,37 @@ impl AgentStartArgs {
         );
 
         Ok((Some(ExtrasTeardownGuard::new(&materialized)), posture))
+    }
+
+    /// EX8b: compute the effective `allow_network` and the per-host egress
+    /// **host allowlist** for a Linux launch from the trust-tier posture.
+    ///
+    /// - No per-host allowlist ⇒ `(posture.effective_allow_network(requested), [])`
+    ///   (first-party unrestricted; a hostless third-party set keeps the coarse
+    ///   clamp inside the posture).
+    /// - A per-host allowlist ⇒ keep network on and pass the declared HOSTS
+    ///   through. Unlike EX8, the launch does **not** pre-resolve them to static
+    ///   IPs: the in-netns filtering DNS resolver resolves them dynamically at
+    ///   session time and tracks CDN rotation on every re-resolution. Deny-by-
+    ///   default still holds — a host that never resolves is simply never
+    ///   reachable (no launch-time clamp needed).
+    #[cfg(target_os = "linux")]
+    fn resolve_extras_egress(
+        &self,
+        posture: &crate::agent::extras_launch::ExtrasSandboxPosture,
+    ) -> (bool, Vec<String>) {
+        let requested = self.allow_network.unwrap_or(false);
+        let effective = posture.effective_allow_network(requested);
+        if !effective || posture.egress_hosts.is_empty() {
+            return (effective, Vec::new());
+        }
+        tracing::info!(
+            target: "ah::agent::extras",
+            hosts = ?posture.egress_hosts,
+            "EX8b: restricting session egress to the declared MCP host(s) via the \
+             in-netns filtering DNS resolver (dynamic allowlist, CDN-rotation aware)"
+        );
+        (true, posture.egress_hosts.clone())
     }
 
     /// Resolve every credential target the resolved Extras declare from the

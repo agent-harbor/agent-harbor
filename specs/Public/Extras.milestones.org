@@ -1027,12 +1027,25 @@
       Vitest tests (`js-libs/rest-client/tests/extras.test.ts`;
       `webui/app/src/routes/(app)/__tests__/settings.extras.test.tsx`),
       both green; `webui type-check` green.
-    - [ ] GUI/web surface — toggle per-task Extras and browse/install from
-      the Marketplace. *Outstanding* — the browse-catalog REST endpoint
-      prerequisite now EXISTS (D10 landed `GET /api/v1/marketplace/extras`,
-      surfaced in a `apps/agent-harbor.com` browse page), but the SolidJS
-      `webui/app` per-task/default-Extras panel itself is still out of scope
-      for D9 and keeps EX5 `partially_completed`.
+    - [X] GUI/web surface — browse the Marketplace + purchase paid Extras.
+      **RESOLVED by PM2** (`platform/specs/Platform-Commercial.milestones.org`
+      M24): the AUTHENTICATED, in-product Marketplace feature-slot — a SolidJS
+      platform component (`platform/src/marketplace/MarketplacePage.tsx` +
+      `viewmodel/marketplace-vm.ts`) mounted by the product app via the
+      thin-shell/contract-seam pattern (`webui/app/src/routes/portal/
+      marketplace.tsx`, `@agent-harbor/platform-contract/marketplace`). It lists
+      the per-Extra SKU catalog (PM1 `GET /api/v1/catalog/extras`) with each
+      paid Extra's live entitlement state (PM1
+      `GET /api/v1/orgs/:org/entitlements/:sku`) and an Entitled/Purchase/
+      Contact-Sales CTA, browses the free/community registry (D10
+      `GET /api/v1/marketplace/extras`), and drives paid purchase via a Stripe
+      Checkout redirect (`POST /api/v1/orgs/:org/extras/:sku/checkout`). Proven
+      by a Vitest viewmodel test + a rest-client method test + a Rust checkout-
+      forward PG test; the LIVE-Stripe redirect assertion is deferred honestly
+      (localstripe lacks `/v1/checkout/sessions`) — the purchase flow is proven
+      against an in-process BillingClient/API double. The remaining EX5 GUI gap
+      is only the per-task Extras toggle inside a task-launch surface (not the
+      Marketplace), so EX5 stays `partially_completed` on that one item.
 
 *** Verification
     - test_name: verify_ah_extras_subcommands
@@ -1163,12 +1176,19 @@
       the existing `settings.test.tsx` (12 tests) still passes. The
       regenerated `js-libs/rest-client/dist` (tracked build output) carries
       the new methods/types.
-    - **GUI/web Marketplace browse/install UI + per-task toggle** —
-      *Outstanding* — the Marketplace-catalog browse REST endpoint
-      prerequisite now EXISTS (D10: `GET /api/v1/marketplace/extras` + a
-      `apps/agent-harbor.com` browse page), but the SolidJS `webui/app`
-      per-task/default panel is still unbuilt; keeps EX5
-      `partially_completed`.
+    - **In-product Marketplace browse + paid purchase UI** — **DONE (PM2)**.
+      The AUTHENTICATED, in-product Marketplace feature-slot landed as a SolidJS
+      platform component + webui thin-shell (`platform/src/marketplace/` +
+      `webui/app/src/routes/portal/marketplace.tsx` over
+      `@agent-harbor/platform-contract/marketplace`): it browses the per-Extra
+      SKU catalog (PM1) with live entitlement state, browses the free/community
+      registry (D10), and purchases paid Extras via a Stripe Checkout redirect
+      (`POST /api/v1/orgs/:org/extras/:sku/checkout`, a new per-SKU route).
+      Vitest viewmodel test + rest-client method test + a Rust checkout-forward
+      PG test all pass; the live-Stripe redirect assertion is deferred honestly
+      (localstripe gap) and proven with an in-process double. See
+      `platform/specs/Platform-Commercial.milestones.org` M24. The only EX5 GUI
+      item still open is the per-task Extras toggle inside a task-launch surface.
     - **`install` Marketplace fetch** + **`publish`**: both reduce to the
       EX6 Marketplace (fetch→verify→add-from-file; `publication.approve`
       gate). EX5a implements the add-from-file half and returns honest
@@ -1240,6 +1260,23 @@
    static marketing browse page (install remains the CLI/GUI path), and the
    EX5 WebUI default-Extras panel is deferred for its own prerequisite
    reasons.
+
+   PM2 (`platform/specs/Platform-Commercial.milestones.org` M24) then BUILT the
+   *authenticated, in-product* counterpart to D10's public marketing browse:
+   the in-app Marketplace feature-slot (a SolidJS platform component +
+   `webui/app` thin-shell over `@agent-harbor/platform-contract/marketplace`).
+   Where D10 is a read-only public catalog, PM2 adds the entitlement-aware,
+   purchasable surface — it consumes PM1's per-Extra SKU catalog + entitlement
+   check to show each paid Extra's Entitled/Purchase/Contact-Sales state, and
+   drives paid purchase through a NEW per-SKU Stripe Checkout route (`POST
+   /api/v1/orgs/:org/extras/:sku/checkout`). This closes the "optional paid
+   Extras" cross-repo gap on the CLIENT/UI side (the PM1 entitlement backend +
+   the EX9 client gate landed earlier); the LIVE-Stripe checkout assertion is
+   deferred honestly because localstripe lacks `/v1/checkout/sessions` — the
+   purchase flow is proven with an in-process viewmodel/API double + a Rust
+   checkout-forward PG test against a recording BillingClient. EX6 still tracks
+   the broader paid-Extras productization as ongoing, but the in-product browse
+   + purchase UI is delivered.
 
 *** Deliverables
     - [X] Website Marketplace surface: browse/search Extras, view a
@@ -1442,8 +1479,22 @@
     - **Paid Extras / price catalog** — entitlement through the platform
       versioned price catalog (cross-repo `platform/` submodule,
       `Platform-Commercial.md`); optional (spec: "Paid Extras **(if any)**"),
-      untested by EX6's tests. This is the SOLE reason EX6 remains
-      `partially_completed`.
+      untested by EX6's tests.
+      **UPDATE (2026-07-14): the CLIENT-SIDE entitlement gate LANDED in EX9.**
+      The in-repo half — the manifest `[pricing] sku`, the injectable
+      `EntitlementSource` trait + fail-closed launch gate, the production
+      `PlatformEntitlementSource` wired to the documented platform endpoint
+      `GET /api/v1/orgs/:org/entitlements/:sku`, and the real two-directional
+      `verify_paid_extra_refused_without_entitlement` test — is DONE and tested
+      (see `** EX9`). The remaining work is the SERVER side (the SKU
+      price-catalog entry + per-SKU entitlement query + that endpoint), which
+      lives in the cross-repo `platform/` submodule and is tracked as **PM1**
+      (access-gated). EX9 built the seam so its production deny path is the
+      DEFAULT and genuinely reachable (no platform ⇒ paid Extras refused), so it
+      is not the theater the D11 investigation warned against; it flips from
+      "refuse (no backend)" to "ask the backend" once PM1 serves the endpoint,
+      with no client change. This remaining PM1 server work is the SOLE reason
+      EX6 stays `partially_completed`.
       **D11 investigation (2026-07-14): remains OPEN — CROSS-REPO (`platform/`).
       A genuine in-repo entitlement gate is NOT warranted today: the platform
       does not model per-Extra entitlement, so an in-repo `EntitlementSource`
@@ -1515,9 +1566,20 @@
          path (which already `path`-depends on `ah-platform-api`, hence
          transitively `ah-billing::entitlement`). Ship a REAL two-directional
          test: a fake `EntitlementSource` that DENIES a paid Extra's SKU ⇒
-         install refused; an entitled one ⇒ installs. This item may flip to
-         `[X]` only when (1) is landed in `platform/` AND that real
-         deny/allow test passes — until then it is honestly DEFERRED, not faked.
+         install refused; an entitled one ⇒ installs.
+      **RESOLUTION (2026-07-14): the in-repo side (2) SHIPPED as EX9** — the
+      `[pricing] sku`, the injectable `EntitlementSource` trait + fail-closed
+      gate, the production `PlatformEntitlementSource`, and the REAL
+      two-directional `verify_paid_extra_refused_without_entitlement` test. Two
+      refinements over the sketch above: the load-bearing refusal is at LAUNCH
+      (matching EX7 revocation) rather than install, and the seam sidesteps the
+      "unreachable deny path" concern by making the production DEFAULT the deny
+      path (no configured platform ⇒ paid Extras refused) — so it is genuine
+      today with the mock exercising enforcement, not a check that always
+      passes. Only the platform side (1) — the Extra SKU catalog + per-SKU
+      entitlement endpoint — remains, tracked as **PM1** (cross-repo
+      `platform/`, access-gated); when it lands the live wiring flips on with no
+      client change.
 
 ** EX7: Trust, Sandboxing & Capability Auditing
    :PROPERTIES:
@@ -1671,12 +1733,25 @@
     - specs/Public/configuration-keys-inventory.md - §4c extended with the `[extras.trust]` keys.
 
 *** Outstanding Tasks
-    - [ ] Fine-grained per-host network egress allowlist for a third-party
+    - [X] Fine-grained per-host network egress allowlist for a third-party
       Extra (allow only its declared MCP `http`/`sse` egress hosts) rather
       than the coarse all-or-nothing `allow_network=false` clamp. Requires
       the (unimplemented) Sandbox-Profiles egress machinery + wiring
       Inbound-Agent-Policies' `egress_policy` into the local sandbox; the
       coarse clamp is the honest interim posture.
+      **SUPERSEDED BY EX8 (2026-07-14): RESOLVED via implementation path 2 —
+      the L3 nftables-in-netns allowlist.** EX8 ships genuine per-host egress
+      enforcement (deny-by-default nftables `output` chain installed inside the
+      session's own network namespace under the user-ns's CAP_NET_ADMIN,
+      admitting only the resolved allowlist IPs + loopback + the slirp resolver)
+      and the REQUIRED two-directional hermetic test
+      `verify_third_party_extra_egress_allowlist_enforced`
+      (`crates/sandbox-core/tests/egress_allowlist_e2e.rs`) — an allowlisted
+      host IS reachable and a non-allowlisted host is BLOCKED from inside the
+      sandboxed session. The preferred brokered L7 SNI proxy (path 1) remains
+      the robust follow-up (host-based, CDN-IP-rotation-proof); see EX8
+      *Implementation Details* for the honest IP-based limitation. Original
+      investigation retained below for the record.
       **D5 investigation (2026-07-14): remains OPEN — a genuine per-host egress
       allowlist is NOT feasible on the in-repo primitives, and the
       nearest-looking scaffold is NOT an egress allowlist.** Findings:
@@ -1831,6 +1906,405 @@
       `install_propagates_registry_revocations_to_local_list`
       (`crates/ah-extras/tests/marketplace.rs`, scope + dedup/idempotency +
       non-clobber) and a `merge_entries_for_name` unit test.
+
+** EX8: Per-Host Network Egress Allowlist for Third-Party Extras
+   :PROPERTIES:
+   :status: completed
+   :depends_on: EX7
+   :complexity: medium
+   :END:
+
+   Realize the genuine per-host egress enforcement that EX7's D5 correctly
+   DEFERRED (the coarse `allow_network=false` clamp was the honest interim
+   posture). A third-party Extra that declares `http`/`sse` MCP servers is no
+   longer forced entirely offline: its declared egress hosts are collected and
+   the session is confined to reach ONLY those hosts — a non-allowlisted host is
+   genuinely UNREACHABLE from inside the sandboxed session while an allowlisted
+   (declared MCP) host stays reachable. A third-party set with no reachable MCP
+   host keeps the EX7 coarse clamp (deny-by-default, never open); first-party
+   sessions are unaffected.
+
+   **Mechanism chosen: D5 implementation path 2 — the L3 nftables-in-netns IP
+   allowlist.** The session already runs in a caller-owned user namespace whose
+   PID-1 grandchild holds `CAP_NET_ADMIN` over its OWN private network namespace
+   (proven: it already runs `ip link set lo up` and slirp4netns `--configure`
+   inside), so a deny-by-default nftables `output` chain is installable WITHOUT
+   host root. The preferred brokered L7 SNI proxy (D5 path 1 — host-based, so
+   robust to CDN IP rotation) is deliberately left as the robust follow-up; see
+   *Implementation Details* for why the interim IP mechanism was shipped and its
+   honest limitations. The bar EX8 meets is REAL enforcement proven by a REAL
+   two-directional hermetic test — no security theater, no `#[ignore]`.
+
+*** Deliverables
+    - [X] `ExtrasSandboxPosture` carries the third-party Extra's declared
+      `http`/`sse` MCP egress hosts. `ExtrasSandboxPosture` gains
+      `egress_hosts: Vec<String>` alongside `clamp_network`
+      (`crates/ah-cli/src/agent/extras_launch.rs`); `for_tier(tier,
+      egress_hosts)` maps: first-party ⇒ unrestricted; third-party WITH declared
+      hosts ⇒ per-host allowlist (network kept ON, `clamp_network=false`, hosts
+      recorded); third-party WITHOUT declared hosts ⇒ the coarse EX7 clamp
+      (network OFF). Hosts are collected by `declared_egress_hosts`, which pulls
+      the bare host from each `McpServer.url` whose `transport_type` is
+      `http`/`sse` (`stdio`/`local` MCP servers make no agent-runtime egress and
+      contribute nothing), deduped.
+    - [X] Genuine per-host egress enforcement applied to a third-party session.
+      `ProcessConfig.egress_allowlist_ips: Vec<IpAddr>` (sandbox-core); when
+      non-empty AND `allow_internet`, the grandchild installs (fail-closed) a
+      deny-by-default nftables ruleset in its netns via `nft -f -`
+      (`build_egress_nft_ruleset` + `ProcessManager::setup_egress_firewall`,
+      `crates/sandbox-core/src/process/mod.rs`). The `inet` `output` chain has
+      `policy drop` and accepts only loopback, DNS to the slirp resolver
+      (`10.0.2.3:53`), and `ip daddr` / `ip6 daddr` of the allowlisted IPs.
+      Wiring: `AgentStartArgs::resolve_extras_egress` resolves the posture's
+      `egress_hosts` → IPs (`resolve_egress_allowlist_ips`) and threads them
+      into the `start.rs` `ProcessConfig`; if a third-party set declared hosts
+      but NONE resolve, it FAILS CLOSED (clamps network off) rather than run
+      unrestricted. First-party sessions pass an empty allowlist (no filter).
+    - [X] macOS honesty. macOS has no per-host egress primitive (SBPL
+      `network-outbound` is IP-literal, no SNI), so the macOS launch path uses
+      `ExtrasSandboxPosture::coarse_effective_allow_network`, which collapses ANY
+      restricted posture (a clamp OR a non-empty per-host allowlist that cannot
+      be enforced) to network-off rather than faking per-host enforcement.
+      Linux-first; per-host enforcement is genuine only on Linux.
+
+*** Verification
+    - `verify_third_party_extra_egress_allowlist_enforced`
+      (`crates/sandbox-core/tests/egress_allowlist_e2e.rs`): the REQUIRED
+      two-directional hermetic proof. It discovers two DISTINCT non-loopback
+      host IPv4 addresses at runtime, binds a backend HTTP listener on each (A =
+      allowlisted, B = denied — distinct IPs so the `ip daddr` rule is genuinely
+      exercised), then launches a real sandboxed session (`ProcessManager::
+      exec_as_pid1` with `allow_internet=true` and `egress_allowlist_ips=[A]`,
+      i.e. the third-party posture's resolved allowlist) and, from INSIDE the
+      session, asserts A is REACHABLE and B is REFUSED/blocked. It cross-checks
+      the backends' in-sandbox hit counters (A ≥ 1, B = 0). Self-gates on
+      Linux + unprivileged userns + `slirp4netns` + `nft` + `curl` + ≥ 2 host
+      IPs; where those hold it RUNS the real enforcement (it is NOT a vacuous
+      skip). **Ran and PASSED here** (~4 s; the in-sandbox probe printed
+      `EX8-OK: A reachable, B blocked`).
+    - `test_trust_tier_maps_to_sandbox_posture`,
+      `test_declared_egress_hosts_from_resolved`, `test_egress_host_from_url`
+      (`crates/ah-cli/src/agent/extras_launch.rs`): the posture derivation —
+      first-party unrestricted; third-party hostless ⇒ coarse clamp; third-party
+      with hosts ⇒ per-host allowlist (network on, coarse-collapse on macOS);
+      `http`/`sse`-only host collection (deduped, `stdio` ignored); URL host
+      extraction across scheme/port/path/userinfo/IPv6.
+
+*** Implementation Details
+    - *Why the netns lives at `tap0`.* `create_sandbox` builds a private net
+      namespace (`net_ns: true`) whose SOLE uplink, when `allow_network`, is the
+      slirp4netns `tap0` device (`spawn_slirp4netns_with_fd`). slirp4netns runs
+      a userspace TCP/IP stack in the HOST netns and connects OUT from there,
+      preserving the guest's intended destination IP — so an `ip daddr` rule in
+      the guest netns genuinely discriminates per destination. The firewall is
+      installed by the grandchild (PID 1) right after `setup_network_isolation`
+      brings up loopback and BEFORE `execvp`, holding CAP_NET_ADMIN over its own
+      netns. It does NOT depend on `tap0` being up yet (nft matches by address at
+      packet time) and does NOT interfere with slirp's netlink-based `--configure`
+      (nft ip filtering never touches AF_NETLINK).
+    - *Fail-closed.* If `nft` is absent or rejects the ruleset the grandchild
+      `exit(1)`s the session rather than run with unrestricted network. If the
+      declared hosts do not resolve to any IP, `start.rs` clamps network off.
+      A third-party set with no `http`/`sse` host keeps the EX7 coarse clamp.
+    - *Honest limitation (IP-based, not SNI).* The allowlist is the A/AAAA
+      records resolved ONCE at launch (on the host resolver). Consequences,
+      documented not faked: (a) CDN IP rotation AFTER launch is not tracked
+      (a rotated IP is blocked); (b) virtual hosts sharing an IP cannot be
+      split; (c) in-namespace name resolution relies on the slirp resolver
+      (`10.0.2.3:53`, which the ruleset permits).
+      **RESOLVED BY EX8b (2026-07-14):** consequence (a) — CDN IP rotation — is
+      now tracked by the DNS-informed dynamic allowlist (an in-netns filtering
+      resolver populates an nftables timeout set on every re-resolution). The
+      residual domain-fronting / shared-CDN-edge / DoH-DoT gap is retained as the
+      SNI-proxy follow-up (D5 path 1 — a brokered L7 proxy filtering by TLS SNI /
+      CONNECT host, the Sandbox-Profiles "brokered egress only" design and the
+      realization of Inbound-Agent-Policies' `egress_policy`). EX8 shipped the
+      genuine interim enforcement + the two-directional test the D5 note required
+      before the item could flip; EX8b upgraded it to be rotation-proof; the SNI
+      broker remains the tracked follow-up.
+    - *Security-monotonic.* The posture can only ever NARROW the requested
+      `--allow-network` (a per-host allowlist restricts an otherwise-open
+      network to the declared hosts; it never widens a denied session).
+
+*** Key Source Files
+    - `crates/sandbox-core/src/process/mod.rs` — `ProcessConfig.
+      egress_allowlist_ips`, `build_egress_nft_ruleset`,
+      `ProcessManager::setup_egress_firewall`, and the fail-closed grandchild
+      install site.
+    - `crates/sandbox-core/tests/egress_allowlist_e2e.rs` — the two-directional
+      hermetic test `verify_third_party_extra_egress_allowlist_enforced`.
+    - `crates/ah-cli/src/agent/extras_launch.rs` — `ExtrasSandboxPosture.
+      egress_hosts`, `for_tier`, `coarse_effective_allow_network`,
+      `declared_egress_hosts`, `egress_host_from_url`, and the posture unit
+      tests.
+    - `crates/ah-cli/src/agent/start.rs` — `declared_egress_hosts` producer at
+      the launch seam, `resolve_extras_egress` / `resolve_egress_allowlist_ips`,
+      and the `ProcessConfig.egress_allowlist_ips` threading (with the macOS
+      coarse-collapse).
+
+** EX8b: DNS-Informed Dynamic Egress Allowlist (toFQDN)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: EX8
+   :complexity: medium
+   :END:
+
+   Upgrade EX8's STATIC per-host allowlist (declared MCP hostnames resolved to
+   IPs ONCE at launch) to the robust, production-grade **DNS-informed dynamic**
+   allowlist — the `toFQDN` / Cilium / Alibaba-OpenSandbox `dns+nft` pattern —
+   running ENTIRELY inside the sandbox netns, so the slirp4netns guest→host-
+   loopback restriction that blocked EX8's out-of-netns SNI broker does not
+   apply. This RESOLVES EX8's acknowledged CDN-IP-rotation limitation: every
+   re-resolution refreshes the firewall set with the current IPs. Deny-by-default
+   is preserved and setup is fail-closed. First-party / no-Extras sessions are
+   unchanged. The bar met: REAL enforcement proven by a REAL hermetic test that
+   ACTUALLY runs the mechanism — allow + deny + CDN-rotation — no theater.
+
+*** Deliverables
+    - [X] In-netns filtering DNS resolver
+      (`crates/sandbox-core/src/process/dns_filter.rs`). A minimal, self-
+      contained (no new deps), compression-aware DNS parser + a forwarding
+      resolver that binds a netns-local `127.0.0.1:53`. Per query it parses the
+      QNAME and checks it against the Extra's declared MCP-host allowlist
+      (`AllowlistMatcher`: exact + `*.suffix` wildcard / `matchPattern`, case-
+      insensitive, trailing-dot-normalized). **Allowed** → forward upstream over
+      a firewall-marked UDP socket, extract every A/AAAA answer, add its IP to the
+      nftables dynamic timeout set (timeout = `max(DNS TTL, min-TTL floor)`)
+      BEFORE relaying the answer (so the guest never races a connect ahead of the
+      firewall update), then relay. **Denied** → synthesize `NXDOMAIN` so the
+      guest cannot resolve. Unit-tested (7 tests): matcher exact/wildcard/star,
+      question parse round-trip, NXDOMAIN shape, A/AAAA extraction across
+      compression pointers, ruleset shape, truncated-message rejection.
+    - [X] Upgraded deny-by-default nftables ruleset
+      (`build_dynamic_egress_nft_ruleset`). The `inet ah_egress` table has two
+      dynamic sets — `allowed_egress { type ipv4_addr; flags timeout; }` and
+      `allowed_egress6` (ipv6) — and an `output` chain with `policy drop`
+      accepting only: `oifname "lo"` (guest↔resolver), the resolver's **marked**
+      (`meta mark 0x1`) upstream DNS (`SO_MARK` set via `setsockopt`, so the guest
+      cannot bypass the filter by querying the upstream directly — robust
+      regardless of UID mapping), and `ip daddr @allowed_egress` /
+      `ip6 daddr @allowed_egress6`. The resolver populates the sets with
+      `nft add element … timeout Ns` (re-adding refreshes the timeout — the
+      CDN-rotation tracking).
+    - [X] Guest DNS wiring + fail-closed launch integration
+      (`ProcessManager::setup_dynamic_egress_firewall`,
+      `wire_guest_resolv_conf`, `hide_nscd_socket`, `spawn_filtering_resolver`).
+      The grandchild (PID 1, `CAP_NET_ADMIN` over its own netns), after loopback
+      is up and BEFORE the guest execs: installs the dynamic ruleset; bind-mounts
+      a resolver `resolv.conf` (`nameserver 127.0.0.1`) and an `nsswitch.conf`
+      whose `hosts:` line is forced to `files dns` over `/etc`; shadows any host
+      `nscd` socket with a tmpfs (else glibc routes `getaddrinfo` through the
+      HOST's nscd, bypassing the in-netns resolver entirely — the load-bearing
+      integration fix discovered on this NixOS host); then forks the resolver and
+      waits on a readiness pipe so the guest execs only once it is listening. Any
+      failure aborts the session (fail-closed). The resolver runs as a child of
+      PID 1, so the PID-namespace teardown after the guest exits SIGKILLs it — no
+      explicit teardown.
+    - [X] Launch posture passes the HOST allowlist, not pre-resolved IPs.
+      `ProcessConfig` gains `egress_allowlist_hosts: Vec<String>`,
+      `dns_upstream: Option<SocketAddr>` (defaults to slirp's `10.0.2.3:53`), and
+      `dns_min_ttl_secs: Option<u32>` (default `DEFAULT_DNS_MIN_TTL_SECS = 30`).
+      `AgentStartArgs::resolve_extras_egress` now threads the posture's declared
+      HOSTS through (dropping the launch-time static-IP resolution;
+      `resolve_egress_allowlist_ips` removed) so the in-netns resolver resolves
+      dynamically. The EX8 static-IP path (`egress_allowlist_ips` +
+      `setup_egress_firewall`) is retained as the fallback used only when the host
+      allowlist is empty. First-party / hostless third-party / macOS behavior is
+      unchanged.
+
+*** Verification
+    - `verify_third_party_extra_dns_egress_allowlist_enforced`
+      (`crates/sandbox-core/tests/egress_allowlist_e2e.rs`): the REQUIRED
+      hermetic proof that ACTUALLY runs the mechanism (self-gates on Linux +
+      userns + `slirp4netns` + `nft` + `curl` + ≥ 2 host IPs; RUNS here — not a
+      vacuous skip). It binds two backends on two DISTINCT host IPs sharing one
+      port (so a single hostname's A answer can rotate between them), a
+      test-controlled **upstream DNS stub** (answers `allowed.test` → IP_A while
+      phase 0, → IP_B once flipped; NODATA for AAAA; NXDOMAIN otherwise), and a
+      **control endpoint** that flips the phase on demand. Then, from INSIDE a
+      real sandbox session (`ProcessConfig.egress_allowlist_hosts=["allowed.test"]`,
+      `dns_upstream=stub`), it proves all three: **(1) allow** — `allowed.test`
+      resolves through the in-netns resolver and the guest reaches IP_A; **(2)
+      deny** — `denied.test` returns `NXDOMAIN` (guest cannot resolve) AND a
+      direct connect to the non-allowlisted IP_B is dropped (deny-by-default);
+      **(3) CDN rotation** — after the control hit flips the upstream answer to
+      IP_B, re-resolution admits IP_B and the guest reaches the NEW IP, then after
+      a wait exceeding the element timeout the OLD IP_A falls out of the set and
+      becomes unreachable while the refreshed IP_B stays reachable. Cross-checked
+      by the backends' + control's in-sandbox hit counters. **Ran and PASSED
+      here** (~15 s; in-sandbox probe printed `EX8b-OK: allow + deny +
+      CDN-rotation proven`; stable across repeated runs). EX8's
+      `verify_third_party_extra_egress_allowlist_enforced` (static path) still
+      passes.
+    - `dns_filter` unit module (7 tests) — the parser/matcher/ruleset units.
+
+*** Implementation Details
+    - *Why fully in-netns.* Resolver + nftables + guest share the netns, so there
+      is no guest→host-loopback (the slirp restriction that blocked an out-of-
+      netns broker) and no TLS MITM. The resolver forks off the still-privileged
+      namespace root BEFORE the guest's capability drop, so it keeps
+      `CAP_NET_ADMIN` for `SO_MARK` + `nft add element`.
+    - *Guest cannot bypass the filter.* `hosts: files dns` + hidden nscd force
+      glibc through the in-netns resolver; the marked-only upstream rule stops a
+      guest from querying `10.0.2.3` directly; deny-by-default drops any hard-
+      coded IP not in the timeout set.
+    - *Honest residuals (retained, not faked).* DNS-based filtering authorizes
+      *IPs* keyed on the *name the guest asked for*; it does not verify the TLS
+      **SNI** actually sent — so domain-fronting, a shared-CDN edge IP reused by
+      an unintended origin (the "Underminr" class), or a guest doing its own
+      **DoH/DoT** resolution can still reach an origin the allowlist did not
+      intend. The transparent SNI-inspecting proxy in the netns (tier 3) is the
+      ultimate hardening step (D5 path 1 / Sandbox-Profiles brokered egress).
+
+*** Key Source Files
+    - `crates/sandbox-core/src/process/dns_filter.rs` — the filtering resolver,
+      DNS parser, `AllowlistMatcher`, dynamic-set population, and
+      `build_dynamic_egress_nft_ruleset`.
+    - `crates/sandbox-core/src/process/mod.rs` —
+      `ProcessConfig.{egress_allowlist_hosts,dns_upstream,dns_min_ttl_secs}`,
+      `setup_dynamic_egress_firewall`, `wire_guest_resolv_conf`,
+      `hide_nscd_socket`, `spawn_filtering_resolver`, and the grandchild
+      dynamic-vs-static branch.
+    - `crates/sandbox-core/tests/egress_allowlist_e2e.rs` —
+      `verify_third_party_extra_dns_egress_allowlist_enforced` (stub DNS +
+      control endpoint + three-way proof).
+    - `crates/ah-cli/src/agent/start.rs` — `resolve_extras_egress` now passes the
+      HOST allowlist into `ProcessConfig.egress_allowlist_hosts`.
+
+** EX9: Paid Extras Install/Launch Entitlement Gate (Client-Side)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: EX4 EX6 EX7
+   :complexity: medium
+   :END:
+
+   The client-side half of paid Extras: a paid Extra declares a `[pricing]`
+   `sku` in its manifest, and the launch path REFUSES it fail-closed unless the
+   requesting org is entitled to that SKU — enforced through an **injectable**
+   `EntitlementSource`, exactly the EX6a `OrgContext` / EX7 `TrustPolicy`
+   injectable-gate pattern. A free / skills-only Extra (no `[pricing]`) is
+   unaffected. This lands as REAL enforcement with a REAL two-directional test:
+   an UNENTITLED paid Extra is genuinely refused (nothing materialized, no
+   credential injected) and an ENTITLED one proceeds and materializes — no
+   `#[ignore]`, no always-allow production default.
+
+   The **server** side — the platform SKU price-catalog + per-SKU entitlement
+   query + the REST endpoint the production source calls — is cross-repo in
+   `platform/` and is tracked as **PM1** (see the EX6 paid-Extras Outstanding
+   Task). EX9 is deliberately built to be landable INDEPENDENT of PM1: the
+   trait + gate + mock-tested enforcement are complete now, and the production
+   HTTP client is wired to the documented PM1 endpoint shape
+   (`GET /api/v1/orgs/:org/entitlements/:sku`). Until PM1's endpoint is served,
+   a deployment with no configured/served platform backend resolves a paid
+   Extra to fail-closed and REFUSES it (free Extras keep working) — an honest
+   posture, not a fake pass. The live platform wiring flips on with no client
+   change once PM1 answers.
+
+*** Deliverables
+    - [X] Manifest paid declaration. `ExtraManifest` gains an optional
+      `[pricing]` table (`Pricing { sku: String }`,
+      `crates/ah-extras/src/schema.rs`), `#[serde(deny_unknown_fields)]`,
+      validated non-empty at parse time. `Extra::paid_sku()` /
+      `ExtraManifest::paid_sku()` return `Some(sku)` for a paid Extra, `None`
+      for a free one. Content addresses are unchanged for existing (free)
+      manifests (the field is absent → not serialized). Documented in
+      `Extras.md` §"The Extra Model".
+    - [X] Injectable `EntitlementSource` trait (`crates/ah-extras/src/
+      entitlement.rs`): `fn is_entitled(&self, org: &str, sku: &str) ->
+      Result<EntitlementDecision>` with `EntitlementDecision =
+      Entitled | NotEntitled{reason} | Unknown{reason}`. The fail-closed gate
+      `enforce_entitlement(source, org: Option<&str>, extra_name, sku)` maps
+      `Entitled ⇒ Ok`; `NotEntitled`, `Unknown`, a transport `Err`, AND a
+      missing `org` ⇒ REFUSE with a SKU-naming error. `InMemoryEntitlementSource`
+      is the deterministic test/dev source (grant / with_unknown / deny-all) —
+      test-only, NOT a production always-allow.
+    - [X] The launch gate (`crates/ah-cli/src/agent/extras_launch.rs`
+      `gate_paid_extras`): for each resolved Extra that declares a `sku`,
+      consult the injected `EntitlementSource`; refuse fail-closed on anything
+      but `Entitled`. Wired at the SINGLE production chokepoint
+      `AgentStartArgs::resolve_effective_extras` (`start.rs`) — shared by the
+      LOCAL-executor materialization and the REMOTE-executor delivery — so the
+      gate runs BEFORE any materialization, credential injection, or remote
+      bundling for BOTH executor paths. Free Extras never consult the source.
+    - [X] Production `EntitlementSource` (`crates/ah-cli/src/agent/
+      extras_entitlement.rs` `PlatformEntitlementSource`): a thin `ureq` client
+      for `GET {service-base-url}/api/v1/orgs/:org/entitlements/:sku` (org from
+      `AH_PLATFORM_ORG`, optional bearer from `AH_PLATFORM_TOKEN`). The
+      status/body → decision mapping (`parse_entitlement_response`) is
+      deterministic and unit-tested; a `200 {entitled:true}` ⇒ `Entitled`,
+      `200 {entitled:false}`/`403`/`404` ⇒ `NotEntitled`, and any other status /
+      transport error / unparseable body ⇒ `Unknown` (fail-closed). No platform
+      configured ⇒ `Unknown` ⇒ paid Extras refused.
+
+*** Verification
+    - `verify_paid_extra_refused_without_entitlement`
+      (`crates/ah-cli/src/agent/extras_launch.rs`): the REQUIRED
+      two-directional proof. A PAID, credential-bearing Extra + a FREE Extra
+      resolve; running the production order (gate → `materialize_and_apply`)
+      with a DENY-ALL `InMemoryEntitlementSource` REFUSES fail-closed — the
+      error names the SKU and "not entitled", NOTHING is written under the work
+      root (no `.mcp.json`, no partial materialization) and NO credential
+      placeholder is folded into the config (mirrors the EX4
+      `verify_launch_fails_closed_on_withheld_extra` no-partial-injection
+      assertion). Unknown and missing-org also refuse. Then an ENTITLED source
+      passes the gate and the paid Extra materializes its MCP artifact + folds
+      its credential placeholder. A FREE Extra passes even a deny-all/no-org
+      source.
+    - `verify_paid_manifest_sku_parses_and_validates`,
+      `verify_entitlement_decision_mapping_fail_closed`
+      (`crates/ah-extras/tests/entitlement.rs`): `[pricing] sku` parse (paid vs
+      free), empty-sku validation, unknown-`[pricing]`-field rejection; and the
+      decision mapping (Entitled proceeds; NotEntitled/Unknown/no-org refuse).
+    - Unit tests (`entitlement.rs` inline; `extras_entitlement.rs` inline): the
+      decision mapping incl. transport-error fail-closed; the HTTP
+      status/body → decision mapping; the unconfigured (no base URL) source
+      resolving to fail-closed `Unknown`.
+    - Regression: the pre-existing extras_launch + ah-extras suites stay green
+      (`cargo nextest run -p ah-extras` = 39 passed; the ah-cli
+      extras/entitlement/paid selection = 29 passed).
+
+*** Implementation Details
+    - *Launch-gate, not install-gate (the load-bearing refusal is at launch).*
+      Like EX7 revocation/confinement, the security-critical refusal is at
+      LAUNCH — the single point every executor path funnels through — so a
+      paid Extra that slipped into the effective set (added while entitled,
+      copied between machines, or entitlement later lapsed) is still refused at
+      the moment it would be materialized. Install may later annotate the paid
+      SKU, but never carries the enforcement.
+    - *Fail-closed, absence-of-evidence-is-not-entitlement.* `Unknown` (stale
+      snapshot / transport error / unconfigured backend) is treated identically
+      to a positive `NotEntitled`, and a missing org refuses without consulting
+      the source. The mock is test-only; production selects
+      `PlatformEntitlementSource`, so there is NO test-only branch and NO
+      always-allow path in production.
+    - *Wired to the PM1 endpoint; what is stubbed.* The production client is
+      real code calling the documented endpoint shape; only the SERVER
+      (the SKU catalog + per-SKU entitlement + the endpoint itself) is pending
+      in `platform/` as PM1. This resolves the EX6 D11 concern (an in-repo gate
+      would be "a fake check that always passes") in the RIGHT direction: the
+      seam's deny path is the DEFAULT and is genuinely reachable in production
+      (no platform ⇒ paid refused), so nothing is faked — the gate simply flips
+      from "refuse (no backend)" to "ask the backend" once PM1 serves the
+      endpoint, with no client change.
+    - *No REST-contract change.* The entitlement request/response is a thin
+      local shape in `ah-cli` (not added to `ah-rest-api-contract`), so the
+      contract goldens are untouched; the endpoint is a platform (PM1) surface,
+      not part of the agent-harbor REST contract.
+
+*** Key Source Files
+    - `crates/ah-extras/src/schema.rs` — `Pricing`, `ExtraManifest.pricing`,
+      `paid_sku()`, the empty-sku validation.
+    - `crates/ah-extras/src/entitlement.rs` — `EntitlementSource`,
+      `EntitlementDecision`, `enforce_entitlement`, `InMemoryEntitlementSource`.
+    - `crates/ah-cli/src/agent/extras_launch.rs` — `gate_paid_extras` and the
+      `verify_paid_extra_refused_without_entitlement` launch-gate test.
+    - `crates/ah-cli/src/agent/extras_entitlement.rs` —
+      `PlatformEntitlementSource` (the PM1 endpoint client) +
+      `parse_entitlement_response`.
+    - `crates/ah-cli/src/agent/start.rs` — the gate wired into
+      `resolve_effective_extras` (the shared local+remote chokepoint).
+    - `crates/ah-extras/tests/entitlement.rs` — the manifest-sku +
+      decision-mapping verification.
 
 * References
   - [[file:Extras.md][Extras — Design]] — the design this plan implements.

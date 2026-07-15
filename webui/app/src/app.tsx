@@ -7,7 +7,7 @@ import { Router } from '@solidjs/router';
 import { FileRoutes } from '@solidjs/start/router';
 import { MetaProvider, Title, Meta } from '@solidjs/meta';
 import { isServer, getRequestEvent } from 'solid-js/web';
-import { onMount } from 'solid-js';
+import { Suspense, onMount } from 'solid-js';
 
 import { PlatformProvider } from './contexts/PlatformContext';
 import { ThemeProvider } from './contexts/ThemeContext';
@@ -58,7 +58,7 @@ export default function App() {
                     <TokenUsageProvider>
                       <Router
                         {...(initialUrl ? { url: initialUrl } : {})}
-                        root={props => <>{props.children}</>}
+                        root={props => <Suspense>{props.children}</Suspense>}
                       >
                         <FileRoutes />
                       </Router>

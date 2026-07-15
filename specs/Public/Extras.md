@@ -90,7 +90,17 @@ inject_as = { env = "FIGMA_API_KEY" }
 [requires]                     # capability facets the Extra needs
 mcp = true
 skills = true
+
+[pricing]                      # OPTIONAL — present only for a PAID Extra
+sku = "extra-figma-pro"        # platform price-catalog SKU; gates install/launch
 ```
+
+- **Paid Extras** declare a `[pricing]` table with a `sku`. A free /
+  skills-only Extra omits it. At launch the `sku` is checked against the
+  platform entitlement (`GET /api/v1/orgs/:org/entitlements/:sku`) through an
+  injectable `EntitlementSource`; an org that is **not entitled** to the SKU is
+  **refused fail-closed** — no materialization, no credential injection —
+  exactly like a revoked version. See the EX9 milestone.
 
 - **Resolution** produces an _effective Extra set_ for a task (see
   Layering). **Translation** (per agent) emits the native artifacts.
@@ -236,7 +246,11 @@ install Extras. Design borrows the deferred adapter-marketplace framing
   under the sandbox posture of
   [Inbound-Agent-Policies](./Inbound-Agent-Policies.md).
 - **Paid Extras** (if any) entitle through the platform versioned price
-  catalog (`platform/specs/Platform-Commercial.md`).
+  catalog (`platform/specs/Platform-Commercial.md`). A paid Extra declares
+  `[pricing] sku`; the CLIENT-SIDE entitlement gate (EX9) consults an
+  injectable `EntitlementSource` at launch and refuses an unentitled SKU
+  fail-closed. The platform SKU catalog + per-SKU entitlement endpoint is the
+  server side, tracked as PM1 (cross-repo `platform/`).
 
 ## CLI / GUI Surface
 
@@ -301,6 +315,57 @@ and the Extra's payload (skill/MCP/plugin definitions) is delivered to and
 materialized **on the executor** as part of launch. Injection therefore
 happens on the executor, for the session lifetime, and is never persisted
 in the repo.
+
+### Network egress for third-party Extras
+
+A third-party Extra that declares `http`/`sse` MCP servers needs those hosts
+reachable, but nothing else — a third-party session must not get open network.
+On Linux this is enforced with a **DNS-informed dynamic per-host egress
+allowlist** running entirely inside the session's network namespace (the
+`toFQDN` / Cilium / Alibaba-OpenSandbox `dns+nft` pattern):
+
+- **A filtering DNS resolver in the netns.** The session already has a private
+  netns with a slirp4netns uplink (`tap0`) and the slirp resolver at
+  `10.0.2.3`. A small forwarding resolver binds a netns-local `127.0.0.1:53`
+  and the guest's `/etc/resolv.conf` is pointed at it (and `nsswitch.conf`'s
+  `hosts:` line is forced to `files dns`, with any host `nscd` socket hidden, so
+  glibc actually reaches it). Per query it parses the QNAME and checks it against
+  the Extra's declared MCP-host allowlist (exact + `*.suffix` wildcard /
+  `matchPattern`). **Allowed** → forward upstream and, for every A/AAAA answer,
+  add the IP to an nftables **dynamic set with `flags timeout`** (timeout =
+  `max(DNS TTL, a configured min-TTL floor)`); then return the answer.
+  **Denied** → return `NXDOMAIN` so the guest cannot resolve the name.
+- **Deny-by-default nftables.** The `output` chain has `policy drop` and accepts
+  only: loopback (guest↔resolver), the resolver's **firewall-marked** upstream
+  DNS (so the guest cannot bypass the filter by querying `10.0.2.3` directly),
+  and `ip daddr @allowed_egress` / `ip6 daddr @allowed_egress6` — the dynamic,
+  timeout-flagged sets the resolver populates. Everything else is dropped.
+- **CDN rotation is tracked automatically** because every re-resolution
+  refreshes the set with the current IPs and a fresh timeout — the exact
+  brittleness of resolving hostnames to IPs once at launch.
+
+Everything runs in-netns (resolver + nftables + guest share the netns), so the
+slirp4netns guest→host-loopback restriction (which blocked an out-of-netns SNI
+broker) does not apply, and no TLS MITM is required. Setup is **fail-closed**:
+if the resolver or the ruleset cannot be installed the session is aborted rather
+than run with unrestricted network. A third-party set with **no** declared
+`http`/`sse` host has nothing to allow, so the coarse posture keeps network
+entirely off (deny-by-default, never open). First-party / no-Extras sessions are
+unchanged. **macOS** has no per-host egress primitive (SBPL `network-outbound` is
+IP-literal, no SNI), so the macOS launch path keeps the coarse clamp for any
+restricted posture rather than faking per-host enforcement.
+
+The enforcement is layered into tiers of increasing strength: **(1)** static-IP
+allowlist (resolve declared hosts once at launch — the EX8 interim, superseded);
+**(2)** DNS-informed dynamic allowlist (the mechanism above — EX8b, current);
+**(3)** a transparent **SNI-inspecting proxy** in the netns (the full brokered-
+egress tier — [Sandbox-Profiles](./Sandbox-Profiles.md), follow-up). The honest
+residual of tier 2 is that DNS-based filtering authorizes _IPs_ keyed on the
+_name the guest asked for_; it does not verify the TLS **SNI** actually sent, so
+domain-fronting, a shared-CDN edge IP reused by an unintended origin (the
+shared-IP class), or a guest that does its own **DoH/DoT** resolution can still
+reach an origin the allowlist did not intend. Tier 3 (SNI inspection in the
+netns) closes that gap and is the ultimate hardening step.
 
 ## Cross-References
 
