@@ -325,6 +325,7 @@ fn sample_task_request(prompt: &str, sandbox: SandboxConfig) -> CreateTaskReques
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
+        extras: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),

@@ -554,6 +554,9 @@ $codexAcpVersion = $versions["DIY_CODEX_ACP_VERSION"]
 $claudeCodeVersion = $versions["DIY_CLAUDE_CODE_VERSION"]
 $claudeCodeAcpVersion = $versions["DIY_CLAUDE_CODE_ACP_VERSION"]
 $gooseVersion = $versions["DIY_GOOSE_VERSION"]
+$geminiVersion = $versions["DIY_GEMINI_VERSION"]
+$qwenVersion = $versions["DIY_QWEN_VERSION"]
+$copilotVersion = $versions["DIY_COPILOT_VERSION"]
 if ([string]::IsNullOrWhiteSpace($msvcToolsVersion)) {
   throw "WINDOWS_VCTOOLS_VERSION is missing from toolchain-versions.env."
 }
@@ -847,8 +850,18 @@ function Get-InstalledAgentDirs {
 }
 $codexInstalledDirs = Get-InstalledAgentDirs -Versions $versions -PluralKey "DIY_CODEX_VERSIONS" -SingularValue $codexVersion -InstallRootPath $InstallRoot -Subdir "codex" -Label "codex"
 $claudeCodeInstalledDirs = Get-InstalledAgentDirs -Versions $versions -PluralKey "DIY_CLAUDE_CODE_VERSIONS" -SingularValue $claudeCodeVersion -InstallRootPath $InstallRoot -Subdir "claude-code" -Label "claude-code"
+$gooseInstalledDirs = Get-InstalledAgentDirs -Versions $versions -PluralKey "DIY_GOOSE_VERSIONS" -SingularValue $gooseVersion -InstallRootPath $InstallRoot -Subdir "goose" -Label "goose"
+$opencodeInstalledDirs = Get-InstalledAgentDirs -Versions $versions -PluralKey "DIY_OPENCODE_VERSIONS" -SingularValue $opencodeVersion -InstallRootPath $InstallRoot -Subdir "opencode" -Label "opencode"
+$geminiInstalledDirs = Get-InstalledAgentDirs -Versions $versions -PluralKey "DIY_GEMINI_VERSIONS" -SingularValue $geminiVersion -InstallRootPath $InstallRoot -Subdir "gemini" -Label "gemini"
+$qwenInstalledDirs = Get-InstalledAgentDirs -Versions $versions -PluralKey "DIY_QWEN_VERSIONS" -SingularValue $qwenVersion -InstallRootPath $InstallRoot -Subdir "qwen" -Label "qwen"
+$copilotInstalledDirs = Get-InstalledAgentDirs -Versions $versions -PluralKey "DIY_COPILOT_VERSIONS" -SingularValue $copilotVersion -InstallRootPath $InstallRoot -Subdir "copilot" -Label "copilot"
 $env:AH_INSTALLED_CODEX_VERSIONS = ($codexInstalledDirs -join ";")
 $env:AH_INSTALLED_CLAUDE_CODE_VERSIONS = ($claudeCodeInstalledDirs -join ";")
+$env:AH_INSTALLED_GOOSE_VERSIONS = ($gooseInstalledDirs -join ";")
+$env:AH_INSTALLED_OPENCODE_VERSIONS = ($opencodeInstalledDirs -join ";")
+$env:AH_INSTALLED_GEMINI_VERSIONS = ($geminiInstalledDirs -join ";")
+$env:AH_INSTALLED_QWEN_VERSIONS = ($qwenInstalledDirs -join ";")
+$env:AH_INSTALLED_COPILOT_VERSIONS = ($copilotInstalledDirs -join ";")
 
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $envScriptsDir "windows-diy-mark-used.ps1") -InstallRoot $InstallRoot | Out-Null
 if ($Gc) {
@@ -878,3 +891,8 @@ Write-Host "RUSTUP_HOME=$env:RUSTUP_HOME"
 Write-Host "CARGO_HOME=$env:CARGO_HOME"
 Write-Host "AH_INSTALLED_CODEX_VERSIONS=$env:AH_INSTALLED_CODEX_VERSIONS"
 Write-Host "AH_INSTALLED_CLAUDE_CODE_VERSIONS=$env:AH_INSTALLED_CLAUDE_CODE_VERSIONS"
+Write-Host "AH_INSTALLED_GOOSE_VERSIONS=$env:AH_INSTALLED_GOOSE_VERSIONS"
+Write-Host "AH_INSTALLED_OPENCODE_VERSIONS=$env:AH_INSTALLED_OPENCODE_VERSIONS"
+Write-Host "AH_INSTALLED_GEMINI_VERSIONS=$env:AH_INSTALLED_GEMINI_VERSIONS"
+Write-Host "AH_INSTALLED_QWEN_VERSIONS=$env:AH_INSTALLED_QWEN_VERSIONS"
+Write-Host "AH_INSTALLED_COPILOT_VERSIONS=$env:AH_INSTALLED_COPILOT_VERSIONS"

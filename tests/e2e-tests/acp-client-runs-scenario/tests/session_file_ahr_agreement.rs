@@ -1871,12 +1871,15 @@ impl AgreementTestConfig {
             // the AHR/session-file agreement must wait for that terminal
             // evidence rather than accepting a prefix of the run.
             AgentSoftware::Grok => Duration::from_secs(360),
-            // Codex and OpenCode can require one extra
+            // Claude, Codex, and OpenCode can require one extra
             // completion/terminal-status turn after the scripted tool
-            // sequence. Under the workspace-wide suite that pushed the
-            // real-agent process beyond the generic 120s agreement budget even
-            // though the proxy had already served the end of the scenario.
-            AgentSoftware::Codex | AgentSoftware::Opencode => Duration::from_secs(240),
+            // sequence. Under the workspace-wide suite valid Claude agreement
+            // cells have taken 215-236s even though all tool evidence arrived
+            // near the start, so the generic 120s budget rejected a healthy
+            // completion drain.
+            AgentSoftware::Claude | AgentSoftware::Codex | AgentSoftware::Opencode => {
+                Duration::from_secs(240)
+            }
             _ => Duration::from_secs(120),
         }
     }
@@ -1924,6 +1927,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             let tool_slug = match config.software {
                 AgentSoftware::Claude => "claude-code",
                 AgentSoftware::Codex => "codex",
+                AgentSoftware::Opencode => "opencode",
                 other => anyhow::bail!(
                     "M4 archive check invoked for unsupported agent software {other:?}"
                 ),
@@ -2042,6 +2046,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         let override_var = match config.software {
             AgentSoftware::Claude => Some("AH_CLAUDE_BINARY"),
             AgentSoftware::Codex => Some("AH_CODEX_BINARY"),
+            AgentSoftware::Opencode => Some("AH_OPENCODE_BINARY"),
             _ => None,
         };
         if let Some(var) = override_var {
@@ -2157,6 +2162,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             non_interactive: true,
         },
         task_executor: None,
+        extras: None,
         manager: None,
         labels: Default::default(),
         webhooks: vec![],
@@ -3636,6 +3642,13 @@ fn multi_role_agreement_scenarios_use_main_agent_api_key() {
 
 #[test]
 fn slow_agreement_agents_use_extended_terminal_timeout() {
+    let claude = AgreementTestConfig::new_unversioned(
+        "claude_code",
+        "claude_code_all_events.yaml",
+        AgentSoftware::Claude,
+        LlmApiStyle::Anthropic,
+        AgentType::ClaudeCode,
+    );
     let grok = AgreementTestConfig::new_unversioned(
         "grok",
         "grok_all_events.yaml",
@@ -3658,6 +3671,7 @@ fn slow_agreement_agents_use_extended_terminal_timeout() {
         AgentType::OpenCode,
     );
 
+    assert_eq!(claude.sse_terminal_timeout(), Duration::from_secs(240));
     assert_eq!(grok.sse_terminal_timeout(), Duration::from_secs(360));
     assert_eq!(codex.sse_terminal_timeout(), Duration::from_secs(240));
     assert_eq!(opencode.sse_terminal_timeout(), Duration::from_secs(240));
@@ -3938,16 +3952,43 @@ mod session_file_agreement_codex {
     include!(concat!(env!("OUT_DIR"), "/codex_agreement_matrix.rs"));
 }
 
-/// Session file / AHR agreement test for OpenCode.
-///
-/// Runs real OpenCode binary, captures both the multi-file native session
-/// and AHR events, and verifies structural agreement between them.
-#[tokio::test(flavor = "multi_thread")]
-async fn session_file_agreement_opencode() -> Result<()> {
+/// Session file / AHR agreement for OpenCode — one sub-test per installed
+/// version (`AH_INSTALLED_OPENCODE_VERSIONS`), pinning the build via
+/// `AH_OPENCODE_BINARY`, or a single `fallback` sub-test resolving `opencode`
+/// via PATH when the env var is unset. See `build.rs`.
+#[allow(dead_code)]
+async fn run_opencode_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
+    let install_path = PathBuf::from(install_dir);
+    let binary = resolve_agent_binary_in_install(&install_path, "opencode")?;
+    let archive_dir = agent_archive_dir_for("opencode", version);
+    run_session_file_ahr_agreement(AgreementTestConfig {
+        name: "opencode",
+        scenario: "opencode_all_events.yaml",
+        software: AgentSoftware::Opencode,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::OpenCode,
+        agent_binary_path: Some(binary),
+        agent_archive_dir: Some(archive_dir),
+        agent_version: Some(version.to_string()),
+    })
+    .await
+}
+
+#[allow(dead_code)]
+async fn run_opencode_agreement_via_which(env_var: &str) -> Result<()> {
     ci_skip_tracker::skip_if_env_set!(
         "AH_TEST_OPENCODE_INCOMPATIBLE",
         "OpenCode binary is incompatible with this host (runner pre-flight)"
     );
+    let test_name = ci_skip_tracker::current_test_name();
+    let reason = format!(
+        "[skip] {env_var} not set — session_file_agreement_opencode matrix \
+         degraded to a single `which::which(\"opencode\")` fallback. Populate \
+         AH_INSTALLED_OPENCODE_VERSIONS (build .#agentVersionMatrix and export \
+         it) to run the full per-version matrix."
+    );
+    tracing::warn!(test = %test_name, reason = %reason, "M4x fallback");
+    ci_skip_tracker::record_skipped_test(&test_name, &reason);
     assert!(
         which::which("opencode").is_ok(),
         "opencode required; install via nix develop or comparable"
@@ -3960,6 +4001,10 @@ async fn session_file_agreement_opencode() -> Result<()> {
         AgentType::OpenCode,
     ))
     .await
+}
+
+mod session_file_agreement_opencode {
+    include!(concat!(env!("OUT_DIR"), "/opencode_agreement_matrix.rs"));
 }
 
 /// Session file / AHR agreement test for Grok Build.

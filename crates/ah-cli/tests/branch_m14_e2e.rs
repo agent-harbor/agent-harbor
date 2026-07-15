@@ -1160,8 +1160,8 @@ fn e2e_branch_pre_post_create_hooks_run_and_gate() {
         .arg(&repo_path)
         .env("HOME", home.path())
         .env("AH_HOME", home.path())
-        .env("AH_BRANCH_PRE_CREATE", "touch pre_marker.txt")
-        .env("AH_BRANCH_POST_CREATE", "touch post_marker.txt")
+        .env("AH_BRANCH_PRE_CREATE", touch_hook("pre_marker.txt"))
+        .env("AH_BRANCH_POST_CREATE", touch_hook("post_marker.txt"))
         .current_dir(&repo_path)
         .output()
         .expect("hooked create");
@@ -1226,7 +1226,10 @@ fn e2e_branch_pre_post_create_hooks_run_and_gate() {
     std::fs::create_dir_all(&agents_dir).expect("mk .agents");
     std::fs::write(
         agents_dir.join("config.toml"),
-        "[branch]\npost-create = \"touch repo_hook_marker.txt\"\n",
+        format!(
+            "[branch]\npost-create = \"{}\"\n",
+            touch_hook("repo_hook_marker.txt")
+        ),
     )
     .expect("write repo config");
 
@@ -1320,4 +1323,17 @@ fn git_worktree_count(repo: &Path) -> usize {
         .lines()
         .filter(|l| !l.trim().is_empty())
         .count()
+}
+
+/// Cross-platform equivalent of `touch <marker>` for use inside a `[branch]`
+/// lifecycle hook. On Unix the hook is executed via `sh -c`, on Windows via
+/// `cmd /C` — and `touch` isn't a Windows built-in, so Windows takes the
+/// `type nul > <marker>` idiom that creates a zero-byte file the same way
+/// `touch` does. The marker path is relative to the hook's cwd.
+fn touch_hook(marker: &str) -> String {
+    if cfg!(windows) {
+        format!("type nul > {marker}")
+    } else {
+        format!("touch {marker}")
+    }
 }

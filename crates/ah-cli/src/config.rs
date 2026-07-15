@@ -10,6 +10,7 @@
 use ah_config_types::ask::AskConfig;
 use ah_config_types::branch::BranchConfig;
 use ah_config_types::bundles::BundlesConfig;
+use ah_config_types::extras::ExtrasConfig;
 use ah_config_types::rendezvous::RendezvousConfig;
 use ah_config_types::repositories::RepositoriesConfig;
 use ah_config_types::research::ResearchConfig;
@@ -142,6 +143,20 @@ pub struct Config {
     /// `specs/Public/Configuration.md` §"[bundles.*] Sections" and
     /// `ah bundle --help` for usage details.
     pub bundles: Option<BundlesConfig>,
+
+    /// Default Extra set declarations (`[extras]` section).
+    ///
+    /// `[extras] default = [...]` lists the default Extras (as `name[@version]`
+    /// references) for the scope. Precedence-participating with **no default
+    /// here**; the effective set is composed after the layers merge and — because
+    /// Extra grants are security-critical — under the monotonic policy floor (a
+    /// lower-trust scope may remove/narrow freely but may only add privileged
+    /// Extras within the user/org floor). The repo-scope `.agents/config.toml`
+    /// default is inherited by every workspace including the repo. See
+    /// `specs/Public/Extras.md` §"Layering, Defaults & Per-Task Overrides" and
+    /// `specs/Public/Configuration.md` §"Security-critical keys and the monotonic
+    /// policy floor", and [`crate::extras_resolve`].
+    pub extras: Option<ExtrasConfig>,
 
     /// Branch/workspace lifecycle hooks (`[branch]` section).
     ///
@@ -441,6 +456,23 @@ impl Config {
         self.bundles.as_ref()
     }
 
+    /// Get the `[extras]` configuration section, if present.
+    pub fn extras(&self) -> Option<&ExtrasConfig> {
+        self.extras.as_ref()
+    }
+
+    /// The `[extras] default` set from the merged config, if any layer set it.
+    ///
+    /// This is the raw layered value (as `name[@version]` reference strings)
+    /// that feeds the monotonic-floor composition and the `--with`/`--without`
+    /// launch override in [`crate::extras_resolve`]. For per-scope visibility
+    /// (needed by the floor, since arrays merge wholesale) use
+    /// [`crate::extras_resolve::layered_default_contributions`] on the
+    /// provenance instead.
+    pub fn extras_default(&self) -> Option<Vec<String>> {
+        self.extras.as_ref().and_then(|e| e.default.clone())
+    }
+
     /// Get branch/workspace lifecycle-hook configuration (`[branch]` section).
     pub fn branch(&self) -> Option<&BranchConfig> {
         self.branch.as_ref()
@@ -601,6 +633,7 @@ mod tests {
             remote: None,
             manager: None,
             bundles: None,
+            extras: None,
             branch: None,
         };
 

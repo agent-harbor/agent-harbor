@@ -20,7 +20,7 @@ use crate::device::{
     PassphraseBackend, ThisDevice, generate_device, sign_device_invite,
 };
 use crate::error::{Result, VaultError};
-use crate::object::{SealedObject, SyncState, object_id, validate_object_id};
+use crate::object::{SealedObject, SyncState, object_id, svc_object_id, validate_object_id};
 use crate::paths::VaultPaths;
 use crate::recovery::{CustodianShare, EmergencyKit, RecoveryConfig, RecoveryKey};
 use crate::session::SessionCache;
@@ -641,7 +641,83 @@ impl Vault {
         agent: &str,
         plaintext: &[u8],
     ) -> Result<String> {
-        let id = object_id(account, agent);
+        self.seal_personal_object(object_id(account, agent), plaintext)
+    }
+
+    /// Seal a **named service credential** (a secret beyond the agent logins —
+    /// the Figma PAT/OAuth is the first, Extras §"Credential Integration") into a
+    /// vault object under `vault/objects/`, keyed by its `(name, service)` id
+    /// ([`svc_object_id`]). Requires an unlocked session. Returns the object id.
+    ///
+    /// This is the personal (single-user) analogue of a shared service secret;
+    /// it reuses the exact same sealing path as an agent-login credential
+    /// ([`seal_registry_credential`](Self::seal_registry_credential)) — a fresh
+    /// per-secret DEK under the existing envelope, **no new crypto** — so a
+    /// `figma-pat` stores, retrieves, syncs, and rotates like any credential.
+    /// `plaintext` sealing is byte-preserving (the round-trip yields identical
+    /// bytes); re-sealing rotates the secret and bumps its sync-state version.
+    pub fn seal_service_credential(
+        &mut self,
+        name: &str,
+        service: &str,
+        plaintext: &[u8],
+    ) -> Result<String> {
+        self.seal_personal_object(svc_object_id(name, service), plaintext)
+    }
+
+    /// Retrieve a previously sealed **named service credential** back to its
+    /// decrypted plaintext bytes, for the launch-time injector only (the
+    /// resolved secret is materialized into the sandbox as the Extra declares —
+    /// env / keychain / config file — and never written to the repo). Requires
+    /// an unlocked session; a wrong UMK / tamper yields a crypto error. Thin
+    /// wrapper over [`open_object`](Self::open_object) keyed by
+    /// [`svc_object_id`].
+    pub fn open_service_credential(&mut self, name: &str, service: &str) -> Result<Vec<u8>> {
+        self.open_object(&svc_object_id(name, service))
+    }
+
+    /// Delete a previously sealed **named service credential**: remove its
+    /// on-disk `vault/objects/<id>.json` and drop its sync-state entry. Returns
+    /// `true` if an object file was removed. The vault's UMK and every other
+    /// object are untouched; this does not require an unlocked session (the
+    /// object is opaque ciphertext being deleted, not decrypted).
+    pub fn remove_service_credential(&mut self, name: &str, service: &str) -> Result<bool> {
+        let object_id = svc_object_id(name, service);
+        let path = self.object_file_checked(&object_id)?;
+        let existed = path.is_file();
+        if existed {
+            fs::remove_file(&path).map_err(|e| VaultError::io(&path, e))?;
+        }
+        let mut state = self.read_sync_state()?;
+        if state.objects.remove(&object_id).is_some() {
+            self.write_sync_state(&state)?;
+        }
+        Ok(existed)
+    }
+
+    /// List the (sanitized) object ids of every **named service credential**
+    /// sealed in this vault — the `svc/…` namespace — from the sync-state
+    /// ledger, sorted. Empty when logged out or none exist. The ids are opaque
+    /// metadata (no plaintext), so this does not require an unlocked session; it
+    /// backs `ah credentials list --services`.
+    pub fn service_credential_ids(&self) -> Result<Vec<String>> {
+        // Every service object id sanitizes from `svc/{name}/{service}`, so it
+        // shares the `svc_` prefix that no `acct/…` agent-login id can collide
+        // with (that namespace sanitizes to `acct_…`).
+        let state = self.read_sync_state()?;
+        let mut ids: Vec<String> =
+            state.objects.keys().filter(|k| k.starts_with("svc_")).cloned().collect();
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// Seal `plaintext` into a personal vault object under `id` (a fresh
+    /// per-secret DEK wrapped under the UMK), persist it, and record its
+    /// version/epoch in the sync-state ledger. Shared by the agent-login
+    /// ([`seal_registry_credential`](Self::seal_registry_credential)) and
+    /// service-secret ([`seal_service_credential`](Self::seal_service_credential))
+    /// paths — the only difference between them is the id namespace.
+    fn seal_personal_object(&mut self, id: String, plaintext: &[u8]) -> Result<String> {
         // Clone the UMK so we don't hold a borrow of `self.session` across the
         // subsequent `&mut self` filesystem writes.
         let umk = {
@@ -1025,7 +1101,46 @@ impl Vault {
         agent: &str,
         plaintext: &[u8],
     ) -> Result<String> {
-        let id = object_id(account, agent);
+        self.seal_shared_object_under_key(object_id(account, agent), team_id, team_key, plaintext)
+    }
+
+    /// Seal a **named service credential** into a team-shared vault object,
+    /// keyed by its `(name, service)` id ([`svc_object_id`]). The service-secret
+    /// analogue of [`seal_shared_credential`](Self::seal_shared_credential): the
+    /// per-secret DEK is wrapped **once** to the team's Team Key (so every
+    /// current member decrypts, and membership churn re-wraps that single DEK —
+    /// never the payload — via [`SharedObject::rewrap_dek`]). No new crypto.
+    /// Requires the live current [`TeamKey`]. Returns the object id.
+    pub fn seal_shared_service_credential(
+        &mut self,
+        name: &str,
+        service: &str,
+        team_id: &str,
+        team_key: &TeamKey,
+        plaintext: &[u8],
+    ) -> Result<String> {
+        self.seal_shared_object_under_key(
+            svc_object_id(name, service),
+            team_id,
+            team_key,
+            plaintext,
+        )
+    }
+
+    /// Seal `plaintext` into a shared vault object under `id` (a fresh per-secret
+    /// DEK wrapped to the team's Team Key), persist it, and record its
+    /// version/epoch. Shared by the agent-login
+    /// ([`seal_shared_credential`](Self::seal_shared_credential)) and
+    /// service-secret
+    /// ([`seal_shared_service_credential`](Self::seal_shared_service_credential))
+    /// share paths — the only difference is the id namespace.
+    fn seal_shared_object_under_key(
+        &mut self,
+        id: String,
+        team_id: &str,
+        team_key: &TeamKey,
+        plaintext: &[u8],
+    ) -> Result<String> {
         let object = SharedObject::seal(id.clone(), team_id, team_key, plaintext)?;
         self.ensure_objects_dir()?;
         self.write_shared_object(&object)?;

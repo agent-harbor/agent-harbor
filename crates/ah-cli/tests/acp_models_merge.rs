@@ -35,6 +35,14 @@ use tokio::{fs, process::Command, task::LocalSet};
 
 const ACCESS_POINT_IPC_READY_TIMEOUT: Duration = Duration::from_secs(120);
 const ACCESS_POINT_IPC_READY_POLL: Duration = Duration::from_millis(100);
+const ACCESS_POINT_MODEL_READY_TIMEOUT: Duration = Duration::from_secs(120);
+const ACCESS_POINT_MODEL_READY_POLL: Duration = Duration::from_secs(2);
+const OPENCODE_PREWARM_READY_TIMEOUT: Duration = Duration::from_secs(300);
+const OPENCODE_PREWARM_REAP_TIMEOUT: Duration = Duration::from_secs(90);
+#[cfg(test)]
+const ACCESS_POINT_NEXTEST_TIMEOUT: Duration = Duration::from_secs(720);
+#[cfg(test)]
+const ACCESS_POINT_TIMEOUT_HEADROOM: Duration = Duration::from_secs(90);
 
 fn ah_bin() -> PathBuf {
     assert_cmd::cargo::cargo_bin("ah")
@@ -94,6 +102,47 @@ fn access_point_ipc_ready_timeout_has_full_suite_headroom() {
         "access-point startup spawns two real upstream agents and needs \
          enough readiness headroom under full-suite process pressure"
     );
+    assert!(
+        OPENCODE_PREWARM_READY_TIMEOUT >= Duration::from_secs(300),
+        "fresh OpenCode SQLite migrations have exceeded 200s under full-suite I/O pressure"
+    );
+    assert_eq!(
+        OPENCODE_PREWARM_READY_TIMEOUT
+            + OPENCODE_PREWARM_REAP_TIMEOUT
+            + ACCESS_POINT_IPC_READY_TIMEOUT
+            + ACCESS_POINT_MODEL_READY_TIMEOUT
+            + ACCESS_POINT_TIMEOUT_HEADROOM,
+        ACCESS_POINT_NEXTEST_TIMEOUT,
+        "the concurrent prewarm, readiness probes, and cleanup must fit beneath nextest"
+    );
+}
+
+fn contains_all_expected_model_ids<'a>(
+    model_ids: impl IntoIterator<Item = &'a str>,
+    expected_model_ids: &[&str],
+) -> bool {
+    let model_ids = model_ids.into_iter().collect::<std::collections::HashSet<_>>();
+    expected_model_ids.iter().all(|expected| model_ids.contains(expected))
+}
+
+#[test]
+fn access_point_readiness_requires_each_expected_upstream_model() {
+    let first = "OpenCode/test-proxy-a/test-model-a";
+    let second = "OpenCode-2/test-proxy-b/test-model-b";
+    let first_upstream_only = [
+        "OpenCode/opencode/big-pickle",
+        "OpenCode/opencode/gpt-5-nano",
+        first,
+    ];
+
+    assert!(
+        !contains_all_expected_model_ids(first_upstream_only, &[first, second]),
+        "multiple built-in models from one upstream must not satisfy readiness"
+    );
+    assert!(contains_all_expected_model_ids(
+        first_upstream_only.into_iter().chain([second]),
+        &[first, second]
+    ));
 }
 
 impl IsolatedOpenCode {
@@ -153,38 +202,59 @@ impl IsolatedOpenCode {
         let stderr = child.stderr.take().expect("piped stderr");
         let mut reader = BufReader::new(stderr).lines();
 
-        let wait_for_ready = async {
-            let mut stderr_tail = Vec::new();
-            while let Some(line) = reader.next_line().await? {
-                if stderr_tail.len() == 8 {
-                    stderr_tail.remove(0);
-                }
-                stderr_tail.push(line.clone());
+        let deadline = Instant::now() + OPENCODE_PREWARM_READY_TIMEOUT;
+        let mut stderr_tail = Vec::new();
+        let wait_result = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break Err(anyhow::anyhow!(
+                    "timed out prewarming isolated opencode-local acp after {}s; stderr tail: {}",
+                    OPENCODE_PREWARM_READY_TIMEOUT.as_secs(),
+                    stderr_tail.join("\n")
+                ));
+            }
 
-                if opencode_stderr_line_signals_readiness(&line) {
-                    return Ok::<(), anyhow::Error>(());
+            match tokio::time::timeout(remaining, reader.next_line()).await {
+                Ok(Ok(Some(line))) => {
+                    if stderr_tail.len() == 8 {
+                        stderr_tail.remove(0);
+                    }
+                    stderr_tail.push(line.clone());
+                    if opencode_stderr_line_signals_readiness(&line) {
+                        break Ok(());
+                    }
+                }
+                Ok(Ok(None)) => {
+                    break Err(anyhow::anyhow!(
+                        "opencode-local acp exited before signaling readiness; stderr tail: {}",
+                        stderr_tail.join("\n")
+                    ));
+                }
+                Ok(Err(error)) => break Err(error.into()),
+                Err(_) => {
+                    break Err(anyhow::anyhow!(
+                        "timed out prewarming isolated opencode-local acp after {}s; stderr tail: {}",
+                        OPENCODE_PREWARM_READY_TIMEOUT.as_secs(),
+                        stderr_tail.join("\n")
+                    ));
                 }
             }
-            anyhow::bail!(
-                "opencode-local acp exited before signaling readiness; stderr tail: {}",
-                stderr_tail.join("\n")
-            );
         };
 
-        // opencode-local reaches `service=acp-command setup connection` within
-        // ~100ms of starting in a warm Nix store. Give it 20s for cold-cache
-        // startup or first-run sqlite migration on a freshly populated HOME,
-        // and rely on the outer nextest slow-timeout for the rare ENOMEM/IO
-        // hang. Anything past 20s is a real environmental issue, not a slow
-        // build — failing loudly here keeps the merge-budget assertions from
-        // being eclipsed by a hung prewarm.
-        let res = tokio::time::timeout(Duration::from_secs(20), wait_for_ready).await;
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        match res {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(e),
-            Err(_) => anyhow::bail!("timed out prewarming isolated opencode-local acp"),
+        // `Child::kill().await` includes an unbounded wait. Split signaling
+        // from reaping so a descheduled Node process cannot hide the readiness
+        // result past the test's outer diagnostic budget.
+        let _ = child.start_kill();
+        let reap_result = tokio::time::timeout(OPENCODE_PREWARM_REAP_TIMEOUT, child.wait()).await;
+
+        wait_result?;
+        match reap_result {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) => Err(error.into()),
+            Err(_) => anyhow::bail!(
+                "timed out reaping isolated opencode-local acp after {}s",
+                OPENCODE_PREWARM_REAP_TIMEOUT.as_secs()
+            ),
         }
     }
 
@@ -325,11 +395,10 @@ async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
     let second =
         IsolatedOpenCode::create(tmp.path(), "second", "test-proxy-b", "test-model-b").await?;
 
-    // OpenCode may run first-start database migrations. Warm each isolated HOME
-    // before the access point's bounded ACP model probe so full-suite CPU/IO
-    // contention does not turn migration time into a probe timeout.
-    first.prewarm().await?;
-    second.prewarm().await?;
+    // OpenCode may run first-start database migrations. Warm both isolated
+    // homes concurrently so their independent migrations fit inside one
+    // bounded full-suite startup window rather than consuming it serially.
+    tokio::try_join!(first.prewarm(), second.prewarm())?;
 
     // Spawn access-point with two isolated real OpenCode ACP processes.
     let mut ap = Command::new(ah_bin());
@@ -452,7 +521,7 @@ async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
             // If we call `new_session` before opencode is fully advertising its
             // models, the merged list is short or empty. Poll a few sessions
             // until both opencode upstreams have registered, with a generous
-            // overall budget (60 × 2s = 120s). The final assertions still fail
+            // overall 120s budget. The final assertions still fail
             // loudly if opencode never registers within the polling window.
             //
             // NOTE: This test was originally written against a mock-agent +
@@ -460,9 +529,8 @@ async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
             // `has_mock`. After 324bbcc69 switched both upstreams to real
             // opencode-local instances, the `has_mock` guard kept the loop
             // running for the full 120s every time. Drop it.
-            let mut models = Vec::new();
-            let mut opencode_count = 0usize;
-            for attempt in 0..60 {
+            let model_deadline = Instant::now() + ACCESS_POINT_MODEL_READY_TIMEOUT;
+            let models = loop {
                 let session = client
                     .new_session(NewSessionRequest {
                         cwd: PathBuf::from("/"),
@@ -470,23 +538,23 @@ async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
                         meta: None,
                     })
                     .await?;
-                models = session
+                let models = session
                     .models
                     .as_ref()
                     .map(|m| &m.available_models)
                     .cloned()
                     .unwrap_or_default();
-                opencode_count = models
-                    .iter()
-                    .filter(|m| m.model_id.0.to_lowercase().starts_with("opencode/"))
-                    .count();
-                if opencode_count >= 2 {
-                    break;
+                if contains_all_expected_model_ids(
+                    models.iter().map(|model| model.model_id.0.as_ref()),
+                    &[&first_expected_model, &second_expected_model],
+                ) {
+                    break models;
                 }
-                let _ = attempt;
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            }
-            let _ = opencode_count;
+                if Instant::now() >= model_deadline {
+                    break models;
+                }
+                tokio::time::sleep(ACCESS_POINT_MODEL_READY_POLL).await;
+            };
 
             let model_ids = models
                 .iter()

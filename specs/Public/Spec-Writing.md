@@ -186,7 +186,8 @@ A lightweight specification process suitable for:
 **Characteristics:**
 
 - Uses standard thinking models (Claude Sonnet, GPT-4o)
-- Single iteration of error correction
+- **Skips refinement entirely** — generates the suite in a single pass and
+  stops (no convergence-gate campaign). Maps to `ah spec new --quick`.
 - Generates core documents only (5-8 documents)
 - Completes in 15-30 minutes of agent time
 
@@ -202,7 +203,11 @@ A comprehensive specification process suitable for:
 **Characteristics:**
 
 - Uses deep research capabilities (Perplexity Deep Research, Claude with extended thinking, GPT Pro)
-- Multiple iterations of error correction (3-5 rounds)
+- **Generation then refinement to the convergence gate** — after generating the
+  suite, `/deepspec` chains straight into `ah spec refine` and drives the
+  campaign until the ledger's convergence gate passes (not a fixed round count).
+  Maps to `ah spec new --deep`, which hands off to `ah spec refine
+--until-converged`.
 - Generates full document suite (15-30+ documents)
 - May take 1-4 hours of agent time
 - Includes business and marketing documents
@@ -2280,7 +2285,8 @@ but focused specification from the provided description.
 2. Determine if this is a new product, subsystem, or feature
 3. Generate Tier 1 and relevant Tier 2 documents (see Spec-Writing.md)
 4. Mark all content as [status:proposed]
-5. After all documents, perform one error-correction pass
+5. Generate the suite in a single pass and stop — quickspec skips the
+   refinement campaign (no convergence-gate loop)
 6. Finalize with Spec-Index.md and initial milestone file
 
 ## Project Description
@@ -2319,7 +2325,8 @@ specification suite with extensive research and multiple error-correction passes
 3. Determine if this is a new product, subsystem, or feature
 4. Generate all applicable documents from Tiers 1-5 (see Spec-Writing.md)
 5. Mark all content as [status:proposed]
-6. Perform 3-5 error-correction passes using extended thinking
+6. Hand off to `ah spec refine` and drive the refinement campaign to the
+   convergence gate (not a fixed pass count) using extended thinking
 7. Finalize with Spec-Index.md, Research/ folder, and initial milestone file
 
 ## Project Description

@@ -879,8 +879,15 @@ test.describe('modern browser automation path', () => {
               existsSync: fs.existsSync,
               fstatSync: innerFd => {
                 const metadata = fs.fstatSync(innerFd);
+                // Simulate the fd pointing at a *different* inode than the one lstat saw.
+                // Using `metadata.ino + 1` is unreliable: on Windows/NTFS, `Stats.ino`
+                // routinely exceeds `Number.MAX_SAFE_INTEGER` (~9e15) and the +1 is lost
+                // to IEEE 754 double-precision — the mock would then return the *same*
+                // ino as the real file and the identity check would spuriously pass.
+                // Adding a larger offset (well above the 2^N precision gap for realistic
+                // inode magnitudes) guarantees a distinct value across platforms.
                 return Object.assign(Object.create(Object.getPrototypeOf(metadata)), metadata, {
-                  ino: metadata.ino + 1,
+                  ino: metadata.ino + 4096,
                 });
               },
               lstatSync: () => originalMetadata,

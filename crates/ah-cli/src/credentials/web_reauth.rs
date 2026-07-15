@@ -64,6 +64,25 @@ pub fn provider_login_for_agent(agent: AgentSoftware) -> Option<ProviderLogin> {
     }
 }
 
+/// Return the web login provider for a **named service credential**, keyed by
+/// service name rather than agent. This generalizes [`provider_login_for_agent`]
+/// to service secrets beyond the agent logins (Extras §"Credential
+/// Integration") — the Figma PAT/OAuth is the first entry. The refresh-adapter
+/// scaffold ([`crate::credentials::refresh_adapter::service_adapter`]) selects a
+/// provider by service so `ah credentials reauth --method web` generalizes to
+/// per-service mint/rotate.
+pub fn provider_login_for_service(service: &str) -> Option<ProviderLogin> {
+    match service {
+        "figma" => Some(ProviderLogin {
+            service: "figma",
+            display_name: "Figma",
+            login_url: "https://www.figma.com/login",
+            login_origins: &["https://www.figma.com", "https://figma.com"],
+        }),
+        _ => None,
+    }
+}
+
 /// Build acquisition options that route browser launches through an AH profile.
 pub fn build_web_acquisition_options(
     config: &CredentialsConfig,
@@ -275,6 +294,16 @@ mod tests {
         let grok = provider_login_for_agent(AgentSoftware::Grok).unwrap();
         assert_eq!(grok.service, "grok");
         assert!(grok.login_origins.contains(&"https://auth.x.ai"));
+    }
+
+    #[test]
+    fn maps_named_services_to_providers() {
+        let figma = provider_login_for_service("figma").expect("figma provider");
+        assert_eq!(figma.service, "figma");
+        assert_eq!(figma.display_name, "Figma");
+        assert!(figma.login_origins.contains(&"https://www.figma.com"));
+        // Services with no provider-login flow are absent (not fabricated).
+        assert!(provider_login_for_service("no-such-service").is_none());
     }
 
     #[test]

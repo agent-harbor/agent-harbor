@@ -50,7 +50,16 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
-const LOCAL_TASK_HARNESS_DB_CONNECT_TIMEOUT_SECS: u64 = 240;
+// Local-task matrix cases share a migration-heavy SQLite startup path. A fresh
+// database can remain queued behind workspace-wide process and I/O contention
+// for longer than the database crate's generic 240-second floor. Keep the
+// inner diagnostic timeout below nextest's 480-second spawn-heavy ceiling so
+// the harness still has time to report the acquisition error and clean up.
+const LOCAL_TASK_HARNESS_DB_CONNECT_TIMEOUT_SECS: u64 = 360;
+#[cfg(test)]
+const LOCAL_TASK_HARNESS_NEXTEST_TIMEOUT_SECS: u64 = 480;
+#[cfg(test)]
+const LOCAL_TASK_HARNESS_TIMEOUT_HEADROOM_SECS: u64 = 120;
 
 fn local_task_harness_pool_config() -> ah_local_db::PoolConfig {
     ah_local_db::PoolConfig {
@@ -1044,15 +1053,16 @@ mod tests {
     }
 
     #[test]
-    fn local_task_harness_uses_extended_sqlite_connect_timeout() {
+    fn local_task_harness_retains_sqlite_connect_timeout_headroom() {
         let pool_config = local_task_harness_pool_config();
         assert_eq!(
             pool_config.connect_timeout,
             LOCAL_TASK_HARNESS_DB_CONNECT_TIMEOUT_SECS
         );
-        assert!(
-            pool_config.connect_timeout >= 240,
-            "full-suite SQLite migration pressure needs at least a 240s acquire budget"
+        assert_eq!(
+            pool_config.connect_timeout + LOCAL_TASK_HARNESS_TIMEOUT_HEADROOM_SECS,
+            LOCAL_TASK_HARNESS_NEXTEST_TIMEOUT_SECS,
+            "the database timeout must leave nextest time for diagnostics and cleanup"
         );
     }
 }

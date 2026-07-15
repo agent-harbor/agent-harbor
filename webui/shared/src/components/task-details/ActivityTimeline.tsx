@@ -55,6 +55,7 @@ import { useActivityTimeline, type SSEConnectionState } from '../../hooks/useAct
 import type { SessionEventSubscriber } from '../../lib/sse-manager.js';
 import type {
   SessionEvent,
+  SessionStatus,
   AgentQuestionAnswer,
   SessionAgentQuestionKind,
   SessionAgentQuestionOption,
@@ -105,6 +106,8 @@ import {
 export interface ActivityTimelineProps {
   /** Session ID to subscribe to for SSE events */
   sessionId: string;
+  /** Authoritative REST status. Terminal sessions render without live SSE or stop actions. */
+  sessionStatus?: SessionStatus;
   /** Initial REST-provided events to render before live SSE events arrive */
   initialEvents?: SessionEvent[] | Accessor<SessionEvent[]>;
   /** Host-provided SSE subscription bridge. */
@@ -113,6 +116,8 @@ export interface ActivityTimelineProps {
   onEventSelect?: (eventId: string) => void;
   /** Callback when the hero stop button is clicked */
   onHeroStop?: () => void;
+  /** Reports a terminal status received from the live event stream to the route owner. */
+  onSessionTerminal?: (status: SessionStatus) => void;
   /** Callback when a branch insertion point is clicked */
   onBranch?: (position: number, momentId?: string) => void;
   /**
@@ -749,7 +754,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
   return (
     <div
       class={`
-        relative flex flex-col h-full
+        relative flex h-full min-w-0 flex-col overflow-hidden
         bg-surface-page border border-bdr rounded-lg
         ${props.class ?? ''}
       `}
@@ -801,7 +806,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
         aria-label="Agent activity timeline"
         tabIndex={0}
         class={`
-          flex-1 overflow-y-auto p-4 space-y-4
+          min-w-0 flex-1 space-y-3 overflow-y-auto overflow-x-hidden p-2 sm:space-y-4 sm:p-4
           focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/50 focus-visible:ring-inset
         `}
         classList={{
@@ -960,7 +965,10 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                       const bipProps: import('./BranchInsertionPoint.js').BranchInsertionPointProps =
                         {
                           position: index,
-                          onBranch: props.onBranch!,
+                          onBranch: position => {
+                            const forkPosition = Math.max(0, position - 1);
+                            props.onBranch?.(position, props.timeline.cards[forkPosition]?.id);
+                          },
                         };
                       if (props.branchingDisabled !== undefined) {
                         bipProps.disabled = props.branchingDisabled;

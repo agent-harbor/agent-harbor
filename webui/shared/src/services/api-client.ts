@@ -35,6 +35,10 @@ import type {
   SudoApprovalListResponse,
   ResolveSudoApprovalRequest,
   ResolveSudoApprovalResponse,
+  ExtraInfo,
+  ExtrasListResponse,
+  AddExtraRequest,
+  ExtrasMutationResponse,
   RestApiClient,
 } from '../api.js';
 
@@ -291,6 +295,41 @@ export interface ApiClient {
   ) => Effect.Effect<ResolveSudoApprovalResponse, Error>;
 
   /**
+   * Lists the effective default Extra set plus the installed store (EX5).
+   *
+   * @returns Effect that yields the Extras list response
+   */
+  readonly listExtras: () => Effect.Effect<ExtrasListResponse, Error>;
+
+  /**
+   * Gets an Extra's parsed manifest summary (capability audit surface).
+   *
+   * @param name - The Extra name
+   * @returns Effect that yields the Extra info
+   */
+  readonly getExtra: (name: string) => Effect.Effect<ExtraInfo, Error>;
+
+  /**
+   * Adds an Extra to the `[extras] default` set at the chosen scope.
+   *
+   * @param request - The Extra reference plus optional scope/source
+   * @returns Effect that yields the mutation result
+   */
+  readonly addExtra: (request: AddExtraRequest) => Effect.Effect<ExtrasMutationResponse, Error>;
+
+  /**
+   * Removes an Extra from the `[extras] default` set at the chosen scope.
+   *
+   * @param name - The Extra name to remove
+   * @param options - Optional scope and purge flag
+   * @returns Effect that yields the mutation result
+   */
+  readonly removeExtra: (
+    name: string,
+    options?: { scope?: string; purge?: boolean },
+  ) => Effect.Effect<ExtrasMutationResponse, Error>;
+
+  /**
    * Gets the underlying REST client (for advanced use cases).
    *
    * @returns Effect that yields the raw REST client
@@ -484,6 +523,30 @@ export function createApiClientService(client: RestApiClient) {
     ) =>
       Effect.tryPromise({
         try: () => client.resolveSudoApproval(sessionId, requestId, request),
+        catch: error => error as Error,
+      }),
+
+    listExtras: () =>
+      Effect.tryPromise({
+        try: () => client.listExtras(),
+        catch: error => error as Error,
+      }),
+
+    getExtra: (name: string) =>
+      Effect.tryPromise({
+        try: () => client.getExtra(name),
+        catch: error => error as Error,
+      }),
+
+    addExtra: (request: AddExtraRequest) =>
+      Effect.tryPromise({
+        try: () => client.addExtra(request),
+        catch: error => error as Error,
+      }),
+
+    removeExtra: (name: string, options?: { scope?: string; purge?: boolean }) =>
+      Effect.tryPromise({
+        try: () => client.removeExtra(name, options),
         catch: error => error as Error,
       }),
 

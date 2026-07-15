@@ -309,7 +309,6 @@ async fn sigterm_triggers_graceful_shutdown() {
     let env = TestEnv::new();
     let args = env.serve_args(60);
 
-    let started = Instant::now();
     let mut handle = tokio::spawn(args.run());
 
     wait_for_path_or_daemon_exit(
@@ -331,6 +330,10 @@ async fn sigterm_triggers_graceful_shutdown() {
 
     // Send SIGTERM to ourselves; the daemon's tokio signal handler picks
     // it up and triggers the graceful-shutdown branch.
+    // Measure the shutdown SLA from delivery of the signal. Daemon startup is
+    // guarded by its own timeout above and can be delayed independently under
+    // full-suite load.
+    let shutdown_started = Instant::now();
     let rc = unsafe { libc::kill(std::process::id() as libc::pid_t, libc::SIGTERM) };
     assert_eq!(
         rc,
@@ -345,7 +348,7 @@ async fn sigterm_triggers_graceful_shutdown() {
         .expect("join handle");
     res.expect("daemon returned error");
 
-    let elapsed = started.elapsed();
+    let elapsed = shutdown_started.elapsed();
     assert!(
         elapsed < Duration::from_secs(6),
         "shutdown elapsed {:?} should be ≤6s",

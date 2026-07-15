@@ -284,9 +284,15 @@ Select when: task is exploratory, has natural iteration patterns, standard plann
 
 ## 5. SPEC_WRITING
 **New products or complex features requiring specification before implementation.**
+- Chains the from-scratch pipeline through its gates: `ah research discover` ->
+  `ah research refine` (to the completeness gate) -> `ah spec new` ->
+  `ah spec refine` (to the convergence gate) -> `ah plan`
+- Each gate is the phase transition; `ah plan` refuses to enter planning until
+  the feature catalog has passed completeness and the specs have passed
+  convergence (`/quickspec` skips refinement, `/deepspec` refines to the gate)
 - Automated specification writing (PRD, Architecture, etc.)
 - Performs market research and technical research
-- Upon completion transitions to PLANNING
+- Upon completion (both gates passed) transitions to PLANNING
 - Estimated completion: days to weeks
 
 Select when: task describes a new product/major system, no existing spec covers the functionality, significant architectural decisions needed.

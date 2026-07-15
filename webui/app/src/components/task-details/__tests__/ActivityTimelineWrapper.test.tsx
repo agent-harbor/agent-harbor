@@ -3,11 +3,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
-import { Show, createSignal } from 'solid-js';
+import { Show, batch, createSignal } from 'solid-js';
 import { cleanup, fireEvent, render, waitFor } from '@solidjs/testing-library';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -20,6 +20,10 @@ function writeTestLog(name: string, body: string): string {
   const path = resolve(logDir, `${name}-${Date.now()}-${randomUUID()}.log`);
   writeFileSync(path, body);
   return path;
+}
+
+function appendTestLog(path: string, lines: string[]): void {
+  appendFileSync(path, `\n${lines.join('\n')}\n`);
 }
 
 describe('ActivityTimeline WebUI wrapper', () => {
@@ -274,6 +278,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
     render(() => (
       <ActivityTimeline
         sessionId="session-live-1"
+        sessionStatus="running"
         initialEvents={[
           {
             type: 'tool_execution',
@@ -296,6 +301,383 @@ describe('ActivityTimeline WebUI wrapper', () => {
 
     fireEvent.click(stopButton!);
     expect(onHeroStop, `log: ${logPath}`).toHaveBeenCalledOnce();
+  });
+
+  it.each(['completed', 'failed', 'cancelled', 'stopped'] as const)(
+    'does not subscribe or expose stop for a %s session with active-looking activity',
+    async status => {
+      const logPath = writeTestLog(
+        `activity-timeline-wrapper-terminal-${status}`,
+        [
+          `session_status=${status}`,
+          'initial_event=tool_execution without exit_code',
+          'expected=no SSE subscription and no stop action despite active-looking activity',
+        ].join('\n'),
+      );
+      const onHeroStop = vi.fn();
+      const subscribeToSessionEvents = vi.fn(() => () => undefined);
+
+      render(() => (
+        <ActivityTimeline
+          sessionId={`session-${status}`}
+          sessionStatus={status}
+          initialEvents={[
+            {
+              type: 'tool_execution',
+              sessionId: `session-${status}`,
+              tool_name: 'bash',
+              tool_args: { command: 'sleep 60' },
+              ts: new Date().toISOString(),
+            } as SessionEvent,
+          ]}
+          subscribeToSessionEvents={subscribeToSessionEvents}
+          onHeroStop={onHeroStop}
+        />
+      ));
+
+      await waitFor(() => {
+        expect(
+          document.querySelector('[data-testid="command-display"]'),
+          `log: ${logPath}`,
+        ).not.toBeNull();
+      });
+      expect(subscribeToSessionEvents, `log: ${logPath}`).not.toHaveBeenCalled();
+      expect(
+        document.querySelector('[data-testid="hero-stop-button"]'),
+        `log: ${logPath}`,
+      ).toBeNull();
+      expect(onHeroStop, `log: ${logPath}`).not.toHaveBeenCalled();
+    },
+  );
+
+  it('closes live SSE and removes stop when authoritative status becomes terminal', async () => {
+    const logPath = writeTestLog(
+      'activity-timeline-wrapper-active-to-terminal-rest-status',
+      [
+        'initial_status=running',
+        'next_status=completed',
+        'expected=existing subscription closes and stop action disappears',
+      ].join('\n'),
+    );
+    const unsubscribe = vi.fn();
+    const subscribeToSessionEvents = vi.fn(() => unsubscribe);
+    const onHeroStop = vi.fn();
+    const [status, setStatus] = createSignal<'running' | 'completed'>('running');
+
+    render(() => (
+      <ActivityTimeline
+        sessionId="session-transition"
+        sessionStatus={status()}
+        initialEvents={[
+          {
+            type: 'tool_execution',
+            sessionId: 'session-transition',
+            tool_name: 'bash',
+            tool_args: { command: 'sleep 60' },
+            ts: new Date().toISOString(),
+          } as SessionEvent,
+        ]}
+        subscribeToSessionEvents={subscribeToSessionEvents}
+        onHeroStop={onHeroStop}
+      />
+    ));
+
+    await waitFor(() => {
+      expect(subscribeToSessionEvents, `log: ${logPath}`).toHaveBeenCalledOnce();
+      expect(
+        document.querySelector('[data-testid="hero-stop-button"]'),
+        `log: ${logPath}`,
+      ).not.toBeNull();
+    });
+
+    const staleStopButton = document.querySelector<HTMLButtonElement>(
+      '[data-testid="hero-stop-button"]',
+    );
+    setStatus('completed');
+
+    await waitFor(() => {
+      expect(unsubscribe, `log: ${logPath}`).toHaveBeenCalledOnce();
+      expect(
+        document.querySelector('[data-testid="hero-stop-button"]'),
+        `log: ${logPath}`,
+      ).toBeNull();
+    });
+
+    staleStopButton?.click();
+    expect(onHeroStop, `log: ${logPath}`).not.toHaveBeenCalled();
+    appendTestLog(logPath, [
+      `unsubscribe_calls=${unsubscribe.mock.calls.length}`,
+      `stale_stop_callback_calls=${onHeroStop.mock.calls.length}`,
+    ]);
+  });
+
+  it('keeps one subscription while authoritative status resolves from loading to active', async () => {
+    const logPath = writeTestLog(
+      'activity-timeline-wrapper-loading-to-running',
+      [
+        'initial_status=undefined',
+        'resolved_status=running',
+        'expected=loading is non-terminal and the existing subscription is retained',
+      ].join('\n'),
+    );
+    const unsubscribe = vi.fn();
+    const subscribeToSessionEvents = vi.fn(() => unsubscribe);
+    const [status, setStatus] = createSignal<'running' | undefined>();
+
+    render(() => (
+      <ActivityTimeline
+        sessionId="session-loading"
+        {...(status() === undefined ? {} : { sessionStatus: status()! })}
+        initialEvents={[
+          {
+            type: 'tool_execution',
+            sessionId: 'session-loading',
+            tool_name: 'bash',
+            tool_args: { command: 'sleep 60' },
+            ts: new Date().toISOString(),
+          } as SessionEvent,
+        ]}
+        subscribeToSessionEvents={subscribeToSessionEvents}
+        onHeroStop={vi.fn()}
+      />
+    ));
+
+    await waitFor(() => {
+      expect(subscribeToSessionEvents, `log: ${logPath}`).toHaveBeenCalledOnce();
+      expect(
+        document.querySelector('[data-testid="hero-stop-button"]'),
+        `log: ${logPath}`,
+      ).not.toBeNull();
+    });
+
+    setStatus('running');
+
+    await waitFor(() => {
+      expect(subscribeToSessionEvents, `log: ${logPath}`).toHaveBeenCalledOnce();
+      expect(unsubscribe, `log: ${logPath}`).not.toHaveBeenCalled();
+    });
+    appendTestLog(logPath, [
+      `subscribe_calls=${subscribeToSessionEvents.mock.calls.length}`,
+      `unsubscribe_calls=${unsubscribe.mock.calls.length}`,
+    ]);
+  });
+
+  it('closes a subscriber that synchronously reports terminal status before returning', async () => {
+    const logPath = writeTestLog(
+      'activity-timeline-wrapper-synchronous-terminal-status',
+      [
+        'rest_status=running',
+        'subscription_behavior=emit completed synchronously before returning close handle',
+        'expected=returned close handle is invoked and no stop action survives',
+      ].join('\n'),
+    );
+    const unsubscribe = vi.fn();
+    const onSessionTerminal = vi.fn();
+    const subscribeToSessionEvents = vi.fn(
+      (sessionId: string, handler: (event: SessionEvent) => void) => {
+        handler({
+          type: 'status',
+          sessionId,
+          status: 'completed',
+          ts: new Date().toISOString(),
+        } as SessionEvent);
+        return unsubscribe;
+      },
+    );
+
+    render(() => (
+      <ActivityTimeline
+        sessionId="session-sync-terminal"
+        sessionStatus="running"
+        initialEvents={[
+          {
+            type: 'tool_execution',
+            sessionId: 'session-sync-terminal',
+            tool_name: 'bash',
+            tool_args: { command: 'sleep 60' },
+            ts: new Date().toISOString(),
+          } as SessionEvent,
+        ]}
+        subscribeToSessionEvents={subscribeToSessionEvents}
+        onSessionTerminal={onSessionTerminal}
+      />
+    ));
+
+    await waitFor(() => {
+      expect(unsubscribe, `log: ${logPath}`).toHaveBeenCalledOnce();
+      expect(onSessionTerminal, `log: ${logPath}`).toHaveBeenCalledWith('completed');
+      expect(
+        document.querySelector('[data-testid="hero-stop-button"]'),
+        `log: ${logPath}`,
+      ).toBeNull();
+    });
+    appendTestLog(logPath, [
+      `subscribe_calls=${subscribeToSessionEvents.mock.calls.length}`,
+      `unsubscribe_calls=${unsubscribe.mock.calls.length}`,
+      `terminal_callbacks=${onSessionTerminal.mock.calls.length}`,
+    ]);
+  });
+
+  it('resets ViewModels on session change and ignores events from the old subscription', async () => {
+    const logPath = writeTestLog(
+      'activity-timeline-wrapper-session-switch-isolation',
+      [
+        'initial_session=session-old',
+        'next_session=session-new',
+        'late_old_event=status failed',
+        'expected=old cards disappear and the new session remains live',
+      ].join('\n'),
+    );
+    const handlers = new Map<string, (event: SessionEvent) => void>();
+    const unsubscribers = new Map<string, ReturnType<typeof vi.fn>>();
+    const subscribeToSessionEvents = vi.fn(
+      (sessionId: string, handler: (event: SessionEvent) => void) => {
+        handlers.set(sessionId, handler);
+        const unsubscribe = vi.fn();
+        unsubscribers.set(sessionId, unsubscribe);
+        return unsubscribe;
+      },
+    );
+    const onHeroStop = vi.fn();
+    const onSessionTerminal = vi.fn();
+    const [sessionId, setSessionId] = createSignal('session-old');
+    const [events, setEvents] = createSignal<SessionEvent[]>([
+      {
+        type: 'tool_execution',
+        sessionId: 'session-old',
+        tool_name: 'bash',
+        tool_args: { command: 'old-command-marker' },
+        ts: new Date().toISOString(),
+      } as SessionEvent,
+    ]);
+
+    render(() => (
+      <ActivityTimeline
+        sessionId={sessionId()}
+        sessionStatus="running"
+        initialEvents={events}
+        subscribeToSessionEvents={subscribeToSessionEvents}
+        onHeroStop={onHeroStop}
+        onSessionTerminal={onSessionTerminal}
+      />
+    ));
+
+    await waitFor(() => {
+      expect(document.body.textContent, `log: ${logPath}`).toContain('old-command-marker');
+      expect(subscribeToSessionEvents, `log: ${logPath}`).toHaveBeenCalledWith(
+        'session-old',
+        expect.any(Function),
+      );
+    });
+
+    batch(() => {
+      setSessionId('session-new');
+      setEvents([
+        {
+          type: 'tool_execution',
+          sessionId: 'session-new',
+          tool_name: 'bash',
+          tool_args: { command: 'new-command-marker' },
+          ts: new Date().toISOString(),
+        } as SessionEvent,
+      ]);
+    });
+
+    await waitFor(() => {
+      expect(document.body.textContent, `log: ${logPath}`).not.toContain('old-command-marker');
+      expect(document.body.textContent, `log: ${logPath}`).toContain('new-command-marker');
+      expect(unsubscribers.get('session-old'), `log: ${logPath}`).toHaveBeenCalledOnce();
+      expect(
+        document.querySelector('[data-testid="hero-stop-button"]'),
+        `log: ${logPath}`,
+      ).not.toBeNull();
+    });
+
+    handlers.get('session-old')?.({
+      type: 'status',
+      sessionId: 'session-old',
+      status: 'failed',
+      ts: new Date().toISOString(),
+    } as SessionEvent);
+
+    await waitFor(() => {
+      expect(onSessionTerminal, `log: ${logPath}`).not.toHaveBeenCalled();
+      expect(
+        document.querySelector('[data-testid="hero-stop-button"]'),
+        `log: ${logPath}`,
+      ).not.toBeNull();
+    });
+    fireEvent.click(document.querySelector('[data-testid="hero-stop-button"]')!);
+    expect(onHeroStop, `log: ${logPath}`).toHaveBeenCalledOnce();
+    appendTestLog(logPath, [
+      `subscribe_calls=${subscribeToSessionEvents.mock.calls.length}`,
+      `old_unsubscribe_calls=${unsubscribers.get('session-old')?.mock.calls.length ?? 0}`,
+      `terminal_callbacks=${onSessionTerminal.mock.calls.length}`,
+      `new_stop_callbacks=${onHeroStop.mock.calls.length}`,
+    ]);
+  });
+
+  it('closes live SSE and reports a terminal status event to the route owner', async () => {
+    const logPath = writeTestLog(
+      'activity-timeline-wrapper-terminal-sse-status',
+      [
+        'initial_status=running',
+        'sse_status=failed',
+        'expected=subscription closes, stop disappears, and route callback receives failed',
+      ].join('\n'),
+    );
+    const unsubscribe = vi.fn();
+    const onSessionTerminal = vi.fn();
+    let emit: ((event: SessionEvent) => void) | undefined;
+    const subscribeToSessionEvents = vi.fn(
+      (_sessionId: string, handler: (event: SessionEvent) => void) => {
+        emit = handler;
+        return unsubscribe;
+      },
+    );
+
+    render(() => (
+      <ActivityTimeline
+        sessionId="session-status-event"
+        sessionStatus="running"
+        initialEvents={[
+          {
+            type: 'tool_execution',
+            sessionId: 'session-status-event',
+            tool_name: 'bash',
+            tool_args: { command: 'sleep 60' },
+            ts: new Date().toISOString(),
+          } as SessionEvent,
+        ]}
+        subscribeToSessionEvents={subscribeToSessionEvents}
+        onHeroStop={vi.fn()}
+        onSessionTerminal={onSessionTerminal}
+      />
+    ));
+
+    await waitFor(() => {
+      expect(emit, `log: ${logPath}`).toBeDefined();
+      expect(
+        document.querySelector('[data-testid="hero-stop-button"]'),
+        `log: ${logPath}`,
+      ).not.toBeNull();
+    });
+
+    emit?.({
+      type: 'status',
+      sessionId: 'session-status-event',
+      status: 'failed',
+      ts: new Date().toISOString(),
+    } as SessionEvent);
+
+    await waitFor(() => {
+      expect(unsubscribe, `log: ${logPath}`).toHaveBeenCalledOnce();
+      expect(onSessionTerminal, `log: ${logPath}`).toHaveBeenCalledWith('failed');
+      expect(
+        document.querySelector('[data-testid="hero-stop-button"]'),
+        `log: ${logPath}`,
+      ).toBeNull();
+    });
   });
 
   it('starts route-owned timeline hydration and SSE subscriptions from client render effects', () => {

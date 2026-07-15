@@ -77,25 +77,40 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Optional, Sequence
+from typing import Iterable, Optional, Sequence, Tuple
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 from agent_versions_common import (  # noqa: E402  # type: ignore[import-not-found]
+    CURSOR_DOWNLOAD_URL_TEMPLATE,
+    CURSOR_NIX_DEFAULT_KEY,
+    CURSOR_NIX_LIST_KEY,
+    CURSOR_NIX_SHA_KEY,
+    CURSOR_PLATFORMS,
     DEFAULT_ENV_FILE,
     DEFAULT_NIX_FILE,
     REPO_ROOT,
     TOOLS,
     WINDOW_DAYS,
     classify_release_versions,
+    cursor_version_key,
+    discover_cursor_versions,
+    extract_version,
+    fetch_cursor_latest_version,
+    fetch_npm_registry,
     fetch_releases,
-    load_cached_releases,
+    load_cached_cursor_latest,
+    load_releases,
     parse_env_scalar,
     parse_iso8601,
+    parse_nix_string_list,
     parse_versions_list,
+    prune_cursor_versions,
     read_env_file,
+    rewrite_nix_string_list,
+    rewrite_nix_string_scalar,
     semver_key,
     update_env_lines,
     version_underscored,
@@ -137,6 +152,13 @@ class ChecksumSource:
         self._cached_manifest: dict | None = None
         # In-memory cache of parsed upstream SHASUMS manifests, keyed by URL.
         self._manifest_cache: dict[str, dict[str, str]] = {}
+        # Per-tool live-mode caches for the newer channels.
+        #   npm:          tool_slug -> {version: "sha512-<sri>"}
+        #   github:       tool_slug -> {version: {asset_name: "<sha256hex>"}}
+        #   npm-platform: (tool_slug, platform) -> {version: "sha512-<sri>"}
+        self._npm_integrity_cache: dict[str, dict[str, str]] = {}
+        self._github_digest_cache: dict[str, dict[str, dict[str, str]]] = {}
+        self._npm_platform_cache: dict[tuple[str, str], dict[str, str]] = {}
 
     def _load_manifest_file(self) -> dict:
         if self._cache_dir is None:
@@ -250,6 +272,93 @@ class ChecksumSource:
             )
         return hashlib.sha256(body).hexdigest()
 
+    # ---- newer channels: npm integrity + github asset digest ------------
+
+    def _npm_integrity(self, tool: dict, version: str) -> str:
+        slug = tool["tool_slug"]
+        table = self._npm_integrity_cache.get(slug)
+        if table is None:
+            doc = fetch_npm_registry(tool["releases_url"])
+            versions = doc.get("versions", {}) or {}
+            table = {
+                v: meta["dist"]["integrity"]
+                for v, meta in versions.items()
+                if isinstance(meta, dict) and "dist" in meta and "integrity" in meta["dist"]
+            }
+            self._npm_integrity_cache[slug] = table
+        integrity = table.get(version)
+        if integrity is None:
+            raise RuntimeError(
+                f"npm: no integrity for {slug}@{version} in registry packument"
+            )
+        return integrity
+
+    def _github_digest_map(self, tool: dict) -> dict[str, dict[str, str]]:
+        slug = tool["tool_slug"]
+        table = self._github_digest_cache.get(slug)
+        if table is None:
+            table = {}
+            for release in fetch_releases(tool["releases_url"]):
+                version = extract_version(release.get("tag_name") or "")
+                if not version:
+                    continue
+                assets: dict[str, str] = {}
+                for asset in release.get("assets", []) or []:
+                    digest = asset.get("digest") or ""
+                    if digest.startswith("sha256:"):
+                        assets[asset["name"]] = digest.split(":", 1)[1].lower()
+                table[version] = assets
+            self._github_digest_cache[slug] = table
+        return table
+
+    def _npm_platform_integrity(self, tool: dict, version: str, target_key: str) -> str:
+        # target_key is the nix platform slug; map it to the per-platform npm
+        # native package and read that package's SRI integrity for `version`.
+        pkg = tool["npm_platform_packages"][target_key]
+        key = (tool["tool_slug"], target_key)
+        table = self._npm_platform_cache.get(key)
+        if table is None:
+            doc = fetch_npm_registry(f"https://registry.npmjs.org/{pkg}")
+            versions = doc.get("versions", {}) or {}
+            table = {
+                v: meta["dist"]["integrity"]
+                for v, meta in versions.items()
+                if isinstance(meta, dict) and "dist" in meta and "integrity" in meta["dist"]
+            }
+            self._npm_platform_cache[key] = table
+        integrity = table.get(version)
+        if integrity is None:
+            raise RuntimeError(
+                f"npm-platform: no integrity for {pkg}@{version}"
+            )
+        return integrity
+
+    def _github_asset_sha(self, tool: dict, version: str, target_key: str) -> str:
+        # For the "sources-asset" shape, unix_targets maps platform -> the
+        # literal upstream asset filename.  Windows env-suffixes (e.g.
+        # WIN32_X64, X86_64_PC_WINDOWS_MSVC) resolve through windows_targets,
+        # whose second tuple element is likewise the literal asset filename.
+        asset = None
+        for env_suffix, asset_name in tool.get("windows_targets", []) or []:
+            if env_suffix == target_key:
+                asset = asset_name
+                break
+        if asset is None:
+            asset = tool["unix_targets"][target_key]
+        by_version = self._github_digest_map(tool).get(version, {})
+        if asset in by_version:
+            return by_version[asset]
+        # Fallback: the release predates GitHub's per-asset digest field — pull
+        # the artifact and hash it.
+        url = tool["download_url_template"].format(version=version, asset=asset)
+        body = self._fetch_bytes(url)
+        if body is None:
+            raise RuntimeError(
+                f"asset not found: {url} (tool={tool['tool_slug']}, "
+                f"version={version}, target={target_key})"
+            )
+        return hashlib.sha256(body).hexdigest()
+
     def sha256(
         self,
         tool: dict,
@@ -265,6 +374,13 @@ class ChecksumSource:
                     f"{self._cache_dir}/checksums.json"
                 )
             return value
+        shape = tool.get("sha_shape")
+        if shape == "npm-integrity":
+            return self._npm_integrity(tool, version)
+        if shape == "npm-platform":
+            return self._npm_platform_integrity(tool, version, target_key)
+        if shape == "sources-asset":
+            return self._github_asset_sha(tool, version, target_key)
         return self.fetch_live(tool, version, target_key)
 
 
@@ -414,20 +530,34 @@ def apply_env_updates(
     inside `env_lines`.  Returns a new list.
     """
     plural_key = tool["env_key"]
+    # Windows DIY env-file management (M2) is only wired for tools whose plural
+    # key already exists in the file (claude-code, codex). For agents added on
+    # the Nix side only (the new github/npm channels), skip the env file
+    # entirely and let apply_nix_updates carry the change.
+    if not any(
+        line.rstrip("\r\n").lstrip().startswith(f"{plural_key}=")
+        for line in env_lines
+    ):
+        return env_lines
+    # npm agents track no per-target Windows SHA keys.
+    if not tool.get("windows_targets"):
+        return update_env_lines(env_lines, plural_key, new_versions)
     # Update plural list.
     env_lines = update_env_lines(env_lines, plural_key, new_versions)
 
-    # Gather existing SHAs, drop removed versions, add new-version SHAs
-    # (fetching via the sha_source).
+    # Gather existing SHAs, drop removed versions, and fetch any (version,
+    # target) hashes that are missing.  We iterate every kept version rather
+    # than only `additions` so a first-time bootstrap of a newly-tracked
+    # agent (empty plural key, no existing SHA block) fills in every entry.
     existing = _collect_existing_shas(env_lines, tool)
     for removed in removals:
         for env_suffix, _ in tool["windows_targets"]:
             existing.pop((removed, env_suffix), None)
-    for added in additions:
+    for version in new_versions:
         for env_suffix, _ in tool["windows_targets"]:
-            key = (added, env_suffix)
+            key = (version, env_suffix)
             if key not in existing:
-                existing[key] = sha_source.sha256(tool, added, env_suffix)
+                existing[key] = sha_source.sha256(tool, version, env_suffix)
 
     start, end = _find_sha_block_bounds(env_lines, tool)
     line_ending = _line_ending(env_lines) or "\n"
@@ -680,6 +810,292 @@ def _rebuild_codex_sources_attrset(
     return "\n".join(lines)
 
 
+# ---- newer nix shapes: "sources-asset" (github) and "npm-integrity" (npm) ----
+
+def _render_sources_asset_entry(
+    indent: str,
+    version: str,
+    tool: dict,
+    entries: dict[str, dict[str, str]],
+) -> str:
+    """Render one version block for a `<slug>-sources` attrset carrying
+    ``{ asset = "…"; sha256 = "…"; }`` per platform."""
+    child_indent = indent + "  "
+    grandchild = child_indent + "  "
+    lines = [f'{indent}"{version}" = {{']
+    for platform in tool["unix_targets"]:
+        entry = entries.get(platform)
+        if entry is None or "asset" not in entry or "sha256" not in entry:
+            raise RuntimeError(
+                f"missing asset/sha256 for {tool['tool_slug']} {version} "
+                f"platform {platform}"
+            )
+        lines.append(f'{child_indent}"{platform}" = {{')
+        lines.append(f'{grandchild}asset = "{entry["asset"]}";')
+        lines.append(f'{grandchild}sha256 = "{entry["sha256"]}";')
+        lines.append(f"{child_indent}}};")
+    lines.append(f"{indent}}};")
+    return "\n".join(lines)
+
+
+def _parse_existing_sources_asset(body: str) -> dict[str, dict[str, dict[str, str]]]:
+    """Parse a `<slug>-sources` body into {version: {platform: {asset,sha256}}}.
+    Mirrors the codex-sources parser (brace-balanced walk)."""
+    result: dict[str, dict[str, dict[str, str]]] = {}
+    ver_key_re = re.compile(r'"(?P<ver>[^"]+)"\s*=\s*\{')
+    i = 0
+    while True:
+        m = ver_key_re.search(body, i)
+        if not m:
+            break
+        ver = m.group("ver")
+        depth = 0
+        j = m.end() - 1
+        while j < len(body):
+            ch = body[j]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if j >= len(body):
+            break
+        inner = body[m.end():j]
+        platforms: dict[str, dict[str, str]] = {}
+        pi = 0
+        plat_re = re.compile(r'"(?P<plat>[^"]+)"\s*=\s*\{')
+        while True:
+            pm = plat_re.search(inner, pi)
+            if not pm:
+                break
+            plat = pm.group("plat")
+            pdepth = 0
+            pj = pm.end() - 1
+            while pj < len(inner):
+                pch = inner[pj]
+                if pch == "{":
+                    pdepth += 1
+                elif pch == "}":
+                    pdepth -= 1
+                    if pdepth == 0:
+                        break
+                pj += 1
+            block = inner[pm.end():pj]
+            asset_m = re.search(r'asset\s*=\s*"([^"]+)"', block)
+            sha_m = re.search(r'sha256\s*=\s*"([0-9a-fA-F]+)"', block)
+            if asset_m and sha_m:
+                platforms[plat] = {
+                    "asset": asset_m.group(1),
+                    "sha256": sha_m.group(1).lower(),
+                }
+            pi = pj + 1
+        if platforms:
+            result[ver] = platforms
+        i = j + 1
+    return result
+
+
+def _rebuild_sources_asset_attrset(
+    indent: str,
+    tool: dict,
+    entries: dict[str, dict[str, dict[str, str]]],
+) -> str:
+    inner = indent + "  "
+    lines = [f'{indent}{tool["nix_sha_key"]} = {{']
+    for version in sorted(entries.keys(), key=semver_key):
+        lines.append(_render_sources_asset_entry(inner, version, tool, entries[version]))
+    lines.append(f"{indent}}};")
+    return "\n".join(lines)
+
+
+def _render_npm_platform_entry(
+    indent: str,
+    version: str,
+    tool: dict,
+    entries: dict[str, dict[str, str]],
+) -> str:
+    """Render one version block for a `copilot-sources`-style attrset carrying
+    ``{ package = "…"; integrity = "…"; }`` per platform."""
+    child_indent = indent + "  "
+    grandchild = child_indent + "  "
+    lines = [f'{indent}"{version}" = {{']
+    for platform in tool["npm_platform_packages"]:
+        entry = entries.get(platform)
+        if entry is None or "package" not in entry or "integrity" not in entry:
+            raise RuntimeError(
+                f"missing package/integrity for {tool['tool_slug']} {version} "
+                f"platform {platform}"
+            )
+        lines.append(f'{child_indent}"{platform}" = {{')
+        lines.append(f'{grandchild}package = "{entry["package"]}";')
+        lines.append(f'{grandchild}integrity = "{entry["integrity"]}";')
+        lines.append(f"{child_indent}}};")
+    lines.append(f"{indent}}};")
+    return "\n".join(lines)
+
+
+def _parse_existing_npm_platform(body: str) -> dict[str, dict[str, dict[str, str]]]:
+    """Parse a `copilot-sources` body into {version:{platform:{package,integrity}}}."""
+    result: dict[str, dict[str, dict[str, str]]] = {}
+    ver_key_re = re.compile(r'"(?P<ver>[^"]+)"\s*=\s*\{')
+    i = 0
+    while True:
+        m = ver_key_re.search(body, i)
+        if not m:
+            break
+        ver = m.group("ver")
+        depth = 0
+        j = m.end() - 1
+        while j < len(body):
+            ch = body[j]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if j >= len(body):
+            break
+        inner = body[m.end():j]
+        platforms: dict[str, dict[str, str]] = {}
+        plat_re = re.compile(r'"(?P<plat>[^"]+)"\s*=\s*\{')
+        pi = 0
+        while True:
+            pm = plat_re.search(inner, pi)
+            if not pm:
+                break
+            plat = pm.group("plat")
+            pdepth = 0
+            pj = pm.end() - 1
+            while pj < len(inner):
+                pch = inner[pj]
+                if pch == "{":
+                    pdepth += 1
+                elif pch == "}":
+                    pdepth -= 1
+                    if pdepth == 0:
+                        break
+                pj += 1
+            block = inner[pm.end():pj]
+            pkg_m = re.search(r'package\s*=\s*"([^"]+)"', block)
+            integ_m = re.search(r'integrity\s*=\s*"([^"]+)"', block)
+            if pkg_m and integ_m:
+                platforms[plat] = {
+                    "package": pkg_m.group(1),
+                    "integrity": integ_m.group(1),
+                }
+            pi = pj + 1
+        if platforms:
+            result[ver] = platforms
+        i = j + 1
+    return result
+
+
+def _rebuild_npm_platform_attrset(
+    indent: str,
+    tool: dict,
+    entries: dict[str, dict[str, dict[str, str]]],
+) -> str:
+    inner = indent + "  "
+    lines = [f'{indent}{tool["nix_sha_key"]} = {{']
+    for version in sorted(entries.keys(), key=semver_key):
+        lines.append(_render_npm_platform_entry(inner, version, tool, entries[version]))
+    lines.append(f"{indent}}};")
+    return "\n".join(lines)
+
+
+def _parse_existing_npm(body: str) -> dict[str, str]:
+    """Parse a `<slug>-npm` body into {version: integrity}."""
+    result: dict[str, str] = {}
+    for m in re.finditer(r'"(?P<ver>[^"]+)"\s*=\s*"(?P<sri>[^"]+)"\s*;', body):
+        result[m.group("ver")] = m.group("sri")
+    return result
+
+
+def _rebuild_npm_attrset(
+    indent: str,
+    tool: dict,
+    entries: dict[str, str],
+) -> str:
+    inner = indent + "  "
+    lines = [f'{indent}{tool["nix_sha_key"]} = {{']
+    for version in sorted(entries.keys(), key=semver_key):
+        lines.append(f'{inner}"{version}" = "{entries[version]}";')
+    lines.append(f"{indent}}};")
+    return "\n".join(lines)
+
+
+def _cursor_platform_sha256(sha_source: "ChecksumSource", version: str, platform: str) -> str:
+    """sha256 (hex) of cursor's tarball for `version`/`platform`.
+
+    Cache mode reads checksums.json under tool slug `cursor`; live mode downloads
+    downloads.cursor.com/lab/<version>/<os>/<arch>/... and hashes it.
+    """
+    if sha_source._cache_dir is not None:  # noqa: SLF001 — same-module helper reuse
+        value = sha_source.lookup_cached("cursor", version, platform)
+        if value is None:
+            raise RuntimeError(
+                f"cache mode: no sha256 for cursor/{version}/{platform} in "
+                f"{sha_source._cache_dir}/checksums.json"  # noqa: SLF001
+            )
+        return value
+    url = CURSOR_DOWNLOAD_URL_TEMPLATE.format(version=version, url_path=CURSOR_PLATFORMS[platform])
+    body = ChecksumSource._fetch_bytes(url)  # noqa: SLF001
+    if body is None:
+        raise RuntimeError(f"cursor asset not found: {url}")
+    return hashlib.sha256(body).hexdigest()
+
+
+def apply_cursor_nix_updates(
+    nix_text: str,
+    sha_source: "ChecksumSource",
+    now: datetime,
+    window_days: int,
+    cache_dir: Optional[Path],
+) -> Tuple[str, bool]:
+    """Roll the cursor version list/default/sha256 in `nix_text` forward.
+
+    Cursor is not a github/npm-channel tool: it lives only in agent-versions.nix,
+    is discovered from the install page (latest build only), and is unix-only. Its
+    sha attrset has the same per-version -> {platform: hex} shape as claude-code,
+    so the claude sha renderers are reused. Returns (new_text, changed).
+    """
+    existing = parse_nix_string_list(nix_text, CURSOR_NIX_LIST_KEY)
+    latest = (
+        load_cached_cursor_latest(cache_dir)
+        if cache_dir is not None
+        else fetch_cursor_latest_version()
+    )
+    new_versions = prune_cursor_versions(discover_cursor_versions(latest, existing), now, window_days)
+    if new_versions == existing:
+        return nix_text, False
+
+    nix_text = rewrite_nix_string_list(nix_text, CURSOR_NIX_LIST_KEY, new_versions)
+
+    sha_start, sha_end, indent = _find_nix_attrset(nix_text, CURSOR_NIX_SHA_KEY)
+    sha_body_start = nix_text.find("{", sha_start) + 1
+    sha_body = nix_text[sha_body_start:sha_end - 2]
+    entries = _parse_existing_claude_sha(sha_body)
+    keep = set(new_versions)
+    for stale in [v for v in entries if v not in keep]:
+        entries.pop(stale, None)
+    for version in new_versions:
+        if version not in entries:
+            entries[version] = {
+                platform: _cursor_platform_sha256(sha_source, version, platform)
+                for platform in CURSOR_PLATFORMS
+            }
+    rebuilt = _rebuild_claude_sha_attrset(indent, entries)
+    nix_text = nix_text[:sha_start] + rebuilt + nix_text[sha_end:]
+
+    newest = sorted(new_versions, key=cursor_version_key)[-1]
+    nix_text = rewrite_nix_string_scalar(nix_text, CURSOR_NIX_DEFAULT_KEY, newest)
+    return nix_text, True
+
+
 def apply_nix_updates(
     nix_text: str,
     tool: dict,
@@ -696,6 +1112,50 @@ def apply_nix_updates(
     sha_start, sha_end, indent = _find_nix_attrset(nix_text, tool["nix_sha_key"])
     sha_body_start = nix_text.find("{", sha_start) + 1
     sha_body = nix_text[sha_body_start:sha_end - 2]  # strip trailing "};"
+
+    shape = tool.get("sha_shape")
+    if shape == "npm-integrity":
+        npm_entries = _parse_existing_npm(sha_body)
+        for r in removals:
+            npm_entries.pop(r, None)
+        for v in new_versions:
+            if v not in npm_entries:
+                npm_entries[v] = sha_source.sha256(tool, v, "npm")
+        rebuilt = _rebuild_npm_attrset(indent, tool, npm_entries)
+        nix_text = nix_text[:sha_start] + rebuilt + nix_text[sha_end:]
+        return nix_text
+    if shape == "sources-asset":
+        src_entries = _parse_existing_sources_asset(sha_body)
+        for r in removals:
+            src_entries.pop(r, None)
+        for v in new_versions:
+            if v not in src_entries:
+                block: dict[str, dict[str, str]] = {}
+                for plat, asset in tool["unix_targets"].items():
+                    block[plat] = {
+                        "asset": asset,
+                        "sha256": sha_source.sha256(tool, v, plat),
+                    }
+                src_entries[v] = block
+        rebuilt = _rebuild_sources_asset_attrset(indent, tool, src_entries)
+        nix_text = nix_text[:sha_start] + rebuilt + nix_text[sha_end:]
+        return nix_text
+    if shape == "npm-platform":
+        plat_entries = _parse_existing_npm_platform(sha_body)
+        for r in removals:
+            plat_entries.pop(r, None)
+        for v in new_versions:
+            if v not in plat_entries:
+                block: dict[str, dict[str, str]] = {}
+                for plat, pkg in tool["npm_platform_packages"].items():
+                    block[plat] = {
+                        "package": pkg,
+                        "integrity": sha_source.sha256(tool, v, plat),
+                    }
+                plat_entries[v] = block
+        rebuilt = _rebuild_npm_platform_attrset(indent, tool, plat_entries)
+        nix_text = nix_text[:sha_start] + rebuilt + nix_text[sha_end:]
+        return nix_text
 
     if tool["tool_slug"] == "claude-code":
         entries = _parse_existing_claude_sha(sha_body)
@@ -733,9 +1193,8 @@ def apply_nix_updates(
 
 
 def _load_releases(tool: dict, cache_dir: Path | None) -> list[dict]:
-    if cache_dir is not None:
-        return load_cached_releases(cache_dir, tool["cache_filename"])
-    return fetch_releases(tool["releases_url"])
+    # Channel-aware (github-release / npm) + tolerant of missing cache fixtures.
+    return load_releases(tool, cache_dir)
 
 
 def _plan_tool(
@@ -835,6 +1294,17 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         default=WINDOW_DAYS,
         help=f"Rolling support window in days (default: {WINDOW_DAYS}).",
     )
+    parser.add_argument(
+        "--agents",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated tool slugs to restrict the run to (e.g. "
+            "'goose,opencode,gemini'). Default: all tools. Mirrors the M8 "
+            "workflow's `agents` dispatch input; useful to populate the new "
+            "channels without touching claude-code/codex."
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -854,9 +1324,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     env_lines_original = read_env_file(args.env_file)
     nix_text_original = args.nix_file.read_text(encoding="utf-8")
 
+    selected = None
+    if args.agents:
+        selected = {s.strip() for s in args.agents.split(",") if s.strip()}
+        unknown = selected - {t["tool_slug"] for t in TOOLS}
+        if unknown:
+            print(f"unknown agent slug(s): {sorted(unknown)}", file=sys.stderr)
+            return 1
+    tools = [t for t in TOOLS if selected is None or t["tool_slug"] in selected]
+
     # PHASE 1: plan without writing.
     plans = []
-    for tool in TOOLS:
+    for tool in tools:
         releases = _load_releases(tool, args.cache)
         plans.append(_plan_tool(env_lines_original, tool, releases, now, args.window_days))
 
@@ -909,6 +1388,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             plan["removals"],
             sha_source,
         )
+
+    # Cursor is a non-github/npm, nix-only tool handled outside the TOOLS loop
+    # (no release feed — discovered from the vendor install page).
+    nix_text, cursor_changed = apply_cursor_nix_updates(
+        nix_text, sha_source, now, args.window_days, args.cache
+    )
+    if cursor_changed:
+        changes_made = True
 
     if not changes_made:
         print(

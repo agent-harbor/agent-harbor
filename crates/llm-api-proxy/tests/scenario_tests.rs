@@ -85,10 +85,16 @@ async fn test_tool_profiles_codex_mapping() {
 
     // Test that Codex tools are properly mapped
     assert!(profiles.is_valid_tool(AgentSoftware::Codex, "apply_patch"));
+    // Both the legacy `exec_command` (codex < 0.131) and the current
+    // `shell_command` (codex 0.131+) are accepted so incoming requests from
+    // either build validate against the mock's valid-tools profile.
     assert!(profiles.is_valid_tool(AgentSoftware::Codex, "exec_command"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Codex, "shell_command"));
     assert!(!profiles.is_valid_tool(AgentSoftware::Codex, "invalid_tool"));
 
-    // Test tool mapping for writeFile -> exec_command heredoc (template-based)
+    // Test tool mapping for writeFile -> shell_command (codex 0.131+ default;
+    // reconciled back to `exec_command` for older builds that declare that
+    // legacy alias in their tools array).
     let args = vec![("path", "test.txt"), ("text", "hello")]
         .into_iter()
         .map(|(k, v)| (k.to_string(), serde_yaml::Value::String(v.to_string())))
@@ -97,10 +103,10 @@ async fn test_tool_profiles_codex_mapping() {
     let tool_call = profiles.map_tool_call(AgentSoftware::Codex, "writeFile", &args);
     assert!(tool_call.is_some());
     let call = tool_call.unwrap();
-    assert_eq!(call.name, "exec_command");
+    assert_eq!(call.name, "shell_command");
     // The codex writeFile command embeds the path and content as base64
     // literals; assert on the decoded payloads rather than raw substrings.
-    let cmd = call.args["cmd"].as_str().unwrap();
+    let cmd = call.args["command"].as_str().unwrap();
     let decoded = decoded_b64_payloads(cmd);
     assert!(
         decoded.iter().any(|p| p == "test.txt"),
@@ -550,12 +556,14 @@ expect:
     assert_eq!(tool_calls.len(), 1);
 
     let tool_call = &tool_calls[0];
-    assert_eq!(tool_call["function"]["name"], "exec_command");
+    // Codex 0.131+ default (`shell_command`); reconciled to `exec_command`
+    // when older codex builds declare the legacy alias in their tools array.
+    assert_eq!(tool_call["function"]["name"], "shell_command");
 
     let args: serde_json::Value =
         serde_json::from_str(tool_call["function"]["arguments"].as_str().unwrap()).unwrap();
     // The codex writeFile command embeds path/content as base64 literals.
-    let cmd = args["cmd"].as_str().unwrap();
+    let cmd = args["command"].as_str().unwrap();
     let decoded = decoded_b64_payloads(cmd);
     assert!(
         decoded.iter().any(|p| p == "output.txt"),

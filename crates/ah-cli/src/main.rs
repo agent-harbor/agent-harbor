@@ -184,7 +184,7 @@ async fn main() -> Result<()> {
     // `--log-level` still wins (see `init_with_default_level`).
     let default_level = match cli.command {
         Some(Commands::Ask(ref args)) if !args.verbose => CliLogLevel::Warn,
-        Some(Commands::Research(ref args)) if !args.verbose => CliLogLevel::Warn,
+        Some(Commands::Research(ref args)) if !args.verbose() => CliLogLevel::Warn,
         // `ah threads` prints thread lists / conversation content to stdout; keep
         // the browser-automation logs quiet so that output stays clean.
         Some(Commands::Threads(_)) => CliLogLevel::Warn,
@@ -448,6 +448,7 @@ async fn main() -> Result<()> {
         Some(Commands::Login(args)) => args.run(&config_result).await,
         Some(Commands::Logout(args)) => args.run(&config_result).await,
         Some(Commands::Credentials(args)) => args.run(&config_result).await,
+        Some(Commands::Extras(args)) => args.run(&config_result).await,
         Some(Commands::BrowserProfiles(args)) => args.run().await,
         Some(Commands::Browser(args)) => args.run(cli.json).await,
         Some(Commands::Daemon(args)) => args.run(cli.json).await,

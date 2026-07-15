@@ -138,11 +138,16 @@ use std::{
 use tokio::{process::Command, time::sleep};
 
 static LOG_INIT: std::sync::Once = std::sync::Once::new();
-const MULTI_FOLLOWER_PROCESS_TIMEOUT: Duration = Duration::from_secs(60);
+const MULTI_FOLLOWER_PROCESS_TIMEOUT: Duration = Duration::from_secs(180);
+const MULTI_FOLLOWER_NEXTEST_TIMEOUT: Duration = Duration::from_secs(240);
 
 /// Helper to create unique log files for each test
 fn create_log_file(base: &Path, name: &str) -> (File, PathBuf) {
-    let path = base.join(format!("{name}.log"));
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time before epoch")
+        .as_nanos();
+    let path = base.join(format!("{name}-{}-{timestamp}.log", std::process::id()));
     let file =
         File::create(&path).unwrap_or_else(|e| panic!("create log file {}: {e}", path.display()));
     (file, path)
@@ -405,10 +410,15 @@ async fn basic_multi_follower() -> Result<()> {
 #[test]
 fn multi_follower_timeout_allows_full_suite_process_drain() {
     assert!(
-        MULTI_FOLLOWER_PROCESS_TIMEOUT >= Duration::from_secs(60),
+        MULTI_FOLLOWER_PROCESS_TIMEOUT >= Duration::from_secs(180),
         "multi-follower tests start a recorder and up to two follower processes; \
-         the full Rust suite has exhausted both historical 15s and 30s drain waits \
+         the full Rust suite has exhausted historical 15s, 30s, and 60s drain waits \
          while the same protocol paths complete in under 8s on an idle host"
+    );
+    assert!(
+        MULTI_FOLLOWER_PROCESS_TIMEOUT < MULTI_FOLLOWER_NEXTEST_TIMEOUT,
+        "the harness deadline must leave nextest enough headroom to report recorder and \
+         follower logs instead of terminating the test process"
     );
 }
 

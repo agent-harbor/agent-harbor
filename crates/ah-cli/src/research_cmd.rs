@@ -15,14 +15,310 @@ use crate::cloud_coding::ChatService;
 use crate::config::Config;
 use crate::parallel_query::{self, QueryConfig};
 use crate::provider_discovery::{self, SelectionMode};
+use crate::spec::{
+    RefinementDomain, SpecConsolidateArgs, SpecRefineArgs, SpecRefineLoopMode, SpecStatusArgs,
+};
 use crate::spec_authoritative::{AuthoritativeProposal, DeveloperFeatureRef, FeatureOrigin};
 use ah_lib_loader::AhLib;
 use anyhow::{Context, Result};
-use clap::Args;
+use clap::{Args, Subcommand};
 use std::path::PathBuf;
 use tracing::debug;
 
-/// Arguments for the `ah research` command.
+/// `ah research` subcommands mirroring `ah spec new/refine/consolidate/status`.
+///
+/// M7 generalizes the `ah spec` refinement runtime to `ah research`, where
+/// **completeness is the analogue of soundness**. `discover` is the analogue of
+/// `ah spec new`; `refine`/`consolidate`/`status` reuse the M4/M5/M6 runtime
+/// verbatim through [`RefinementDomain::Research`], which only re-points the
+/// ledger root (`.feature-discovery`), the review-dispatch framing (facet angles
+/// probing for missing coverage), and the agentic driver workflow
+/// (`subagent-feature-discovery.md`). Everything else — the four-signal gate,
+/// per-round checkpoint discipline, consolidation, contradiction detection, and
+/// ledger bookkeeping — is shared with `ah spec`.
+/// Top-level `ah research` argument surface.
+///
+/// Bare `ah research <desc>` is a shortcut for `ah research discover <desc>`
+/// (the discover fields are flattened in). `discover`/`refine`/`consolidate`/
+/// `status` mirror `ah spec new/refine/consolidate/status`. This is the exact
+/// shape `SpecArgs` uses — a subcommand plus the bare-form flattened args — so
+/// the discover fields do not create a recursive command tree.
+#[derive(Args, Clone)]
+#[command(
+    about = "Discover features for a new project",
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true
+)]
+pub struct ResearchArgs {
+    /// Lifecycle subcommand. When absent, the bare form runs `discover`.
+    #[command(subcommand)]
+    pub command: Option<ResearchCommand>,
+
+    /// Bare-form `discover` arguments (`ah research <desc>` == `ah research
+    /// discover <desc>`).
+    #[command(flatten)]
+    pub discover: DiscoverArgs,
+}
+
+impl ResearchArgs {
+    /// Verbose flag for the bare/discover form (used to pick the log level).
+    pub fn verbose(&self) -> bool {
+        self.discover.verbose
+    }
+
+    /// The execution engine — always `agent-harbor` (task-command default).
+    pub fn effective_engine(&self) -> ah_domain_types::TaskExecutorEngine {
+        self.discover.effective_engine()
+    }
+
+    /// The resolved `--auto-answer` set (explicit value, else engine default).
+    pub fn resolved_auto_answer(&self) -> Vec<ah_domain_types::AutoAnswerCategory> {
+        self.discover.resolved_auto_answer()
+    }
+
+    /// Execute the `ah research` command, dispatching lifecycle subcommands to
+    /// the shared spec-refinement runtime via [`RefinementDomain::Research`] and
+    /// the bare form (and explicit `discover`) to the feature-discovery pipeline.
+    pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
+        match self.command {
+            Some(ResearchCommand::Discover(args)) => args.run(config, ah_lib).await,
+            Some(ResearchCommand::Refine(args)) => args.run(config).await,
+            Some(ResearchCommand::Consolidate(args)) => args.run(config).await,
+            Some(ResearchCommand::Status(args)) => args.run().await,
+            None => self.discover.run(config, ah_lib).await,
+        }
+    }
+}
+
+#[derive(Subcommand, Clone)]
+pub enum ResearchCommand {
+    /// Discover features for a new project (deep-research modality by default).
+    Discover(DiscoverArgs),
+    /// Start or resume the feature-discovery completeness campaign.
+    Refine(ResearchRefineArgs),
+    /// Run a standalone consolidation pass (dedup/merge/split, resolve contradictions).
+    Consolidate(ResearchConsolidateArgs),
+    /// Render the feature-discovery coverage ledger status dashboard.
+    Status(ResearchStatusArgs),
+}
+
+/// Arguments for `ah research refine` — the completeness analogue of
+/// `ah spec refine`. `--facets` is the reviewer-diversity analogue: each facet
+/// (`market`/`technical`/`competitive`/`user` + personas) is an independent
+/// completeness angle, and a single-facet completeness claim is REFUSED. The
+/// runtime, gate, ledger, and consolidation are all reused from `ah spec refine`
+/// via [`RefinementDomain::Research`].
+#[derive(Args, Clone)]
+#[command(about = "Start or resume the feature-discovery completeness campaign")]
+pub struct ResearchRefineArgs {
+    /// Optional catalog-area bundle selector.
+    #[arg(value_name = "BUNDLE_GLOB")]
+    pub bundle_glob: Option<String>,
+
+    /// Refinement loop mode (default `agentic`).
+    #[arg(long = "loop", value_enum, default_value_t = SpecRefineLoopMode::Agentic)]
+    pub loop_mode: SpecRefineLoopMode,
+
+    /// Campaign agent for the agentic supervisor (and inner facet-angle sub-rounds).
+    #[arg(long, env = "AH_AGENT", default_value = "claude")]
+    pub agent: String,
+
+    /// Pin the campaign agent as a HARD restriction (exports `AH_FORCE_AGENT`).
+    #[arg(long)]
+    pub pin_agent: bool,
+
+    /// Optional model override for the agentic supervisor.
+    #[arg(long)]
+    pub model: Option<String>,
+
+    /// Working-copy isolation mode for the agentic supervisor campaign.
+    #[arg(long, value_enum, default_value = "in-place")]
+    pub working_copy: ah_fs_snapshots::WorkingCopyMode,
+
+    /// Remote/campaign REST server URL (skips auto-start of a local one).
+    #[arg(long)]
+    pub remote_server: Option<String>,
+
+    /// Render the agentic driver prompt and exit without launching a supervisor.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Output directory where feature catalogs live.
+    #[arg(long, default_value = "specs/features")]
+    pub output_dir: PathBuf,
+
+    /// Project name whose coverage ledger should be started or resumed.
+    #[arg(long)]
+    pub project_name: Option<String>,
+
+    /// Facet angles to run, optionally with a persona lens. The completeness
+    /// analogue of `--reviewers`: each spec is `provider[:facet]`
+    /// (e.g. `chatgpt:market`, `gemini:technical`, `claude:user`). At least 2
+    /// distinct facet angles are required — a single facet cannot certify
+    /// completeness.
+    #[arg(long, value_delimiter = ',', value_name = "SPEC")]
+    pub facets: Option<Vec<String>>,
+
+    /// Route facet angles to local agents (fed the same prompt, told to use web
+    /// research) in addition to browser-automated services.
+    #[arg(long)]
+    pub with_agents: bool,
+
+    /// Only route facet angles to local agents.
+    #[arg(long, conflicts_with = "with_agents")]
+    pub only_agents: bool,
+
+    /// Use deep-research modality for all facet-angle dispatches (default).
+    #[arg(long, conflicts_with_all = ["deep_think", "instant"])]
+    pub deep_research: bool,
+
+    /// Use deep-think modality for all facet-angle dispatches.
+    #[arg(long, conflicts_with_all = ["deep_research", "instant"])]
+    pub deep_think: bool,
+
+    /// Use instant modality for all facet-angle dispatches.
+    #[arg(long, conflicts_with_all = ["deep_research", "deep_think"])]
+    pub instant: bool,
+
+    /// Continue until every tracked catalog area satisfies the completeness gate.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub until_complete: bool,
+
+    /// Maximum number of campaign rounds to run before stopping.
+    #[arg(long, value_name = "N")]
+    pub rounds: Option<usize>,
+}
+
+impl ResearchRefineArgs {
+    /// Translate the research-flavored args into the shared [`SpecRefineArgs`]
+    /// runtime with [`RefinementDomain::Research`]. `--facets` maps to the
+    /// shared `reviewers` slot (facet ↔ reviewer); every other knob is
+    /// name-for-name identical.
+    fn into_spec_refine(self) -> SpecRefineArgs {
+        SpecRefineArgs {
+            bundle_glob: self.bundle_glob,
+            loop_mode: self.loop_mode,
+            agent: self.agent,
+            pin_agent: self.pin_agent,
+            model: self.model,
+            working_copy: self.working_copy,
+            remote_server: self.remote_server,
+            dry_run: self.dry_run,
+            output_dir: self.output_dir,
+            project_name: self.project_name,
+            reviewers: self.facets,
+            with_agents: self.with_agents,
+            only_agents: self.only_agents,
+            deep_research: self.deep_research,
+            deep_think: self.deep_think,
+            instant: self.instant,
+            until_converged: self.until_complete,
+            rounds: self.rounds,
+            domain: RefinementDomain::Research,
+        }
+    }
+
+    pub async fn run(self, config: &Config) -> Result<()> {
+        self.into_spec_refine().run(config).await
+    }
+}
+
+/// Arguments for `ah research consolidate` — the completeness analogue of
+/// `ah spec consolidate`, reusing the M6 consolidation machinery.
+#[derive(Args, Clone)]
+#[command(
+    about = "Run a feature-catalog consolidation pass (dedup/merge/split, resolve contradictions)"
+)]
+pub struct ResearchConsolidateArgs {
+    /// Optional catalog-area bundle selector.
+    #[arg(value_name = "BUNDLE_GLOB")]
+    pub bundle_glob: Option<String>,
+
+    /// Consolidation loop mode.
+    #[arg(long = "loop", value_enum, default_value_t = SpecRefineLoopMode::Smart)]
+    pub loop_mode: SpecRefineLoopMode,
+
+    /// Output directory where feature catalogs live.
+    #[arg(long, default_value = "specs/features")]
+    pub output_dir: PathBuf,
+
+    /// Project name whose catalog area(s) should be consolidated.
+    #[arg(long)]
+    pub project_name: Option<String>,
+
+    /// Consolidation model/agent candidates (defaults to the discovered set).
+    #[arg(long, value_delimiter = ',', value_name = "SPEC")]
+    pub facets: Option<Vec<String>>,
+
+    /// Also consider local agents.
+    #[arg(long)]
+    pub with_agents: bool,
+
+    /// Only use local agents.
+    #[arg(long, conflicts_with = "with_agents")]
+    pub only_agents: bool,
+}
+
+impl ResearchConsolidateArgs {
+    pub async fn run(self, config: &Config) -> Result<()> {
+        SpecConsolidateArgs {
+            bundle_glob: self.bundle_glob,
+            loop_mode: self.loop_mode,
+            output_dir: self.output_dir,
+            project_name: self.project_name,
+            reviewers: self.facets,
+            with_agents: self.with_agents,
+            only_agents: self.only_agents,
+            domain: RefinementDomain::Research,
+        }
+        .run(config)
+        .await
+    }
+}
+
+/// Arguments for `ah research status` — renders the `.feature-discovery`
+/// coverage ledger (features-added, contradictions-introduced,
+/// rounds-since-new-feature, completeness state) reusing the shared renderer.
+#[derive(Args, Clone)]
+#[command(about = "Render the feature-discovery coverage ledger status dashboard")]
+pub struct ResearchStatusArgs {
+    /// Optional catalog-area bundle selector.
+    #[arg(value_name = "BUNDLE_GLOB")]
+    pub bundle_glob: Option<String>,
+
+    /// Output directory where feature catalogs live.
+    #[arg(long, default_value = "specs/features")]
+    pub output_dir: PathBuf,
+
+    /// Project name whose coverage ledger should be rendered.
+    #[arg(long)]
+    pub project_name: Option<String>,
+}
+
+impl ResearchStatusArgs {
+    fn to_spec_status(&self) -> SpecStatusArgs {
+        SpecStatusArgs {
+            bundle_glob: self.bundle_glob.clone(),
+            output_dir: self.output_dir.clone(),
+            project_name: self.project_name.clone(),
+            domain: RefinementDomain::Research,
+        }
+    }
+
+    pub async fn run(self) -> Result<()> {
+        self.to_spec_status().run().await
+    }
+
+    /// Render the coverage-ledger dashboard as a string (test seam).
+    #[cfg(test)]
+    fn render(&self) -> Result<String> {
+        self.to_spec_status().render_status_dashboard()
+    }
+}
+
+/// Arguments for the `ah research discover` pipeline (also the bare
+/// `ah research <desc>` form). Flattened into [`ResearchArgs`] for the bare form
+/// and carried by [`ResearchCommand::Discover`] for the explicit subcommand.
 #[derive(Args, Clone)]
 #[command(
     about = "Discover features for a new project",
@@ -49,7 +345,7 @@ OUTPUT:
       └── ...
 "#
 )]
-pub struct ResearchArgs {
+pub struct DiscoverArgs {
     /// Project description (positional argument).
     #[arg(value_name = "PROJECT_DESCRIPTION")]
     pub question: Option<String>,
@@ -194,7 +490,7 @@ pub struct ResearchArgs {
     pub attach_bundle: Vec<String>,
 }
 
-impl ResearchArgs {
+impl DiscoverArgs {
     /// Default timeout for feature discovery (10 minutes).
     const DISCOVERY_TIMEOUT: u64 = 600;
 
@@ -221,16 +517,15 @@ impl ResearchArgs {
             || self.filename_template.is_some()
     }
 
-    /// Execute the `ah research` command.
+    /// Execute `ah research discover` (also the bare `ah research <desc>` form).
     ///
-    /// When legacy flags are detected, delegates to `ah ask --deep-research`.
-    /// Otherwise, runs the feature discovery pipeline.
+    /// Runs the feature-discovery pipeline; when legacy deep-research flags are
+    /// detected it delegates to `ah ask --deep-research`.
     #[allow(clippy::disallowed_methods)]
     pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
         if self.is_legacy_mode() {
             return self.run_legacy(config).await;
         }
-
         self.run_feature_discovery(config, ah_lib).await
     }
 
@@ -446,6 +741,47 @@ impl ResearchArgs {
             None
         };
 
+        self.run_feature_discovery_with_query(
+            description,
+            &prompt,
+            &output_dir,
+            &providers,
+            &query_config,
+            total_passes,
+            expand_template.as_deref(),
+            &|prompt, providers, query_config| {
+                let prompt = prompt.to_string();
+                let providers = providers.to_vec();
+                let query_config = query_config.clone();
+                async move {
+                    parallel_query::query_parallel(&prompt, &providers, &query_config).await
+                }
+            },
+        )
+        .await
+    }
+
+    /// Testable core of the feature-discovery pipeline: run the initial + expansion
+    /// passes over the resolved providers, parse and persist features, and emit the
+    /// authoritative-requirements file. The LLM is reached only through `query`, so
+    /// a mock-LLM test can drive the real parse/merge/write pipeline and capture the
+    /// dispatched query config (e.g. to assert deep-research is the default modality).
+    #[allow(clippy::disallowed_methods, clippy::too_many_arguments)]
+    async fn run_feature_discovery_with_query<F, Fut>(
+        &self,
+        description: &str,
+        prompt: &str,
+        output_dir: &std::path::Path,
+        providers: &[provider_discovery::Provider],
+        query_config: &QueryConfig,
+        total_passes: u32,
+        expand_template: Option<&str>,
+        query: &F,
+    ) -> Result<()>
+    where
+        F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
+        Fut: std::future::Future<Output = Vec<crate::cloud_coding::ProviderResult>>,
+    {
         // Accumulate all features across passes
         let mut all_features: Vec<Feature> = Vec::new();
         let auto_halt = self.auto_halt;
@@ -461,21 +797,19 @@ impl ResearchArgs {
             // Build the prompt for this pass
             let pass_prompt = if pass == 0 {
                 // Bootstrap: use the original feature-discovery template
-                prompt.clone()
+                prompt.to_string()
             } else {
                 // Expansion: use the expand template with existing features summary
-                let existing_summary = build_existing_features_summary(&output_dir)?;
+                let existing_summary = build_existing_features_summary(output_dir)?;
                 let output_dir_str = output_dir.to_str().unwrap_or("specs/features");
                 expand_template
-                    .as_ref()
                     .unwrap()
                     .replace("{{PROJECT_DESCRIPTION}}", description)
                     .replace("{{OUTPUT_DIR}}", output_dir_str)
                     .replace("{{EXISTING_FEATURES}}", &existing_summary)
             };
 
-            let results =
-                parallel_query::query_parallel(&pass_prompt, &providers, &query_config).await;
+            let results = query(&pass_prompt, providers, query_config).await;
 
             // Find the first successful result
             let successful_result = match results
@@ -600,7 +934,7 @@ impl ResearchArgs {
         // populated from the developer's description and the developer-origin
         // features — NOT from agent inference. Agent proposals are listed
         // separately as unconfirmed (deliverables 1, 3, 4).
-        let spec_root = crate::spec_authoritative::spec_root_for_features_dir(&output_dir);
+        let spec_root = crate::spec_authoritative::spec_root_for_features_dir(output_dir);
         std::fs::create_dir_all(&spec_root)
             .with_context(|| format!("Failed to create spec root: {}", spec_root.display()))?;
         let developer_features = developer_feature_refs(&all_features);
@@ -1411,5 +1745,223 @@ That's it!"#;
         assert!(index.contains("#+TITLE: Feature Index"));
         assert!(index.contains("Total features: 2"));
         assert!(index.contains("auth"));
+    }
+
+    // ---------------------------------------------------------------------
+    // M7: `ah research discover` + `ah research status`.
+    //
+    // `discover` mirrors `ah spec new` and defaults to the deep-research
+    // modality; `status` renders the `.feature-discovery` coverage ledger in
+    // completeness vocabulary. Both mock the LLM only (status uses none).
+    // ---------------------------------------------------------------------
+
+    /// A bare-form `ah research discover` args value pointed at `output_dir` with
+    /// a single mock provider (so no browser/agent discovery is needed) and the
+    /// pipeline defaults (deep-research modality) intact.
+    fn discover_args(question: &str, output_dir: PathBuf) -> DiscoverArgs {
+        DiscoverArgs {
+            question: Some(question.to_string()),
+            output_dir: Some(output_dir),
+            project_name: None,
+            service: None,
+            all: false,
+            with_agents: false,
+            only_agents: false,
+            include: None,
+            exclude: None,
+            allow_login: false,
+            model: None,
+            browser_profile: None,
+            timeout: None,
+            stream: false,
+            no_stream: true,
+            iterations: 0,
+            auto_halt: true,
+            json: false,
+            verbose: false,
+            browser_executable: None,
+            prompt_file: None,
+            instant: false,
+            think: false,
+            xthink: false,
+            deep_think: false,
+            output: None,
+            topic: None,
+            filename_template: None,
+            auto_answer: None,
+            attach_bundle: Vec::new(),
+        }
+    }
+
+    /// M7: `ah research discover` dispatches its facet queries in DEEP-RESEARCH
+    /// modality by default (the deep-research analogue of `ah spec new`). Mock LLM
+    /// only — the captured query config proves the modality, and the real
+    /// parse/merge/write pipeline runs end to end.
+    #[tokio::test]
+    async fn test_research_discover_defaults_deep_research() {
+        let tmp = tempfile::tempdir().unwrap();
+        let output_dir = tmp.path().join("specs/features");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let args = discover_args("Build a task management app", output_dir.clone());
+
+        // The query config the pipeline builds for its facet queries.
+        let query_config = QueryConfig {
+            non_interactive: true,
+            timeout_secs: 1,
+            stream: false,
+            deep_research: true,
+            thinking_level: ah_config_types::ask::ThinkingLevel::DeepThink,
+            continuation: Default::default(),
+            browser_engine: Default::default(),
+            incognito: false,
+        };
+
+        let prompt = "Discover features for the project.";
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(
+            bool,
+            ah_config_types::ask::ThinkingLevel,
+        )>::new()));
+        let seen_for_query = std::sync::Arc::clone(&seen);
+        let response = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::VecDeque::from([String::from(
+                "```json\n[{\"name\": \"User Authentication\", \"description\": \"Login.\", \"priority\": \"P1\", \"complexity\": \"medium\", \"depends_on\": [], \"acceptance_criteria\": [\"Users can log in\"]}]\n```",
+            )]),
+        ));
+
+        args.run_feature_discovery_with_query(
+            "Build a task management app",
+            prompt,
+            &output_dir,
+            &[provider_discovery::Provider::Agent {
+                name: "mock".to_string(),
+            }],
+            &query_config,
+            1,
+            None,
+            &move |_prompt, _providers, config| {
+                let seen = std::sync::Arc::clone(&seen_for_query);
+                let response = std::sync::Arc::clone(&response);
+                let config = config.clone();
+                async move {
+                    seen.lock().unwrap().push((config.deep_research, config.thinking_level));
+                    vec![crate::cloud_coding::ProviderResult {
+                        provider: "mock".to_string(),
+                        content: response.lock().unwrap().pop_front().unwrap(),
+                        model: Some("mock-model".to_string()),
+                        duration_ms: Some(1),
+                        error: None,
+                        conversation_id: None,
+                    }]
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        // The default discover modality is deep-research on every dispatch.
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty(), "at least one facet query was dispatched");
+        assert!(
+            seen.iter().all(|(deep_research, _)| *deep_research),
+            "discover defaults to deep-research modality on every dispatched query"
+        );
+
+        // The real pipeline parsed and persisted the discovered feature.
+        assert!(output_dir.join("user-authentication.org").exists());
+        assert!(output_dir.join("Feature-Index.org").exists());
+    }
+
+    /// M7: `ah research status` renders the seeded `.feature-discovery` coverage
+    /// ledger — features-added, contradictions-introduced,
+    /// rounds-since-new-feature, and completeness state. No LLM.
+    #[tokio::test]
+    async fn test_research_status_renders_coverage_ledger() {
+        let tmp = tempfile::tempdir().unwrap();
+        let output_dir = tmp.path().join("specs/features");
+        let project_dir = output_dir.join("demo");
+        // `ah research status` locates the coverage ledger a level up from the
+        // project dir (`<output_dir>/demo`), i.e. at
+        // `<output_dir>/.feature-discovery/<project>.milestones.org`. Seed it there.
+        let ledger_root = output_dir.join(".feature-discovery");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::create_dir_all(&ledger_root).unwrap();
+
+        // Seed a coverage ledger exactly as a real campaign would: one area with a
+        // new-feature round, one area driven to completeness (a new-feature round
+        // + two clean re-sweeps).
+        let ledger_path = ledger_root.join("demo.milestones.org");
+        std::fs::write(
+            &ledger_path,
+            crate::spec::initial_refinement_ledger(
+                "demo",
+                &project_dir,
+                RefinementDomain::Research,
+            ),
+        )
+        .unwrap();
+        crate::spec::seed_ledger_round(
+            &ledger_path,
+            "core",
+            "# File: core.md\n\n# core\n",
+            &["mock:market", "mock:technical"],
+            1,
+            0,
+            Some("abc123"),
+            &["Add bulk import."],
+        )
+        .unwrap();
+        crate::spec::seed_ledger_round(
+            &ledger_path,
+            "market",
+            "# File: market.md\n\n# market\n",
+            &["mock:market", "mock:technical"],
+            1,
+            0,
+            Some("def456"),
+            &["Add competitor parity."],
+        )
+        .unwrap();
+        for _ in 0..2 {
+            crate::spec::seed_ledger_round(
+                &ledger_path,
+                "market",
+                "# File: market.md\n\n# market\n",
+                &["mock:market", "mock:technical"],
+                0,
+                0,
+                None,
+                &[],
+            )
+            .unwrap();
+        }
+
+        let rendered = ResearchStatusArgs {
+            bundle_glob: None,
+            output_dir,
+            project_name: Some("demo".to_string()),
+        }
+        .render()
+        .unwrap();
+
+        // Coverage-ledger location and completeness vocabulary.
+        assert!(rendered.contains(&format!("Refinement ledger: {}", ledger_path.display())));
+        assert!(rendered.contains("FeaturesAdded"));
+        assert!(rendered.contains("RoundsSinceNewFeature"));
+        assert!(rendered.contains("Completeness"));
+
+        // The `core` area is still open with one feature added and zero
+        // contradictions; the `market` area reached completeness after two clean
+        // re-sweeps (rounds-since-new-feature = 2).
+        assert!(rendered.contains("M1       in_progress  core"));
+        assert!(
+            rendered.contains(
+                "1              0                  0                        needs_changes"
+            )
+        );
+        assert!(rendered.contains("M2       completed    market"));
+        assert!(
+            rendered
+                .contains("0              0                  2                        converged")
+        );
     }
 }

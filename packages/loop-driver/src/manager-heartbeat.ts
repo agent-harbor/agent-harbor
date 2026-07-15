@@ -82,6 +82,84 @@ export interface HeartbeatOptions {
   remoteServer?: string;
   /** Workspace path (for context). */
   workspacePath?: string;
+  /**
+   * Manager consent boundary — the `--auto-answer` categories the Manager may
+   * answer automatically instead of escalating to a human. Empty/undefined means
+   * "unspecified" (legacy permissive behaviour); a non-empty set (incl.
+   * `['none']`) is enforced against the chosen action. See
+   * {@link consentBoundaryFromCategories}.
+   */
+  autoAnswerCategories?: string[];
+}
+
+/**
+ * The Manager consent boundary derived from the `--auto-answer` categories.
+ *
+ * Mirrors the canonical Rust logic in
+ * `crates/ah-manager-agent/src/decision/boundary.rs`
+ * (`consent_boundary_from_categories`): each `false` flag means the Manager must
+ * DEFER that kind of action to the human even when it chose it. Keep the two in
+ * lock-step — the Rust boundary governs the REST / `ah task` path, this one the
+ * loop-driver / `ah implement` path.
+ */
+export interface ManagerConsentBoundary {
+  /** May the Manager tell the implementer to continue / steer it? Always true. */
+  allowContinue: boolean;
+  /** May the Manager open an async feedback request while steering work? */
+  allowAsyncFeedback: boolean;
+  /** May the Manager answer a blocking question on the user's behalf? */
+  allowAnswerBlocking: boolean;
+  /** May the Manager make a product decision itself? */
+  allowProductDecision: boolean;
+}
+
+/**
+ * Compute the {@link ManagerConsentBoundary} from the `--auto-answer` category
+ * set. An EMPTY set is treated as "unspecified" → fully permissive, preserving
+ * the legacy autonomy-bias-only behaviour for loop-driver callers that pass no
+ * `--auto-answer`. A non-empty set (including `['none']`) is honoured verbatim:
+ * `none` contributes nothing, leaving only `allowContinue`.
+ */
+export function consentBoundaryFromCategories(
+  categories: string[] | undefined,
+): ManagerConsentBoundary {
+  if (!categories || categories.length === 0) {
+    return {
+      allowContinue: true,
+      allowAsyncFeedback: true,
+      allowAnswerBlocking: true,
+      allowProductDecision: true,
+    };
+  }
+  const boundary: ManagerConsentBoundary = {
+    allowContinue: true,
+    allowAsyncFeedback: false,
+    allowAnswerBlocking: false,
+    allowProductDecision: false,
+  };
+  for (const category of categories) {
+    switch (category) {
+      case 'questions':
+      case 'permissions':
+        boundary.allowAnswerBlocking = true;
+        break;
+      case 'feedback':
+        boundary.allowAsyncFeedback = true;
+        break;
+      case 'product-decisions':
+        boundary.allowProductDecision = true;
+        break;
+      case 'all':
+        boundary.allowAsyncFeedback = true;
+        boundary.allowAnswerBlocking = true;
+        boundary.allowProductDecision = true;
+        break;
+      case 'none':
+      default:
+        break;
+    }
+  }
+  return boundary;
 }
 
 /** The action the Manager chose and how it was delivered. */
@@ -163,6 +241,21 @@ export class ManagerHeartbeatRunner {
     const response = await this.llmClient.complete(prompt);
     const decision = parseManagerDecision(response);
 
+    // Consent boundary: `async-feedback` opens an out-of-band request to the
+    // user. If `--auto-answer` excludes feedback, downgrade it to a plain
+    // `continue` — the Manager keeps the implementer moving without escalating.
+    const boundary = consentBoundaryFromCategories(options.autoAnswerCategories);
+    if (decision.action === 'async-feedback' && !boundary.allowAsyncFeedback) {
+      const message = decision.message ?? 'Please continue with the current task.';
+      await this.cliExecutor.sessionPrompt(session.id, message, options.remoteServer);
+      return {
+        sessionId: session.id,
+        action: 'continue',
+        message,
+        deliveredVia: 'session-prompt',
+      };
+    }
+
     if (decision.action === 'continue' || decision.action === 'steer') {
       const message = decision.message ?? 'Please continue with the current task.';
       await this.cliExecutor.sessionPrompt(session.id, message, options.remoteServer);
@@ -208,6 +301,14 @@ export class ManagerHeartbeatRunner {
     request: FeedbackRequest,
     options: HeartbeatOptions,
   ): Promise<HeartbeatDecisionResult> {
+    // Consent boundary: if `--auto-answer` excludes questions/permissions, the
+    // Manager may not answer a blocking question on the user's behalf at all —
+    // defer straight to the human without spending an LLM turn.
+    const boundary = consentBoundaryFromCategories(options.autoAnswerCategories);
+    if (!boundary.allowAnswerBlocking) {
+      return { sessionId: session.id, action: 'defer', deliveredVia: 'none' };
+    }
+
     const template = await this.templateLoader.loadAnswerQuestionTemplate();
     const elapsedMs = Date.now() - request.createdAt.getTime();
     const perRequestBias = computePerRequestBias(request.createdAt, options.autonomyBias);

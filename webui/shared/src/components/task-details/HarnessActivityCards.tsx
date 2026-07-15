@@ -257,7 +257,7 @@ export function OrchestrationActivityCard(props: OrchestrationActivityCardProps)
           fallback={<p class="text-sm text-gray-300 break-words">{props.description}</p>}
         >
           <pre
-            class="max-h-80 min-w-0 overflow-auto whitespace-pre-wrap break-words rounded border border-white/10 bg-black/20 p-2 font-mono text-xs leading-relaxed text-gray-300"
+            class="max-h-80 min-w-0 overflow-auto whitespace-pre-wrap break-all rounded border border-white/10 bg-black/20 p-2 font-mono text-xs leading-relaxed text-gray-300"
             data-testid="session-log-message"
           >
             {props.description}

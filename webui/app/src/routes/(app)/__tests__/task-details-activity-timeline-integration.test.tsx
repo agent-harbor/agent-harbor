@@ -329,6 +329,71 @@ describe('TaskDetails durable activity timeline integration', () => {
     );
   });
 
+  it('renders completed activity without opening SSE or exposing a stop action', async () => {
+    const logPath = writeTestLog(
+      'task-details-terminal-session-live-gate',
+      [
+        'route=/tasks/task-loop-1',
+        'focused_session=implementation-session',
+        'authoritative_status=completed',
+        'recent_event=active-looking tool_execution',
+        'expected=durable activity renders while all live SSE and stop actions remain disabled',
+      ].join('\n'),
+    );
+    const runningToolEvent = {
+      type: 'tool_execution',
+      sessionId: 'implementation-session',
+      tool_name: 'bash',
+      tool_args: { command: 'sleep 60' },
+      ts: '2026-07-05T08:03:06Z',
+    };
+    apiClientMock.getTaskSessions.mockResolvedValue({
+      task_id: 'task-loop-1',
+      total: 1,
+      sessions: [
+        {
+          id: 'implementation-session',
+          role: 'implementation',
+          status: 'completed',
+          started_at: '2026-07-05T08:03:05Z',
+          prompt: 'Implementation prompt',
+        },
+      ],
+    });
+    apiClientMock.getSession.mockResolvedValue({
+      id: 'implementation-session',
+      status: 'completed',
+      createdAt: '2026-07-05T08:03:05Z',
+      prompt: 'Implementation prompt',
+      vcs: {},
+      runtime: { type: 'local' },
+      workspace: {
+        snapshotProvider: 'in_place',
+        mountPath: '/work/agent-harbor',
+      },
+      agent: { type: 'codex', version: 'latest', count: 1 },
+      links: {
+        self: '/api/v1/sessions/implementation-session',
+        events: '/api/v1/sessions/implementation-session/events',
+        logs: '/api/v1/sessions/implementation-session/logs',
+      },
+      recent_events: [runningToolEvent],
+    });
+
+    render(() => <TaskDetailsPage />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('command-display'), `log: ${logPath}`).toBeTruthy();
+    });
+    expect(
+      screen.getByTestId('task-details').getAttribute('data-session-status'),
+      `log: ${logPath}`,
+    ).toBe('completed');
+    expect(apiClientMock.subscribeToSessionEvents, `log: ${logPath}`).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('hero-stop-button'), `log: ${logPath}`).toBeNull();
+    expect(apiClientMock.stopSession, `log: ${logPath}`).not.toHaveBeenCalled();
+  });
+
   it('omits the milestone sidebar when the task has no associated milestone files', async () => {
     const logPath = writeTestLog(
       'task-details-empty-milestones-hidden',

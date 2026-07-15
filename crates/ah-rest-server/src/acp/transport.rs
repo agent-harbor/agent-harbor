@@ -2905,6 +2905,7 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None, // Uses default (native for API)
+        extras: None,
         manager: None,
         labels,
         webhooks: Vec::new(),

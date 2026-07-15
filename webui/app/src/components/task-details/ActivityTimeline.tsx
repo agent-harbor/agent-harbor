@@ -5,6 +5,7 @@
 
 import { createMemo, createRenderEffect, createSignal, onCleanup } from 'solid-js';
 import { isServer } from 'solid-js/web';
+import { isTerminalStatus } from '@agent-harbor/sse-client';
 
 import {
   ActivityTimelineView,
@@ -20,7 +21,7 @@ import {
 import { ActivityTimelineVM } from '../../viewmodel/activity-timeline-vm';
 import { HeroCardVM } from '../../viewmodel/hero-card-vm';
 import { subscribeToSession } from '../../lib/sse-manager.js';
-import type { SessionEvent } from '../../lib/api';
+import type { SessionEvent, SessionStatus } from '../../lib/api';
 
 export { ActivityTimelineView };
 export type { ActivityTimelineProps, ActivityTimelineViewProps };
@@ -52,10 +53,13 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
   const [isAutoFollowPaused, setIsAutoFollowPaused] = createSignal(false);
   const [heroElapsedMs, setHeroElapsedMs] = createSignal(0);
   const [heroCardId, setHeroCardId] = createSignal<string | null>(null);
+  const [heroIsRunning, setHeroIsRunning] = createSignal(false);
+  const [streamTerminalStatus, setStreamTerminalStatus] = createSignal<SessionStatus | null>(null);
   const hydratedInitialEventKeys = new Set<string>();
   let unsubscribe: (() => void) | null = null;
   let connectedTimer: ReturnType<typeof setTimeout> | null = null;
   let subscribedSessionId: string | null = null;
+  let observedSessionId: string | null = null;
   const renderedCardKeys = new Set<string>();
 
   const triggerUpdate = () => setUpdateTrigger(value => value + 1);
@@ -104,6 +108,22 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
     setConnectionState('disconnected');
   };
 
+  const sessionIsTerminal = () =>
+    isTerminalStatus(streamTerminalStatus() ?? props.sessionStatus ?? '');
+
+  const enterTerminalState = (status: SessionStatus) => {
+    setStreamTerminalStatus(status);
+    cleanupSubscription();
+    setIsLoading(false);
+    if (heroVM.state === 'active') {
+      heroVM.complete();
+      setHeroElapsedMs(heroVM.elapsedMs);
+    }
+    setHeroIsRunning(false);
+    triggerUpdate();
+    props.onSessionTerminal?.(status);
+  };
+
   const hydrateInitialEvents = (events: SessionEvent[]) => {
     if (events.length === 0) return;
 
@@ -125,7 +145,19 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
     }
   };
 
-  const handleSessionEvent = (event: SessionEvent) => {
+  const handleSessionEvent = (sourceSessionId: string, event: SessionEvent) => {
+    // An unsubscribe cannot recall a callback that is already queued. Ignore it
+    // when the route has moved to another focused session so stale activity or
+    // a stale terminal event cannot mutate the new session's ViewModels.
+    if (sourceSessionId !== props.sessionId) return;
+
+    if (event.type === 'status' && isTerminalStatus(event.status)) {
+      enterTerminalState(event.status as SessionStatus);
+      return;
+    }
+
+    if (sessionIsTerminal()) return;
+
     if (connectionState() !== 'connected') {
       setConnectionState('connected');
       setIsLoading(false);
@@ -150,7 +182,16 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
 
     const subscriber = props.subscribeToSessionEvents ?? subscribeToSession;
     try {
-      unsubscribe = subscriber(sessionId, handleSessionEvent);
+      const nextUnsubscribe = subscriber(sessionId, event => handleSessionEvent(sessionId, event));
+      // A host-provided subscriber may synchronously deliver its current
+      // terminal status before returning the close handle. In that case
+      // enterTerminalState() has already invalidated this subscription, so
+      // close the returned handle immediately and never arm the timer.
+      if (subscribedSessionId !== sessionId || sessionIsTerminal()) {
+        nextUnsubscribe();
+        return;
+      }
+      unsubscribe = nextUnsubscribe;
       connectedTimer = setTimeout(() => {
         if (connectionState() === 'connecting') {
           setConnectionState('connected');
@@ -158,6 +199,7 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
         }
       }, 1000);
     } catch (err) {
+      subscribedSessionId = null;
       const nextError = err instanceof Error ? err : new Error(String(err));
       setError(nextError);
       setConnectionState('error');
@@ -166,15 +208,35 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
     }
   };
 
+  const resetForSession = (sessionId: string) => {
+    if (sessionId === observedSessionId) return;
+
+    cleanupSubscription();
+    observedSessionId = sessionId;
+    setStreamTerminalStatus(null);
+    hydratedInitialEventKeys.clear();
+    renderedCardKeys.clear();
+    timelineVM.clearCards();
+    heroVM.clearCard();
+    setHeroCardId(null);
+    setHeroElapsedMs(0);
+    setHeroIsRunning(false);
+    setError(null);
+    setIsLoading(true);
+  };
+
   createRenderEffect(() => {
     if (isServer) return;
+    resetForSession(props.sessionId);
     hydrateInitialEvents(initialEventsFrom(props));
   });
 
   createRenderEffect(() => {
     if (isServer) return;
     const sessionId = props.sessionId;
-    if (sessionId) {
+    resetForSession(sessionId);
+
+    if (sessionId && !sessionIsTerminal()) {
       subscribe(sessionId);
     } else {
       cleanupSubscription();
@@ -197,7 +259,7 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
     updateTrigger();
     const cards = timelineVM.cards;
     const state = connectionState();
-    const isActive = state === 'connected' || state === 'connecting';
+    const isActive = !sessionIsTerminal() && (state === 'connected' || state === 'connecting');
 
     if (isActive && cards.length > 0) {
       const lastCard = cards[cards.length - 1]!;
@@ -205,19 +267,24 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
         heroVM.setCard(lastCard.id, lastCard.type, lastCard.timestamp.getTime());
         setHeroCardId(lastCard.id);
         setHeroElapsedMs(heroVM.elapsedMs);
+        setHeroIsRunning(true);
       }
       return;
     }
 
-    if (!isActive && heroCardId() !== null) {
+    if (!isActive && heroCardId() !== null && heroVM.state === 'active') {
       heroVM.complete();
       setHeroElapsedMs(heroVM.elapsedMs);
+      setHeroIsRunning(false);
+      triggerUpdate();
     }
   });
 
   const handleHeroStop = () => {
+    if (sessionIsTerminal()) return;
     if (heroVM.canStop) {
       heroVM.stop();
+      setHeroIsRunning(false);
       return;
     }
     props.onHeroStop?.();
@@ -265,7 +332,7 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
         ? {
             heroCardId: heroCardId(),
             heroElapsedMs: heroElapsedMs(),
-            heroIsRunning: heroVM.state === 'active',
+            heroIsRunning: heroIsRunning(),
             // Read-only viewers never get the hero "stop" affordance.
             ...(props.readOnly ? {} : { onHeroStop: handleHeroStop }),
           }

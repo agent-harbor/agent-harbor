@@ -311,6 +311,7 @@ fn sample_task_request(prompt: &str) -> CreateTaskRequest {
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None,
+        extras: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),

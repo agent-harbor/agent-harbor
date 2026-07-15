@@ -28,7 +28,7 @@
  * console.log(`Session status: ${session.status}`);
  * ```
  */
-import type { AdminCustomer, AdminCustomerDetail, AdminExecutorFleetItem, AgentType, AcceptInvitationResponse, AppendContextFileRequest, AgentFsAhrDocument, AgentFsAhrExportQuery, AgentFsBranchDiffResponse, AgentFsBranchFileDocument, AgentFsBranchInfo, AgentFsBlobDocument, AgentFsManifestQuery, AgentFsManifestResponse, AgentFsBranchStatusResponse, AgentFsPrefetchRequest, AgentFsPrefetchResponse, BranchFsMoveRequest, BranchFsMutationResponse, AuthMessageResponse, BrowserSignInResponse, BillingPeriodSummary, BranchMaintenanceStatusResponse, ChangeRoleRequest, ConversationExportDocument, ConversationExportDownloadFormat, CheckoutSessionResponse, ConversationExportResponse, CreateSnapshotRequest, CreateAgentFsBranchRequest, CreateAgentFsImportRequest, CreateAgentFsImportResponse, CreateAgentFsShareRequest, CreateAgentFsShareResponse, CreateOrgRequest, CreateTaskRequest, CreateWorkspaceRequest, DeleteOrgConfirmation, DeleteSnapshotResponse, DeleteAgentFsBranchResponse, DeleteAgentFsShareResponse, CreateTaskResponse, DraftCreate, DraftTask, DraftUpdate, ExecutorSummaryResponse, ExecutorUsageData, EditorWindowFocusResponse, EditorWindowInfo, EditorWindowListResponse, RegisterEditorWindowRequest, EditorStashDocument, EditorStashResponse, FeatureCatalogResponse, CreateFeedbackRequest, CreateFeedbackResponse, FeedbackContentListResponse, FeedbackContentPutResponse, FeedbackListResponse, FeedbackResponse, FeedbackResponseItem, FleetAvailabilityQuery, FleetAvailabilityResponse, Invitation, Invoice, InviteMembersRequest, ListContextFilesResponse, ListSnapshotsQuery, ListAgentFsBranchesQuery, ListAgentFsBranchesResponse, ListSessionFilesQuery, ListSessionFilesResponse, ListSnapshotsResponse, LogsResponse, MachineClass, ManagedExecutor, ManagerVoiceDescriptorsResponse, MilestoneProgressResponse, OrgDeletionJob, OrgMember, OrgResponse, OrgSettings, PaymentMethod, PlanInfo, PortalSessionResponse, SetupIntentResponse, ProvisionExecutorRequest, RefreshTokenRequest, RepositoriesListResponse, RepositoryItem, ResetPasswordConfirmRequest, ResetPasswordRequest, RecordingAppendRequest, RecordingAppendResponse, RecordingFinalizeRequest, RecordingFinalizeResponse, ResearchThreadsResponse, ResolveSudoApprovalRequest, ResolveSudoApprovalResponse, AgentQuestionAnswer, RespondToFeedbackRequest, RespondToFeedbackResponse, RevenueMetrics, RuntimeType, SeatUsageData, SemanticSearchRequest, SemanticSearchResponse, SemanticSearchStatusResponse, SudoApprovalListResponse, SendInvitationRequest, Session, SandboxRetargetRequest, SandboxRetargetResponse, CreateSessionFsSnapshotRequest, CreateSessionMomentRequest, SessionBranchRequest, SessionBranchFromMomentRequest, SessionBranchFromMomentResponse, SessionBranchResponse, SessionBranchesResponse, SessionDiffResponse, SessionEventHandler, SessionFileDiffQuery, SessionFileDiffResponse, SessionFileDocument, SessionFileMetadata, SessionFileQuery, ListSessionFsSnapshotsQuery, ListSessionFsSnapshotsResponse, ReclaimSessionFsSnapshotsRequest, ReclaimSessionFsSnapshotsResponse, AnalyticsQuery, AnalyticsRollup, PlatformAnalyticsPayload, PromptFeedPayload, SessionPromptResponse, SessionRecordingQuery, SessionRecordingResponse, SessionSeekRequest, SessionSeekResponse, SessionSummarizeRequest, SessionSummarizeResponse, SessionTimelineResponse, MintShareRequest, MintShareResponse, ShareListResponse, SessionParticipantsResponse, DowngradeParticipantRequest, RosterEntry, SessionFsSnapshot, SessionMoment, SessionsListResponse, SignInRequest, SignInResponse, SignUpRequest, SnapshotDiffResponse, SnapshotMetadata, StartingPointImageGcStatusResponse, SubscriptionInfo, TaskDiffResponse, TaskExecutorRequest, TaskListResponse, TaskResponse, TaskSessionsResponse, UpdateOrgRequest, UsageExportParams, MemoryFile, MemoryFileContent, MemorySearchResult, SearchResponse, Workspace, WorkspaceDetail, ManagerNotification, NotificationListResponse, NotificationChannel, CreateChannelRequest, UpdateChannelRequest, Credential, CreateCredentialRequest, DesktopSession, RemoteViewStatusResponse, AccessibilityNode, VoiceSession, VoiceCallChunkJsonRequest, VoiceCallChunkResponse, VoiceCallFinalizeResponse, VoiceCallReconnectResponse, VoiceCallStartRequest, VoiceCallStartResponse, VoiceTtsBackendsResponse, VoiceTtsPreviewRequest, VoiceTtsPreviewResponse, VoiceTranscript, ConfigEntry, ConfigUpdateRequest, MilestoneTracker, BrowserProfile, BrowserProfileListResponse, FsBranch, SnapshotBrowserData, ArenaStartRequest, ArenaBattle, ArenaVoteRequest, ArenaVoteResponse, ArenaCategory, LeaderboardFilters, LeaderboardResponse, UserPreferences } from './types.js';
+import type { AdminCustomer, AdminCustomerDetail, AdminExecutorFleetItem, AgentType, AcceptInvitationResponse, AppendContextFileRequest, AgentFsAhrDocument, AgentFsAhrExportQuery, AgentFsBranchDiffResponse, AgentFsBranchFileDocument, AgentFsBranchInfo, AgentFsBlobDocument, AgentFsManifestQuery, AgentFsManifestResponse, AgentFsBranchStatusResponse, AgentFsPrefetchRequest, AgentFsPrefetchResponse, BranchFsMoveRequest, BranchFsMutationResponse, AuthMessageResponse, BrowserSignInResponse, BillingPeriodSummary, BranchMaintenanceStatusResponse, ChangeRoleRequest, ConversationExportDocument, ConversationExportDownloadFormat, CheckoutSessionResponse, ConversationExportResponse, CreateSnapshotRequest, CreateAgentFsBranchRequest, CreateAgentFsImportRequest, CreateAgentFsImportResponse, CreateAgentFsShareRequest, CreateAgentFsShareResponse, CreateOrgRequest, CreateTaskRequest, CreateWorkspaceRequest, DeleteOrgConfirmation, DeleteSnapshotResponse, DeleteAgentFsBranchResponse, DeleteAgentFsShareResponse, CreateTaskResponse, DraftCreate, DraftTask, DraftUpdate, ExecutorSummaryResponse, ExecutorUsageData, ExtraInfo, ExtrasListResponse, AddExtraRequest, ExtrasMutationResponse, ExtraSku, EntitlementCheck, MarketplaceBrowseResponse, EditorWindowFocusResponse, EditorWindowInfo, EditorWindowListResponse, RegisterEditorWindowRequest, EditorStashDocument, EditorStashResponse, FeatureCatalogResponse, CreateFeedbackRequest, CreateFeedbackResponse, FeedbackContentListResponse, FeedbackContentPutResponse, FeedbackListResponse, FeedbackResponse, FeedbackResponseItem, FleetAvailabilityQuery, FleetAvailabilityResponse, Invitation, Invoice, InviteMembersRequest, ListContextFilesResponse, ListSnapshotsQuery, ListAgentFsBranchesQuery, ListAgentFsBranchesResponse, ListSessionFilesQuery, ListSessionFilesResponse, ListSnapshotsResponse, LogsResponse, MachineClass, ManagedExecutor, ManagerVoiceDescriptorsResponse, MilestoneProgressResponse, OrgDeletionJob, OrgMember, OrgResponse, OrgSettings, PaymentMethod, PlanInfo, PortalSessionResponse, SetupIntentResponse, ProvisionExecutorRequest, RefreshTokenRequest, RepositoriesListResponse, RepositoryItem, ResetPasswordConfirmRequest, ResetPasswordRequest, RecordingAppendRequest, RecordingAppendResponse, RecordingFinalizeRequest, RecordingFinalizeResponse, ResearchThreadsResponse, ResolveSudoApprovalRequest, ResolveSudoApprovalResponse, AgentQuestionAnswer, RespondToFeedbackRequest, RespondToFeedbackResponse, RevenueMetrics, RuntimeType, SeatUsageData, SemanticSearchRequest, SemanticSearchResponse, SemanticSearchStatusResponse, SudoApprovalListResponse, SendInvitationRequest, Session, SandboxRetargetRequest, SandboxRetargetResponse, CreateSessionFsSnapshotRequest, CreateSessionMomentRequest, SessionBranchRequest, SessionBranchFromMomentRequest, SessionBranchFromMomentResponse, SessionBranchResponse, SessionBranchesResponse, SessionDiffResponse, SessionEventHandler, SessionFileDiffQuery, SessionFileDiffResponse, SessionFileDocument, SessionFileMetadata, SessionFileQuery, ListSessionFsSnapshotsQuery, ListSessionFsSnapshotsResponse, ReclaimSessionFsSnapshotsRequest, ReclaimSessionFsSnapshotsResponse, AnalyticsQuery, AnalyticsRollup, PlatformAnalyticsPayload, PromptFeedPayload, SessionPromptResponse, SessionRecordingQuery, SessionRecordingResponse, SessionSeekRequest, SessionSeekResponse, SessionSummarizeRequest, SessionSummarizeResponse, SessionTimelineResponse, MintShareRequest, MintShareResponse, ShareListResponse, SessionParticipantsResponse, DowngradeParticipantRequest, RosterEntry, SessionFsSnapshot, SessionMoment, SessionsListResponse, SignInRequest, SignInResponse, SignUpRequest, SnapshotDiffResponse, SnapshotMetadata, StartingPointImageGcStatusResponse, SubscriptionInfo, TaskDiffResponse, TaskExecutorRequest, TaskListResponse, TaskResponse, TaskSessionsResponse, UpdateOrgRequest, UsageExportParams, MemoryFile, MemoryFileContent, MemorySearchResult, SearchResponse, Workspace, WorkspaceDetail, ManagerNotification, NotificationListResponse, NotificationChannel, CreateChannelRequest, UpdateChannelRequest, Credential, CreateCredentialRequest, DesktopSession, RemoteViewStatusResponse, AccessibilityNode, VoiceSession, VoiceCallChunkJsonRequest, VoiceCallChunkResponse, VoiceCallFinalizeResponse, VoiceCallReconnectResponse, VoiceCallStartRequest, VoiceCallStartResponse, VoiceTtsBackendsResponse, VoiceTtsPreviewRequest, VoiceTtsPreviewResponse, VoiceTranscript, ConfigEntry, ConfigUpdateRequest, MilestoneTracker, BrowserProfile, BrowserProfileListResponse, FsBranch, SnapshotBrowserData, ArenaStartRequest, ArenaBattle, ArenaVoteRequest, ArenaVoteResponse, ArenaCategory, LeaderboardFilters, LeaderboardResponse, UserPreferences } from './types.js';
 /**
  * Name of the JS-readable CSRF mirror cookie set alongside the `__Host-`
  * session cookie by the browser cookie-session flow. The SPA reads it and
@@ -1821,6 +1821,100 @@ export declare class ApiClient {
      * @returns Full merged preferences after the update
      */
     updateUserPreferences(prefs: Partial<UserPreferences>): Promise<UserPreferences>;
+    /**
+     * Lists the effective default Extra set plus the installed store.
+     *
+     * Backed by `GET /api/v1/extras`. The `default` list is the layered set after
+     * the monotonic policy floor; `installed` is the local store; `clamped` names
+     * privileged grants the policy floor clamped.
+     *
+     * @returns The effective default set and installed store
+     */
+    listExtras(): Promise<ExtrasListResponse>;
+    /**
+     * Gets an Extra's parsed manifest summary (capability audit surface).
+     *
+     * Backed by `GET /api/v1/extras/{name}`.
+     *
+     * @param name - The Extra name
+     * @returns The Extra's manifest summary
+     */
+    getExtra(name: string): Promise<ExtraInfo>;
+    /**
+     * Adds an Extra to the `[extras] default` set at the chosen scope.
+     *
+     * Backed by `POST /api/v1/extras`. The scope defaults to `user` server-side.
+     *
+     * @param request - The Extra reference plus optional scope/source
+     * @returns The mutation result, including any policy-floor warning
+     */
+    addExtra(request: AddExtraRequest): Promise<ExtrasMutationResponse>;
+    /**
+     * Removes an Extra from the `[extras] default` set at the chosen scope.
+     *
+     * Backed by `DELETE /api/v1/extras/{name}`. Pass `purge` to also delete the
+     * Extra's files from the local store.
+     *
+     * @param name - The Extra name to remove
+     * @param options - Optional scope (`user` default) and purge flag
+     * @returns The mutation result
+     */
+    removeExtra(name: string, options?: {
+        scope?: string;
+        purge?: boolean;
+    }): Promise<ExtrasMutationResponse>;
+    /**
+     * Browses the Extras PUBLISHED in a Marketplace registry — the registry
+     * catalog counterpart to {@link listExtras} (which lists the local store).
+     *
+     * Backed by `GET /api/v1/marketplace/extras`. Each returned Extra carries its
+     * available versions, publisher id, and the latest version's declared
+     * capability-audit surface (MCP hosts, credential scopes, plugins) so the
+     * surface can be reviewed before install.
+     *
+     * @param options - Optional `registry` root to browse (defaults to the
+     *   server's workspace `.ah/org/extras`) and a `q` search term matched against
+     *   each Extra's name + description.
+     * @returns The published-Extra catalog for the browsed registry
+     */
+    browseMarketplace(options?: {
+        registry?: string;
+        q?: string;
+    }): Promise<MarketplaceBrowseResponse>;
+    /**
+     * Lists the paid Extra SKU catalog — the price-book rows a paid Extra entitles
+     * against. Backed by `GET /api/v1/catalog/extras` (unauthenticated static
+     * registry, mirroring `catalog/machine-classes`). Each entry carries its
+     * `id` (`extra-*` SKU), display copy, billing `unit`, `priceCents`, and whether
+     * it is `selfServe`. Consumed by the in-product Marketplace feature-slot (PM2).
+     *
+     * @returns The paid Extra SKU catalog
+     */
+    listExtraCatalog(): Promise<ExtraSku[]>;
+    /**
+     * Checks an organization's entitlement for a paid Extra SKU. Backed by
+     * `GET /api/v1/orgs/:org/entitlements/:sku` (cookie-session; a non-member is
+     * denied `403`). Fail-safe: a stale, non-active, or absent entitlement yields
+     * `entitled: false` with a `reason`. This is the same endpoint the agent-harbor
+     * client gate (EX9) consumes at Extra launch.
+     *
+     * @param orgId - Organization ID
+     * @param sku - The `extra-*` SKU to check
+     * @returns The entitlement decision
+     */
+    getEntitlement(orgId: string, sku: string): Promise<EntitlementCheck>;
+    /**
+     * Creates a Stripe Checkout session for purchasing a paid Extra. Backed by
+     * `POST /api/v1/orgs/:org/extras/:sku/checkout` (cookie-session + CSRF;
+     * requires `ManageBilling`). The caller redirects the browser to the returned
+     * URL; on completion the platform reconciles the per-SKU entitlement via the
+     * signed-projection inbox (a client can never self-assign an entitlement).
+     *
+     * @param orgId - Organization ID
+     * @param sku - The self-serve `extra-*` SKU to purchase
+     * @returns Checkout session URL and ID
+     */
+    createExtraCheckout(orgId: string, sku: string): Promise<CheckoutSessionResponse>;
     /**
      * Lists pending sudo approvals for a session.
      *

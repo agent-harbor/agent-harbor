@@ -480,4 +480,186 @@ test.describe('Complete REST M1 Task Details', () => {
       await defaultContext.cleanup();
     }
   });
+
+  test('e2e_complete_rest_m1_task_details_terminal_mobile_layout_stays_accessible', async ({
+    page,
+  }, testInfo) => {
+    testInfo.setTimeout(90_000);
+    const mockServer = new MockServerClient();
+    const context = mockServer.createTestContext('complete-rest-m1-terminal-mobile-layout');
+    const defaultContext = new TestContext(getMockApiBaseUrl(), 'default');
+    const taskId = 'task-terminal-mobile-layout';
+    const sessionId = 'vm-session-with-a-long-starting-point-identity-for-mobile-layout';
+    const eventRequests: string[] = [];
+    const observedBounds: Record<string, { x: number; width: number }> = {};
+    let mobileMetrics:
+      | {
+          documentScrollWidth: number;
+          bodyScrollWidth: number;
+          viewportWidth: number;
+          logScrollWidth: number;
+          logClientWidth: number;
+          timelineOverflowY: string;
+        }
+      | undefined;
+    const logMessage =
+      '[SC8 in-VM recording] uploaded a long AHR sequence to the task session endpoint; ' +
+      `target=${sessionId}; result=completed-without-opening-a-live-event-stream`;
+    const sessions = [
+      {
+        id: sessionId,
+        status: 'completed',
+        prompt: 'Validate terminal Task Details on a narrow viewport',
+        startedAt: '2026-07-13T03:00:00Z',
+        endedAt: '2026-07-13T03:05:00Z',
+        vcs: { repo_url: 'https://github.com/agent-harbor/agent-harbor', branch: 'dev' },
+        runtime: { type: 'local' },
+        workspace: {
+          snapshotProvider: 'remote-vm',
+          mountPath: '/workspaces/agent-harbor',
+        },
+        startingPointSelection: {
+          kind: 'image-backed',
+          startingPointId: 'ah-linux-nixos-24.11-agent-harbor-startingpoint',
+          selectedArtifactIdentity: 'sha256:0123456789abcdef0123456789abcdef',
+        },
+        recent_events: [
+          {
+            type: 'orchestration',
+            kind: 'session_log_info',
+            targetSessionId: sessionId,
+            description: logMessage,
+            timestamp: Date.parse('2026-07-13T03:04:59Z'),
+          },
+        ],
+      },
+    ];
+    await context.setSessionsState(sessions);
+    await defaultContext.setSessionsState(sessions);
+
+    await page.route(`**/api/v1/tasks/${taskId}/sessions`, async route => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          task_id: taskId,
+          total: 1,
+          sessions: [
+            {
+              id: sessionId,
+              role: 'implementation',
+              status: 'completed',
+              prompt: 'Validate terminal Task Details on a narrow viewport',
+              started_at: '2026-07-13T03:00:00Z',
+            },
+          ],
+        }),
+      });
+    });
+    await page.route(`**/api/v1/sessions/${sessionId}`, async route => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(sessions[0]),
+      });
+    });
+    await page.route(`**/api/v1/sessions/${sessionId}/events`, async route => {
+      eventRequests.push(route.request().url());
+      await route.fulfill({
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+        body: '',
+      });
+    });
+
+    const horizontalBounds = async (
+      testId: string,
+      viewportWidth: number,
+      phase: 'mobile' | 'desktop',
+    ) => {
+      const locator = page.getByTestId(testId).first();
+      await expect(locator).toBeVisible();
+      const box = await locator.boundingBox();
+      expect(box, `${testId} must have a rendered bounding box`).not.toBeNull();
+      expect(box!.x, `${testId} left edge`).toBeGreaterThanOrEqual(-0.5);
+      expect(box!.x + box!.width, `${testId} right edge`).toBeLessThanOrEqual(viewportWidth + 0.5);
+      observedBounds[`${phase}:${testId}`] = { x: box!.x, width: box!.width };
+    };
+
+    try {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await context.gotoWithMockData(page, `/tasks/${taskId}`, '[data-testid="task-details"]');
+      await expect(page.getByTestId('session-log-message')).toContainText(logMessage);
+      await expect(page.getByTestId('task-details')).toHaveAttribute(
+        'data-session-status',
+        'completed',
+      );
+      await expect(page.getByTestId('hero-stop-button')).toHaveCount(0);
+      // EventSource retries are delayed, so keep the terminal page open long
+      // enough to catch both an initial connection and the first retry.
+      await page.waitForTimeout(1_500);
+      expect(eventRequests).toEqual([]);
+
+      for (const testId of [
+        'task-details',
+        'task-details-header',
+        'session-breadcrumbs',
+        'task-details-header-controls',
+        'task-details-starting-point-summary',
+        'task-details-shell',
+        'task-details-activity-panel',
+        'activity-timeline',
+        'orchestration-card',
+        'session-log-message',
+      ]) {
+        await horizontalBounds(testId, 390, 'mobile');
+      }
+
+      mobileMetrics = await page.evaluate(() => {
+        const log = document.querySelector<HTMLElement>('[data-testid="session-log-message"]')!;
+        const timeline = document.querySelector<HTMLElement>(
+          '[data-testid="activity-timeline-scroll-container"]',
+        )!;
+        return {
+          documentScrollWidth: document.documentElement.scrollWidth,
+          bodyScrollWidth: document.body.scrollWidth,
+          viewportWidth: window.innerWidth,
+          logScrollWidth: log.scrollWidth,
+          logClientWidth: log.clientWidth,
+          timelineOverflowY: getComputedStyle(timeline).overflowY,
+        };
+      });
+      expect(mobileMetrics.documentScrollWidth).toBeLessThanOrEqual(mobileMetrics.viewportWidth);
+      expect(mobileMetrics.bodyScrollWidth).toBeLessThanOrEqual(mobileMetrics.viewportWidth);
+      expect(mobileMetrics.logScrollWidth).toBeLessThanOrEqual(mobileMetrics.logClientWidth + 1);
+      expect(['auto', 'scroll']).toContain(mobileMetrics.timelineOverflowY);
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await horizontalBounds('task-details-header', 1440, 'desktop');
+      await horizontalBounds('task-details-shell', 1440, 'desktop');
+      await horizontalBounds('activity-timeline', 1440, 'desktop');
+      await expect(page.getByTestId('task-details-task-list-panel')).toBeVisible();
+      await expect(page.getByTestId('task-details-files-panel')).toBeVisible();
+    } finally {
+      const metrics = await page
+        .evaluate(() => ({
+          url: location.href,
+          viewport: { width: innerWidth, height: innerHeight },
+          documentScrollWidth: document.documentElement.scrollWidth,
+          bodyScrollWidth: document.body.scrollWidth,
+        }))
+        .catch(error => ({ error: String(error) }));
+      const logPath = writeE2eLog(testInfo, 'terminal-mobile-layout', [
+        `taskId=${taskId}`,
+        `sessionId=${sessionId}`,
+        `eventRequests=${JSON.stringify(eventRequests)}`,
+        `observedBounds=${JSON.stringify(observedBounds, null, 2)}`,
+        `mobileMetrics=${JSON.stringify(mobileMetrics, null, 2)}`,
+        `finalMetrics=${JSON.stringify(metrics, null, 2)}`,
+      ]);
+      testInfo.annotations.push({ type: 'log', description: logPath });
+      await context.cleanup();
+      await defaultContext.cleanup();
+    }
+  });
 });

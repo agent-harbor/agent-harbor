@@ -190,7 +190,11 @@ pub(crate) async fn discover_agents() -> Vec<String> {
     statuses
         .into_iter()
         .filter(|s| s.available && s.authenticated)
-        .map(|s| s.name)
+        // Return the stable machine key ("claude"), not the display name
+        // ("Claude CLI"): callers match this against agent-preference keys in
+        // `select_providers`, so returning the display name silently yielded
+        // zero agent providers for `--only-agents`/`--with-agents`.
+        .map(|s| s.agent_key)
         .collect()
 }
 

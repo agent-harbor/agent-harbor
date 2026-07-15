@@ -377,6 +377,29 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
       const container = screen.getByTestId('activity-timeline');
       expect(container.textContent).not.toContain('Fork Point');
     });
+
+    it('reports the selected timeline moment when a branch point is clicked', async () => {
+      const cards: ActivityCard[] = [
+        createTestCard({ id: 'moment-1' }),
+        createTestCard({ id: 'moment-2' }),
+        createTestCard({ id: 'moment-3' }),
+      ];
+      const timeline = createTimelineWithCards(cards);
+      const onBranch = vi.fn();
+      const props = createViewProps({ timeline, onBranch });
+
+      render(() => <ActivityTimelineView {...props} />);
+
+      const branchPoint = document.querySelector(
+        '[data-testid="branch-insertion-point"][data-position="2"]',
+      );
+      expect(branchPoint).toBeTruthy();
+      await fireEvent.mouseEnter(branchPoint!);
+      await fireEvent.click(screen.getByTestId('branch-insertion-button'));
+
+      expect(onBranch).toHaveBeenCalledOnce();
+      expect(onBranch).toHaveBeenCalledWith(2, 'moment-2');
+    });
   });
 
   describe('Auto-Follow Behavior', () => {
