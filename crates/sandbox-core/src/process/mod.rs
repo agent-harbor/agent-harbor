@@ -760,7 +760,15 @@ impl ProcessManager {
                                 // the EX8 static-IP path remains as the fallback
                                 // for a launch that passed only pre-resolved IPs.
                                 if self.config.allow_internet {
-                                    let dynamic = !self.config.egress_allowlist_hosts.is_empty();
+                                    // EG1: an armed egress broker wires a resolver
+                                    // control channel (`resolver_control_fd`). Its
+                                    // presence forces the deny-by-default dynamic
+                                    // path — even with an initially-empty host
+                                    // allowlist — so the in-netns filtering
+                                    // resolver runs and an approved `AddHost` grant
+                                    // can widen it live.
+                                    let dynamic = !self.config.egress_allowlist_hosts.is_empty()
+                                        || self.config.resolver_control_fd.is_some();
                                     let static_ip =
                                         !dynamic && !self.config.egress_allowlist_ips.is_empty();
                                     let outcome = if dynamic {

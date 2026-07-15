@@ -3579,6 +3579,31 @@ impl AgentStartArgs {
                 }
 
                 let allow_network = extras_effective_allow_network;
+
+                // EG1 production launch wiring: when the egress broker is armed
+                // for this session, thread the resolver control channel into the
+                // sandbox. `wire_resolver_control` binds the broker end into the
+                // grant sink (so an approval opens egress live) and hands us the
+                // resolver end fd, which `ProcessConfig::resolver_control_fd`
+                // inherits into the in-netns filtering resolver (the guest never
+                // holds it). Its presence also forces the deny-by-default dynamic
+                // egress path so a grant has a resolver to widen. Unwired sessions
+                // (the knob off, or a non-Linux/non-sandbox branch) stay
+                // fail-closed — a grant reports it could not open egress rather
+                // than falsely claiming it did.
+                let resolver_control_fd =
+                    _domain_broker_guard.as_ref().and_then(|g| match g.wire_resolver_control() {
+                        Ok(fd) => fd,
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                "egress broker: failed to wire resolver control channel; grants \
+                                 will fail closed"
+                            );
+                            None
+                        }
+                    });
+
                 let process_config = ProcessConfig {
                     command: full_cmd,
                     working_dir: Some(config.working_dir.to_string_lossy().to_string()),
@@ -3603,7 +3628,7 @@ impl AgentStartArgs {
                     egress_allowlist_hosts: extras_egress_allowlist_hosts.clone(),
                     dns_upstream: None,
                     dns_min_ttl_secs: None,
-                    resolver_control_fd: None,
+                    resolver_control_fd,
                 };
 
                 sandbox = sandbox.with_process_config(process_config);

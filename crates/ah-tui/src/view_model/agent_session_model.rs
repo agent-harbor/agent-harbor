@@ -61,6 +61,16 @@ pub enum AgentSessionMsg {
         /// The decision plus optional transient credential.
         outcome: ah_sudo_broker::ApprovalOutcome,
     },
+    /// An egress-broker domain-approval decision was made in the approval dialog
+    /// (EG1). The agent-session loop posts `(id, outcome)` to the broker's
+    /// `PendingRegistry<DomainApprovalRequest>::resolve`, unblocking the parked
+    /// `ah agent request-domain` call. A domain grant carries no credential.
+    DomainDecision {
+        /// The domain request's id.
+        id: u64,
+        /// The decision (allow/allow-persist/deny); no credential.
+        outcome: ah_egress_broker::ApprovalOutcome,
+    },
     /// A blocking **AGENT QUESTION** was answered in place on its inline card
     /// (Agent-Question-Automation M7). The agent-session loop delivers `answer`
     /// through the reused follow-up/answer channel (→ `Session::deliver`),
@@ -155,6 +165,12 @@ pub struct AgentSessionViewModel {
     /// a centered overlay (like `output_modal`); takes priority over all other
     /// input while present.
     sudo_approval: Option<crate::view_model::sudo_approval_model::SudoApprovalViewModel>,
+    /// Active egress-broker domain-approval dialog (EG1), if the broker has
+    /// received an `ah agent request-domain` call for a not-yet-allowlisted host
+    /// and is blocked awaiting a human decision. Rendered as a centered overlay
+    /// like `sudo_approval`; the two are surfaced one at a time (see
+    /// `handle_key_with_minor_modes`).
+    domain_approval: Option<crate::view_model::domain_approval_model::DomainApprovalViewModel>,
     /// Index into `activity` of the inline **AGENT QUESTION** card currently
     /// being answered in place (Agent-Question-Automation M7). When `Some`, keys
     /// route into the question-answering minor mode (choice navigation /
@@ -291,6 +307,7 @@ impl AgentSessionViewModel {
             pre_search_selected: None,
             output_modal: None,
             sudo_approval: None,
+            domain_approval: None,
             answering: None,
             show_task_entry: true, // Default to showing task entry
             is_hero_docked: false, // Hero card starts undocked
@@ -950,6 +967,43 @@ impl AgentSessionViewModel {
         }
     }
 
+    /// The active egress-broker domain-approval dialog, if any (EG1).
+    pub fn domain_approval(
+        &self,
+    ) -> Option<&crate::view_model::domain_approval_model::DomainApprovalViewModel> {
+        self.domain_approval.as_ref()
+    }
+
+    /// Raise the domain-approval dialog for a pending [`DomainApprovalRequest`].
+    ///
+    /// The egress broker blocks on its `PendingRegistry::decide` until a decision
+    /// is posted back; the loop that surfaces the request calls this to render the
+    /// dialog.
+    pub fn open_domain_approval(&mut self, request: ah_egress_broker::DomainApprovalRequest) {
+        self.domain_approval =
+            Some(crate::view_model::domain_approval_model::DomainApprovalViewModel::new(request));
+    }
+
+    /// Feed a key into the active domain-approval dialog.
+    ///
+    /// Returns `Some((request_id, outcome))` once the user makes a final decision;
+    /// the caller posts it to the broker via `PendingRegistry::resolve` and the
+    /// dialog is then dismissed. Returns `None` while it stays open (or when no
+    /// dialog is active).
+    pub fn handle_domain_approval_key(
+        &mut self,
+        key: ratatui::crossterm::event::KeyEvent,
+    ) -> Option<(u64, ah_egress_broker::ApprovalOutcome)> {
+        let dialog = self.domain_approval.as_mut()?;
+        let id = dialog.request().id;
+        if let Some(outcome) = dialog.handle_key(key) {
+            self.domain_approval = None;
+            Some((id, outcome))
+        } else {
+            None
+        }
+    }
+
     // --- Inline AGENT QUESTION answering (Agent-Question-Automation M7) ---
 
     /// Index of the first unanswered blocking-question card in the timeline, if
@@ -1305,6 +1359,19 @@ impl AgentSessionViewModel {
         if self.sudo_approval.is_some() {
             return match self.handle_sudo_approval_key(key) {
                 Some((id, outcome)) => Some(AgentSessionMsg::SudoDecision { id, outcome }),
+                None => Some(AgentSessionMsg::RedrawRequested),
+            };
+        }
+
+        // The domain-approval dialog (EG1) has the same highest-priority modal
+        // treatment as the sudo dialog: while present, route every key into it. A
+        // final decision emits a DomainDecision message for the loop to post back
+        // to the egress broker; until then we just request a redraw. Only one of
+        // the two approval dialogs is ever shown at a time (the auto-raise polls
+        // cross-check both), so this ordering never drops a request.
+        if self.domain_approval.is_some() {
+            return match self.handle_domain_approval_key(key) {
+                Some((id, outcome)) => Some(AgentSessionMsg::DomainDecision { id, outcome }),
                 None => Some(AgentSessionMsg::RedrawRequested),
             };
         }

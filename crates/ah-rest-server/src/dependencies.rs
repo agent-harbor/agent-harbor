@@ -745,6 +745,7 @@ impl DefaultServerDependencies {
             admission: None,
             safety_controller: None,
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
+            domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
         };
 
         // Best-effort: pick up adapter manifests from

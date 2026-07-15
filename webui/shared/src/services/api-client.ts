@@ -35,6 +35,9 @@ import type {
   SudoApprovalListResponse,
   ResolveSudoApprovalRequest,
   ResolveSudoApprovalResponse,
+  DomainApprovalListResponse,
+  ResolveDomainApprovalRequest,
+  ResolveDomainApprovalResponse,
   ExtraInfo,
   ExtrasListResponse,
   AddExtraRequest,
@@ -295,6 +298,31 @@ export interface ApiClient {
   ) => Effect.Effect<ResolveSudoApprovalResponse, Error>;
 
   /**
+   * Lists pending domain approvals for a session (EG1 egress broker).
+   *
+   * @param sessionId - Session ID
+   * @returns Effect that yields the pending domain approvals
+   */
+  readonly listDomainApprovals: (
+    sessionId: string,
+  ) => Effect.Effect<DomainApprovalListResponse, Error>;
+
+  /**
+   * Resolves a pending domain approval with a decision (no credential — a
+   * domain grant needs none).
+   *
+   * @param sessionId - Session ID
+   * @param requestId - Broker-assigned approval request id
+   * @param request - The decision to apply
+   * @returns Effect that yields whether the request was resolved
+   */
+  readonly resolveDomainApproval: (
+    sessionId: string,
+    requestId: number,
+    request: ResolveDomainApprovalRequest,
+  ) => Effect.Effect<ResolveDomainApprovalResponse, Error>;
+
+  /**
    * Lists the effective default Extra set plus the installed store (EX5).
    *
    * @returns Effect that yields the Extras list response
@@ -523,6 +551,22 @@ export function createApiClientService(client: RestApiClient) {
     ) =>
       Effect.tryPromise({
         try: () => client.resolveSudoApproval(sessionId, requestId, request),
+        catch: error => error as Error,
+      }),
+
+    listDomainApprovals: (sessionId: string) =>
+      Effect.tryPromise({
+        try: () => client.listDomainApprovals(sessionId),
+        catch: error => error as Error,
+      }),
+
+    resolveDomainApproval: (
+      sessionId: string,
+      requestId: number,
+      request: ResolveDomainApprovalRequest,
+    ) =>
+      Effect.tryPromise({
+        try: () => client.resolveDomainApproval(sessionId, requestId, request),
         catch: error => error as Error,
       }),
 

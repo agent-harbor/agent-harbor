@@ -377,6 +377,7 @@ async fn spawn_m2_server_with_recordings_dir(
         admission: None,
         safety_controller: None,
         sudo_approvals: ah_rest_server::sudo_approvals::SudoApprovalBridge::new(),
+        domain_approvals: ah_rest_server::domain_approvals::DomainApprovalBridge::new(),
     };
 
     let server = Server::with_state(config, state).await?;

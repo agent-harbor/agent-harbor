@@ -64,6 +64,7 @@ pub mod branch_creation_model;
 pub mod branch_selector_model;
 pub mod changes_modal;
 pub mod dashboard_model;
+pub mod domain_approval_model;
 pub mod fleet_status;
 pub mod hydration;
 pub mod input;
@@ -95,6 +96,7 @@ pub use branch_selector_model::{
     BranchDisplayItem, BranchIcon, BranchSelectorViewModel, BranchSortOrder, BranchState,
 };
 pub use changes_modal::{ChangesModalRow, ChangesModalViewModel};
+pub use domain_approval_model::{DomainApprovalAction, DomainApprovalViewModel};
 pub use fleet_status::{
     FenceStateVM, FenceStatusVM, FleetInfoVM, FleetStatusViewModel, HostStatusVM, HostSummaryVM,
     OperatingSystemVM, SessionStatusVM,
