@@ -33,10 +33,13 @@
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+use std::os::unix::io::IntoRawFd;
+use std::os::unix::net::UnixStream;
 use std::process::Command as StdCommand;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use ci_skip_tracker::skip_void;
 use sandbox_core::NamespaceConfig;
@@ -254,6 +257,7 @@ exit 0
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let ns_config = NamespaceConfig {
@@ -625,6 +629,7 @@ exit 0
         // 10.0.2.3, so the upstream answer (and its rotation) is test-driven.
         dns_upstream: Some(std::net::SocketAddr::from((ip_a, stub_port))),
         dns_min_ttl_secs: Some(min_ttl),
+        resolver_control_fd: None,
     };
 
     let ns_config = NamespaceConfig {
@@ -663,5 +668,326 @@ exit 0
     assert!(
         ctrl_hits.load(Ordering::SeqCst) >= 1,
         "the rotation control endpoint should have been hit from the sandbox"
+    );
+}
+
+// ==========================================================================
+// EG0: Egress broker — the agent-requests-a-domain ask → approve → grant
+// vertical, proven end-to-end against the live in-netns resolver.
+// ==========================================================================
+
+/// A controlled upstream DNS stub for the EG0 test. It answers:
+/// - `grant-me.signal` (A) → flips `signal` to 1 (the guest's out-of-band poke
+///   that it has finished proving the deny-state) and returns a throwaway IP;
+/// - `allowed.test` (A) → the allowlisted-once-granted host, returns `ip_target`;
+/// - AAAA (any) → NODATA (so glibc falls back to A);
+/// - everything else → NXDOMAIN.
+///
+/// Note the resolver only ever forwards a QNAME the *allowlist* admits, so
+/// `allowed.test` reaches this stub only AFTER the broker grant lands.
+fn spawn_grant_stub_dns(ip: Ipv4Addr, signal: Arc<AtomicU8>, ip_target: Ipv4Addr) -> Option<u16> {
+    let sock = UdpSocket::bind((ip, 0)).ok()?;
+    let port = sock.local_addr().ok()?.port();
+    let throwaway = Ipv4Addr::new(192, 0, 2, 1); // TEST-NET-1, unreachable
+    thread::spawn(move || {
+        let mut buf = [0u8; 1500];
+        loop {
+            let Ok((n, src)) = sock.recv_from(&mut buf) else {
+                continue;
+            };
+            let query = &buf[..n];
+            let Some((name, qtype, qend)) = parse_query(query) else {
+                continue;
+            };
+            let name = name.trim_end_matches('.').to_string();
+            let resp = if qtype == 28 {
+                build_response(query, qend, [0x81, 0x80], 0, &[]) // AAAA NODATA
+            } else if qtype == 1 && name == "grant-me.signal" {
+                signal.store(1, Ordering::SeqCst);
+                build_response(query, qend, [0x81, 0x80], 1, &a_record(throwaway, 1))
+            } else if qtype == 1 && name == "allowed.test" {
+                build_response(query, qend, [0x81, 0x80], 1, &a_record(ip_target, 60))
+            } else {
+                build_response(query, qend, [0x81, 0x83], 0, &[]) // NXDOMAIN
+            };
+            let _ = sock.send_to(&resp, src);
+        }
+    });
+    Some(port)
+}
+
+/// **EG0 acceptance:** the full agent-requests-a-domain vertical, end-to-end.
+///
+/// A sandboxed session starts with the DNS-informed egress allowlist active but
+/// **without** host `H` (`allowed.test`). From inside the session `H` does not
+/// resolve (NXDOMAIN) and its IP is blocked (deny-by-default). The guest then
+/// signals it has proven the deny-state; the host drives the real egress broker
+/// — `request-domain` raises a `DomainApprovalRequest` on the reused
+/// `PendingRegistry` and BLOCKS; the test approves it (`resolve(id, Allow)`); the
+/// broker's grant application sends `AddHost{H}` to the resolver control socket.
+/// The guest then observes `H` resolve AND its egress open, while a
+/// still-non-allowlisted host `H2` (`denied.test`) stays NXDOMAIN+blocked.
+///
+/// This is the load-bearing proof that **approval → grant → live egress** works:
+/// the broker, the reused approval bus, the resolver runtime control channel, and
+/// the mutable allowlist are all exercised together against the real sandbox.
+#[test]
+fn verify_agent_domain_request_grants_egress() {
+    use ah_egress_broker::{
+        ApprovalOutcome, ControlSocketGrantSink, Decision, DomainApprovalRequest, DomainBroker,
+        DomainBrokerConfig, DomainBrokerContext, PendingRegistry, PolicyScope, REQUEST_SOCKET_ENV,
+        request_domain,
+    };
+
+    // ---- Self-gate on the capabilities the genuine enforcement needs. ----
+    if !binary_on_path("slirp4netns") {
+        skip_void!("slirp4netns not available — cannot exercise the sandbox egress uplink");
+    }
+    if !binary_on_path("nft") {
+        skip_void!("nft (nftables) not available — cannot install the dynamic egress allowlist");
+    }
+    let Some(curl) = curl_path() else {
+        skip_void!("curl not available — cannot probe reachability inside the sandbox");
+    };
+    let host_ips = host_ipv4_addrs();
+    if host_ips.is_empty() {
+        skip_void!("need >=1 non-loopback host IPv4 address for the ask→grant egress proof");
+    }
+    let ip_a = host_ips[0];
+
+    // ---- The target backend `allowed.test` will resolve to once granted. ----
+    let Some(backend_a) = spawn_backend_at(ip_a, 0) else {
+        skip_void!("could not bind the target backend");
+    };
+    let target_port = backend_a.port;
+
+    // Sanity: the backend is reachable from the HOST before enforcement, so an
+    // in-sandbox failure is attributable to the firewall, not a dead listener.
+    let host_ok = StdCommand::new(&curl)
+        .args([
+            "-s",
+            "-o",
+            "/dev/null",
+            "--connect-timeout",
+            "2",
+            &format!("http://{ip_a}:{target_port}/"),
+        ])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    assert!(
+        host_ok,
+        "control: target backend must be reachable from host"
+    );
+    backend_a.hits.store(0, Ordering::SeqCst);
+
+    // ---- The controlled upstream DNS stub + the grant signal. ----
+    let signal = Arc::new(AtomicU8::new(0));
+    let Some(stub_port) = spawn_grant_stub_dns(ip_a, Arc::clone(&signal), ip_a) else {
+        skip_void!("could not bind the stub upstream DNS server");
+    };
+
+    // ---- The resolver runtime control channel: one socketpair end goes to the
+    // resolver (inherited across the sandbox forks; the guest never holds it),
+    // the other stays with the trusted broker's grant sink. ----
+    let (broker_control_end, resolver_control_end) =
+        UnixStream::pair().expect("resolver control socketpair");
+    // Leak the resolver end's fd so it stays open for inheritance by the resolver
+    // fork; the guest `exec`s with only stdio (CLOEXEC drops this fd from it).
+    let resolver_control_fd = resolver_control_end.into_raw_fd();
+
+    // ---- Stand up the REAL egress broker: reused PendingRegistry approval bus +
+    // the control-socket grant sink that opens egress on approval. ----
+    let broker_dir = tempfile::tempdir().expect("broker tempdir");
+    let broker_socket = broker_dir.path().join("egress-broker.sock");
+    let registry: PendingRegistry<DomainApprovalRequest> = PendingRegistry::new();
+    let grant_sink = Arc::new(ControlSocketGrantSink::new(broker_control_end));
+    let broker_cfg = DomainBrokerConfig {
+        socket_path: broker_socket.clone(),
+        ready_file: None,
+        session_id: "eg0-e2e".to_string(),
+    };
+    let broker_ctx = DomainBrokerContext::new(&broker_cfg, Arc::new(registry.clone()), grant_sink);
+    let broker = Arc::new(DomainBroker::bind(broker_cfg, broker_ctx).expect("bind egress broker"));
+    let broker_stop = broker.stop_flag();
+    let serve_broker = Arc::clone(&broker);
+    let serve_handle = thread::spawn(move || {
+        let _ = serve_broker.serve();
+    });
+
+    // The `request-domain` client resolves the broker from this env var.
+    // SAFETY: single-threaded at this point in the test; the value is a path.
+    unsafe { std::env::set_var(REQUEST_SOCKET_ENV, &broker_socket) };
+
+    // ---- The grant orchestrator: on the guest's signal, drive the real
+    // ask→approve→grant flow (agent requests, human approves, broker grants). ----
+    let grant_granted = Arc::new(AtomicBool::new(false));
+    let saw_request = Arc::new(AtomicBool::new(false));
+    {
+        let signal = Arc::clone(&signal);
+        let registry = registry.clone();
+        let grant_granted = Arc::clone(&grant_granted);
+        let saw_request = Arc::clone(&saw_request);
+        thread::spawn(move || {
+            // Wait for the guest to prove the deny-state and poke the signal.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while signal.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            if signal.load(Ordering::SeqCst) == 0 {
+                return; // guest never signalled; the test will fail on its own
+            }
+
+            // The "human" approves the pending request as soon as it arrives.
+            let registry_h = registry.clone();
+            let saw_request_h = Arc::clone(&saw_request);
+            let human = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                loop {
+                    let pending = registry_h.list_pending();
+                    if let Some(req) = pending.first() {
+                        saw_request_h.store(true, Ordering::SeqCst);
+                        registry_h.resolve(
+                            req.id,
+                            ApprovalOutcome::decision(Decision::AllowPersist {
+                                scope: PolicyScope::Session,
+                            }),
+                        );
+                        return req.host.clone();
+                    }
+                    if Instant::now() >= deadline {
+                        return String::new();
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+            });
+
+            // The "agent" requests the domain; this BLOCKS on the broker until the
+            // human approves, then the broker applies the AddHost grant.
+            let result = request_domain("allowed.test", "reach the allowed backend", None);
+            let _ = human.join();
+            grant_granted.store(result.granted, Ordering::SeqCst);
+        });
+    }
+
+    // ---- The in-sandbox proof: deny → signal → grant → allow, H2 stays blocked. ----
+    let script = format!(
+        r#"
+set -u
+CURL="{curl}"
+AH="http://allowed.test:{port}/"
+DEN="http://denied.test:{port}/"
+IPA="http://{ip_a}:{port}/"
+SIG="http://grant-me.signal:{port}/"
+
+# --- Phase 1 (deny, the starting state). The sandbox only execs us AFTER the
+# filtering resolver signals readiness, so DNS is already live here. We must NOT
+# touch the grant-signal host yet (that would trigger the grant prematurely). ---
+
+# allowed.test must NXDOMAIN (not in the initial allowlist) → curl fails.
+if "$CURL" -s -o /dev/null --connect-timeout 3 "$AH"; then
+    echo "EG0-FAIL: allowed.test reachable BEFORE grant" >&2; exit 10
+fi
+# denied.test must NXDOMAIN.
+if "$CURL" -s -o /dev/null --connect-timeout 3 "$DEN"; then
+    echo "EG0-FAIL: denied.test reachable (should be NXDOMAIN)" >&2; exit 11
+fi
+# Direct connect to the target IP must be blocked (deny-by-default).
+if "$CURL" -s -o /dev/null --connect-timeout 3 "$IPA"; then
+    echo "EG0-FAIL: target IP reachable before grant — deny-by-default broken" >&2; exit 12
+fi
+
+# --- Signal the host to run the ask→approve→grant flow (a DNS query for the
+# sentinel reaches the stub upstream, which flips the grant signal). ---
+"$CURL" -s -o /dev/null --connect-timeout 2 "$SIG" || true
+
+# --- Phase 2 (allow). Poll allowed.test until the broker grant lands: the
+# resolver now forwards it, admits its IP, and the connection succeeds. ---
+ok=0; i=0
+while [ "$i" -lt 60 ]; do
+    if "$CURL" -s -o /dev/null --connect-timeout 2 "$AH"; then ok=1; break; fi
+    i=$((i+1)); sleep 0.5
+done
+if [ "$ok" != 1 ]; then echo "EG0-FAIL: allowed.test unreachable AFTER grant" >&2; exit 13; fi
+
+# --- H2 stays blocked: a still-non-allowlisted host must remain NXDOMAIN. ---
+if "$CURL" -s -o /dev/null --connect-timeout 3 "$DEN"; then
+    echo "EG0-FAIL: denied.test reachable after grant — grant widened too much" >&2; exit 14
+fi
+
+echo "EG0-OK: deny -> approve -> grant -> live egress; H2 still blocked"
+exit 0
+"#,
+        curl = curl,
+        port = target_port,
+        ip_a = ip_a,
+    );
+
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), script],
+        working_dir: None,
+        env: vec![(
+            "PATH".to_string(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+        )],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: true,
+        agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
+        allow_containers: false,
+        init_files: vec![],
+        egress_allowlist_ips: vec![],
+        // EG0: start WITHOUT allowed.test — only the out-of-band grant signal
+        // host is initially admitted; allowed.test is granted at runtime.
+        egress_allowlist_hosts: vec!["grant-me.signal".to_string()],
+        dns_upstream: Some(std::net::SocketAddr::from((ip_a, stub_port))),
+        dns_min_ttl_secs: Some(30),
+        // The trusted resolver control channel the broker's grant application
+        // writes AddHost to.
+        resolver_control_fd: Some(resolver_control_fd),
+    };
+
+    let ns_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: false,
+        ipc_ns: false,
+        net_ns: true,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    };
+
+    let manager = ProcessManager::with_config(config).with_namespace_config(ns_config);
+    let result = manager.exec_as_pid1();
+
+    // Tear the broker down.
+    broker_stop.store(true, Ordering::SeqCst);
+    let _ = serve_handle.join();
+
+    assert!(
+        result.is_ok(),
+        "EG0 ask→grant egress proof failed: the sandboxed session did not confirm \
+         deny → grant → live egress (exit != 0). ip_a={ip_a} target_port={target_port} \
+         stub_port={stub_port} broker_socket={} err={:?}",
+        broker_socket.display(),
+        result.err()
+    );
+
+    // The broker really ran the ask→approve→grant flow (not a bypass).
+    assert!(
+        saw_request.load(Ordering::SeqCst),
+        "the egress broker should have raised a DomainApprovalRequest on the PendingRegistry"
+    );
+    assert!(
+        grant_granted.load(Ordering::SeqCst),
+        "request-domain should have returned granted after human approval"
+    );
+    // The allowlisted-once-granted backend was actually reached from the sandbox.
+    assert!(
+        backend_a.hits.load(Ordering::SeqCst) >= 1,
+        "the granted host's backend should have served >=1 request from inside the sandbox"
     );
 }

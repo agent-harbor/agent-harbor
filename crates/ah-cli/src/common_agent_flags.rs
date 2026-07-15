@@ -415,6 +415,12 @@ pub struct CommonAgentFlags {
     #[arg(long = "no-sudo-daemon")]
     pub no_sudo_daemon: bool,
 
+    /// Permit the agent to request runtime access to a network domain via
+    /// `ah agent request-domain`. Arms the egress broker (EG0). Security-critical
+    /// (monotonic policy floor). See specs/Public/Sandboxing/Egress-Broker.md.
+    #[arg(long = "allow-dynamic-domains")]
+    pub allow_dynamic_domains: bool,
+
     /// MCP convenience flags (--puppeteer, --github, --context7, etc.)
     #[command(flatten)]
     pub mcp: McpConvenienceFlags,
@@ -599,6 +605,7 @@ impl CommonAgentFlags {
             allow_dynamic_sudo: self.allow_dynamic_sudo,
             sudo_run_as: self.sudo_run_as,
             no_sudo_daemon: self.no_sudo_daemon,
+            allow_dynamic_domains: self.allow_dynamic_domains,
         })
     }
 }
@@ -659,6 +666,7 @@ mod tests {
             allow_dynamic_sudo: false,
             sudo_run_as: None,
             no_sudo_daemon: false,
+            allow_dynamic_domains: false,
             mcp: McpConvenienceFlags::default(),
         }
     }

@@ -1263,6 +1263,16 @@ pub struct AgentStartArgs {
     /// Env: `AH_SUDO_USE_DAEMON`
     #[arg(long = "no-sudo-daemon")]
     pub no_sudo_daemon: bool,
+
+    /// Permit the agent to request runtime access to a network domain via
+    /// `ah agent request-domain` (each request blocks until a human approves).
+    /// Supplying this ARMS the egress broker. Security-critical: participates in
+    /// the monotonic policy floor. See `specs/Public/Sandboxing/Egress-Broker.md`.
+    ///
+    /// CLI: `--allow-dynamic-domains` · Config: `network.allow-dynamic-domains` ·
+    /// Env: `AH_NET_ALLOW_DYNAMIC_DOMAINS`
+    #[arg(long = "allow-dynamic-domains")]
+    pub allow_dynamic_domains: bool,
 }
 
 /// AH-internal control-plane env vars that must not leak to agent-spawned
@@ -3094,6 +3104,14 @@ impl AgentStartArgs {
         // disarmed (the default) this is a no-op and the agent is unchanged.
         let _sudo_broker_guard = self.arm_sudo_broker(&mut config)?;
 
+        // Egress broker (EG0): when armed via `--allow-dynamic-domains` /
+        // `AH_NET_ALLOW_DYNAMIC_DOMAINS` / `[network] allow-dynamic-domains`,
+        // start a per-session domain broker, export `AH_NET_REQUEST_SOCKET` +
+        // `AH_NET_SESSION_ACTIVE`, and inject the "Network access:" prompt
+        // preamble so the agent knows how to request a domain. The returned guard
+        // tears the broker down on session end (drop). Disarmed (default) ⇒ no-op.
+        let _domain_broker_guard = self.arm_domain_broker(&mut config)?;
+
         // Extras (EX4): resolve the effective Extra set from the layered config
         // (`[extras] default`) plus the `--with`/`--without` launch flags,
         // materialize the per-agent artifacts on the local executor, inject the
@@ -3585,6 +3603,7 @@ impl AgentStartArgs {
                     egress_allowlist_hosts: extras_egress_allowlist_hosts.clone(),
                     dns_upstream: None,
                     dns_min_ttl_secs: None,
+                    resolver_control_fd: None,
                 };
 
                 sandbox = sandbox.with_process_config(process_config);
@@ -4683,6 +4702,57 @@ impl AgentStartArgs {
         }
 
         // Inject the privileged-commands preamble into the agent's prompt.
+        if let Some(preamble) = armed.prompt_preamble() {
+            config.prompt = Some(match config.prompt.take() {
+                Some(existing) if !existing.is_empty() => format!("{preamble}\n{existing}"),
+                _ => preamble,
+            });
+        }
+
+        Ok(Some(armed))
+    }
+
+    /// Resolve the effective egress-broker (network domain) settings from the
+    /// `--allow-dynamic-domains` flag, the `AH_NET_ALLOW_DYNAMIC_DOMAINS` env var,
+    /// and the `[network]` config section (this precedence, highest first).
+    fn resolve_domain_settings(&self) -> crate::agent::network::DomainSettings {
+        use crate::agent::network::{DomainFlags, DomainSettings};
+        let flags = DomainFlags {
+            allow_dynamic_domains: self.allow_dynamic_domains,
+        };
+        // The `[network]` section is read from AH_NET_CONFIG_JSON when present
+        // (set by the dispatcher from the layered config, already clamped by the
+        // monotonic policy floor), so arming honors config-file values; otherwise
+        // only flags + env apply.
+        let config = std::env::var("AH_NET_CONFIG_JSON").ok().and_then(|s| {
+            serde_json::from_str::<ah_config_types::network::NetworkAccessConfig>(&s).ok()
+        });
+        DomainSettings::resolve(config.as_ref(), &flags)
+    }
+
+    /// Arm the egress broker for this session if the resolved settings call for
+    /// it. On success exports `AH_NET_REQUEST_SOCKET` + `AH_NET_SESSION_ACTIVE`
+    /// and injects the "Network access:" prompt preamble, then returns the armed
+    /// broker guard (kept alive for the session). Returns `Ok(None)` when the
+    /// broker is not armed (no behavior change — the default).
+    fn arm_domain_broker(
+        &self,
+        config: &mut AgentLaunchConfig,
+    ) -> anyhow::Result<Option<crate::agent::network::ArmedDomainBroker>> {
+        use crate::agent::network::ArmedDomainBroker;
+
+        let settings = self.resolve_domain_settings();
+        let Some(armed) = ArmedDomainBroker::arm(settings)? else {
+            return Ok(None);
+        };
+
+        // Export the broker socket + session marker to the agent env (last-wins).
+        for (k, v) in armed.env_vars() {
+            config.env_vars.retain(|(ek, _)| ek != &k);
+            config.env_vars.push((k, v));
+        }
+
+        // Inject the network-access preamble into the agent's prompt.
         if let Some(preamble) = armed.prompt_preamble() {
             config.prompt = Some(match config.prompt.take() {
                 Some(existing) if !existing.is_empty() => format!("{preamble}\n{existing}"),
@@ -13100,6 +13170,7 @@ trust_level = "trusted"
             allow_dynamic_sudo: false,
             sudo_run_as: None,
             no_sudo_daemon: false,
+            allow_dynamic_domains: false,
         };
 
         let result = args
@@ -13214,6 +13285,7 @@ trust_level = "trusted"
             allow_dynamic_sudo: false,
             sudo_run_as: None,
             no_sudo_daemon: false,
+            allow_dynamic_domains: false,
         };
 
         let result = args
@@ -15430,6 +15502,7 @@ trust_level = "trusted"
             allow_dynamic_sudo: false,
             sudo_run_as: None,
             no_sudo_daemon: false,
+            allow_dynamic_domains: false,
         }
     }
 

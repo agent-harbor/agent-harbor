@@ -315,6 +315,7 @@ impl AgentStartArgs {
             allow_dynamic_sudo: false,
             sudo_run_as: None,
             no_sudo_daemon: false,
+            allow_dynamic_domains: false,
         }
     }
 }

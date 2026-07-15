@@ -89,6 +89,7 @@ fn run_sandboxed_command(command: Vec<String>, ns_config: NamespaceConfig) -> Re
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let manager = ProcessManager::with_config(config).with_namespace_config(ns_config);
@@ -292,6 +293,7 @@ fn test_sandbox_environment_passthrough() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let manager =
@@ -1382,6 +1384,7 @@ fn test_concurrent_sandboxes() {
                     egress_allowlist_hosts: vec![],
                     dns_upstream: None,
                     dns_min_ttl_secs: None,
+                    resolver_control_fd: None,
                 };
 
                 let manager = ProcessManager::with_config(config)
@@ -1574,6 +1577,7 @@ fn test_sandbox_error_handling_no_userns() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let manager =
@@ -1602,6 +1606,7 @@ fn test_sandbox_error_handling_empty_command() {
         egress_allowlist_hosts: vec![],
         dns_upstream: None,
         dns_min_ttl_secs: None,
+        resolver_control_fd: None,
     };
 
     let manager =

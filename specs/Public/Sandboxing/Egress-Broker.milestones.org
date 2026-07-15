@@ -1,0 +1,196 @@
+#+TITLE: Configurable Egress Broker Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: EG0 (egress broker core — the agent-requests-a-domain ask→approve→grant vertical) is complete and green. It clones the sudo broker pattern for network-domain egress: a `[network] allow-dynamic-domains` config knob (security-critical, under the monotonic policy floor), a session modification that exports `AH_NET_REQUEST_SOCKET`/`AH_NET_SESSION_ACTIVE` and injects a "Network access:" prompt preamble when armed (no change by default), an `ah agent request-domain` CLI, a thin `ah-egress-broker` crate that REUSES the now-request-type-generic `ah-sudo-broker` approval bus (`ApprovalDecider`/`PendingRegistry`/`MockDecider`/`ApprovalOutcome`) with a `DomainApprovalRequest` payload, and the NEW resolver runtime control channel: the EX8b in-netns filtering resolver's `AllowlistMatcher` is now behind an `RwLock` with an add-only `add(host)`, fed by a capability-authenticated control fd (a socketpair end the guest never inherits) that applies `AddHost` grants live. The end-to-end `verify_agent_domain_request_grants_egress` proves the full deny→approve→grant→live-egress vertical against a real sandbox. Next actionable: EG1.
+  :last_updated: 2026-07-15
+  :current_milestone: EG0
+  :executive_summary: EG0 lands the core egress-broker vertical, mirroring the sudo broker section-for-section: config knob + monotonic-floor classification, session modification (env + prompt preamble, armed only when the knob is on), the `ah agent request-domain` CLI, the `ah-egress-broker` broker crate reusing the generic sudo approval bus, and the resolver runtime control channel + `AddHost` grant application (a mutable allowlist widened over a guest-unforgeable inherited-fd channel). The load-bearing proof is an end-to-end sandbox test that starts without host H, proves H is NXDOMAIN + egress-blocked, drives a real `request-domain` → `DomainApprovalRequest` on the reused `PendingRegistry` (blocks), approves it, and shows the broker's `AddHost{H}` grant open live egress while a still-non-allowlisted H2 stays blocked. Disarmed by default — no behavior change without the flag/config/env. EG1 (deferred) wires the concrete human-approval surfaces (TUI dialog, WebUI inbox, REST endpoints) to the broker's `PendingRegistry`, and threads the resolver control channel into every production sandbox launch path so grants open egress in the real CLI session (not only in the e2e proof).
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Give agents scoped, auditable, human-approved, on-the-fly access to network domains via a per-session broker that reuses the sudo broker's approval plumbing and the EX8b in-netns filtering resolver as its enforcement point, preserving deny-by-default egress and the monotonic policy floor.
+  :related_specs: [[file:Egress-Broker.md][Egress-Broker.md]], [[file:Sudo-Broker.md][Sudo-Broker.md]], [[file:Local-Sandboxing-on-Linux.md][Local-Sandboxing-on-Linux.md]], [[file:../Extras.md][Extras.md]], [[file:../Extras.milestones.org][Extras.milestones.org]], [[file:../Configuration.md][Configuration.md]], [[file:../Prompt-Engineering.md][Prompt-Engineering.md]]
+  :END:
+
+  This initiative implements the design in [[file:Egress-Broker.md][Egress-Broker.md]].
+  It is the egress analog of [[file:Sudo-Broker.md][Sudo-Broker.md]] and the
+  human-in-the-loop follow-up to the EX8b DNS-informed dynamic egress allowlist in
+  [[file:../Extras.milestones.org][Extras.milestones.org]] (and the D5 egress
+  investigation in [[file:Local-Sandboxing-on-Linux.md][Local-Sandboxing-on-Linux.md]]).
+  When armed by `--allow-dynamic-domains`, a per-session broker lets the agent
+  request a network domain; the request routes to the same human approval bus as
+  the sudo broker, and on approval the broker widens the in-netns resolver's
+  running allowlist so the agent's retried connection succeeds.
+
+* Milestones
+
+** EG0: Egress Broker Core — Ask → Approve → Grant Vertical
+   :PROPERTIES:
+   :status: completed
+   :depends_on: EX8b
+   :END:
+
+   The complete agent-requests-a-domain vertical, cloning the sudo broker for
+   network-domain egress and wiring it into the EX8b in-netns DNS egress
+   allowlist. Deny-by-default egress and the monotonic policy floor are
+   preserved; there is no behavior change when the knob is off (the default).
+
+*** Deliverables
+    - [X] `[network] allow-dynamic-domains` config knob (`NetworkAccessConfig`,
+      kebab-case, all-`Option`, `merge`, `is_armed`), env `AH_NET_ALLOW_DYNAMIC_DOMAINS`.
+    - [X] Monotonic-floor classification: the knob is registered in
+      `SECURITY_CRITICAL_KEYS` and documented as floor-participating (a lower-trust
+      scope may narrow but not self-grant), reported by `ah config --explain-security`.
+    - [X] Session modification: when armed, export `AH_NET_REQUEST_SOCKET` +
+      `AH_NET_SESSION_ACTIVE=1` and inject the "Network access:" prompt preamble,
+      via the same env/preamble mechanism the sudo broker uses. No PATH shim
+      (NXDOMAIN is the built-in deny signal).
+    - [X] `ah agent request-domain --host <fqdn> --reason <why> [--cwd] [--json]`
+      CLI: resolves the broker socket and BLOCKS until decided (grant-only).
+    - [X] `ah-egress-broker` crate: a peer-cred-verified Unix-socket domain broker
+      that raises a `DomainApprovalRequest`, blocks on the decider, and applies the
+      grant on approval; fail-closed throughout.
+    - [X] Reuse of the sudo approval bus: `ah-sudo-broker`'s `ApprovalDecider` /
+      `PendingRegistry` / `MockDecider` / `Gate` / `RequestIdSource` /
+      `ApprovalOutcome` are made request-type-generic (default `SudoApprovalRequest`)
+      so the egress broker shares them via a new `ApprovalRequest` trait.
+    - [X] Resolver runtime control channel + `AddHost` grant application: the EX8b
+      `AllowlistMatcher` is wrapped in an `RwLock` with an add-only `add(host)`; the
+      resolver takes an optional control fd (threaded via `ProcessConfig::resolver_control_fd`)
+      and a control thread applies `ResolverControlMessage::AddHost` grants live.
+    - [X] Grant channel authentication: the control fd is an inherited capability
+      the guest never holds (it `exec`s with only stdio; the fd is `CLOEXEC`), so
+      the guest cannot self-grant egress even under single-UID mapping.
+
+*** Verification
+    - test_name: verify_agent_domain_request_grants_egress
+      file: crates/sandbox-core/tests/egress_allowlist_e2e.rs
+      description: End-to-end in a real sandbox — host H starts NXDOMAIN + egress-blocked; a real request-domain raises a DomainApprovalRequest on the reused PendingRegistry and blocks; approval drives the broker's AddHost{H} grant; H then resolves and its egress opens while a still-non-allowlisted H2 stays NXDOMAIN+blocked.
+      status: passing
+      notes: Self-gates on userns/slirp4netns/nft/curl; RUNS and PASSES here (not a vacuous skip). EX8 and EX8b tests in the same file stay green.
+    - test_name: control_channel_grant_widens_shared_matcher
+      file: crates/sandbox-core/src/process/dns_filter.rs
+      description: An AddHost written to the trusted socketpair end flips a previously-denied host to allowed on the resolver's shared RwLock matcher, preserving the original entries (add-only).
+      status: passing
+    - test_name: matcher_add_admits_new_host_at_runtime
+      file: crates/sandbox-core/src/process/dns_filter.rs
+      description: AllowlistMatcher::add admits an exact host and a *.suffix wildcard at runtime, normalizes case/trailing-dot, and ignores empty grants, without removing existing entries.
+      status: passing
+    - test_name: resolver_control_message_roundtrip
+      file: crates/sandbox-core/src/process/dns_filter.rs
+      description: The `add-host <fqdn>` control line encodes/decodes round-trip and fails closed (None) on empty or unrecognized control lines.
+      status: passing
+    - test_name: pending_registry_request_resolve_grants
+      file: crates/ah-egress-broker/src/server.rs
+      description: Focused broker + approval-bus + grant-application proof — a request parks on the PendingRegistry; resolving it Allow drives the grant sink with the requested host.
+      status: passing
+    - test_name: approved_request_applies_grant
+      file: crates/ah-egress-broker/src/server.rs
+      description: An approved request applies the grant with the NORMALIZED host; the grant sink records exactly that host.
+      status: passing
+    - test_name: unverified_peer_denied
+      file: crates/ah-egress-broker/src/server.rs
+      description: A request from a peer whose credentials cannot be verified is denied with no grant applied (fail-closed).
+      status: passing
+    - test_name: failing_decider_fails_closed
+      file: crates/ah-egress-broker/src/server.rs
+      description: A decider error denies the request and applies no grant.
+      status: passing
+    - test_name: grant_failure_fails_closed
+      file: crates/ah-egress-broker/src/server.rs
+      description: An approved request whose grant application fails is reported as not-granted rather than falsely claiming egress is open.
+      status: passing
+    - test_name: control_socket_sink_writes_add_host_line
+      file: crates/ah-egress-broker/src/grant.rs
+      description: The production grant sink writes exactly the resolver's `add-host <fqdn>` control line to the control socket.
+      status: passing
+    - test_name: armed_by_dynamic_domains
+      file: crates/ah-config-types/src/network.rs
+      description: NetworkAccessConfig is armed iff allow-dynamic-domains is true; default is disarmed.
+      status: passing
+    - test_name: flag_arms_and_preamble_present
+      file: crates/ah-cli/src/agent/network.rs
+      description: The --allow-dynamic-domains flag arms the settings and emits the "Network access:" preamble referencing `ah agent request-domain`.
+      status: passing
+    - test_name: precedence_cli_over_env_over_config
+      file: crates/ah-cli/src/agent/network.rs
+      description: DomainSettings resolves with CLI flag > env var > config-file precedence for allow-dynamic-domains.
+      status: passing
+
+*** Implementation Details
+    The sudo approval bus is made generic (`ApprovalDecider<R>`, `PendingRegistry<R>`,
+    `MockDecider<R>` with default `R = SudoApprovalRequest`) behind a new
+    `ApprovalRequest` trait, so `ah-sudo-broker` is unchanged at its call sites and
+    `ah-egress-broker` reuses the same Condvar-parked pending registry. The domain
+    broker (`ah-egress-broker::server`) verifies peer creds via
+    `ah_sudo_broker::peer_identity`, normalizes/validates the requested host, raises
+    a `DomainApprovalRequest`, blocks on the decider, and — on approval — applies the
+    grant through an `EgressGrantSink`. The production sink writes an
+    `AddHost{host}` line to the resolver control channel; the resolver
+    (`sandbox_core::process::dns_filter`) holds its `AllowlistMatcher` behind an
+    `RwLock`, and a control thread reads the channel and calls `add(host)`, widening
+    the allowlist so the guest's next lookup forwards upstream and populates the
+    nftables dynamic set. The control channel is a socketpair whose resolver end is
+    inherited across the sandbox forks (no `exec` between launcher and resolver) but
+    never by the guest (`exec` + `CLOEXEC`), so reachability is the authorization.
+
+*** Key Source Files
+    - crates/ah-config-types/src/network.rs — the `[network]` config knob.
+    - crates/ah-egress-broker/src/ — the domain broker, client, grant sink, transport.
+    - crates/ah-sudo-broker/src/approval.rs — the now-generic reused approval bus.
+    - crates/sandbox-core/src/process/dns_filter.rs — the mutable matcher + control channel.
+    - crates/ah-cli/src/agent/network.rs — the session-modification `ArmedDomainBroker`.
+    - crates/ah-cli/src/agent/request_domain.rs — the `ah agent request-domain` CLI.
+    - crates/sandbox-core/tests/egress_allowlist_e2e.rs — the end-to-end proof.
+
+*** Deferred work
+    - The concrete human-approval surfaces (TUI dialog, WebUI inbox, REST
+      `domain-approvals` endpoints) are deferred to EG1; EG0 lands the
+      `PendingRegistry` seam they bridge to.
+    - Threading the resolver control channel into every production sandbox launch
+      path (so a grant opens egress in the real CLI session, not only the e2e
+      proof) is deferred to EG1; until then the non-test launch path arms the
+      broker and parks requests, and grant application fails closed when the
+      control channel is unwired.
+
+** EG1: Approval Surfaces + Production Launch Wiring
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EG0
+   :END:
+
+   Wire the concrete human-approval surfaces to the broker's `PendingRegistry`
+   and thread the resolver control channel through every production sandbox
+   launch path, mirroring the sudo broker's M4–M6.
+
+*** Deliverables
+    - [ ] TUI approval dialog for `DomainApprovalRequest` (mirror the sudo M4
+      auto-raise), bridging to `PendingRegistry::list_pending`/`resolve`.
+    - [ ] WebUI notification-inbox card + REST session-scoped `domain-approvals`
+      endpoints (`GET` list / `POST .../decision`), mirroring sudo M5/M6.
+    - [ ] Thread the resolver control-channel socketpair through the CLI/daemon
+      sandbox launch so an approved grant opens egress in the real session.
+    - [ ] Optional REST `network` field on the task/sandbox config so a task can
+      launch with the egress broker armed via the API.
+
+*** Verification
+    - test_name: verify_tui_raises_domain_approval_dialog
+      file: crates/ah-tui/tests/domain_approval.rs
+      description: The agent-session loop auto-opens the domain approval dialog when a DomainApprovalRequest is pending and resolves it on action.
+      status: pending
+    - test_name: verify_rest_domain_approvals_list_and_resolve
+      file: crates/ah-rest-server/tests/domain_approvals.rs
+      description: The session-scoped domain-approvals endpoints list pending requests and resolve one via the broker PendingRegistry.
+      status: pending
+    - test_name: verify_cli_session_grant_opens_live_egress
+      file: crates/ah-cli/tests/egress_broker_session.rs
+      description: A real CLI sandbox session with the broker armed opens live egress to an approved host through the threaded resolver control channel.
+      status: pending
+
+*** Implementation Details
+    EG1 reuses the sudo broker's surface patterns (auto-raise TUI overlay,
+    WebUI polling hook + card, REST bridge) against the generic
+    `PendingRegistry<DomainApprovalRequest>` seam EG0 exposes, and completes the
+    launch-path plumbing of the resolver control channel.

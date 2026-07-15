@@ -74,7 +74,11 @@ Configuration keys are therefore split into two classes:
   - `[secret-shielding] mode`, `patterns`, and its `secrets[]` **sources** (see
     [Trust-tiered secret-shielding sources](#trust-tiered-secret-shielding-sources));
   - request-capture / plaintext-artifact writers and `record_llm_bodies`-style options;
-  - third-party mode and any monitoring-profile selection.
+  - third-party mode and any monitoring-profile selection;
+  - `[network] allow-dynamic-domains` — arming the egress broker lets the agent
+    request runtime network domains, which _widens_ egress, so a lower scope may
+    only turn it off, never self-grant it (see
+    [Sandboxing/Egress-Broker.md](Sandboxing/Egress-Broker.md)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
