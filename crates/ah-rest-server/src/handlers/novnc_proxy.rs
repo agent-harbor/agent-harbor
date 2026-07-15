@@ -36,9 +36,11 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
+use ah_domain_types::login_surface;
 use ah_domain_types::remote_view::RemoteViewProvider;
+use ah_local_db::TenantContext;
 use axum::{
-    Router,
+    Extension, Router,
     body::Body,
     extract::{
         Path, RawQuery,
@@ -71,9 +73,108 @@ pub fn router() -> Router {
         // Root of the proxied client (`/novnc/` or `/novnc`).
         .route("/novnc/", any(proxy_root))
         .route("/novnc", any(proxy_root))
-        // Everything else under the prefix, including `vnc.html`, asset chunks,
-        // and the `websockify` WebSocket.
+        // Everything else under the prefix. A single catch-all avoids a
+        // matchit route conflict between the legacy global path and the
+        // request-scoped one; `proxy_path` dispatches on the first segment:
+        // if it names a registered `LoginRequest` surface, the request-scoped,
+        // owner-checked path is taken (Interactive-Login-Requests M2); otherwise
+        // it falls back to the legacy global remote-view session. This includes
+        // `vnc.html`, asset chunks, and the `websockify` WebSocket.
         .route("/novnc/*path", any(proxy_path))
+}
+
+/// Resolve a request-scoped surface, enforce the `owner`, and forward to that
+/// request's own upstream noVNC bind.
+///
+/// Per-request authorization (Interactive-Login-Requests M2): only the request
+/// `owner` — via their authenticated context (the tenant id) — may reach the
+/// surface. A non-owner (or a request with no live surface) is rejected. This is
+/// what makes concurrent, multi-tenant login surfaces safe: one tenant's surface
+/// is never reachable through another's path.
+async fn proxy_scoped(
+    tenant_ctx: &TenantContext,
+    request_id: &str,
+    ws: Option<WebSocketUpgrade>,
+    path: String,
+    query: Option<String>,
+) -> Response {
+    let caller = Some(tenant_ctx.tenant_id().as_str());
+    match resolve_scoped_upstream(request_id, caller) {
+        ScopedUpstream::Forbidden => {
+            warn!(
+                request_id,
+                "novnc proxy: caller is not authorized to drive this request's surface"
+            );
+            forbidden()
+        }
+        ScopedUpstream::Unavailable => service_unavailable(),
+        ScopedUpstream::Ready(authority) => match ws {
+            Some(upgrade) => proxy_websocket(upgrade, authority, path, query),
+            None => proxy_http(authority, path, query).await,
+        },
+    }
+}
+
+/// Split a `/novnc/`-relative path into a leading segment and the remainder.
+/// `"42/vnc.html"` → `("42", "vnc.html")`; `"42"` → `("42", "")`;
+/// `"vnc.html"` → `("vnc.html", "")`.
+fn split_leading_segment(path: &str) -> (&str, &str) {
+    match path.split_once('/') {
+        Some((head, rest)) => (head, rest),
+        None => (path, ""),
+    }
+}
+
+/// Outcome of resolving a request-scoped surface for a caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ScopedUpstream {
+    /// The caller is not the request owner — reject (`403`).
+    Forbidden,
+    /// No live surface for this request (missing entry, dead PID, no wayvnc
+    /// transport, non-local upstream) — `503`.
+    Unavailable,
+    /// A live, owner-authorized, local upstream authority to forward to.
+    Ready(String),
+}
+
+/// Resolve and authorize a request-scoped surface for `caller`, without
+/// performing any I/O to the upstream (so it is unit-testable).
+///
+/// Enforces per-request authorization (Interactive-Login-Requests M2): the
+/// caller's identity must match the surface `owner` (an ownerless entry allows
+/// any caller for single-user local dev). Only then is the wayvnc/noVNC upstream
+/// bind returned, and only if it is live and loopback-local (the same SSRF guard
+/// the global path applies).
+fn resolve_scoped_upstream(request_id: &str, caller: Option<&str>) -> ScopedUpstream {
+    let Some(entry) = login_surface::load_entry(request_id) else {
+        return ScopedUpstream::Unavailable;
+    };
+    // Owner check first: a non-owner must never learn whether a surface is live.
+    if !entry.is_authorized(caller) {
+        return ScopedUpstream::Forbidden;
+    }
+    let Some(config) = entry.config.as_ref() else {
+        // A LocalDesktop surface has no VNC transport to proxy.
+        return ScopedUpstream::Unavailable;
+    };
+    if !matches!(config.provider, RemoteViewProvider::Wayvnc) {
+        return ScopedUpstream::Unavailable;
+    }
+    if !remote_view::any_pid_alive(&entry.pids) {
+        return ScopedUpstream::Unavailable;
+    }
+    let Some(authority) = config.web_client_url.clone() else {
+        return ScopedUpstream::Unavailable;
+    };
+    if !is_local_authority(&authority) {
+        warn!(
+            %authority,
+            request_id,
+            "novnc proxy: refusing to forward request-scoped surface to non-local upstream"
+        );
+        return ScopedUpstream::Unavailable;
+    }
+    ScopedUpstream::Ready(authority)
 }
 
 /// Handle a bare `/novnc/` (or `/novnc`) request — map it to the upstream root,
@@ -83,11 +184,24 @@ async fn proxy_root(RawQuery(query): RawQuery, ws: Option<WebSocketUpgrade>) -> 
 }
 
 /// Handle `/novnc/{*path}` — strip the prefix and forward `path` upstream.
+///
+/// Dispatches on the first path segment: when it names a registered
+/// `LoginRequest` surface, the request-scoped, owner-checked path is taken
+/// (Interactive-Login-Requests M2); otherwise the request falls through to the
+/// legacy global remote-view session (retained until M6 removes it).
 async fn proxy_path(
+    Extension(tenant_ctx): Extension<TenantContext>,
     Path(path): Path<String>,
     RawQuery(query): RawQuery,
     ws: Option<WebSocketUpgrade>,
 ) -> Response {
+    let (head, rest) = split_leading_segment(&path);
+    // A leading segment that names a live surface entry is a request-scoped
+    // path. `load_entry` refuses traversal ids, so a `..`/`/`-bearing head can
+    // never match — it falls through to the legacy path unchanged.
+    if login_surface::load_entry(head).is_some() {
+        return proxy_scoped(&tenant_ctx, head, ws, rest.to_string(), query).await;
+    }
     proxy(ws, path, query).await
 }
 
@@ -535,9 +649,166 @@ fn bad_gateway() -> Response {
     (StatusCode::BAD_GATEWAY, "noVNC upstream unavailable").into_response()
 }
 
+/// `403` returned when the caller does not own the request-scoped surface.
+fn forbidden() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        "not authorized to drive this login request's surface",
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_local_authority;
+    use super::{
+        ScopedUpstream, is_local_authority, resolve_scoped_upstream, split_leading_segment,
+    };
+    use ah_domain_types::login_surface::{LoginSurface, LoginSurfaceEntry};
+    use ah_domain_types::remote_view::{
+        RemoteViewConfig, RemoteViewConnectionState, RemoteViewProvider, RemoteViewStatus,
+    };
+
+    /// Point `AH_LOGIN_SURFACE_REGISTRY_DIR` at a per-test temp dir so the
+    /// request-scoped surface reader resolves an isolated registry.
+    struct RegistryDirGuard {
+        _temp_dir: tempfile::TempDir,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl RegistryDirGuard {
+        fn new() -> Self {
+            let temp_dir = tempfile::tempdir().expect("surface registry temp dir");
+            let previous = std::env::var_os("AH_LOGIN_SURFACE_REGISTRY_DIR");
+            unsafe {
+                std::env::set_var("AH_LOGIN_SURFACE_REGISTRY_DIR", temp_dir.path());
+            }
+            Self {
+                _temp_dir: temp_dir,
+                previous,
+            }
+        }
+
+        fn write(&self, entry: &LoginSurfaceEntry) {
+            let path =
+                ah_domain_types::login_surface::entry_path(&entry.request_id).expect("entry path");
+            std::fs::write(&path, serde_json::to_string_pretty(entry).unwrap()).unwrap();
+        }
+    }
+
+    impl Drop for RegistryDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.previous {
+                    Some(v) => std::env::set_var("AH_LOGIN_SURFACE_REGISTRY_DIR", v),
+                    None => std::env::remove_var("AH_LOGIN_SURFACE_REGISTRY_DIR"),
+                }
+            }
+        }
+    }
+
+    fn owned_wayvnc_entry(request_id: &str, owner: &str) -> LoginSurfaceEntry {
+        // Use our own PID as a guaranteed-live host so the liveness gate passes.
+        let live_pid = std::process::id();
+        LoginSurfaceEntry {
+            request_id: request_id.to_string(),
+            owner: Some(owner.to_string()),
+            surface: LoginSurface::remote_view(request_id, "gemini"),
+            config: Some(RemoteViewConfig {
+                provider: RemoteViewProvider::Wayvnc,
+                server_endpoint: "127.0.0.1:5900".to_string(),
+                host_id: format!("login-{request_id}"),
+                access_token: None,
+                web_client_url: Some("127.0.0.1:6080".to_string()),
+            }),
+            status: Some(RemoteViewStatus {
+                provider: RemoteViewProvider::Wayvnc,
+                state: RemoteViewConnectionState::Connected,
+                viewer_count: 0,
+                host_pid: Some(live_pid),
+            }),
+            pids: vec![live_pid],
+        }
+    }
+
+    /// The request-scoped `/novnc/{id}/…` proxy rejects a caller who is not the
+    /// request owner, and admits the owner (per-request authorization,
+    /// Interactive-Login-Requests M2).
+    #[test]
+    #[serial_test::serial(login_surface_registry)]
+    fn scoped_proxy_rejects_non_owner_and_admits_owner() {
+        let guard = RegistryDirGuard::new();
+        guard.write(&owned_wayvnc_entry("42", "tenant-a"));
+
+        // A different tenant is forbidden — never learns the surface is live.
+        assert_eq!(
+            resolve_scoped_upstream("42", Some("tenant-b")),
+            ScopedUpstream::Forbidden
+        );
+        // An anonymous caller is likewise forbidden for an owned surface.
+        assert_eq!(
+            resolve_scoped_upstream("42", None),
+            ScopedUpstream::Forbidden
+        );
+        // The owner is admitted and gets the live loopback upstream.
+        assert_eq!(
+            resolve_scoped_upstream("42", Some("tenant-a")),
+            ScopedUpstream::Ready("127.0.0.1:6080".to_string())
+        );
+    }
+
+    /// Concurrent requests each resolve to their own surface — a caller scoped to
+    /// one request id never reaches another request's surface.
+    #[test]
+    #[serial_test::serial(login_surface_registry)]
+    fn scoped_proxy_isolates_surfaces_by_request_id() {
+        let guard = RegistryDirGuard::new();
+        guard.write(&owned_wayvnc_entry("100", "tenant-a"));
+        guard.write(&owned_wayvnc_entry("200", "tenant-b"));
+
+        // Each owner reaches only their own request's surface.
+        assert!(matches!(
+            resolve_scoped_upstream("100", Some("tenant-a")),
+            ScopedUpstream::Ready(_)
+        ));
+        assert_eq!(
+            resolve_scoped_upstream("200", Some("tenant-a")),
+            ScopedUpstream::Forbidden
+        );
+        // An unknown request id is simply unavailable.
+        assert_eq!(
+            resolve_scoped_upstream("999", Some("tenant-a")),
+            ScopedUpstream::Unavailable
+        );
+    }
+
+    /// A surface whose host PID is dead resolves as unavailable even for the
+    /// owner — the surface's liveness is honoured.
+    #[test]
+    #[serial_test::serial(login_surface_registry)]
+    fn scoped_proxy_reports_unavailable_when_host_pid_dead() {
+        let guard = RegistryDirGuard::new();
+        let mut entry = owned_wayvnc_entry("7", "tenant-a");
+        // A very-high PID that is overwhelmingly unlikely to be live.
+        entry.pids = vec![4_000_000_000];
+        if let Some(status) = entry.status.as_mut() {
+            status.host_pid = Some(4_000_000_000);
+        }
+        guard.write(&entry);
+
+        assert_eq!(
+            resolve_scoped_upstream("7", Some("tenant-a")),
+            ScopedUpstream::Unavailable
+        );
+    }
+
+    #[test]
+    fn split_leading_segment_extracts_request_id_prefix() {
+        assert_eq!(split_leading_segment("42/vnc.html"), ("42", "vnc.html"));
+        assert_eq!(split_leading_segment("42/websockify"), ("42", "websockify"));
+        assert_eq!(split_leading_segment("42"), ("42", ""));
+        assert_eq!(split_leading_segment("vnc.html"), ("vnc.html", ""));
+        assert_eq!(split_leading_segment("42/app/ui.js"), ("42", "app/ui.js"));
+    }
 
     #[test]
     fn accepts_loopback_and_unspecified_authorities() {

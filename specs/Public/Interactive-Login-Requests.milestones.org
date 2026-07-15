@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M2 — request-owned surface registry and browser-lifetime-tied-to-request. Replace the single global ah-remote-view-state.json / state_path() with a request-id-keyed surface registry; create the surface when a request enters Pending and tear it down on any terminal transition (no clock-based teardown); remove the login_timeout_from_env / AH_LOGIN_TIMEOUT_SECS child-exit race; own the nested-Sway DisplaySession and wayvnc endpoint per request; and attach a LoginSurface descriptor (LocalDesktop vs RemoteView; engine pinned to a real system Chromium for every provider — never Electron). M1 (SessionEvent::LoginRequired + Session::await_login mirroring AgentQuestion/await_question, ensure_authenticated raising a LoginRequest on the interactive fallback, query_chat_service raise-and-wait + single retry, and task-less `ah ask` durable long-poll) is complete and landed. M0 (durable LoginRequest record, tenant-scoped store, REST resource, and Pending→Completed|Expired|Withdrawn status lifecycle mirroring FeedbackStatus) is complete and landed. Two failure modes observed live on 2026-07-15 (Gemini false-positive completion tearing the surface down mid-login while `ah ask --service gemini` still returned not_authenticated; success collapsing to a bare "No active remote-view session" empty state) remain pinned as regression tests in M4 and M3 respectively.
-  :last_updated: 2026-07-15
-  :current_milestone: M2
+  :next_steps: Implement M3 — WebUI Inbox login card and live surface embed. Add a "LOGIN REQUIRED" blocked-bucket card kind keyed off the LoginRequired event; embed the live surface in the card body (request-scoped /novnc/ iframe for RemoteView, top-level window handoff for LocalDesktop); apply the blocked visual treatment and a Cancel action that withdraws the request; route through the existing SessionAwaitingInput → blocked-bucket / webui_inbox path; and on completion render an explicit "✓ Signed in to <provider>" success state in place on the card before it resolves (regression for the 2026-07-15 empty-state-on-success observation), keeping the card Pending with an inline error on carry failure. M2 (request-id-keyed surface registry replacing the single global ah-remote-view-state.json, surface created on Pending and torn down on any terminal transition with no clock-based teardown, removed login_timeout_from_env / AH_LOGIN_TIMEOUT_SECS child-exit race, per-request DisplaySession/wayvnc ownership, LoginSurface descriptor pinned to a real system Chromium for every provider, and the owner-scoped /novnc/{request_id}/ proxy) is complete and landed. M1 (SessionEvent::LoginRequired + Session::await_login mirroring AgentQuestion/await_question, ensure_authenticated raising a LoginRequest on the interactive fallback, query_chat_service raise-and-wait + single retry, and task-less `ah ask` durable long-poll) is complete and landed. M0 (durable LoginRequest record, tenant-scoped store, REST resource, and Pending→Completed|Expired|Withdrawn status lifecycle mirroring FeedbackStatus) is complete and landed. Two failure modes observed live on 2026-07-15 (Gemini false-positive completion tearing the surface down mid-login while `ah ask --service gemini` still returned not_authenticated; success collapsing to a bare "No active remote-view session" empty state) remain pinned as regression tests in M4 and M3 respectively.
+  :last_updated: 2026-07-16
+  :current_milestone: M3
   :executive_summary: Turn missing/expired provider logins into durable, resumable Inbox tasks reusing the feedback/agent-question request substrate; retire the ad-hoc timeout-bound login window and global remote-view state. Every login runs in a real system Chromium (never Electron), and the session is carried into and re-verified against the Electron automation profile before the requester resumes.
   :END:
 
@@ -76,7 +76,7 @@
 
 ** M2: Request-Owned Surface Registry + Browser-Lifetime-Tied-To-Request
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on: M1
    :END:
@@ -91,16 +91,16 @@
 *** Verification
     - test_name: test_surface_registry_keyed_by_request_id
       description: Concurrent LoginRequests each own an isolated surface entry keyed by request id with no global collision
-      status: pending
+      status: passing
     - test_name: test_login_surface_engine_is_real_chromium_for_all_providers
       description: Every LoginSurface, regardless of provider class, is hosted in a real system Chromium and never in Electron
-      status: pending
+      status: passing
     - test_name: test_surface_torn_down_on_terminal_transition
       description: The owned surface is alive while Pending and torn down exactly on Completed/Expired/Withdrawn, with no timeout-driven teardown
-      status: pending
+      status: passing
     - test_name: e2e_login_surface_outlives_arbitrary_timeout
       description: A login surface stays alive past any former AH_LOGIN_TIMEOUT_SECS bound as long as the request remains Pending
-      status: pending
+      status: passing
 
 ** M3: WebUI Inbox Login Card + Live Surface Embed
    :PROPERTIES:
