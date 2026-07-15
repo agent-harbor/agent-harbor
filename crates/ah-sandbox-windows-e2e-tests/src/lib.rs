@@ -318,10 +318,8 @@ pub mod inject {
         let mut stderr_read: HANDLE = std::ptr::null_mut();
         let mut stderr_write: HANDLE = std::ptr::null_mut();
 
-        let ok_stdout =
-            unsafe { CreatePipe(&mut stdout_read, &mut stdout_write, &security, 0) };
-        let ok_stderr =
-            unsafe { CreatePipe(&mut stderr_read, &mut stderr_write, &security, 0) };
+        let ok_stdout = unsafe { CreatePipe(&mut stdout_read, &mut stdout_write, &security, 0) };
+        let ok_stderr = unsafe { CreatePipe(&mut stderr_read, &mut stderr_write, &security, 0) };
         if ok_stdout == 0 || ok_stderr == 0 {
             return Err("failed to create child output pipes".to_string());
         }

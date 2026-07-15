@@ -10,9 +10,9 @@ use fs_snapshots_test_harness::assert_interpose_shim_exists;
 #[cfg(target_os = "linux")]
 use fs_snapshots_test_harness::paths;
 use fs_snapshots_test_harness::{assert_driver_exists, scenarios};
-// `run_subprocess_with_timeout` is only used by the macOS Interpose /
-// FSKit driver invocations below.
-#[cfg(target_os = "macos")]
+// `run_subprocess_with_timeout` is used by the macOS Interpose / FSKit driver
+// invocations AND the Linux interpose readdir/DIR* segfault regression test
+// below, so it must not be macOS-gated (else Linux fails to resolve it).
 use fs_snapshots_test_harness::run_subprocess_with_timeout;
 #[cfg(feature = "btrfs")]
 use fs_snapshots_test_harness::{btrfs_available, btrfs_is_root};

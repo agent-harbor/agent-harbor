@@ -24,9 +24,9 @@ use std::env;
 use std::path::Path;
 #[cfg(unix)]
 use std::process::Command;
+use tracing::info;
 #[cfg(unix)]
 use tracing::{error, warn};
-use tracing::info;
 
 /// Locate the `sbx-helper` binary relative to the current executable.
 ///
