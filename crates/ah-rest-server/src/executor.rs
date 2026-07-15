@@ -1868,6 +1868,9 @@ impl TaskExecutor {
         Ok(restarted)
     }
 
+    // Only wired on Unix: the callers pass `libc::SIGCONT` / `libc::SIGTERM`
+    // and are themselves gated to `#[cfg(unix)]`.
+    #[cfg(unix)]
     async fn send_runtime_signal(&self, session_id: &str, signal: u32) -> anyhow::Result<bool> {
         let sender = {
             let guard = self.recorder_senders.lock().await;

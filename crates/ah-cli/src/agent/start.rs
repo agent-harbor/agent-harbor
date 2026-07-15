@@ -3110,6 +3110,7 @@ impl AgentStartArgs {
         // `AH_NET_SESSION_ACTIVE`, and inject the "Network access:" prompt
         // preamble so the agent knows how to request a domain. The returned guard
         // tears the broker down on session end (drop). Disarmed (default) ⇒ no-op.
+        #[cfg(unix)]
         let _domain_broker_guard = self.arm_domain_broker(&mut config)?;
 
         // Extras (EX4): resolve the effective Extra set from the layered config
@@ -4740,6 +4741,10 @@ impl AgentStartArgs {
     /// Resolve the effective egress-broker (network domain) settings from the
     /// `--allow-dynamic-domains` flag, the `AH_NET_ALLOW_DYNAMIC_DOMAINS` env var,
     /// and the `[network]` config section (this precedence, highest first).
+    ///
+    /// The egress broker is currently Unix-only; the Windows path skips arming
+    /// entirely, so this helper (and [`Self::arm_domain_broker`]) is gated too.
+    #[cfg(unix)]
     fn resolve_domain_settings(&self) -> crate::agent::network::DomainSettings {
         use crate::agent::network::{DomainFlags, DomainSettings};
         let flags = DomainFlags {
@@ -4760,6 +4765,7 @@ impl AgentStartArgs {
     /// and injects the "Network access:" prompt preamble, then returns the armed
     /// broker guard (kept alive for the session). Returns `Ok(None)` when the
     /// broker is not armed (no behavior change — the default).
+    #[cfg(unix)]
     fn arm_domain_broker(
         &self,
         config: &mut AgentLaunchConfig,

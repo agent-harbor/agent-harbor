@@ -36,27 +36,41 @@
 //! holds), so the guest cannot self-grant egress even if it could reach the
 //! broker socket. Every transport/decider error **fails closed** (deny).
 
-// Unix-only: the current implementation depends on Unix-domain sockets and
-// `SO_PEERCRED`/`getpeereid` peer verification (reused from `ah-sudo-broker`).
-#![cfg(unix)]
 #![forbid(unsafe_code)]
 
+// The active transport/server/client implementation is Unix-only: it depends
+// on `std::os::unix::net::UnixStream`, `SO_PEERCRED`/`getpeereid` peer
+// verification, and mode-0700 socket permissions. The Windows equivalent
+// (named pipes + Windows token SIDs) is tracked as a follow-up milestone.
+// Until it lands, the Windows build gets the cross-platform request types
+// and the re-exported approval-bus surface (which `ah-sudo-broker` already
+// stubs on Windows) so downstream crates (`ah-rest-server`, …) compile
+// without per-caller cfg-gating.
+#[cfg(unix)]
 mod client;
+#[cfg(unix)]
 mod grant;
+#[cfg(unix)]
 mod server;
+#[cfg(unix)]
 mod transport;
 
 use serde::{Deserialize, Serialize};
 
-// Re-export the reusable approval bus so downstream code has one import surface.
+// Re-export the reusable approval bus so downstream code has one import
+// surface. On Windows these come from `ah-sudo-broker`'s `not_unix_stubs`.
 pub use ah_sudo_broker::{
     ApprovalDecider, ApprovalOutcome, ApprovalRequest, Decision, Gate, MockDecider, PeerIdentity,
     PendingRegistry, PolicyScope, RequestIdSource,
 };
 
+#[cfg(unix)]
 pub use client::{GrantResult, request_domain};
+#[cfg(unix)]
 pub use grant::{ControlSocketGrantSink, EgressGrantSink, RecordingGrantSink};
+#[cfg(unix)]
 pub use server::{DomainBroker, DomainBrokerConfig, DomainBrokerContext, handle_connection};
+#[cfg(unix)]
 pub use transport::{DomainRequest, DomainResponse};
 
 /// The environment variable naming the broker's request socket, exported into the
