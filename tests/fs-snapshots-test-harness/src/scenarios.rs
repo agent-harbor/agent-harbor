@@ -6,7 +6,7 @@
 //! driver binary and by Rust tests so we keep coverage identical across both
 //! code paths.
 
-use ah_fs_snapshots_traits::{FsSnapshotProvider, WorkingCopyMode};
+use ah_fs_snapshots_traits::{FsSnapshotProvider, SnapshotProviderKind, WorkingCopyMode};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::fs;
 use std::io;
@@ -41,9 +41,6 @@ use ah_repo::test_helpers::{git_available, initialize_git_repo};
 use crate::zfs::TestZfsChildDataset;
 #[cfg(feature = "zfs")]
 use crate::{zfs_available, zfs_is_root};
-
-#[cfg(feature = "zfs")]
-use ah_fs_snapshots_traits::SnapshotProviderKind;
 
 #[cfg(feature = "zfs")]
 use ah_fs_snapshots::ZfsProvider;
@@ -94,6 +91,67 @@ struct WorkspaceCleanupGuard<'a, P: FsSnapshotProvider + ?Sized> {
     provider: &'a P,
     provider_name: String,
     token: Option<String>,
+}
+
+struct SnapshotCleanupGuard<'a, P: FsSnapshotProvider + ?Sized> {
+    provider: &'a P,
+    provider_name: String,
+    snapshot: Option<ah_fs_snapshots_traits::SnapshotRef>,
+}
+
+impl<'a, P: FsSnapshotProvider + ?Sized> SnapshotCleanupGuard<'a, P> {
+    fn new(
+        provider: &'a P,
+        provider_name: &str,
+        snapshot: ah_fs_snapshots_traits::SnapshotRef,
+    ) -> Self {
+        Self {
+            provider,
+            provider_name: provider_name.to_string(),
+            snapshot: Some(snapshot),
+        }
+    }
+
+    fn cleanup(mut self) -> Result<()> {
+        if let Some(snapshot) = self.snapshot.take() {
+            match self.provider.delete_snapshot(&snapshot) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    self.snapshot = Some(snapshot);
+                    Err(err.into())
+                }
+            }
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl<P: FsSnapshotProvider + ?Sized> Drop for SnapshotCleanupGuard<'_, P> {
+    fn drop(&mut self) {
+        if let Some(snapshot) = self.snapshot.take() {
+            if let Err(err) = self.provider.delete_snapshot(&snapshot) {
+                tracing::warn!(
+                    provider = %self.provider_name,
+                    snapshot_id = %snapshot.id,
+                    error = %err,
+                    "Failed to cleanup provider snapshot from guard drop"
+                );
+            }
+        }
+    }
+}
+
+fn snapshot_cleanup_is_supported(snapshot: &ah_fs_snapshots_traits::SnapshotRef) -> bool {
+    // Btrfs and ZFS implement FsSnapshotProvider::delete_snapshot. AgentFS
+    // creates durable core snapshots, but its provider/control protocol does
+    // not yet expose individual snapshot deletion; calling the trait default
+    // would turn every successful matrix run into an error. Git snapshots are
+    // commits, for which individual deletion is intentionally unsupported.
+    matches!(
+        snapshot.provider,
+        SnapshotProviderKind::Zfs | SnapshotProviderKind::Btrfs
+    )
 }
 
 impl<'a, P: FsSnapshotProvider + ?Sized> WorkspaceCleanupGuard<'a, P> {
@@ -763,6 +821,11 @@ where
         .snapshot_now(&workspace, Some("matrix-snapshot"))
         .with_context(|| format!("failed to create {} matrix snapshot", provider_name))?;
     tracing::info!("{} matrix snapshot created: {}", provider_name, snapshot.id);
+    // ZFS and Btrfs snapshots must stay owned by this scope until their
+    // descendants are gone. Git has no individually reclaimable snapshot, and
+    // AgentFS does not currently expose individual deletion through this trait.
+    let snapshot_cleanup = snapshot_cleanup_is_supported(&snapshot)
+        .then(|| SnapshotCleanupGuard::new(provider, provider_name, snapshot.clone()));
     tracing::info!(
         marker_still_exists = marker_path.exists(),
         "after snapshot creation"
@@ -845,6 +908,15 @@ where
             "{} matrix branch step skipped because branch mode is not supported",
             provider_name
         );
+    }
+
+    if let Some(snapshot_cleanup) = snapshot_cleanup {
+        snapshot_cleanup.cleanup().with_context(|| {
+            format!(
+                "failed to cleanup {} matrix snapshot {}",
+                provider_name, snapshot.id
+            )
+        })?;
     }
 
     let cleanup_start = Instant::now();
@@ -1470,6 +1542,8 @@ pub fn zfs_snapshot_scenario() -> Result<()> {
     let workspace = provider
         .prepare_writable_workspace(&mount_point, WorkingCopyMode::Worktree)
         .context("failed to prepare ZFS writable workspace")?;
+    let workspace_cleanup =
+        WorkspaceCleanupGuard::new(&provider, "ZFS", workspace.cleanup_token.clone());
     tracing::info!("ZFS workspace created: {}", workspace.exec_path.display());
     ensure!(
         workspace.exec_path.exists(),
@@ -1487,6 +1561,7 @@ pub fn zfs_snapshot_scenario() -> Result<()> {
         .snapshot_now(&workspace, Some("integration_test"))
         .context("failed to create ZFS snapshot")?;
     tracing::info!("ZFS snapshot created: {}", snapshot.id);
+    let snapshot_cleanup = SnapshotCleanupGuard::new(&provider, "ZFS", snapshot.clone());
 
     match provider.mount_readonly(&snapshot) {
         Ok(readonly_path) => {
@@ -1505,14 +1580,14 @@ pub fn zfs_snapshot_scenario() -> Result<()> {
 
     match provider.branch_from_snapshot(&snapshot, WorkingCopyMode::Worktree) {
         Ok(branch_ws) => {
+            let branch_cleanup =
+                WorkspaceCleanupGuard::new(&provider, "ZFS", branch_ws.cleanup_token.clone());
             tracing::info!("ZFS branch workspace: {}", branch_ws.exec_path.display());
             ensure!(
                 branch_ws.exec_path.join("integration_test.txt").exists(),
                 "ZFS branch workspace missing integration test file"
             );
-            provider
-                .cleanup(&branch_ws.cleanup_token)
-                .context("failed to cleanup ZFS branch workspace")?;
+            branch_cleanup.cleanup().context("failed to cleanup ZFS branch workspace")?;
         }
         Err(err) => {
             tracing::info!("Branch creation unavailable for ZFS snapshot: {err}");
@@ -1522,9 +1597,8 @@ pub fn zfs_snapshot_scenario() -> Result<()> {
     let used_space = child.get_used_space().unwrap_or(0);
     tracing::info!("ZFS dataset used space (bytes): {}", used_space);
 
-    provider
-        .cleanup(&workspace.cleanup_token)
-        .context("failed to cleanup ZFS workspace")?;
+    snapshot_cleanup.cleanup().context("failed to cleanup ZFS snapshot")?;
+    workspace_cleanup.cleanup().context("failed to cleanup ZFS workspace")?;
 
     tracing::info!("ZFS snapshot scenario completed successfully");
     Ok(())
@@ -1694,16 +1768,107 @@ mod tests {
         Error, PreparedWorkspace, ProviderCapabilities, SnapshotInfo, SnapshotRef,
     };
     use std::collections::HashMap;
+    use std::fs::{File, OpenOptions};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
-    #[derive(Clone, Default)]
+    struct TestLog {
+        file: File,
+        path: PathBuf,
+    }
+
+    impl TestLog {
+        fn new(test_name: &str) -> Self {
+            static NEXT_LOG_ID: AtomicU64 = AtomicU64::new(0);
+
+            let directory = std::env::temp_dir().join("agent-harbor-fs-snapshots-test-logs");
+            std::fs::create_dir_all(&directory).expect("create test log directory");
+            let id = NEXT_LOG_ID.fetch_add(1, Ordering::Relaxed);
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("test log timestamp should be after Unix epoch")
+                .as_nanos();
+            let path = directory.join(format!(
+                "{test_name}-{}-{timestamp}-{id}.log",
+                std::process::id()
+            ));
+            let file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .expect("create unique test log");
+            Self { file, path }
+        }
+
+        fn record(&mut self, line: impl std::fmt::Display) {
+            writeln!(self.file, "{line}").expect("write test log");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            let _ = self.file.flush();
+            if std::thread::panicking() {
+                let bytes = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({bytes} bytes)",
+                    self.path.display()
+                );
+            }
+        }
+    }
+
+    #[derive(Clone)]
     struct RecordingProvider {
         cleaned: Arc<Mutex<Vec<String>>>,
+        events: Arc<Mutex<Vec<String>>>,
+        fail_delete_once: Arc<AtomicBool>,
+        branch_contains_marker: Option<bool>,
+    }
+
+    impl Default for RecordingProvider {
+        fn default() -> Self {
+            Self {
+                cleaned: Arc::default(),
+                events: Arc::default(),
+                fail_delete_once: Arc::default(),
+                branch_contains_marker: Some(true),
+            }
+        }
+    }
+
+    impl RecordingProvider {
+        fn with_delete_failure() -> Self {
+            Self {
+                fail_delete_once: Arc::new(AtomicBool::new(true)),
+                ..Self::default()
+            }
+        }
+
+        fn with_missing_branch_marker() -> Self {
+            Self {
+                branch_contains_marker: Some(false),
+                ..Self::default()
+            }
+        }
+
+        fn with_unavailable_branch() -> Self {
+            Self {
+                branch_contains_marker: None,
+                ..Self::default()
+            }
+        }
+
+        fn events(&self) -> Vec<String> {
+            self.events.lock().expect("recording provider mutex poisoned").clone()
+        }
     }
 
     impl FsSnapshotProvider for RecordingProvider {
         fn kind(&self) -> ah_fs_snapshots_traits::SnapshotProviderKind {
-            ah_fs_snapshots_traits::SnapshotProviderKind::Git
+            ah_fs_snapshots_traits::SnapshotProviderKind::Zfs
         }
 
         fn detect_capabilities(&self, _repo: &Path) -> ProviderCapabilities {
@@ -1718,18 +1883,28 @@ mod tests {
 
         fn prepare_writable_workspace(
             &self,
-            _repo: &Path,
-            _mode: WorkingCopyMode,
+            repo: &Path,
+            mode: WorkingCopyMode,
         ) -> ah_fs_snapshots_traits::Result<PreparedWorkspace> {
-            Err(Error::provider("not implemented for recording provider"))
+            Ok(PreparedWorkspace {
+                exec_path: repo.to_path_buf(),
+                working_copy: mode,
+                provider: self.kind(),
+                cleanup_token: "workspace-token".to_string(),
+            })
         }
 
         fn snapshot_now(
             &self,
-            _ws: &PreparedWorkspace,
+            ws: &PreparedWorkspace,
             _label: Option<&str>,
         ) -> ah_fs_snapshots_traits::Result<SnapshotRef> {
-            Err(Error::provider("not implemented for recording provider"))
+            let mut snapshot = test_snapshot(self.kind());
+            snapshot.meta.insert(
+                "workspace_path".to_string(),
+                ws.exec_path.to_string_lossy().into_owned(),
+            );
+            Ok(snapshot)
         }
 
         fn mount_readonly(&self, _snap: &SnapshotRef) -> ah_fs_snapshots_traits::Result<PathBuf> {
@@ -1738,10 +1913,24 @@ mod tests {
 
         fn branch_from_snapshot(
             &self,
-            _snap: &SnapshotRef,
-            _mode: WorkingCopyMode,
+            snap: &SnapshotRef,
+            mode: WorkingCopyMode,
         ) -> ah_fs_snapshots_traits::Result<PreparedWorkspace> {
-            Err(Error::provider("not implemented for recording provider"))
+            let workspace_path = snap
+                .meta
+                .get("workspace_path")
+                .ok_or_else(|| Error::provider("recorded snapshot missing workspace path"))?;
+            let exec_path = match self.branch_contains_marker {
+                Some(true) => PathBuf::from(workspace_path),
+                Some(false) => PathBuf::from(workspace_path).join("branch-without-marker"),
+                None => return Err(Error::provider("branching is unavailable")),
+            };
+            Ok(PreparedWorkspace {
+                exec_path,
+                working_copy: mode,
+                provider: self.kind(),
+                cleanup_token: "branch-token".to_string(),
+            })
         }
 
         fn list_snapshots(
@@ -1756,12 +1945,40 @@ mod tests {
                 .lock()
                 .expect("recording provider mutex poisoned")
                 .push(token.to_string());
+            self.events
+                .lock()
+                .expect("recording provider mutex poisoned")
+                .push(format!("cleanup:{token}"));
             Ok(())
+        }
+
+        fn delete_snapshot(&self, snapshot: &SnapshotRef) -> ah_fs_snapshots_traits::Result<()> {
+            self.events
+                .lock()
+                .expect("recording provider mutex poisoned")
+                .push(format!("delete_snapshot:{}", snapshot.id));
+            if self.fail_delete_once.swap(false, Ordering::SeqCst) {
+                return Err(Error::snapshot_cleanup(
+                    "injected snapshot deletion failure",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    fn test_snapshot(provider: SnapshotProviderKind) -> SnapshotRef {
+        SnapshotRef {
+            id: "snapshot-token".to_string(),
+            label: Some("test".to_string()),
+            provider,
+            meta: HashMap::new(),
         }
     }
 
     #[test]
     fn workspace_cleanup_guard_cleans_on_drop() {
+        let mut log = TestLog::new("workspace_cleanup_guard_cleans_on_drop");
+        log.record("test started");
         let provider = RecordingProvider::default();
 
         {
@@ -1773,10 +1990,13 @@ mod tests {
             provider.cleaned.lock().expect("recording provider mutex poisoned").as_slice(),
             ["workspace-token"]
         );
+        log.record(format!("events={:?}", provider.events()));
     }
 
     #[test]
     fn workspace_cleanup_guard_disarms_after_explicit_cleanup() {
+        let mut log = TestLog::new("workspace_cleanup_guard_disarms_after_explicit_cleanup");
+        log.record("test started");
         let provider = RecordingProvider::default();
 
         {
@@ -1789,11 +2009,206 @@ mod tests {
             provider.cleaned.lock().expect("recording provider mutex poisoned").as_slice(),
             ["workspace-token"]
         );
+        log.record(format!("events={:?}", provider.events()));
+    }
+
+    #[test]
+    fn run_matrix_common_cleans_branch_snapshot_and_workspace_on_success() {
+        let mut log =
+            TestLog::new("run_matrix_common_cleans_branch_snapshot_and_workspace_on_success");
+        log.record("test started");
+        let provider = RecordingProvider::default();
+        let repo = tempfile::tempdir().expect("create matrix test repository");
+        populate_test_repo(repo.path()).expect("populate matrix test repository");
+
+        run_matrix_common(
+            "RecordingZfs",
+            &provider,
+            repo.path(),
+            WorkingCopyMode::CowOverlay,
+            Some(WorkingCopyMode::Worktree),
+        )
+        .expect("matrix scenario should succeed");
+
+        let events = provider.events();
+        log.record(format!("events={events:?}"));
+        assert_eq!(
+            events,
+            [
+                "cleanup:branch-token",
+                "delete_snapshot:snapshot-token",
+                "cleanup:workspace-token"
+            ],
+            "normal cleanup order or coverage differs; full test log: {}",
+            log.path.display()
+        );
+    }
+
+    #[test]
+    fn snapshot_cleanup_guard_surfaces_delete_failure_and_retries_on_drop() {
+        let mut log =
+            TestLog::new("snapshot_cleanup_guard_surfaces_delete_failure_and_retries_on_drop");
+        log.record("test started");
+        let provider = RecordingProvider::with_delete_failure();
+
+        let cleanup_result = SnapshotCleanupGuard::new(
+            &provider,
+            "Recording",
+            test_snapshot(SnapshotProviderKind::Zfs),
+        )
+        .cleanup();
+
+        let events = provider.events();
+        log.record(format!("cleanup_result={cleanup_result:?}"));
+        log.record(format!("events={events:?}"));
+        assert!(
+            cleanup_result.is_err(),
+            "injected delete failure should be surfaced; full test log: {}",
+            log.path.display()
+        );
+        assert_eq!(
+            events,
+            [
+                "delete_snapshot:snapshot-token",
+                "delete_snapshot:snapshot-token"
+            ],
+            "full test log: {}",
+            log.path.display()
+        );
+    }
+
+    #[test]
+    fn run_matrix_common_cleans_after_injected_branch_validation_failure() {
+        let mut log =
+            TestLog::new("run_matrix_common_cleans_after_injected_branch_validation_failure");
+        log.record("test started");
+        let provider = RecordingProvider::with_missing_branch_marker();
+        let repo = tempfile::tempdir().expect("create matrix test repository");
+        populate_test_repo(repo.path()).expect("populate matrix test repository");
+
+        let operation_result = run_matrix_common(
+            "RecordingZfs",
+            &provider,
+            repo.path(),
+            WorkingCopyMode::CowOverlay,
+            Some(WorkingCopyMode::Worktree),
+        );
+
+        let events = provider.events();
+        match &operation_result {
+            Ok(_) => log.record("operation_result=Ok"),
+            Err(err) => log.record(format!("operation_result=Err({err:#})")),
+        }
+        log.record(format!("events={events:?}"));
+        assert!(
+            operation_result.is_err(),
+            "missing branch marker should fail the scenario; full test log: {}",
+            log.path.display()
+        );
+        assert_eq!(
+            events,
+            [
+                "cleanup:branch-token",
+                "delete_snapshot:snapshot-token",
+                "cleanup:workspace-token"
+            ],
+            "early-error cleanup order or coverage differs; full test log: {}",
+            log.path.display()
+        );
+    }
+
+    #[test]
+    fn run_matrix_common_cleans_when_branching_is_unavailable() {
+        let mut log = TestLog::new("run_matrix_common_cleans_when_branching_is_unavailable");
+        log.record("test started");
+        let provider = RecordingProvider::with_unavailable_branch();
+        let repo = tempfile::tempdir().expect("create matrix test repository");
+        populate_test_repo(repo.path()).expect("populate matrix test repository");
+
+        run_matrix_common(
+            "RecordingZfs",
+            &provider,
+            repo.path(),
+            WorkingCopyMode::CowOverlay,
+            Some(WorkingCopyMode::Worktree),
+        )
+        .expect("unavailable branch should not prevent cleanup");
+
+        let events = provider.events();
+        log.record(format!("events={events:?}"));
+        assert_eq!(
+            events,
+            ["delete_snapshot:snapshot-token", "cleanup:workspace-token"],
+            "branch-unavailable cleanup order or coverage differs; full test log: {}",
+            log.path.display()
+        );
+    }
+
+    #[test]
+    fn snapshot_cleanup_is_limited_to_implemented_provider_deletes() {
+        let mut log = TestLog::new("snapshot_cleanup_is_limited_to_implemented_provider_deletes");
+        log.record("test started");
+
+        for provider in [SnapshotProviderKind::Btrfs, SnapshotProviderKind::Zfs] {
+            assert!(
+                snapshot_cleanup_is_supported(&test_snapshot(provider.clone())),
+                "{provider:?} must be explicitly reclaimed"
+            );
+        }
+        for provider in [SnapshotProviderKind::AgentFs, SnapshotProviderKind::Git] {
+            assert!(
+                !snapshot_cleanup_is_supported(&test_snapshot(provider.clone())),
+                "{provider:?} has no FsSnapshotProvider::delete_snapshot implementation"
+            );
+        }
+        log.record("provider cleanup capability selection verified");
+    }
+
+    #[test]
+    fn cleanup_guards_preserve_dependency_order_during_unwind() {
+        let mut log = TestLog::new("cleanup_guards_preserve_dependency_order_during_unwind");
+        log.record("test started");
+        let provider = RecordingProvider::default();
+
+        let unwind_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _workspace_cleanup =
+                WorkspaceCleanupGuard::new(&provider, "Recording", "workspace-token".into());
+            let _snapshot_cleanup = SnapshotCleanupGuard::new(
+                &provider,
+                "Recording",
+                test_snapshot(SnapshotProviderKind::Zfs),
+            );
+            let _branch_cleanup =
+                WorkspaceCleanupGuard::new(&provider, "Recording", "branch-token".into());
+
+            panic!("injected unwind after branch creation");
+        }));
+
+        let events = provider.events();
+        log.record(format!("unwind_result={unwind_result:?}"));
+        log.record(format!("events={events:?}"));
+        assert!(
+            unwind_result.is_err(),
+            "injected panic should unwind through the guards; full test log: {}",
+            log.path.display()
+        );
+        assert_eq!(
+            events,
+            [
+                "cleanup:branch-token",
+                "delete_snapshot:snapshot-token",
+                "cleanup:workspace-token"
+            ],
+            "unwind cleanup order or coverage differs; full test log: {}",
+            log.path.display()
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn agentfs_transport_selection_uses_explicit_provider_modes() {
+        let mut log = TestLog::new("agentfs_transport_selection_uses_explicit_provider_modes");
+        log.record("test started");
         assert_eq!(
             agentfs_mode_for_transport(agentfs::Transport::Interpose),
             AgentFsMode::Interpose
@@ -1806,5 +2221,6 @@ mod tests {
             agentfs_mode_for_transport(agentfs::Transport::FSKit),
             AgentFsMode::FSKit
         );
+        log.record("transport modes verified");
     }
 }
