@@ -263,7 +263,13 @@ pub struct SpecRefineArgs {
     pub instant: bool,
 
     /// Continue refining until every selected subsystem satisfies the convergence gate.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set
+    )]
     pub until_converged: bool,
 
     /// Maximum number of campaign rounds to run before stopping.
@@ -502,6 +508,11 @@ pub(crate) enum RefinementDomain {
     Spec,
     /// `ah research refine`: drive a feature catalog to the completeness gate.
     Research,
+    /// `ah plan refine`: drive a milestone plan to its coherence gate
+    /// (dependency soundness, verification coverage, priority ordering, full
+    /// goal coverage). Coherence is the plan-domain analogue of soundness /
+    /// completeness — the same four-signal gate over "coherence gaps".
+    Plan,
 }
 
 impl RefinementDomain {
@@ -510,6 +521,7 @@ impl RefinementDomain {
         match self {
             Self::Spec => ".spec-refinement",
             Self::Research => ".feature-discovery",
+            Self::Plan => ".plan-refinement",
         }
     }
 
@@ -518,6 +530,7 @@ impl RefinementDomain {
         match self {
             Self::Spec => "Spec Refinement Ledger",
             Self::Research => "Feature Discovery Coverage Ledger",
+            Self::Plan => "Plan Refinement Ledger",
         }
     }
 
@@ -526,6 +539,7 @@ impl RefinementDomain {
         match self {
             Self::Spec => "ah spec refine",
             Self::Research => "ah research refine",
+            Self::Plan => "ah plan refine",
         }
     }
 
@@ -534,6 +548,7 @@ impl RefinementDomain {
         match self {
             Self::Spec => "design reviewer",
             Self::Research => "completeness facet angle",
+            Self::Plan => "milestone-plan coherence reviewer",
         }
     }
 
@@ -542,6 +557,7 @@ impl RefinementDomain {
         match self {
             Self::Spec => "ah-lib/workflows/subagent-spec-refinement.md",
             Self::Research => "ah-lib/workflows/subagent-feature-discovery.md",
+            Self::Plan => "ah-lib/workflows/subagent-plan-refinement.md",
         }
     }
 }
@@ -1083,8 +1099,23 @@ impl SpecRefineArgs {
         project_dir: &Path,
         ledger_root_override: Option<&Path>,
     ) -> Result<PathBuf> {
+        // In the Plan domain the artifact under refinement is a single
+        // `.milestones.org` file, not a directory of spec `.md` files. The
+        // agentic supervisor is authoritative (it drives coherence rounds and
+        // records them via the shared ledger), so we create the campaign
+        // project directory on demand rather than requiring a pre-existing spec
+        // suite. Spec/Research keep the strict pre-existing-directory contract.
         if !project_dir.exists() {
-            anyhow::bail!("Spec directory does not exist: {}", project_dir.display());
+            if matches!(self.domain, RefinementDomain::Plan) {
+                std::fs::create_dir_all(project_dir).with_context(|| {
+                    format!(
+                        "Failed to create plan-refinement project directory: {}",
+                        project_dir.display()
+                    )
+                })?;
+            } else {
+                anyhow::bail!("Spec directory does not exist: {}", project_dir.display());
+            }
         }
 
         let project_name = self.project_name.as_deref().ok_or_else(|| {
@@ -1290,6 +1321,10 @@ impl SpecRefineArgs {
                         ),
                         RefinementDomain::Research => anyhow::bail!(
                             "completeness claim for {bundle_name} refused: a single facet angle cannot certify completeness — need at least 2 independent facet angles, got {}",
+                            clean_reviewers.len()
+                        ),
+                        RefinementDomain::Plan => anyhow::bail!(
+                            "coherence claim for {bundle_name} refused: a single reviewer cannot certify milestone-graph coherence — need at least 2 independent coherence reviewers, got {}",
                             clean_reviewers.len()
                         ),
                     }
@@ -1821,12 +1856,12 @@ pub(crate) struct LedgerRoundRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RefinementLedger {
+pub(crate) struct RefinementLedger {
     subsystems: Vec<RefinementSubsystem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RefinementSubsystem {
+pub(crate) struct RefinementSubsystem {
     milestone_id: String,
     bundle_name: String,
     status: String,
@@ -2292,6 +2327,15 @@ fn render_review_prompt(
              findings.\n",
         );
     }
+    if matches!(domain, RefinementDomain::Plan) {
+        prompt.push_str(
+            "\nThis is a COHERENCE review of a milestone PLAN: surface COHERENCE GAPS in the \
+             milestone graph — dependency-soundness defects (cycles, deps that do not precede \
+             their dependents), deliverables with no verification, orderings that violate stated \
+             priorities, and goals with no covering milestone. Report each coherence gap as a \
+             finding; if the plan is coherent from your angle, say so with no findings.\n",
+        );
+    }
     if matches!(
         reviewer.provider,
         provider_discovery::Provider::Agent { .. }
@@ -2635,7 +2679,7 @@ fn fold_consolidation_into_last_round(
     Ok(())
 }
 
-fn read_refinement_ledger(ledger_path: &Path) -> Result<RefinementLedger> {
+pub(crate) fn read_refinement_ledger(ledger_path: &Path) -> Result<RefinementLedger> {
     parse_refinement_ledger(&std::fs::read_to_string(ledger_path)?)
 }
 
@@ -2685,7 +2729,7 @@ fn subsystem_is_convergence_eligible_pending_consolidation(
 
 /// Maximum number of external relaunches the watchdog performs after an
 /// unclean supervisor exit before giving up on the spec-refinement campaign.
-const SPEC_REFINE_MAX_RELAUNCHES: u32 = 8;
+pub(crate) const SPEC_REFINE_MAX_RELAUNCHES: u32 = 8;
 
 /// Consolidation cadence: the refine loop runs a removal/simplification/
 /// contradiction-resolution pass every this-many recorded rounds (and always
@@ -3355,7 +3399,7 @@ fn convergence_signals(subsystem: &RefinementSubsystem) -> Option<ConvergenceSig
     })
 }
 
-fn subsystem_has_converged(subsystem: &RefinementSubsystem) -> bool {
+pub(crate) fn subsystem_has_converged(subsystem: &RefinementSubsystem) -> bool {
     let Some(signals) = convergence_signals(subsystem) else {
         return false;
     };
@@ -3365,7 +3409,7 @@ fn subsystem_has_converged(subsystem: &RefinementSubsystem) -> bool {
         && signals.survived_re_reviews >= 2
 }
 
-fn render_refinement_status(
+pub(crate) fn render_refinement_status(
     ledger_path: &Path,
     ledger: &RefinementLedger,
     bundle_glob: Option<&str>,
@@ -3387,6 +3431,7 @@ fn render_refinement_status(
     let (new_col, since_col, verdict_col) = match domain {
         RefinementDomain::Spec => ("NewMustFix", "RoundsSinceNewMustFix", "Convergence"),
         RefinementDomain::Research => ("FeaturesAdded", "RoundsSinceNewFeature", "Completeness"),
+        RefinementDomain::Plan => ("CoherenceGaps", "RoundsSinceNewGap", "Coherence"),
     };
 
     let mut output = String::new();
