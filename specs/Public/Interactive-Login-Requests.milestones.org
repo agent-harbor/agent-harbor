@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M1 — detection raises the LoginRequest and the requester parks/resumes. Add SessionEvent::LoginRequired and Session::await_login (mirroring AgentQuestion), have LoginAcquisitionOrchestrator::ensure_authenticated raise a LoginRequest on the interactive fallback, and route task-less `ah ask` through a durable long-poll while task-backed callers park the Session. M0 (durable LoginRequest record, tenant-scoped store, REST resource, and Pending→Completed|Expired|Withdrawn status lifecycle mirroring FeedbackStatus) is complete and landed. Two failure modes observed live on 2026-07-15 (Gemini false-positive completion tearing the surface down mid-login while `ah ask --service gemini` still returned not_authenticated; success collapsing to a bare "No active remote-view session" empty state) remain pinned as regression tests in M4 and M3 respectively.
+  :next_steps: Implement M2 — request-owned surface registry and browser-lifetime-tied-to-request. Replace the single global ah-remote-view-state.json / state_path() with a request-id-keyed surface registry; create the surface when a request enters Pending and tear it down on any terminal transition (no clock-based teardown); remove the login_timeout_from_env / AH_LOGIN_TIMEOUT_SECS child-exit race; own the nested-Sway DisplaySession and wayvnc endpoint per request; and attach a LoginSurface descriptor (LocalDesktop vs RemoteView; engine pinned to a real system Chromium for every provider — never Electron). M1 (SessionEvent::LoginRequired + Session::await_login mirroring AgentQuestion/await_question, ensure_authenticated raising a LoginRequest on the interactive fallback, query_chat_service raise-and-wait + single retry, and task-less `ah ask` durable long-poll) is complete and landed. M0 (durable LoginRequest record, tenant-scoped store, REST resource, and Pending→Completed|Expired|Withdrawn status lifecycle mirroring FeedbackStatus) is complete and landed. Two failure modes observed live on 2026-07-15 (Gemini false-positive completion tearing the surface down mid-login while `ah ask --service gemini` still returned not_authenticated; success collapsing to a bare "No active remote-view session" empty state) remain pinned as regression tests in M4 and M3 respectively.
   :last_updated: 2026-07-15
-  :current_milestone: M1
+  :current_milestone: M2
   :executive_summary: Turn missing/expired provider logins into durable, resumable Inbox tasks reusing the feedback/agent-question request substrate; retire the ad-hoc timeout-bound login window and global remote-view state. Every login runs in a real system Chromium (never Electron), and the session is carried into and re-verified against the Electron automation profile before the requester resumes.
   :END:
 
@@ -51,7 +51,7 @@
 
 ** M1: Detection Raises The Request + Requester Park/Resume
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on: M0
    :END:
@@ -66,13 +66,13 @@
 *** Verification
     - test_name: test_session_await_login_parks_and_emits_login_required
       description: Session::await_login goes Dormant, sets awaiting_input, and emits SessionAwaitingInput plus LoginRequired correlated by request id
-      status: pending
+      status: passing
     - test_name: test_ensure_authenticated_raises_login_request_on_fallback
       description: When the fast path fails, ensure_authenticated raises a LoginRequest instead of driving the interactive tail
-      status: pending
+      status: passing
     - test_name: e2e_ah_ask_blocks_on_login_request_and_retries
       description: A task-less ah ask hitting an auth error raises a LoginRequest, blocks on it, and retries the provider query once the request completes
-      status: pending
+      status: passing
 
 ** M2: Request-Owned Surface Registry + Browser-Lifetime-Tied-To-Request
    :PROPERTIES:

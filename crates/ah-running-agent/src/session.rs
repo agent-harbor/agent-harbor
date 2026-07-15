@@ -430,6 +430,52 @@ impl Session {
         ));
     }
 
+    /// Transition: the session parks because it needs an **interactive provider
+    /// login** to continue (Interactive-Login-Requests M1).
+    ///
+    /// This is the production park/release seam for a durable `LoginRequest`. It
+    /// reuses the exact same awaiting-input machinery as [`Session::await_input`]
+    /// and [`Session::await_question`] — drop the live handle, set
+    /// `awaiting_input`, persist a `Dormant`-mapped status (`Paused`) — but emits
+    /// **both** [`SessionEvent::SessionAwaitingInput`] (the generic park signal
+    /// consumers already key off) **and** the first-class
+    /// [`SessionEvent::LoginRequired`] (carrying the target `provider` and an
+    /// opaque `surface` handle), both correlated by the same `request_id` (the
+    /// `LoginRequest` id).
+    ///
+    /// Release is the **existing** [`Session::deliver`] path: delivering a
+    /// synthetic "authenticated" message clears `awaiting_input` and emits
+    /// `SessionResumed{deliverer}` (in production, `deliverer = system`). This
+    /// method adds **no** parallel release primitive — a login park is released
+    /// only by `deliver`, exactly like a blocking question.
+    ///
+    /// See `specs/Public/Interactive-Login-Requests.md` §"The requester parks and
+    /// resumes".
+    pub fn await_login(
+        &mut self,
+        request_id: impl Into<String>,
+        provider: impl Into<String>,
+        surface: impl Into<String>,
+    ) {
+        let request_id = request_id.into();
+        self.mark_dormant();
+        self.awaiting_input = true;
+        self.persist_status(SessionStatus::Paused);
+        // Emit the generic park signal first (so consumers that only key off
+        // SessionAwaitingInput still see the park), then the first-class
+        // login-required event carrying the provider/surface.
+        self.emit(SessionEvent::session_awaiting_input(
+            request_id.clone(),
+            now_millis(),
+        ));
+        self.emit(SessionEvent::login_required(
+            request_id,
+            provider,
+            surface,
+            now_millis(),
+        ));
+    }
+
     /// Transition: a queued/delivered message **resumes the session from
     /// `Dormant`**. Marks the session `Resuming` and emits
     /// [`SessionEvent::SessionResumed`] carrying the `deliverer` (human /

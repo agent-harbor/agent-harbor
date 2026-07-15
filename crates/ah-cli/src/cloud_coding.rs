@@ -2218,9 +2218,39 @@ pub(crate) fn query_chat_service(
                     });
                 }
             };
+            // Interactive-Login-Requests M1: on an authentication error, do NOT
+            // drive the ad-hoc interactive tail synchronously. Instead attach a
+            // durable login-request gateway to the orchestrator so the interactive
+            // fallback *raises* a `LoginRequest` and *blocks durably* on it (the
+            // task-less `ah ask` long-poll), then retry `query_chat_service_once`
+            // once the request completes. The fast path
+            // (StatusCheck→BrowserSurvey→SessionImport→FinalStatusCheck) is
+            // unchanged and still runs first inside `ensure_authenticated`.
             let runtime =
                 crate::login_acquisition::DefaultLoginAcquisitionRuntime::with_engine(engine);
-            let orchestrator = crate::login_acquisition::LoginAcquisitionOrchestrator::new(runtime);
+            let mut orchestrator =
+                crate::login_acquisition::LoginAcquisitionOrchestrator::new(runtime);
+            match crate::login_acquisition::discover_rest_login_gateway() {
+                Ok(gateway) => {
+                    orchestrator = orchestrator.with_login_gateway(std::sync::Arc::new(gateway));
+                }
+                Err(e) => {
+                    // No local daemon to host the durable request. Surface the
+                    // original auth error plus the discovery failure rather than
+                    // silently falling back to the ad-hoc interactive tail.
+                    return Ok(ProviderResult {
+                        provider: service.to_string(),
+                        content: String::new(),
+                        model: None,
+                        duration_ms: Some(start.elapsed().as_millis() as u64),
+                        error: Some(format!(
+                            "{}; could not raise a durable login request: {}",
+                            error, e
+                        )),
+                        conversation_id: None,
+                    });
+                }
+            }
             let reacquire = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
