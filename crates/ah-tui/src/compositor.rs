@@ -518,6 +518,21 @@ impl ViewSwitcher {
         }
     }
 
+    /// Build the switcher with only the Agent Activity primary view — used for
+    /// structured-only sessions that have **no** native third-party TUI to switch
+    /// to (e.g. the ACP interactive path, which seeds no recorded PTY). Without a
+    /// `PrimaryNative` entry the F6 view-switcher cycle can never land on the empty
+    /// native view, and the M2 Native ⇄ Activity toggle has nothing to flip to.
+    pub fn activity_only() -> Self {
+        Self {
+            entries: vec![SwitcherEntry {
+                label: "Activity".to_string(),
+                view: ViewRef::PrimaryActivity,
+            }],
+            current: 0,
+        }
+    }
+
     /// Number of views in the switcher.
     pub fn len(&self) -> usize {
         self.entries.len()

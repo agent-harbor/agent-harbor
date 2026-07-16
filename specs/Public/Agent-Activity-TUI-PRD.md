@@ -541,7 +541,24 @@ both fit), falling back to "`Switch to Native TUI`" when the agent identity is
 unknown. Both views stay consistent while the
 other is hidden: the SessionViewer keeps ingesting PTY bytes into its vt100
 `TerminalState`, and the Agent Activity TUI keeps ingesting the structured
-`SessionEvent` stream. When the Agent Activity view is opened for a session that
+`SessionEvent` stream.
+
+**The switch is offered only when there is a native view to switch to.** A
+session has a native SessionViewer to flip to when it carries a recorded
+third-party-agent terminal — the record/replay path (`ah agent record`, `.ahr`
+replay), which seeds the vt100 `TerminalState` from the recorded terminal (this
+includes recordings of an unrecognized agent, whose Activity footer then shows
+the generic "`Switch to Native TUI`"). **Structured-only sessions have no native
+view** — most notably the ACP interactive path, which produces only a structured
+`SessionEvent` stream and never feeds a PTY into the native `TerminalState`, so
+that view would be permanently empty. For those sessions the footer switch
+affordance is **not drawn on either view**, the `keys:toggle-agent-activity-ui`
+toggle and the footer-click switch are **inert** (the user cannot land on the
+empty native view), and the status-bar view switcher **omits the native entry**
+so its cycle can never reach it. The Agent Activity UI is simply the whole UI in
+that case.
+
+When the Agent Activity view is opened for a session that
 has already been running (or for a recorded `.ahr`), it **catches up from the
 recorded session events** — reconstructing the timeline from the AHR event stream
 (or the daemon's paginated events API, see

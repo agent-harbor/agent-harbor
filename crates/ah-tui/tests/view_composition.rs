@@ -127,6 +127,7 @@ fn make_session(active: ActiveUi) -> SwitchableSession {
         activity_config(),
         Settings::default(),
         Theme::default(),
+        true,
     )
 }
 
