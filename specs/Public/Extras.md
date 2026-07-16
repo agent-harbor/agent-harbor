@@ -358,7 +358,14 @@ Everything runs in-netns (resolver + nftables + guest share the netns), so the
 slirp4netns guest→host-loopback restriction (which blocked an out-of-netns SNI
 broker) does not apply, and no TLS MITM is required. Setup is **fail-closed**:
 if the resolver or the ruleset cannot be installed the session is aborted rather
-than run with unrestricted network. A third-party set with **no** declared
+than run with unrestricted network. Because the ruleset is installed by exec'ing
+`ip`/`nft` from the sandbox grandchild — which runs **non-root inside the user
+namespace** under the production `uid_map = "<uid> <uid> 1"` — the setup raises
+`CAP_NET_ADMIN` into the **ambient** set of those forked helpers so the capability
+survives `execve` (a non-root euid otherwise loses it on exec of a no-file-caps
+binary, which fail-closed every real launch until EG4); the raise is scoped to the
+`ip`/`nft` children only, and the guest still execs with all ambient caps cleared.
+See [Egress-Broker](Sandboxing/Egress-Broker.md) (EG4) for details. A third-party set with **no** declared
 `http`/`sse` host has nothing to allow, so the coarse posture keeps network
 entirely off (deny-by-default, never open). First-party / no-Extras sessions are
 unchanged. **macOS** has no per-host egress primitive (SBPL `network-outbound` is

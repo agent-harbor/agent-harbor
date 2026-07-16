@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M3 — WebUI Inbox login card and live surface embed. Add a "LOGIN REQUIRED" blocked-bucket card kind keyed off the LoginRequired event; embed the live surface in the card body (request-scoped /novnc/ iframe for RemoteView, top-level window handoff for LocalDesktop); apply the blocked visual treatment and a Cancel action that withdraws the request; route through the existing SessionAwaitingInput → blocked-bucket / webui_inbox path; and on completion render an explicit "✓ Signed in to <provider>" success state in place on the card before it resolves (regression for the 2026-07-15 empty-state-on-success observation), keeping the card Pending with an inline error on carry failure. M2 (request-id-keyed surface registry replacing the single global ah-remote-view-state.json, surface created on Pending and torn down on any terminal transition with no clock-based teardown, removed login_timeout_from_env / AH_LOGIN_TIMEOUT_SECS child-exit race, per-request DisplaySession/wayvnc ownership, LoginSurface descriptor pinned to a real system Chromium for every provider, and the owner-scoped /novnc/{request_id}/ proxy) is complete and landed. M1 (SessionEvent::LoginRequired + Session::await_login mirroring AgentQuestion/await_question, ensure_authenticated raising a LoginRequest on the interactive fallback, query_chat_service raise-and-wait + single retry, and task-less `ah ask` durable long-poll) is complete and landed. M0 (durable LoginRequest record, tenant-scoped store, REST resource, and Pending→Completed|Expired|Withdrawn status lifecycle mirroring FeedbackStatus) is complete and landed. Two failure modes observed live on 2026-07-15 (Gemini false-positive completion tearing the surface down mid-login while `ah ask --service gemini` still returned not_authenticated; success collapsing to a bare "No active remote-view session" empty state) remain pinned as regression tests in M4 and M3 respectively.
+  :next_steps: Implement M4 — completion auto-detect → resume seam. Turn the electron-app handleAwaitLogin verifyLogin poll into the request's completion detector: the first authenticated observation against the *login* profile triggers the credential carry (primeLinuxChromiumCookiesIntoSession re-encoding the system-Chromium login profile cookies into the Electron automation profile store layout) rather than completing directly; gate Pending→Completed and the resume seam on a re-run of verifyLogin against the *automation* profile (a failed carry keeps the request Pending with a surfaced carry error and leaves the surface alive — the 2026-07-15 Gemini false-positive regression); on completion fire the resume seam via deliver_to_session (task-backed) or satisfy the long-poll (task-less), and have the requester retry the provider call after resume, reusing the SessionResumed deliverer field for Prevented-Halts accounting. M3 (WebUI blocked-bucket "LOGIN REQUIRED" card mirroring DomainApprovalCard, request-scoped /novnc/{request_id}/ live-surface embed via RemoteViewPanel, Cancel→Withdrawn, and the explicit in-place "✓ Signed in" success state fixing the 2026-07-15 empty-state-on-success regression) is complete and landed. M2 (request-id-keyed surface registry replacing the single global ah-remote-view-state.json, surface created on Pending and torn down on any terminal transition with no clock-based teardown, removed login_timeout_from_env / AH_LOGIN_TIMEOUT_SECS child-exit race, per-request DisplaySession/wayvnc ownership, LoginSurface descriptor pinned to a real system Chromium for every provider, and the owner-scoped /novnc/{request_id}/ proxy) is complete and landed. M1 (SessionEvent::LoginRequired + Session::await_login mirroring AgentQuestion/await_question, ensure_authenticated raising a LoginRequest on the interactive fallback, query_chat_service raise-and-wait + single retry, and task-less `ah ask` durable long-poll) is complete and landed. M0 (durable LoginRequest record, tenant-scoped store, REST resource, and Pending→Completed|Expired|Withdrawn status lifecycle mirroring FeedbackStatus) is complete and landed. The remaining 2026-07-15 failure mode (Gemini false-positive completion tearing the surface down mid-login while `ah ask --service gemini` still returned not_authenticated) remains pinned as a regression test in M4.
   :last_updated: 2026-07-16
-  :current_milestone: M3
+  :current_milestone: M4
   :executive_summary: Turn missing/expired provider logins into durable, resumable Inbox tasks reusing the feedback/agent-question request substrate; retire the ad-hoc timeout-bound login window and global remote-view state. Every login runs in a real system Chromium (never Electron), and the session is carried into and re-verified against the Electron automation profile before the requester resumes.
   :END:
 
@@ -104,7 +104,7 @@
 
 ** M3: WebUI Inbox Login Card + Live Surface Embed
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on: M2
    :END:
@@ -119,16 +119,16 @@
 *** Verification
     - test_name: e2e_login_required_card_appears_in_blocked_bucket
       description: A Pending LoginRequest surfaces as a LOGIN REQUIRED blocked-bucket card sorted ahead of async feedback requests
-      status: pending
+      status: passing
     - test_name: e2e_login_card_embeds_live_surface
       description: The card body embeds the request-scoped live login surface (novnc iframe / window handoff) rather than a static iframe
-      status: pending
+      status: passing
     - test_name: e2e_login_card_shows_explicit_success_state_on_completion
       description: "On Completed the card renders an explicit ✓ success confirmation in place on the same card before resolving — never collapsing to a bare 'No active remote-view session' empty state (regression for the 2026-07-15 empty-state-on-success observation)"
-      status: pending
+      status: passing
     - test_name: e2e_login_card_cancel_withdraws_request
       description: Cancelling from the card transitions the LoginRequest to Withdrawn and tears down the surface
-      status: pending
+      status: passing
 
 ** M4: Completion Auto-Detect → Resume Seam
    :PROPERTIES:
