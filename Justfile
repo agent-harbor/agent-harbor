@@ -6209,10 +6209,10 @@ bench-ah-self-host-all *args:
 # does taking a per-phase snapshot cost on top of either AgentFS mode.
 
 # Print the per-provider availability matrix for the current host so you
-# can see which cells `just bench-nim` (and the other bench-* recipes)
-# will actually run, with a one-line reason for each available/unavailable
-# entry. Useful for diagnosing "why is zfs/agentfs-fuse/agentfs-fskit
-# being skipped" on a fresh dev machine.
+# can see which cells `just bench-nim` can run, which are normal platform
+# skips, and which missing runtime prerequisites will block the recipe.
+# Useful for diagnosing a missing zfs/agentfs-fuse/agentfs-fskit cell on a
+# fresh dev machine.
 bench-providers:
     python3 bench/ah_bench.py --list-providers
 
@@ -6224,7 +6224,7 @@ bench-nim *args:
       --projects nim-bootstrap \
       --run-script bench/scripts/builtin/bench-nim-bootstrap.sh \
       --sandbox both \
-      --fs disable,zfs,btrfs,agentfs-fuse,agentfs-fuse-in-memory,agentfs-fskit,agentfs-interpose \
+      --fs bench-nim \
       --snapshot-modes none,taken \
       --warmup-level none \
       --output bench-nim-bootstrap.json \
@@ -6240,7 +6240,7 @@ bench-llvm-subset *args:
       --projects llvm-subset \
       --run-script bench/scripts/builtin/bench-llvm-subset.sh \
       --sandbox both \
-      --fs disable,agentfs,agentfs-interpose \
+      --fs {{ BENCH_FS_PROVIDERS }} \
       --snapshot-modes none,taken \
       --warmup-level none \
       --output bench-llvm-subset.json \
