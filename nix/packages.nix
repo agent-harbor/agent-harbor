@@ -1937,6 +1937,11 @@
           done
           touch "$out"
         '';
+
+        # Keep the hermetic production WebUI path in the check matrix. This
+        # catches stale fixed-output Yarn caches whenever workspace
+        # dependencies change, before a downstream NixOS closure build does.
+        webui-csr-offline = webuiCsr.webui-csr;
       }
       // lib.optionalAttrs isLinux {
         ah-platform-access-point-package = pkgs.runCommand "ah-platform-access-point-package-check" { } ''
