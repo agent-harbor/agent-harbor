@@ -295,10 +295,22 @@
 
 ** M7: SBI-FU2 promote the raw-syscall layer into stackable-hooks
    :PROPERTIES:
-   :status: planned
+   :status: blocked
    :END:
+
+   BLOCKED BY PRECONDITION (honest deferral, not a fake-green): this milestone is
+   explicitly conditional — "move the raw-syscall layer into ~crates/stackable-hooks~
+   *once a second ~no_std~ consumer exists*". Today there is exactly ONE ~no_std~
+   consumer (the ~ah-command-trace-shim-static~ shim); ~crates/stackable-hooks~
+   itself still pulls in ~libc~/~ctor~ and is NOT ~no_std~. Extracting the layer now
+   would be premature make-work (a one-consumer abstraction) with no second consumer
+   to validate it against, and would regress the shim's hard-won zero-~DT_NEEDED~
+   invariant for no benefit. The correct action is to WAIT for a genuine second
+   ~no_std~ consumer to appear, then do the promotion + validate against both. Do
+   not spin an implementation agent on this until that precondition holds.
+   Pointers: ~ah-command-trace-shim-static/src/raw_syscall.rs~ (~L24) + README.
 *** Deliverables
-    - [ ] Move the shim's ~raw_syscall~ layer into ~crates/stackable-hooks~ once a second ~no_std~ consumer exists (that crate currently pulls in ~libc~/~ctor~ and is not ~no_std~). Pointers: ~ah-command-trace-shim-static/src/raw_syscall.rs~ (~L24) + README.
+    - [ ] (Blocked) Move the shim's ~raw_syscall~ layer into ~crates/stackable-hooks~ once a second ~no_std~ consumer exists.
 *** Verification
     - [ ] Verify the extracted layer with both ~no_std~ consumers, retain the shim's zero-~DT_NEEDED~ invariant, and rerun ~just check-static-shim~ plus the static-inject suite.
 
