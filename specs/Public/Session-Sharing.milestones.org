@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Milestones M0–M11 are implemented and committed; the OSS session-sharing product is functional end-to-end via the WebUI. M12 (CLI + TUI share surfaces) is planned — bringing `ah session share` and a TUI Share popup to parity with the WebUI top-bar control on the existing M5 origin resolution + M6 mint/list/revoke endpoints. Tracked follow-ups (see each milestone's Outstanding Tasks): integrations with separate unbuilt subsystems — the .ah/org/ org-context grant parser + escalation and the answering-policy/autonomy engine (M3, M9 consume them as frameworks); M11 commercial-package backends (concurrent-viewer/driver metering, enforced-SSO enforcement, per-tenant share_policy overlay); and minor polish (M4 completed-view per-endpoint redaction + seek control; M7 scenario-harness driving of the share/roster events).
+  :next_steps: Milestones M0–M11 are implemented and committed; the OSS session-sharing product is functional end-to-end via the WebUI. M12 (CLI + TUI share surfaces) is partially completed — `ah session share` (mint/list/revoke) is fully wired and tested against the existing M5 origin resolution + M6 mint/list/revoke endpoints, and the TUI Share popup + view-model + mint seam are built and tested; the one remaining follow-up is threading a `RestClient` into the crossbeam agent-session loop so the TUI Copy button drives the mint live (see M12 Outstanding Tasks). Tracked follow-ups (see each milestone's Outstanding Tasks): integrations with separate unbuilt subsystems — the .ah/org/ org-context grant parser + escalation and the answering-policy/autonomy engine (M3, M9 consume them as frameworks); M11 commercial-package backends (concurrent-viewer/driver metering, enforced-SSO enforcement, per-tenant share_policy overlay); and minor polish (M4 completed-view per-endpoint redaction + seek control; M7 scenario-harness driving of the share/roster events).
   :last_updated: 2026-07-16
   :current_milestone: M12
   :executive_summary: Attributed multi-participant messaging plus read-only, moderated, and collaborative session sharing via permalinks — implemented across M0–M11; M12 adds CLI (`ah session share`) and TUI share surfaces at parity with the WebUI control. M3/M4/M7 carry tracked follow-ups to separate/commercial subsystems.
@@ -770,7 +770,7 @@
 
 ** M12: CLI and TUI Share Surfaces
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M5 M6 M7
    :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Sharing from the CLI and TUI"]], [[file:CLI.md][CLI.md §"ah session share"]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md §"Share Popup"]]
    :END:
@@ -783,7 +783,7 @@
     new REST surface, token model, or access-control logic is introduced.
 
 *** Deliverables
-    - [ ] =ah session share= command group in =crates/ah-cli=: =share <ID> [--mode
+    - [X] =ah session share= command group in =crates/ah-cli=: =share <ID> [--mode
       view|suggest|drive] [--scope anyone-with-link|signed-in|org-members] [--ttl
       <DURATION>] [--copy] [--yes]= mints (or reuses) a share and prints its permalink
       to stdout; =share list <ID>= prints active links; =share revoke <ID> (--link
@@ -791,12 +791,13 @@
       mode, scope = who-can-open gated by tenant policy, ttl = expiry). Posts to
       =POST /api/v1/sessions/{id}/shares=, reads =GET .../shares=, deletes
       =DELETE .../shares/{link}=. Honors =--remote-server= like the other =ah session=
-      verbs.
-    - [ ] Scope + confirmation parity: a scope broader than =sharing.max-scope= is
+      verbs. (=--copy= degrades gracefully — it keeps the flag and still prints the
+      permalink to stdout, noting on stderr that this build has no clipboard backend.)
+    - [X] Scope + confirmation parity: a scope broader than =sharing.max-scope= is
       refused with the same audited error the WebUI/REST path returns; minting an
       =anyone-with-link= share requires =--yes= (or an interactive confirm), matching
       the WebUI first-time per-scope confirmation.
-    - [ ] Origin resolution parity: the printed permalink uses the server's
+    - [X] Origin resolution parity: the printed permalink uses the server's
       =service-base-url= / =sharing.share-base-url= (M5), so a self-hosted server
       prints links under its own domain — identical origin to the WebUI and the
       =GET /s/<id>?st== route.
@@ -813,24 +814,44 @@
 *** Verification
     - test_name: test_session_share_mints_and_prints_permalink
       description: =ah session share <ID> --mode view --scope signed-in= posts to the shares endpoint and prints the M5-resolved permalink under the server's configured origin.
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/session_share.rs
     - test_name: test_session_share_scope_ceiling_and_anyone_confirm
       description: A scope broader than =sharing.max-scope= is refused with the audited error; minting =anyone-with-link= without =--yes= is refused / prompts, with =--yes= it mints.
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/session_share.rs
     - test_name: test_session_share_list_and_revoke
       description: =ah session share list= shows the active link and =ah session share revoke --link= removes it (roundtrip against the rest-server fixture).
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/session_share.rs
     - test_name: test_tui_share_session_opens_popup_and_mints
       description: The =share-session= operation opens the Share popup in the Agent Activity view; selecting a mode/scope/TTL and Copy mints via =POST /sessions/{id}/shares= and places the resolved permalink on the clipboard.
-      status: pending
+      status: passing
+      file: crates/ah-tui/tests/share_popup.rs
     - test_name: e2e_cli_and_tui_share_reuse_webui_endpoints
       description: A share minted via =ah session share= is openable at the same =/s/<id>?st== route the WebUI mints against, and appears in the WebUI Manage roster — proving CLI/TUI/WebUI share the M5/M6 surface with no divergent link shape.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_cli_tui_m12.rs
 
 *** Outstanding Tasks
     - The command and TUI popup consume only the existing M5/M6 REST surface and the
       M7 access-control baseline; any commercial metering/enforced-SSO behavior is
       inherited from the M11 seams unchanged (no CLI/TUI-specific commercial work).
+    - TUI live-loop wiring (follow-up). The =ah session share= CLI path is fully
+      functional. In the TUI, the Share popup opens on =share-session= (Ctrl+Alt+S),
+      its mode/scope/TTL selectors and scope-ceiling gating work, and Copy / Manage /
+      Revoke emit a =ShareIntent= the model surfaces — but the crossbeam
+      =agent_session_loop= currently only logs the intent and redraws: it has no
+      =RestClient= plumbed in, so it does not yet drive the mint / list / revoke
+      live. The mint+copy path itself is real and tested end-to-end through the
+      =SessionShareApi= seam (=share_copy_link= / =share_refresh_links= /
+      =share_revoke_link=, backed by the real =RestClient= impl and exercised by
+      =crates/ah-tui/tests/share_popup.rs=). Remaining work is to thread a
+      =RestClient= (plus a system-clipboard writer and completed-flag / scope-ceiling
+      capabilities read) into =run_agent_activity_loop_sync= so the popup's Copy
+      button mints against a live server from inside the shipping TUI. Until then the
+      TUI Copy action is a no-op in the running binary; the CLI is the functional
+      surface.
 
 * References
   - [[file:Multi-Participant-Sessions.md][Multi-Participant Sessions]]
