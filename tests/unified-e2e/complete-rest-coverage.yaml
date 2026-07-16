@@ -31,8 +31,6 @@ endpoints:
         extras_rest_lifecycle_covers_management_and_marketplace_routes,
         browse_marketplace_lists_published_extras_with_capability_surface,
       ]
-  - endpoint: GET /api/v1/desktop/remote-view
-    scenarios: [remote_view::returns_inactive_when_state_file_absent]
   - endpoint: POST /api/v1/tasks
     scenarios:
       [complete-rest-m1-task-details-prompt-and-stop, complete-rest-m3-single-host-fleet-pin]
@@ -77,6 +75,8 @@ endpoints:
     scenarios: [e2e_login_request_rest_resource]
   - endpoint: GET /api/v1/login-requests/{param}
     scenarios: [e2e_login_request_rest_resource]
+  - endpoint: GET /api/v1/login-requests/{param}/surface
+    scenarios: [e2e_headless_requester_viewer_gets_remote_view]
   - endpoint: POST /api/v1/login-requests
     scenarios: [e2e_login_request_rest_resource]
   - endpoint: POST /api/v1/login-requests/{param}/transition
