@@ -73,6 +73,7 @@ pub mod repository_selector_model;
 pub mod session_indicators;
 pub mod session_viewer_model;
 pub mod settings_dialog;
+pub mod share_modal;
 pub mod sudo_approval_model;
 pub mod task_entry;
 pub mod task_execution;
@@ -121,6 +122,10 @@ pub use session_viewer_model::{
 pub use settings_dialog::{
     ActiveAgentsTabState, AgentSettingsTabState, ConfigurationScope, GeneralTabState,
     KeyboardShortcutsTabState, SettingsDialogState, SettingsTab, ShortcutEditingState,
+};
+pub use share_modal::{
+    ClipboardWriter, SessionShareApi, ShareField, ShareModalIntent, ShareModalViewModel, SharePage,
+    ShareTtl, share_copy_link, share_refresh_links, share_revoke_link,
 };
 pub use sudo_approval_model::{SudoApprovalAction, SudoApprovalFocus, SudoApprovalViewModel};
 pub use task_entry::{SubmissionState, TaskEntryControlsViewModel, TaskEntryViewModel};

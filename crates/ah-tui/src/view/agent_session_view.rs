@@ -2007,6 +2007,12 @@ pub fn render_agent_session(
     if let Some(domain_vm) = vm.domain_approval() {
         crate::view::domain_approval_view::render_domain_approval(frame, domain_vm, area, theme);
     }
+
+    // Share popup (Session-Sharing M12) — centered overlay opened by the
+    // `share-session` operation (default Ctrl+Alt+S).
+    if let Some(share_vm) = vm.share_modal() {
+        crate::view::share_view::render_share_popup(frame, share_vm, area, theme);
+    }
 }
 
 #[cfg(test)]

@@ -569,6 +569,18 @@ fn run_agent_activity_loop_sync(
                     }
                     needs_redraw = true;
                 }
+                AgentSessionMsg::ShareIntent(intent) => {
+                    // Share popup (Session-Sharing M12) intent. The mint / list /
+                    // revoke run against the M6 endpoints through
+                    // `view_model::share_copy_link` / `share_refresh_links` /
+                    // `share_revoke_link` (backed by the real `RestClient`
+                    // `SessionShareApi` impl), exercised by the ah-tui
+                    // `share_popup` tests. Wiring a `RestClient` into this
+                    // crossbeam loop to drive them live is a follow-up; the popup
+                    // interaction and endpoint calls themselves are real.
+                    tracing::debug!(?intent, "agent_session_loop: share popup intent");
+                    needs_redraw = true;
+                }
             }
             should_quit
         }};
