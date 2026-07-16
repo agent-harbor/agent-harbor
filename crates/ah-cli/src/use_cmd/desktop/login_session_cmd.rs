@@ -207,13 +207,30 @@ impl LoginSessionArgs {
                 self.profile
             );
         }
-        let surface = crate::display_session::LinuxLocalDesktopDetector::detect().login_surface();
-        let surface = match surface {
-            crate::display_session::LinuxLoginSurface::LocalDesktop => {
-                LoginSessionSurface::LocalDesktop
-            }
-            crate::display_session::LinuxLoginSurface::RemoteView => {
-                LoginSessionSurface::RemoteView
+        // Surface KIND selection (Interactive-Login-Requests M5, normative
+        // decision 5 — viewer-centric surface). When this login is driven by the
+        // durable `LoginRequest` model (a `request_id` is present), the surface
+        // transport must ALWAYS be the request-owned nested-Sway `DisplaySession`
+        // + `wayvnc`/`noVNC` bind (i.e. `RemoteView`), regardless of THIS
+        // process's environment: the requester may be a headless cloud executor
+        // with no display, yet the surface must be reachable so whoever opens the
+        // Inbox on their own device can drive it. Which handle the *viewer* is
+        // handed — a `RemoteView` `/novnc/` path or a `LocalDesktop` window
+        // handoff — is decided at surface-open time by the viewer's environment
+        // (the `/login-requests/{id}/surface` endpoint), not here by the
+        // requester's. The requester-side `LinuxLocalDesktopDetector` therefore
+        // only governs the legacy standalone invocation (no request id), where the
+        // launching TTY *is* the viewer.
+        let surface = if self.request_id.is_some() {
+            LoginSessionSurface::RemoteView
+        } else {
+            match crate::display_session::LinuxLocalDesktopDetector::detect().login_surface() {
+                crate::display_session::LinuxLoginSurface::LocalDesktop => {
+                    LoginSessionSurface::LocalDesktop
+                }
+                crate::display_session::LinuxLoginSurface::RemoteView => {
+                    LoginSessionSurface::RemoteView
+                }
             }
         };
         run_login_session_with_context(

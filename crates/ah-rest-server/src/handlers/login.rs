@@ -19,6 +19,7 @@
 
 use crate::error::{ServerError, ServerResult};
 use crate::state::AppState;
+use ah_domain_types::login_surface::{LoginSurface, LoginSurfaceKind, ViewerContext};
 use ah_local_db::{
     CreateLoginRequestParams, LoginRequestFilter, LoginRequestId, LoginRequestRecord,
     LoginRequestStore, LoginStatus as DbLoginStatus, TenantContext,
@@ -26,7 +27,8 @@ use ah_local_db::{
 use ah_rest_api_contract::{
     CreateLoginRequest, CreateLoginResponse, LoginRequest as LoginRequestResponse,
     LoginRequestFilterQuery, LoginRequestLinks, LoginRequestListResponse,
-    LoginStatus as ContractLoginStatus, TransitionLoginRequest, TransitionLoginResponse,
+    LoginStatus as ContractLoginStatus, LoginSurfaceResponse, LoginSurfaceViewerQuery,
+    TransitionLoginRequest, TransitionLoginResponse,
 };
 use axum::{
     Extension, Json,
@@ -111,9 +113,16 @@ async fn create_login_request_inner(
         provider: request.provider.clone(),
         task_id: request.task_id.clone(),
         session_id: request.session_id.clone(),
-        // `owner`/`surface` are placeholders in M0 (fleshed out in later
-        // milestones); not accepted from the create request body yet.
-        owner: None,
+        // Per-request authorization (Interactive-Login-Requests M5, normative
+        // decision 4 / §Per-request authorization): the request `owner` is bound
+        // to the **authenticated principal** that raised it — the tenant resolved
+        // by the tenant middleware — not an opaque client-supplied string. The
+        // request-scoped `/novnc/{id}/…` proxy later enforces this exact identity
+        // against the caller's authenticated tenant, so one tenant's login
+        // surface is never reachable by another. The surface descriptor itself is
+        // attached viewer-centrically when the Inbox item is opened (the
+        // `/login-requests/{id}/surface` endpoint), not at raise time.
+        owner: Some(tenant_ctx.tenant_id().as_str().to_string()),
         surface: None,
         profile_path: request.profile_path.clone(),
         expires_at: request.expires_at.clone(),
@@ -278,6 +287,59 @@ pub async fn get_login_request(
         .ok_or_else(|| ServerError::LoginNotFound(login_id.clone()))?;
 
     Ok(Json(record_to_response(&record)))
+}
+
+/// Resolve the login surface a **viewer** should present, decided by the
+/// viewer's environment rather than the requester's
+/// (Interactive-Login-Requests M5, normative decision 5).
+///
+/// GET /api/v1/login-requests/{id}/surface
+///
+/// This is the surface-attach/open seam: when the WebUI opens a "LOGIN REQUIRED"
+/// Inbox card it calls this with the viewer's context (`onAhHost` /
+/// `hasLocalDisplay`), and is handed the viewer-appropriate surface — a
+/// `RemoteView` request-scoped `/novnc/` handle for a remote/browser viewer (the
+/// hosted common case, where the requester may be headless), or a `LocalDesktop`
+/// window handoff only when the viewer is on the AH host with a usable display.
+/// The surface KIND is therefore a function of *where the item is opened*, not
+/// where the request was raised.
+///
+/// Per-request authorization (normative decision 4): the request is fetched
+/// through the tenant-scoped store, so a caller in another tenant gets a `404`
+/// and can never learn the surface — mirroring the owner check the
+/// `/novnc/{id}/…` proxy enforces on the transport itself.
+pub async fn get_login_surface(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(login_id): Path<String>,
+    Query(viewer): Query<LoginSurfaceViewerQuery>,
+) -> ServerResult<Json<LoginSurfaceResponse>> {
+    let id = parse_login_id(&login_id)?;
+    let store = LoginRequestStore::new(state.db.pool(), &tenant_ctx);
+
+    // Tenant-scoped fetch: a request belonging to another tenant is invisible
+    // (404), so a surface is never resolvable across tenants.
+    let record = store
+        .get(id)
+        .await?
+        .ok_or_else(|| ServerError::LoginNotFound(login_id.clone()))?;
+
+    let viewer_ctx = ViewerContext {
+        on_ah_host: viewer.on_ah_host,
+        has_local_display: viewer.has_local_display,
+    };
+    let surface = LoginSurface::for_viewer(&login_id, &record.provider, viewer_ctx);
+
+    let kind = match surface.kind {
+        LoginSurfaceKind::LocalDesktop => "local_desktop",
+        LoginSurfaceKind::RemoteView => "remote_view",
+    };
+
+    Ok(Json(LoginSurfaceResponse {
+        request_id: login_id,
+        kind: kind.to_string(),
+        handle: surface.handle,
+    }))
 }
 
 /// Transition a login request into a terminal state (complete / withdraw /

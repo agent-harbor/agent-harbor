@@ -756,6 +756,50 @@ mod tests {
         );
     }
 
+    /// Per-request authorization (Interactive-Login-Requests M5): the login
+    /// surface is drivable ONLY by the request owner, and the owner is bound to
+    /// the caller's authenticated tenant — not an opaque string. A different
+    /// WebUI session/tenant that knows the request id still cannot drive or even
+    /// probe the surface (it is `Forbidden`, indistinguishable from a live one),
+    /// while the owning tenant is admitted.
+    ///
+    /// This is the M5 `test_login_surface_authorized_to_request_owner_only`
+    /// acceptance case: it exercises the exact `resolve_scoped_upstream` path the
+    /// `/novnc/{id}/…` proxy runs, with the caller identity being the tenant id
+    /// the tenant middleware resolves (`tenant_ctx.tenant_id()`), which is the
+    /// same value the M5 create handler binds as the request `owner`.
+    #[test]
+    #[serial_test::serial(login_surface_registry)]
+    fn test_login_surface_authorized_to_request_owner_only() {
+        let guard = RegistryDirGuard::new();
+        // The owner is a concrete tenant id (what the authenticated principal
+        // resolves to), bound at raise time by the create handler.
+        let owner_tenant = "123e4567-e89b-12d3-a456-426614174000";
+        let other_tenant = "00000000-0000-0000-0000-000000000000";
+        guard.write(&owned_wayvnc_entry("login-req-9", owner_tenant));
+
+        // The owning tenant — the authenticated principal that raised the request
+        // — drives the surface and reaches the live loopback upstream.
+        assert_eq!(
+            resolve_scoped_upstream("login-req-9", Some(owner_tenant)),
+            ScopedUpstream::Ready("127.0.0.1:6080".to_string())
+        );
+
+        // A DIFFERENT authenticated tenant/session, even knowing the request id,
+        // is Forbidden — it cannot drive the surface and cannot distinguish a live
+        // surface from a missing one (both deny), so one tenant's login surface is
+        // never reachable across the tenant boundary.
+        assert_eq!(
+            resolve_scoped_upstream("login-req-9", Some(other_tenant)),
+            ScopedUpstream::Forbidden
+        );
+        // An unauthenticated (anonymous) caller is likewise denied.
+        assert_eq!(
+            resolve_scoped_upstream("login-req-9", None),
+            ScopedUpstream::Forbidden
+        );
+    }
+
     /// Concurrent requests each resolve to their own surface — a caller scoped to
     /// one request id never reaches another request's surface.
     #[test]

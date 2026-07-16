@@ -97,7 +97,89 @@ pub struct LoginSurface {
     pub handle: Option<String>,
 }
 
+/// The environment of the **viewer** who opens the Inbox item — the input to
+/// the viewer-centric surface decision (Interactive-Login-Requests.md §"Surface
+/// Provider Model", normative decision 5).
+///
+/// **The surface kind is decided by where the Inbox item is opened, not where
+/// the request was raised.** A headless cloud step that raises a `LoginRequest`
+/// cannot itself show a window; the user opening the Inbox on their own device
+/// gets a `RemoteView` surface (or, if they are viewing *on* the AH host with a
+/// usable display, a `LocalDesktop` one). The requester's environment does not
+/// determine the surface — the viewer's does.
+///
+/// This is deliberately a small, serde-friendly value (not a live handle) so it
+/// can be carried in a REST request from the WebUI at the moment the Inbox item
+/// is opened, and unit-tested without any display/OS coupling.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewerContext {
+    /// The viewer is opening the Inbox item **on the Agent Harbor host itself**
+    /// (same machine that owns the login surface), so a real top-level window in
+    /// the viewer's own desktop session is reachable.
+    pub on_ah_host: bool,
+    /// The viewer's environment has a usable interactive display server (a
+    /// desktop session a top-level window could be shown in).
+    pub has_local_display: bool,
+}
+
+impl ViewerContext {
+    /// A remote/browser viewer: not on the AH host, so the only reachable
+    /// viewport is the same-origin `/novnc/` proxy. This is the hosted /
+    /// multi-tenant case (the common one).
+    pub fn remote_browser() -> Self {
+        Self {
+            on_ah_host: false,
+            has_local_display: false,
+        }
+    }
+
+    /// A viewer sitting at the AH host with a usable desktop display.
+    pub fn local_host_with_display() -> Self {
+        Self {
+            on_ah_host: true,
+            has_local_display: true,
+        }
+    }
+
+    /// The surface **kind** this viewer should be served.
+    ///
+    /// A `LocalDesktop` window is only reachable when the viewer is on the AH
+    /// host *and* has a usable display; every other viewer (a browser on their
+    /// own device, a headless-adjacent shell, a different tenant's operator) is
+    /// served a viewer-reachable `RemoteView` through the request-scoped
+    /// same-origin `/novnc/` proxy. Crucially, a headless *requester* never
+    /// forces `RemoteView` on a local viewer and never grants `LocalDesktop` to
+    /// a remote one: the decision reads only the viewer's environment.
+    pub fn surface_kind(self) -> LoginSurfaceKind {
+        if self.on_ah_host && self.has_local_display {
+            LoginSurfaceKind::LocalDesktop
+        } else {
+            LoginSurfaceKind::RemoteView
+        }
+    }
+}
+
 impl LoginSurface {
+    /// Select the surface presented to a viewer opening the Inbox item, keyed by
+    /// the **viewer's** environment rather than the requester's
+    /// (Interactive-Login-Requests.md §"Surface Provider Model", normative
+    /// decision 5).
+    ///
+    /// The underlying transport (the request-owned nested-Sway `DisplaySession`
+    /// with its `wayvnc`/`noVNC` bind) is created once when the request enters
+    /// `Pending`; it must exist so *any* viewer can reach it, since the requester
+    /// may be headless. What this decides is the handle the viewer is handed. A
+    /// `RemoteView` viewer gets the request-scoped `/novnc/` path, while a
+    /// `LocalDesktop` viewer (on the AH host, with a display) gets a top-level
+    /// window handoff. The engine is always a real system Chromium regardless.
+    pub fn for_viewer(request_id: &str, provider: &str, viewer: ViewerContext) -> Self {
+        match viewer.surface_kind() {
+            LoginSurfaceKind::RemoteView => Self::remote_view(request_id, provider),
+            LoginSurfaceKind::LocalDesktop => Self::local_desktop(provider),
+        }
+    }
+
     /// Build the request-scoped same-origin noVNC handle for a `RemoteView`
     /// surface. The path embeds the request id so the proxy is scoped to it and
     /// can enforce the owner (see `ah-rest-server`'s `novnc_proxy`).
@@ -236,6 +318,45 @@ mod tests {
             );
             assert!(engine.is_real_chromium());
         }
+    }
+
+    /// Viewer-centric surface selection (normative decision 5): the surface kind
+    /// is decided by the VIEWER's environment, not the requester's. A headless
+    /// requester never forces the kind — the same request id yields RemoteView
+    /// for a remote-browser viewer and LocalDesktop for an on-host viewer.
+    #[test]
+    fn surface_kind_is_decided_by_viewer_not_requester() {
+        // A remote/browser viewer (the hosted, headless-requester common case) is
+        // served the viewer-reachable RemoteView surface.
+        let remote = ViewerContext::remote_browser();
+        assert_eq!(remote.surface_kind(), LoginSurfaceKind::RemoteView);
+        let remote_surface = LoginSurface::for_viewer("42", "gemini", remote);
+        assert_eq!(remote_surface.kind, LoginSurfaceKind::RemoteView);
+        assert_eq!(
+            remote_surface.handle.as_deref(),
+            Some(LoginSurface::remote_view_handle("42").as_str()),
+            "a RemoteView viewer is handed the request-scoped /novnc/ path"
+        );
+
+        // A viewer on the AH host with a usable display is served a LocalDesktop
+        // window handoff (no VNC handle).
+        let local = ViewerContext::local_host_with_display();
+        assert_eq!(local.surface_kind(), LoginSurfaceKind::LocalDesktop);
+        let local_surface = LoginSurface::for_viewer("42", "gemini", local);
+        assert_eq!(local_surface.kind, LoginSurfaceKind::LocalDesktop);
+        assert!(local_surface.handle.is_none());
+
+        // On the AH host but WITHOUT a usable display → still RemoteView (there is
+        // no window to hand off), proving the display gate, not just the host bit.
+        let host_no_display = ViewerContext {
+            on_ah_host: true,
+            has_local_display: false,
+        };
+        assert_eq!(host_no_display.surface_kind(), LoginSurfaceKind::RemoteView);
+
+        // The engine is a real system Chromium regardless of the viewer kind.
+        assert_eq!(remote_surface.engine, LoginSurfaceEngine::SystemChromium);
+        assert_eq!(local_surface.engine, LoginSurfaceEngine::SystemChromium);
     }
 
     #[test]

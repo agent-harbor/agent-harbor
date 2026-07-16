@@ -692,6 +692,11 @@ impl Server {
                 "/login-requests/:id",
                 get(handlers::login::get_login_request),
             )
+            // GET /login-requests/{id}/surface - viewer-centric surface selection
+            .route(
+                "/login-requests/:id/surface",
+                get(handlers::login::get_login_surface),
+            )
             // POST /login-requests/{id}/transition - complete/withdraw/expire
             .route(
                 "/login-requests/:id/transition",
