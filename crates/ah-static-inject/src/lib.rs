@@ -135,10 +135,18 @@ pub mod supervisor;
 /// → grok-launcher → libexec/grok/grok`) and trace its execs to the FIRST
 /// LD_PRELOAD-immune (no `PT_INTERP`) binary, returning a [`TraceeSession`]
 /// adopted at THAT exec stop so the hybrid injects at the terminal static grok.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+/// Arch-agnostic (drives the arch-mapped driver + `PTRACE_EVENT_EXEC`): x86_64
+/// (reference) and aarch64 (SBI-A5 capstone) both compile this module.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub mod exec_follow;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub use exec_follow::{FollowedExec, spawn_and_follow_to_terminal_exec};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -184,10 +192,19 @@ pub mod notifier;
 /// SBI-H4 hybrid launcher: the production inject → scan+patch → arm backstop →
 /// DETACH sequence (parallel to [`ExecSupervisor`]) plus the thin external
 /// missed-exec notifier. Behind the hidden `ah agent static-hybrid` subcommand.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+/// Arch-agnostic orchestration over the arch-mapped driver / elf_loader / hybrid
+/// / notifier modules: x86_64 (reference) and aarch64 (SBI-A5 capstone) both
+/// compile this module; only the syscall numbers + raw-site scanner differ.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub mod hybrid_launcher;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub use hybrid_launcher::{HybridLaunchOutcome, hybrid_shim_path, run_hybrid_launch};
 
 // Syscall numbers used by the driver's convenience helpers. cfg-gated per arch

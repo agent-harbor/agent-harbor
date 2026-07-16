@@ -210,13 +210,35 @@
       rewrite half via the dedicated test (as x86_64 does); the single-pass
       ~hybrid_launcher~ orchestration + the H5 connect-redirect notifier remain
       x86_64-only.
-    - [ ] Un-skip the FULL ~ah-static-inject~ suite on aarch64 with the seccomp
+    - [X] Un-skip the FULL ~ah-static-inject~ suite on aarch64 with the seccomp
       backstop armed (inject → scan ~svc~ → patch → ARM → detach → in-tracee
       route + missed-site notifier); ~just check-static-shim~ stays ~0 DT_NEEDED~.
-      (Exec-route + in-process seccomp/SIGSYS backstop + the external USER_NOTIF
-      missed-exec/missed-openat NOTIFIER halves are DONE — see the A5a + A5b +
-      A5c-2 entries above; what remains is folding them into a single ~hybrid_launcher~
-      pass on aarch64, still x86_64-only.)
+      SBI-A5 capstone: the production single-pass ~hybrid_launcher~ +
+      ~exec_follow~ are now aarch64-live. Both were cfg-WIDENED (not duplicated) —
+      their bodies are arch-agnostic once they call the arch-mapped
+      ~driver_aarch64~ / ~elf_loader_aarch64~ / ~hybrid~ / ~notifier_aarch64~
+      modules; only ~hybrid_launcher~'s syscall-number constants (execve=221,
+      execveat=281, connect=203, openat=56, mkdirat=34, unlinkat=35, renameat=38,
+      renameat2=276, read=63, write=64, close=57) and the raw-site scanner
+      (~scan_syscall_sites_aarch64~, ~svc #0~) are ~cfg~-selected per arch, so the
+      x86_64 codegen is byte-identical (additive, arch-gated). ~hybrid_shim_path()~
+      resolves the ~build.rs~-exported ~AH_HYBRID_SHIM_SO~ (the aarch64 shim)
+      automatically. GREEN on aarch64 HW via a NEW production-driven test
+      ~tests/hybrid_launch_aarch64.rs~ (the aarch64 sibling of
+      ~hybrid_launch_h5_fs.rs~): a ~#!~-wrapper script ~exec~s a static-pie aarch64
+      terminal binary which ~exec~s a tool — ~run_hybrid_launch~ FOLLOWS the exec
+      chain past the dynamic ~dash~ wrapper to the terminal (~sites_scanned=8~,
+      ~exec_sites=1~, ~patched=1~), arms the backstop, DETACHES, and the terminal's
+      own tool ~execve~ is REWRITTEN in-tracee to
+      ~ah agent record --passthrough --cmd '/bin/sh -c ...' … -- /bin/sh -c echo TOOLRAN~
+      (a mock ~AllowlistMatchConsume~ answers ~route=true~; the stub ~ah~ records
+      the routed argv to a marker file), running to completion post-detach
+      (~exit_code=0~). No ~#[ignore]~, no weakened asserts. Full aarch64 suite green
+      in the ~sbi-arm~ VM: lib 32 passed; hybrid-launch 1; hybrid-backstop 1;
+      hybrid-exec-route 1; hybrid-h5-interpose 1; hybrid-notifier 2; hybrid-notifier-fu1 2;
+      inject-shim/target aarch64 2+1; 0 failed, 0 ignored, no hang;
+      ~cargo build -p ah-static-inject~ warning-clean; the ~build.rs~ aarch64 hybrid
+      shim stays ~0 DT_NEEDED~.
     - [ ] Run the ~remote_agent_matrix~ static-hybrid cells on an ARM64 runner.
     - Hand-off: point an agent on an ARM64 Linux host at this milestone; sequence mirrors x86_64 (H1→H2→H3→H4; F1/F2/F3 are mostly arch-agnostic once GETREGSET lands). ARM64 infra exists (an aarch64-linux portable daemon is bundled).
 
