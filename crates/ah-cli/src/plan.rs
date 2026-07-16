@@ -1574,6 +1574,11 @@ pub struct PlanRefineArgs {
     #[arg(long, value_delimiter = ',', value_name = "SPEC")]
     pub reviewers: Option<Vec<String>>,
 
+    /// Optional operator steering guidance threaded into the campaign (driver
+    /// prompt in agentic mode, per-reviewer framing in rigid mode).
+    #[arg(long, value_name = "TEXT")]
+    pub guidance: Option<String>,
+
     /// Also consider local agents as coherence-reviewer candidates.
     #[arg(long)]
     pub with_agents: bool,
@@ -1582,11 +1587,11 @@ pub struct PlanRefineArgs {
     #[arg(long, conflicts_with = "with_agents")]
     pub only_agents: bool,
 
-    /// Use deep-research mode for all coherence-review dispatches (default).
+    /// Use deep-research mode for all coherence-review dispatches.
     #[arg(long, conflicts_with_all = ["deep_think", "instant"])]
     pub deep_research: bool,
 
-    /// Use deep-think mode for all coherence-review dispatches.
+    /// Use deep-think mode for all coherence-review dispatches (default).
     #[arg(long, conflicts_with_all = ["deep_research", "instant"])]
     pub deep_think: bool,
 
@@ -1665,6 +1670,7 @@ impl PlanRefineArgs {
             dry_run: self.dry_run,
             output_dir,
             project_name,
+            guidance: self.guidance,
             reviewers: self.reviewers,
             with_agents: self.with_agents,
             only_agents: self.only_agents,
