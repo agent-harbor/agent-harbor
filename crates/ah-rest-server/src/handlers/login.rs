@@ -32,6 +32,7 @@ use axum::{
     Extension, Json,
     extract::{Path, Query, State},
 };
+use tracing::warn;
 
 // =============================================================================
 // Type conversions between ah_rest_api_contract and ah_local_db
@@ -128,6 +129,73 @@ async fn create_login_request_inner(
         status: db_to_contract_status(&record.status),
         links: build_login_links(&id_str),
     })
+}
+
+/// Deliver a synthetic "login completed / authenticated" message into the bound
+/// session through the unified [`Session::deliver`] entry point, resuming a
+/// login-parked session (Interactive-Login-Requests M4, normative decision 6).
+///
+/// This is the login-completion analog of
+/// [`deliver_feedback_response_to_session`](super::feedback) : mirroring
+/// `respond_to_feedback`'s completion→resume wiring, a `Pending → Completed`
+/// transition delivers a synthetic authenticated message so a task-backed
+/// requester parked via `Session::await_login` / `SessionEvent::LoginRequired`
+/// resumes and retries the provider call. The deliverer is
+/// [`SessionDeliverer::System`] — the completion is auto-detected by the
+/// `verifyLogin` detector after the credential carry re-verifies against the
+/// automation profile, not entered by a human — so Prevented-Halts accounting
+/// reuses the existing `SessionResumed{deliverer}` field.
+///
+/// Best-effort: a login request with no bound session (a task-less `ah ask`,
+/// which instead unblocks by long-polling the record) is a no-op here; a
+/// delivery that cannot reach a backend is logged and ignored (the DB row and
+/// the long-poll remain authoritative). This never runs for a non-`Completed`
+/// terminal transition (`Withdrawn` / `Expired`), which the requester observes
+/// as a clean failure.
+async fn deliver_login_completion_to_session(state: &AppState, record: &LoginRequestRecord) {
+    let Some(session_id) = record.session_id.clone() else {
+        return;
+    };
+
+    // A synthetic system message telling the resumed process the login it parked
+    // on is now complete and the automation profile is authenticated, so it may
+    // retry the provider call.
+    let message = format!(
+        "Login to {} completed; the automation profile is authenticated. Retry the provider call.",
+        record.provider
+    );
+
+    // Resolve the session's authoritative persisted status to route push-vs-resume.
+    let status = match state.session_store.get_session(&session_id).await {
+        Ok(Some(internal)) => internal.session.status,
+        Ok(None) => {
+            warn!(session_id = %session_id, "login-request session not found; skipping delivery");
+            return;
+        }
+        Err(err) => {
+            warn!(session_id = %session_id, error = %err, "failed to load login-request session for delivery");
+            return;
+        }
+    };
+
+    if let Err(err) = crate::session_delivery::deliver_to_session(
+        state.session_store.clone(),
+        state.task_controller.clone(),
+        None,
+        &session_id,
+        status,
+        &message,
+        ah_running_agent::SessionDeliverer::System,
+    )
+    .await
+    {
+        warn!(
+            session_id = %session_id,
+            login_id = %record.id.0,
+            error = %err,
+            "failed to deliver login completion through Session::deliver"
+        );
+    }
 }
 
 // =============================================================================
@@ -254,6 +322,18 @@ pub async fn transition_login_request(
         .transition(id, target)
         .await
         .map_err(|e| ServerError::BadRequest(e.to_string()))?;
+
+    // Interactive-Login-Requests M4 (normative decision 6): a completion fires
+    // the resume seam. A `Completed` transition delivers a synthetic
+    // authenticated message through `Session::deliver`, resuming a task-backed
+    // session parked on `SessionEvent::LoginRequired` so it retries the provider
+    // call — mirroring `respond_to_feedback`. A task-less requester instead
+    // unblocks by long-polling this record's status (the M1 gateway wait), so it
+    // needs no delivery. `Withdrawn` / `Expired` do not resume: the requester
+    // observes them as a clean failure.
+    if matches!(record.status, DbLoginStatus::Completed) {
+        deliver_login_completion_to_session(&state, &record).await;
+    }
 
     Ok(Json(TransitionLoginResponse {
         id: record.id.0.to_string(),
