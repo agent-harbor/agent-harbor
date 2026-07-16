@@ -107,11 +107,13 @@ import {
  */
 export interface ActivityTimelineProps {
   /** Session ID to subscribe to for SSE events */
-  sessionId: string;
+  sessionId?: string;
   /** Authoritative REST status. Terminal sessions render without live SSE or stop actions. */
   sessionStatus?: SessionStatus;
   /** Initial REST-provided events to render before live SSE events arrive */
   initialEvents?: SessionEvent[] | Accessor<SessionEvent[]>;
+  /** Authoritative owner of the current initial-event batch. */
+  initialEventsOwnerSessionId?: string | undefined | Accessor<string | undefined>;
   /** Host-provided SSE subscription bridge. */
   subscribeToSessionEvents?: SessionEventSubscriber;
   /** Callback when an event card is selected */
@@ -1118,6 +1120,10 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
       initialEvents: () => {
         const configured = props.initialEvents;
         return typeof configured === 'function' ? configured() : (configured ?? []);
+      },
+      initialEventsOwnerSessionId: () => {
+        const configured = props.initialEventsOwnerSessionId;
+        return typeof configured === 'function' ? configured() : configured;
       },
       autoSubscribe: true,
       subscribeToSessionEvents: props.subscribeToSessionEvents,

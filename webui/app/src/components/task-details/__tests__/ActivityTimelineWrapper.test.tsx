@@ -7,12 +7,13 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
-import { Show, batch, createSignal } from 'solid-js';
+import { Show, createSignal } from 'solid-js';
 import { cleanup, fireEvent, render, waitFor } from '@solidjs/testing-library';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ActivityTimeline } from '../ActivityTimeline';
 import type { SessionEvent } from '~/lib/api';
+import { ActivityTimelineVM } from '~/viewmodel/activity-timeline-vm';
 
 function writeTestLog(name: string, body: string): string {
   const logDir = resolve(process.cwd(), '../../target/test-logs/webui');
@@ -26,9 +27,35 @@ function appendTestLog(path: string, lines: string[]): void {
   appendFileSync(path, `\n${lines.join('\n')}\n`);
 }
 
+function createActivityLinkSpansEvent(path: string, timestamp: number | string): SessionEvent {
+  return {
+    type: 'link_spans',
+    source: 0,
+    spans: [
+      {
+        kind: 0,
+        start: 7,
+        end: 7 + path.length,
+        line: null,
+        anchor_byte: 0,
+        targets: [
+          {
+            path,
+            exists: true,
+            is_dir: false,
+            modified_in_session: false,
+          },
+        ],
+      },
+    ],
+    timestamp,
+  };
+}
+
 describe('ActivityTimeline WebUI wrapper', () => {
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
   });
 
   it('subscribes after the task route resolves the focused session id', async () => {
@@ -59,6 +86,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
       expect(subscribeToSessionEvents, `log: ${logPath}`).toHaveBeenCalledWith(
         'session-live-1',
         expect.any(Function),
+        { replayRecentEvents: true },
       );
     });
   });
@@ -80,6 +108,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
       <ActivityTimeline
         sessionId="session-live-1"
         initialEvents={initialEvents()}
+        initialEventsOwnerSessionId="session-live-1"
         subscribeToSessionEvents={subscribeToSessionEvents}
       />
     ));
@@ -128,6 +157,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
         <ActivityTimeline
           sessionId={sessionId()}
           initialEvents={initialEvents()}
+          initialEventsOwnerSessionId="session-live-1"
           subscribeToSessionEvents={subscribeToSessionEvents}
         />
       </Show>
@@ -138,6 +168,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
       expect(subscribeToSessionEvents, `log: ${logPath}`).toHaveBeenCalledWith(
         'session-live-1',
         expect.any(Function),
+        { replayRecentEvents: true },
       );
     });
 
@@ -179,6 +210,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
       <ActivityTimeline
         sessionId="session-live-1"
         initialEvents={initialEvents}
+        initialEventsOwnerSessionId="session-live-1"
         subscribeToSessionEvents={subscribeToSessionEvents}
       />
     ));
@@ -202,6 +234,279 @@ describe('ActivityTimeline WebUI wrapper', () => {
       document.querySelector('[data-testid="loading-indicator"]'),
       `log: ${logPath}`,
     ).toBeNull();
+  });
+
+  it('retains an SSE link source map until its late REST activity card hydrates', async () => {
+    const logPath = writeTestLog(
+      'activity-timeline-wrapper-early-link-spans-replay',
+      [
+        'sse_event=link_spans delivered before REST activity',
+        'intervening_live_event=unrelated thinking card',
+        'late_rest_event=thinking card containing src/foo.rs',
+        'expected=source map bypasses the live card and links the REST card',
+      ].join('\n'),
+    );
+    const [initialEvents, setInitialEvents] = createSignal<SessionEvent[]>([]);
+    let emit: ((event: SessionEvent) => void) | undefined;
+    const subscribeToSessionEvents = vi.fn(
+      (_sessionId: string, handler: (event: SessionEvent) => void) => {
+        emit = handler;
+        handler({
+          type: 'link_spans',
+          source: 0,
+          spans: [
+            {
+              kind: 0,
+              start: 7,
+              end: 17,
+              line: null,
+              anchor_byte: 0,
+              targets: [
+                {
+                  path: 'src/foo.rs',
+                  exists: true,
+                  is_dir: false,
+                  modified_in_session: false,
+                },
+              ],
+            },
+          ],
+          timestamp: 1784200280812,
+        } as SessionEvent);
+        return () => undefined;
+      },
+    );
+
+    render(() => (
+      <ActivityTimeline
+        sessionId="session-link-race"
+        initialEvents={initialEvents}
+        subscribeToSessionEvents={subscribeToSessionEvents}
+      />
+    ));
+
+    await waitFor(() => {
+      expect(subscribeToSessionEvents, `log: ${logPath}`).toHaveBeenCalledOnce();
+    });
+    expect(
+      document.querySelector('[data-testid="activity-file-link"]'),
+      `log: ${logPath}`,
+    ).toBeNull();
+
+    emit?.({
+      type: 'thinking',
+      sessionId: 'session-link-race',
+      thought: 'Unrelated live work continued.',
+      ts: '2026-07-14T10:00:01Z',
+    } as SessionEvent);
+    await waitFor(() => {
+      expect(
+        document
+          .querySelector('[data-testid="activity-timeline"]')
+          ?.getAttribute('data-card-count'),
+        `log: ${logPath}`,
+      ).toBe('1');
+    });
+    expect(
+      document.querySelector('[data-testid="activity-file-link"]'),
+      `log: ${logPath}`,
+    ).toBeNull();
+
+    setInitialEvents([
+      {
+        type: 'thinking',
+        sessionId: 'session-link-race',
+        thought: 'Edited src/foo.rs during this pass.',
+        ts: '2026-07-14T10:00:00Z',
+      } as SessionEvent,
+    ]);
+
+    await waitFor(() => {
+      const link = document.querySelector<HTMLElement>('[data-testid="activity-file-link"]');
+      expect(link, `log: ${logPath}`).not.toBeNull();
+      expect(link?.textContent, `log: ${logPath}`).toBe('src/foo.rs');
+      expect(link?.dataset['filePath'], `log: ${logPath}`).toBe('src/foo.rs');
+      expect(
+        document
+          .querySelector('[data-testid="activity-timeline"]')
+          ?.getAttribute('data-card-count'),
+        `log: ${logPath}`,
+      ).toBe('2');
+    });
+  });
+
+  it('keeps pending historical spans off a later live card returned by REST', async () => {
+    const logPath = writeTestLog(
+      'activity-timeline-wrapper-pending-historical-span-boundary',
+      [
+        'sse_order=pending spans A, live activity B, live spans B',
+        'rest_order=activity A, activity B',
+        'expected=A links src/a.rs while B retains its src/b.rs target',
+      ].join('\n'),
+    );
+    const historicalA = {
+      type: 'thinking',
+      sessionId: 'session-link-boundary',
+      thought: 'Edited src/a.rs during this pass.',
+      ts: '2026-07-16T12:00:00.000Z',
+    } as SessionEvent;
+    const liveB = {
+      type: 'thinking',
+      sessionId: 'session-link-boundary',
+      thought: 'Edited src/b.rs during this pass.',
+      ts: '2026-07-16T12:00:01.000Z',
+    } as SessionEvent;
+    const [initialEvents, setInitialEvents] = createSignal<SessionEvent[]>([]);
+    let emit: ((event: SessionEvent) => void) | undefined;
+    const subscribeToSessionEvents = vi.fn(
+      (_sessionId: string, handler: (event: SessionEvent) => void) => {
+        emit = handler;
+        return () => undefined;
+      },
+    );
+
+    render(() => (
+      <ActivityTimeline
+        sessionId="session-link-boundary"
+        initialEvents={initialEvents}
+        subscribeToSessionEvents={subscribeToSessionEvents}
+      />
+    ));
+
+    await waitFor(() => {
+      expect(emit, `log: ${logPath}`).toBeDefined();
+    });
+    emit?.(createActivityLinkSpansEvent('src/a.rs', 1784203200000));
+    emit?.(liveB);
+    emit?.(createActivityLinkSpansEvent('src/b.rs', 1784203201000));
+
+    await waitFor(() => {
+      const liveLink = document.querySelector<HTMLElement>('[data-testid="activity-file-link"]');
+      expect(liveLink?.dataset['filePath'], `log: ${logPath}`).toBe('src/b.rs');
+    });
+
+    setInitialEvents([historicalA, liveB]);
+    await waitFor(() => {
+      expect(
+        document
+          .querySelector('[data-testid="activity-timeline"]')
+          ?.getAttribute('data-card-count'),
+        `log: ${logPath}`,
+      ).toBe('2');
+    });
+
+    const cards = Array.from(
+      document.querySelectorAll<HTMLElement>('[data-testid="activity-card"]'),
+    );
+    const cardA = cards.find(card => card.textContent?.includes('src/a.rs'));
+    const cardB = cards.find(card => card.textContent?.includes('src/b.rs'));
+    const linkA = cardA?.querySelector<HTMLElement>('[data-testid="activity-file-link"]');
+    const linkB = cardB?.querySelector<HTMLElement>('[data-testid="activity-file-link"]');
+    appendTestLog(logPath, [
+      `card_count=${cards.length}`,
+      `activity_a_target=${linkA?.dataset['filePath'] ?? 'missing'}`,
+      `activity_b_target=${linkB?.dataset['filePath'] ?? 'missing'}`,
+    ]);
+
+    expect(linkA?.dataset['filePath'], `log: ${logPath}`).toBe('src/a.rs');
+    expect(linkB?.dataset['filePath'], `log: ${logPath}`).toBe('src/b.rs');
+  });
+
+  it('preserves nanosecond source-map ordering within one rendered millisecond', async () => {
+    const logPath = writeTestLog(
+      'activity-timeline-wrapper-nanosecond-span-correlation',
+      [
+        'sse_order=pending spans A',
+        'rest_order=activity A, activity B',
+        'raw_order=A < spans A < B within the same epoch millisecond',
+        'later_sse_order=duplicate activity B, spans B',
+        'expected=bigint timestamp boundary keeps A and B source maps independent',
+      ].join('\n'),
+    );
+    const timestampA = '1784203800000000100';
+    const timestampSpansA = '1784203800000000200';
+    const timestampB = '1784203800000000300';
+    const timestampSpansB = '1784203800000000400';
+    const historicalA = {
+      type: 'thinking',
+      sessionId: 'session-link-rest-ahead',
+      thought: 'Edited src/a.rs during this pass.',
+      ts: timestampA,
+    } as SessionEvent;
+    const restAheadB = {
+      type: 'thinking',
+      sessionId: 'session-link-rest-ahead',
+      thought: 'Edited src/b.rs during this pass.',
+      ts: timestampB,
+    } as SessionEvent;
+    const [initialEvents, setInitialEvents] = createSignal<SessionEvent[]>([]);
+    let emit: ((event: SessionEvent) => void) | undefined;
+    const subscribeToSessionEvents = vi.fn(
+      (_sessionId: string, handler: (event: SessionEvent) => void) => {
+        emit = handler;
+        return () => undefined;
+      },
+    );
+
+    render(() => (
+      <ActivityTimeline
+        sessionId="session-link-rest-ahead"
+        initialEvents={initialEvents}
+        subscribeToSessionEvents={subscribeToSessionEvents}
+      />
+    ));
+    await waitFor(() => {
+      expect(emit, `log: ${logPath}`).toBeDefined();
+    });
+
+    emit?.(createActivityLinkSpansEvent('src/a.rs', timestampSpansA));
+    setInitialEvents([historicalA, restAheadB]);
+
+    let cardA: HTMLElement | undefined;
+    let cardB: HTMLElement | undefined;
+    await waitFor(() => {
+      const cards = Array.from(
+        document.querySelectorAll<HTMLElement>('[data-testid="activity-card"]'),
+      );
+      cardA = cards.find(card => card.textContent?.includes('src/a.rs'));
+      cardB = cards.find(card => card.textContent?.includes('src/b.rs'));
+      expect(
+        cardA?.querySelector<HTMLElement>('[data-testid="activity-file-link"]')?.dataset[
+          'filePath'
+        ],
+        `log: ${logPath}`,
+      ).toBe('src/a.rs');
+      expect(
+        cardB?.querySelector('[data-testid="activity-file-link"]'),
+        `log: ${logPath}`,
+      ).toBeNull();
+    });
+
+    emit?.(restAheadB);
+    emit?.(createActivityLinkSpansEvent('src/b.rs', timestampSpansB));
+
+    await waitFor(() => {
+      const currentCardB = Array.from(
+        document.querySelectorAll<HTMLElement>('[data-testid="activity-card"]'),
+      ).find(card => card.textContent?.includes('src/b.rs'));
+      expect(
+        currentCardB?.querySelector<HTMLElement>('[data-testid="activity-file-link"]')?.dataset[
+          'filePath'
+        ],
+        `log: ${logPath}`,
+      ).toBe('src/b.rs');
+      cardB = currentCardB;
+    });
+    const linkA = cardA?.querySelector<HTMLElement>('[data-testid="activity-file-link"]');
+    const linkB = cardB?.querySelector<HTMLElement>('[data-testid="activity-file-link"]');
+    appendTestLog(logPath, [
+      `raw_timestamps=${timestampA}<${timestampSpansA}<${timestampB}`,
+      `activity_a_target=${linkA?.dataset['filePath'] ?? 'missing'}`,
+      `activity_b_target=${linkB?.dataset['filePath'] ?? 'missing'}`,
+    ]);
+
+    expect(linkA?.dataset['filePath'], `log: ${logPath}`).toBe('src/a.rs');
+    expect(linkB?.dataset['filePath'], `log: ${logPath}`).toBe('src/b.rs');
   });
 
   it('does not duplicate a hydrated log when the SSE replay delivers the same record', async () => {
@@ -235,6 +540,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
             timestamp,
           } as SessionEvent,
         ]}
+        initialEventsOwnerSessionId="session-live-1"
         subscribeToSessionEvents={subscribeToSessionEvents}
       />
     ));
@@ -523,9 +829,9 @@ describe('ActivityTimeline WebUI wrapper', () => {
       'activity-timeline-wrapper-session-switch-isolation',
       [
         'initial_session=session-old',
-        'next_session=session-new',
+        'update_order=session-new id first, session-new events later',
         'late_old_event=status failed',
-        'expected=old cards disappear and the new session remains live',
+        'expected=old hydration is rejected and the new session remains live',
       ].join('\n'),
     );
     const handlers = new Map<string, (event: SessionEvent) => void>();
@@ -540,6 +846,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
     );
     const onHeroStop = vi.fn();
     const onSessionTerminal = vi.fn();
+    const addCardSpy = vi.spyOn(ActivityTimelineVM.prototype, 'addCard');
     const [sessionId, setSessionId] = createSignal('session-old');
     const [events, setEvents] = createSignal<SessionEvent[]>([
       {
@@ -567,21 +874,44 @@ describe('ActivityTimeline WebUI wrapper', () => {
       expect(subscribeToSessionEvents, `log: ${logPath}`).toHaveBeenCalledWith(
         'session-old',
         expect.any(Function),
+        { replayRecentEvents: true },
       );
     });
 
-    batch(() => {
-      setSessionId('session-new');
-      setEvents([
-        {
-          type: 'tool_execution',
-          sessionId: 'session-new',
-          tool_name: 'bash',
-          tool_args: { command: 'new-command-marker' },
-          ts: new Date().toISOString(),
-        } as SessionEvent,
-      ]);
+    const oldTimelineVM = addCardSpy.mock.instances[0] as ActivityTimelineVM;
+    oldTimelineVM.updateScrollPosition(100, 800);
+    await waitFor(() => {
+      expect(
+        document.querySelector('[data-testid="auto-follow-paused-indicator"]'),
+        `log: ${logPath}`,
+      ).not.toBeNull();
     });
+    expect(oldTimelineVM.scrollPosition, `log: ${logPath}`).toBe(100);
+    expect(oldTimelineVM.maxScrollPosition, `log: ${logPath}`).toBe(800);
+    expect(oldTimelineVM.isAutoFollowing, `log: ${logPath}`).toBe(false);
+
+    setSessionId('session-new');
+
+    await waitFor(() => {
+      expect(document.body.textContent, `log: ${logPath}`).not.toContain('old-command-marker');
+      expect(
+        document
+          .querySelector('[data-testid="activity-timeline"]')
+          ?.getAttribute('data-card-count'),
+        `log: ${logPath}`,
+      ).toBe('0');
+      expect(unsubscribers.get('session-old'), `log: ${logPath}`).toHaveBeenCalledOnce();
+    });
+
+    setEvents([
+      {
+        type: 'tool_execution',
+        sessionId: 'session-new',
+        tool_name: 'bash',
+        tool_args: { command: 'new-command-marker' },
+        ts: new Date().toISOString(),
+      } as SessionEvent,
+    ]);
 
     await waitFor(() => {
       expect(document.body.textContent, `log: ${logPath}`).not.toContain('old-command-marker');
@@ -592,6 +922,19 @@ describe('ActivityTimeline WebUI wrapper', () => {
         `log: ${logPath}`,
       ).not.toBeNull();
     });
+
+    const newTimelineVM = addCardSpy.mock.instances.find(instance => instance !== oldTimelineVM) as
+      | ActivityTimelineVM
+      | undefined;
+    expect(newTimelineVM, `log: ${logPath}`).toBeDefined();
+    expect(newTimelineVM, `log: ${logPath}`).not.toBe(oldTimelineVM);
+    expect(newTimelineVM?.scrollPosition, `log: ${logPath}`).toBe(0);
+    expect(newTimelineVM?.maxScrollPosition, `log: ${logPath}`).toBe(0);
+    expect(newTimelineVM?.isAutoFollowing, `log: ${logPath}`).toBe(true);
+    expect(
+      document.querySelector('[data-testid="auto-follow-paused-indicator"]'),
+      `log: ${logPath}`,
+    ).toBeNull();
 
     handlers.get('session-old')?.({
       type: 'status',
@@ -614,6 +957,149 @@ describe('ActivityTimeline WebUI wrapper', () => {
       `old_unsubscribe_calls=${unsubscribers.get('session-old')?.mock.calls.length ?? 0}`,
       `terminal_callbacks=${onSessionTerminal.mock.calls.length}`,
       `new_stop_callbacks=${onHeroStop.mock.calls.length}`,
+      `vm_replaced=${String(newTimelineVM !== oldTimelineVM)}`,
+      `old_scroll=${oldTimelineVM.scrollPosition}/${oldTimelineVM.maxScrollPosition}`,
+      `new_scroll=${newTimelineVM?.scrollPosition ?? 'missing'}/${newTimelineVM?.maxScrollPosition ?? 'missing'}`,
+      `new_auto_follow=${String(newTimelineVM?.isAutoFollowing)}`,
+    ]);
+  });
+
+  it('clears route-owned hydration when the focused session is deselected', async () => {
+    const logPath = writeTestLog(
+      'activity-timeline-wrapper-session-deselection-ownership',
+      [
+        'transition=session-a -> undefined',
+        'resource_state=session-a events and owner remain published',
+        'expected=deselected route wrapper renders an empty replacement VM',
+      ].join('\n'),
+    );
+    const unsubscribe = vi.fn();
+    const subscribeToSessionEvents = vi.fn(() => unsubscribe);
+    const [sessionId, setSessionId] = createSignal<string | undefined>('session-a');
+
+    render(() => (
+      <ActivityTimeline
+        sessionId={sessionId()}
+        initialEvents={[
+          {
+            type: 'thinking',
+            sessionId: 'session-a',
+            thought: 'Session A deselection marker',
+            ts: '2026-07-16T12:40:00.000Z',
+          } as SessionEvent,
+        ]}
+        initialEventsOwnerSessionId="session-a"
+        subscribeToSessionEvents={subscribeToSessionEvents}
+      />
+    ));
+
+    await waitFor(() => {
+      expect(document.body.textContent, `log: ${logPath}`).toContain(
+        'Session A deselection marker',
+      );
+    });
+
+    setSessionId(undefined);
+    await waitFor(() => {
+      expect(document.body.textContent, `log: ${logPath}`).not.toContain(
+        'Session A deselection marker',
+      );
+      expect(
+        document
+          .querySelector('[data-testid="activity-timeline"]')
+          ?.getAttribute('data-card-count'),
+        `log: ${logPath}`,
+      ).toBe('0');
+      expect(unsubscribe, `log: ${logPath}`).toHaveBeenCalledOnce();
+    });
+    appendTestLog(logPath, [
+      `card_count=${document
+        .querySelector('[data-testid="activity-timeline"]')
+        ?.getAttribute('data-card-count')}`,
+      `unsubscribe_calls=${unsubscribe.mock.calls.length}`,
+    ]);
+  });
+
+  it('rejects an all-unowned stale hydration batch until its owner matches', async () => {
+    const logPath = writeTestLog(
+      'activity-timeline-wrapper-all-unowned-batch-ownership',
+      [
+        'transition=session-a -> session-b',
+        'stale_batch=thinking event without any session identifier, owner=session-a',
+        'expected=session-b stays empty until owner=session-b is published',
+      ].join('\n'),
+    );
+    const subscribeToSessionEvents = vi.fn(() => () => undefined);
+    const unownedSessionAEvent = {
+      type: 'thinking',
+      thought: 'Unowned stale Session A route marker',
+      ts: '2026-07-16T12:45:00.000Z',
+    } as SessionEvent;
+    const unownedSessionBEvent = {
+      type: 'thinking',
+      thought: 'Authoritatively owned Session B route marker',
+      ts: '2026-07-16T12:45:01.000Z',
+    } as SessionEvent;
+    const [sessionId, setSessionId] = createSignal<string | undefined>('session-a');
+    const [events, setEvents] = createSignal<SessionEvent[]>([unownedSessionAEvent]);
+    const [ownerSessionId, setOwnerSessionId] = createSignal<string | undefined>('session-a');
+
+    render(() => (
+      <ActivityTimeline
+        sessionId={sessionId()}
+        initialEvents={events}
+        initialEventsOwnerSessionId={ownerSessionId}
+        subscribeToSessionEvents={subscribeToSessionEvents}
+      />
+    ));
+
+    await waitFor(() => {
+      expect(document.body.textContent, `log: ${logPath}`).toContain(
+        'Unowned stale Session A route marker',
+      );
+    });
+
+    setSessionId('session-b');
+    await waitFor(() => {
+      expect(document.body.textContent, `log: ${logPath}`).not.toContain(
+        'Unowned stale Session A route marker',
+      );
+      expect(
+        document
+          .querySelector('[data-testid="activity-timeline"]')
+          ?.getAttribute('data-card-count'),
+        `log: ${logPath}`,
+      ).toBe('0');
+    });
+
+    setEvents([{ ...unownedSessionAEvent, thought: 'Republished stale A route marker' }]);
+    await waitFor(() => {
+      expect(document.body.textContent, `log: ${logPath}`).not.toContain(
+        'Republished stale A route marker',
+      );
+      expect(
+        document
+          .querySelector('[data-testid="activity-timeline"]')
+          ?.getAttribute('data-card-count'),
+        `log: ${logPath}`,
+      ).toBe('0');
+    });
+
+    setEvents([unownedSessionBEvent]);
+    setOwnerSessionId('session-b');
+    await waitFor(() => {
+      expect(document.body.textContent, `log: ${logPath}`).toContain(
+        'Authoritatively owned Session B route marker',
+      );
+      expect(document.body.textContent, `log: ${logPath}`).not.toContain(
+        'Republished stale A route marker',
+      );
+    });
+    appendTestLog(logPath, [
+      `subscribe_calls=${subscribeToSessionEvents.mock.calls.length}`,
+      `visible_b=${String(
+        document.body.textContent?.includes('Authoritatively owned Session B route marker'),
+      )}`,
     ]);
   });
 

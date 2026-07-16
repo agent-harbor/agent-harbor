@@ -115,6 +115,15 @@ export interface UseActivityTimelineOptions {
   /** Initial events to populate the timeline (e.g., from SSR pre-population) */
   initialEvents?: SessionEvent[] | Accessor<SessionEvent[]>;
 
+  /**
+   * Session that authoritatively owns `initialEvents`.
+   *
+   * Keep this reactive when the event resource is reactive. This provenance
+   * prevents a resource for the previously focused session from hydrating a
+   * replacement timeline before the new resource value arrives.
+   */
+  initialEventsOwnerSessionId?: string | undefined | Accessor<string | undefined>;
+
   /** Whether to auto-subscribe on mount (default: true) */
   autoSubscribe?: boolean;
 
@@ -159,9 +168,18 @@ function dateFromEpochNumber(value: number): Date | null {
   if (!Number.isFinite(value)) return null;
 
   // Historical REST events used epoch seconds, while current live session
-  // ingestion emits epoch milliseconds for several event families. Accept both
-  // so durable recordings and live SSE produce valid activity cards.
-  const millis = Math.abs(value) >= 1_000_000_000_000 ? value : value * 1000;
+  // ingestion emits epoch milliseconds for several event families. The AHR
+  // contract also permits micro/nanosecond timestamps, so normalize all four
+  // units before comparing activity and source-map ordering metadata.
+  const magnitude = Math.abs(value);
+  const millis =
+    magnitude >= 100_000_000_000_000_000
+      ? value / 1_000_000
+      : magnitude >= 100_000_000_000_000
+        ? value / 1_000
+        : magnitude >= 100_000_000_000
+          ? value
+          : value * 1000;
   return validDate(new Date(millis));
 }
 
@@ -188,6 +206,86 @@ function dateFromTimestampValue(value: unknown): Date | null {
   return null;
 }
 
+/** Nanoseconds in the timestamp units accepted by the session-event protocol. */
+const TIMESTAMP_UNIT_NANOSECONDS = {
+  seconds: 1_000_000_000,
+  milliseconds: 1_000_000,
+  microseconds: 1_000,
+  nanoseconds: 1,
+} as const;
+
+/**
+ * Parse a decimal timestamp without first coercing it through a JavaScript
+ * number. Numeric strings are used by AHR readers specifically so epoch
+ * nanoseconds survive JSON's IEEE-754 precision limit.
+ */
+function decimalTimestampToNanoseconds(value: string): bigint | null {
+  const match = /^([+-]?)(\d+)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(value.trim());
+  if (!match) return null;
+
+  const whole = match[2]!;
+  const fraction = match[3] ?? '';
+  const exponent = Number(match[4] ?? '0');
+  // Session timestamps need only modest decimal exponents. Bounding the shift
+  // also prevents hostile input from requesting an enormous BigInt power.
+  if (!Number.isSafeInteger(exponent) || Math.abs(exponent) > 100) return null;
+
+  const unsignedDigits = `${whole}${fraction}`.replace(/^0+/, '') || '0';
+  const decimalPlaces = fraction.length - exponent;
+  const magnitudeExponent = unsignedDigits === '0' ? 0 : unsignedDigits.length - 1 - decimalPlaces;
+  const unitScale =
+    magnitudeExponent >= 17
+      ? TIMESTAMP_UNIT_NANOSECONDS.nanoseconds
+      : magnitudeExponent >= 14
+        ? TIMESTAMP_UNIT_NANOSECONDS.microseconds
+        : magnitudeExponent >= 11
+          ? TIMESTAMP_UNIT_NANOSECONDS.milliseconds
+          : TIMESTAMP_UNIT_NANOSECONDS.seconds;
+
+  let coefficient = BigInt(unsignedDigits);
+  if (match[1] === '-') coefficient = -coefficient;
+  const decimalShift = Math.log10(unitScale) - decimalPlaces;
+  if (!Number.isSafeInteger(decimalShift) || Math.abs(decimalShift) > 100) return null;
+
+  const factor = 10n ** BigInt(Math.abs(decimalShift));
+  return decimalShift >= 0 ? coefficient * factor : coefficient / factor;
+}
+
+function timestampOrderKey(value: unknown): bigint | null {
+  if (value instanceof Date) {
+    return validDate(value) ? BigInt(value.getTime()) * 1_000_000n : null;
+  }
+
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? decimalTimestampToNanoseconds(String(value)) : null;
+  }
+
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const numeric = decimalTimestampToNanoseconds(trimmed);
+    if (numeric !== null) return numeric;
+    const millis = Date.parse(trimmed);
+    return Number.isFinite(millis) ? BigInt(millis) * 1_000_000n : null;
+  }
+
+  return null;
+}
+
+/**
+ * Return a lossless ordering key for a raw event timestamp.
+ *
+ * Unix seconds, milliseconds, microseconds, and nanoseconds are normalized to
+ * nanoseconds. Numeric strings retain their full precision; ISO timestamps
+ * retain the precision supported by JavaScript's parser.
+ */
+export function sessionEventTimestampOrderKey(event: {
+  ts?: unknown;
+  timestamp?: unknown;
+}): bigint | null {
+  return timestampOrderKey(event.ts) ?? timestampOrderKey(event.timestamp);
+}
+
 function eventDate(event: { ts?: unknown; timestamp?: unknown }): Date {
   return dateFromTimestampValue(event.ts) ?? dateFromTimestampValue(event.timestamp) ?? new Date();
 }
@@ -206,6 +304,61 @@ function isObjectRecord(value: unknown): value is Record<string, unknown> {
 
 function normalizedString(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
+}
+
+function declaredEventSessionId(event: SessionEvent): string | null {
+  const record = event as unknown as Record<string, unknown>;
+  const direct = normalizedString(record['sessionId']) || normalizedString(record['session_id']);
+  if (direct) return direct;
+
+  // A sub-agent event is rendered in its parent session's timeline. Other
+  // target IDs (for example orchestration.targetSessionId) describe what an
+  // event acted on, not which session owns the event, so they are not used as
+  // ownership metadata here.
+  if (event.type === 'sub_agent') {
+    const parent =
+      normalizedString(record['parentSessionId']) || normalizedString(record['parent_session_id']);
+    return parent || null;
+  }
+
+  return null;
+}
+
+/**
+ * Scope an initial event batch to the focused session.
+ *
+ * A route can update its focused session before its REST resource publishes the
+ * replacement event array. Explicit batch ownership rejects that stale value,
+ * including wholly identifier-free batches such as durable projections and
+ * `link_spans`. Per-event identity remains a defensive filter for malformed or
+ * mixed-session batches.
+ */
+export function initialEventsForSession(
+  events: readonly SessionEvent[],
+  sessionId: string | undefined,
+  ownerSessionId?: string | undefined,
+): SessionEvent[] {
+  // A deselected timeline never owns hydration data. In particular, keep the
+  // old resource value out of the empty replacement VM while the route tears
+  // down or resolves its next focus.
+  if (!sessionId || events.length === 0) return [];
+
+  // Batch provenance is authoritative. Per-event IDs below remain a second
+  // line of defence against a malformed or accidentally combined response.
+  if (ownerSessionId !== undefined && ownerSessionId !== sessionId) return [];
+
+  const eventSessionIds = events.map(declaredEventSessionId);
+  const identifiedSessionIds = new Set(eventSessionIds.filter((id): id is string => id !== null));
+  if (identifiedSessionIds.size === 0) {
+    // Identifier-free records (notably link_spans and some durable timeline
+    // projections) are safe only when their batch carries explicit ownership.
+    return ownerSessionId === sessionId ? [...events] : [];
+  }
+  if (identifiedSessionIds.size === 1) {
+    return identifiedSessionIds.has(sessionId) ? [...events] : [];
+  }
+
+  return events.filter((_event, index) => eventSessionIds[index] === sessionId);
 }
 
 function normalizedOrchestrationKind(value: unknown): string {
@@ -538,9 +691,78 @@ export function convertSessionEventToCard(event: SessionEvent): ActivityCard | n
  */
 const ACTIVITY_TEXT_CARD_TYPES = new Set<ActivityCard['type']>(['thought', 'ran']);
 
+/**
+ * Latest activity source map received before its REST-backed card.
+ *
+ * A source-map event always describes the most recent activity text and a new
+ * batch replaces the previous batch on the normal live path. Retaining one
+ * unresolved batch preserves that same protocol semantic without pretending
+ * that identifier-free batches can be associated with multiple REST cards.
+ */
+export function createPendingActivityLinkSpansSlot() {
+  let pending: LinkSpansEvent | null = null;
+
+  return {
+    retain(event: LinkSpansEvent): void {
+      // Terminal source maps share the same event envelope, but are consumed
+      // by xterm.js. Keeping one here would evict the valid activity batch
+      // that REST hydration is still waiting to attach to its card.
+      if (event.source !== SPAN_ACTIVITY) return;
+      pending = event;
+    },
+    replay(apply: (event: LinkSpansEvent) => boolean): boolean {
+      if (pending === null) return false;
+      const event = pending;
+      pending = null;
+      return apply(event);
+    },
+    clear(): void {
+      pending = null;
+    },
+    get hasPending(): boolean {
+      return pending !== null;
+    },
+    get event(): LinkSpansEvent | null {
+      return pending;
+    },
+  };
+}
+
 /** Whether a card carries linkable activity text (thought / command output). */
 export function isActivityTextCard(card: ActivityCard): boolean {
   return ACTIVITY_TEXT_CARD_TYPES.has(card.type);
+}
+
+/**
+ * Correlate an identifier-free activity source map to its preceding event.
+ *
+ * The executor persists each activity `link_spans` event immediately after the
+ * activity it annotates. Their Unix timestamps therefore form the durable
+ * correlation boundary even when REST hydration and SSE replay arrive in the
+ * opposite order. Correlation uses raw events rather than rendered `Date`
+ * values so two activities within one millisecond remain distinguishable.
+ */
+export function activityEventForLinkSpans(
+  events: readonly SessionEvent[],
+  event: LinkSpansEvent,
+): SessionEvent | null {
+  const eventTime = sessionEventTimestampOrderKey(event);
+  if (event.source !== SPAN_ACTIVITY || eventTime === null) return null;
+  let target: SessionEvent | null = null;
+  let targetTime: bigint | null = null;
+
+  for (const candidate of events) {
+    const card = convertSessionEventToCard(candidate);
+    if (!card || !isActivityTextCard(card)) continue;
+    const candidateTime = sessionEventTimestampOrderKey(candidate);
+    if (candidateTime === null || candidateTime > eventTime) continue;
+    if (targetTime === null || candidateTime >= targetTime) {
+      target = candidate;
+      targetTime = candidateTime;
+    }
+  }
+
+  return target;
 }
 
 /**
@@ -605,27 +827,32 @@ export function useActivityTimeline(
     subscribeToSessionEvents,
   } = options;
 
-  // Create the ActivityTimelineVM instance
-  // We use a mutable reference since the VM is stateful
-  const timelineVM = new ActivityTimelineVM({
-    onCardSelect: _cardId => {
-      // Trigger reactive update when selection changes
-      triggerUpdate();
-    },
-    onScrollRequest: _cardId => {
-      // View layer handles actual scrolling
-      triggerUpdate();
-    },
-    onAutoFollowChange: _isFollowing => {
-      triggerUpdate();
-    },
-    onForkChange: _position => {
-      triggerUpdate();
-    },
-    onSearchChange: _state => {
-      triggerUpdate();
-    },
-  });
+  // The complete VM is session-scoped. Replacing it at a session boundary
+  // resets navigation, selection, search, scroll, fork, and auto-follow state
+  // in addition to the visible cards.
+  function createTimelineVM(): ActivityTimelineVM {
+    return new ActivityTimelineVM({
+      onCardSelect: _cardId => {
+        // Trigger reactive update when selection changes
+        triggerUpdate();
+      },
+      onScrollRequest: _cardId => {
+        // View layer handles actual scrolling
+        triggerUpdate();
+      },
+      onAutoFollowChange: _isFollowing => {
+        triggerUpdate();
+      },
+      onForkChange: _position => {
+        triggerUpdate();
+      },
+      onSearchChange: _state => {
+        triggerUpdate();
+      },
+    });
+  }
+
+  let timelineVM = createTimelineVM();
 
   // Sub-agent VM map: accumulates inner events per sub-agent
   const subAgentVMs = new Map<string, SubAgentCardVM>();
@@ -648,17 +875,52 @@ export function useActivityTimeline(
   // A `link_spans` event applies to this card (the resolver emits spans right
   // after the text they annotate).
   let lastActivityCardId: string | null = null;
+  let lastLiveActivityCardId: string | null = null;
+  // Initial REST events and SSE replay are independent requests. A replayed
+  // source map can therefore arrive before the REST response creates the card
+  // it annotates. Retain the latest unresolved batch until hydration identifies
+  // the corresponding most recent historical activity card.
+  const pendingActivityLinkSpans = createPendingActivityLinkSpansSlot();
+  let observedSessionId: string | undefined;
+
+  function retainPendingActivityLinkSpans(event: LinkSpansEvent): void {
+    pendingActivityLinkSpans.retain(event);
+  }
 
   /**
    * Attach an activity `link_spans` event to the most recent activity-text
    * card, re-rendering it with the resolved links. Returns true if applied.
    */
-  function applyLinkSpansEvent(event: LinkSpansEvent): boolean {
-    if (event.source !== SPAN_ACTIVITY || lastActivityCardId === null) return false;
-    const card = timelineVM.getCard(lastActivityCardId);
-    if (!card) return false;
+  function applyLinkSpansEvent(
+    event: LinkSpansEvent,
+    targetCardId: string | null = lastActivityCardId,
+  ): boolean {
+    if (event.source !== SPAN_ACTIVITY) return false;
+    if (targetCardId === null) {
+      retainPendingActivityLinkSpans(event);
+      return false;
+    }
+    const card = timelineVM.getCard(targetCardId);
+    if (!card) {
+      // The VM and pointer should move together, but retain the source map if a
+      // card was reset independently so the next hydration can still apply it.
+      if (targetCardId === lastActivityCardId) lastActivityCardId = null;
+      retainPendingActivityLinkSpans(event);
+      return false;
+    }
     timelineVM.updateCard(applyActivitySpansToCard(card, event));
     return true;
+  }
+
+  /** Apply an early SSE source map using the producer's timestamp boundary. */
+  function replayPendingActivityLinkSpans(events: readonly SessionEvent[]): boolean {
+    const pendingEvent = pendingActivityLinkSpans.event;
+    if (pendingEvent === null) return false;
+    const targetEvent = activityEventForLinkSpans(events, pendingEvent);
+    if (targetEvent === null) return false;
+    const targetCard = convertSessionEventToCard(targetEvent);
+    if (targetCard === null) return false;
+    return pendingActivityLinkSpans.replay(event => applyLinkSpansEvent(event, targetCard.id));
   }
 
   /**
@@ -673,40 +935,78 @@ export function useActivityTimeline(
     return typeof configured === 'function' ? configured() : (configured ?? []);
   }
 
+  function initialEventsOwnerSessionId(): string | undefined {
+    const configured = options.initialEventsOwnerSessionId;
+    return typeof configured === 'function' ? configured() : configured;
+  }
+
   function eventKey(event: SessionEvent): string {
     return JSON.stringify(event);
   }
 
-  function addCardIfNew(card: ActivityCard): boolean {
+  function addCardIfNew(card: ActivityCard, source: 'hydration' | 'live'): boolean {
+    if (source === 'live' && isActivityTextCard(card)) {
+      // A live event can duplicate a card REST already hydrated. It still
+      // advances the stream's source-map target even when no card is added.
+      lastActivityCardId = card.id;
+      lastLiveActivityCardId = card.id;
+    }
     const key = activityCardDedupKey(card, sessionId());
     if (renderedCardKeys.has(key)) return false;
     renderedCardKeys.add(key);
     timelineVM.addCard(card);
-    if (isActivityTextCard(card)) {
-      lastActivityCardId = card.id;
-    }
     return true;
   }
 
   function hydrateInitialEvents(events: SessionEvent[]) {
-    if (events.length === 0) return;
+    const scopedEvents = initialEventsForSession(
+      events,
+      sessionId(),
+      initialEventsOwnerSessionId(),
+    );
+    if (scopedEvents.length === 0) return;
 
     let changed = false;
-    for (const event of events) {
+    let latestHydratedActivityCardId: string | null = null;
+    const hydratedActivityEvents: SessionEvent[] = [];
+    for (const event of scopedEvents) {
       const key = eventKey(event);
-      if (hydratedInitialEventKeys.has(key)) continue;
-      hydratedInitialEventKeys.add(key);
+      const alreadyHydrated = hydratedInitialEventKeys.has(key);
+      if (!alreadyHydrated) hydratedInitialEventKeys.add(key);
 
       if (isLinkSpansEvent(event)) {
-        if (applyLinkSpansEvent(event)) changed = true;
+        if (event.source !== SPAN_ACTIVITY) continue;
+        if (!alreadyHydrated) {
+          if (latestHydratedActivityCardId === null) {
+            retainPendingActivityLinkSpans(event);
+          } else if (applyLinkSpansEvent(event, latestHydratedActivityCardId)) {
+            pendingActivityLinkSpans.clear();
+            changed = true;
+          }
+        }
         continue;
       }
 
       const card = convertSessionEventToCard(event);
-      if (card && addCardIfNew(card)) {
+      if (card && isActivityTextCard(card)) {
+        // Record the REST batch's card even when a prior pass already added it;
+        // a later accessor update may append only its source-map event.
+        latestHydratedActivityCardId = card.id;
+        hydratedActivityEvents.push(event);
+      }
+      if (!alreadyHydrated && card && addCardIfNew(card, 'hydration')) {
         changed = true;
       }
     }
+
+    // The live SSE subscription is established independently of the session
+    // details request. Correlate against producer timestamps only after the
+    // complete REST batch is available, independent of which transport won.
+    if (replayPendingActivityLinkSpans(hydratedActivityEvents)) changed = true;
+    lastActivityCardId =
+      lastLiveActivityCardId !== null && timelineVM.getCard(lastLiveActivityCardId)
+        ? lastLiveActivityCardId
+        : latestHydratedActivityCardId;
 
     setHasInitialEventData(true);
     setIsLoading(false);
@@ -726,7 +1026,11 @@ export function useActivityTimeline(
   /**
    * Handle an SSE event by converting it and adding to the timeline.
    */
-  function handleSSEEvent(event: SessionEvent) {
+  function handleSSEEvent(sourceSessionId: string, event: SessionEvent) {
+    // Unsubscribing cannot recall a callback already queued by EventSource.
+    // Never let an event from the previous session mutate the current VM.
+    if (sourceSessionId !== sessionId()) return;
+
     // Update connection state to connected on first event
     if (connectionState() !== 'connected') {
       updateConnectionState('connected');
@@ -787,7 +1091,7 @@ export function useActivityTimeline(
 
     // Convert event to activity card
     const card = convertSessionEventToCard(event);
-    if (card && addCardIfNew(card)) {
+    if (card && addCardIfNew(card, 'live')) {
       triggerUpdate();
     }
 
@@ -847,12 +1151,14 @@ export function useActivityTimeline(
         return;
       }
 
-      unsubscribe = subscribeToSessionEvents(sid, handleSSEEvent);
+      unsubscribe = subscribeToSessionEvents(sid, event => handleSSEEvent(sid, event), {
+        replayRecentEvents: true,
+      });
 
       // Mark as connected after a brief delay if no events have arrived
       // (the connection is open but may not have events yet)
       setTimeout(() => {
-        if (connectionState() === 'connecting') {
+        if (sid === sessionId() && connectionState() === 'connecting') {
           updateConnectionState('connected');
           setIsLoading(false);
         }
@@ -888,13 +1194,33 @@ export function useActivityTimeline(
     updateConnectionState('disconnected');
   }
 
+  function resetForSession(sid: string | undefined) {
+    if (sid === observedSessionId) return;
+
+    cleanup();
+    observedSessionId = sid;
+    timelineVM = createTimelineVM();
+    hydratedInitialEventKeys.clear();
+    renderedCardKeys.clear();
+    subAgentVMs.clear();
+    pendingActivityLinkSpans.clear();
+    lastActivityCardId = null;
+    lastLiveActivityCardId = null;
+    setHasInitialEventData(false);
+    setError(null);
+    setIsLoading(sid !== undefined);
+    triggerUpdate();
+  }
+
   createEffect(() => {
+    resetForSession(sessionId());
     hydrateInitialEvents(initialEvents());
   });
 
   // Effect to manage subscription based on sessionId changes
   createEffect(() => {
     const sid = sessionId();
+    resetForSession(sid);
 
     if (sid && autoSubscribe) {
       subscribe(sid);
@@ -904,7 +1230,13 @@ export function useActivityTimeline(
   });
 
   // Cleanup on unmount
-  onCleanup(cleanup);
+  onCleanup(() => {
+    cleanup();
+    pendingActivityLinkSpans.clear();
+    lastActivityCardId = null;
+    lastLiveActivityCardId = null;
+    observedSessionId = undefined;
+  });
 
   // Return a memo that always returns the same VM instance
   // but triggers updates when the trigger signal changes

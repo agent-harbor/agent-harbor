@@ -14,9 +14,12 @@ import {
 } from '@agent-harbor/webui-shared/components/task-details/ActivityTimeline';
 
 import {
+  activityEventForLinkSpans,
   activityCardDedupKey,
   applyActivitySpansToCard,
   convertSessionEventToCard,
+  createPendingActivityLinkSpansSlot,
+  initialEventsForSession,
   isActivityTextCard,
   type SSEConnectionState,
 } from '../../hooks/useActivityTimeline';
@@ -47,6 +50,11 @@ function initialEventsFrom(props: ActivityTimelineProps): SessionEvent[] {
   return typeof configured === 'function' ? configured() : (configured ?? []);
 }
 
+function initialEventsOwnerSessionIdFrom(props: ActivityTimelineProps): string | undefined {
+  const configured = props.initialEventsOwnerSessionId;
+  return typeof configured === 'function' ? configured() : configured;
+}
+
 function eventKey(event: SessionEvent): string {
   return JSON.stringify(event);
 }
@@ -65,28 +73,30 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
   let unsubscribe: (() => void) | null = null;
   let connectedTimer: ReturnType<typeof setTimeout> | null = null;
   let subscribedSessionId: string | null = null;
-  let observedSessionId: string | null = null;
+  let observedSessionId: string | undefined;
   const renderedCardKeys = new Set<string>();
   // Most recent activity-text card id; a `link_spans` event applies to it.
   let lastActivityCardId: string | null = null;
-  // REST hydration and SSE history replay are independent. A replayed source
-  // map can therefore arrive just before its recent-events activity card.
-  // Preserve those spans until the delayed card is available instead of
-  // dropping a valid click-to-open mapping.
-  const pendingActivityLinkSpans: LinkSpansEvent[] = [];
+  let lastLiveActivityCardId: string | null = null;
+  // The session event stream and initial REST activity load independently. On
+  // a fast replay, a source map can arrive before the card it annotates.
+  const pendingActivityLinkSpans = createPendingActivityLinkSpansSlot();
 
   const triggerUpdate = () => setUpdateTrigger(value => value + 1);
 
-  const timelineVM = new ActivityTimelineVM({
-    onCardSelect: triggerUpdate,
-    onScrollRequest: triggerUpdate,
-    onAutoFollowChange: isFollowing => {
-      setIsAutoFollowPaused(!isFollowing);
-      triggerUpdate();
-    },
-    onForkChange: triggerUpdate,
-    onSearchChange: triggerUpdate,
-  });
+  const createTimelineVM = () =>
+    new ActivityTimelineVM({
+      onCardSelect: triggerUpdate,
+      onScrollRequest: triggerUpdate,
+      onAutoFollowChange: isFollowing => {
+        setIsAutoFollowPaused(!isFollowing);
+        triggerUpdate();
+      },
+      onForkChange: triggerUpdate,
+      onSearchChange: triggerUpdate,
+    });
+
+  let timelineVM = createTimelineVM();
 
   const timeline = createMemo(() => {
     updateTrigger();
@@ -99,37 +109,58 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
     },
   });
 
-  const applyLinkSpansToCard = (cardId: string, event: LinkSpansEvent): boolean => {
-    const card = timelineVM.getCard(cardId);
-    if (!card) return false;
-    timelineVM.updateCard(applyActivitySpansToCard(card, event));
-    return true;
+  const retainPendingActivityLinkSpans = (event: LinkSpansEvent) => {
+    pendingActivityLinkSpans.retain(event);
   };
 
-  const addCardIfNew = (card: ReturnType<typeof convertSessionEventToCard>): boolean => {
+  const addCardIfNew = (
+    card: ReturnType<typeof convertSessionEventToCard>,
+    source: 'hydration' | 'live',
+  ): boolean => {
     if (!card) return false;
+    if (source === 'live' && isActivityTextCard(card)) {
+      // REST can win the card race while the stream still supplies its source
+      // map. Preserve the live ordering even when this card is deduplicated.
+      lastActivityCardId = card.id;
+      lastLiveActivityCardId = card.id;
+    }
     const key = activityCardDedupKey(card, props.sessionId);
     if (renderedCardKeys.has(key)) return false;
     renderedCardKeys.add(key);
     timelineVM.addCard(card);
-    if (isActivityTextCard(card)) {
-      lastActivityCardId = card.id;
-      for (const event of pendingActivityLinkSpans.splice(0)) {
-        applyLinkSpansToCard(card.id, event);
-      }
-    }
     return true;
   };
 
   // Attach a click-to-open source-map batch to the most recent activity-text
-  // card so its detected file paths render as links.
-  const applyLinkSpansEvent = (event: LinkSpansEvent): boolean => {
+  // card so its detected file paths render as links. If REST hydration has not
+  // created that card yet, retain the early SSE batch instead of dropping it.
+  const applyLinkSpansEvent = (
+    event: LinkSpansEvent,
+    targetCardId: string | null = lastActivityCardId,
+  ): boolean => {
     if (event.source !== SPAN_ACTIVITY) return false;
-    if (lastActivityCardId === null || !applyLinkSpansToCard(lastActivityCardId, event)) {
-      pendingActivityLinkSpans.push(event);
+    if (targetCardId === null) {
+      retainPendingActivityLinkSpans(event);
       return false;
     }
+    const card = timelineVM.getCard(targetCardId);
+    if (!card) {
+      if (targetCardId === lastActivityCardId) lastActivityCardId = null;
+      retainPendingActivityLinkSpans(event);
+      return false;
+    }
+    timelineVM.updateCard(applyActivitySpansToCard(card, event));
     return true;
+  };
+
+  const replayPendingActivityLinkSpans = (events: readonly SessionEvent[]): boolean => {
+    const pendingEvent = pendingActivityLinkSpans.event;
+    if (pendingEvent === null) return false;
+    const targetEvent = activityEventForLinkSpans(events, pendingEvent);
+    if (targetEvent === null) return false;
+    const targetCard = convertSessionEventToCard(targetEvent);
+    if (targetCard === null) return false;
+    return pendingActivityLinkSpans.replay(event => applyLinkSpansEvent(event, targetCard.id));
   };
 
   const cleanupSubscription = () => {
@@ -162,24 +193,51 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
   };
 
   const hydrateInitialEvents = (events: SessionEvent[]) => {
-    if (events.length === 0) return;
+    const scopedEvents = initialEventsForSession(
+      events,
+      props.sessionId,
+      initialEventsOwnerSessionIdFrom(props),
+    );
+    if (scopedEvents.length === 0) return;
 
     let changed = false;
-    for (const event of events) {
+    let latestHydratedActivityCardId: string | null = null;
+    const hydratedActivityEvents: SessionEvent[] = [];
+    for (const event of scopedEvents) {
       const key = eventKey(event);
-      if (hydratedInitialEventKeys.has(key)) continue;
-      hydratedInitialEventKeys.add(key);
+      const alreadyHydrated = hydratedInitialEventKeys.has(key);
+      if (!alreadyHydrated) hydratedInitialEventKeys.add(key);
 
       if (isLinkSpansEvent(event)) {
-        if (applyLinkSpansEvent(event)) changed = true;
+        if (event.source !== SPAN_ACTIVITY) continue;
+        if (!alreadyHydrated) {
+          if (latestHydratedActivityCardId === null) {
+            retainPendingActivityLinkSpans(event);
+          } else if (applyLinkSpansEvent(event, latestHydratedActivityCardId)) {
+            pendingActivityLinkSpans.clear();
+            changed = true;
+          }
+        }
         continue;
       }
 
       const card = convertSessionEventToCard(event);
-      if (addCardIfNew(card)) {
+      if (card && isActivityTextCard(card)) {
+        latestHydratedActivityCardId = card.id;
+        hydratedActivityEvents.push(event);
+      }
+      if (!alreadyHydrated && addCardIfNew(card, 'hydration')) {
         changed = true;
       }
     }
+
+    // Correlate only after the complete REST batch is available so transport
+    // arrival order cannot move a source map across its timestamp boundary.
+    if (replayPendingActivityLinkSpans(hydratedActivityEvents)) changed = true;
+    lastActivityCardId =
+      lastLiveActivityCardId !== null && timelineVM.getCard(lastLiveActivityCardId)
+        ? lastLiveActivityCardId
+        : latestHydratedActivityCardId;
 
     setIsLoading(false);
     if (changed) {
@@ -213,7 +271,7 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
     }
 
     const card = convertSessionEventToCard(event);
-    if (addCardIfNew(card)) {
+    if (addCardIfNew(card, 'live')) {
       triggerUpdate();
     }
   };
@@ -231,7 +289,9 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
 
     const subscriber = props.subscribeToSessionEvents ?? subscribeToSession;
     try {
-      const nextUnsubscribe = subscriber(sessionId, event => handleSessionEvent(sessionId, event));
+      const nextUnsubscribe = subscriber(sessionId, event => handleSessionEvent(sessionId, event), {
+        replayRecentEvents: true,
+      });
       // A host-provided subscriber may synchronously deliver its current
       // terminal status before returning the close handle. In that case
       // enterTerminalState() has already invalidated this subscription, so
@@ -257,7 +317,7 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
     }
   };
 
-  const resetForSession = (sessionId: string) => {
+  const resetForSession = (sessionId: string | undefined) => {
     if (sessionId === observedSessionId) return;
 
     cleanupSubscription();
@@ -265,14 +325,18 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
     setStreamTerminalStatus(null);
     hydratedInitialEventKeys.clear();
     renderedCardKeys.clear();
-    pendingActivityLinkSpans.splice(0);
-    timelineVM.clearCards();
+    pendingActivityLinkSpans.clear();
+    lastActivityCardId = null;
+    lastLiveActivityCardId = null;
+    timelineVM = createTimelineVM();
+    setIsAutoFollowPaused(false);
     heroVM.clearCard();
     setHeroCardId(null);
     setHeroElapsedMs(0);
     setHeroIsRunning(false);
     setError(null);
     setIsLoading(true);
+    triggerUpdate();
   };
 
   createRenderEffect(() => {
@@ -294,7 +358,12 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
     }
   });
 
-  onCleanup(cleanupSubscription);
+  onCleanup(() => {
+    cleanupSubscription();
+    pendingActivityLinkSpans.clear();
+    lastActivityCardId = null;
+    lastLiveActivityCardId = null;
+  });
 
   const heroInterval = setInterval(() => {
     if (heroVM.state === 'active') {

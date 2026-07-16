@@ -68,7 +68,11 @@ describe('SharedSessionView — read-only shared viewer', () => {
     await waitFor(() => {
       expect(document.body.textContent).toContain('Shared session activity streamed read-only');
     });
-    expect(subscribeToSessionEvents).toHaveBeenCalledWith('shared-session-1', expect.any(Function));
+    expect(subscribeToSessionEvents).toHaveBeenCalledWith(
+      'shared-session-1',
+      expect.any(Function),
+      { replayRecentEvents: true },
+    );
 
     // The "viewing a shared session" banner is present, naming owner + scope.
     const banner = document.querySelector('[data-testid="shared-session-banner"]');

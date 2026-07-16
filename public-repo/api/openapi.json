@@ -9326,10 +9326,8 @@
             "description": "The spans (source map entries)."
           },
           "timestamp": {
-            "type": "integer",
-            "format": "int64",
-            "description": "Unix timestamp (ns).",
-            "minimum": 0
+            "type": "string",
+            "description": "Unix timestamp (ns), serialized as decimal text to preserve all 64 bits\nacross JSON/JavaScript boundaries."
           }
         }
       },

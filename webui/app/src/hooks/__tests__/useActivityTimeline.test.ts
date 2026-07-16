@@ -21,7 +21,11 @@
  * - test_activity_card_renders_from_sse: Verifies activity cards appear when SSE events arrive
  */
 
-import { createRoot, createSignal } from 'solid-js';
+import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
+
+import { batch, createRoot, createSignal } from 'solid-js';
 import { describe, it, expect } from 'vitest';
 import type {
   SessionEvent,
@@ -37,6 +41,7 @@ import type {
   LogEvent,
   DelegationEvent,
   OrchestrationEvent,
+  LinkSpansEvent,
 } from '~/lib/api';
 import {
   useActivityTimeline,
@@ -44,7 +49,21 @@ import {
   convertSessionEventToCard,
   convertEventsToCards,
   createTimelineFromEvents,
+  sessionEventTimestampOrderKey,
 } from '../useActivityTimeline';
+
+function writeTestLog(name: string, body: string): string {
+  const logDir = resolve(process.cwd(), '../../target/test-logs/webui');
+  mkdirSync(logDir, { recursive: true });
+  const path = resolve(logDir, `${name}-${Date.now()}-${randomUUID()}.log`);
+  writeFileSync(path, body);
+  return path;
+}
+
+function appendTestLog(path: string, lines: string[]): void {
+  appendFileSync(path, `\n${lines.join('\n')}\n`);
+}
+
 // =============================================================================
 // Type Definitions for Card Content
 // =============================================================================
@@ -115,6 +134,31 @@ function createThinkingEvent(thought: string, sessionId = 'test-session'): Think
     sessionId,
     thought,
     ts: new Date().toISOString(),
+  };
+}
+
+function createActivityLinkSpansEvent(path: string, timestamp: number | string): LinkSpansEvent {
+  return {
+    type: 'link_spans',
+    source: 0,
+    spans: [
+      {
+        kind: 0,
+        start: 7,
+        end: 7 + path.length,
+        line: null,
+        anchor_byte: 0,
+        targets: [
+          {
+            path,
+            exists: true,
+            is_dir: false,
+            modified_in_session: false,
+          },
+        ],
+      },
+    ],
+    timestamp,
   };
 }
 
@@ -995,6 +1039,29 @@ describe('useActivityTimeline - Edge Cases', () => {
     expect(card!.timestamp.getMilliseconds()).toBe(123);
   });
 
+  it('test_timestamp_order_keys_normalize_protocol_units_without_losing_numeric_strings', () => {
+    const logPath = writeTestLog(
+      'use-activity-timeline-timestamp-unit-normalization',
+      [
+        'inputs=equivalent epoch seconds, milliseconds, microseconds, and nanoseconds',
+        'representation=high-resolution numeric strings',
+        'expected=all normalize to the same bigint nanosecond key',
+      ].join('\n'),
+    );
+    const expected = 1_784_203_800_123_456_789n;
+    const keys = [
+      sessionEventTimestampOrderKey({ timestamp: '1784203800.123456789' }),
+      sessionEventTimestampOrderKey({ timestamp: '1784203800123.456789' }),
+      sessionEventTimestampOrderKey({ timestamp: '1784203800123456.789' }),
+      sessionEventTimestampOrderKey({ timestamp: '1784203800123456789' }),
+    ];
+    appendTestLog(
+      logPath,
+      keys.map((key, index) => `key_${index}=${String(key)}`),
+    );
+    expect(keys, `log: ${logPath}`).toEqual([expected, expected, expected, expected]);
+  });
+
   it('test_turn_complete_with_zero_tokens', () => {
     const event = createTurnCompleteEvent('error', 0, 0);
     const card = convertSessionEventToCard(event);
@@ -1113,6 +1180,7 @@ describe('useActivityTimeline - Integration Scenarios', () => {
         const result = useActivityTimeline(() => 'test-session', {
           autoSubscribe: false,
           initialEvents: events,
+          initialEventsOwnerSessionId: 'test-session',
         });
 
         expect(result.timeline().cardCount).toBe(0);
@@ -1127,6 +1195,972 @@ describe('useActivityTimeline - Integration Scenarios', () => {
             expect(result.isLoading()).toBe(false);
             dispose();
             resolve();
+          } catch (error) {
+            dispose();
+            reject(error);
+          }
+        });
+      });
+    });
+  });
+
+  it('test_early_sse_link_spans_apply_after_initial_activity_hydrates', async () => {
+    const logPath = writeTestLog(
+      'use-activity-timeline-early-link-spans-replay',
+      [
+        'sse_event=link_spans delivered before REST activity',
+        'intervening_live_event=unrelated thinking card',
+        'late_rest_event=thinking card containing src/foo.rs',
+        'expected=source map bypasses the live card and applies to the hydrated card',
+      ].join('\n'),
+    );
+    const historicalActivity = {
+      type: 'thinking',
+      sessionId: 'test-session',
+      thought: 'Edited src/foo.rs during this pass.',
+      ts: '2026-07-16T10:00:00.000Z',
+    } satisfies ThinkingEvent;
+
+    await new Promise<void>((resolve, reject) => {
+      createRoot(dispose => {
+        const [events, setEvents] = createSignal<SessionEvent[]>([]);
+        let emit: ((event: SessionEvent) => void) | undefined;
+        let subscriberOptions: unknown;
+        const result = useActivityTimeline(() => 'test-session', {
+          initialEvents: events,
+          subscribeToSessionEvents: (_sessionId, handler, options) => {
+            emit = handler;
+            subscriberOptions = options;
+            return () => undefined;
+          },
+        });
+
+        queueMicrotask(() => {
+          try {
+            expect(emit, `log: ${logPath}`).toBeDefined();
+            expect(subscriberOptions, `log: ${logPath}`).toEqual({ replayRecentEvents: true });
+            emit?.({
+              type: 'link_spans',
+              source: 0,
+              spans: [
+                {
+                  kind: 0,
+                  start: 7,
+                  end: 17,
+                  line: null,
+                  anchor_byte: 0,
+                  targets: [
+                    {
+                      path: 'src/foo.rs',
+                      exists: true,
+                      is_dir: false,
+                      modified_in_session: false,
+                    },
+                  ],
+                },
+              ],
+              timestamp: Date.parse(historicalActivity.ts) + 1,
+            } satisfies LinkSpansEvent);
+
+            // This reproduces the real E2E ordering: SSE replay wins the race,
+            // unrelated live activity can continue, then the session details
+            // response supplies the historical thought the replay annotated.
+            emit?.(createThinkingEvent('Unrelated live work continued.'));
+            expect(result.timeline().cardCount, `log: ${logPath}`).toBe(1);
+            expect(
+              (
+                result.timeline().getCardAt(0)?.content as ThoughtContent & {
+                  linkSpans?: unknown;
+                }
+              ).linkSpans,
+              `log: ${logPath}`,
+            ).toBeUndefined();
+            setEvents([historicalActivity]);
+
+            queueMicrotask(() => {
+              try {
+                const liveContent = result.timeline().getCardAt(0)?.content as
+                  | (ThoughtContent & { linkSpans?: unknown })
+                  | undefined;
+                const hydratedContent = result.timeline().getCardAt(1)?.content as
+                  | (ThoughtContent & {
+                      linkSpans?: Array<{
+                        start: number;
+                        end: number;
+                        targets: Array<{ path: string }>;
+                      }>;
+                    })
+                  | undefined;
+                appendTestLog(logPath, [
+                  `hydrated_card_count=${result.timeline().cardCount}`,
+                  `live_link_spans=${JSON.stringify(liveContent?.linkSpans ?? null)}`,
+                  `hydrated_link_spans=${JSON.stringify(hydratedContent?.linkSpans ?? null)}`,
+                ]);
+                expect(liveContent?.linkSpans, `log: ${logPath}`).toBeUndefined();
+                expect(hydratedContent?.linkSpans, `log: ${logPath}`).toEqual([
+                  expect.objectContaining({
+                    start: 7,
+                    end: 17,
+                    targets: [expect.objectContaining({ path: 'src/foo.rs' })],
+                  }),
+                ]);
+                dispose();
+                resolve();
+              } catch (error) {
+                dispose();
+                reject(error);
+              }
+            });
+          } catch (error) {
+            dispose();
+            reject(error);
+          }
+        });
+      });
+    });
+  });
+
+  it('test_pending_historical_spans_do_not_overwrite_a_later_live_card', async () => {
+    const logPath = writeTestLog(
+      'use-activity-timeline-pending-historical-span-boundary',
+      [
+        'sse_order=pending spans A, live activity B, live spans B',
+        'rest_order=activity A, activity B',
+        'expected=A receives pending spans A while B retains live spans B',
+      ].join('\n'),
+    );
+    const historicalA = {
+      type: 'thinking',
+      sessionId: 'test-session',
+      thought: 'Edited src/a.rs during this pass.',
+      ts: '2026-07-16T12:00:00.000Z',
+    } satisfies ThinkingEvent;
+    const liveB = {
+      type: 'thinking',
+      sessionId: 'test-session',
+      thought: 'Edited src/b.rs during this pass.',
+      ts: '2026-07-16T12:00:01.000Z',
+    } satisfies ThinkingEvent;
+    const spansA = createActivityLinkSpansEvent('src/a.rs', 1784203200000);
+    const spansB = createActivityLinkSpansEvent('src/b.rs', 1784203201000);
+
+    await new Promise<void>((resolve, reject) => {
+      createRoot(dispose => {
+        const [events, setEvents] = createSignal<SessionEvent[]>([]);
+        let emit: ((event: SessionEvent) => void) | undefined;
+        const result = useActivityTimeline(() => 'test-session', {
+          initialEvents: events,
+          subscribeToSessionEvents: (_sessionId, handler) => {
+            emit = handler;
+            return () => undefined;
+          },
+        });
+
+        queueMicrotask(() => {
+          try {
+            expect(emit, `log: ${logPath}`).toBeDefined();
+            emit?.(spansA);
+            emit?.(liveB);
+            emit?.(spansB);
+
+            const liveContent = result.timeline().getCardAt(0)?.content as
+              | (ThoughtContent & { linkSpans?: Array<{ targets: Array<{ path: string }> }> })
+              | undefined;
+            expect(result.timeline().cardCount, `log: ${logPath}`).toBe(1);
+            expect(liveContent?.linkSpans?.[0]?.targets[0]?.path, `log: ${logPath}`).toBe(
+              'src/b.rs',
+            );
+
+            setEvents([historicalA, liveB]);
+            queueMicrotask(() => {
+              try {
+                const contents = result
+                  .timeline()
+                  .cards.map(card => card.content as ThoughtContent);
+                const contentA = contents.find(content => content.text === historicalA.thought) as
+                  | (ThoughtContent & {
+                      linkSpans?: Array<{ targets: Array<{ path: string }> }>;
+                    })
+                  | undefined;
+                const contentB = contents.find(content => content.text === liveB.thought) as
+                  | (ThoughtContent & {
+                      linkSpans?: Array<{ targets: Array<{ path: string }> }>;
+                    })
+                  | undefined;
+                appendTestLog(logPath, [
+                  `card_count=${result.timeline().cardCount}`,
+                  `activity_a_spans=${JSON.stringify(contentA?.linkSpans ?? null)}`,
+                  `activity_b_spans=${JSON.stringify(contentB?.linkSpans ?? null)}`,
+                ]);
+
+                expect(result.timeline().cardCount, `log: ${logPath}`).toBe(2);
+                expect(contentA?.linkSpans?.[0]?.targets[0]?.path, `log: ${logPath}`).toBe(
+                  'src/a.rs',
+                );
+                expect(contentB?.linkSpans?.[0]?.targets[0]?.path, `log: ${logPath}`).toBe(
+                  'src/b.rs',
+                );
+                dispose();
+                resolve();
+              } catch (error) {
+                dispose();
+                reject(error);
+              }
+            });
+          } catch (error) {
+            dispose();
+            reject(error);
+          }
+        });
+      });
+    });
+  });
+
+  it('test_pending_spans_preserve_nanosecond_order_within_one_millisecond', async () => {
+    const logPath = writeTestLog(
+      'use-activity-timeline-nanosecond-span-correlation',
+      [
+        'sse_order=pending spans A',
+        'rest_order=activity A, activity B',
+        'raw_order=A < spans A < B within the same epoch millisecond',
+        'later_sse_order=duplicate activity B, spans B',
+        'expected=bigint timestamp boundary assigns A spans before live B reaches SSE',
+      ].join('\n'),
+    );
+    const timestampA = '1784203800000000100';
+    const timestampSpansA = '1784203800000000200';
+    const timestampB = '1784203800000000300';
+    const timestampSpansB = '1784203800000000400';
+    const historicalA = {
+      type: 'thinking',
+      sessionId: 'test-session',
+      thought: 'Edited src/a.rs during this pass.',
+      ts: timestampA,
+    } satisfies ThinkingEvent;
+    const restAheadB = {
+      type: 'thinking',
+      sessionId: 'test-session',
+      thought: 'Edited src/b.rs during this pass.',
+      ts: timestampB,
+    } satisfies ThinkingEvent;
+    const spansA = createActivityLinkSpansEvent('src/a.rs', timestampSpansA);
+    const spansB = createActivityLinkSpansEvent('src/b.rs', timestampSpansB);
+
+    await new Promise<void>((resolve, reject) => {
+      createRoot(dispose => {
+        const [events, setEvents] = createSignal<SessionEvent[]>([]);
+        let emit: ((event: SessionEvent) => void) | undefined;
+        const result = useActivityTimeline(() => 'test-session', {
+          initialEvents: events,
+          subscribeToSessionEvents: (_sessionId, handler) => {
+            emit = handler;
+            return () => undefined;
+          },
+        });
+
+        queueMicrotask(() => {
+          try {
+            expect(emit, `log: ${logPath}`).toBeDefined();
+            emit?.(spansA);
+            setEvents([historicalA, restAheadB]);
+
+            queueMicrotask(() => {
+              try {
+                const hydratedContents = result.timeline().cards.map(
+                  card =>
+                    card.content as ThoughtContent & {
+                      linkSpans?: Array<{ targets: Array<{ path: string }> }>;
+                    },
+                );
+                const hydratedA = hydratedContents.find(
+                  content => content.text === historicalA.thought,
+                );
+                const hydratedB = hydratedContents.find(
+                  content => content.text === restAheadB.thought,
+                );
+                expect(result.timeline().cards[0]?.timestamp.getTime(), `log: ${logPath}`).toBe(
+                  result.timeline().cards[1]?.timestamp.getTime(),
+                );
+                expect(hydratedA?.linkSpans?.[0]?.targets[0]?.path, `log: ${logPath}`).toBe(
+                  'src/a.rs',
+                );
+                expect(hydratedB?.linkSpans, `log: ${logPath}`).toBeUndefined();
+
+                emit?.(restAheadB);
+                emit?.(spansB);
+                const finalContents = result.timeline().cards.map(
+                  card =>
+                    card.content as ThoughtContent & {
+                      linkSpans?: Array<{ targets: Array<{ path: string }> }>;
+                    },
+                );
+                const finalA = finalContents.find(content => content.text === historicalA.thought);
+                const finalB = finalContents.find(content => content.text === restAheadB.thought);
+                appendTestLog(logPath, [
+                  `card_count=${result.timeline().cardCount}`,
+                  `rendered_timestamp_a=${result.timeline().cards[0]?.timestamp.toISOString()}`,
+                  `rendered_timestamp_b=${result.timeline().cards[1]?.timestamp.toISOString()}`,
+                  `activity_a_spans=${JSON.stringify(finalA?.linkSpans ?? null)}`,
+                  `activity_b_spans=${JSON.stringify(finalB?.linkSpans ?? null)}`,
+                ]);
+
+                expect(result.timeline().cardCount, `log: ${logPath}`).toBe(2);
+                expect(finalA?.linkSpans?.[0]?.targets[0]?.path, `log: ${logPath}`).toBe(
+                  'src/a.rs',
+                );
+                expect(finalB?.linkSpans?.[0]?.targets[0]?.path, `log: ${logPath}`).toBe(
+                  'src/b.rs',
+                );
+                dispose();
+                resolve();
+              } catch (error) {
+                dispose();
+                reject(error);
+              }
+            });
+          } catch (error) {
+            dispose();
+            reject(error);
+          }
+        });
+      });
+    });
+  });
+
+  it('test_terminal_hydration_span_does_not_evict_pending_activity_span', async () => {
+    const logPath = writeTestLog(
+      'use-activity-timeline-terminal-span-preserves-activity',
+      [
+        'pending_event=activity link_spans from SSE replay',
+        'hydrated_event=terminal link_spans before REST thought',
+        'expected=terminal source map cannot evict pending activity source map',
+      ].join('\n'),
+    );
+    const activityLinkSpans = {
+      type: 'link_spans',
+      source: 0,
+      spans: [
+        {
+          kind: 0,
+          start: 7,
+          end: 17,
+          line: null,
+          anchor_byte: 0,
+          targets: [
+            {
+              path: 'src/foo.rs',
+              exists: true,
+              is_dir: false,
+              modified_in_session: false,
+            },
+          ],
+        },
+      ],
+      timestamp: Date.parse('2026-07-16T10:10:00.000Z') + 1,
+    } satisfies LinkSpansEvent;
+    const hydratedThought = {
+      type: 'thinking',
+      sessionId: 'test-session',
+      thought: 'Edited src/foo.rs during this pass.',
+      ts: '2026-07-16T10:10:00.000Z',
+    } satisfies ThinkingEvent;
+    const terminalLinkSpans = {
+      type: 'link_spans',
+      source: 1,
+      spans: [
+        {
+          kind: 1,
+          start: 0,
+          end: 10,
+          line: 4,
+          anchor_byte: 128,
+          targets: [
+            {
+              path: 'terminal-only.log',
+              exists: true,
+              is_dir: false,
+              modified_in_session: false,
+            },
+          ],
+        },
+      ],
+      timestamp: 1784199507794,
+    } satisfies LinkSpansEvent;
+
+    await new Promise<void>((resolve, reject) => {
+      createRoot(dispose => {
+        const [events, setEvents] = createSignal<SessionEvent[]>([]);
+        let emit: ((event: SessionEvent) => void) | undefined;
+        const result = useActivityTimeline(() => 'test-session', {
+          initialEvents: events,
+          subscribeToSessionEvents: (_sessionId, handler) => {
+            emit = handler;
+            return () => undefined;
+          },
+        });
+
+        queueMicrotask(() => {
+          try {
+            expect(emit, `log: ${logPath}`).toBeDefined();
+            emit?.(activityLinkSpans);
+            setEvents([terminalLinkSpans, hydratedThought]);
+
+            queueMicrotask(() => {
+              try {
+                const content = result.timeline().getCardAt(0)?.content as
+                  | (ThoughtContent & {
+                      linkSpans?: Array<{ targets: Array<{ path: string }> }>;
+                    })
+                  | undefined;
+                appendTestLog(logPath, [
+                  `card_count=${result.timeline().cardCount}`,
+                  `link_spans=${JSON.stringify(content?.linkSpans ?? null)}`,
+                ]);
+                expect(result.timeline().cardCount, `log: ${logPath}`).toBe(1);
+                expect(content?.linkSpans?.[0]?.targets[0]?.path, `log: ${logPath}`).toBe(
+                  'src/foo.rs',
+                );
+                dispose();
+                resolve();
+              } catch (error) {
+                dispose();
+                reject(error);
+              }
+            });
+          } catch (error) {
+            dispose();
+            reject(error);
+          }
+        });
+      });
+    });
+  });
+
+  it('test_static_initial_activity_accepts_a_late_source_map_without_subscription', async () => {
+    const logPath = writeTestLog(
+      'use-activity-timeline-static-late-link-spans',
+      [
+        'auto_subscribe=false',
+        'initial_event=thinking card containing src/foo.rs',
+        'late_initial_event=matching link_spans batch',
+        'expected=subscription cleanup does not discard the hydrated card association',
+      ].join('\n'),
+    );
+    const thought = createThinkingEvent('Edited src/foo.rs during this pass.', 'static-session');
+    const linkSpans = {
+      type: 'link_spans',
+      source: 0,
+      spans: [
+        {
+          kind: 0,
+          start: 7,
+          end: 17,
+          line: null,
+          anchor_byte: 0,
+          targets: [
+            {
+              path: 'src/foo.rs',
+              exists: true,
+              is_dir: false,
+              modified_in_session: false,
+            },
+          ],
+        },
+      ],
+      timestamp: 1784199507791,
+    } satisfies LinkSpansEvent;
+
+    await new Promise<void>((resolve, reject) => {
+      createRoot(dispose => {
+        const [events, setEvents] = createSignal<SessionEvent[]>([thought]);
+        const result = useActivityTimeline(() => 'static-session', {
+          autoSubscribe: false,
+          initialEvents: events,
+        });
+
+        queueMicrotask(() => {
+          try {
+            setEvents([thought, linkSpans]);
+            queueMicrotask(() => {
+              try {
+                const content = result.timeline().getCardAt(0)?.content as
+                  | (ThoughtContent & { linkSpans?: Array<{ targets: Array<{ path: string }> }> })
+                  | undefined;
+                appendTestLog(logPath, [
+                  `card_count=${result.timeline().cardCount}`,
+                  `link_spans=${JSON.stringify(content?.linkSpans ?? null)}`,
+                ]);
+                expect(content?.linkSpans?.[0]?.targets[0]?.path, `log: ${logPath}`).toBe(
+                  'src/foo.rs',
+                );
+                dispose();
+                resolve();
+              } catch (error) {
+                dispose();
+                reject(error);
+              }
+            });
+          } catch (error) {
+            dispose();
+            reject(error);
+          }
+        });
+      });
+    });
+  });
+
+  it('test_stale_session_callback_cannot_annotate_the_next_session', async () => {
+    const logPath = writeTestLog(
+      'use-activity-timeline-stale-session-link-spans',
+      [
+        'session_transition=session-a -> session-b',
+        'stale_event=session-a link_spans callback after unsubscribe',
+        'late_rest_event=session-b thinking card',
+        'expected=stale source map is ignored at the session boundary',
+      ].join('\n'),
+    );
+    const staleLinkSpans = {
+      type: 'link_spans',
+      source: 0,
+      spans: [
+        {
+          kind: 0,
+          start: 7,
+          end: 17,
+          line: null,
+          anchor_byte: 0,
+          targets: [
+            {
+              path: 'src/foo.rs',
+              exists: true,
+              is_dir: false,
+              modified_in_session: false,
+            },
+          ],
+        },
+      ],
+      timestamp: 1784199507792,
+    } satisfies LinkSpansEvent;
+
+    await new Promise<void>((resolve, reject) => {
+      createRoot(dispose => {
+        const [sessionId, setSessionId] = createSignal('session-a');
+        const [events, setEvents] = createSignal<SessionEvent[]>([]);
+        const handlers = new Map<string, (event: SessionEvent) => void>();
+        const result = useActivityTimeline(sessionId, {
+          initialEvents: events,
+          subscribeToSessionEvents: (id, handler) => {
+            handlers.set(id, handler);
+            return () => undefined;
+          },
+        });
+
+        queueMicrotask(() => {
+          try {
+            const staleHandler = handlers.get('session-a');
+            expect(staleHandler, `log: ${logPath}`).toBeDefined();
+            setSessionId('session-b');
+            queueMicrotask(() => {
+              try {
+                expect(handlers.get('session-b'), `log: ${logPath}`).toBeDefined();
+                staleHandler?.(staleLinkSpans);
+                setEvents([
+                  createThinkingEvent('Edited src/foo.rs in the next session.', 'session-b'),
+                ]);
+                queueMicrotask(() => {
+                  try {
+                    const content = result.timeline().getCardAt(0)?.content as
+                      | (ThoughtContent & { linkSpans?: unknown })
+                      | undefined;
+                    appendTestLog(logPath, [
+                      `card_count=${result.timeline().cardCount}`,
+                      `link_spans=${JSON.stringify(content?.linkSpans ?? null)}`,
+                    ]);
+                    expect(content?.linkSpans, `log: ${logPath}`).toBeUndefined();
+                    dispose();
+                    resolve();
+                  } catch (error) {
+                    dispose();
+                    reject(error);
+                  }
+                });
+              } catch (error) {
+                dispose();
+                reject(error);
+              }
+            });
+          } catch (error) {
+            dispose();
+            reject(error);
+          }
+        });
+      });
+    });
+  });
+
+  it('test_session_change_rejects_old_hydration_until_new_events_arrive', async () => {
+    const logPath = writeTestLog(
+      'use-activity-timeline-unbatched-session-hydration',
+      [
+        'update_order=session-a events, sessionId -> session-b, session-b events',
+        'expected=old session events never hydrate into the replacement VM',
+      ].join('\n'),
+    );
+    const sessionAEvent = {
+      type: 'thinking',
+      sessionId: 'session-a',
+      thought: 'Edited src/session-a.rs before the focus boundary.',
+      ts: '2026-07-16T12:20:00.000Z',
+    } satisfies ThinkingEvent;
+    const sessionBEvent = {
+      type: 'thinking',
+      sessionId: 'session-b',
+      thought: 'Session B hydration arrived later',
+      ts: '2026-07-16T12:20:01.000Z',
+    } satisfies ThinkingEvent;
+    const sessionASpans = createActivityLinkSpansEvent(
+      'src/session-a.rs',
+      Date.parse(sessionAEvent.ts) + 1,
+    );
+
+    await new Promise<void>((resolve, reject) => {
+      createRoot(dispose => {
+        const [sessionId, setSessionId] = createSignal('session-a');
+        const [events, setEvents] = createSignal<SessionEvent[]>([sessionAEvent, sessionASpans]);
+        const result = useActivityTimeline(sessionId, {
+          autoSubscribe: false,
+          initialEvents: events,
+        });
+
+        queueMicrotask(() => {
+          try {
+            const sessionAVM = result.timeline();
+            expect(sessionAVM.cardCount, `log: ${logPath}`).toBe(1);
+            expect(
+              (sessionAVM.getCardAt(0)?.content as ThoughtContent).text,
+              `log: ${logPath}`,
+            ).toBe(sessionAEvent.thought);
+            expect(
+              (
+                sessionAVM.getCardAt(0)?.content as ThoughtContent & {
+                  linkSpans?: Array<{ targets: Array<{ path: string }> }>;
+                }
+              ).linkSpans?.[0]?.targets[0]?.path,
+              `log: ${logPath}`,
+            ).toBe('src/session-a.rs');
+
+            setSessionId('session-b');
+            queueMicrotask(() => {
+              try {
+                const waitingSessionBVM = result.timeline();
+                expect(waitingSessionBVM, `log: ${logPath}`).not.toBe(sessionAVM);
+                expect(waitingSessionBVM.cardCount, `log: ${logPath}`).toBe(0);
+                expect(result.isLoading(), `log: ${logPath}`).toBe(true);
+                const waitingCardCount = waitingSessionBVM.cardCount;
+
+                setEvents([sessionBEvent]);
+                queueMicrotask(() => {
+                  try {
+                    const sessionBVM = result.timeline();
+                    const thoughtTexts = sessionBVM.cards.map(
+                      card => (card.content as ThoughtContent).text,
+                    );
+                    appendTestLog(logPath, [
+                      `vm_replaced=${String(sessionBVM !== sessionAVM)}`,
+                      `waiting_card_count=${waitingCardCount}`,
+                      `session_b_thoughts=${JSON.stringify(thoughtTexts)}`,
+                    ]);
+
+                    expect(sessionBVM.cardCount, `log: ${logPath}`).toBe(1);
+                    expect(thoughtTexts, `log: ${logPath}`).toEqual([sessionBEvent.thought]);
+                    expect(thoughtTexts, `log: ${logPath}`).not.toContain(sessionAEvent.thought);
+                    expect(
+                      (
+                        sessionBVM.getCardAt(0)?.content as ThoughtContent & {
+                          linkSpans?: unknown;
+                        }
+                      ).linkSpans,
+                      `log: ${logPath}`,
+                    ).toBeUndefined();
+                    expect(result.isLoading(), `log: ${logPath}`).toBe(false);
+                    dispose();
+                    resolve();
+                  } catch (error) {
+                    dispose();
+                    reject(error);
+                  }
+                });
+              } catch (error) {
+                dispose();
+                reject(error);
+              }
+            });
+          } catch (error) {
+            dispose();
+            reject(error);
+          }
+        });
+      });
+    });
+  });
+
+  it('test_session_deselection_rejects_the_previous_hydration_batch', async () => {
+    const logPath = writeTestLog(
+      'use-activity-timeline-session-deselection-ownership',
+      [
+        'transition=session-a -> undefined',
+        'resource_state=session-a events and owner remain published',
+        'expected=deselected replacement VM stays empty',
+      ].join('\n'),
+    );
+    const sessionAEvent = createThinkingEvent(
+      'Session A must disappear on deselection',
+      'session-a',
+    );
+
+    await new Promise<void>((resolve, reject) => {
+      createRoot(dispose => {
+        const [sessionId, setSessionId] = createSignal<string | undefined>('session-a');
+        const result = useActivityTimeline(sessionId, {
+          autoSubscribe: false,
+          initialEvents: [sessionAEvent],
+          initialEventsOwnerSessionId: 'session-a',
+        });
+
+        queueMicrotask(() => {
+          try {
+            const sessionAVM = result.timeline();
+            expect(sessionAVM.cardCount, `log: ${logPath}`).toBe(1);
+            setSessionId(undefined);
+
+            queueMicrotask(() => {
+              try {
+                const deselectedVM = result.timeline();
+                appendTestLog(logPath, [
+                  `vm_replaced=${String(deselectedVM !== sessionAVM)}`,
+                  `card_count=${deselectedVM.cardCount}`,
+                  `loading=${String(result.isLoading())}`,
+                ]);
+                expect(deselectedVM, `log: ${logPath}`).not.toBe(sessionAVM);
+                expect(deselectedVM.cardCount, `log: ${logPath}`).toBe(0);
+                expect(result.isLoading(), `log: ${logPath}`).toBe(false);
+                dispose();
+                resolve();
+              } catch (error) {
+                dispose();
+                reject(error);
+              }
+            });
+          } catch (error) {
+            dispose();
+            reject(error);
+          }
+        });
+      });
+    });
+  });
+
+  it('test_owner_provenance_rejects_an_all_unowned_stale_batch', async () => {
+    const logPath = writeTestLog(
+      'use-activity-timeline-all-unowned-batch-ownership',
+      [
+        'transition=session-a -> session-b',
+        'stale_batch=thinking event without any session identifier, owner=session-a',
+        'expected=session-b stays empty until a batch explicitly owned by session-b arrives',
+      ].join('\n'),
+    );
+    const unownedSessionAEvent = {
+      type: 'thinking',
+      thought: 'Unowned stale Session A marker',
+      ts: '2026-07-16T12:30:00.000Z',
+    } as SessionEvent;
+    const unownedSessionBEvent = {
+      type: 'thinking',
+      thought: 'Authoritatively owned Session B marker',
+      ts: '2026-07-16T12:30:01.000Z',
+    } as SessionEvent;
+
+    await new Promise<void>((resolve, reject) => {
+      createRoot(dispose => {
+        const [sessionId, setSessionId] = createSignal<string | undefined>('session-a');
+        const [events, setEvents] = createSignal<SessionEvent[]>([unownedSessionAEvent]);
+        const [ownerSessionId, setOwnerSessionId] = createSignal<string | undefined>('session-a');
+        const result = useActivityTimeline(sessionId, {
+          autoSubscribe: false,
+          initialEvents: events,
+          initialEventsOwnerSessionId: ownerSessionId,
+        });
+
+        queueMicrotask(() => {
+          try {
+            expect(result.timeline().cardCount, `log: ${logPath}`).toBe(1);
+            setSessionId('session-b');
+
+            queueMicrotask(() => {
+              try {
+                expect(result.timeline().cardCount, `log: ${logPath}`).toBe(0);
+                expect(result.isLoading(), `log: ${logPath}`).toBe(true);
+
+                // Re-publishing an identifier-free stale value must not bypass
+                // the owner mismatch merely because its event key changed.
+                setEvents([{ ...unownedSessionAEvent, thought: 'Republished stale A marker' }]);
+                queueMicrotask(() => {
+                  try {
+                    expect(result.timeline().cardCount, `log: ${logPath}`).toBe(0);
+
+                    batch(() => {
+                      setEvents([unownedSessionBEvent]);
+                      setOwnerSessionId('session-b');
+                    });
+                    queueMicrotask(() => {
+                      try {
+                        const texts = result
+                          .timeline()
+                          .cards.map(card => (card.content as ThoughtContent).text);
+                        appendTestLog(logPath, [
+                          `card_count=${result.timeline().cardCount}`,
+                          `thoughts=${JSON.stringify(texts)}`,
+                          `loading=${String(result.isLoading())}`,
+                        ]);
+                        expect(texts, `log: ${logPath}`).toEqual([
+                          'Authoritatively owned Session B marker',
+                        ]);
+                        expect(result.isLoading(), `log: ${logPath}`).toBe(false);
+                        dispose();
+                        resolve();
+                      } catch (error) {
+                        dispose();
+                        reject(error);
+                      }
+                    });
+                  } catch (error) {
+                    dispose();
+                    reject(error);
+                  }
+                });
+              } catch (error) {
+                dispose();
+                reject(error);
+              }
+            });
+          } catch (error) {
+            dispose();
+            reject(error);
+          }
+        });
+      });
+    });
+  });
+
+  it('test_session_change_replaces_all_session_scoped_timeline_state', async () => {
+    const logPath = writeTestLog(
+      'use-activity-timeline-full-session-reset',
+      [
+        'session_transition=populated session-a -> populated session-b',
+        'shared_event=identical delegation record hydrated in both sessions',
+        'shared_sub_agent=events use the same sub-agent id across sessions',
+        'expected=no cards, deduplication, navigation, or sub-agent state leaks from session-a',
+      ].join('\n'),
+    );
+    const sharedDelegation = createDelegationEvent();
+    const sessionAThought = createThinkingEvent('Session A private thought', 'session-a');
+    const sessionBThought = createThinkingEvent('Session B private thought', 'session-b');
+    const sessionASubAgent = {
+      type: 'sub_agent',
+      subAgentId: 'shared-sub-agent',
+      parentSessionId: 'session-a',
+      innerEvent: createThinkingEvent('Session A nested work', 'session-a'),
+      timestamp: 1784199507795,
+    } as SessionEvent;
+    const sessionBSubAgent = {
+      type: 'sub_agent',
+      subAgentId: 'shared-sub-agent',
+      parentSessionId: 'session-b',
+      innerEvent: createThinkingEvent('Session B nested work', 'session-b'),
+      timestamp: 1784199507796,
+    } as SessionEvent;
+
+    await new Promise<void>((resolve, reject) => {
+      createRoot(dispose => {
+        const [sessionId, setSessionId] = createSignal('session-a');
+        const [events, setEvents] = createSignal<SessionEvent[]>([
+          sessionAThought,
+          sharedDelegation,
+        ]);
+        const handlers = new Map<string, (event: SessionEvent) => void>();
+        const result = useActivityTimeline(sessionId, {
+          initialEvents: events,
+          subscribeToSessionEvents: (id, handler) => {
+            handlers.set(id, handler);
+            return () => undefined;
+          },
+        });
+
+        queueMicrotask(() => {
+          try {
+            const staleSessionAHandler = handlers.get('session-a');
+            expect(staleSessionAHandler, `log: ${logPath}`).toBeDefined();
+            staleSessionAHandler?.(sessionASubAgent);
+            const sessionAVM = result.timeline();
+            expect(sessionAVM.cardCount, `log: ${logPath}`).toBe(3);
+            sessionAVM.disableAutoFollow();
+            sessionAVM.drillIntoSubAgent('session-a-navigation');
+
+            batch(() => {
+              setSessionId('session-b');
+              setEvents([sessionBThought, sharedDelegation]);
+            });
+
+            queueMicrotask(() => {
+              try {
+                const sessionBHandler = handlers.get('session-b');
+                expect(sessionBHandler, `log: ${logPath}`).toBeDefined();
+                staleSessionAHandler?.(createThinkingEvent('Stale session A event', 'session-a'));
+                staleSessionAHandler?.(sessionASubAgent);
+                sessionBHandler?.(sessionBSubAgent);
+
+                const sessionBVM = result.timeline();
+                const cardContents = sessionBVM.cards.map(card => card.content);
+                const thoughtTexts = cardContents
+                  .map(content => (content as Partial<ThoughtContent>).text)
+                  .filter((text): text is string => typeof text === 'string');
+                const subAgentContent = sessionBVM.cards.find(card => card.type === 'sub-agent')
+                  ?.content as
+                  | {
+                      parentSessionId: string;
+                      eventCount: number;
+                      latestActivity: string;
+                    }
+                  | undefined;
+                appendTestLog(logPath, [
+                  `vm_replaced=${String(sessionBVM !== sessionAVM)}`,
+                  `card_count=${sessionBVM.cardCount}`,
+                  `thought_texts=${JSON.stringify(thoughtTexts)}`,
+                  `sub_agent=${JSON.stringify(subAgentContent ?? null)}`,
+                  `auto_follow=${String(sessionBVM.isAutoFollowing)}`,
+                  `navigation=${String(sessionBVM.currentSubAgentId)}`,
+                ]);
+
+                expect(sessionBVM, `log: ${logPath}`).not.toBe(sessionAVM);
+                expect(sessionBVM.cardCount, `log: ${logPath}`).toBe(3);
+                expect(sessionBVM.getCardCountByType('delegation'), `log: ${logPath}`).toBe(1);
+                expect(thoughtTexts, `log: ${logPath}`).toEqual(['Session B private thought']);
+                expect(subAgentContent, `log: ${logPath}`).toMatchObject({
+                  parentSessionId: 'session-b',
+                  eventCount: 1,
+                  latestActivity: 'Thinking: Session B nested work',
+                });
+                expect(sessionBVM.isAutoFollowing, `log: ${logPath}`).toBe(true);
+                expect(sessionBVM.currentSubAgentId, `log: ${logPath}`).toBeNull();
+                expect(result.error(), `log: ${logPath}`).toBeNull();
+                expect(result.isLoading(), `log: ${logPath}`).toBe(false);
+                dispose();
+                resolve();
+              } catch (error) {
+                dispose();
+                reject(error);
+              }
+            });
           } catch (error) {
             dispose();
             reject(error);

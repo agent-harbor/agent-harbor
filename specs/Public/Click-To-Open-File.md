@@ -182,6 +182,11 @@ session already streams over established channels. The source map is delivered a
   uses to place snapshot indicators against PTY bytes (see
   [AHR-Event-Fusion.md](AHR-Event-Fusion.md)). No new PTY frame kind is added to
   the `/pty` SSE, and no separate link file is written.
+- A `link_spans` event's Unix timestamp is a **decimal JSON string**. The value
+  can carry nanoseconds and therefore exceeds JavaScript's exact integer range;
+  clients must retain the string until they normalize or compare it. Readers
+  accept the historical JSON-number representation for recorded-event
+  compatibility, but producers emit decimal text.
 - **Replay linkifies for free.** Because the link spans live in the AHR as
   `RecAgentEvent`s alongside the `RecData`, replaying a recording reproduces both
   the native TUI _and_ its links with no extra machinery.
