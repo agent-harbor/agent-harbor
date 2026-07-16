@@ -17,7 +17,7 @@
       ...
     }:
     let
-      inherit (pkgs.stdenv.hostPlatform) isLinux isDarwin;
+      inherit (pkgs.stdenv.hostPlatform) isLinux isDarwin isx86_64;
       portableLinuxDynamicLinker =
         if pkgs.stdenv.hostPlatform.system == "aarch64-linux" then
           "/lib/ld-linux-aarch64.so.1"
@@ -491,7 +491,12 @@
         postInstall = ''
           wrapProgram $out/bin/ah --set-default AH_SANDBOX_TOOLS_DIR ${sandbox-tools}
         ''
-        + pkgs.lib.optionalString isLinux ''
+        # Only x86_64-linux ships the bundled static-musl remote-session daemon
+        # (the musl build targets x86_64 only; aarch64-linux uses the on-target
+        # `--daemon-url` download path). Gating on isx86_64 keeps the aarch64
+        # closure evaluable — referencing the x86_64-only musl package on
+        # aarch64 otherwise fails evaluation (meta.platforms).
+        + pkgs.lib.optionalString (isLinux && isx86_64) ''
           mkdir -p $out/libexec/agent-harbor
           cp ${ah-remote-session-daemon-musl}/bin/ah-remote-session-daemon \
             $out/libexec/agent-harbor/ah-remote-session-daemon-x86_64-linux
