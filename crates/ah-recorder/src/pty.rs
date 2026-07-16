@@ -1208,8 +1208,14 @@ impl RecordingSession {
         }
 
         if let (Some(id), Some(buf)) = (tool_use_id, self.fusion_buffer.as_mut()) {
-            let output =
-                buf.register_snapshot(id, snapshot_id, current_offset, SnapshotTriggerSource::Shim);
+            let output = buf.register_snapshot_with_metadata(
+                id,
+                snapshot_id,
+                current_offset,
+                SnapshotTriggerSource::Shim,
+                label,
+                expected_event_idx,
+            );
             self.write_fusion_output(output)?;
             debug!(
                 snapshot_id = snapshot_id,
@@ -1482,9 +1488,9 @@ mod tests {
         Ok(())
     }
 
-    /// Verifies tool-tagged IPC snapshots are persisted with their expected event index.
+    /// Verifies producer snapshot metadata remains exact after fusion and AHR persistence.
     #[tokio::test]
-    async fn test_tool_snapshot_uses_fusion_expected_event_index() -> Result<()> {
+    async fn test_tool_snapshot_preserves_producer_metadata_through_fusion() -> Result<()> {
         use crate::format::EVENT_TAG_TOOL_EXECUTION;
         use crate::reader::AhrReader;
         use crate::writer::WriterConfig;
@@ -1513,18 +1519,21 @@ mod tests {
         let mut session =
             RecordingSession::new(None, recorder_handle, child_killer, rx, Some(writer), None);
         session.enable_fusion_buffer(FusionConfig::default());
-        session.register_expected_event("grok-write-strings", "write", 7);
+        // Registry metadata is deliberately different. The label and index
+        // supplied with the snapshot are authoritative across fusion.
+        session.register_expected_event("grok-write-strings", "derived-write", 7);
         session.feed_session_event(
             Some("grok-write-strings"),
             EVENT_TAG_TOOL_EXECUTION,
             br#"{"type":"tool_result","tool_call_id":"grok-write-strings"}"#.to_vec(),
             true,
         )?;
-        session.process_snapshot_event_with_correlation(
+        session.process_snapshot_event_with_event_indices(
             42,
             Some("shim-tool-result-write:grok-write-strings"),
             now_ns(),
             Some("grok-write-strings"),
+            Some(23),
             0,
         )?;
         session.finalize().await?;
@@ -1541,9 +1550,12 @@ mod tests {
             })
             .expect("tool snapshot should be persisted");
 
-        assert_eq!(snapshot.expected_event_index, Some(7));
+        assert_eq!(snapshot.expected_event_index, Some(23));
         assert_eq!(snapshot.observed_event_index, Some(0));
-        assert_eq!(snapshot.label.as_deref(), Some("write"));
+        assert_eq!(
+            snapshot.label.as_deref(),
+            Some("shim-tool-result-write:grok-write-strings")
+        );
 
         Ok(())
     }

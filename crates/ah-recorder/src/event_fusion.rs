@@ -13,8 +13,9 @@
 //!
 //! 1. **LLM proxy** — `register_expected_event(tool_use_id, tool_name)` —
 //!    earliest signal that a tool call is coming.
-//! 2. **Shim / Hook** — `register_snapshot(tool_use_id, snapshot_id, pty_offset, source)` —
-//!    indicates a filesystem snapshot was taken.
+//! 2. **Shim / Hook** — `register_snapshot_with_metadata(...)` (or the
+//!    metadata-free `register_snapshot(...)` compatibility wrapper) — indicates
+//!    a filesystem snapshot was taken.
 //! 3. **Session watcher** — `register_session_event(tool_use_id, kind_tag, payload)` —
 //!    the observed event content parsed from the agent's session file.
 //!
@@ -52,6 +53,14 @@ pub enum SnapshotTriggerSource {
 struct PendingSnapshot {
     snapshot_id: u64,
     pty_byte_offset: u64,
+    /// Label assigned by the snapshot producer. Protocol ToolResult labels
+    /// carry placement semantics used when an AHR is replayed, so fusion must
+    /// not replace them with a derived tool name or tool-use ID.
+    label: Option<String>,
+    /// Expected-event index already resolved by the snapshot producer.
+    /// Preserve it across fusion; the proxy registry is only a fallback for
+    /// producers that did not supply an explicit association.
+    expected_event_idx: Option<u32>,
     #[allow(dead_code)]
     trigger_source: SnapshotTriggerSource,
     received_at: Instant,
@@ -127,7 +136,7 @@ impl FusionOutput {
 /// The buffer receives events from three sources:
 ///
 /// 1. LLM proxy -> `register_expected_event(tool_use_id, tool_name)`
-/// 2. Shim/Hook -> `register_snapshot(tool_use_id, snapshot_id, pty_offset, source)`
+/// 2. Shim/Hook -> `register_snapshot_with_metadata(...)` or `register_snapshot(...)`
 /// 3. Session watcher -> `register_session_event(tool_use_id, kind_tag, payload)`
 ///
 /// When both a snapshot and session event are available for the same
@@ -211,16 +220,47 @@ impl EventFusionBuffer {
         );
     }
 
-    /// Register a snapshot trigger from a hook or the command trace shim.
+    /// Register a metadata-free snapshot trigger from a hook or command trace shim.
     ///
     /// Returns [`FusionOutput`] with records to write if correlation completes
     /// (i.e., a pending session event was already waiting for this tool_use_id).
+    /// Labels and expected-event indices use the legacy derived fallbacks; use
+    /// [`Self::register_snapshot_with_metadata`] when the producer has already
+    /// resolved either value.
     pub fn register_snapshot(
         &mut self,
         tool_use_id: &str,
         snapshot_id: u64,
         pty_byte_offset: u64,
         source: SnapshotTriggerSource,
+    ) -> FusionOutput {
+        self.register_snapshot_with_metadata(
+            tool_use_id,
+            snapshot_id,
+            pty_byte_offset,
+            source,
+            None,
+            None,
+        )
+    }
+
+    /// Register a snapshot while preserving metadata already resolved by its
+    /// producer.
+    ///
+    /// Snapshot labels are behavioral data: replay uses labels such as
+    /// `shim-tool-result-*` to place indicators at protocol tool boundaries.
+    /// Likewise, an explicit expected-event index is authoritative. Fusion
+    /// retains both values for correlated and orphaned snapshots, deriving a
+    /// label or index from its expected-event registry only when the producer
+    /// omitted that field.
+    pub fn register_snapshot_with_metadata(
+        &mut self,
+        tool_use_id: &str,
+        snapshot_id: u64,
+        pty_byte_offset: u64,
+        source: SnapshotTriggerSource,
+        label: Option<&str>,
+        expected_event_idx: Option<u32>,
     ) -> FusionOutput {
         // When hooks are available, shim signals don't create snapshots.
         if self.config.hooks_available && source == SnapshotTriggerSource::Shim {
@@ -231,6 +271,15 @@ impl EventFusionBuffer {
             );
             return FusionOutput::empty();
         }
+
+        let snapshot = PendingSnapshot {
+            snapshot_id,
+            pty_byte_offset,
+            label: label.map(ToOwned::to_owned),
+            expected_event_idx,
+            trigger_source: source,
+            received_at: Instant::now(),
+        };
 
         debug!(
             tool_use_id,
@@ -246,19 +295,11 @@ impl EventFusionBuffer {
                 tool_use_id,
                 "Snapshot arrived — matching pending session event found, flushing correlated pair"
             );
-            return self.flush_correlated(tool_use_id, snapshot_id, pty_byte_offset, pending_event);
+            return self.flush_correlated(tool_use_id, snapshot, pending_event);
         }
 
         // No matching session event yet — buffer the snapshot.
-        self.pending_snapshots.insert(
-            tool_use_id.to_owned(),
-            PendingSnapshot {
-                snapshot_id,
-                pty_byte_offset,
-                trigger_source: source,
-                received_at: Instant::now(),
-            },
-        );
+        self.pending_snapshots.insert(tool_use_id.to_owned(), snapshot);
 
         FusionOutput::empty()
     }
@@ -334,12 +375,7 @@ impl EventFusionBuffer {
                 expects_snapshot: true,
                 received_at: Instant::now(),
             };
-            return self.flush_correlated(
-                tool_use_id,
-                pending_snap.snapshot_id,
-                pending_snap.pty_byte_offset,
-                pending_event,
-            );
+            return self.flush_correlated(tool_use_id, pending_snap, pending_event);
         }
 
         // No matching snapshot yet — buffer the session event.
@@ -383,15 +419,17 @@ impl EventFusionBuffer {
                     snapshot_id = snap.snapshot_id,
                     "Flushing timed-out snapshot without session event"
                 );
-                let expected_idx = self.lookup_expected_event_idx(&key);
+                let expected_idx =
+                    snap.expected_event_idx.or_else(|| self.lookup_expected_event_idx(&key));
                 let observed_idx = self.allocate_event_idx();
+                let label = snap.label.unwrap_or_else(|| format!("timeout-orphan-{key}"));
                 records.push(Record::Snapshot(RecSnapshot::new(
                     now_ns(),
                     snap.snapshot_id,
                     snap.pty_byte_offset,
                     expected_idx,
                     observed_idx,
-                    format!("timeout-orphan-{}", key),
+                    label,
                 )));
             }
         }
@@ -440,15 +478,17 @@ impl EventFusionBuffer {
                     snapshot_id = snap.snapshot_id,
                     "Flushing remaining snapshot at session end"
                 );
-                let expected_idx = self.lookup_expected_event_idx(&key);
+                let expected_idx =
+                    snap.expected_event_idx.or_else(|| self.lookup_expected_event_idx(&key));
                 let observed_idx = self.allocate_event_idx();
+                let label = snap.label.unwrap_or_else(|| format!("session-end-{key}"));
                 records.push(Record::Snapshot(RecSnapshot::new(
                     now_ns(),
                     snap.snapshot_id,
                     snap.pty_byte_offset,
                     expected_idx,
                     observed_idx,
-                    format!("session-end-{}", key),
+                    label,
                 )));
             }
         }
@@ -484,24 +524,26 @@ impl EventFusionBuffer {
     fn flush_correlated(
         &mut self,
         tool_use_id: &str,
-        snapshot_id: u64,
-        pty_byte_offset: u64,
+        snapshot: PendingSnapshot,
         pending_event: PendingSessionEvent,
     ) -> FusionOutput {
         let ts = now_ns();
-        let expected_idx = self.lookup_expected_event_idx(tool_use_id);
+        let expected_idx = snapshot
+            .expected_event_idx
+            .or_else(|| self.lookup_expected_event_idx(tool_use_id));
         let event_idx = self.allocate_event_idx();
 
-        let label = self
-            .expected_events
-            .get(tool_use_id)
-            .map(|info| info.tool_name.clone())
-            .unwrap_or_else(|| tool_use_id.to_owned());
+        let label = snapshot.label.unwrap_or_else(|| {
+            self.expected_events
+                .get(tool_use_id)
+                .map(|info| info.tool_name.clone())
+                .unwrap_or_else(|| tool_use_id.to_owned())
+        });
 
         let snapshot_record = Record::Snapshot(RecSnapshot::new(
             ts,
-            snapshot_id,
-            pty_byte_offset,
+            snapshot.snapshot_id,
+            snapshot.pty_byte_offset,
             expected_idx,
             event_idx,
             label,
@@ -569,15 +611,24 @@ mod tests {
         }
     }
 
-    /// Correlated flush when snapshot arrives before session event.
+    /// Producer metadata survives correlation when the snapshot arrives first.
     #[test]
     fn test_correlated_flush_snapshot_first() {
         let mut buf = EventFusionBuffer::new(default_config());
 
-        buf.register_expected_event("tool-1", "bash", 10);
+        // Deliberately register conflicting fallback metadata. The producer's
+        // protocol label and explicit index are authoritative.
+        buf.register_expected_event("tool-1", "derived-bash", 10);
 
         // Snapshot arrives first — should be buffered.
-        let output = buf.register_snapshot("tool-1", 42, 1000, SnapshotTriggerSource::Hook);
+        let output = buf.register_snapshot_with_metadata(
+            "tool-1",
+            42,
+            1000,
+            SnapshotTriggerSource::Hook,
+            Some("shim-tool-result-function_call_output:tool-1"),
+            Some(41),
+        );
         assert!(output.records.is_empty());
 
         // Session event arrives — should flush both.
@@ -595,8 +646,8 @@ mod tests {
             Record::Snapshot(snap) => {
                 assert_eq!(snap.snapshot_id, 42);
                 assert_eq!(snap.anchor_byte, 1000);
-                assert_eq!(snap.expected_event_idx, 10);
-                assert_eq!(snap.label, "bash");
+                assert_eq!(snap.expected_event_idx, 41);
+                assert_eq!(snap.label, "shim-tool-result-function_call_output:tool-1");
             }
             other => panic!("Expected Snapshot, got {:?}", other),
         }
@@ -611,12 +662,14 @@ mod tests {
         }
     }
 
-    /// Correlated flush when session event arrives before snapshot.
+    /// Producer metadata survives correlation when the session event arrives first.
     #[test]
     fn test_correlated_flush_session_event_first() {
         let mut buf = EventFusionBuffer::new(default_config());
 
-        buf.register_expected_event("tool-2", "write_file", 5);
+        // Deliberately register conflicting fallback metadata. The producer's
+        // protocol label and explicit index are authoritative.
+        buf.register_expected_event("tool-2", "derived-write-file", 5);
 
         // Session event arrives first — should be buffered.
         let output = buf.register_session_event(
@@ -628,7 +681,14 @@ mod tests {
         assert!(output.records.is_empty());
 
         // Snapshot arrives — should flush both.
-        let output = buf.register_snapshot("tool-2", 99, 2000, SnapshotTriggerSource::Hook);
+        let output = buf.register_snapshot_with_metadata(
+            "tool-2",
+            99,
+            2000,
+            SnapshotTriggerSource::Hook,
+            Some("shim-tool-result-function_call_output:tool-2"),
+            Some(43),
+        );
 
         assert_eq!(output.records.len(), 2);
 
@@ -636,8 +696,8 @@ mod tests {
             Record::Snapshot(snap) => {
                 assert_eq!(snap.snapshot_id, 99);
                 assert_eq!(snap.anchor_byte, 2000);
-                assert_eq!(snap.expected_event_idx, 5);
-                assert_eq!(snap.label, "write_file");
+                assert_eq!(snap.expected_event_idx, 43);
+                assert_eq!(snap.label, "shim-tool-result-function_call_output:tool-2");
             }
             other => panic!("Expected Snapshot, got {:?}", other),
         }
@@ -648,6 +708,61 @@ mod tests {
                 assert_eq!(ev.payload, b"write foo.txt");
             }
             other => panic!("Expected AgentEvent, got {:?}", other),
+        }
+    }
+
+    /// Fusion derives each metadata field independently when only one is absent.
+    #[test]
+    fn test_correlated_flush_derives_only_missing_metadata() {
+        let mut buf = EventFusionBuffer::new(default_config());
+
+        buf.register_expected_event("label-only", "derived-label-only", 61);
+        buf.register_session_event(
+            Some("label-only"),
+            EVENT_TAG_TOOL_EXECUTION,
+            b"label-only-event".to_vec(),
+            true,
+        );
+        let label_only = buf.register_snapshot_with_metadata(
+            "label-only",
+            101,
+            3000,
+            SnapshotTriggerSource::Hook,
+            Some("shim-tool-result-function_call_output:label-only"),
+            None,
+        );
+        match &label_only.records[0] {
+            Record::Snapshot(snapshot) => {
+                assert_eq!(snapshot.expected_event_idx, 61);
+                assert_eq!(
+                    snapshot.label,
+                    "shim-tool-result-function_call_output:label-only"
+                );
+            }
+            other => panic!("Expected Snapshot, got {other:?}"),
+        }
+
+        buf.register_expected_event("index-only", "derived-index-only", 62);
+        buf.register_session_event(
+            Some("index-only"),
+            EVENT_TAG_TOOL_EXECUTION,
+            b"index-only-event".to_vec(),
+            true,
+        );
+        let index_only = buf.register_snapshot_with_metadata(
+            "index-only",
+            102,
+            4000,
+            SnapshotTriggerSource::Hook,
+            None,
+            Some(63),
+        );
+        match &index_only.records[0] {
+            Record::Snapshot(snapshot) => {
+                assert_eq!(snapshot.expected_event_idx, 63);
+                assert_eq!(snapshot.label, "derived-index-only");
+            }
+            other => panic!("Expected Snapshot, got {other:?}"),
         }
     }
 
@@ -698,8 +813,24 @@ mod tests {
         };
         let mut buf = EventFusionBuffer::new(config);
 
-        // Register a snapshot with no matching session event.
-        let output = buf.register_snapshot("orphan-snap", 1, 500, SnapshotTriggerSource::Hook);
+        // Register a snapshot with no matching session event. Conflicting
+        // registry metadata proves the producer values survive timeout.
+        buf.register_expected_event("orphan-snap", "derived-orphan", 12);
+        let output = buf.register_snapshot_with_metadata(
+            "orphan-snap",
+            1,
+            500,
+            SnapshotTriggerSource::Hook,
+            Some("shim-tool-result-function_call_output:orphan-snap"),
+            Some(53),
+        );
+        assert!(output.records.is_empty());
+
+        // A producer that supplies no metadata retains the legacy orphan
+        // label and derives the expected index from the registry.
+        buf.register_expected_event("legacy-orphan-snap", "derived-legacy-orphan", 17);
+        let output =
+            buf.register_snapshot("legacy-orphan-snap", 2, 600, SnapshotTriggerSource::Hook);
         assert!(output.records.is_empty());
 
         // Register a session event with no matching snapshot.
@@ -715,12 +846,30 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
 
         let output = buf.flush_timed_out();
-        assert_eq!(output.records.len(), 2);
+        assert_eq!(output.records.len(), 3);
 
-        // Should have one snapshot and one agent event (order may vary due to HashMap).
-        let has_snapshot = output.records.iter().any(|r| matches!(r, Record::Snapshot(_)));
+        // Both snapshots and the agent event are present; HashMap order is not stable.
+        let snapshot = output.records.iter().find_map(|record| match record {
+            Record::Snapshot(snapshot) if snapshot.snapshot_id == 1 => Some(snapshot),
+            _ => None,
+        });
+        let legacy_snapshot = output.records.iter().find_map(|record| match record {
+            Record::Snapshot(snapshot) if snapshot.snapshot_id == 2 => Some(snapshot),
+            _ => None,
+        });
         let has_event = output.records.iter().any(|r| matches!(r, Record::AgentEvent(_)));
-        assert!(has_snapshot, "Should contain orphaned snapshot");
+        let snapshot = snapshot.expect("Should contain orphaned snapshot");
+        assert_eq!(snapshot.snapshot_id, 1);
+        assert_eq!(snapshot.anchor_byte, 500);
+        assert_eq!(snapshot.expected_event_idx, 53);
+        assert_eq!(
+            snapshot.label,
+            "shim-tool-result-function_call_output:orphan-snap"
+        );
+        let legacy_snapshot = legacy_snapshot.expect("Should contain legacy orphaned snapshot");
+        assert_eq!(legacy_snapshot.anchor_byte, 600);
+        assert_eq!(legacy_snapshot.expected_event_idx, 17);
+        assert_eq!(legacy_snapshot.label, "timeout-orphan-legacy-orphan-snap");
         assert!(has_event, "Should contain orphaned session event");
     }
 
@@ -780,7 +929,18 @@ mod tests {
         let mut buf = EventFusionBuffer::new(default_config());
 
         // Buffer a snapshot and a session event for different tool_use_ids.
-        buf.register_snapshot("snap-only", 1, 100, SnapshotTriggerSource::Hook);
+        buf.register_expected_event("snap-only", "derived-session-end", 14);
+        buf.register_snapshot_with_metadata(
+            "snap-only",
+            1,
+            100,
+            SnapshotTriggerSource::Hook,
+            Some("shim-tool-result-function_call_output:snap-only"),
+            Some(59),
+        );
+        // Metadata-free producers retain the legacy session-end fallback.
+        buf.register_expected_event("legacy-snap-only", "derived-session-end-legacy", 19);
+        buf.register_snapshot("legacy-snap-only", 2, 200, SnapshotTriggerSource::Hook);
         buf.register_session_event(
             Some("event-only"),
             EVENT_TAG_TOOL_EXECUTION,
@@ -789,11 +949,29 @@ mod tests {
         );
 
         let output = buf.flush_all();
-        assert_eq!(output.records.len(), 2);
+        assert_eq!(output.records.len(), 3);
 
-        let has_snapshot = output.records.iter().any(|r| matches!(r, Record::Snapshot(_)));
+        let snapshot = output.records.iter().find_map(|record| match record {
+            Record::Snapshot(snapshot) if snapshot.snapshot_id == 1 => Some(snapshot),
+            _ => None,
+        });
+        let legacy_snapshot = output.records.iter().find_map(|record| match record {
+            Record::Snapshot(snapshot) if snapshot.snapshot_id == 2 => Some(snapshot),
+            _ => None,
+        });
         let has_event = output.records.iter().any(|r| matches!(r, Record::AgentEvent(_)));
-        assert!(has_snapshot);
+        let snapshot = snapshot.expect("session-end flush should contain snapshot");
+        assert_eq!(snapshot.snapshot_id, 1);
+        assert_eq!(snapshot.anchor_byte, 100);
+        assert_eq!(snapshot.expected_event_idx, 59);
+        assert_eq!(
+            snapshot.label,
+            "shim-tool-result-function_call_output:snap-only"
+        );
+        let legacy_snapshot = legacy_snapshot.expect("session-end flush should contain fallback");
+        assert_eq!(legacy_snapshot.anchor_byte, 200);
+        assert_eq!(legacy_snapshot.expected_event_idx, 19);
+        assert_eq!(legacy_snapshot.label, "session-end-legacy-snap-only");
         assert!(has_event);
 
         // After flush_all, buffers should be empty.
