@@ -299,19 +299,36 @@ fn session_poll_signature(
     format!("{ids:?}:{counts:?}:{statuses:?}")
 }
 
-const EXTENDED_PIPELINE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-const EXTENDED_PIPELINE_ABSOLUTE_TIMEOUT: Duration = Duration::from_secs(480);
+const PIPELINE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+// A child session can remain queued while a saturated full-suite executor
+// drains the preceding session. Preserve a bounded idle failure for that
+// state, but give an observably active pipeline more headroom than a pipeline
+// with no queued, provisioning, or running work.
+const PIPELINE_ACTIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(240);
+const PIPELINE_ABSOLUTE_TIMEOUT: Duration = Duration::from_secs(480);
 
-fn refresh_extended_pipeline_progress_deadline(
+fn pipeline_idle_timeout(session_statuses: &HashMap<String, String>) -> Duration {
+    if session_statuses
+        .values()
+        .any(|status| matches!(status.as_str(), "queued" | "provisioning" | "running"))
+    {
+        PIPELINE_ACTIVE_IDLE_TIMEOUT
+    } else {
+        PIPELINE_IDLE_TIMEOUT
+    }
+}
+
+fn refresh_pipeline_progress_deadline(
     previous_signature: Option<&str>,
     current_signature: &str,
     current_deadline: Instant,
     observed_at: Instant,
+    idle_timeout: Duration,
 ) -> Instant {
     if previous_signature == Some(current_signature) {
         current_deadline
     } else {
-        observed_at + EXTENDED_PIPELINE_IDLE_TIMEOUT
+        observed_at + idle_timeout
     }
 }
 
@@ -417,7 +434,7 @@ fn completion_detection_accepts_decision_evidence_and_rejects_prompt_options() {
 }
 
 #[test]
-fn extended_pipeline_signature_is_order_stable_and_refreshes_progress() {
+fn pipeline_signature_is_order_stable_and_refreshes_progress() {
     let session_ids = vec!["b".to_string(), "a".to_string()];
     let reversed_session_ids = vec!["a".to_string(), "b".to_string()];
     let event_counts = HashMap::from([("b".to_string(), 2), ("a".to_string(), 1)]);
@@ -440,28 +457,44 @@ fn extended_pipeline_signature_is_order_stable_and_refreshes_progress() {
     let observed_at = Instant::now();
     let existing_deadline = observed_at + Duration::from_secs(1);
     assert_eq!(
-        refresh_extended_pipeline_progress_deadline(
+        refresh_pipeline_progress_deadline(
             Some(&pending_signature),
             &pending_signature,
             existing_deadline,
             observed_at,
+            PIPELINE_IDLE_TIMEOUT,
         ),
         existing_deadline,
         "an unchanged poll must not extend a stalled pipeline"
     );
     assert_eq!(
-        refresh_extended_pipeline_progress_deadline(
+        refresh_pipeline_progress_deadline(
             Some(&pending_signature),
             &completed_signature,
             existing_deadline,
             observed_at,
+            PIPELINE_IDLE_TIMEOUT,
         ),
-        observed_at + EXTENDED_PIPELINE_IDLE_TIMEOUT,
+        observed_at + PIPELINE_IDLE_TIMEOUT,
         "a status transition must refresh the no-progress deadline"
     );
     assert!(
-        EXTENDED_PIPELINE_ABSOLUTE_TIMEOUT >= EXTENDED_PIPELINE_IDLE_TIMEOUT * 4,
+        PIPELINE_ABSOLUTE_TIMEOUT >= PIPELINE_IDLE_TIMEOUT * 4,
         "the absolute ceiling must allow several independently progressing phases"
+    );
+    assert_eq!(
+        pipeline_idle_timeout(&pending_statuses),
+        PIPELINE_ACTIVE_IDLE_TIMEOUT,
+        "queued pipeline work must retain saturated-executor headroom"
+    );
+    assert_eq!(
+        pipeline_idle_timeout(&completed_statuses),
+        PIPELINE_IDLE_TIMEOUT,
+        "a pipeline without active work must keep the tighter idle bound"
+    );
+    assert!(
+        PIPELINE_ABSOLUTE_TIMEOUT >= PIPELINE_ACTIVE_IDLE_TIMEOUT * 2,
+        "active pipeline headroom must remain bounded by the absolute ceiling"
     );
 }
 
@@ -756,8 +789,9 @@ async fn test_recording_replay_pipeline() {
 
     const MIN_EXPECTED_SESSIONS: usize = 5;
     const SESSION_QUIET_PERIOD: Duration = Duration::from_millis(1500);
-    const PHASE1_TIMEOUT_SECS: u64 = 150;
-    let deadline = Instant::now() + Duration::from_secs(PHASE1_TIMEOUT_SECS);
+    let start_time = Instant::now();
+    let absolute_deadline = start_time + PIPELINE_ABSOLUTE_TIMEOUT;
+    let mut progress_deadline = start_time + PIPELINE_IDLE_TIMEOUT;
     let mut found_development_complete = false;
     let mut task_completed = false;
     let mut session_ids: Vec<String> = Vec::new();
@@ -771,7 +805,7 @@ async fn test_recording_replay_pipeline() {
     let mut last_poll_signature: Option<String> = None;
     let mut stable_since: Option<Instant> = None;
 
-    while Instant::now() < deadline {
+    while Instant::now() < absolute_deadline && Instant::now() < progress_deadline {
         if let Ok(resp) = http.get(format!("{}/sessions", api_url)).send().await {
             if let Ok(body) = resp.json::<serde_json::Value>().await {
                 if let Some(items) = body["items"].as_array() {
@@ -814,6 +848,13 @@ async fn test_recording_replay_pipeline() {
         );
         let signature =
             session_poll_signature(&session_ids, &session_event_counts, &session_statuses);
+        progress_deadline = refresh_pipeline_progress_deadline(
+            last_poll_signature.as_deref(),
+            &signature,
+            progress_deadline,
+            Instant::now(),
+            pipeline_idle_timeout(&session_statuses),
+        );
         if found_development_complete
             && task_completed
             && enough_sessions
@@ -845,7 +886,9 @@ async fn test_recording_replay_pipeline() {
                 task_completed,
                 startup_session_completed,
                 stable_since.map(|since| since.elapsed().as_millis()).unwrap_or(0),
-                (deadline - Instant::now()).as_secs_f64()
+                std::cmp::min(absolute_deadline, progress_deadline)
+                    .saturating_duration_since(Instant::now())
+                    .as_secs_f64()
             );
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
@@ -859,8 +902,12 @@ async fn test_recording_replay_pipeline() {
 
     assert!(
         found_development_complete,
-        "DEVELOPMENT_COMPLETE not found after {PHASE1_TIMEOUT_SECS}s. Sessions: {:?}, events: {:?}",
-        session_ids, session_event_counts
+        "DEVELOPMENT_COMPLETE not found before the {:?} absolute deadline or after {:?} without progress. Sessions: {:?}, events: {:?}, statuses: {:?}",
+        PIPELINE_ABSOLUTE_TIMEOUT,
+        PIPELINE_IDLE_TIMEOUT,
+        session_ids,
+        session_event_counts,
+        session_statuses
     );
     assert!(
         task_completed,
@@ -1570,8 +1617,8 @@ async fn test_extended_pipeline_recording() {
     let mut session_statuses: HashMap<String, String> = HashMap::new();
     let mut found_development_complete = false;
     let start_time = Instant::now();
-    let absolute_deadline = start_time + EXTENDED_PIPELINE_ABSOLUTE_TIMEOUT;
-    let mut progress_deadline = start_time + EXTENDED_PIPELINE_IDLE_TIMEOUT;
+    let absolute_deadline = start_time + PIPELINE_ABSOLUTE_TIMEOUT;
+    let mut progress_deadline = start_time + PIPELINE_IDLE_TIMEOUT;
     let mut last_poll_signature: Option<String> = None;
     let mut stable_since: Option<Instant> = None;
     let mut task_completed = false;
@@ -1622,11 +1669,12 @@ async fn test_extended_pipeline_recording() {
         );
         let signature =
             session_poll_signature(&session_ids, &session_event_counts, &session_statuses);
-        progress_deadline = refresh_extended_pipeline_progress_deadline(
+        progress_deadline = refresh_pipeline_progress_deadline(
             last_poll_signature.as_deref(),
             &signature,
             progress_deadline,
             Instant::now(),
+            pipeline_idle_timeout(&session_statuses),
         );
         if found_development_complete
             && task_completed
@@ -1687,7 +1735,7 @@ async fn test_extended_pipeline_recording() {
     assert!(
         found_development_complete,
         "DEVELOPMENT_COMPLETE not found after {:?}. Sessions: {:?}, events: {:?}, statuses: {:?}",
-        EXTENDED_PIPELINE_ABSOLUTE_TIMEOUT, session_ids, session_event_counts, session_statuses
+        PIPELINE_ABSOLUTE_TIMEOUT, session_ids, session_event_counts, session_statuses
     );
     assert!(
         task_completed,

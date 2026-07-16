@@ -1488,8 +1488,13 @@ async fn test_ultimate_e2e() {
         .send()
         .await
         .unwrap();
-    assert!(resp.status().is_success());
-    let body: serde_json::Value = resp.json().await.unwrap();
+    let status = resp.status();
+    let response_body = resp.text().await.unwrap();
+    assert!(
+        status.is_success(),
+        "Withdraw feedback failed with {status}: {response_body}"
+    );
+    let body: serde_json::Value = serde_json::from_str(&response_body).unwrap();
     assert_eq!(body["status"].as_str(), Some("withdrawn"));
 
     // List should show 2 items: 1 answered, 1 withdrawn.

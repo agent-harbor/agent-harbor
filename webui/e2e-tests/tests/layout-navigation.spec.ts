@@ -6,12 +6,43 @@
 import { test, expect, type Locator } from '@playwright/test';
 import { MockServerClient, TestContext, getMockApiBaseUrl } from '../test-helpers/mock-server';
 
+async function readRectsTogether(first: Locator, second: Locator) {
+  const secondHandle = await second.elementHandle();
+  expect(secondHandle).not.toBeNull();
+  if (!secondHandle) return null;
+
+  try {
+    return await first.evaluate((firstElement, secondElement) => {
+      const firstRect = firstElement.getBoundingClientRect();
+      const secondRect = secondElement.getBoundingClientRect();
+      return {
+        first: {
+          x: firstRect.x,
+          y: firstRect.y,
+          width: firstRect.width,
+          height: firstRect.height,
+        },
+        second: {
+          x: secondRect.x,
+          y: secondRect.y,
+          width: secondRect.width,
+          height: secondRect.height,
+        },
+      };
+    }, secondHandle);
+  } finally {
+    await secondHandle.dispose();
+  }
+}
+
 async function expectLocatorInside(container: Locator, child: Locator) {
-  const containerBox = await container.boundingBox();
-  const childBox = await child.boundingBox();
-  expect(containerBox).not.toBeNull();
-  expect(childBox).not.toBeNull();
-  if (!containerBox || !childBox) return;
+  // Read both rectangles in one browser task. The task header gains async
+  // health controls during startup; separate protocol round trips can compare
+  // the old parent rectangle with the newly wrapped child rectangle.
+  const rects = await readRectsTogether(container, child);
+  if (!rects) return;
+  const containerBox = rects.first;
+  const childBox = rects.second;
 
   const epsilon = 1;
   expect(childBox.x).toBeGreaterThanOrEqual(containerBox.x - epsilon);
@@ -25,11 +56,10 @@ async function expectLocatorInside(container: Locator, child: Locator) {
 }
 
 async function expectLocatorsDoNotOverlap(first: Locator, second: Locator) {
-  const firstBox = await first.boundingBox();
-  const secondBox = await second.boundingBox();
-  expect(firstBox).not.toBeNull();
-  expect(secondBox).not.toBeNull();
-  if (!firstBox || !secondBox) return;
+  const rects = await readRectsTogether(first, second);
+  if (!rects) return;
+  const firstBox = rects.first;
+  const secondBox = rects.second;
 
   const epsilon = 1;
   const separated =

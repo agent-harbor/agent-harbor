@@ -302,13 +302,9 @@ fn drive_real_refine_to_gate(
     } else {
         "--reviewers"
     };
-    // `ah research refine` names the drive-to-gate flag `--until-complete`; the
-    // `ah spec refine` analogue is `--until-converged`.
-    let until_flag = if is_research {
-        "--until-complete"
-    } else {
-        "--until-converged"
-    };
+    // Research and spec refinement intentionally share the same convergence
+    // vocabulary so callers can drive either loop through the plan gate.
+    let until_flag = "--until-converged";
     let (out, err, ok) = run_ah(
         ah,
         bin_dir,

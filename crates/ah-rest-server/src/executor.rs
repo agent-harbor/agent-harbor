@@ -13,7 +13,7 @@ use crate::starting_point_image_launcher::{
 };
 use ah_agents::{
     CommandTraceBridge, CommandTraceBridgeConfig,
-    session_watchers::{SessionEntryType, SessionFileEvent},
+    session_watchers::{SessionEntryType, SessionFileEvent, SessionFileWatcher},
 };
 use ah_command_trace_proto::messages::{
     CommandChunk as ProtoCommandChunk, CommandEnd as ProtoCommandEnd,
@@ -72,6 +72,10 @@ const OPENCODE_REST_PROVIDER_ID: &str = "agent-harbor";
 const NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS: usize = 16 * 1024;
 const REMOTE_REST_HANDOFF_CLEANUP_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const REMOTE_REST_HANDOFF_CLEANUP_COMPLETED_KIND: &str = "remote_rest_handoff_cleanup_completed";
+const NATIVE_SESSION_WATCHER_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const NATIVE_SESSION_WATCHER_JOIN_TIMEOUT: Duration = Duration::from_secs(25);
+const NATIVE_SESSION_ROOT_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const NATIVE_SESSION_WATCHER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[cfg(unix)]
 fn rest_child_socket_dir(session_id: &str) -> PathBuf {
@@ -615,6 +619,33 @@ fn ensure_fs_snapshots_arg(extra_cli_args: &mut Vec<String>, provider: &str) {
     }
 }
 
+fn native_cow_overlay_provider(snapshot_preference: &[String]) -> Option<&str> {
+    snapshot_preference
+        .first()
+        .map(String::as_str)
+        .filter(|provider| matches!(*provider, "zfs" | "btrfs"))
+}
+
+fn delegated_cow_overlay_provider(original_mode: &str, snapshot_preference: &[String]) -> String {
+    if original_mode.contains("fskit") {
+        return "agentfs-fskit".to_string();
+    }
+    if original_mode.contains("interpose") {
+        return "agentfs-interpose".to_string();
+    }
+    // The legacy `overlay` spelling specifically denotes AgentFS. Only the
+    // explicit cow-overlay mode may opt into a native provider preference.
+    if original_mode == "overlay" {
+        return "agentfs".to_string();
+    }
+
+    snapshot_preference
+        .first()
+        .filter(|provider| !provider.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| "agentfs".to_string())
+}
+
 /// Resolve the shared, daemon-provisioned FSKit mount so a delegated
 /// `overlay_fskit` agent can REUSE it instead of creating a throwaway *owned*
 /// mount.
@@ -878,6 +909,10 @@ pub struct TaskExecutor {
     db: Arc<Database>,
     session_store: Arc<DatabaseSessionStore>,
     running_tasks: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<AgentProcessOutcome>>>>,
+    /// Native session-file importers keyed by the agent session they enrich.
+    /// Cleanup awaits these before publishing the terminal session status so a
+    /// completed session's history cannot omit the agent's final tool events.
+    session_file_watcher_tasks: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     max_concurrent_tasks: usize,
     /// The starting point provider for workspace provisioning and snapshot management.
     /// This replaces the old SnapshotCache and provides a unified API for creating,
@@ -1027,6 +1062,7 @@ impl TaskExecutor {
             db,
             session_store,
             running_tasks: Arc::new(RwLock::new(HashMap::new())),
+            session_file_watcher_tasks: Arc::new(Mutex::new(HashMap::new())),
             max_concurrent_tasks: 5, // Default max concurrent tasks
             starting_point_provider,
             launch_layer4_build_service: None,
@@ -1139,6 +1175,7 @@ impl TaskExecutor {
             db: Arc::clone(&self.db),
             session_store: Arc::clone(&self.session_store),
             running_tasks: Arc::clone(&self.running_tasks),
+            session_file_watcher_tasks: Arc::clone(&self.session_file_watcher_tasks),
             max_concurrent_tasks: self.max_concurrent_tasks,
             starting_point_provider: Arc::clone(&self.starting_point_provider),
             launch_layer4_build_service: self.launch_layer4_build_service.clone(),
@@ -2278,10 +2315,20 @@ impl TaskExecutor {
         let mount_path = &internal_session.session.workspace.mount_path;
         if !mount_path.is_empty() && mount_path != "/tmp/workspace" {
             let provider = match working_copy_mode_str.as_str() {
-                "overlay" | "cow_overlay" | "cow-overlay" => "agentfs",
-                "snapshot" => "zfs", // Could be btrfs, but we use zfs as default
-                "git_worktree" | "worktree" => "git",
-                _ => "none",
+                "overlay" => "agentfs".to_string(),
+                "cow_overlay" | "cow-overlay" => delegated_cow_overlay_provider(
+                    &working_copy_mode_str,
+                    &internal_session.session.workspace.snapshot_preference,
+                ),
+                "snapshot" => internal_session
+                    .session
+                    .workspace
+                    .snapshot_preference
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "auto".to_string()),
+                "git_worktree" | "worktree" => "git".to_string(),
+                _ => "none".to_string(),
             };
             let _ = self
                 .session_store
@@ -2290,7 +2337,7 @@ impl TaskExecutor {
                     SessionEvent::workspace_ready(
                         mount_path,
                         &working_copy_mode_str,
-                        provider,
+                        &provider,
                         chrono::Utc::now().timestamp_millis() as u64,
                     ),
                 )
@@ -2537,13 +2584,10 @@ impl TaskExecutor {
             && provisioned_workspace.is_none()
         {
             let original_mode = &internal_session.session.workspace.snapshot_provider;
-            let fs_snapshots_arg = if original_mode.contains("fskit") {
-                "agentfs-fskit"
-            } else if original_mode.contains("interpose") {
-                "agentfs-interpose"
-            } else {
-                "agentfs"
-            };
+            let fs_snapshots_arg = delegated_cow_overlay_provider(
+                original_mode,
+                &internal_session.session.workspace.snapshot_preference,
+            );
 
             // FSKit-selecting modes ("agentfs-fskit", or "agentfs" which resolves
             // to FSKit on macOS) delegate `ah branch create` to the agent. Pin the
@@ -2582,12 +2626,12 @@ impl TaskExecutor {
             }
 
             extra_cli_args.push("--fs-snapshots".to_string());
-            extra_cli_args.push(fs_snapshots_arg.to_string());
+            extra_cli_args.push(fs_snapshots_arg.clone());
             debug!(
                 session_id = %session_id,
                 fs_snapshots = fs_snapshots_arg,
                 original_mode = %original_mode,
-                "Added --fs-snapshots for overlay mode delegated to agent"
+                "Added --fs-snapshots for cow-overlay mode delegated to agent"
             );
         }
 
@@ -3634,15 +3678,20 @@ impl TaskExecutor {
         // All other modes are provisioned by calling `ah agent workspace prepare`,
         // which returns a separate exec_path:
         //   - git_worktree: creates a git worktree directory
-        //   - overlay/cow-overlay: creates an AgentFS branch; exec_path is the FUSE
-        //     branch directory at /branches/<id>/<workspace-relative-path>
+        //   - overlay: delegates AgentFS branch creation to the launched agent
+        //   - cow-overlay: either delegates AgentFS creation or provisions a native
+        //     ZFS/Btrfs clone when the REST workspace preference selects one
         //   - snapshot: ZFS/Btrfs snapshot
+        let native_cow_provider =
+            native_cow_overlay_provider(&session.workspace.snapshot_preference);
+        let delegated_cow_overlay =
+            matches!(working_copy_mode.as_str(), "cow-overlay" | "cow_overlay")
+                && native_cow_provider.is_none();
         if working_copy_mode.is_empty()
             || working_copy_mode == "in_place"
             || working_copy_mode == "in-place"
             || working_copy_mode == "overlay"
-            || working_copy_mode == "cow-overlay"
-            || working_copy_mode == "cow_overlay"
+            || delegated_cow_overlay
             || working_copy_mode == "overlay_fskit"
             || working_copy_mode == "overlay-fskit"
             || working_copy_mode == "overlay_interpose"
@@ -3707,10 +3756,11 @@ impl TaskExecutor {
         //   git_worktree → git (Git provider handles worktrees on any filesystem)
         //   overlay      → agentfs (AgentFS FUSE branch directory model)
         //   snapshot     → auto (let ZFS/Btrfs auto-detection work)
-        //   cow-overlay  → auto (ZFS/Btrfs or AgentFS auto-detection)
+        //   cow-overlay  → explicit native preference (ZFS/Btrfs)
         let fs_snapshots = match working_copy_mode.as_str() {
             "git_worktree" => Some("git"),
-            "overlay" | "cow-overlay" | "cow_overlay" => Some("agentfs"),
+            "overlay" => Some("agentfs"),
+            "cow-overlay" | "cow_overlay" => native_cow_provider,
             _ => None, // Use auto-detection for snapshot and other modes
         };
 
@@ -3875,6 +3925,7 @@ impl TaskExecutor {
                     format!("agent process task ended without a normal outcome: {err}"),
                 ),
             };
+            self.await_session_file_watcher(&session_id).await;
             self.cleanup_session_socket(&session_id).await;
 
             // Clean up command trace bridge if it exists
@@ -4024,6 +4075,7 @@ impl TaskExecutor {
         if let Some(handle) = self.running_tasks.write().await.remove(session_id) {
             handle.abort();
         }
+        self.await_session_file_watcher(session_id).await;
 
         if terminal {
             self.cleanup_session_socket(session_id).await;
@@ -4078,6 +4130,7 @@ impl TaskExecutor {
         if let Some(handle) = self.running_tasks.write().await.remove(session_id) {
             handle.abort();
         }
+        self.await_session_file_watcher(session_id).await;
 
         if terminal {
             self.cleanup_session_socket(session_id).await;
@@ -4350,7 +4403,7 @@ impl TaskExecutor {
     ///
     /// Determines the agent's native session file location based on the agent
     /// software type and workspace path, then spawns a background task that:
-    /// 1. Waits for the session directory to appear
+    /// 1. Waits for the session directory to appear while the agent is running
     /// 2. Watches for new session files (e.g., `.jsonl` files)
     /// 3. Starts the appropriate [`SessionFileWatcher`] on the first file found
     /// 4. Forwards [`SessionFileEvent`]s to the session store as structured API
@@ -4370,8 +4423,6 @@ impl TaskExecutor {
         workspace_path: &Path,
         agent_env: &[(String, String)],
     ) -> Result<()> {
-        use ah_agents::session_watchers::SessionFileWatcher;
-
         // Determine the native agent home the same way `ah agent start` does.
         // The child agent receives this path as HOME, so watching the parent
         // process HOME misses isolated AH_HOME runs.
@@ -4398,48 +4449,34 @@ impl TaskExecutor {
         let running_tasks = Arc::clone(&self.running_tasks);
         let agent_sw = *agent_software;
 
-        tokio::spawn(async move {
+        let watcher_task = tokio::spawn(async move {
             debug!(
                 session_id = %session_id_owned,
                 session_root = %session_root.display(),
                 "Session file watcher: waiting for session directory"
             );
 
-            // Phase 1: Wait for the session directory to appear (max 60s)
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-            loop {
-                if tokio::time::Instant::now() >= deadline {
-                    debug!(
-                        session_id = %session_id_owned,
-                        "Session file watcher: timed out waiting for session directory"
-                    );
-                    return;
-                }
-
-                // Check if the task is still running
-                if !running_tasks.read().await.contains_key(&session_id_owned) {
-                    debug!(
-                        session_id = %session_id_owned,
-                        "Session file watcher: task no longer running, stopping"
-                    );
-                    return;
-                }
-
-                if session_root.exists() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
+            // Phase 1: Keep waiting as long as the agent is alive. Loaded hosts can
+            // delay an agent's first native write beyond an arbitrary wall-clock
+            // deadline, while task cleanup already provides the lifecycle bound.
+            if !wait_for_native_session_root_while_task_runs(
+                &session_id_owned,
+                &session_root,
+                &running_tasks,
+            )
+            .await
+            {
+                return;
             }
 
             if agent_uses_multi_session_file_watcher(agent_sw) {
                 let mut watched_files = HashSet::new();
-                let mut watchers: Vec<Box<dyn SessionFileWatcher>> = Vec::new();
+                let mut watchers: Vec<(PathBuf, Box<dyn SessionFileWatcher>)> = Vec::new();
+                let mut forwarding_tasks = Vec::new();
                 let seen_user_messages = Arc::new(Mutex::new(HashSet::new()));
 
                 loop {
-                    if !running_tasks.read().await.contains_key(&session_id_owned) {
-                        break;
-                    }
+                    let task_running = running_tasks.read().await.contains_key(&session_id_owned);
 
                     for session_file in find_native_session_files(&session_root, agent_sw) {
                         if !watched_files.insert(session_file.clone()) {
@@ -4456,12 +4493,14 @@ impl TaskExecutor {
                         let mut watcher: Box<dyn SessionFileWatcher> = match agent_sw {
                             AgentSoftware::Claude => Box::new(
                                 ah_agents::session_watchers::ClaudeCodeSessionWatcher::new(
-                                    session_file,
+                                    session_file.clone(),
                                 ),
                             ),
-                            AgentSoftware::Codex => Box::new(
-                                ah_agents::session_watchers::CodexSessionWatcher::new(session_file),
-                            ),
+                            AgentSoftware::Codex => {
+                                Box::new(ah_agents::session_watchers::CodexSessionWatcher::new(
+                                    session_file.clone(),
+                                ))
+                            }
                             _ => return,
                         };
                         let mut rx = match watcher.start(false).await {
@@ -4480,7 +4519,7 @@ impl TaskExecutor {
                         let session_id_for_events = session_id_owned.clone();
                         let session_store_for_events = Arc::clone(&session_store);
                         let seen_user_messages_for_events = Arc::clone(&seen_user_messages);
-                        tokio::spawn(async move {
+                        let forwarding_task = tokio::spawn(async move {
                             while let Some(session_event) = rx.recv().await {
                                 {
                                     let mut seen_user_messages =
@@ -4510,13 +4549,49 @@ impl TaskExecutor {
                                 }
                             }
                         });
-                        watchers.push(watcher);
+                        watchers.push((session_file, watcher));
+                        forwarding_tasks.push(forwarding_task);
+                    }
+
+                    // Always scan once before honoring task completion. This closes
+                    // the race where the agent publishes its JSONL between the last
+                    // 200 ms poll and process exit.
+                    if !task_running {
+                        break;
                     }
 
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
 
-                for watcher in &mut watchers {
+                // A newly discovered watcher starts from byte zero. Wait until each
+                // one has consumed the file size observed after process exit before
+                // stopping it, then join the forwarding tasks so persistence is a
+                // barrier for the terminal session status.
+                let drain_deadline =
+                    tokio::time::Instant::now() + NATIVE_SESSION_WATCHER_DRAIN_TIMEOUT;
+                loop {
+                    let all_caught_up = watchers.iter().all(|(session_file, watcher)| {
+                        match std::fs::metadata(session_file) {
+                            Ok(metadata) => watcher.current_offset() >= metadata.len(),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                            Err(_) => false,
+                        }
+                    });
+                    if all_caught_up || tokio::time::Instant::now() >= drain_deadline {
+                        if !all_caught_up {
+                            warn!(
+                                session_id = %session_id_owned,
+                                agent = ?agent_sw,
+                                watcher_count = watchers.len(),
+                                "Session file watcher: timed out draining native session files"
+                            );
+                        }
+                        break;
+                    }
+                    tokio::time::sleep(NATIVE_SESSION_WATCHER_POLL_INTERVAL).await;
+                }
+
+                for (_, watcher) in &mut watchers {
                     if let Err(e) = watcher.stop().await {
                         debug!(
                             session_id = %session_id_owned,
@@ -4526,25 +4601,50 @@ impl TaskExecutor {
                         );
                     }
                 }
+
+                let forwarding_deadline =
+                    tokio::time::Instant::now() + NATIVE_SESSION_WATCHER_DRAIN_TIMEOUT;
+                for mut forwarding_task in forwarding_tasks {
+                    let remaining =
+                        forwarding_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        forwarding_task.abort();
+                        warn!(
+                            session_id = %session_id_owned,
+                            agent = ?agent_sw,
+                            "Session file watcher: timed out persisting drained native events"
+                        );
+                        continue;
+                    }
+                    match tokio::time::timeout(remaining, &mut forwarding_task).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => warn!(
+                            session_id = %session_id_owned,
+                            agent = ?agent_sw,
+                            error = %error,
+                            "Session file watcher: native event forwarder failed"
+                        ),
+                        Err(_) => {
+                            forwarding_task.abort();
+                            warn!(
+                                session_id = %session_id_owned,
+                                agent = ?agent_sw,
+                                "Session file watcher: timed out persisting drained native events"
+                            );
+                        }
+                    }
+                }
                 return;
             }
 
             // Phase 2: Watch for a new session file to appear in the directory
             let session_file = loop {
-                if tokio::time::Instant::now() >= deadline {
-                    debug!(
-                        session_id = %session_id_owned,
-                        "Session file watcher: timed out waiting for session file"
-                    );
-                    return;
+                if let Some(path) = find_newest_native_session_file(&session_root, agent_sw) {
+                    break path;
                 }
 
                 if !running_tasks.read().await.contains_key(&session_id_owned) {
                     return;
-                }
-
-                if let Some(path) = find_newest_native_session_file(&session_root, agent_sw) {
-                    break path;
                 }
 
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -4558,20 +4658,22 @@ impl TaskExecutor {
 
             // Phase 3: Create and start the appropriate watcher
             let mut watcher: Box<dyn SessionFileWatcher> = match agent_sw {
-                AgentSoftware::Claude => Box::new(
-                    ah_agents::session_watchers::ClaudeCodeSessionWatcher::new(session_file),
-                ),
+                AgentSoftware::Claude => {
+                    Box::new(ah_agents::session_watchers::ClaudeCodeSessionWatcher::new(
+                        session_file.clone(),
+                    ))
+                }
                 AgentSoftware::Codex => Box::new(
-                    ah_agents::session_watchers::CodexSessionWatcher::new(session_file),
+                    ah_agents::session_watchers::CodexSessionWatcher::new(session_file.clone()),
                 ),
                 AgentSoftware::Goose => Box::new(
-                    ah_agents::session_watchers::GooseSessionWatcher::new(session_file),
+                    ah_agents::session_watchers::GooseSessionWatcher::new(session_file.clone()),
                 ),
                 AgentSoftware::Opencode => Box::new(
-                    ah_agents::session_watchers::OpenCodeSessionWatcher::new(session_file),
+                    ah_agents::session_watchers::OpenCodeSessionWatcher::new(session_file.clone()),
                 ),
                 AgentSoftware::Grok => Box::new(
-                    ah_agents::session_watchers::GrokSessionWatcher::new(session_file),
+                    ah_agents::session_watchers::GrokSessionWatcher::new(session_file.clone()),
                 ),
                 _ => return,
             };
@@ -4588,16 +4690,52 @@ impl TaskExecutor {
                 }
             };
 
-            // Phase 4: Forward events to session store
+            // Phase 4: Forward events to the session store. Once the process
+            // exits, keep receiving until the watcher reaches the file size
+            // observed at that boundary; its offset advances only after all
+            // events from a read have entered this channel.
+            let mut task_running = true;
+            let mut drain_deadline = None;
             loop {
+                if !task_running {
+                    let caught_up = match std::fs::metadata(&session_file) {
+                        Ok(metadata) => watcher.current_offset() >= metadata.len(),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                        Err(_) => false,
+                    };
+                    if caught_up {
+                        break;
+                    }
+                    let deadline = drain_deadline.get_or_insert_with(|| {
+                        tokio::time::Instant::now() + NATIVE_SESSION_WATCHER_DRAIN_TIMEOUT
+                    });
+                    if tokio::time::Instant::now() >= *deadline {
+                        warn!(
+                            session_id = %session_id_owned,
+                            agent = ?agent_sw,
+                            session_file = %session_file.display(),
+                            "Session file watcher: timed out draining native session file"
+                        );
+                        break;
+                    }
+                }
+
                 tokio::select! {
                     event = rx.recv() => {
                         match event {
                             Some(session_event) => {
                                 if let Some(api_event) = session_file_event_to_api_event(&session_event) {
-                                    let _ = session_store
+                                    if let Err(error) = session_store
                                         .add_session_event(&session_id_owned, api_event)
-                                        .await;
+                                        .await
+                                    {
+                                        warn!(
+                                            session_id = %session_id_owned,
+                                            agent = ?agent_sw,
+                                            error = %error,
+                                            "Session file watcher: failed to persist native session event"
+                                        );
+                                    }
                                 }
                             }
                             None => {
@@ -4609,14 +4747,13 @@ impl TaskExecutor {
                             }
                         }
                     }
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {
-                        // Periodic check: is the task still running?
-                        if !running_tasks.read().await.contains_key(&session_id_owned) {
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                        task_running = running_tasks.read().await.contains_key(&session_id_owned);
+                        if !task_running {
                             debug!(
                                 session_id = %session_id_owned,
-                                "Session file watcher: task completed, stopping watcher"
+                                "Session file watcher: task completed, draining watcher"
                             );
-                            break;
                         }
                     }
                 }
@@ -4630,13 +4767,97 @@ impl TaskExecutor {
                     "Session file watcher: error stopping watcher"
                 );
             }
+
+            // `stop()` wakes the watcher, which drops its sender after any
+            // already-enqueued events. Drain those buffered events and wait for
+            // channel closure so persistence completes before this task joins.
+            let forwarding_deadline =
+                tokio::time::Instant::now() + NATIVE_SESSION_WATCHER_DRAIN_TIMEOUT;
+            loop {
+                let remaining =
+                    forwarding_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    warn!(
+                        session_id = %session_id_owned,
+                        agent = ?agent_sw,
+                        "Session file watcher: timed out persisting drained native events"
+                    );
+                    break;
+                }
+                match tokio::time::timeout(remaining, rx.recv()).await {
+                    Ok(Some(session_event)) => {
+                        if let Some(api_event) = session_file_event_to_api_event(&session_event) {
+                            if let Err(error) =
+                                session_store.add_session_event(&session_id_owned, api_event).await
+                            {
+                                warn!(
+                                    session_id = %session_id_owned,
+                                    agent = ?agent_sw,
+                                    error = %error,
+                                    "Session file watcher: failed to persist drained native session event"
+                                );
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        warn!(
+                            session_id = %session_id_owned,
+                            agent = ?agent_sw,
+                            "Session file watcher: timed out waiting for native event channel closure"
+                        );
+                        break;
+                    }
+                }
+            }
         });
+
+        if let Some(stale_task) = self
+            .session_file_watcher_tasks
+            .lock()
+            .await
+            .insert(session_id.to_string(), watcher_task)
+        {
+            stale_task.abort();
+            warn!(
+                session_id = %session_id,
+                "Replaced stale native session file watcher task"
+            );
+        }
 
         info!(
             session_id = %session_id,
             "Session file watcher task spawned"
         );
         Ok(())
+    }
+
+    /// Wait for a native session watcher to perform its final scan and persist
+    /// every event it already read. This must happen after removing the agent
+    /// from `running_tasks` and before publishing a terminal session status.
+    async fn await_session_file_watcher(&self, session_id: &str) {
+        let Some(mut watcher_task) =
+            self.session_file_watcher_tasks.lock().await.remove(session_id)
+        else {
+            return;
+        };
+
+        match tokio::time::timeout(NATIVE_SESSION_WATCHER_JOIN_TIMEOUT, &mut watcher_task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(
+                session_id = %session_id,
+                error = %error,
+                "Native session file watcher task failed during cleanup"
+            ),
+            Err(_) => {
+                watcher_task.abort();
+                warn!(
+                    session_id = %session_id,
+                    timeout = ?NATIVE_SESSION_WATCHER_JOIN_TIMEOUT,
+                    "Timed out waiting for native session file watcher cleanup"
+                );
+            }
+        }
     }
 
     /// Check if an observed event should trigger a snapshot using the filtered policy.
@@ -5581,6 +5802,33 @@ fn native_agent_home_dir(
     };
 
     Some(base_dir.join("agents").join(agent_name))
+}
+
+async fn wait_for_native_session_root_while_task_runs(
+    session_id: &str,
+    session_root: &Path,
+    running_tasks: &Arc<RwLock<HashMap<String, tokio::task::JoinHandle<AgentProcessOutcome>>>>,
+) -> bool {
+    loop {
+        // Check the filesystem before the running-task flag. Some agents create
+        // or atomically publish their native session directory as the process
+        // exits, and cleanup removes the running-task entry at that same
+        // boundary. The existing directory still deserves one final scan.
+        if session_root.exists() {
+            return true;
+        }
+
+        if !running_tasks.read().await.contains_key(session_id) {
+            debug!(
+                session_id,
+                session_root = %session_root.display(),
+                "Session file watcher: task ended before creating session directory"
+            );
+            return false;
+        }
+
+        tokio::time::sleep(NATIVE_SESSION_ROOT_POLL_INTERVAL).await;
+    }
 }
 
 fn agent_uses_multi_session_file_watcher(agent_software: AgentSoftware) -> bool {
@@ -7036,6 +7284,65 @@ mod tests {
         assert!(agent_uses_multi_session_file_watcher(AgentSoftware::Codex));
         assert!(agent_uses_multi_session_file_watcher(AgentSoftware::Claude));
         assert!(!agent_uses_multi_session_file_watcher(AgentSoftware::Grok));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_session_root_wait_survives_slow_first_agent_write() -> anyhow::Result<()> {
+        let log_path = m64_log_path("native_session_root_wait_survives_slow_first_agent_write")?;
+        std::fs::write(
+            &log_path,
+            "starting native-session root lifecycle regression\n",
+        )?;
+
+        let workspace = tempfile::tempdir()?;
+        let session_root = workspace.path().join(".codex").join("sessions");
+        let session_id = "slow-native-session";
+        let running_tasks: Arc<
+            RwLock<HashMap<String, tokio::task::JoinHandle<AgentProcessOutcome>>>,
+        > = Arc::new(RwLock::new(HashMap::new()));
+        running_tasks.write().await.insert(
+            session_id.to_string(),
+            tokio::spawn(async { std::future::pending::<AgentProcessOutcome>().await }),
+        );
+
+        let root_for_wait = session_root.clone();
+        let tasks_for_wait = Arc::clone(&running_tasks);
+        let wait = tokio::spawn(async move {
+            wait_for_native_session_root_while_task_runs(
+                session_id,
+                &root_for_wait,
+                &tasks_for_wait,
+            )
+            .await
+        });
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert!(
+            !wait.is_finished(),
+            "watcher must remain alive past the former 60-second deadline; log={}",
+            log_path.display()
+        );
+
+        std::fs::create_dir_all(&session_root)?;
+        tokio::time::advance(NATIVE_SESSION_ROOT_POLL_INTERVAL).await;
+        assert!(
+            timeout(Duration::from_secs(1), wait).await.map_err(|_| anyhow::anyhow!(
+                "native-session root wait did not finish; log={}",
+                log_path.display()
+            ))??,
+            "watcher must discover a root created after 61 seconds; log={}",
+            log_path.display()
+        );
+
+        if let Some(agent_task) = running_tasks.write().await.remove(session_id) {
+            agent_task.abort();
+        }
+        std::fs::write(
+            &log_path,
+            "starting native-session root lifecycle regression\nadvanced=61s\nroot_created=true\nroot_discovered=true\n",
+        )?;
+        Ok(())
     }
 
     #[test]
@@ -8654,6 +8961,26 @@ mod tests {
             "launch args must remain accepted by clap parsers: {args:?}"
         );
         assert!(args.windows(2).any(|pair| pair == ["--fs-snapshots", "agentfs"]));
+    }
+
+    #[test]
+    fn cow_overlay_provider_selection_preserves_native_preference() {
+        let zfs = vec!["zfs".to_string()];
+        let btrfs = vec!["btrfs".to_string()];
+        let unspecified = Vec::new();
+
+        assert_eq!(native_cow_overlay_provider(&zfs), Some("zfs"));
+        assert_eq!(native_cow_overlay_provider(&btrfs), Some("btrfs"));
+        assert_eq!(native_cow_overlay_provider(&unspecified), None);
+        assert_eq!(
+            delegated_cow_overlay_provider("cow-overlay", &unspecified),
+            "agentfs"
+        );
+        assert_eq!(delegated_cow_overlay_provider("overlay", &zfs), "agentfs");
+        assert_eq!(
+            delegated_cow_overlay_provider("overlay_fskit", &zfs),
+            "agentfs-fskit"
+        );
     }
 
     /// Verifies inject_message forwards input to the recorder socket.
@@ -11920,16 +12247,22 @@ mod tests {
         );
 
         dispatcher.set_session_status(remote_session_id, SessionStatus::Completed).await;
-        timeout(Duration::from_secs(2), async {
+        let events = timeout(Duration::from_secs(2), async {
             loop {
-                if registry.is_empty().await && orchestrator.vm_count() == 0 {
-                    return;
+                let events = session_store.get_session_events(session_id).await?;
+                if registry.is_empty().await
+                    && orchestrator.vm_count() == 0
+                    && remote_rest_handoff_cleanup_completed(&events)
+                {
+                    return Ok::<_, anyhow::Error>(events);
                 }
                 sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .context("local-VM retained launch was not cleaned after remote session completed")?;
+        .context(
+            "local-VM retained launch cleanup monitor did not finish after the remote session completed",
+        )??;
 
         assert!(registry.is_empty().await);
         assert_eq!(orchestrator.vm_count(), 0);
@@ -11939,7 +12272,6 @@ mod tests {
             delete_calls[0].args,
             vec![retained_vm_id.clone(), "force=true".to_string()]
         );
-        let events = session_store.get_session_events(session_id).await?;
         assert!(
             remote_rest_handoff_cleanup_completed(&events),
             "cleanup monitor should record completion after deleting retained local VM: {events:?}"

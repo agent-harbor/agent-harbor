@@ -137,6 +137,10 @@ async function captureWebVitals(page: Page) {
       // CLS observer
       try {
         let clsValue = 0;
+        // A stable page produces no layout-shift entries, so the observer
+        // callback never runs. Zero is the measured CLS in that case, not an
+        // unavailable metric.
+        results.cls = clsValue;
         const clsObserver = new PerformanceObserver(entryList => {
           for (const entry of entryList.getEntries()) {
             // @ts-expect-error - hadRecentInput is part of layout-shift entries

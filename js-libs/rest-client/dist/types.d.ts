@@ -667,6 +667,7 @@ export interface Session {
     /** Workspace mounted for this session. */
     workspace?: {
         snapshotProvider: string;
+        snapshotPreference?: string[];
         mountPath: string;
         host?: string;
         devcontainerDetails?: unknown;

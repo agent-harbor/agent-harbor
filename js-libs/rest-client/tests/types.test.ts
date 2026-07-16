@@ -910,6 +910,11 @@ describe('test_typescript_types_match_rust_contract', () => {
       prompt: 'Run the task',
       vcs: {},
       runtime: { type: 'local' },
+      workspace: {
+        snapshotProvider: 'cow-overlay',
+        snapshotPreference: ['zfs', 'btrfs'],
+        mountPath: '/workspace',
+      },
       agent: { type: 'codex', version: 'latest' },
       startingPointSelection,
       startingPointFallbackReason: fallbackReason,
@@ -928,6 +933,7 @@ describe('test_typescript_types_match_rust_contract', () => {
     };
 
     expect(session.startingPointSelection).toEqual(startingPointSelection);
+    expect(session.workspace?.snapshotPreference).toEqual(['zfs', 'btrfs']);
     expect(taskSession.startingPointSelection).toEqual(startingPointSelection);
     expect(taskSession.startingPointSelection?.kind).toBe('image-backed');
     expect(taskSession.startingPointSelection?.startingPointId).toBe('sp-m64-selected');

@@ -13,8 +13,24 @@ endpoints:
     scenarios: [complete-rest-health-readiness]
   - endpoint: GET /api/v1/openapi.json
     scenarios: [complete-rest-health-readiness]
-  - endpoint: GET /api/v1/desktop/remote-view
-    scenarios: [remote_view::returns_inactive_when_state_file_absent]
+  - endpoint: GET /api/v1/extras
+    scenarios: [extras_rest_lifecycle_covers_management_and_marketplace_routes]
+  - endpoint: POST /api/v1/extras
+    scenarios: [extras_rest_lifecycle_covers_management_and_marketplace_routes]
+  - endpoint: GET /api/v1/extras/{param}
+    scenarios: [extras_rest_lifecycle_covers_management_and_marketplace_routes]
+  - endpoint: DELETE /api/v1/extras/{param}
+    scenarios: [extras_rest_lifecycle_covers_management_and_marketplace_routes]
+  - endpoint: POST /api/v1/extras/install
+    scenarios: [extras_rest_lifecycle_covers_management_and_marketplace_routes]
+  - endpoint: POST /api/v1/extras/publish
+    scenarios: [extras_rest_lifecycle_covers_management_and_marketplace_routes]
+  - endpoint: GET /api/v1/marketplace/extras
+    scenarios:
+      [
+        extras_rest_lifecycle_covers_management_and_marketplace_routes,
+        browse_marketplace_lists_published_extras_with_capability_surface,
+      ]
   - endpoint: POST /api/v1/tasks
     scenarios:
       [complete-rest-m1-task-details-prompt-and-stop, complete-rest-m3-single-host-fleet-pin]
@@ -55,6 +71,18 @@ endpoints:
     scenarios: [complete-rest-m17-custom-form-feedback]
   - endpoint: GET /api/v1/feedback-client.js
     scenarios: [complete-rest-m17-custom-form-feedback]
+  - endpoint: GET /api/v1/login-requests
+    scenarios: [e2e_login_request_rest_resource]
+  - endpoint: GET /api/v1/login-requests/{param}
+    scenarios: [e2e_login_request_rest_resource]
+  - endpoint: GET /api/v1/login-requests/{param}/surface
+    scenarios: [e2e_headless_requester_viewer_gets_remote_view]
+  - endpoint: POST /api/v1/login-requests
+    scenarios: [e2e_login_request_rest_resource]
+  - endpoint: POST /api/v1/login-requests/{param}/transition
+    scenarios: [e2e_login_request_rest_resource]
+  - endpoint: POST /api/v1/tasks/{param}/login-requests
+    scenarios: [e2e_login_request_rest_resource]
   - endpoint: GET /api/v1/tasks/{id}/research-threads
     scenarios: [complete-rest-m1-task-details-prompt-and-stop]
   - endpoint: GET /api/v1/tasks/{id}/features
@@ -217,6 +245,10 @@ endpoints:
   - endpoint: POST /api/v1/sessions/{id}/prompt
     scenarios:
       [complete-rest-m1-task-details-prompt-and-stop, complete-rest-m18-cli-blackbox-against-server]
+  - endpoint: GET /api/v1/sessions/{param}/domain-approvals
+    scenarios: [verify_domain_approvals_rest_list_and_resolve]
+  - endpoint: POST /api/v1/sessions/{param}/domain-approvals/{param}/decision
+    scenarios: [verify_domain_approvals_rest_list_and_resolve]
   # SC32 RunningAgent — typed input / model selection / permission responses.
   # Commit 7bd056b3a landed the wire protocol, ah-rest-client helpers, and the
   # typed request envelopes for these three routes, but the server-side dispatch

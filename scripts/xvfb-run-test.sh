@@ -215,6 +215,64 @@ XVFB_PID=$!
 # Set the display for child processes
 export DISPLAY=":$DISPLAY_NUM"
 
+# WezTerm honors WEZTERM_UNIX_SOCKET for its mux-server endpoint, but still
+# takes a singleton pid-file lock below XDG_RUNTIME_DIR. Give WezTerm both a
+# private socket and a private child-only runtime namespace without changing
+# the wrapper's XDG_RUNTIME_DIR, which is also the discovery namespace for
+# unrelated services such as AgentFS.
+_runtime_parent="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
+if [[ ! -d "$_runtime_parent" ]] || [[ ! -w "$_runtime_parent" ]]; then
+  _runtime_parent="${TMPDIR:-/tmp}"
+fi
+XVFB_WEZTERM_RUNTIME_DIR=$(mktemp -d "${_runtime_parent%/}/agent-harbor-xvfb-wezterm.XXXXXXXX")
+chmod 700 "$XVFB_WEZTERM_RUNTIME_DIR"
+XVFB_WEZTERM_UNIX_SOCKET="$XVFB_WEZTERM_RUNTIME_DIR/srv.sock"
+export WEZTERM_UNIX_SOCKET="$XVFB_WEZTERM_UNIX_SOCKET"
+export WEZTERM_TEST_RUNTIME_ROOT="$XVFB_WEZTERM_RUNTIME_DIR"
+
+# Detached wezterm-mux-server processes outlive the command that spawned them.
+# On Linux, /proc preserves the environment with which each process started,
+# so the private socket is a reliable ownership boundary. Never use a global
+# pkill here: nested wrappers run concurrently with ah-mux tests.
+cleanup_owned_wezterm_mux_servers() {
+  local pid process_socket process_runtime_root
+  local -a owned_pids=()
+
+  while read -r pid; do
+    [[ -n "$pid" ]] || continue
+    [[ -r "/proc/$pid/environ" ]] || continue
+    process_socket=$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null |
+      sed -n 's/^WEZTERM_UNIX_SOCKET=//p' | tail -n 1)
+    process_runtime_root=$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null |
+      sed -n 's/^WEZTERM_TEST_RUNTIME_ROOT=//p' | tail -n 1)
+    if [[ "$process_socket" == "$XVFB_WEZTERM_UNIX_SOCKET" ||
+      "$process_runtime_root" == "$XVFB_WEZTERM_RUNTIME_DIR" ]]; then
+      owned_pids+=("$pid")
+    fi
+  done < <(pgrep -x wezterm-mux-ser 2>/dev/null || true)
+
+  if ((${#owned_pids[@]} == 0)); then
+    return
+  fi
+
+  kill "${owned_pids[@]}" 2>/dev/null || true
+  for _ in {1..20}; do
+    local -a alive_pids=()
+    for pid in "${owned_pids[@]}"; do
+      if kill -0 "$pid" 2>/dev/null; then
+        alive_pids+=("$pid")
+      fi
+    done
+    if ((${#alive_pids[@]} == 0)); then
+      return
+    fi
+    owned_pids=("${alive_pids[@]}")
+    sleep 0.05
+  done
+
+  kill -KILL "${owned_pids[@]}" 2>/dev/null || true
+}
+
 # Cleanup function
 cleanup() {
   local exit_code=$?
@@ -232,11 +290,11 @@ cleanup() {
     wait "$STREAM_PID" 2>/dev/null || true
   fi
 
-  # Stop any WezTerm mux-server that was spawned during the test.
-  # The --daemonize flag detaches it from the parent, so it survives the test
-  # process.  Kill it before stopping Xvfb so it doesn't linger.
-  pkill -x wezterm-mux-ser 2>/dev/null || true
-  rm -rf "${XDG_RUNTIME_DIR:-/tmp}/wezterm"
+  # Stop only WezTerm mux servers owned by this wrapper invocation. The
+  # --daemonize flag detaches them from the test command, so explicit cleanup
+  # is still required even though their socket directory is private.
+  cleanup_owned_wezterm_mux_servers
+  rm -rf "$XVFB_WEZTERM_RUNTIME_DIR"
 
   # Stop Xvfb
   if [[ -n "${XVFB_PID:-}" ]]; then
@@ -285,14 +343,6 @@ if ! xdpyinfo &>/dev/null 2>&1; then
   echo "ERROR: Xvfb did not become ready on $DISPLAY after 30s" >&2
   exit 1
 fi
-
-# Kill any existing WezTerm mux-server so it doesn't hold the PID-file lock.
-# The mux-server daemonizes and detaches from the parent shell, so it can
-# outlive previous Xvfb test runs.  We must kill it first, then remove state.
-if pkill -x wezterm-mux-ser 2>/dev/null; then
-  sleep 0.5
-fi
-rm -rf "${XDG_RUNTIME_DIR:-/tmp}/wezterm"
 
 # Build player command line arguments
 # For mpv: use --no-config for deterministic behavior (no user config surprises in CI)

@@ -10,7 +10,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::{
     Router,
-    routing::{get, post},
+    routing::{MethodRouter, get, post},
 };
 use clap::{Parser, Subcommand};
 use futures::stream;
@@ -2265,9 +2265,6 @@ async fn run_proxy_server(
 
     // Create Axum router for HTTP endpoints (same as test server)
     let proxy_for_chat = proxy.clone();
-    let proxy_for_responses = proxy.clone();
-    let proxy_for_responses_ws = proxy.clone();
-    let proxy_for_responses_ws_alias = proxy.clone();
     let proxy_for_responses_stream = proxy.clone();
     let proxy_for_messages = proxy.clone();
     let proxy_for_gemini = proxy.clone();
@@ -2275,10 +2272,8 @@ async fn run_proxy_server(
     let proxy_for_prepare_session = proxy.clone();
     let proxy_for_end_session = proxy.clone();
     let event_tx_chat = notification_event_tx.clone();
-    let event_tx_responses = notification_event_tx.clone();
     let event_tx_messages = notification_event_tx.clone();
     let event_tx_gemini = notification_event_tx.clone();
-    let notification_event_tx_alias = notification_event_tx.clone();
     let capture_all_chat = capture_all;
     let capture_all_responses = capture_all;
     let capture_all_messages = capture_all;
@@ -2302,60 +2297,24 @@ async fn run_proxy_server(
             )
             .route(
                 "/v1/responses",
-                post(move |headers: HeaderMap, body| {
-                    handle_openai_responses(
-                        proxy_for_responses.clone(),
-                        headers,
-                        body,
-                        event_tx_responses.clone(),
-                        capture_all_responses,
-                    )
-                })
-                .get({
-                    let p = proxy_for_responses_ws.clone();
-                    let tx = notification_event_tx.clone();
-                    move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
-                        let request_headers = extract_headers_for_proxy(&headers);
-                        let event_tx = tx.clone();
-                        async move {
-                            ws.on_upgrade(move |socket| {
-                                handle_openai_responses_websocket(
-                                    p,
-                                    socket,
-                                    request_headers,
-                                    event_tx,
-                                )
-                            })
-                        }
-                    }
-                }),
+                openai_responses_method_router(
+                    proxy.clone(),
+                    notification_event_tx.clone(),
+                    capture_all_responses,
+                ),
             )
-            // Codex 0.130+ strips the base_url path when opening the
-            // responses WebSocket (it connects to `ws://HOST:PORT/responses`
-            // rather than appending `/v1/responses` to the configured
-            // base_url). Mirror the same upgrade at `/responses` so the test
-            // harness works whether the agent honors `prefer_websockets:false`
-            // or not.
+            // Codex strips the base_url path for the Responses WebSocket and
+            // posts to the same root path when a custom HTTP-only provider is
+            // configured with a host-only URL. Mirror both methods here so
+            // switching transports does not turn a valid custom endpoint into
+            // an HTTP 405 before the first scenario request is captured.
             .route(
                 "/responses",
-                get({
-                    let p = proxy_for_responses_ws_alias.clone();
-                    let tx = notification_event_tx_alias.clone();
-                    move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
-                        let request_headers = extract_headers_for_proxy(&headers);
-                        let event_tx = tx.clone();
-                        async move {
-                            ws.on_upgrade(move |socket| {
-                                handle_openai_responses_websocket(
-                                    p,
-                                    socket,
-                                    request_headers,
-                                    event_tx,
-                                )
-                            })
-                        }
-                    }
-                }),
+                openai_responses_method_router(
+                    proxy.clone(),
+                    notification_event_tx.clone(),
+                    capture_all_responses,
+                ),
             )
             .route(
                 "/v1/responses/{id}/events",
@@ -2560,19 +2519,14 @@ async fn run_test_server(
     // Create Axum router for HTTP endpoints
     let proxy_for_chat = proxy.clone();
     let proxy_for_chat_compat = proxy.clone();
-    let proxy_for_responses = proxy.clone();
-    let proxy_for_responses_ws = proxy.clone();
-    let proxy_for_responses_ws_alias = proxy.clone();
     let proxy_for_responses_stream = proxy.clone();
     let proxy_for_messages = proxy.clone();
     let proxy_for_gemini = proxy.clone();
     let proxy_for_models = proxy.clone();
     let event_tx_chat = notification_event_tx.clone();
     let event_tx_chat_compat = notification_event_tx.clone();
-    let event_tx_responses = notification_event_tx.clone();
     let event_tx_messages = notification_event_tx.clone();
     let event_tx_gemini = notification_event_tx.clone();
-    let notification_event_tx_alias = notification_event_tx.clone();
     let cursor_state = CursorMockState::new(proxy.clone(), notification_event_tx.clone());
     let app = add_cursor_routes(
         Router::new()
@@ -2610,60 +2564,13 @@ async fn run_test_server(
             )
             .route(
                 "/v1/responses",
-                post(move |headers: HeaderMap, body| {
-                    handle_openai_responses(
-                        proxy_for_responses.clone(),
-                        headers,
-                        body,
-                        event_tx_responses.clone(),
-                        false,
-                    )
-                })
-                .get({
-                    let p = proxy_for_responses_ws.clone();
-                    let tx = notification_event_tx.clone();
-                    move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
-                        let request_headers = extract_headers_for_proxy(&headers);
-                        let event_tx = tx.clone();
-                        async move {
-                            ws.on_upgrade(move |socket| {
-                                handle_openai_responses_websocket(
-                                    p,
-                                    socket,
-                                    request_headers,
-                                    event_tx,
-                                )
-                            })
-                        }
-                    }
-                }),
+                openai_responses_method_router(proxy.clone(), notification_event_tx.clone(), false),
             )
-            // Codex 0.130+ strips the base_url path when opening the
-            // responses WebSocket (it connects to `ws://HOST:PORT/responses`
-            // rather than appending `/v1/responses` to the configured
-            // base_url). Mirror the same upgrade at `/responses` so the test
-            // harness works whether the agent honors `prefer_websockets:false`
-            // or not.
+            // Match the live proxy: host-only custom provider URLs use this
+            // root path for both HTTP and WebSocket Responses transports.
             .route(
                 "/responses",
-                get({
-                    let p = proxy_for_responses_ws_alias.clone();
-                    let tx = notification_event_tx_alias.clone();
-                    move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
-                        let request_headers = extract_headers_for_proxy(&headers);
-                        let event_tx = tx.clone();
-                        async move {
-                            ws.on_upgrade(move |socket| {
-                                handle_openai_responses_websocket(
-                                    p,
-                                    socket,
-                                    request_headers,
-                                    event_tx,
-                                )
-                            })
-                        }
-                    }
-                }),
+                openai_responses_method_router(proxy.clone(), notification_event_tx.clone(), false),
             )
             .route(
                 "/v1/responses/{id}/events",
@@ -4677,6 +4584,38 @@ fn openai_responses_failed_event(error_message: String, model: Option<&str>) -> 
     })
 }
 
+/// Build the shared HTTP/WebSocket Responses route used at both the canonical
+/// `/v1/responses` endpoint and the host-only `/responses` compatibility path.
+fn openai_responses_method_router(
+    proxy: Arc<tokio::sync::RwLock<LlmApiProxy>>,
+    event_tx: EventSender,
+    capture_all: bool,
+) -> MethodRouter {
+    let proxy_for_http = proxy.clone();
+    let event_tx_for_http = event_tx.clone();
+    post(move |headers: HeaderMap, body| {
+        handle_openai_responses(
+            proxy_for_http.clone(),
+            headers,
+            body,
+            event_tx_for_http.clone(),
+            capture_all,
+        )
+    })
+    .get(
+        move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
+            let request_headers = extract_headers_for_proxy(&headers);
+            let event_tx = event_tx.clone();
+            let proxy = proxy.clone();
+            async move {
+                ws.on_upgrade(move |socket| {
+                    handle_openai_responses_websocket(proxy, socket, request_headers, event_tx)
+                })
+            }
+        },
+    )
+}
+
 async fn handle_openai_responses(
     proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
     headers: HeaderMap,
@@ -4712,7 +4651,18 @@ async fn handle_openai_responses(
 
     // Process through the proxy and return the response (including SSE data)
     match proxy_guard.proxy_request(proxy_request).await {
-        Ok(response) => {
+        Ok(mut response) => {
+            // HTTP Responses requests carry their tool catalog on every turn,
+            // unlike the WebSocket transport where Codex sends it once in a
+            // warmup frame. Namespace the generated calls before either
+            // broadcasting or returning them so Codex 0.144 can dispatch
+            // collaboration tools instead of rejecting a bare `spawn_agent`
+            // call as unsupported.
+            if let Some(namespaces) =
+                openai_responses_declared_tool_namespaces(&request_payload_for_events)
+            {
+                apply_openai_responses_tool_namespaces_to_response(&mut response, &namespaces);
+            }
             if let Some(tx) = &event_tx {
                 // Tool-result notifications must be broadcast before returning the
                 // next model response so snapshots anchor after the completed tool
@@ -5098,6 +5048,38 @@ fn apply_openai_responses_tool_namespaces(
         }
         _ => {}
     }
+}
+
+/// Add declared tool namespaces to both representations a proxy response may
+/// carry. Scenario streaming responses use serialized SSE data, while live or
+/// non-streaming providers may return the JSON payload directly.
+fn apply_openai_responses_tool_namespaces_to_response(
+    response: &mut ProxyResponse,
+    namespaces: &std::collections::HashMap<String, String>,
+) {
+    apply_openai_responses_tool_namespaces(&mut response.payload, namespaces);
+
+    let Some(sse_data) = response.sse_data.as_mut() else {
+        return;
+    };
+    let mut rewritten = String::with_capacity(sse_data.len());
+    for chunk in sse_data.split_inclusive('\n') {
+        let line_len = chunk.trim_end_matches(['\r', '\n']).len();
+        let (line, ending) = chunk.split_at(line_len);
+        let Some(data) = line.strip_prefix("data: ") else {
+            rewritten.push_str(chunk);
+            continue;
+        };
+        let Ok(mut event) = serde_json::from_str::<serde_json::Value>(data) else {
+            rewritten.push_str(chunk);
+            continue;
+        };
+        apply_openai_responses_tool_namespaces(&mut event, namespaces);
+        rewritten.push_str("data: ");
+        rewritten.push_str(&event.to_string());
+        rewritten.push_str(ending);
+    }
+    *sse_data = rewritten;
 }
 
 fn openai_responses_payload_to_ws_events(payload: &serde_json::Value) -> Vec<serde_json::Value> {
@@ -6638,6 +6620,184 @@ mod tests {
                 .and_then(|value| value.as_str()),
             Some("server_error")
         );
+    }
+
+    /// HTTP Responses must preserve the namespace from Codex's declared tool
+    /// catalog on every generated function-call copy. Without it, Codex 0.144
+    /// reports collaboration calls such as `spawn_agent` as unsupported.
+    #[tokio::test]
+    async fn openai_responses_http_namespaces_declared_tool_calls() {
+        use std::io::Write as _;
+        use tower::ServiceExt as _;
+
+        struct FailureLog(std::path::PathBuf);
+
+        impl Drop for FailureLog {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let size = std::fs::metadata(&self.0).map(|entry| entry.len()).unwrap_or(0);
+                    let mut stderr = std::io::stderr().lock();
+                    let _ = writeln!(stderr, "test log: {} ({} bytes)", self.0.display(), size);
+                }
+            }
+        }
+
+        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("resolve workspace root");
+        let log_dir = workspace.join("target/test-logs/llm-api-proxy");
+        std::fs::create_dir_all(&log_dir).expect("create proxy test log directory");
+        let log_path = log_dir.join(format!(
+            "http-responses-tool-namespace-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let failure_log = FailureLog(log_path.clone());
+
+        let temp_dir = tempfile::TempDir::new().expect("temp dir");
+        let scenario_path = temp_dir.path().join("codex_http_namespace.yaml");
+        std::fs::write(
+            &scenario_path,
+            r#"
+name: codex_http_namespace
+server:
+  mode: mock
+  llmApiStyle: openai
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "delegate tests"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: "I'll delegate the tests."
+  - agentToolUse:
+      toolName: task
+      toolCallId: codex-http-spawn
+      args:
+        task_name: validation_tests
+        message: "Create validation tests"
+        fork_turns: all
+"#,
+        )
+        .expect("write HTTP namespace scenario");
+
+        let mut config = ProxyConfig::default();
+        config.scenario.enabled = true;
+        config.scenario.scenario_file = Some(scenario_path.to_string_lossy().to_string());
+        config.scenario.agent_type = Some("codex".to_string());
+        let proxy = Arc::new(tokio::sync::RwLock::new(
+            LlmApiProxy::new(config).await.expect("create proxy"),
+        ));
+        let request = serde_json::json!({
+            "model": "gpt-5",
+            "stream": true,
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "role": "developer",
+                    "tools": [{
+                        "type": "namespace",
+                        "name": "collaboration",
+                        "tools": [{
+                            "type": "function",
+                            "name": "spawn_agent",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "task_name": {"type": "string"},
+                                    "message": {"type": "string"},
+                                    "fork_turns": {"type": "string"}
+                                },
+                                "required": ["task_name", "message"],
+                                "additionalProperties": false
+                            }
+                        }]
+                    }]
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "delegate tests"}]
+                }
+            ]
+        });
+
+        let app = Router::new().route(
+            "/responses",
+            openai_responses_method_router(proxy, None, false),
+        );
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(axum::http::Method::POST)
+                    .uri("/responses")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(request.to_string()))
+                    .expect("build HTTP Responses request"),
+            )
+            .await
+            .expect("route root HTTP Responses request");
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("read HTTP Responses body");
+        let body = String::from_utf8(body.to_vec()).expect("HTTP Responses body is UTF-8");
+        let mut log = std::fs::File::create(&log_path).expect("create namespace test log");
+        writeln!(log, "status={status}\n{body}").expect("write namespace test log");
+
+        fn collect_spawn_namespaces(
+            value: &serde_json::Value,
+            namespaces: &mut Vec<Option<String>>,
+        ) {
+            match value {
+                serde_json::Value::Object(object) => {
+                    if object.get("type").and_then(serde_json::Value::as_str)
+                        == Some("function_call")
+                        && object.get("name").and_then(serde_json::Value::as_str)
+                            == Some("spawn_agent")
+                    {
+                        namespaces.push(
+                            object
+                                .get("namespace")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_string),
+                        );
+                    }
+                    for child in object.values() {
+                        collect_spawn_namespaces(child, namespaces);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        collect_spawn_namespaces(item, namespaces);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(status, axum::http::StatusCode::OK, "response body: {body}");
+        let mut namespaces = Vec::new();
+        for line in body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|line| *line != "[DONE]")
+        {
+            let event: serde_json::Value =
+                serde_json::from_str(line).expect("SSE data line should be JSON");
+            collect_spawn_namespaces(&event, &mut namespaces);
+        }
+        assert!(
+            namespaces.len() >= 2,
+            "expected output-item and completed-response function-call copies: {body}"
+        );
+        assert!(
+            namespaces.iter().all(|namespace| namespace.as_deref() == Some("collaboration")),
+            "every spawn_agent copy must carry the collaboration namespace: {namespaces:?}\n{body}"
+        );
+
+        drop(failure_log);
     }
 
     #[derive(Debug, Default)]

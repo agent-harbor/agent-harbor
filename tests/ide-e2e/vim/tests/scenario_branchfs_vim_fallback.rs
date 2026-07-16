@@ -95,12 +95,14 @@ async fn setup_branch(harness: &ScenarioHarness, name: &str) -> Result<BranchSet
     std::fs::create_dir_all(root.join("src"))?;
     std::fs::write(root.join(FILE_PATH), INITIAL)?;
     let task = post_task(harness, name, &root).await?;
+    cancel_placeholder_task(harness, &task).await?;
     let base = create_snapshot(harness, &root, &task.session_id, None, "base").await?;
     let branch_id = create_branch(harness, &base, &task.session_id, name).await?;
     Ok(BranchSetup { branch_id })
 }
 
 struct PostedTask {
+    task_id: String,
     session_id: String,
 }
 
@@ -131,6 +133,10 @@ async fn post_task(harness: &ScenarioHarness, title: &str, workspace: &Path) -> 
     });
     let value = post_json(harness, "/api/v1/tasks", &body).await?;
     Ok(PostedTask {
+        task_id: value["task_id"]
+            .as_str()
+            .context("task response did not include a task id")?
+            .to_owned(),
         session_id: value["session_ids"]
             .as_array()
             .and_then(|items| items.first())
@@ -138,6 +144,39 @@ async fn post_task(harness: &ScenarioHarness, title: &str, workspace: &Path) -> 
             .context("task response did not include a startup session id")?
             .to_owned(),
     })
+}
+
+async fn cancel_placeholder_task(harness: &ScenarioHarness, task: &PostedTask) -> Result<()> {
+    // The task exists only to establish the session ownership required by the
+    // snapshot and branch APIs. Quiesce it before Vim starts BranchFS I/O so a
+    // failed placeholder ACP launch cannot race the editor while the recorder
+    // drains its terminal status updates under a saturated workspace run.
+    let value = delete_json(harness, &format!("/api/v1/tasks/{}", task.task_id)).await?;
+    let status = value["status"]
+        .as_str()
+        .context("task cancellation response did not include a status")?;
+    anyhow::ensure!(
+        matches!(status, "cancelled" | "unchanged"),
+        "placeholder task cancellation returned {status}: {value}"
+    );
+    anyhow::ensure!(
+        value["affectedSessions"].as_array().is_some_and(|sessions| sessions.iter().any(
+            |session| {
+                session["id"].as_str() == Some(task.session_id.as_str())
+                    && session["status"].as_str() == Some("cancelled")
+            }
+        )) || value["skippedSessions"].as_array().is_some_and(|sessions| {
+            sessions.iter().any(|session| {
+                session["id"].as_str() == Some(task.session_id.as_str())
+                    && session["status"]
+                        .as_str()
+                        .is_some_and(|status| matches!(status, "failed" | "cancelled"))
+            })
+        }),
+        "placeholder session {} was absent from cancellation response: {value}",
+        task.session_id
+    );
+    Ok(())
 }
 
 async fn create_snapshot(
@@ -184,6 +223,14 @@ async fn post_json(harness: &ScenarioHarness, path: &str, body: &Value) -> Resul
     let response = http_client()?
         .post(format!("{}{}", harness.daemon_base_url(), path))
         .json(body)
+        .send()
+        .await?;
+    parse_response(response).await
+}
+
+async fn delete_json(harness: &ScenarioHarness, path: &str) -> Result<Value> {
+    let response = http_client()?
+        .delete(format!("{}{}", harness.daemon_base_url(), path))
         .send()
         .await?;
     parse_response(response).await
@@ -278,15 +325,15 @@ async fn run_vim_json(
         Err(_) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            bail!("Vim BranchFS fallback timed out; log: {}", log.display());
+            write_vim_process_log(&log, "timed out", &stdout_path, &stderr_path)?;
+            bail!(
+                "Vim BranchFS fallback timed out; log: {} ({} bytes)",
+                log.display(),
+                std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+            );
         }
     };
-    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
-    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
-    std::fs::write(
-        &log,
-        format!("status: {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"),
-    )?;
+    write_vim_process_log(&log, &status.to_string(), &stdout_path, &stderr_path)?;
     if !status.success() {
         bail!(
             "Vim exited with status {status}; log: {} ({} bytes)",
@@ -304,6 +351,21 @@ async fn run_vim_json(
     })?;
     serde_json::from_str(&json_text)
         .with_context(|| format!("parsing Vim JSON payload: {json_text}"))
+}
+
+fn write_vim_process_log(
+    log: &Path,
+    status: &str,
+    stdout_path: &Path,
+    stderr_path: &Path,
+) -> Result<()> {
+    let stdout = std::fs::read_to_string(stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(stderr_path).unwrap_or_default();
+    std::fs::write(
+        log,
+        format!("status: {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"),
+    )?;
+    Ok(())
 }
 
 fn fixture_path(name: &str) -> PathBuf {

@@ -319,6 +319,10 @@ fn rust_test_binary_env_respects_cargo_target_dir() -> anyhow::Result<()> {
             "{}{exe_suffix}",
             normalize(expected_debug.join("mock-agent"))
         );
+        let expected_extras_fixture_mcp = format!(
+            "{}{exe_suffix}",
+            normalize(expected_debug.join("extras_fixture_mcp"))
+        );
         let expected_llm_api_proxy = format!(
             "{}{exe_suffix}",
             normalize(expected_debug.join("llm-api-proxy"))
@@ -328,6 +332,10 @@ fn rust_test_binary_env_respects_cargo_target_dir() -> anyhow::Result<()> {
             ("AH_CLI_BINARY", expected_ah.as_str()),
             ("CARGO_BIN_EXE_ah", expected_ah.as_str()),
             ("CARGO_BIN_EXE_mock-agent", expected_mock_agent.as_str()),
+            (
+                "CARGO_BIN_EXE_extras_fixture_mcp",
+                expected_extras_fixture_mcp.as_str(),
+            ),
             ("LLM_API_PROXY_BIN", expected_llm_api_proxy.as_str()),
             (
                 "CARGO_BIN_EXE_llm-api-proxy",
@@ -400,16 +408,16 @@ fn just_precommit_cmd_defaults_to_prek() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Verifies that TUI helper programs required by workspace tests are present in
-/// the shared Rust test-binary build list.
+/// Verifies that helper programs spawned by workspace tests are present in the
+/// shared Rust test-binary build list.
 #[test]
-fn just_build_rust_test_binaries_includes_required_tui_helpers() -> anyhow::Result<()> {
+fn just_build_rust_test_binaries_includes_required_runtime_helpers() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
-    let log = unique_log(&tmp, "just-build-rust-test-binaries-tui-helpers");
+    let log = unique_log(&tmp, "just-build-rust-test-binaries-runtime-helpers");
 
     append_to_log(
         &log,
-        "Testing build-rust-test-binaries includes required TUI helper packages...",
+        "Testing build-rust-test-binaries includes required runtime helper packages...",
     )?;
 
     if !just_is_available() {
@@ -431,7 +439,12 @@ fn just_build_rust_test_binaries_includes_required_tui_helpers() -> anyhow::Resu
         &format!("CARGO_BUILD_RUST_TEST_BINARIES={shared_flags}"),
     )?;
 
-    for package in ["llm-api-proxy", "mock-tui-dashboard", "mock-session-viewer"] {
+    for package in [
+        "ah-agents",
+        "llm-api-proxy",
+        "mock-tui-dashboard",
+        "mock-session-viewer",
+    ] {
         let expected_flag = format!("-p {package}");
         if !includes_package_flag(&shared_flags, package) {
             append_to_log(
@@ -452,10 +465,22 @@ fn just_build_rust_test_binaries_includes_required_tui_helpers() -> anyhow::Resu
     )?;
 
     // The platform build list intentionally omits the TUI helpers on Windows
-    // because their only consumers — the PTY-based integration tests in
-    // `crates/ah-tui/tests/` and `crates/tui-testing/tests/` — are themselves
-    // `cfg(unix)`-gated. Asserting the helpers on the unix-only platform list
-    // matches that real coverage matrix.
+    // because their consumers are `cfg(unix)`-gated. `ah-agents` is asserted
+    // on every platform because the Extras fixture MCP is cross-platform.
+    let package = "ah-agents";
+    let expected_flag = format!("-p {package}");
+    if !includes_package_flag(&platform_flags, package) {
+        append_to_log(
+            &log,
+            &format!("ERROR: platform build flags omit {expected_flag}"),
+        )?;
+        panic_with_log(
+            &format!("platform build-rust-test-binaries flags omit {expected_flag}"),
+            &log,
+        );
+    }
+
+    // The remaining helpers are only consumed by Unix PTY-based tests.
     #[cfg(unix)]
     for package in ["llm-api-proxy", "mock-tui-dashboard", "mock-session-viewer"] {
         let expected_flag = format!("-p {package}");
@@ -473,7 +498,7 @@ fn just_build_rust_test_binaries_includes_required_tui_helpers() -> anyhow::Resu
 
     append_to_log(
         &log,
-        "just_build_rust_test_binaries_includes_required_tui_helpers: PASSED",
+        "just_build_rust_test_binaries_includes_required_runtime_helpers: PASSED",
     )?;
 
     Ok(())
