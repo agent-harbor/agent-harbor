@@ -335,7 +335,7 @@ pub struct PlanNewArgs {
     #[arg(long, value_name = "NAME")]
     pub browser_profile: Option<String>,
 
-    /// Per-service timeout in seconds (default: 600).
+    /// Per-service timeout in seconds (default: 3600 — 1 hour).
     #[arg(long, value_name = "SECONDS")]
     pub timeout: Option<u64>,
 
@@ -820,8 +820,9 @@ impl PlanNewArgs {
 }
 
 impl PlanNewArgs {
-    /// Default timeout for plan generation (10 minutes).
-    const PLAN_TIMEOUT: u64 = 600;
+    /// Default per-service timeout for plan generation and review dispatches
+    /// (1 hour) — an upper bound, not a fixed wait. Override with `--timeout`.
+    const PLAN_TIMEOUT: u64 = 3600;
 
     /// Execute the `ah plan new` command.
     #[allow(clippy::disallowed_methods)]

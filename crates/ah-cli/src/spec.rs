@@ -171,7 +171,7 @@ pub struct SpecNewArgs {
     #[arg(long, value_name = "NAME")]
     pub browser_profile: Option<String>,
 
-    /// Per-service timeout in seconds (default: 600).
+    /// Per-service timeout in seconds (default: 3600 — 1 hour).
     #[arg(long, value_name = "SECONDS")]
     pub timeout: Option<u64>,
 
@@ -574,8 +574,12 @@ impl RefinementDomain {
 }
 
 impl SpecNewArgs {
-    /// Default timeout for spec generation (10 minutes).
-    const SPEC_TIMEOUT: u64 = 600;
+    /// Default per-service timeout for spec generation and review dispatches
+    /// (1 hour). This is an upper bound, not a fixed wait — a deep-think review
+    /// of a large spec bundle can legitimately take several minutes, and Deep
+    /// Research longer, so the default is generous enough not to cut a slow
+    /// reviewer off mid-answer. Override with `--timeout`.
+    const SPEC_TIMEOUT: u64 = 3600;
 
     /// Execute the `ah spec` command.
     #[allow(clippy::disallowed_methods)]

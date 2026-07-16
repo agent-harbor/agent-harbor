@@ -415,7 +415,7 @@ pub struct DiscoverArgs {
     #[arg(long, value_name = "NAME")]
     pub browser_profile: Option<String>,
 
-    /// Per-service timeout in seconds (default: 600).
+    /// Per-service timeout in seconds (default: 3600 — 1 hour).
     #[arg(long, value_name = "SECONDS")]
     pub timeout: Option<u64>,
 
@@ -512,8 +512,9 @@ pub struct DiscoverArgs {
 }
 
 impl DiscoverArgs {
-    /// Default timeout for feature discovery (10 minutes).
-    const DISCOVERY_TIMEOUT: u64 = 600;
+    /// Default per-service timeout for feature discovery and review dispatches
+    /// (1 hour) — an upper bound, not a fixed wait. Override with `--timeout`.
+    const DISCOVERY_TIMEOUT: u64 = 3600;
 
     /// The execution engine this command runs on — always `agent-harbor`
     /// (the task-command default).
