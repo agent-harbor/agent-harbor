@@ -360,6 +360,13 @@ pub enum AgentActivityRow {
     /// Tool usage with execution state
     ToolUse {
         tool_name: String,
+        /// The actual command line the tool ran (e.g. the shell command for a
+        /// Bash/shell tool, extracted from the `tool_use` event args). `None`
+        /// for tools that carry no command string, in which case the RAN card
+        /// falls back to displaying the tool name. This is what the RAN card
+        /// renders on its `$ …` line so the card shows the real command
+        /// (`$ echo …`) rather than just the tool name (`$ Bash`).
+        command: Option<String>,
         tool_execution_id: String,
         last_line: Option<String>, // None = just started, Some = has output
         completed: bool,           // true when ToolResult received
@@ -2018,13 +2025,17 @@ pub fn process_activity_event_with_clock(
         }
         SessionEvent::ToolUse {
             tool_name,
+            tool_args,
             tool_execution_id,
             status,
             ..
         } => {
-            // Add new tool use entry
+            // Add new tool use entry, carrying the actual command line for
+            // shell/bash-like tools so the RAN card renders the real command
+            // (`$ echo …`) instead of just the tool name (`$ Bash`).
             let activity_entry = AgentActivityRow::ToolUse {
                 tool_name: tool_name.clone(),
+                command: command_from_tool_args(tool_name, tool_args),
                 tool_execution_id: tool_execution_id.clone(),
                 last_line: None,
                 completed: false,
@@ -2188,6 +2199,7 @@ pub fn process_activity_event_with_clock(
             // Add sandbox command as a tool use entry
             let activity_entry = AgentActivityRow::ToolUse {
                 tool_name: "sandbox".to_string(),
+                command: None,
                 tool_execution_id: execution_id.clone(),
                 last_line: Some(command.clone()),
                 completed: false,
@@ -2279,6 +2291,7 @@ pub fn process_activity_event_with_clock(
             };
             let activity_entry = AgentActivityRow::ToolUse {
                 tool_name: format!("cmd[{}]", pid),
+                command: None,
                 tool_execution_id: execution_id.clone(),
                 last_line: Some(command_str),
                 completed: false,
@@ -2631,6 +2644,29 @@ fn is_bash_like_tool(tool_name: &str) -> bool {
         || lower == "execute"
         || lower == "terminal"
         || lower == "run_command"
+}
+
+/// Extract the shell command line from a `tool_use` event's args, when the tool
+/// is a shell/bash-like tool.
+///
+/// Agent frameworks carry the command a shell tool ran in the tool_use event
+/// args under the `"command"` key (Claude Code's `Bash` tool, Codex's shell
+/// call, etc.). This lifts that string into the `AgentActivityRow::ToolUse` so
+/// the RAN card can render the actual command (`$ echo …`) rather than the tool
+/// name (`$ Bash`). Returns `None` for non-shell tools or when no non-empty
+/// command string is present, in which case the card falls back to the tool name.
+pub(crate) fn command_from_tool_args(
+    tool_name: &str,
+    tool_args: &serde_json::Value,
+) -> Option<String> {
+    if !is_bash_like_tool(tool_name) {
+        return None;
+    }
+    tool_args
+        .get("command")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn summarize_event_for_dashboard(event: &SessionEvent) -> Option<String> {

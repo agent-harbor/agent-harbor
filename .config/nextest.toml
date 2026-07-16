@@ -789,6 +789,20 @@ test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "120s", terminate-after = 6, grace-period = "20s" }
 
 [[profile.default.overrides]]
+# EG2b flagship: `egress_request_domain_e2e` drives the REAL `ah <agent>` binary
+# end-to-end through the LLM API Proxy for the dynamic domain-access (egress
+# broker) feature. It launches real agents multiple times per test (the
+# instructions-gating test twice per cell; the grant test once per cell inside a
+# real userns+slirp+nft sandbox running a multi-step probe with `ah agent
+# request-domain` + curl retries) across the Codex / Claude Code / OpenCode
+# matrix, so it needs a generous budget well beyond the default 60s ceiling.
+# Serialize under acp-spawn-heavy so the many proxy/agent/sandbox forks do not
+# flood the host.
+filter = 'package(acp-client-runs-scenario) & binary(egress_request_domain_e2e)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "120s", terminate-after = 10, grace-period = "20s" }
+
+[[profile.default.overrides]]
 filter = 'package(acp-client-runs-scenario) & binary(session_file_ahr_agreement) & test(session_file_agreement_grok)'
 test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }

@@ -717,6 +717,109 @@ struct ProxyCredentialMaterial {
     credential_info: AgentCredentialInfo,
 }
 
+/// The base-URL environment variables the per-agent launchers inject to point an
+/// agent at a non-default LLM endpoint. Scanned by [`llm_endpoint_egress_hosts`]
+/// so a provider override (e.g. an OpenRouter account, a self-hosted gateway)
+/// lands on the base egress allowlist accurately, not just the agent default.
+const LLM_BASE_URL_ENV_NAMES: [&str; 6] = [
+    "ANTHROPIC_BASE_URL",
+    "OPENAI_BASE_URL",
+    "OPENAI_API_BASE",
+    "CODEX_API_BASE",
+    "GEMINI_BASE_URL",
+    "GOOGLE_GEMINI_BASE_URL",
+];
+
+/// Push the bare host of `url` onto `hosts` (case-insensitively deduplicated),
+/// skipping URLs without an authority component.
+fn push_egress_host(hosts: &mut Vec<String>, url: &str) {
+    if let Some(host) = crate::agent::extras_launch::egress_host_from_url(url) {
+        if !hosts.iter().any(|existing| existing.eq_ignore_ascii_case(&host)) {
+            hosts.push(host);
+        }
+    }
+}
+
+/// EG3: the DNS host(s) the launched agent's own LLM traffic will reach.
+///
+/// The deny-by-default egress firewall (a third-party-Extra clamp, or
+/// `--allow-dynamic-domains`, which forces deny-by-default even with an empty
+/// Extra host list) must ALWAYS admit these so the sandboxed agent can actually
+/// talk to its model — otherwise the feature breaks the agent it is meant to
+/// protect. Everything ELSE stays gated behind an Extra declaration or a runtime
+/// domain grant.
+///
+/// Resolution order (first authoritative source wins):
+/// 1. An explicit endpoint override on the launch config (`--llm-api`,
+///    `--llm-api-proxy-url`, or an account whose provider sets `api_server`):
+///    the override is exactly where the agent connects.
+/// 2. Otherwise a base-URL env var the launcher injected for a non-default
+///    provider (e.g. `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL`).
+/// 3. Otherwise the agent's default provider endpoint
+///    (`api.anthropic.com` for Claude, `api.openai.com` for Codex, ...).
+///
+/// Returns bare hosts (no scheme/port/path), matching how the in-netns
+/// filtering resolver's allowlist matches DNS QNAMEs.
+fn llm_endpoint_egress_hosts(
+    api_server: Option<&str>,
+    launch_env: &[(String, String)],
+    agent_software: AgentSoftware,
+) -> Vec<String> {
+    let mut hosts: Vec<String> = Vec::new();
+
+    // 1. Explicit override is authoritative — it is literally the endpoint the
+    // agent is pointed at (the proxy URL in tests, a custom LLM URL in prod).
+    if let Some(api) = api_server.map(str::trim).filter(|s| !s.is_empty()) {
+        push_egress_host(&mut hosts, api);
+        return hosts;
+    }
+
+    // 2. No explicit override: honour any base-URL env the launcher injected for
+    // a non-default provider before falling back to the agent default.
+    for (key, value) in launch_env {
+        if LLM_BASE_URL_ENV_NAMES.contains(&key.as_str()) && !value.trim().is_empty() {
+            push_egress_host(&mut hosts, value.trim());
+        }
+    }
+
+    // 3. Fall back to the agent's default provider endpoint.
+    if hosts.is_empty() {
+        push_egress_host(
+            &mut hosts,
+            ProxyProviderKind::default_for_agent(agent_software).base_url(),
+        );
+    }
+
+    hosts
+}
+
+/// EG3: assemble the sandbox's deny-by-default base egress allowlist.
+///
+/// The list is the third-party-Extra-declared MCP hosts (`extras_hosts`) plus —
+/// whenever the egress firewall will actually be active — the agent's own LLM
+/// endpoint host(s) (`llm_hosts`). When the firewall is inactive the LLM hosts
+/// are NOT added, so a plain open-network launch is never silently forced onto
+/// the deny-by-default dynamic path (a non-empty host list is one of the two
+/// triggers for that path; see `sandbox_core::process` `dynamic` gating).
+///
+/// `firewall_active` mirrors that gate: true when a resolver control channel is
+/// wired (`--allow-dynamic-domains`) or an Extra already declared egress hosts.
+fn assemble_base_egress_allowlist(
+    extras_hosts: &[String],
+    llm_hosts: &[String],
+    firewall_active: bool,
+) -> Vec<String> {
+    let mut hosts: Vec<String> = extras_hosts.to_vec();
+    if firewall_active {
+        for llm_host in llm_hosts {
+            if !hosts.iter().any(|existing| existing.eq_ignore_ascii_case(llm_host)) {
+                hosts.push(llm_host.clone());
+            }
+        }
+    }
+    hosts
+}
+
 #[derive(Debug, Clone)]
 struct ProxyCredentialSessionMaterials {
     primary_account_name: String,
@@ -3600,6 +3703,48 @@ impl AgentStartArgs {
                         }
                     });
 
+                // EG3: the base egress allowlist must ALWAYS include the agent's
+                // own LLM endpoint whenever the deny-by-default egress firewall is
+                // active — otherwise the sandboxed agent cannot reach its model and
+                // the confinement feature breaks the very agent it protects. The
+                // firewall is active when a resolver control channel is wired
+                // (`--allow-dynamic-domains`) or a third-party Extra already
+                // declared reachable MCP hosts; that mirrors the `dynamic` gate in
+                // `sandbox_core::process`. We seed the resolver's base allowlist
+                // with the LLM host(s) so the in-netns filtering resolver resolves
+                // them and admits their IPs exactly like a granted host — nothing
+                // else is widened, so every OTHER host still requires an Extra
+                // declaration or a runtime domain grant.
+                let egress_firewall_active =
+                    resolver_control_fd.is_some() || !extras_egress_allowlist_hosts.is_empty();
+                let llm_egress_hosts = llm_endpoint_egress_hosts(
+                    config.api_server.as_deref(),
+                    &env_vars,
+                    agent_software,
+                );
+                if egress_firewall_active && llm_egress_hosts.is_empty() {
+                    // Fail closed loudly: we could not determine where the agent's
+                    // LLM lives, so we cannot open egress to it. The agent will be
+                    // unable to reach its model; surface it honestly rather than
+                    // opening the network.
+                    tracing::warn!(
+                        "egress firewall active but the agent's LLM endpoint host could not be \
+                         determined; the sandboxed agent may be unable to reach its model"
+                    );
+                }
+                let egress_allowlist_hosts = assemble_base_egress_allowlist(
+                    &extras_egress_allowlist_hosts,
+                    &llm_egress_hosts,
+                    egress_firewall_active,
+                );
+                if egress_firewall_active {
+                    tracing::info!(
+                        llm_hosts = ?llm_egress_hosts,
+                        extra_hosts = ?extras_egress_allowlist_hosts,
+                        "EG3: base egress allowlist seeded with the agent's LLM endpoint"
+                    );
+                }
+
                 let process_config = ProcessConfig {
                     command: full_cmd,
                     working_dir: Some(config.working_dir.to_string_lossy().to_string()),
@@ -3615,13 +3760,16 @@ impl AgentStartArgs {
                     // dynamic host allowlist below supersedes it). Kept empty so
                     // the sandbox takes the DNS-informed dynamic path.
                     egress_allowlist_ips: Vec::new(),
-                    // EX8b: deny-by-default DNS-informed dynamic per-host egress
-                    // allowlist. Empty unless a third-party Extra declared
-                    // reachable MCP hosts; when set, the sandbox installs the
+                    // EX8b/EG3: deny-by-default DNS-informed dynamic per-host
+                    // egress allowlist. Assembled above from any third-party-Extra
+                    // declared MCP hosts PLUS — whenever the egress firewall is
+                    // active — the agent's own LLM endpoint host (EG3), so the
+                    // sandboxed agent can always reach its model. Empty when the
+                    // firewall is inactive. When set, the sandbox installs the
                     // dynamic-set nftables `output` chain + an in-netns filtering
                     // DNS resolver that admits only these hosts' resolved IPs
                     // (tracking CDN rotation on every re-resolution).
-                    egress_allowlist_hosts: extras_egress_allowlist_hosts.clone(),
+                    egress_allowlist_hosts,
                     dns_upstream: None,
                     dns_min_ttl_secs: None,
                     resolver_control_fd,
@@ -10007,6 +10155,107 @@ fn scan_for_shim(dir: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    // ==================================================================
+    // EG3 — the base egress allowlist always includes the agent's LLM
+    // endpoint so a sandboxed agent can reach its model.
+    // ==================================================================
+
+    /// An explicit `--llm-api` / proxy URL is authoritative: its host (and only
+    /// its host, no scheme/port/path) is the LLM egress host.
+    #[test]
+    fn eg3_llm_host_from_explicit_api_server() {
+        let hosts =
+            llm_endpoint_egress_hosts(Some("http://localhost:8080/v1"), &[], AgentSoftware::Codex);
+        assert_eq!(hosts, vec!["localhost".to_string()]);
+
+        let hosts = llm_endpoint_egress_hosts(
+            Some("https://proxy.internal.example:9000"),
+            // A base-URL env is present but the explicit override wins.
+            &[(
+                "OPENAI_BASE_URL".to_string(),
+                "https://ignored.example".to_string(),
+            )],
+            AgentSoftware::Codex,
+        );
+        assert_eq!(hosts, vec!["proxy.internal.example".to_string()]);
+    }
+
+    /// With no explicit override, a base-URL env the launcher injected for a
+    /// non-default provider is honoured (accurate for e.g. OpenRouter accounts).
+    #[test]
+    fn eg3_llm_host_from_base_url_env() {
+        let hosts = llm_endpoint_egress_hosts(
+            None,
+            &[(
+                "OPENAI_BASE_URL".to_string(),
+                "https://openrouter.ai/api/v1".to_string(),
+            )],
+            AgentSoftware::Codex,
+        );
+        assert_eq!(hosts, vec!["openrouter.ai".to_string()]);
+    }
+
+    /// With neither an explicit override nor a base-URL env, the agent's default
+    /// provider endpoint is used (Claude → api.anthropic.com, Codex →
+    /// api.openai.com). This is the common `ah claude --allow-dynamic-domains`
+    /// production shape.
+    #[test]
+    fn eg3_llm_host_falls_back_to_agent_default_provider() {
+        assert_eq!(
+            llm_endpoint_egress_hosts(None, &[], AgentSoftware::Claude),
+            vec!["api.anthropic.com".to_string()]
+        );
+        assert_eq!(
+            llm_endpoint_egress_hosts(None, &[], AgentSoftware::Codex),
+            vec!["api.openai.com".to_string()]
+        );
+    }
+
+    /// The base allowlist admits the LLM host ALONGSIDE Extra-declared hosts when
+    /// the firewall is active, and dedupes case-insensitively.
+    #[test]
+    fn eg3_base_allowlist_includes_llm_host_when_firewall_active() {
+        let extras = vec!["mcp.vendor.example".to_string()];
+        let llm = vec!["api.anthropic.com".to_string()];
+        let assembled = assemble_base_egress_allowlist(&extras, &llm, true);
+        assert_eq!(
+            assembled,
+            vec![
+                "mcp.vendor.example".to_string(),
+                "api.anthropic.com".to_string()
+            ]
+        );
+
+        // Deduped case-insensitively when the LLM host already appears.
+        let extras = vec!["API.Anthropic.com".to_string()];
+        let assembled =
+            assemble_base_egress_allowlist(&extras, &["api.anthropic.com".to_string()], true);
+        assert_eq!(assembled, vec!["API.Anthropic.com".to_string()]);
+    }
+
+    /// When the firewall is INACTIVE (no resolver control channel, no Extra
+    /// hosts), the LLM host is NOT added — a plain open-network launch must never
+    /// be silently forced onto the deny-by-default dynamic path.
+    #[test]
+    fn eg3_base_allowlist_stays_empty_when_firewall_inactive() {
+        let assembled =
+            assemble_base_egress_allowlist(&[], &["api.anthropic.com".to_string()], false);
+        assert!(
+            assembled.is_empty(),
+            "LLM host must not be added when the egress firewall is inactive: {assembled:?}"
+        );
+    }
+
+    /// The `--allow-dynamic-domains` case: an empty Extra host list but an active
+    /// firewall (resolver control channel wired) still admits the LLM host, so a
+    /// real agent launched with only the domain knob can reach its model.
+    #[test]
+    fn eg3_dynamic_domains_only_still_admits_llm_host() {
+        let assembled =
+            assemble_base_egress_allowlist(&[], &["api.anthropic.com".to_string()], true);
+        assert_eq!(assembled, vec!["api.anthropic.com".to_string()]);
+    }
 
     #[test]
     fn sandbox_failure_context_mentions_disabled_network_egress() {

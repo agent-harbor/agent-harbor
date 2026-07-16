@@ -15,10 +15,13 @@
 //!    user-data dir, and detach it so it survives independently.
 //! 3. Start a [`WayvncProvider`] attached to the same compositor and serve a
 //!    noVNC browser client.
-//! 4. Persist remote-view state to the file the REST endpoint
-//!    (`GET /api/v1/desktop/remote-view`) reads, so the WebUI can surface the
-//!    viewer.
-//! 5. Block until Ctrl-C, then stop the provider and clear the state file.
+//! 4. Register the surface in the request-id-keyed login surface registry
+//!    (Interactive-Login-Requests M2), keyed by the owning `LoginRequest` id (or
+//!    a stable per-invocation id for a standalone call). The WebUI Inbox login
+//!    card reaches it through the request-scoped, owner-authorized
+//!    `/novnc/{request_id}/…` proxy — there is no global remote-view session.
+//! 5. Block until login is detected (or Ctrl-C), then stop the provider and tear
+//!    down the request's surface entry.
 //!
 //! This is Linux-focused: the nested-compositor + wayvnc path only exists on
 //! Linux. On other platforms the command returns a clear error.
@@ -35,13 +38,9 @@ use std::sync::mpsc::{self, Receiver};
 #[cfg(target_os = "linux")]
 use tokio::process::Command;
 #[cfg(target_os = "linux")]
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{sleep, timeout};
 
-use super::remote_view_cmd::{clear_state, save_state};
 use super::wayvnc_provider::WayvncProvider;
-
-#[cfg(target_os = "linux")]
-const MAX_LOGIN_TIMEOUT_SECS: u64 = 3600;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoginSessionSurface {
@@ -166,6 +165,20 @@ pub struct LoginSessionArgs {
     /// with Google") — the embedded Electron browser is rejected there.
     #[arg(long, value_enum, default_value_t = LoginBrowserChoice::Auto)]
     pub browser: LoginBrowserChoice,
+
+    /// The owning `LoginRequest` id (Interactive-Login-Requests M2). When set,
+    /// the surface is keyed by this id in the request-id-keyed surface registry
+    /// (replacing the single global remote-view state), and reached through the
+    /// request-scoped `/novnc/{request_id}/…` proxy. Absent for a standalone
+    /// invocation, which gets a stable per-process registry key instead.
+    #[arg(long)]
+    pub request_id: Option<String>,
+
+    /// The identity permitted to drive the surface (the request owner). When
+    /// set, the request-scoped `/novnc/` proxy rejects any other caller. Absent
+    /// applies no owner check (single-user local dev).
+    #[arg(long)]
+    pub owner: Option<String>,
 }
 
 impl LoginSessionArgs {
@@ -197,24 +210,72 @@ impl LoginSessionArgs {
                 self.profile
             );
         }
-        let surface = crate::display_session::LinuxLocalDesktopDetector::detect().login_surface();
-        let surface = match surface {
-            crate::display_session::LinuxLoginSurface::LocalDesktop => {
-                LoginSessionSurface::LocalDesktop
-            }
-            crate::display_session::LinuxLoginSurface::RemoteView => {
-                LoginSessionSurface::RemoteView
+        // Surface KIND selection (Interactive-Login-Requests M5, normative
+        // decision 5 — viewer-centric surface). When this login is driven by the
+        // durable `LoginRequest` model (a `request_id` is present), the surface
+        // transport must ALWAYS be the request-owned nested-Sway `DisplaySession`
+        // + `wayvnc`/`noVNC` bind (i.e. `RemoteView`), regardless of THIS
+        // process's environment: the requester may be a headless cloud executor
+        // with no display, yet the surface must be reachable so whoever opens the
+        // Inbox on their own device can drive it. Which handle the *viewer* is
+        // handed — a `RemoteView` `/novnc/` path or a `LocalDesktop` window
+        // handoff — is decided at surface-open time by the viewer's environment
+        // (the `/login-requests/{id}/surface` endpoint), not here by the
+        // requester's. The requester-side `LinuxLocalDesktopDetector` therefore
+        // only governs the legacy standalone invocation (no request id), where the
+        // launching TTY *is* the viewer.
+        let surface = if self.request_id.is_some() {
+            LoginSessionSurface::RemoteView
+        } else {
+            match crate::display_session::LinuxLocalDesktopDetector::detect().login_surface() {
+                crate::display_session::LinuxLoginSurface::LocalDesktop => {
+                    LoginSessionSurface::LocalDesktop
+                }
+                crate::display_session::LinuxLoginSurface::RemoteView => {
+                    LoginSessionSurface::RemoteView
+                }
             }
         };
-        run_login_session_with_profile_dir(
+        run_login_session_with_context(
             profile_dir,
             self.service,
             self.browser.resolve(self.service),
             surface,
             &self.novnc,
             &self.vnc,
+            LoginSurfaceContext {
+                request_id: self.request_id.clone(),
+                owner: self.owner.clone(),
+            },
         )
         .await
+    }
+}
+
+/// Identity of the durable `LoginRequest` that owns this surface, plus the
+/// owner permitted to drive it. The surface entry is keyed by `request_id` in
+/// the request-id-keyed registry (Interactive-Login-Requests M2), replacing the
+/// single global remote-view state file. When no request id is supplied (the
+/// standalone `ah desktop login-session` path predating the durable model), a
+/// stable per-invocation id is derived so the surface still gets its own
+/// isolated registry entry rather than a global one.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LoginSurfaceContext {
+    /// The owning `LoginRequest` id, when this login is driven by the durable
+    /// request model. `None` for the legacy standalone CLI invocation.
+    pub request_id: Option<String>,
+    /// The identity permitted to drive the surface (the request owner). `None`
+    /// applies no owner check (single-user local dev).
+    pub owner: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl LoginSurfaceContext {
+    /// The registry key for this surface: the durable request id when present,
+    /// otherwise a stable per-invocation id derived from the process id.
+    fn registry_key(&self) -> String {
+        self.request_id.clone().unwrap_or_else(|| format!("cli-{}", std::process::id()))
     }
 }
 
@@ -226,6 +287,28 @@ pub(crate) async fn run_login_session_with_profile_dir(
     surface: LoginSessionSurface,
     novnc: &str,
     vnc: &str,
+) -> Result<()> {
+    run_login_session_with_context(
+        profile_dir,
+        service,
+        browser,
+        surface,
+        novnc,
+        vnc,
+        LoginSurfaceContext::default(),
+    )
+    .await
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn run_login_session_with_context(
+    profile_dir: std::path::PathBuf,
+    service: LoginService,
+    browser: LoginSessionBrowser,
+    surface: LoginSessionSurface,
+    novnc: &str,
+    vnc: &str,
+    surface_ctx: LoginSurfaceContext,
 ) -> Result<()> {
     let _managed_chromium_dir = ensure_managed_chromium_user_data_dir(&profile_dir)?;
 
@@ -286,11 +369,30 @@ pub(crate) async fn run_login_session_with_profile_dir(
                 .start(&config)
                 .map_err(|e| anyhow!("Failed to start wayvnc remote-view host: {e}"))?;
 
+            // Register the surface in the request-id-keyed registry when the
+            // request enters `Pending` (Interactive-Login-Requests M2, normative
+            // decision 4). Each request owns its own entry — its wayvnc/noVNC
+            // endpoint, its detached host PIDs, its `/novnc/{id}/…` proxy scope —
+            // replacing the single global remote-view state file, so concurrent
+            // logins never collide. The engine is pinned to a real system
+            // Chromium (never Electron) regardless of provider.
+            let registry_key = surface_ctx.registry_key();
             let pids = provider.pids();
-            if let Err(error) = save_state(&status, &config, &pids) {
+            let entry = ah_domain_types::login_surface::LoginSurfaceEntry {
+                request_id: registry_key.clone(),
+                owner: surface_ctx.owner.clone(),
+                surface: ah_domain_types::login_surface::LoginSurface::remote_view(
+                    &registry_key,
+                    service.provider_str(),
+                ),
+                config: Some(config.clone()),
+                status: Some(status.clone()),
+                pids: pids.clone(),
+            };
+            if let Err(error) = super::login_surface_registry::register_surface(&entry) {
                 let _ = provider.stop();
-                clear_state();
-                return Err(error).context("Failed to persist remote-view state");
+                let _ = super::login_surface_registry::teardown_surface(&registry_key);
+                return Err(error).context("Failed to register login surface entry");
             }
 
             println!(
@@ -304,7 +406,9 @@ pub(crate) async fn run_login_session_with_profile_dir(
                 novnc
             );
             println!();
-            println!("Open the WebUI → /remote-view to view and complete the login.");
+            println!(
+                "Open the WebUI Inbox → the LOGIN REQUIRED task card to view and complete the login."
+            );
             match browser {
                 LoginSessionBrowser::EmbeddedAutomation => {
                     println!(
@@ -324,9 +428,12 @@ pub(crate) async fn run_login_session_with_profile_dir(
                 run_visible_login_with_display(profile_dir, service, browser, display_session)
                     .await;
 
+            // Tear the surface down on the (terminal) end of the login — the
+            // surface's lifetime is the request's lifetime, not a clock. This is
+            // the request-scoped replacement for `clear_state()`.
             println!("Shutting down remote-view session...");
             let _ = provider.stop();
-            clear_state();
+            let _ = super::login_surface_registry::teardown_surface(&registry_key);
             println!("Done.");
 
             outcome
@@ -370,7 +477,11 @@ async fn run_embedded_login_with_display(
 ) -> Result<()> {
     let provider_str = service.provider_str().to_string();
     let profile_root = profile_dir.clone();
-    let login_timeout = login_timeout_from_env()?;
+    // The login surface's lifetime is the request's lifetime, not a clock
+    // (Interactive-Login-Requests M2, normative decision 3): there is no
+    // `AH_LOGIN_TIMEOUT_SECS` bound. Pass an unbounded (zero-sentinel) timeout to
+    // the await-login RPC so it waits for as long as the request stays Pending.
+    let login_timeout = Duration::ZERO;
     let (pid_tx, pid_rx) = mpsc::sync_channel(1);
     let login = tokio::task::spawn_blocking(move || -> Result<String> {
         let electron_config = ah_core::find_electron_for_automation()
@@ -445,7 +556,6 @@ async fn run_real_chromium_login_with_display(
     let user_data_dir = ensure_managed_chromium_user_data_dir(&profile_dir)?;
 
     let browser_binary = crate::browser_profiles::commands::find_chromium_binary();
-    let login_timeout = login_timeout_from_env()?;
     let mut child = real_chromium_command(&browser_binary, &user_data_dir, service, &display_session)
         .spawn()
         .with_context(|| {
@@ -456,11 +566,10 @@ async fn run_real_chromium_login_with_display(
         })?;
 
     let provider = service_to_chat_service(service);
-    let deadline = if login_timeout.is_zero() {
-        None
-    } else {
-        Some(Instant::now() + login_timeout)
-    };
+    // No clock governs the login window (Interactive-Login-Requests M2, normative
+    // decision 3): it stays open for as long as the request is Pending, torn down
+    // only by a terminal transition (Ctrl-C / detected completion / the request
+    // registry teardown). There is no `AH_LOGIN_TIMEOUT_SECS` deadline.
 
     loop {
         let verify_display_session = display_session.detached_child_env();
@@ -509,14 +618,6 @@ async fn run_real_chromium_login_with_display(
             );
         }
 
-        if let Some(deadline) = deadline {
-            if Instant::now() >= deadline {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                bail!("timed out waiting for the real Chromium login to complete");
-            }
-        }
-
         tokio::select! {
             _ = sleep(Duration::from_secs(3)) => {}
             _ = tokio::signal::ctrl_c() => {
@@ -525,27 +626,6 @@ async fn run_real_chromium_login_with_display(
                 println!("\nAborted by user.");
                 return Err(anyhow!("login session aborted by user"));
             }
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn login_timeout_from_env() -> Result<Duration> {
-    match std::env::var("AH_LOGIN_TIMEOUT_SECS") {
-        Ok(value) => {
-            let seconds = value.parse::<u64>().with_context(|| {
-                format!("AH_LOGIN_TIMEOUT_SECS must be an integer number of seconds, got {value:?}")
-            })?;
-            if seconds > MAX_LOGIN_TIMEOUT_SECS {
-                bail!(
-                    "AH_LOGIN_TIMEOUT_SECS must be between 0 and {MAX_LOGIN_TIMEOUT_SECS} seconds"
-                );
-            }
-            Ok(Duration::from_secs(seconds))
-        }
-        Err(std::env::VarError::NotPresent) => Ok(Duration::ZERO),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            bail!("AH_LOGIN_TIMEOUT_SECS must contain valid UTF-8")
         }
     }
 }
@@ -747,15 +827,7 @@ mod tests {
     use super::*;
     use clap::Parser;
     #[cfg(target_os = "linux")]
-    use serial_test::serial;
-    #[cfg(target_os = "linux")]
-    use std::ffi::OsString;
-    #[cfg(target_os = "linux")]
-    use std::os::unix::ffi::OsStringExt;
-    #[cfg(target_os = "linux")]
     use std::sync::mpsc;
-    #[cfg(target_os = "linux")]
-    use std::sync::{Mutex, OnceLock};
     #[cfg(target_os = "linux")]
     use tempfile::TempDir;
 
@@ -763,45 +835,6 @@ mod tests {
     struct LoginSessionArgsCli {
         #[command(flatten)]
         args: LoginSessionArgs,
-    }
-
-    #[cfg(target_os = "linux")]
-    static LOGIN_TIMEOUT_ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-    #[cfg(target_os = "linux")]
-    fn login_timeout_env_lock() -> &'static Mutex<()> {
-        LOGIN_TIMEOUT_ENV_LOCK.get_or_init(|| Mutex::new(()))
-    }
-
-    #[cfg(target_os = "linux")]
-    struct LoginTimeoutEnvGuard {
-        previous: Option<OsString>,
-    }
-
-    #[cfg(target_os = "linux")]
-    impl LoginTimeoutEnvGuard {
-        fn set(value: Option<OsString>) -> Self {
-            let previous = std::env::var_os("AH_LOGIN_TIMEOUT_SECS");
-            unsafe {
-                match value {
-                    Some(value) => std::env::set_var("AH_LOGIN_TIMEOUT_SECS", value),
-                    None => std::env::remove_var("AH_LOGIN_TIMEOUT_SECS"),
-                }
-            }
-            Self { previous }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    impl Drop for LoginTimeoutEnvGuard {
-        fn drop(&mut self) {
-            unsafe {
-                match self.previous.take() {
-                    Some(value) => std::env::set_var("AH_LOGIN_TIMEOUT_SECS", value),
-                    None => std::env::remove_var("AH_LOGIN_TIMEOUT_SECS"),
-                }
-            }
-        }
     }
 
     #[test]
@@ -818,6 +851,139 @@ mod tests {
     #[test]
     fn default_service_is_chatgpt() {
         assert_eq!(LoginService::default(), LoginService::Chatgpt);
+    }
+
+    /// Interactive-Login-Requests M6 acceptance
+    /// (`e2e_desktop_login_session_uses_login_request`): `ah desktop
+    /// login-session` drives a `LoginRequest` end to end through the
+    /// request-id-keyed surface registry — NOT the removed global
+    /// `ah-remote-view-state.json` — with no `AH_LOGIN_TIMEOUT_SECS` governing
+    /// the window and no global state file created.
+    ///
+    /// The nested-compositor + real-browser tail cannot run in a unit test, so
+    /// this exercises the request-scoped invariants the command now guarantees:
+    ///
+    /// 1. The CLI accepts `--request-id`/`--owner`, binding the surface to a
+    ///    durable `LoginRequest` and its owner.
+    /// 2. A request id produces a request-scoped registry key (the request id
+    ///    itself), never the single-global path.
+    /// 3. Registering the surface for that request writes ONLY a request-scoped
+    ///    registry entry (`login-surface-<id>.json`) under the registry dir —
+    ///    there is no single-global state file — even with a tiny
+    ///    `AH_LOGIN_TIMEOUT_SECS` set (the lifetime is the request's, not a
+    ///    clock).
+    /// 4. The terminal teardown removes the request's entry.
+    ///
+    /// The complementary structural guarantee — that no code path reads or
+    /// writes the removed global `ah-remote-view-state.json` at all — is pinned
+    /// by `verify_no_global_remote_view_state_remains` in
+    /// `tests/login_request_m6.rs`.
+    #[test]
+    #[serial_test::serial(login_surface_registry)]
+    fn e2e_desktop_login_session_uses_login_request() {
+        use ah_domain_types::login_surface::{self, LoginSurface, LoginSurfaceEntry};
+
+        // A per-test surface registry dir so the request-scoped entry is
+        // isolated from other test processes.
+        let registry_dir = tempfile::tempdir().expect("registry dir");
+
+        struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.1 {
+                        Some(v) => std::env::set_var(self.0, v),
+                        None => std::env::remove_var(self.0),
+                    }
+                }
+            }
+        }
+        let _reg_guard = EnvGuard(
+            "AH_LOGIN_SURFACE_REGISTRY_DIR",
+            std::env::var_os("AH_LOGIN_SURFACE_REGISTRY_DIR"),
+        );
+        // A tiny former timeout must have no effect: the surface lifetime is the
+        // request lifetime, not a clock.
+        let _timeout_guard = EnvGuard(
+            "AH_LOGIN_TIMEOUT_SECS",
+            std::env::var_os("AH_LOGIN_TIMEOUT_SECS"),
+        );
+        unsafe {
+            std::env::set_var("AH_LOGIN_SURFACE_REGISTRY_DIR", registry_dir.path());
+            std::env::set_var("AH_LOGIN_TIMEOUT_SECS", "1");
+        }
+
+        // (1) The CLI binds the surface to a durable LoginRequest + owner.
+        let request_id = "login-req-m6-e2e";
+        let owner = "123e4567-e89b-12d3-a456-426614174000";
+        let args = LoginSessionArgsCli::parse_from([
+            "login-session",
+            "--service",
+            "gemini",
+            "--request-id",
+            request_id,
+            "--owner",
+            owner,
+        ])
+        .args;
+        assert_eq!(args.request_id.as_deref(), Some(request_id));
+        assert_eq!(args.owner.as_deref(), Some(owner));
+
+        // (2) A request id keys the surface by the request id itself (never a
+        //     global/single-session path).
+        #[cfg(target_os = "linux")]
+        {
+            let ctx = LoginSurfaceContext {
+                request_id: Some(request_id.to_string()),
+                owner: Some(owner.to_string()),
+            };
+            assert_eq!(ctx.registry_key(), request_id);
+            // A standalone (task-less) invocation still gets its OWN isolated,
+            // request-scoped key — not the removed global session.
+            let standalone = LoginSurfaceContext::default();
+            assert!(standalone.registry_key().starts_with("cli-"));
+            assert_ne!(standalone.registry_key(), request_id);
+        }
+
+        // (3) Registering the request's surface writes a request-scoped entry
+        //     and NO global state file, regardless of AH_LOGIN_TIMEOUT_SECS.
+        let entry = LoginSurfaceEntry {
+            request_id: request_id.to_string(),
+            owner: Some(owner.to_string()),
+            surface: LoginSurface::remote_view(request_id, "gemini"),
+            config: None,
+            status: None,
+            pids: vec![],
+        };
+        super::super::login_surface_registry::register_surface(&entry)
+            .expect("register request-scoped surface");
+
+        let loaded = login_surface::load_entry(request_id).expect("request-scoped entry present");
+        assert_eq!(loaded.request_id, request_id);
+        assert_eq!(loaded.owner.as_deref(), Some(owner));
+        // The registry dir holds the request-id-keyed entry — a request-scoped
+        // file, not a single-global one.
+        let expected_entry = registry_dir.path().join(format!("login-surface-{request_id}.json"));
+        assert!(
+            expected_entry.exists(),
+            "surface must be persisted request-scoped at {}",
+            expected_entry.display()
+        );
+        // Exactly one surface entry exists for this request; nothing global.
+        let entry_count = std::fs::read_dir(registry_dir.path())
+            .expect("read registry dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("login-surface-"))
+            .count();
+        assert_eq!(entry_count, 1, "exactly one request-scoped surface entry");
+
+        // (4) Terminal teardown removes the request's entry.
+        super::super::login_surface_registry::teardown_surface(request_id)
+            .expect("teardown request-scoped surface");
+        assert!(
+            login_surface::load_entry(request_id).is_none(),
+            "surface must be torn down on the request's terminal transition"
+        );
     }
 
     #[test]
@@ -1143,73 +1309,6 @@ mod tests {
                 dir.display()
             );
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[serial(login_timeout_env)]
-    fn login_timeout_defaults_to_unbounded_when_env_is_missing() {
-        let _env_lock = login_timeout_env_lock().lock().expect("environment lock");
-        let _env_guard = LoginTimeoutEnvGuard::set(None);
-
-        let timeout = login_timeout_from_env().expect("missing env should use default");
-        assert!(timeout.is_zero());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[serial(login_timeout_env)]
-    fn login_timeout_accepts_valid_env_values() {
-        let _env_lock = login_timeout_env_lock().lock().expect("environment lock");
-        let _env_guard = LoginTimeoutEnvGuard::set(Some(OsString::from("42")));
-
-        let timeout = login_timeout_from_env().expect("valid env value must parse");
-        assert_eq!(timeout, Duration::from_secs(42));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[serial(login_timeout_env)]
-    fn login_timeout_accepts_explicit_zero_as_no_expiry_sentinel() {
-        let _env_lock = login_timeout_env_lock().lock().expect("environment lock");
-        let _env_guard = LoginTimeoutEnvGuard::set(Some(OsString::from("0")));
-
-        let timeout = login_timeout_from_env().expect("zero must be accepted");
-        assert!(timeout.is_zero());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[serial(login_timeout_env)]
-    fn login_timeout_rejects_invalid_env_values() {
-        let _env_lock = login_timeout_env_lock().lock().expect("environment lock");
-        let _env_guard = LoginTimeoutEnvGuard::set(Some(OsString::from("not-a-number")));
-
-        let error = login_timeout_from_env().expect_err("invalid env value must fail");
-        assert!(error.to_string().contains("AH_LOGIN_TIMEOUT_SECS"));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[serial(login_timeout_env)]
-    fn login_timeout_rejects_non_utf8_env_values() {
-        let _env_lock = login_timeout_env_lock().lock().expect("environment lock");
-        let _env_guard =
-            LoginTimeoutEnvGuard::set(Some(OsString::from_vec(vec![0x66, 0x6f, 0x80, 0x6f])));
-
-        let error = login_timeout_from_env().expect_err("non-utf8 env value must fail");
-        assert!(error.to_string().contains("valid UTF-8"));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[serial(login_timeout_env)]
-    fn login_timeout_rejects_values_above_the_supported_cap() {
-        let _env_lock = login_timeout_env_lock().lock().expect("environment lock");
-        let _env_guard = LoginTimeoutEnvGuard::set(Some(OsString::from("3601")));
-
-        let error = login_timeout_from_env().expect_err("oversized env value must fail");
-        assert!(error.to_string().contains("between 0 and 3600 seconds"));
     }
 
     #[cfg(target_os = "linux")]

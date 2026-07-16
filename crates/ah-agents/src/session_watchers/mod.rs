@@ -77,6 +77,7 @@ pub mod codex;
 pub mod goose;
 pub mod grok;
 pub mod opencode;
+pub mod recorder_ingest;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

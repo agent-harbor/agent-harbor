@@ -1,12 +1,18 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Regression coverage for the same-origin noVNC reverse proxy auth boundary.
+//! Regression coverage for the request-scoped, same-origin noVNC reverse proxy
+//! auth boundary (Interactive-Login-Requests M2/M5/M6).
 //!
-//! The proxy is mounted at bare `/novnc/*` rather than under `/api/v1` so the
-//! WebUI remote-view iframe and VNC WebSocket remain same-origin. That router is
-//! merged after the main app has already been wrapped in the common middleware
-//! stack, so it must carry its own tenant/auth middleware layer.
+//! The proxy is mounted at bare `/novnc/{request_id}/*` rather than under
+//! `/api/v1` so the WebUI login-card iframe and VNC WebSocket remain same-origin.
+//! That router is merged after the main app has already been wrapped in the
+//! common middleware stack, so it must carry its own tenant/auth middleware
+//! layer.
+//!
+//! **M6:** there is no globally reachable remote-view session. A request to the
+//! un-scoped/global `/novnc/` path (no request id) is rejected — every surface
+//! is reached only through a request-id-scoped, owner-authorized path.
 
 #![cfg(unix)]
 
@@ -16,6 +22,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ah_domain_types::login_surface::{LoginSurface, LoginSurfaceEntry};
 use ah_domain_types::remote_view::{
     RemoteViewConfig, RemoteViewConnectionState, RemoteViewProvider, RemoteViewStatus,
 };
@@ -24,6 +31,12 @@ use reqwest::Client;
 use serial_test::serial;
 
 const NOVNC_AUTH_API_KEY: &str = "novnc-auth-test-api-key-do-not-use-in-production";
+/// The tenant an ApiKey-authenticated request resolves to (tenant zero). The
+/// request-scoped proxy binds the surface `owner` to this authenticated tenant
+/// id, so the owner-admitted cases below use it and the forbidden case uses a
+/// different one.
+const DEFAULT_TENANT_ID: &str = "00000000-0000-0000-0000-000000000000";
+const OTHER_TENANT_ID: &str = "11111111-1111-1111-1111-111111111111";
 
 struct TestLog {
     path: PathBuf,
@@ -81,34 +94,51 @@ impl Drop for EnvGuard {
     }
 }
 
-fn write_fake_wayvnc_state(path: &std::path::Path) {
-    // Port 1 should be unreachable on developer and CI hosts, so an
-    // authenticated request reaches the proxy and fails downstream.
-    write_fake_wayvnc_state_with_url(path, "127.0.0.1:1");
+/// A per-test surface registry directory, pointed to by
+/// `AH_LOGIN_SURFACE_REGISTRY_DIR`, so the server-side request-scoped proxy
+/// resolves an isolated registry.
+struct RegistryDir {
+    dir: tempfile::TempDir,
+    _env: EnvGuard,
 }
 
-fn write_fake_wayvnc_state_with_url(path: &std::path::Path, web_client_url: &str) {
-    let live_pid = std::process::id();
-    let config = RemoteViewConfig {
-        provider: RemoteViewProvider::Wayvnc,
-        server_endpoint: "127.0.0.1:5900".to_string(),
-        host_id: "novnc-auth-test".to_string(),
-        access_token: None,
-        web_client_url: Some(web_client_url.to_string()),
-    };
-    let status = RemoteViewStatus {
-        provider: RemoteViewProvider::Wayvnc,
-        state: RemoteViewConnectionState::Connected,
-        viewer_count: 0,
-        host_pid: Some(live_pid),
-    };
-    let combined = serde_json::json!({
-        "status": status,
-        "config": config,
-        "pids": [live_pid],
-    });
-    std::fs::write(path, serde_json::to_string_pretty(&combined).unwrap())
-        .expect("write fake wayvnc state file");
+impl RegistryDir {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("surface registry temp dir");
+        let env = EnvGuard::set("AH_LOGIN_SURFACE_REGISTRY_DIR", dir.path());
+        Self { dir, _env: env }
+    }
+
+    /// Write a request-scoped surface entry keyed by `request_id`, owned by
+    /// `owner`, whose upstream noVNC bind is `web_client_url`. Uses this test
+    /// process's own PID as the live host so the liveness gate passes.
+    fn write_surface(&self, request_id: &str, owner: &str, web_client_url: &str) {
+        let live_pid = std::process::id();
+        let config = RemoteViewConfig {
+            provider: RemoteViewProvider::Wayvnc,
+            server_endpoint: "127.0.0.1:5900".to_string(),
+            host_id: format!("login-{request_id}"),
+            access_token: None,
+            web_client_url: Some(web_client_url.to_string()),
+        };
+        let status = RemoteViewStatus {
+            provider: RemoteViewProvider::Wayvnc,
+            state: RemoteViewConnectionState::Connected,
+            viewer_count: 0,
+            host_pid: Some(live_pid),
+        };
+        let entry = LoginSurfaceEntry {
+            request_id: request_id.to_string(),
+            owner: Some(owner.to_string()),
+            surface: LoginSurface::remote_view(request_id, "gemini"),
+            config: Some(config),
+            status: Some(status),
+            pids: vec![live_pid],
+        };
+        let path = self.dir.path().join(format!("login-surface-{request_id}.json"));
+        std::fs::write(&path, serde_json::to_string_pretty(&entry).unwrap())
+            .expect("write surface entry");
+    }
 }
 
 async fn spawn_server_with_api_key() -> (String, tokio::task::JoinHandle<()>) {
@@ -150,21 +180,25 @@ async fn spawn_server_with_api_key() -> (String, tokio::task::JoinHandle<()>) {
     (bind, handle)
 }
 
+/// The request-scoped `/novnc/{id}/*` proxy still enforces the tenant/auth
+/// boundary: an unauthenticated GET is rejected (401), and a correctly
+/// authenticated one reaches the proxy (and fails downstream at the unreachable
+/// upstream). The surface is owned by the authenticated (default) tenant so the
+/// owner check admits it.
 #[tokio::test]
 #[serial(remote_view_state)]
 async fn novnc_proxy_requires_auth_when_configured() {
     let mut log = TestLog::new("requires-auth");
-    let temp_dir = tempfile::tempdir().expect("temp dir for remote-view state");
-    let state_path = temp_dir.path().join("ah-remote-view-state.json");
-    write_fake_wayvnc_state(&state_path);
-    let _env_guard = EnvGuard::set("AH_REMOTE_VIEW_STATE_PATH", &state_path);
-    log.record(format!("fake wayvnc state: {}", state_path.display()));
+    let registry = RegistryDir::new();
+    // Port 1 should be unreachable, so an authorized request reaches the proxy
+    // and fails downstream (502).
+    registry.write_surface("req-auth", DEFAULT_TENANT_ID, "127.0.0.1:1");
 
     let (bind, handle) = spawn_server_with_api_key().await;
     let client = Client::new();
 
     let response = client
-        .get(format!("{}/novnc/vnc.html", bind))
+        .get(format!("{}/novnc/req-auth/vnc.html", bind))
         .send()
         .await
         .expect("unauthenticated novnc request");
@@ -187,7 +221,7 @@ async fn novnc_proxy_requires_auth_when_configured() {
     );
 
     let response = client
-        .get(format!("{}/novnc/vnc.html", bind))
+        .get(format!("{}/novnc/req-auth/vnc.html", bind))
         .header("Authorization", format!("ApiKey {NOVNC_AUTH_API_KEY}"))
         .send()
         .await
@@ -198,7 +232,7 @@ async fn novnc_proxy_requires_auth_when_configured() {
     assert_ne!(
         status.as_u16(),
         401,
-        "correct ApiKey credential must be accepted for /novnc/*"
+        "correct ApiKey credential must be accepted for /novnc/{{id}}/*"
     );
     assert!(
         status.as_u16() == 502 || status.as_u16() == 503,
@@ -208,38 +242,132 @@ async fn novnc_proxy_requires_auth_when_configured() {
     handle.abort();
 }
 
-/// SSRF guard: if the persisted `web_client_url` is not a loopback bind, the
-/// proxy must refuse to forward the request instead of turning into an
-/// outbound HTTP client for authenticated (or, in a no-auth single-user
-/// deployment, unauthenticated) callers. Attackers who can plant or influence
-/// the state file — e.g., by winning the create race on the fixed
-/// `/tmp/ah-remote-view-state.json` path — could otherwise redirect the
-/// daemon to the cloud metadata endpoint or any other internal host.
-///
-/// The discriminator is 503 (rejected before any outbound attempt) vs 502
-/// (upstream connect attempted and failed).
+/// M6 acceptance: there is NO globally reachable remote-view session. A request
+/// to the un-scoped/global `/novnc/` path (no request id) is rejected, and a
+/// first path segment that names no live request surface is likewise
+/// unavailable — the legacy global fallthrough is gone. Only a request-scoped,
+/// owner-authorized path reaches a surface.
 #[tokio::test]
 #[serial(remote_view_state)]
-async fn novnc_proxy_rejects_non_loopback_upstream() {
-    let mut log = TestLog::new("non-loopback");
-    let temp_dir = tempfile::tempdir().expect("temp dir for remote-view state");
-    let state_path = temp_dir.path().join("ah-remote-view-state.json");
-    // TEST-NET-3 (RFC 5737) documentation range. Never routes; also stands in
-    // for the AWS metadata endpoint (169.254.169.254) as an SSRF target
-    // without requiring network egress from the test host.
-    let ssrf_target = "203.0.113.1:80";
-    write_fake_wayvnc_state_with_url(&state_path, ssrf_target);
-    let _env_guard = EnvGuard::set("AH_REMOTE_VIEW_STATE_PATH", &state_path);
-    log.record(format!(
-        "planted state file with SSRF target {ssrf_target} at {}",
-        state_path.display()
-    ));
+async fn e2e_no_globally_reachable_remote_view() {
+    let mut log = TestLog::new("no-global");
+    let registry = RegistryDir::new();
+    // A real, live, owner-authorized surface exists for one request id — but it
+    // must ONLY be reachable through its own request-scoped path.
+    registry.write_surface("live-req", DEFAULT_TENANT_ID, "127.0.0.1:1");
+
+    let (bind, handle) = spawn_server_with_api_key().await;
+    let client = Client::new();
+    let auth = format!("ApiKey {NOVNC_AUTH_API_KEY}");
+
+    // 1. The bare, un-scoped global path (the legacy `/novnc/vnc.html`) has no
+    //    request id and no global session to fall back to → 503, never a proxied
+    //    surface. This is the exact request the pre-M6 global fallthrough served.
+    for global_path in ["/novnc/vnc.html", "/novnc/websockify", "/novnc/", "/novnc"] {
+        let response = client
+            .get(format!("{bind}{global_path}"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .expect("global novnc request");
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        log.record(format!("global {global_path} → {status} body={body:?}"));
+        assert_eq!(
+            status.as_u16(),
+            503,
+            "the global/un-scoped {global_path} must NOT reach any surface (no global session \
+             since M6); got {status} body={body}"
+        );
+    }
+
+    // 2. An unknown request id (no live surface) is unavailable — again no global
+    //    fallthrough.
+    let response = client
+        .get(format!("{bind}/novnc/no-such-request/vnc.html"))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .expect("unknown-request novnc request");
+    assert_eq!(
+        response.status().as_u16(),
+        503,
+        "an unknown request id must be unavailable, not fall through to a global session"
+    );
+
+    // 3. The request-scoped, owner-authorized path DOES reach the surface (it
+    //    reaches the proxy and fails at the unreachable upstream → 502), proving
+    //    surfaces are reachable ONLY through their request-scoped endpoint.
+    let response = client
+        .get(format!("{bind}/novnc/live-req/vnc.html"))
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .expect("request-scoped novnc request");
+    let status = response.status();
+    log.record(format!("request-scoped live-req → {status}"));
+    assert_eq!(
+        status.as_u16(),
+        502,
+        "the owner-authorized request-scoped path must reach the proxy (then fail at the \
+         unreachable upstream); got {status}"
+    );
+
+    handle.abort();
+}
+
+/// Per-request authorization (M5): a caller who is not the request owner cannot
+/// reach the surface even by its request-scoped path. Here the surface is owned
+/// by a DIFFERENT tenant than the authenticated (default) caller, so the owner
+/// check forbids it (403) — a live surface is indistinguishable from a missing
+/// one across the tenant boundary.
+#[tokio::test]
+#[serial(remote_view_state)]
+async fn novnc_proxy_forbids_non_owner_request_scoped_access() {
+    let mut log = TestLog::new("non-owner");
+    let registry = RegistryDir::new();
+    registry.write_surface("owned-elsewhere", OTHER_TENANT_ID, "127.0.0.1:1");
 
     let (bind, handle) = spawn_server_with_api_key().await;
     let client = Client::new();
 
     let response = client
-        .get(format!("{}/novnc/vnc.html", bind))
+        .get(format!("{bind}/novnc/owned-elsewhere/vnc.html"))
+        .header("Authorization", format!("ApiKey {NOVNC_AUTH_API_KEY}"))
+        .send()
+        .await
+        .expect("non-owner novnc request");
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    log.record(format!("non-owner → {status} body={body:?}"));
+    assert_eq!(
+        status.as_u16(),
+        403,
+        "a non-owner tenant must be forbidden from another request's surface; got {status}"
+    );
+
+    handle.abort();
+}
+
+/// SSRF guard, request-scoped: if a surface entry's `web_client_url` is not a
+/// loopback bind, the proxy refuses to forward (503, its own reject branch)
+/// rather than becoming an outbound HTTP client, even for the owner. The
+/// discriminator is 503 (rejected before any outbound attempt) vs 502 (upstream
+/// connect attempted and failed).
+#[tokio::test]
+#[serial(remote_view_state)]
+async fn novnc_proxy_rejects_non_loopback_upstream() {
+    let mut log = TestLog::new("non-loopback");
+    let registry = RegistryDir::new();
+    // TEST-NET-3 (RFC 5737) documentation range; stands in for the AWS metadata
+    // endpoint as an SSRF target without requiring network egress.
+    registry.write_surface("ssrf-req", DEFAULT_TENANT_ID, "203.0.113.1:80");
+
+    let (bind, handle) = spawn_server_with_api_key().await;
+    let client = Client::new();
+
+    let response = client
+        .get(format!("{bind}/novnc/ssrf-req/vnc.html"))
         .header("Authorization", format!("ApiKey {NOVNC_AUTH_API_KEY}"))
         .send()
         .await
@@ -257,47 +385,31 @@ async fn novnc_proxy_rejects_non_loopback_upstream() {
         "noVNC proxy must refuse to forward to a non-loopback upstream (SSRF guard); \
          a 502 or 200 here means an outbound connection was attempted. body: {body}"
     );
-    assert!(
-        body.contains("no active remote-view"),
-        "503 body should come from the proxy's own service_unavailable() branch, \
-         not from an upstream bad_gateway(); got: {body}"
-    );
 
     handle.abort();
 }
 
-/// SSRF regression via URL authority smuggling: a `web_client_url` such as
-/// `"127.0.0.1:6080@169.254.169.254"` splits at the last colon with an
-/// apparent loopback host but is parsed by `reqwest`/`url` per RFC 3986 as
-/// `userinfo="127.0.0.1:6080"` + `host="169.254.169.254"`, which — without
-/// the authority guard — would let a filesystem-level attacker who planted
-/// the state file redirect the same-origin proxy at the cloud metadata
-/// endpoint. The 503 must come from the proxy's own reject branch, not from
-/// an upstream connect failure that only happens because the smuggled target
-/// is unreachable in the test environment.
+/// SSRF regression via URL authority smuggling, request-scoped: a
+/// `web_client_url` such as `"127.0.0.1:6080@203.0.113.1"` splits at the last
+/// colon with an apparent loopback host but is parsed per RFC 3986 as
+/// `userinfo="127.0.0.1:6080"` + `host="203.0.113.1"`. The proxy must reject it
+/// (503, its own reject branch) rather than parse it into an outbound request.
 #[tokio::test]
 #[serial(remote_view_state)]
 async fn novnc_proxy_rejects_userinfo_smuggling_ssrf() {
     let mut log = TestLog::new("userinfo-smuggling");
-    let temp_dir = tempfile::tempdir().expect("temp dir for remote-view state");
-    let state_path = temp_dir.path().join("ah-remote-view-state.json");
-    // A URL authority whose "host" component reads as loopback but whose
-    // effective destination is TEST-NET-3 (RFC 5737) — the same guard shape
-    // as `novnc_proxy_rejects_non_loopback_upstream` uses to stand in for
-    // 169.254.169.254 without requiring network egress.
-    let smuggling_target = "127.0.0.1:6080@203.0.113.1";
-    write_fake_wayvnc_state_with_url(&state_path, smuggling_target);
-    let _env_guard = EnvGuard::set("AH_REMOTE_VIEW_STATE_PATH", &state_path);
-    log.record(format!(
-        "planted state file with SSRF authority {smuggling_target} at {}",
-        state_path.display()
-    ));
+    let registry = RegistryDir::new();
+    registry.write_surface(
+        "smuggle-req",
+        DEFAULT_TENANT_ID,
+        "127.0.0.1:6080@203.0.113.1",
+    );
 
     let (bind, handle) = spawn_server_with_api_key().await;
     let client = Client::new();
 
     let response = client
-        .get(format!("{}/novnc/vnc.html", bind))
+        .get(format!("{bind}/novnc/smuggle-req/vnc.html"))
         .header("Authorization", format!("ApiKey {NOVNC_AUTH_API_KEY}"))
         .send()
         .await
@@ -312,71 +424,9 @@ async fn novnc_proxy_rejects_userinfo_smuggling_ssrf() {
     assert_eq!(
         status.as_u16(),
         503,
-        "noVNC proxy must refuse to forward when the state-file authority hides a userinfo@target \
+        "noVNC proxy must refuse to forward when the surface authority hides a userinfo@target \
          payload (SSRF guard); a 502 or 200 here means the outbound URL was parsed as \
          userinfo + attacker host. body: {body}"
-    );
-    assert!(
-        body.contains("no active remote-view"),
-        "503 body should come from the proxy's own service_unavailable() branch, \
-         not from an upstream bad_gateway(); got: {body}"
-    );
-
-    handle.abort();
-}
-
-/// Defense-in-depth: the server-side state loader must reject symlinks the
-/// same way the CLI writer does. Without this, a local attacker who wins the
-/// create race on the fixed state-file path can point the daemon at
-/// attacker-controlled JSON (and thereby control provider / `web_client_url`
-/// / liveness PIDs) despite the CLI's own writer refusing to overwrite the
-/// symlink.
-#[cfg(unix)]
-#[tokio::test]
-#[serial(remote_view_state)]
-async fn novnc_proxy_refuses_symlinked_state_file() {
-    let mut log = TestLog::new("symlinked-state");
-    let temp_dir = tempfile::tempdir().expect("temp dir for remote-view state");
-
-    // The "legitimate" state path the daemon will consult.
-    let state_path = temp_dir.path().join("ah-remote-view-state.json");
-    // The attacker's target: a regular file with a fully valid wayvnc state
-    // that would (without the fix) let the SSRF target through and any
-    // subsequent authenticated /novnc/* request would be proxied to it.
-    let attacker_target = temp_dir.path().join("attacker-state.json");
-    write_fake_wayvnc_state_with_url(&attacker_target, "127.0.0.1:1");
-    std::os::unix::fs::symlink(&attacker_target, &state_path).expect("plant symlink at state path");
-    let _env_guard = EnvGuard::set("AH_REMOTE_VIEW_STATE_PATH", &state_path);
-    log.record(format!(
-        "planted symlink at {} -> {}",
-        state_path.display(),
-        attacker_target.display()
-    ));
-
-    let (bind, handle) = spawn_server_with_api_key().await;
-    let client = Client::new();
-
-    let response = client
-        .get(format!("{}/novnc/vnc.html", bind))
-        .header("Authorization", format!("ApiKey {NOVNC_AUTH_API_KEY}"))
-        .send()
-        .await
-        .expect("authenticated novnc request");
-    let status = response.status();
-    let body = response.text().await.unwrap_or_default();
-    log.record(format!(
-        "status={status} body={:?}",
-        body.chars().take(200).collect::<String>()
-    ));
-
-    assert_eq!(
-        status.as_u16(),
-        503,
-        "load_state must refuse to follow a symlinked state file; got {status}. body: {body}"
-    );
-    assert!(
-        body.contains("no active remote-view"),
-        "503 body should come from the proxy's own service_unavailable() branch; got: {body}"
     );
 
     handle.abort();

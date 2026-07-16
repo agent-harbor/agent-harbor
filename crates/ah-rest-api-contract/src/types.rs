@@ -6114,6 +6114,46 @@ pub struct LoginRequestFilterQuery {
     pub offset: Option<i64>,
 }
 
+/// Query parameters describing the **viewer's** environment when opening a login
+/// Inbox item, driving the viewer-centric surface decision
+/// (Interactive-Login-Requests M5, normative decision 5).
+///
+/// GET /api/v1/login-requests/{id}/surface query parameters. The surface KIND is
+/// decided by where the Inbox item is opened (these flags), not where the
+/// request was raised. Both default to `false` (a remote/browser viewer, the
+/// hosted common case), so a viewer that omits them is served the
+/// viewer-reachable `RemoteView` surface.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LoginSurfaceViewerQuery {
+    /// The viewer is opening the Inbox item on the Agent Harbor host itself.
+    #[serde(rename = "onAhHost", alias = "on_ah_host", default)]
+    pub on_ah_host: bool,
+    /// The viewer's environment has a usable interactive display server.
+    #[serde(rename = "hasLocalDisplay", alias = "has_local_display", default)]
+    pub has_local_display: bool,
+}
+
+/// Response body describing the surface a viewer should present for a login
+/// request, selected viewer-centrically (Interactive-Login-Requests M5).
+///
+/// GET /api/v1/login-requests/{id}/surface response. The `kind` and viewer
+/// `handle` are chosen by the viewer's environment (`LoginSurfaceViewerQuery`);
+/// the engine is always a real system Chromium.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct LoginSurfaceResponse {
+    /// The owning login request id (the surface registry key).
+    pub request_id: String,
+    /// The surface kind decided for this viewer (`local_desktop` | `remote_view`).
+    pub kind: String,
+    /// The viewer-reachable handle: the request-scoped `/novnc/` path for a
+    /// `RemoteView` surface, or absent for a `LocalDesktop` window handoff.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+}
+
 // =============================================================================
 // Fleet Availability API Types (M12.3)
 // =============================================================================
