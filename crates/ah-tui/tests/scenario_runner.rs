@@ -983,6 +983,7 @@ impl DualScenarioRunner {
         fixture_path: &std::path::Path,
         width: u16,
         height: u16,
+        agent_display_name: Option<String>,
     ) -> Self {
         let scenario_name = scenario_name.into();
 
@@ -1002,7 +1003,7 @@ impl DualScenarioRunner {
         // Deterministic clock BEFORE any event injection, mirroring ScenarioRunner.
         activity.set_clock(Arc::new(ManualClock::new()));
 
-        let session = SwitchableSession::new(
+        let mut session = SwitchableSession::new(
             ActiveUi::Native,
             native,
             activity,
@@ -1011,6 +1012,10 @@ impl DualScenarioRunner {
             Settings::default(),
             Theme::default(),
         );
+        // Name the destination TUI in the Activity view's footer switch affordance
+        // (e.g. " F4 Switch to Codex TUI ") so the paired goldens reflect the
+        // recorded agent's identity.
+        session.set_agent_display_name(agent_display_name);
 
         let mut reader = ah_recorder::AhrReader::new(fixture_path)
             .unwrap_or_else(|e| panic!("open .ahr fixture {}: {e}", fixture_path.display()));

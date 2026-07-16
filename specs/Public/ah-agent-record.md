@@ -337,7 +337,13 @@ The SessionViewer and the Agent Activity TUI (see
 [`Agent-Activity-TUI-PRD.md`](Agent-Activity-TUI-PRD.md)) are two views of the
 **same running session**. The user switches between them at run time — pressing
 `keys:toggle-agent-activity-ui` or clicking the **switch affordance in the
-footer** (a `Native ⇄ Activity` control). The switch is not a start-up choice:
+footer**. That affordance names its destination and is prefixed with the
+resolved key hint (the key currently bound to `keys:toggle-agent-activity-ui`,
+honoring user overrides): the native SessionViewer shows "`<key> Switch to AH
+TUI`" (e.g. `F4 Switch to AH TUI`), and the Agent Activity TUI shows "`<key>
+Switch to <agent> TUI`" naming the recorded third-party agent (e.g. `F4 Switch
+to Codex TUI`), falling back to "`Switch to Native TUI`" when the agent identity
+is unknown. The switch is not a start-up choice:
 both view models stay hydrated while hidden (the SessionViewer keeps feeding PTY
 bytes to its vt100 `TerminalState`; the Agent Activity view keeps feeding the
 structured `SessionEvent` stream), so flipping is instantaneous and loss-free.

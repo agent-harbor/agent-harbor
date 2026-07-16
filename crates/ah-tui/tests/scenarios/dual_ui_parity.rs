@@ -39,6 +39,17 @@ fn fixture_path(agent: &str) -> PathBuf {
     dual_ui_fixture_dir().join(format!("{agent}.ahr"))
 }
 
+/// The canonical display name for a recorded agent, matching
+/// `AgentSoftware::display_name()` — this is what the Activity view's footer
+/// switch affordance names (" F4 Switch to <Agent> TUI ").
+fn agent_display_name(agent: &str) -> Option<String> {
+    match agent {
+        "codex" => Some("Codex".to_string()),
+        "claude" => Some("Claude Code".to_string()),
+        _ => None,
+    }
+}
+
 /// Real recorded-agent native-TUI tokens. Each is chrome the actual third-party
 /// agent (Codex / Claude Code) prints to its own terminal — NONE of these are
 /// produced by the SessionViewer frame or status bar, so their presence proves
@@ -128,7 +139,13 @@ fn test_dual_ui_golden_capture_emits_both_snapshots() {
         path.display()
     );
 
-    let mut runner = DualScenarioRunner::from_fixture("dual_ui_capture", &path, WIDTH, HEIGHT);
+    let mut runner = DualScenarioRunner::from_fixture(
+        "dual_ui_capture",
+        &path,
+        WIDTH,
+        HEIGHT,
+        agent_display_name("codex"),
+    );
 
     // The fixture is a genuine recorder capture: real PTY bytes AND structured
     // events from one session.
@@ -196,7 +213,13 @@ fn e2e_dual_ui_parity_scenario_captures_match_moment() {
         );
 
         let scenario = format!("dual_ui_parity_{agent}");
-        let mut runner = DualScenarioRunner::from_fixture(&scenario, &path, WIDTH, HEIGHT);
+        let mut runner = DualScenarioRunner::from_fixture(
+            &scenario,
+            &path,
+            WIDTH,
+            HEIGHT,
+            agent_display_name(agent),
+        );
         assert!(
             runner.total_agent_events() >= 1,
             "fixture {agent} must carry >= 1 RecAgentEvent hydrated into the Activity view (got {})",

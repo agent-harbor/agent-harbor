@@ -7518,6 +7518,14 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 Vec::new()
             },
             workspace_root: viewer_workspace_root.clone(),
+            // Name the destination TUI in the Activity view's footer switch
+            // affordance from the recorder's agent software (e.g. "Codex",
+            // "Claude Code"); `None` ⇒ "Switch to Native TUI".
+            agent_display_name: args
+                .agent_software
+                .as_deref()
+                .and_then(|value| value.parse::<AgentSoftware>().ok())
+                .map(|software| software.display_name().to_string()),
         };
         // Best-effort playback; don't fail the recording if the viewer errors.
         if let Err(err) = run_session_viewer(deps).await {

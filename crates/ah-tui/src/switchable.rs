@@ -49,12 +49,30 @@ use crate::view_model::session_viewer_model::{
     SESSION_VIEWER_MODE, SessionViewerMouseAction, SessionViewerViewModel,
 };
 
-/// Footer affordance label shown by the native SessionViewer — clicking it (or
-/// pressing the bound key) flips to the Agent Activity UI.
-pub const SWITCH_LABEL_TO_ACTIVITY: &str = " \u{21C4} Activity (F4) ";
-/// Footer affordance label shown by the Agent Activity UI — clicking it (or
-/// pressing the bound key) flips to the native SessionViewer.
-pub const SWITCH_LABEL_TO_NATIVE: &str = " \u{21C4} Native (F4) ";
+/// Build the footer affordance label shown by the **native** SessionViewer —
+/// clicking it (or pressing the bound key) flips to the Agent Activity UI. The
+/// copy names the destination UI (the Agent Harbor Activity UI, "AH TUI") and is
+/// prefixed with the dynamically-resolved key hint (e.g. `F4`) when a binding
+/// exists. One space of padding on each side keeps the clickable segment legible.
+pub fn switch_label_to_activity(key: Option<&str>) -> String {
+    match key {
+        Some(k) => format!(" {k} Switch to AH TUI "),
+        None => " Switch to AH TUI ".to_string(),
+    }
+}
+
+/// Build the footer affordance label shown by the **Agent Activity** UI —
+/// clicking it (or pressing the bound key) flips to the native third-party agent
+/// TUI. The copy names the destination agent's TUI (e.g. `Codex`, `Claude Code`)
+/// and is prefixed with the dynamically-resolved key hint when a binding exists.
+/// Falls back to "Native" when the recorded agent's identity is unknown/generic.
+pub fn switch_label_to_native(key: Option<&str>, agent: Option<&str>) -> String {
+    let agent = agent.unwrap_or("Native");
+    match key {
+        Some(k) => format!(" {k} Switch to {agent} TUI "),
+        None => format!(" Switch to {agent} TUI "),
+    }
+}
 
 /// Which of the two co-owned UIs is currently rendered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,6 +336,12 @@ pub struct SwitchableSession {
     /// A pending external-mux editor launch the outer loop should dispatch (kept
     /// out of this struct so it stays side-effect free and unit-testable).
     pending_external_open: Option<ExternalOpen>,
+
+    /// Display name of the third-party agent this session is recording (e.g.
+    /// "Codex", "Claude Code"), used to name the destination TUI in the Activity
+    /// view's footer switch affordance. `None` when the agent identity is
+    /// unknown/generic — the label then falls back to "Switch to Native TUI".
+    agent_display_name: Option<String>,
 }
 
 /// State for an active click-to-open disambiguation popup.
@@ -419,7 +443,7 @@ impl SwitchableSession {
             ActiveUi::Activity => &activity_config,
         });
         let switcher = ViewSwitcher::primary(active.is_activity());
-        Self {
+        let mut session = Self {
             active,
             native,
             activity,
@@ -448,7 +472,45 @@ impl SwitchableSession {
             file_open_seq: 0,
             last_open: None,
             pending_external_open: None,
-        }
+            agent_display_name: None,
+        };
+        // Compute the dynamic footer switch labels (resolved key + agent name)
+        // and push them onto both view models, so the render sites draw the copy
+        // without re-resolving the keymap on every frame.
+        session.refresh_switch_labels();
+        session
+    }
+
+    /// Resolve the display string of the **primary** key currently bound to
+    /// [`KeyboardOperation::ToggleAgentActivityUi`] (honoring user overrides),
+    /// e.g. `"F4"`. `None` when no binding exists — the label then omits the key
+    /// prefix and degrades gracefully.
+    fn toggle_key_hint(&self) -> Option<String> {
+        self.settings
+            .keymap()
+            .get_matchers(KeyboardOperation::ToggleAgentActivityUi)
+            .first()
+            .map(|matcher| matcher.to_string())
+    }
+
+    /// Recompute both footer switch labels from the current keymap binding and
+    /// recorded agent display name, and store them on the two view models (the
+    /// same propagation path as `show_switch_affordance`).
+    fn refresh_switch_labels(&mut self) {
+        let key = self.toggle_key_hint();
+        let native_label = switch_label_to_activity(key.as_deref());
+        let activity_label =
+            switch_label_to_native(key.as_deref(), self.agent_display_name.as_deref());
+        self.native.switch_affordance_label = native_label;
+        self.activity.set_switch_affordance_label(activity_label);
+    }
+
+    /// Set the recorded agent's display name (e.g. "Codex", "Claude Code") used
+    /// to name the destination TUI in the Activity view's footer switch
+    /// affordance, and recompute the labels. `None`/empty falls back to "Native".
+    pub fn set_agent_display_name(&mut self, name: Option<String>) {
+        self.agent_display_name = name.filter(|n| !n.is_empty());
+        self.refresh_switch_labels();
     }
 
     // ── M5: click-to-open configuration ──────────────────────────────────

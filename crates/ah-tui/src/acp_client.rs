@@ -2461,6 +2461,10 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
             // The ACP interactive path has no workspace-scanned link spans.
             terminal_link_spans: Vec::new(),
             workspace_root: None,
+            // The ACP interactive path does not thread a resolved agent display
+            // name here; the Activity footer switch affordance falls back to
+            // "Switch to Native TUI".
+            agent_display_name: None,
         })
     } else {
         None
