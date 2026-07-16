@@ -777,11 +777,46 @@ extern int stackable_linux_aarch64_relocate_window(unsigned char *tramp,
 
 #define AH_H1_MAX_SITES 64
 
-/* The classified A64 syscall stub prologue is `movz x8,#nr; svc #0` (8 bytes).
+/* The classified A64 syscall stub prologue is `movz x8,#nr; … ; svc #0`, where
+ * the `svc` sits at a VARIABLE offset from the site (the nr `movz x8`): 4 bytes
+ * for musl's adjacent `movz x8,#nr; svc` stub, but 8 bytes for real grok, whose
+ * stub interleaves a `mov x29,sp` frame-setup between the nr load and the `svc`
+ * (`movz x8,#nr; mov x29,sp; svc #0`). The installer discovers this offset per
+ * site (ah_h1_find_svc_off) and reconstructs the ACTUAL prologue in the hook.
  * The 16-byte abs jump overruns into the post-syscall tail. */
-#define AH_H1_STUB_PROLOGUE 8
 /* AArch64 absolute jump patch width (ldr x16,#8; br x16; .quad). */
 #define AH_H1_PATCH_MIN 16
+
+/* How far to forward-scan from a site for its controlling `svc #0`. Mirrors the
+ * scanner's A64_NR_LOOKBACK backward bound so we recover the SAME `svc` the
+ * scanner classified this site by. */
+#define AH_H1_SVC_LOOKAHEAD 8
+
+/* A64 classification (local copies of the vendored bodypatch predicates so the
+ * installer can vet the pre-`svc` prologue instructions it re-issues). */
+static int ah_a64_is_barrier(uint32_t insn) {
+  if ((insn & 0xFF000000u) == 0xD4000000u) return 1; /* svc/brk/hlt/…       */
+  if ((insn & 0xFE000000u) == 0xD6000000u) return 1; /* br/blr/ret/eret     */
+  return 0;
+}
+static int ah_a64_is_pcrel_addr(uint32_t insn) {
+  if ((insn & 0x9F000000u) == 0x90000000u) return 1; /* adrp                */
+  if ((insn & 0x9F000000u) == 0x10000000u) return 1; /* adr                 */
+  if ((insn & 0x3B000000u) == 0x18000000u) return 1; /* ldr (literal)       */
+  return 0;
+}
+
+/* Forward-scan from `site` for the `svc #0` that terminates its prologue.
+ * Returns the byte offset of the `svc` from `site` (a multiple of 4), or -1 if
+ * no `svc` is found within AH_H1_SVC_LOOKAHEAD instructions. */
+static long ah_h1_find_svc_off(unsigned long site) {
+  for (long k = 0; k < AH_H1_SVC_LOOKAHEAD; k++) {
+    uint32_t insn;
+    memcpy(&insn, (const void *)(uintptr_t)(site + (unsigned long)k * 4), 4);
+    if (insn == 0xD4000001u) return k * 4;
+  }
+  return -1;
+}
 
 struct ah_h1_site_req {
   unsigned long site_addr;   /* prologue start to patch (movz x8,#nr) */
@@ -812,15 +847,52 @@ unsigned long ah_h1_hook_pool_end(void) {
   return (unsigned long)(uintptr_t)ah_h1_hook_pool + ah_h1_hook_pool_cap;
 }
 
+/* MAP_FIXED_NOREPLACE — place exactly at addr, but fail (EEXIST) instead of
+ * clobbering an existing mapping. Lets us probe upward for a free slot. */
+#define AH_MAP_FIXED_NOREPLACE 0x100000
+
+/* Place the shared hook pool WITHIN A64 branch range (±128 MB) of the target
+ * `.text`. The relocated post-`svc` tail can contain PC-relative branches
+ * (grok's execve tail is a `bl` into a nearby function); those are rebased by
+ * `relocate_window`, which REFUSES (→ NULL stub → diag 12) if the rebased target
+ * no longer fits the imm26/imm19/imm14 field. A default `addr=0` mmap lands in
+ * the high mmap arena, hundreds of MB from a low-loaded static binary, so every
+ * tail branch would be un-relocatable. We therefore probe UPWARD from a site
+ * address (past the target `.text`, which is contiguous) for the first free
+ * page-run via MAP_FIXED_NOREPLACE. Falls back to an arbitrary placement only if
+ * the probe is exhausted (best-effort). Returns 1 on success, 0 on total mmap
+ * failure. */
+static int ah_h1_hook_pool_init(unsigned long near) {
+  if (ah_h1_hook_pool) return 1;
+  ah_h1_hook_pool_cap = (unsigned long)AH_H1_MAX_SITES * 4096UL;
+  unsigned long cand = (near + 0xFFFFFUL) & ~0xFFFFFUL; /* 1 MB-align above near */
+  for (int i = 0; i < 4096; i++) {
+    long m = stackable_linux_aarch64_raw_syscall6(
+        AH_NR_mmap, (long)cand, (long)ah_h1_hook_pool_cap,
+        PROT_READ | PROT_WRITE | PROT_EXEC,
+        MAP_PRIVATE | MAP_ANONYMOUS | AH_MAP_FIXED_NOREPLACE, -1, 0);
+    if (m >= 0) {
+      /* Success — either at `cand` (FIXED_NOREPLACE honored) or wherever the
+       * kernel placed it (old kernel that ignored the flag). Accept it. */
+      ah_h1_hook_pool = (unsigned char *)(uintptr_t)m;
+      ah_h1_hook_pool_off = 0;
+      return 1;
+    }
+    cand += ah_h1_hook_pool_cap; /* occupied (EEXIST) → step past it */
+  }
+  long m = stackable_linux_aarch64_raw_syscall6(
+      AH_NR_mmap, 0, (long)ah_h1_hook_pool_cap,
+      PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (m < 0) return 0;
+  ah_h1_hook_pool = (unsigned char *)(uintptr_t)m;
+  ah_h1_hook_pool_off = 0;
+  return 1;
+}
+
 static unsigned char *ah_h1_hook_pool_alloc(void) {
   if (!ah_h1_hook_pool) {
-    ah_h1_hook_pool_cap = (unsigned long)AH_H1_MAX_SITES * 4096UL;
-    long mapped = stackable_linux_aarch64_raw_syscall6(
-        AH_NR_mmap, 0, (long)ah_h1_hook_pool_cap,
-        PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mapped < 0) return (unsigned char *)0;
-    ah_h1_hook_pool = (unsigned char *)(uintptr_t)mapped;
-    ah_h1_hook_pool_off = 0;
+    /* No near-text placement was established — best-effort arbitrary mmap. */
+    if (!ah_h1_hook_pool_init(0)) return (unsigned char *)0;
   }
   if (ah_h1_hook_pool_off + 4096 > ah_h1_hook_pool_cap) return (unsigned char *)0;
   unsigned char *slot = ah_h1_hook_pool + ah_h1_hook_pool_off;
@@ -844,6 +916,34 @@ static void ah_emit_movabs(unsigned char **p, unsigned reg, uint64_t val) {
                    (((uint32_t)((val >> 32) & 0xFFFF)) << 5) | reg);
   ah_emit_w(p, 0xF2800000u | (3u << 21) |
                    (((uint32_t)((val >> 48) & 0xFFFF)) << 5) | reg);
+}
+
+/* Emit the passthrough re-issue of the ORIGINAL stub prologue: copy the
+ * instructions in [site, site+svc_off) verbatim (relocating any PC-relative
+ * BRANCH so it still reaches its absolute target from the hook page), then emit
+ * `svc #0`. Unlike the old hardcoded `movz x8,#nr; svc`, this preserves any
+ * frame-setup between the nr load and the `svc` (grok's `mov x29,sp`).
+ *
+ * Returns 0 on success; 1 if a pre-`svc` instruction is non-relocatable (a
+ * PC-relative address form — adr/adrp/ldr-literal — or a barrier), so the caller
+ * can SAFELY SKIP the site rather than emit a broken stub. */
+static int ah_h1_emit_prologue(unsigned char **p, unsigned long site,
+                               unsigned long svc_off) {
+  const unsigned char *src = (const unsigned char *)(uintptr_t)site;
+  for (unsigned long o = 0; o < svc_off; o += 4) {
+    uint32_t insn;
+    memcpy(&insn, src + o, 4);
+    if (ah_a64_is_barrier(insn) || ah_a64_is_pcrel_addr(insn)) return 1;
+  }
+  unsigned char *dst = *p;
+  for (unsigned long o = 0; o < svc_off; o++) dst[o] = src[o];
+  *p += svc_off;
+  if (stackable_linux_aarch64_relocate_window(
+          dst, (uintptr_t)src, (uintptr_t)dst, svc_off) != 0) {
+    return 1;
+  }
+  ah_emit_w(p, 0xD4000001u); /* svc #0 */
+  return 0;
 }
 
 #define AH_HOOK_LOG        0   /* passthrough (re-issue + tail + branch back) */
@@ -891,7 +991,8 @@ static unsigned char *ah_h1_emit_stub_hook(unsigned long site, long nr,
                                            unsigned long tail_len,
                                            unsigned long patch_len,
                                            unsigned long policy_fn,
-                                           int policy_kind) {
+                                           int policy_kind,
+                                           unsigned long svc_off) {
   unsigned char *page = ah_h1_hook_pool_alloc();
   if (page == (unsigned char *)0) return (unsigned char *)0;
 
@@ -912,8 +1013,9 @@ static unsigned char *ah_h1_emit_stub_hook(unsigned long site, long nr,
     ah_emit_w(&p, 0xD63F0200u);                 /* blr x16 */
     ah_emit_w(&p, 0xA94107E0u);                 /* ldp x0,x1,[sp,#16] */
     ah_emit_w(&p, 0xF94013E2u);                 /* ldr x2,[sp,#32] */
-    ah_emit_w(&p, 0xD2800000u | (nrw << 5) | 8);/* movz x8,#nr */
-    ah_emit_w(&p, 0xD4000001u);                 /* svc #0 (passthrough) */
+    /* PASSTHROUGH: re-issue the ACTUAL prologue (nr load + any frame-setup)
+     * then the svc. */
+    if (ah_h1_emit_prologue(&p, site, svc_off) != 0) return (unsigned char *)0;
     ah_emit_w(&p, 0xA8C47BFDu);                 /* ldp x29,x30,[sp],#64 */
   } else if (policy_kind == AH_HOOK_H5_NONEXEC) {
     /* --- H5 non-exec policy call (file) — returns {skip,rc} in x0:x1. Save the
@@ -952,14 +1054,17 @@ static unsigned char *ah_h1_emit_stub_hook(unsigned long site, long nr,
     ah_emit_w(&p, 0xF94047F0u);                 /* ldr x16,[sp,#144] (skip) */
     ah_emit_w(&p, 0xB4000070u);                 /* cbz x16,+12 (→ PASS) */
     ah_emit_w(&p, 0xF9404BE0u);                 /* ldr x0,[sp,#152] (rc→x0) */
-    ah_emit_w(&p, 0x14000003u);                 /* b +12 (→ DONE, skip the svc) */
-    ah_emit_w(&p, 0xD2800000u | (nrw << 5) | 8);/* PASS: movz x8,#nr */
-    ah_emit_w(&p, 0xD4000001u);                 /* svc #0 (passthrough) */
+    /* b DONE — skip the PASS block. PASS re-issues the ACTUAL prologue
+     * (svc_off/4 instrs) + the svc, so DONE is (svc_off/4 + 2) instructions
+     * ahead of this branch (the +1 for the svc, +1 for the branch itself). */
+    ah_emit_w(&p, 0x14000000u | (uint32_t)((svc_off / 4) + 2)); /* b DONE */
+    /* PASS: re-issue the original prologue + svc (passthrough). */
+    if (ah_h1_emit_prologue(&p, site, svc_off) != 0) return (unsigned char *)0;
     ah_emit_w(&p, 0xA8CA7BFDu);                 /* DONE: ldp x29,x30,[sp],#160 */
   } else {
-    /* PASSTHROUGH: the live syscall args (x0..x5) are untouched. */
-    ah_emit_w(&p, 0xD2800000u | (nrw << 5) | 8);/* movz x8,#nr */
-    ah_emit_w(&p, 0xD4000001u);                 /* svc #0 */
+    /* PASSTHROUGH: the live syscall args (x0..x5) are untouched; re-issue the
+     * ACTUAL prologue (nr load + any frame-setup) then the svc. */
+    if (ah_h1_emit_prologue(&p, site, svc_off) != 0) return (unsigned char *)0;
   }
 
   /* Replay the relocatable post-syscall tail (copied from site + prologue). */
@@ -990,25 +1095,56 @@ long ah_h1_install(unsigned long req_addr) {
   unsigned int n = req->site_count;
   if (n > AH_H1_MAX_SITES) n = AH_H1_MAX_SITES;
 
+  /* Establish the shared hook pool WITHIN A64 branch range of the target
+   * `.text` (see ah_h1_hook_pool_init) using the lowest requested site as the
+   * anchor to probe upward from. Every relocated tail branch then reaches its
+   * in-.text destination. */
+  unsigned long min_site = 0;
+  for (unsigned int idx = 0; idx < n; ++idx) {
+    unsigned long s = req->sites[idx].site_addr;
+    if (s != 0 && (min_site == 0 || s < min_site)) min_site = s;
+  }
+  if (min_site != 0) (void)ah_h1_hook_pool_init(min_site);
+
   for (unsigned int idx = 0; idx < n; ++idx) {
     unsigned long site = req->sites[idx].site_addr;
     long nr = req->sites[idx].nr;
     if (site == 0) continue;
 
-    /* Measure the instruction-aligned relocatable tail after the prologue so
-     * patch_len >= 16 (the abs-jump width). tail_start = site + 8; need
-     * tail_len >= 16 - 8 = 8 (2 A64 instructions). */
-    unsigned long tail_start = site + AH_H1_STUB_PROLOGUE;
-    struct stackable_linux_trampoline_result meas;
-    int rc = stackable_linux_aarch64_measure_original_trampoline(
-        (void *)(uintptr_t)tail_start, AH_H1_PATCH_MIN - AH_H1_STUB_PROLOGUE,
-        64, &meas);
-    if (rc != 0 || meas.copied_len == 0) {
-      req->last_diagnostic = meas.diagnostic ? meas.diagnostic : rc;
+    /* Locate the controlling `svc #0`. Its byte offset from the site varies:
+     * 4 for musl's adjacent `movz x8,#nr; svc`, 8 for grok's
+     * `movz x8,#nr; mov x29,sp; svc`. `pre` is the whole prologue length
+     * (all instructions up to AND INCLUDING the svc) — the hook reconstructs
+     * exactly these, then replays the tail AFTER the svc. */
+    long svc_off = ah_h1_find_svc_off(site);
+    if (svc_off < 0) {
+      req->last_diagnostic = 14; /* not a svc site (scan/reality drift) */
       continue;
     }
-    unsigned long tail_len = meas.copied_len;
-    unsigned long patch_len = AH_H1_STUB_PROLOGUE + tail_len;
+    unsigned long pre = (unsigned long)svc_off + 4;
+
+    /* The 16-byte abs jump must fully contain the (non-relocatable) svc so the
+     * hook can reconstruct it. If the svc falls beyond the patched window
+     * (svc_off + 4 > 16), leave the site UNPATCHED — a safe skip the
+     * kernel-boundary backstop covers; a wrong patch is not acceptable. */
+    if (pre > AH_H1_PATCH_MIN) continue;
+
+    /* Measure the instruction-aligned relocatable tail AFTER the svc so
+     * patch_len reaches >= 16 (the abs-jump width). When the prologue already
+     * fills the 16-byte window (pre == 16), no tail is needed. */
+    unsigned long tail_start = site + pre;
+    unsigned long tail_len = 0;
+    if (pre < AH_H1_PATCH_MIN) {
+      struct stackable_linux_trampoline_result meas;
+      int mrc = stackable_linux_aarch64_measure_original_trampoline(
+          (void *)(uintptr_t)tail_start, AH_H1_PATCH_MIN - pre, 64, &meas);
+      if (mrc != 0 || meas.copied_len == 0) {
+        req->last_diagnostic = meas.diagnostic ? meas.diagnostic : mrc;
+        continue;
+      }
+      tail_len = meas.copied_len;
+    }
+    unsigned long patch_len = pre + tail_len;
 
     unsigned long policy_fn = 0UL;
     int policy_kind = AH_HOOK_LOG;
@@ -1035,14 +1171,14 @@ long ah_h1_install(unsigned long req_addr) {
 
     unsigned char *hook = ah_h1_emit_stub_hook(
         site, nr, (const unsigned char *)(uintptr_t)tail_start, tail_len,
-        patch_len, policy_fn, policy_kind);
+        patch_len, policy_fn, policy_kind, (unsigned long)svc_off);
     if (hook == (unsigned char *)0) {
-      req->last_diagnostic = 12; /* alloc / relocate failed */
+      req->last_diagnostic = 12; /* alloc / relocate / prologue-vet failed */
       continue;
     }
 
     struct stackable_linux_patch_result patch;
-    rc = stackable_linux_aarch64_patch_absolute_jump_tx(
+    int rc = stackable_linux_aarch64_patch_absolute_jump_tx(
         (void *)(uintptr_t)site, (void *)hook, 1, &patch);
     if (rc != 0 || patch.patch_live != 1) {
       req->last_diagnostic = patch.diagnostic ? patch.diagnostic : rc;
