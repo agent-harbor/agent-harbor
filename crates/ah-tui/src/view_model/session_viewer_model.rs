@@ -459,6 +459,12 @@ pub struct SessionViewerViewModel {
     /// unchanged.
     pub show_switch_affordance: bool,
 
+    /// The footer runtime UI-switch affordance label (e.g. ` F4 Switch to AH TUI `).
+    /// Computed with the dynamically-resolved key hint by the switchable session
+    /// loop (which owns the keymap); empty until that loop sets it. Only rendered
+    /// when `show_switch_affordance` is enabled.
+    pub switch_affordance_label: String,
+
     /// Terminal file-link source map (Session-Viewer-UI-Extensions M5): the
     /// `SPAN_TERMINAL` [`LinkSpan`]s produced by the executor's eager resolver
     /// (M4), keyed by absolute vt100 line. Consumed to draw the clickable
@@ -542,6 +548,7 @@ impl SessionViewerViewModel {
             pending_nav: None,
             session_id: None,
             show_switch_affordance: false,
+            switch_affordance_label: String::new(),
             link_spans: Vec::new(),
             click_to_open_enabled: false,
             last_terminal_area: ratatui::layout::Rect::default(),

@@ -71,6 +71,13 @@ priority: 'optional'
 # M3.b: Appium is bundled as versioned Node.js package data; grim is a system dep.
 # M20: agent-harbor-ai-tools provides AI coding assistants
 # M21: tmux is required for session management
+# Browser-use: Chromium is a hard dependency. Automation itself runs in the
+# bundled Electron host (below), but interactive LOGIN surfaces must run in a
+# real system browser — OAuth/bank providers block embedded frameworks
+# (Electron/CEF/WebView; e.g. Google rejects Electron at accounts.google.com),
+# per Session-Acquisition / Interactive-Login-Requests. A system `chromium`
+# package is the portable, distro-native way to guarantee that browser exists in
+# headless guests/executors. Debian/Alpine/RPM/Arch all ship a `chromium` package.
 depends:
   - fuse3
   - agent-harbor-ai-tools
@@ -82,6 +89,8 @@ depends:
   - ffmpeg
   - grim
   - tesseract-ocr
+  # Browser-use hard dependency
+  - chromium
 
 # Package names are not uniform across distributions. Keep the Debian/Alpine
 # names above as the default and replace the complete dependency set for RPM
@@ -98,6 +107,7 @@ overrides:
       - ffmpeg-free
       - grim
       - tesseract
+      - chromium
   archlinux:
     depends:
       - fuse3
@@ -109,6 +119,7 @@ overrides:
       - ffmpeg
       - grim
       - tesseract
+      - chromium
 
 # Soft dependencies - installed by default on apt but user can skip with --no-install-recommends
 # M3: GUI testing tools (xvfb, wf-recorder) and alternative tools are soft deps

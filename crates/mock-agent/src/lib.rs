@@ -123,6 +123,7 @@ mod tests {
     #[tokio::test]
     async fn test_mock_client_creation() {
         let scenario = Arc::new(Scenario {
+            participants: Vec::new(),
             name: "test_scenario".to_string(),
             tags: vec![],
             terminal_ref: None,
@@ -156,6 +157,7 @@ mod tests {
         use ah_scenario_format::{AssistantStep, ContentBlock, ResponseElement, SessionStartData};
 
         let scenario = Arc::new(Scenario {
+            participants: Vec::new(),
             name: "acp_mapping".into(),
             tags: vec![],
             terminal_ref: None,
@@ -168,6 +170,7 @@ mod tests {
             timeline: vec![
                 TimelineEvent::UserInputs {
                     user_inputs: vec![UserInputEntry {
+                        as_actor: None,
                         relative_time: 0,
                         input: InputContent::Text("hello".into()),
                         target: None,
@@ -243,6 +246,7 @@ mod tests {
             ToolUseData,
         };
         let scenario = Arc::new(Scenario {
+            participants: Vec::new(),
             name: "tool_plan".into(),
             tags: vec![],
             terminal_ref: None,
@@ -320,6 +324,7 @@ mod tests {
         use ah_scenario_format::{SessionStartData, ToolUseData};
 
         let scenario = Arc::new(Scenario {
+            participants: Vec::new(),
             name: "tool_result_inline".into(),
             tags: vec![],
             terminal_ref: None,
@@ -408,6 +413,7 @@ mod tests {
             AgentFileReadsData, AgentPermissionRequestData, FileReadSpec, PermissionOption,
         };
         let scenario = Arc::new(Scenario {
+            participants: Vec::new(),
             name: "reqs".into(),
             tags: vec![],
             terminal_ref: None,
@@ -460,6 +466,7 @@ mod tests {
         use ah_scenario_format::{AssistantStep, ContentBlock, ResponseElement, SessionStartData};
         use tokio::sync::mpsc;
         let scenario = Arc::new(Scenario {
+            participants: Vec::new(),
             name: "agent_stream".into(),
             tags: vec![],
             terminal_ref: None,
@@ -472,6 +479,7 @@ mod tests {
             timeline: vec![
                 TimelineEvent::UserInputs {
                     user_inputs: vec![UserInputEntry {
+                        as_actor: None,
                         relative_time: 0,
                         input: InputContent::Text("hi".into()),
                         target: None,
@@ -568,6 +576,7 @@ mod tests {
     #[tokio::test]
     async fn test_scenario_simulation() {
         let scenario = Arc::new(Scenario {
+            participants: Vec::new(),
             name: "simulation_test".to_string(),
             tags: vec![],
             terminal_ref: None,
@@ -580,6 +589,7 @@ mod tests {
             timeline: vec![
                 TimelineEvent::UserInputs {
                     user_inputs: vec![UserInputEntry {
+                        as_actor: None,
                         relative_time: 100,
                         input: InputContent::Text("Hello agent".to_string()),
                         target: None,
@@ -614,6 +624,7 @@ mod tests {
             UserInputEntry,
         };
         let scenario = Arc::new(Scenario {
+            participants: Vec::new(),
             name: "partitioned".into(),
             tags: vec![],
             terminal_ref: None,
@@ -642,6 +653,7 @@ mod tests {
                 .into(),
                 TimelineEvent::UserInputs {
                     user_inputs: vec![UserInputEntry {
+                        as_actor: None,
                         relative_time: 100,
                         input: InputContent::Text("historical prompt".into()),
                         target: None,

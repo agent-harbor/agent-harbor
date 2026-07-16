@@ -47,6 +47,10 @@ pub struct SchemaRoot {
     /// AH backend used for cross-machine AgentFS rendezvous lookups.
     pub rendezvous: Option<ah_config_types::rendezvous::RendezvousConfig>,
 
+    /// Session-sharing origin and audience-scope policy.
+    /// See `specs/Public/Session-Sharing.md` §"Custom Domains and Permalink Base URL".
+    pub sharing: Option<ah_config_types::sharing::SharingConfig>,
+
     /// Collections stay at known top-level keys
     #[serde(default)]
     pub server: Vec<ah_config_types::server::Server>,

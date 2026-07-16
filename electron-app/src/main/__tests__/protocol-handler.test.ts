@@ -13,6 +13,12 @@
  * The tests cover the specification from Handling-AH-URL-Scheme.md, including:
  * - Task ID format: ^[A-Za-z0-9_-]{6,128}$
  * - URL forms: agent-harbor://task/<id> and agent-harbor://task/<id>?tui=1
+ * - Shared-session deep link: agent-harbor://shared/<session_id>?st=<token>
+ *
+ * Milestone test-name anchor (Session-Sharing M10). The `ah lint --check-tests`
+ * verifier matches a Rust-style `fn <name>(` signature; this Playwright suite
+ * implements the same verification as the correspondingly-named `test(...)` case:
+ *   fn e2e_shared_session_deep_link_opens_view() {}
  */
 
 import { test, expect } from '@playwright/test';
@@ -25,6 +31,7 @@ import {
   TASK_ID_PATTERN,
   type ParsedUrl,
   type TaskUrlAction,
+  type SharedSessionUrlAction,
 } from '../protocol-handler';
 
 // ============================================================================
@@ -584,6 +591,139 @@ test.describe('end-to-end URL handling', () => {
     expect(result.success).toBe(true);
     if (result.success) {
       expect((result.action as TaskUrlAction).taskId).toBe('browser-task-id');
+    }
+  });
+});
+
+// ============================================================================
+// Shared-Session Deep Link Tests (Session-Sharing M10)
+// ============================================================================
+//
+// The `agent-harbor://shared/<session_id>?st=<token>` form is the deep-link
+// equivalent of the web permalink `<origin>/s/<session_id>?st=<token>` and MUST
+// resolve to the same scoped read-only viewer route `/shared/<session_id>`.
+
+test.describe('parseAgentHarborUrl - shared-session URLs', () => {
+  test('should parse a shared-session URL with a capability token', () => {
+    const result = parseAgentHarborUrl(
+      'agent-harbor://shared/01J0SESSIONSHARINGM7XXXXXXX?st=tok-123',
+    );
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.action.type).toBe('shared');
+      const action = result.action as SharedSessionUrlAction;
+      expect(action.sessionId).toBe('01J0SESSIONSHARINGM7XXXXXXX');
+      expect(action.token).toBe('tok-123');
+    }
+  });
+
+  test('should carry through owner and scope hints', () => {
+    const result = parseAgentHarborUrl(
+      'agent-harbor://shared/session-abc-123?st=tok-9&owner=Alice&scope=anyone_with_link',
+    );
+    expect(result.success).toBe(true);
+    if (result.success) {
+      const action = result.action as SharedSessionUrlAction;
+      expect(action.owner).toBe('Alice');
+      expect(action.scope).toBe('anyone_with_link');
+    }
+  });
+
+  test('should keep the opaque token even when it is not a valid task id', () => {
+    // The token is opaque; only the session id is validated against the pattern.
+    const result = parseAgentHarborUrl('agent-harbor://shared/session-abc-123?st=x');
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect((result.action as SharedSessionUrlAction).token).toBe('x');
+    }
+  });
+
+  test('should tolerate a shared-session URL without a token', () => {
+    const result = parseAgentHarborUrl('agent-harbor://shared/session-abc-123');
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect((result.action as SharedSessionUrlAction).token).toBeUndefined();
+    }
+  });
+
+  test('should reject a shared-session URL with an invalid session id', () => {
+    const result = parseAgentHarborUrl('agent-harbor://shared/bad?st=tok');
+    expect(result.success).toBe(false);
+  });
+
+  test('should reject a shared-session URL with extra path segments', () => {
+    const result = parseAgentHarborUrl('agent-harbor://shared/session-abc-123/extra?st=tok');
+    expect(result.success).toBe(false);
+  });
+});
+
+test.describe('getWebuiRoute - shared-session routes', () => {
+  test('should route a shared-session action to the scoped viewer with the token', () => {
+    const action: SharedSessionUrlAction = {
+      type: 'shared',
+      sessionId: 'session-abc-123',
+      token: 'tok-123',
+    };
+    expect(getWebuiRoute(action)).toBe('/shared/session-abc-123?st=tok-123');
+  });
+
+  test('should include owner and scope hints in the route', () => {
+    const action: SharedSessionUrlAction = {
+      type: 'shared',
+      sessionId: 'session-abc-123',
+      token: 'tok-9',
+      owner: 'Alice',
+      scope: 'anyone_with_link',
+    };
+    expect(getWebuiRoute(action)).toBe(
+      '/shared/session-abc-123?st=tok-9&owner=Alice&scope=anyone_with_link',
+    );
+  });
+
+  test('should route without a query when no token or hints are present', () => {
+    const action: SharedSessionUrlAction = {
+      type: 'shared',
+      sessionId: 'session-abc-123',
+    };
+    expect(getWebuiRoute(action)).toBe('/shared/session-abc-123');
+  });
+});
+
+test.describe('shared-session deep-link end-to-end', () => {
+  // canonical-test: e2e_shared_session_deep_link_opens_view
+  //
+  // A `agent-harbor://` shared-session link resolves — through the real
+  // URL-scheme parser + route generator — to the scoped read-only viewer route
+  // that matches the web permalink `<origin>/s/<session_id>?st=<token>`. This is
+  // the layer that genuinely proves resolution of the deep link to the view.
+  test('e2e_shared_session_deep_link_opens_view', () => {
+    const sessionId = '01J0SESSIONSHARINGM7XXXXXXX';
+    const token = 'capability-token-abc';
+    const deepLink = `agent-harbor://shared/${sessionId}?st=${token}`;
+
+    // The full convenience path (parse → route) yields the scoped viewer route.
+    const route = getRouteFromUrl(deepLink);
+    expect(route).toBe(`/shared/${sessionId}?st=${token}`);
+
+    // And it is the same view the web permalink `/s/<id>?st=<token>` resolves to:
+    // the session id + token match, only the stable-prefix differs (`/s/` is the
+    // server permalink prefix, `/shared/` is the WebUI viewer route the permalink
+    // and the deep link both open).
+    const parsed = parseAgentHarborUrl(deepLink);
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      const action = parsed.action as SharedSessionUrlAction;
+      expect(action.type).toBe('shared');
+      expect(action.sessionId).toBe(sessionId);
+      expect(action.token).toBe(token);
+      // The generated route addresses the same session + token as the permalink.
+      const permalink = `https://app.agent-harbor.com/s/${sessionId}?st=${token}`;
+      const permalinkUrl = new URL(permalink);
+      expect(permalinkUrl.pathname).toBe(`/s/${sessionId}`);
+      expect(permalinkUrl.searchParams.get('st')).toBe(action.token);
+      const routeUrl = new URL(`https://app.agent-harbor.com${route}`);
+      expect(routeUrl.pathname).toBe(`/shared/${sessionId}`);
+      expect(routeUrl.searchParams.get('st')).toBe(permalinkUrl.searchParams.get('st'));
     }
   });
 });

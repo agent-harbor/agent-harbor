@@ -887,11 +887,13 @@ fn render_status_bar(
     }
 
     // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a clickable
-    // "⇄ Activity (F4)" segment docked at the far-right edge of the status bar.
-    // Clicking it (or pressing F4) flips to the Agent Activity UI without tearing
-    // down the session. Reserve its width up-front so the health/scroll
-    // indicators never overlap it, then draw + register the hit zone below.
-    let switch_label = crate::switchable::SWITCH_LABEL_TO_ACTIVITY;
+    // "<key> Switch to AH TUI" segment docked at the far-right edge of the status
+    // bar. Clicking it (or pressing the bound key) flips to the Agent Activity UI
+    // without tearing down the session. The label (with its dynamically-resolved
+    // key hint) is computed by the switchable session loop. Reserve its width
+    // up-front so the health/scroll indicators never overlap it, then draw +
+    // register the hit zone below.
+    let switch_label = view_model.switch_affordance_label.as_str();
     let switch_width = switch_label.chars().count() as u16;
     let switch_rect = if view_model.show_switch_affordance && footer_area.width > switch_width + 1 {
         let rect = Rect {

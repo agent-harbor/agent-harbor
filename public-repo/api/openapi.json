@@ -1052,6 +1052,15 @@
           }
         }
       },
+      "ApprovalPolicy": {
+        "type": "string",
+        "description": "Approval routing policy carried by a `suggest` grant, resolved against\norg-context authority (per-policy enforcement lands with M9).",
+        "enum": [
+          "always_human",
+          "auto_within_boundary",
+          "auto_after_delay"
+        ]
+      },
       "AssignmentType": {
         "type": "string",
         "description": "How a host was assigned to the fleet.\n\nUsed in `FleetAssignment` to explain why each host was selected.",
@@ -1520,6 +1529,16 @@
         "enum": [
           "registered",
           "auto-discovered"
+        ]
+      },
+      "ContextInjectionTag": {
+        "type": "string",
+        "description": "What kind of host-generated multi-participant framing a\n[`SessionContextInjectionEvent`] records (Multi-Participant-Sessions M1).",
+        "enum": [
+          "preamble",
+          "participant_joined",
+          "participant_left",
+          "attribution"
         ]
       },
       "ConversationExportQuery": {
@@ -2717,6 +2736,19 @@
             "format": "int32",
             "description": "POSIX uid of the requesting process, when known.",
             "minimum": 0
+          }
+        }
+      },
+      "DowngradeParticipantRequest": {
+        "type": "object",
+        "description": "Request body for `PATCH /api/v1/sessions/{id}/participants/{participant_id}`\n— **downgrade** a participant's authority from the Share Control Manage panel\n(Session-Sharing M7). The durable roster projection carries a trust posture,\nnot a share mode, so a downgrade lowers the participant's trust to\n`untrusted` (their text becomes data-only, matching a downgrade to\nsuggest/view). `to_mode` records the operator's intent (`view` | `suggest`)\nfor provenance.",
+        "properties": {
+          "toMode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The mode the participant is downgraded to (`view` | `suggest`), for\nprovenance. `None` = a bare trust downgrade."
           }
         }
       },
@@ -5101,6 +5133,78 @@
           }
         }
       },
+      "MintShareRequest": {
+        "type": "object",
+        "description": "Request body for `POST /api/v1/sessions/{id}/shares` (mint).",
+        "required": [
+          "scope"
+        ],
+        "properties": {
+          "approvalPolicy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ApprovalPolicy",
+                "description": "Optional approval routing policy for suggest grants."
+              }
+            ]
+          },
+          "expiresAt": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional expiry (unix epoch seconds)."
+          },
+          "maxDrivers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional concurrency cap for drive links."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/ShareMode",
+            "description": "The capability mode to grant. Defaults to `view`."
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ShareScope",
+            "description": "The audience scope to grant."
+          }
+        }
+      },
+      "MintShareResponse": {
+        "type": "object",
+        "description": "Response body for a successful mint.",
+        "required": [
+          "grant",
+          "token",
+          "permalink",
+          "preview"
+        ],
+        "properties": {
+          "grant": {
+            "$ref": "#/components/schemas/ShareGrant",
+            "description": "The persisted grant record."
+          },
+          "permalink": {
+            "type": "string",
+            "description": "The stable permalink minted against the configured share origin."
+          },
+          "preview": {
+            "$ref": "#/components/schemas/VisibilityPreview",
+            "description": "The visibility preview for the granted scope."
+          },
+          "token": {
+            "type": "string",
+            "description": "The opaque capability token (`st=<token>` in the permalink)."
+          }
+        }
+      },
       "MmapExecPolicy": {
         "type": "string",
         "description": "Policy for executable mmap handling.",
@@ -5385,6 +5489,111 @@
           }
         }
       },
+      "Participant": {
+        "type": "object",
+        "description": "Any identity that can deliver a message into a session.\n\nThe rich, serde-facing sender identity carried on the additive delivery\nsurface and returned by the roster read. See\n`Multi-Participant-Sessions.md` §\"The Participant Model\".",
+        "required": [
+          "participant_id",
+          "kind",
+          "display_name",
+          "trust"
+        ],
+        "properties": {
+          "ah_user_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The AH user this participant is, when known. `None` for anonymous\nviewers-turned-drivers and unbound senders."
+          },
+          "display_name": {
+            "type": "string",
+            "description": "Display name shown to the agent and in the UI."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ParticipantKind",
+            "description": "What kind of sender this is — drives prompt framing and trust."
+          },
+          "origin": {
+            "$ref": "#/components/schemas/ParticipantOrigin",
+            "description": "Origin detail for provenance."
+          },
+          "participant_id": {
+            "type": "string",
+            "description": "Stable id within the session roster (assigned on first appearance)."
+          },
+          "trust": {
+            "$ref": "#/components/schemas/ParticipantTrust",
+            "description": "Whether the participant's text is trusted as instructions."
+          }
+        }
+      },
+      "ParticipantKind": {
+        "type": "string",
+        "description": "What kind of sender a [`Participant`] is — drives prompt framing and trust.\n\nMirrors the enum in `Multi-Participant-Sessions.md`. The [`SessionDeliverer`]\ncoarse tag is derived from this via [`ParticipantKind::deliverer`].",
+        "enum": [
+          "owner",
+          "collaborator",
+          "manager",
+          "channel_participant",
+          "peer_agent",
+          "system"
+        ]
+      },
+      "ParticipantOrigin": {
+        "type": "object",
+        "description": "Origin detail for a participant, for provenance (which channel + platform\nhandle, or which peer session). All fields optional — a plain owner has\nnone. Serde-facing (rich) surface; the recorded event flattens it.",
+        "properties": {
+          "channel": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Bound channel platform (e.g. `slack`, `matrix`, `email`), if any."
+          },
+          "peer_session_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The peer session id, for a `PeerAgent` sender."
+          },
+          "platform_handle": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The sender's platform handle on that channel, if any."
+          }
+        }
+      },
+      "ParticipantState": {
+        "type": "string",
+        "description": "A roster participant's liveness within the session, folded from the recorded\n[`SessionParticipantEvent`] transitions.",
+        "enum": [
+          "active",
+          "idle",
+          "left"
+        ]
+      },
+      "ParticipantTransition": {
+        "type": "string",
+        "description": "A roster transition recorded on a [`SessionParticipantEvent`].",
+        "enum": [
+          "joined",
+          "active",
+          "idle",
+          "left"
+        ]
+      },
+      "ParticipantTrust": {
+        "type": "string",
+        "description": "Whether a participant's text is trusted as instructions or must be framed as\nuntrusted data (see Multi-Participant-Sessions.md §\"Trust and Framing\").",
+        "enum": [
+          "trusted",
+          "untrusted"
+        ]
+      },
       "PauseTaskRequest": {
         "type": "object",
         "description": "Request body for pausing a task.\n\nPOST /api/v1/tasks/{id}/pause",
@@ -5525,6 +5734,33 @@
               "null"
             ],
             "format": "date-time"
+          }
+        }
+      },
+      "PromptFrom": {
+        "type": "object",
+        "description": "The additive, optional `from` object on the session delivery surface\n(`POST /sessions/{id}/prompt` and `/input`) — the sender identity a caller\nasserts. Omitting it attributes the delivery to the authenticated caller\n(back-compatible). See Multi-Participant-Sessions.md §\"Delivery Surface\".",
+        "properties": {
+          "display_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional display name override for the attributed participant."
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`owner | collaborator | manager | channel | agent`."
+          },
+          "on_behalf_of": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The AH user this delivery is on behalf of. Must match the caller's own\nidentity or a capability grant the caller holds."
           }
         }
       },
@@ -6137,6 +6373,27 @@
             "description": "Optional message to send to the agent when resuming"
           }
         }
+      },
+      "RosterEntry": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Participant",
+            "description": "The participant identity."
+          },
+          {
+            "type": "object",
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "state": {
+                "$ref": "#/components/schemas/ParticipantState",
+                "description": "The participant's current roster state (active / idle / left)."
+              }
+            }
+          }
+        ],
+        "description": "One entry in a reconstructed session [`SessionRoster`]."
       },
       "RuntimeCapability": {
         "type": "object",
@@ -7152,6 +7409,48 @@
             "type": "integer",
             "format": "int32",
             "description": "Total count of files currently in context",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionContextInjectionEvent": {
+        "type": "object",
+        "description": "Session-lifecycle event: the host **injected multi-participant framing** into\nthe agent's context — the preamble, a join/leave announcement, or a\nper-message attribution header/envelope (Multi-Participant-Sessions M1). Every\ninjection is tagged and recorded so the framing the host applied is auditable\nand reconstructable from the recorded stream. Fields are flat byte-string /\nscalar values so the SSZ union stays a flat list.",
+        "required": [
+          "tag",
+          "text",
+          "timestamp"
+        ],
+        "properties": {
+          "participant_id": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The participant the injection concerns (the joiner/leaver, or the sender\nwhose message was framed). `None` for the session-wide preamble. UTF-8\nencoded for SSZ."
+          },
+          "tag": {
+            "$ref": "#/components/schemas/ContextInjectionTag",
+            "description": "Which framing construct this injection is."
+          },
+          "text": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The injected text (preamble / announcement note / framing marker). UTF-8\nencoded for SSZ."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
             "minimum": 0
           }
         }
@@ -8209,6 +8508,52 @@
               }
             ],
             "description": "Session-lifecycle: the native/third-party agent parked on a **blocking\nquestion** of a given kind, awaiting an answer delivered via\n`Session::deliver`. Emitted alongside `SessionAwaitingInput`. See\n`specs/Public/Agent-Question-Automation.md`."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionParticipantEvent",
+                "description": "Session-lifecycle: a **participant roster transition** (join / active /\nidle / leave). The durable roster is reconstructable by folding these.\nSee `specs/Public/Multi-Participant-Sessions.md`."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "participant"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Session-lifecycle: a **participant roster transition** (join / active /\nidle / leave). The durable roster is reconstructable by folding these.\nSee `specs/Public/Multi-Participant-Sessions.md`."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionContextInjectionEvent",
+                "description": "Session-lifecycle: the host **injected multi-participant framing**\n(preamble / join-leave announcement / per-message attribution) into the\nagent's context. Recorded for auditability. See\n`specs/Public/Multi-Participant-Sessions.md` §\"Prompt-Engineering\nConventions\"."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "context_injection"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Session-lifecycle: the host **injected multi-participant framing**\n(preamble / join-leave announcement / per-message attribution) into the\nagent's context. Recorded for auditability. See\n`specs/Public/Multi-Participant-Sessions.md` §\"Prompt-Engineering\nConventions\"."
           },
           {
             "allOf": [
@@ -9356,6 +9701,125 @@
           }
         }
       },
+      "SessionParticipantEvent": {
+        "type": "object",
+        "description": "Session-lifecycle event: a **roster transition** for a session participant\n(Multi-Participant-Sessions M0). Emitted when a participant joins (first\ndelivery or drive-grant open), is refreshed active, goes idle, or leaves.\n\nThe durable session roster is reconstructable purely by folding these events\nover the recorded stream (see [`SessionRoster::from_events`]), so a resumed\nor OS-migrated session restores the same roster. Fields are flat\nbyte-string / scalar values so the SSZ union stays a flat list, while the\nJSON surface round-trips the structured [`Participant`].",
+        "required": [
+          "participant_id",
+          "kind",
+          "display_name",
+          "trust",
+          "transition",
+          "timestamp"
+        ],
+        "properties": {
+          "ah_user_id": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The AH user id, when known. UTF-8 encoded for SSZ."
+          },
+          "display_name": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Display name shown to the agent and UI. UTF-8 encoded for SSZ."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ParticipantKind",
+            "description": "The kind of sender."
+          },
+          "origin_channel": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Bound channel platform, if any. UTF-8 encoded for SSZ."
+          },
+          "origin_peer_session_id": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Peer session id (for a `PeerAgent`), if any. UTF-8 encoded for SSZ."
+          },
+          "origin_platform_handle": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Sender's platform handle, if any. UTF-8 encoded for SSZ."
+          },
+          "participant_id": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Stable roster id of the participant. UTF-8 encoded for SSZ."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          },
+          "transition": {
+            "$ref": "#/components/schemas/ParticipantTransition",
+            "description": "The transition this event records."
+          },
+          "trust": {
+            "$ref": "#/components/schemas/ParticipantTrust",
+            "description": "Trust posture for framing."
+          }
+        }
+      },
+      "SessionParticipantsResponse": {
+        "type": "object",
+        "description": "Response body for `GET /api/v1/sessions/{id}/participants` — the live roster.",
+        "required": [
+          "session_id",
+          "participants"
+        ],
+        "properties": {
+          "participants": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RosterEntry"
+            },
+            "description": "The reconstructed roster entries."
+          },
+          "session_id": {
+            "type": "string",
+            "description": "The session this roster belongs to."
+          }
+        }
+      },
       "SessionPlanEntry": {
         "type": "object",
         "description": "A single entry in an agent plan",
@@ -9429,6 +9893,17 @@
           "prompt"
         ],
         "properties": {
+          "from": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PromptFrom",
+                "description": "Additive optional sender identity (Multi-Participant-Sessions M0).\nOmitting it attributes the delivery to the authenticated caller\n(back-compatible). Server-authorized against the caller's credential."
+              }
+            ]
+          },
           "prompt": {
             "type": "string",
             "description": "Prompt content; `message` alias is accepted for compatibility."
@@ -9694,11 +10169,39 @@
             "$ref": "#/components/schemas/SessionDeliverer",
             "description": "Who delivered the resuming message."
           },
+          "participant_id": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The full participant id of the delivering sender, when the delivery\nnamed an explicit [`Participant`] (Multi-Participant-Sessions M0). The\ncoarse [`deliverer`](Self::deliverer) above is its `kind` projection.\n`None` for legacy deliveries that carried only the coarse tag. UTF-8\nencoded for SSZ compatibility."
+          },
           "timestamp": {
             "type": "integer",
             "format": "int64",
             "description": "Unix timestamp.",
             "minimum": 0
+          }
+        }
+      },
+      "SessionRoster": {
+        "type": "object",
+        "description": "The durable session **roster** — the set of participants the session has\nseen, with each one's current liveness — reconstructed purely by folding the\nrecorded [`SessionEvent::Participant`] transitions\n(Multi-Participant-Sessions M0). Order is stable first-appearance order, so a\nresumed or OS-migrated session restores an identical roster.",
+        "required": [
+          "participants"
+        ],
+        "properties": {
+          "participants": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RosterEntry"
+            },
+            "description": "Participants in stable first-appearance order."
           }
         }
       },
@@ -10387,6 +10890,167 @@
               "minimum": 0
             },
             "description": "Working copy mode used (e.g., \"overlay\", \"git_worktree\", \"snapshot\", \"in_place\")"
+          }
+        }
+      },
+      "ShareGrant": {
+        "type": "object",
+        "description": "The `share_grant` record (`Session-Sharing.md` §\"Token record\"). This is the\nREST/contract projection; the persisted row lives in `ah-local-db`.\n\nThe capability **token** is opaque and revocable: it is a random handle to\nthis record, not a secret embedded in the session. Revoking a grant sets\n`revoked_at`, invalidating its token without touching the session or any\nother grant.",
+        "required": [
+          "id",
+          "sessionId",
+          "tenantId",
+          "mode",
+          "scope",
+          "createdAt"
+        ],
+        "properties": {
+          "approvalPolicy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ApprovalPolicy",
+                "description": "Approval routing policy for suggest grants."
+              }
+            ]
+          },
+          "createdAt": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Creation time (unix epoch seconds)."
+          },
+          "createdBy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The owner who minted the share (`ah_user_id`), when known. `None` in\nsingle-user OSS mode where there is no distinct user identity."
+          },
+          "expiresAt": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Expiry (unix epoch seconds). `None` = no expiry."
+          },
+          "id": {
+            "type": "string",
+            "description": "Unique grant id (ULID/UUID)."
+          },
+          "maxDrivers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Concurrency cap for drive links. `None` = unbounded."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/ShareMode",
+            "description": "The capability mode (`view` | `suggest` | `drive`)."
+          },
+          "revokedAt": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Revocation time (unix epoch seconds). `Some` = revoked (token invalid)."
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ShareScope",
+            "description": "The audience scope (`anyone_with_link` | `signed_in` | `org_members`)."
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "The session this grant authorizes reaching."
+          },
+          "tenantId": {
+            "type": "string",
+            "description": "The owning tenant."
+          }
+        }
+      },
+      "ShareListResponse": {
+        "type": "object",
+        "description": "Response body for `GET /api/v1/sessions/{id}/shares` (list).",
+        "required": [
+          "shares"
+        ],
+        "properties": {
+          "shares": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ShareGrant"
+            },
+            "description": "The grants minted for the session (most recent first)."
+          }
+        }
+      },
+      "ShareMode": {
+        "type": "string",
+        "description": "The capability **mode** a share grant confers on its grantee.\n\nOrdered from the **lowest** authority (`view`) to the **highest** (`drive`),\nso a lower-mode token can never reach a higher-mode capability: requesting a\nmode greater than the granted one is rejected (`TokenRejection::InsufficientMode`).",
+        "enum": [
+          "view",
+          "suggest",
+          "drive"
+        ]
+      },
+      "SharePreviewResponse": {
+        "type": "object",
+        "description": "Response body for a dry-run mint (`?dryRun=true`): the pre-mint visibility\npreview without persisting a grant.",
+        "required": [
+          "preview"
+        ],
+        "properties": {
+          "preview": {
+            "$ref": "#/components/schemas/VisibilityPreview",
+            "description": "The visibility preview for the requested scope."
+          }
+        }
+      },
+      "ShareScope": {
+        "type": "string",
+        "description": "Audience scope of a session share link.\n\nOrdered from the **narrowest** (`org_members`) to the **broadest**\n(`anyone_with_link`) reach. Serialized as snake_case to match the\n`share_grant.scope` vocabulary in `Session-Sharing.md` §\"Token record\".",
+        "enum": [
+          "org_members",
+          "signed_in",
+          "anyone_with_link"
+        ]
+      },
+      "SharedViewDescriptor": {
+        "type": "object",
+        "description": "The scoped view descriptor a resolved permalink returns: which capability,\naudience, live-vs-completed phase, and whether the grantee stream is redacted.",
+        "required": [
+          "sessionId",
+          "mode",
+          "scope",
+          "live",
+          "redacted"
+        ],
+        "properties": {
+          "live": {
+            "type": "boolean",
+            "description": "`true` while the session is running (live view), `false` once it ended\n(recording replay). The same stable link resolves both."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/ShareMode",
+            "description": "The effective capability mode the grantee holds."
+          },
+          "redacted": {
+            "type": "boolean",
+            "description": "Whether the grantee stream is redaction-filtered (forced for external\nscopes)."
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ShareScope",
+            "description": "The audience scope of the grant."
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "The session addressed by the permalink."
           }
         }
       },
@@ -11789,6 +12453,37 @@
           }
         }
       },
+      "VisibilityPreview": {
+        "type": "object",
+        "description": "The pre-mint / resolve-time visibility preview: what a grantee at this scope\nwill and will not see. `redaction_forced` is set when the scope is broader\nthan `org_members` (`Session-Sharing.md` §\"Access Control\": \"When scope is\nbroader than org_members, secret/credential scrubbing is forced on and the\nowner is shown what will be visible before the link is minted\").",
+        "required": [
+          "scope",
+          "redactionForced",
+          "summary",
+          "redactedCategories"
+        ],
+        "properties": {
+          "redactedCategories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The content categories scrubbed from the grantee's stream when redaction\nis forced (empty when not forced)."
+          },
+          "redactionForced": {
+            "type": "boolean",
+            "description": "Whether content redaction is forced on for this scope."
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ShareScope",
+            "description": "The scope the preview describes."
+          },
+          "summary": {
+            "type": "string",
+            "description": "Human-readable summary of what a grantee will see."
+          }
+        }
+      },
       "VoiceAudioModePreference": {
         "type": "string",
         "description": "Browser microphone capture mode for persisted WebUI voice settings.",
@@ -11946,6 +12641,16 @@
             "type": "string"
           }
         }
+      },
+      "WorkspaceRole": {
+        "type": "string",
+        "description": "A workspace role, ordered by authority. Minting a share requires **at least\n`operator`** on the session's workspace — a `viewer` cannot re-share\n(`Session-Sharing.md` §\"Access Control\" baseline).\n\nNote: the OSS server has no owner-vs-grantee RBAC identity yet\n(`TenantContext` is tenant-only). The role is resolved by the server from a\npluggable seam; this enum + [`WorkspaceRole::can_mint_share`] is the real,\nunit-tested decision the seam feeds.",
+        "enum": [
+          "viewer",
+          "operator",
+          "admin",
+          "owner"
+        ]
       },
       "WorkspaceStatus": {
         "type": "string",

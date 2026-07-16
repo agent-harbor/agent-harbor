@@ -235,6 +235,46 @@
         "null"
       ]
     },
+    "sharing": {
+      "additionalProperties": false,
+      "description": "Minimal sharing section for schema generation (mirrors `ah_config_types::sharing::SharingConfig`).",
+      "properties": {
+        "default-scope": {
+          "description": "Session-sharing audience scope (mirrors `ah_config_types::sharing::ShareScope`).",
+          "enum": [
+            "org_members",
+            "signed_in",
+            "anyone_with_link"
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max-scope": {
+          "description": "Session-sharing audience scope (mirrors `ah_config_types::sharing::ShareScope`).",
+          "enum": [
+            "org_members",
+            "signed_in",
+            "anyone_with_link"
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "share-base-url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "terminal-multiplexer": {
       "type": [
         "string",

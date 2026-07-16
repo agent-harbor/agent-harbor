@@ -40,3 +40,34 @@ void *memset(void *dst, int c, size_t n) {
   for (size_t i = 0; i < n; i++) d[i] = (unsigned char)c;
   return dst;
 }
+
+#if defined(__aarch64__)
+/* Freestanding `__clear_cache` for the aarch64 hybrid shim (SBI-A5a). AArch64
+ * is not I/D coherent, so the vendored A64 body-patch primitives + the emitted
+ * hook stub call `__builtin___clear_cache`, which GCC/clang lower to a libgcc
+ * `__clear_cache(begin,end)` helper. Under `-nostdlib` that helper is absent, so
+ * provide the standard implementation here (reads CTR_EL0 for the cache-line
+ * sizes, cleans the D-cache to PoU, invalidates the I-cache). Only compiled for
+ * the aarch64 shim; on x86_64 (I/D coherent) nothing references it. */
+#include <stdint.h>
+void __clear_cache(void *start, void *end);
+void __clear_cache(void *start, void *end) {
+  uint64_t ctr;
+  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+  uintptr_t dsize = (uintptr_t)4 << ((ctr >> 16) & 0xF); /* D min line, bytes */
+  uintptr_t isize = (uintptr_t)4 << (ctr & 0xF);         /* I min line, bytes */
+  uintptr_t s = (uintptr_t)start;
+  uintptr_t e = (uintptr_t)end;
+
+  uintptr_t addr = s & ~(dsize - 1);
+  for (; addr < e; addr += dsize)
+    __asm__ volatile("dc cvau, %0" : : "r"(addr) : "memory");
+  __asm__ volatile("dsb ish" : : : "memory");
+
+  addr = s & ~(isize - 1);
+  for (; addr < e; addr += isize)
+    __asm__ volatile("ic ivau, %0" : : "r"(addr) : "memory");
+  __asm__ volatile("dsb ish" : : : "memory");
+  __asm__ volatile("isb" : : : "memory");
+}
+#endif

@@ -30,9 +30,14 @@
 //! immunity test reads `/proc/<globalpid>/exe` (the real on-host resolved path,
 //! immune to the tracee's mount view).
 //!
-//! x86_64-linux only.
+//! Linux x86_64 + aarch64. The follow mechanism is arch-agnostic: it drives the
+//! arch-mapped [`crate::TraceeSession`] (aarch64 uses `PTRACE_GETREGSET`) plus
+//! `waitpid` + `PTRACE_EVENT_EXEC`, so the SAME module compiles on both arches.
 
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 
 use std::collections::HashSet;
 use std::ffi::CString;

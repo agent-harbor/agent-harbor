@@ -275,6 +275,18 @@
 
 *** Deliverables
     - [ ] ~DYLD_INSERT_LIBRARIES~ injection for both shims on the remote; document SIP limitations for system-protected binaries and the supported agent surface.
+    - [X] Static/hardened-binary GUARD on the macOS injection path (SBI-macOS
+      Tier 1): ~ah_static_inject::is_ld_preload_immune_resolving_wrappers~ now
+      consults the Mach-O sniffer under ~cfg(target_os = "macos")~, so a
+      DYLD-immune agent (static / no ~LC_LOAD_DYLINKER~, or hardened-runtime
+      ~CS_RUNTIME~) FAILS LOUD → ACP instead of silently leaking file I/O to the
+      host FS via a DYLD interpose the loader ignores. Previously the ELF-only
+      sniff returned not-immune for every Mach-O, so this guard was a macOS
+      no-op. Verified natively on Apple-Silicon against crafted fixtures + a real
+      ~codesign --options runtime~ binary (see
+      Static-Binary-Command-Interception.macOS.md). This makes the DYLD path
+      SAFE; the remaining injection deliverables below are gated on a macOS SSH
+      server test host.
     - [ ] zsh default shell wrapping (already in ~ah-remote-exec::wrap_command_for_os~); verify env/login semantics.
     - [ ] macOS daemon artifact build + deploy; AF_UNIX forwarding works as on Linux.
     - [ ] PTY via ~portable-pty~ openpty on the remote; verify resize/stdin.

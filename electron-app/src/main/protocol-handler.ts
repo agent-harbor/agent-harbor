@@ -11,6 +11,13 @@
  * Supported URL forms:
  * - `agent-harbor://task/<id>` -> Navigate to task page `/tasks/<id>`
  * - `agent-harbor://task/<id>?tui=1` -> Navigate to task page (TUI launch is future work)
+ * - `agent-harbor://shared/<session_id>?st=<token>` -> Navigate to the scoped
+ *   read-only shared-session viewer `/shared/<session_id>?st=<token>` — the same
+ *   view the web permalink `<origin>/s/<session_id>?st=<token>` resolves to
+ *   (Session-Sharing M10, `Session-Sharing.md` §"Relationship to Branch/Snapshot
+ *   Sharing"). This is the deep-link form of a **session** share (the live run +
+ *   its conversation), distinct from a `agent-harbor://fs/branch/...` **code /
+ *   branch** share which materializes filesystem state.
  *
  * @see https://www.electronjs.org/docs/latest/tutorial/launch-app-from-url-in-another-app
  */
@@ -41,7 +48,7 @@ export const TASK_ID_PATTERN = /^[A-Za-z0-9_-]{6,128}$/;
 /**
  * Represents the type of parsed URL action.
  */
-export type UrlActionType = 'task';
+export type UrlActionType = 'task' | 'shared';
 
 /**
  * Parsed representation of a task URL.
@@ -54,9 +61,29 @@ export interface TaskUrlAction {
 }
 
 /**
+ * Parsed representation of a shared-session deep link
+ * (`agent-harbor://shared/<session_id>?st=<token>`).
+ *
+ * Resolves to the scoped read-only viewer route `/shared/<session_id>`, carrying
+ * the opaque capability token (`st`) and any owner/scope hints the viewer shell
+ * reads. This is the deep-link form of the web permalink
+ * `<origin>/s/<session_id>?st=<token>` (Session-Sharing M6/M10).
+ */
+export interface SharedSessionUrlAction {
+  type: 'shared';
+  sessionId: string;
+  /** The opaque capability token (`st=`) that authorizes the scoped view. */
+  token?: string;
+  /** Optional owner-name hint the viewer banner reads. */
+  owner?: string;
+  /** Optional share-scope hint the viewer banner reads. */
+  scope?: string;
+}
+
+/**
  * Union type for all supported URL actions.
  */
-export type ParsedUrl = TaskUrlAction;
+export type ParsedUrl = TaskUrlAction | SharedSessionUrlAction;
 
 /**
  * Result of parsing an agent-harbor:// URL.
@@ -163,6 +190,9 @@ export function parseAgentHarborUrl(url: string): ParseResult {
     case 'task':
       return parseTaskUrl(parsedUrl);
 
+    case 'shared':
+      return parseSharedSessionUrl(parsedUrl);
+
     case 'create':
       // 'create' URLs are not supported in this milestone
       return { success: false, error: 'The "create" URL type is not yet supported' };
@@ -218,6 +248,55 @@ function parseTaskUrl(parsedUrl: URL): ParseResult {
   };
 }
 
+/**
+ * Parses a shared-session URL (agent-harbor://shared/<session_id>?st=<token>).
+ *
+ * The session id follows the same `^[A-Za-z0-9_-]{6,128}$` shape as a task id.
+ * The `st` capability token and optional `owner`/`scope` hints are carried
+ * through to the viewer route unchanged (the token is opaque to the handler and
+ * MUST NOT be validated as a task id).
+ *
+ * @param parsedUrl - The pre-parsed URL object
+ * @returns A ParseResult for the shared-session action
+ */
+function parseSharedSessionUrl(parsedUrl: URL): ParseResult {
+  const pathname = parsedUrl.pathname;
+  const sessionId = pathname.replace(/^\/+/, '').replace(/\/+$/, '');
+
+  if (!sessionId) {
+    return {
+      success: false,
+      error: 'Shared-session URL must include a session ID: agent-harbor://shared/<id>?st=<token>',
+    };
+  }
+
+  if (sessionId.includes('/')) {
+    return { success: false, error: 'Shared-session URL must not include extra path segments' };
+  }
+
+  if (!isValidTaskId(sessionId)) {
+    return {
+      success: false,
+      error: `Invalid session ID "${sessionId}": must be 6-128 alphanumeric characters (including _ and -)`,
+    };
+  }
+
+  const token = parsedUrl.searchParams.get('st');
+  const owner = parsedUrl.searchParams.get('owner');
+  const scope = parsedUrl.searchParams.get('scope');
+
+  return {
+    success: true,
+    action: {
+      type: 'shared',
+      sessionId,
+      ...(token != null && token !== '' ? { token } : {}),
+      ...(owner != null && owner !== '' ? { owner } : {}),
+      ...(scope != null && scope !== '' ? { scope } : {}),
+    },
+  };
+}
+
 // ============================================================================
 // Route Generation Functions
 // ============================================================================
@@ -239,10 +318,19 @@ function parseTaskUrl(parsedUrl: URL): ParseResult {
  * }
  */
 export function getWebuiRoute(action: ParsedUrl): string {
-  // Currently only 'task' type is supported. When adding new action types,
-  // use a switch statement with exhaustive checking.
   if (action.type === 'task') {
     return `/tasks/${action.taskId}`;
+  }
+
+  if (action.type === 'shared') {
+    // Resolve to the same scoped viewer the web permalink `<origin>/s/<id>?st=`
+    // routes to. The token and owner/scope hints are preserved as query params.
+    const params = new URLSearchParams();
+    if (action.token != null && action.token !== '') params.set('st', action.token);
+    if (action.owner != null && action.owner !== '') params.set('owner', action.owner);
+    if (action.scope != null && action.scope !== '') params.set('scope', action.scope);
+    const query = params.toString();
+    return `/shared/${action.sessionId}${query ? `?${query}` : ''}`;
   }
 
   // This should be unreachable with current types, but provides a safety net

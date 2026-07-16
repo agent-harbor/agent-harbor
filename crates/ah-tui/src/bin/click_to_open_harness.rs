@@ -117,6 +117,7 @@ async fn main() -> anyhow::Result<()> {
         show_task_entry: false,
         terminal_link_spans,
         workspace_root: Some(args.workspace),
+        agent_display_name: None,
     };
 
     ah_tui::agent_session_loop::run_session_viewer(deps).await

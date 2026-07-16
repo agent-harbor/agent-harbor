@@ -131,8 +131,19 @@ impl ChannelClassificationSource for DefaultChannelClassificationSource {
         }]
     }
 
-    fn conversation_context(&self, message: &InboundMessage, _ctx: &HandlerContext) -> String {
-        message.content.clone()
+    fn conversation_context(&self, message: &InboundMessage, ctx: &HandlerContext) -> String {
+        // Multi-Participant M2 (deliverable 4): when the dispatcher assembled the
+        // recent buffered group messages into a run of per-sender attributed
+        // lines, surface that as the Manager's conversation context (so
+        // "what did the team just decide?" reads with attribution) rather than
+        // the bare invoking message. Falls back to the message body when there
+        // is no buffered ambient context (DM / legacy path).
+        match ctx.ambient_buffer.as_deref() {
+            Some(buffer) if !buffer.is_empty() => {
+                format!("{buffer}\n\n{}", message.content)
+            }
+            _ => message.content.clone(),
+        }
     }
 }
 
@@ -392,11 +403,11 @@ mod tests {
     }
 
     fn ctx(workspace: &str) -> HandlerContext {
-        HandlerContext {
-            session_id: "dm-session-1".to_string(),
-            registration: registration(workspace),
-            tenant: TenantContext::default(),
-        }
+        HandlerContext::new(
+            "dm-session-1".to_string(),
+            registration(workspace),
+            TenantContext::default(),
+        )
     }
 
     fn group_message(text: &str) -> InboundMessage {

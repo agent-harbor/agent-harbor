@@ -52,6 +52,7 @@ impl agent_client_protocol::Client for TestClient {
 #[tokio::test]
 async fn acp_round_trip_over_stdio() {
     let scenario = Arc::new(Scenario {
+        participants: Vec::new(),
         name: "acp_round_trip".into(),
         tags: vec![],
         terminal_ref: None,
@@ -64,6 +65,7 @@ async fn acp_round_trip_over_stdio() {
         timeline: vec![
             TimelineEvent::UserInputs {
                 user_inputs: vec![UserInputEntry {
+                    as_actor: None,
                     relative_time: 0,
                     input: InputContent::Text("hello".into()),
                     target: None,
@@ -339,6 +341,7 @@ async fn permission_and_file_reads_are_forwarded() {
         AgentFileReadsData, AgentPermissionRequestData, FileReadSpec, PermissionOption,
     };
     let scenario = Arc::new(Scenario {
+        participants: Vec::new(),
         name: "reqs".into(),
         tags: vec![],
         terminal_ref: None,
@@ -707,6 +710,7 @@ sys.exit(0)
     std::fs::write(tmp.path(), script).unwrap();
     let script_cmd = format!("python {}", tmp.path().display());
     let scenario = Arc::new(Scenario {
+        participants: Vec::new(),
         name: "run_cmd".into(),
         tags: vec![],
         terminal_ref: None,

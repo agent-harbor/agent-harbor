@@ -27,18 +27,23 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CRATE="ah-command-trace-shim-static"
-SO="${REPO_ROOT}/target/release/libah_command_trace_shim_static.so"
+# Honour CARGO_TARGET_DIR so the check works when the build output is
+# redirected (e.g. cross-arch CI running inside a VM with the repo mounted
+# read-only). Falls back to the in-tree ${REPO_ROOT}/target default.
+TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+SO="${TARGET_DIR}/release/libah_command_trace_shim_static.so"
 
 do_build=1
 if [[ "${1:-}" == "--no-build" ]]; then
   do_build=0
 fi
 
-# This foundation is x86_64-linux only for now (aarch64 is a follow-up).
+# This foundation supports x86_64-linux and aarch64-linux (both carry an
+# arch-specific raw-syscall trap: `syscall` vs `svc #0`).
 uname_s="$(uname -s)"
 uname_m="$(uname -m)"
-if [[ "$uname_s" != "Linux" || "$uname_m" != "x86_64" ]]; then
-  echo "check-static-shim: skipping on ${uname_s}/${uname_m} (x86_64-linux only for SBI-M1)"
+if [[ "$uname_s" != "Linux" || ("$uname_m" != "x86_64" && "$uname_m" != "aarch64") ]]; then
+  echo "check-static-shim: skipping on ${uname_s}/${uname_m} (x86_64/aarch64-linux only)"
   exit 0
 fi
 

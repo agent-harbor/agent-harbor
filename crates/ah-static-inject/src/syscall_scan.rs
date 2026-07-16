@@ -119,6 +119,155 @@ pub struct ScanStats {
     pub openat_sites: usize,
 }
 
+// ===========================================================================
+// SBI-A — aarch64 (A64) syscall-site scanner.
+//
+// The x86_64 scanner above finds `0f 05` classified by a preceding
+// `mov eax, imm32` (`b8`). The A64 equivalent finds the fixed-width `svc #0`
+// (`d4 00 00 01`, little-endian bytes `01 00 00 d4`) classified by a preceding
+// `movz x8/w8, #nr` — musl's static stub shape `mov x8, #<nr>; svc #0`. A64 is
+// fixed 4-byte width and 4-byte aligned, so the scan strides by 4 rather than
+// sliding byte-by-byte.
+// ===========================================================================
+
+/// The A64 `svc #0` instruction word.
+const A64_SVC0: u32 = 0xD400_0001;
+
+/// Read a little-endian A64 instruction word at byte offset `i` in `image`.
+fn a64_word(image: &[u8], i: usize) -> Option<u32> {
+    let b = image.get(i..i + 4)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// If `word` is `movz x8, #imm16` or `movz w8, #imm16` (LSL #0), return the
+/// immediate — the syscall number a musl A64 stub loads before `svc #0`.
+fn movz_x8_imm(word: u32) -> Option<u32> {
+    // MOVZ Xd,#imm16 (hw=0): base 0xD2800000; MOVZ Wd (32-bit): 0x52800000.
+    // Mask clears imm16 (bits 20:5); keep opcode/hw/Rd. Rd must be x8 (== 8).
+    const KEEP: u32 = 0xFFE0_001F;
+    let masked = word & KEEP;
+    if masked == 0xD280_0008 || masked == 0x5280_0008 {
+        Some((word >> 5) & 0xFFFF)
+    } else {
+        None
+    }
+}
+
+/// Scan `image` (a `.text` byte slice loaded at virtual address `base`) for A64
+/// `svc #0` sites, classifying each by a directly-preceding `movz x8/w8, #nr`.
+///
+/// [`SyscallSite::nr`] is populated only when that MOVZ prologue is present; the
+/// `syscall_addr` is the `svc` word's address and `window_len` is 8 for a
+/// `movz; svc` stub (2 instructions), else 4.
+#[must_use]
+pub fn scan_syscall_sites_aarch64(image: &[u8], base: u64) -> Vec<SyscallSite> {
+    let mut sites = Vec::new();
+    let mut i = 0usize;
+    while i + 4 <= image.len() {
+        if a64_word(image, i) == Some(A64_SVC0) {
+            let syscall_addr = base + i as u64;
+            let (nr, addr, window_len) = if i >= 4 {
+                match a64_word(image, i - 4).and_then(movz_x8_imm) {
+                    Some(imm) => (Some(imm), base + (i - 4) as u64, 8usize),
+                    None => (None, syscall_addr, 4usize),
+                }
+            } else {
+                (None, syscall_addr, 4usize)
+            };
+            sites.push(SyscallSite {
+                addr,
+                syscall_addr,
+                nr,
+                window_len,
+            });
+        }
+        i += 4;
+    }
+    sites
+}
+
+/// A64 aggregate scan statistics. `execve`/`openat` counts use the aarch64
+/// syscall numbers (execve = 221, openat = 56).
+#[must_use]
+pub fn scan_stats_aarch64(image: &[u8], base: u64) -> ScanStats {
+    let sites = scan_syscall_sites_aarch64(image, base);
+    let with_nr = sites.iter().filter(|s| s.nr.is_some()).count();
+    let execve = sites.iter().filter(|s| s.nr == Some(221)).count();
+    let openat = sites.iter().filter(|s| s.nr == Some(56)).count();
+    ScanStats {
+        total: sites.len(),
+        with_decodable_nr: with_nr,
+        execve_sites: execve,
+        openat_sites: openat,
+    }
+}
+
+#[cfg(test)]
+mod tests_aarch64 {
+    use super::*;
+
+    /// `mov x8, #221 ; svc #0 ; ret` — the musl A64 execve stub shape.
+    #[test]
+    fn classifies_musl_style_execve_stub_a64() {
+        // movz x8,#221 = 0xD2800000 | (221<<5) | 8 = 0xD2801BA8
+        // svc #0       = 0xD4000001
+        // ret          = 0xD65F03C0
+        let mut image = Vec::new();
+        image.extend_from_slice(&0xD280_1BA8u32.to_le_bytes());
+        image.extend_from_slice(&0xD400_0001u32.to_le_bytes());
+        image.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+        let sites = scan_syscall_sites_aarch64(&image, 0x1000);
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].nr, Some(221));
+        assert_eq!(sites[0].addr, 0x1000);
+        assert_eq!(sites[0].syscall_addr, 0x1004);
+        assert_eq!(sites[0].window_len, 8);
+    }
+
+    /// `movz w8, #56 ; svc #0` — 32-bit MOVZ classifies as openat.
+    #[test]
+    fn classifies_openat_stub_a64() {
+        // movz w8,#56 = 0x52800000 | (56<<5) | 8 = 0x52800708
+        let mut image = Vec::new();
+        image.extend_from_slice(&0x5280_0708u32.to_le_bytes());
+        image.extend_from_slice(&0xD400_0001u32.to_le_bytes());
+        let sites = scan_syscall_sites_aarch64(&image, 0x2000);
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].nr, Some(56));
+        let stats = scan_stats_aarch64(&image, 0x2000);
+        assert_eq!(stats.openat_sites, 1);
+    }
+
+    /// An `svc #0` with no MOVZ x8 prologue is reported unclassified.
+    #[test]
+    fn unclassified_bare_svc_a64() {
+        let mut image = Vec::new();
+        image.extend_from_slice(&0xD503_201Fu32.to_le_bytes()); // nop
+        image.extend_from_slice(&0xD503_201Fu32.to_le_bytes()); // nop
+        image.extend_from_slice(&0xD400_0001u32.to_le_bytes()); // svc #0
+        let sites = scan_syscall_sites_aarch64(&image, 0);
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].nr, None);
+        assert_eq!(sites[0].window_len, 4);
+    }
+
+    /// A MOVZ into a register other than x8 does not classify (only x8 carries
+    /// the A64 syscall number).
+    #[test]
+    fn movz_into_non_x8_is_not_classified() {
+        // movz x0,#221 = 0xD2800000 | (221<<5) | 0 = 0xD2801BA0
+        let mut image = Vec::new();
+        image.extend_from_slice(&0xD280_1BA0u32.to_le_bytes());
+        image.extend_from_slice(&0xD400_0001u32.to_le_bytes());
+        let sites = scan_syscall_sites_aarch64(&image, 0);
+        assert_eq!(sites.len(), 1);
+        assert_eq!(
+            sites[0].nr, None,
+            "movz x0 must not be read as a syscall nr"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

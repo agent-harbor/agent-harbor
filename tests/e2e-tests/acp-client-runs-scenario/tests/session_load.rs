@@ -469,5 +469,15 @@ fn event_type_name(event: &ah_scenario_format::TimelineEvent) -> &'static str {
         TimelineEvent::Merge { .. } => "Merge",
         TimelineEvent::ChannelInbound { .. } => "ChannelInbound",
         TimelineEvent::PresenceChange { .. } => "PresenceChange",
+        TimelineEvent::AgentMessageSend { .. } => "AgentMessageSend",
+        TimelineEvent::HumanReply { .. } => "HumanReply",
+        TimelineEvent::ViewerAttach { .. } => "ViewerAttach",
+        TimelineEvent::ViewerDetach { .. } => "ViewerDetach",
+        TimelineEvent::ShareCreate { .. } => "ShareCreate",
+        TimelineEvent::ShareRevoke { .. } => "ShareRevoke",
+        TimelineEvent::ParticipantJoin { .. } => "ParticipantJoin",
+        TimelineEvent::ParticipantControl { .. } => "ParticipantControl",
+        TimelineEvent::SuggestPropose { .. } => "SuggestPropose",
+        TimelineEvent::SuggestResolve { .. } => "SuggestResolve",
     }
 }

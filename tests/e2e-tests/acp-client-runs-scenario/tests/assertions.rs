@@ -473,6 +473,11 @@ fn test_filesystem_exists_assertion_pass() {
         git: None,
         acp: None,
         channel_outbound: None,
+        delivered: None,
+        redacted: None,
+        roster: None,
+        audit: None,
+        suggestions: None,
     };
 
     let results = runner.run(&assertion_data).unwrap();
@@ -496,6 +501,11 @@ fn test_filesystem_exists_assertion_fail() {
         git: None,
         acp: None,
         channel_outbound: None,
+        delivered: None,
+        redacted: None,
+        roster: None,
+        audit: None,
+        suggestions: None,
     };
 
     let results = runner.run(&assertion_data).unwrap();
@@ -520,6 +530,11 @@ fn test_filesystem_not_exists_assertion() {
         git: None,
         acp: None,
         channel_outbound: None,
+        delivered: None,
+        redacted: None,
+        roster: None,
+        audit: None,
+        suggestions: None,
     };
 
     let results = runner.run(&assertion_data).unwrap();
