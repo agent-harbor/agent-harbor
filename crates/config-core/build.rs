@@ -107,6 +107,25 @@ mod schema {
         pub url: Option<String>,
     }
 
+    /// Session-sharing audience scope (mirrors `ah_config_types::sharing::ShareScope`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ShareScope {
+        OrgMembers,
+        SignedIn,
+        AnyoneWithLink,
+    }
+
+    /// Minimal sharing section for schema generation
+    /// (mirrors `ah_config_types::sharing::SharingConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct Sharing {
+        pub share_base_url: Option<String>,
+        pub default_scope: Option<ShareScope>,
+        pub max_scope: Option<ShareScope>,
+    }
+
     /// The root configuration schema
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "kebab-case")]
@@ -122,6 +141,7 @@ mod schema {
         #[serde(default)]
         pub sandbox: Vec<Sandbox>,
         pub rendezvous: Option<Rendezvous>,
+        pub sharing: Option<Sharing>,
         #[serde(default)]
         pub enforced: Vec<String>,
     }

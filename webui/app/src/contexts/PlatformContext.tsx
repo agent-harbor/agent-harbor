@@ -54,6 +54,24 @@ export interface PlatformCapabilities {
    */
   promptFeed?: boolean;
   /**
+   * Whether the commercial session-sharing chrome is available
+   * (Session-Sharing M11 — Hosted-Platform Layer). This gates the platform-only
+   * affordances that sit alongside the open-source Share control: the **viewer
+   * metering readout** (concurrent external viewers/drivers billed per tier) and
+   * the tenant **`share_policy` editor** (the per-tenant scope ceiling / enforced
+   * "Anyone with the link" opt-in). The share mechanism itself — the Share
+   * control, Manage panel, permalink/token minting, viewer/co-driving/moderated
+   * runtimes — ships in the open-source app and does NOT depend on this flag; only
+   * the metering/policy chrome does. It depends on the hosted metering + tenant
+   * policy backend that exists only in the commercial deployment, so the flag is
+   * absent — defaulting to `false` — in open-source builds, degrading that chrome
+   * to an upgrade CTA while the working Share control renders unchanged.
+   *
+   * Optional so open-source capability payloads (which omit it) type-check; a
+   * missing flag is treated exactly like `false` by every consumer.
+   */
+  sessionSharingPolicy?: boolean;
+  /**
    * Stripe publishable key for the hosted billing UI (M7). Surfaced by the
    * access point so the subscription page can initialise Stripe.js / Elements
    * for the add-payment-method flow. Absent when Stripe is not configured, in
@@ -108,6 +126,7 @@ const DEFAULT_CAPABILITIES: PlatformCapabilities = {
   pdfExport: false,
   commercialAnalytics: false,
   promptFeed: false,
+  sessionSharingPolicy: false,
 };
 
 interface PlatformContextValue {

@@ -5906,3 +5906,121 @@ export interface SessionFileDocument {
   path?: string;
   headers: Headers;
 }
+
+// =============================================================================
+// Session Sharing Types (Session-Sharing M6/M7)
+// =============================================================================
+// The capability-grant surface behind the Share Control (WebUI top bar). The
+// share grant / mint / list / preview types use the camelCase JSON wire format
+// of `ah_rest_api_contract::sharing`; the participant roster types use the
+// snake_case wire format of `ah_rest_api_contract` (Multi-Participant-Sessions
+// M0). See specs/Public/Session-Sharing.md.
+
+/** The capability mode a share grant confers (`view` < `suggest` < `drive`). */
+export type ShareMode = 'view' | 'suggest' | 'drive';
+
+/** The audience a share grant is gated to. */
+export type ShareScope = 'org_members' | 'signed_in' | 'anyone_with_link';
+
+/** Approval routing policy carried by a `suggest` grant. */
+export type ApprovalPolicy = 'always_human' | 'auto_within_boundary' | 'auto_after_delay';
+
+/** A `share_grant` record (`Session-Sharing.md` §"Token record"). */
+export interface ShareGrant {
+  id: string;
+  sessionId: string;
+  tenantId: string;
+  createdBy?: string;
+  mode: ShareMode;
+  scope: ShareScope;
+  /** Expiry (unix epoch seconds). Absent = no expiry. */
+  expiresAt?: number;
+  /** Revocation time (unix epoch seconds). Present = revoked. */
+  revokedAt?: number;
+  maxDrivers?: number;
+  approvalPolicy?: ApprovalPolicy;
+  createdAt: number;
+}
+
+/** The pre-mint / resolve-time visibility preview for a scope. */
+export interface VisibilityPreview {
+  scope: ShareScope;
+  redactionForced: boolean;
+  summary: string;
+  redactedCategories: string[];
+}
+
+/** Request body for `POST /api/v1/sessions/{id}/shares` (mint). */
+export interface MintShareRequest {
+  mode: ShareMode;
+  scope: ShareScope;
+  /** Optional expiry (unix epoch seconds). */
+  expiresAt?: number;
+  maxDrivers?: number;
+  approvalPolicy?: ApprovalPolicy;
+}
+
+/** Response body for a successful mint. */
+export interface MintShareResponse {
+  grant: ShareGrant;
+  token: string;
+  permalink: string;
+  preview: VisibilityPreview;
+}
+
+/** Response body for `GET /api/v1/sessions/{id}/shares` (list). */
+export interface ShareListResponse {
+  shares: ShareGrant[];
+}
+
+/** A participant's trust posture in the roster. */
+export type ParticipantTrust = 'trusted' | 'untrusted';
+
+/** The kind of a roster participant. */
+export type ParticipantKind =
+  | 'owner'
+  | 'collaborator'
+  | 'manager'
+  | 'channel_participant'
+  | 'peer_agent'
+  | 'system';
+
+/** A participant's liveness within the session roster. */
+export type ParticipantState = 'active' | 'idle' | 'left';
+
+/** Origin provenance for a participant. */
+export interface ParticipantOrigin {
+  channel?: string;
+  platform_handle?: string;
+  peer_session_id?: string;
+}
+
+/** A roster participant (Multi-Participant-Sessions M0; snake_case wire form). */
+export interface Participant {
+  participant_id: string;
+  kind: ParticipantKind;
+  display_name: string;
+  ah_user_id?: string;
+  trust: ParticipantTrust;
+  origin?: ParticipantOrigin;
+}
+
+/** One entry in the reconstructed session roster (Participant + state). */
+export interface RosterEntry extends Participant {
+  state: ParticipantState;
+}
+
+/** Response body for `GET /api/v1/sessions/{id}/participants`. */
+export interface SessionParticipantsResponse {
+  session_id: string;
+  participants: RosterEntry[];
+}
+
+/**
+ * Request body for `PATCH /api/v1/sessions/{id}/participants/{participant_id}`
+ * — downgrade a participant's authority (Session-Sharing M7).
+ */
+export interface DowngradeParticipantRequest {
+  /** The mode the participant is downgraded to (`view` | `suggest`). */
+  toMode?: ShareMode;
+}

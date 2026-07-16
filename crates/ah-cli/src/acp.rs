@@ -1823,7 +1823,7 @@ fn prompt_from_params(params: &Value) -> Result<SessionPromptRequest, String> {
         .ok_or_else(|| "prompt/message is required".to_string())?
         .to_string();
 
-    Ok(SessionPromptRequest { prompt })
+    Ok(SessionPromptRequest { prompt, from: None })
 }
 
 async fn send_json_lines<W>(writer: &Arc<AsyncMutex<W>>, payload: Value) -> Result<(), ()>

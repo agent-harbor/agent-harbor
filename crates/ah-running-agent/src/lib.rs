@@ -28,10 +28,12 @@
 //! See `specs/Public/RunningAgent.md` for the design rationale and SC32 in
 //! `specs/Public/AH-Server-Consolidation.plan.org` for the rollout plan.
 
+pub mod cross_agent;
 pub mod mock;
 pub mod remote;
 pub mod session;
 
+pub use cross_agent::{CrossAgentReply, ReplyOutcome, deliver_to_agent, park_and_await_reply};
 pub use session::{
     Session, SessionDeliveryOutcome, SessionIdentity, SessionInbox, SessionLifecycleSink,
     SessionRegistry, SessionResumer,
@@ -44,7 +46,14 @@ pub use ah_domain_types::SessionLiveness;
 // and `SessionStatus` themselves are intentionally NOT re-exported here because
 // this crate already binds `SessionEvent` to `ah_core::SessionEvent` in the
 // `RunningAgent` trait; refer to them as `ah_rest_api_contract::SessionEvent`.
-pub use ah_rest_api_contract::{SessionDeliverer, SessionEndOutcome};
+pub use ah_rest_api_contract::{
+    ContextInjectionTag, GROUP_AMBIENT_BUFFER_HEADER, GroupBufferMessage,
+    MULTI_PARTICIPANT_PREAMBLE, Participant, ParticipantKind, ParticipantOrigin, ParticipantState,
+    ParticipantTransition, ParticipantTrust, RosterEntry, SessionContextInjectionEvent,
+    SessionDeliverer, SessionEndOutcome, SessionRoster, attribution_framing_marker,
+    escape_participant_framing, render_attributed_message, render_group_ambient_buffer,
+    render_join_announcement, render_leave_announcement, render_manager_relay,
+};
 
 use std::sync::Arc;
 

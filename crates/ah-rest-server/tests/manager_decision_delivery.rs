@@ -326,7 +326,7 @@ async fn test_manager_continue_pushed_to_live_session() {
     let injected = controller.injected().await;
     assert_eq!(injected.len(), 1);
     assert_eq!(injected[0].0, session_id);
-    assert_eq!(injected[0].1, "please continue");
+    assert_eq!(injected[0].1, "[from: Manager]\nplease continue");
 
     // MDM M4: a turn-end steer of a session that had ended its turn awaiting
     // direction is a prevented halt even though the process was still live and

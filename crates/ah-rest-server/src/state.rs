@@ -2878,6 +2878,38 @@ pub struct AppState {
     pub cost_budget_notifier:
         Option<std::sync::Arc<dyn ah_notification_routing::NotificationRouter>>,
 
+    /// Session-Sharing M9 (Moderated Driving) — optional Notification-Routing
+    /// router the moderated-driving proposal queue publishes a
+    /// `DraftApproval`-kind notification through when a suggestion is submitted
+    /// for a human decision (the approver's inline card + inbox item, per
+    /// `Session-Sharing.md` §"The proposal → approval → deliver pipeline"). `None`
+    /// keeps the OSS default (the proposal is persisted + listable but no live
+    /// approver alert is pushed). Set by production wiring to a
+    /// [`ah_notification_routing::BasicNotificationRouter`]; tests inject a
+    /// recording mock to assert the publish.
+    pub suggestion_notifier:
+        Option<std::sync::Arc<dyn ah_notification_routing::NotificationRouter>>,
+
+    /// Session-Sharing M11 (Hosted-Platform Layer) — optional **metering seam**
+    /// the share handlers report every external viewer/driver open through, so
+    /// the commercial platform package can meter concurrent external
+    /// viewers/drivers for billing per the configured tier / per-tenant policy
+    /// (`Session-Sharing.md` §"Access Control" → "Managed identity + metering").
+    /// `None` is the OSS default: a self-hosted OSS server applies **no
+    /// per-seat metering** (the open is a no-op). The commercial concurrency
+    /// accounting + billing backend lives in `@agent-harbor/platform`, not in the
+    /// OSS server. See [`crate::share_metering::ConcurrentShareMeter`].
+    pub share_meter: Option<std::sync::Arc<dyn crate::share_metering::ConcurrentShareMeter>>,
+
+    /// Session-Sharing M11 — optional **enforced-SSO seam** applied to
+    /// `signed_in` / `org_members` grantee logins on a shared link
+    /// (`Session-Sharing.md` §"Access Control" → "Enforced SSO / domain
+    /// policy"). `None` is the OSS default, which permits (a single-server OSS
+    /// deployment has one trust domain, so there is no external identity provider
+    /// to enforce against). The hosted front-door identity implementation lives
+    /// in the commercial package. See [`crate::share_metering::GranteeSsoGate`].
+    pub grantee_sso_gate: Option<std::sync::Arc<dyn crate::share_metering::GranteeSsoGate>>,
+
     /// Scheduled Tasks subsystem (Phase S.4) — wakeup channel into the
     /// background [`ah_scheduled_tasks_runtime::Runner`].  PATCH
     /// handlers that change a row's `schedule` field send `()` on this

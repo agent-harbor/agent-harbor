@@ -160,6 +160,7 @@ mod tests {
             acp: None,
             timeline: vec![TimelineEvent::UserInputs {
                 user_inputs: vec![UserInputEntry {
+                    as_actor: None,
                     relative_time: 100,
                     input: InputContent::Text("Hello agent".to_string()),
                     target: None,

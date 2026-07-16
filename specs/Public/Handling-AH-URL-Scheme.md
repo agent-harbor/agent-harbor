@@ -164,9 +164,22 @@ The `agent-harbor://` scheme transports task intents into the local AH system. T
 
 - `agent-harbor://task/<id>` → Open task result page for ID
 - `agent-harbor://task/<id>?tui=1` → Also launch the TUI follow view
+- `agent-harbor://shared/<session_id>?st=<token>` → Open the **scoped read-only
+  shared-session viewer** — the same view the web permalink
+  `<origin>/s/<session_id>?st=<token>` resolves to
+  ([Session Sharing](Session-Sharing.md)). This is the deep-link form of a
+  **session** share (the live run and its conversation), distinct from the
+  `agent-harbor://fs/branch/<id>` **code / branch** share
+  ([AgentFS Cross-Machine Branch Sharing](AgentFS/Cross-Machine-Branch-Sharing.md))
+  which materializes filesystem state.
 - `agent-harbor://create?spec=…` → (optional) Create & queue task from a spec payload, subject to the confirmation policy below.
 
 All URLs should be purely declarative; don’t embed secrets. Reject unknown hosts/components.
+
+> **Session-share tokens.** The `st` capability token in a shared-session link is
+> an opaque, revocable handle the server resolves; it is not a secret credential
+> and never authorizes more than the grant's scope (view/suggest/drive) — drive is
+> never anonymous. The handler passes it through to the viewer route unchanged.
 
 ## End‑to‑end behavior
 
@@ -301,10 +314,17 @@ xdg-open "http://127.0.0.1:8787/tasks/1234" >/dev/null 2>&1 &
 - Supported forms:
   - `agent-harbor://task/<id>` → open WebUI task page
   - `agent-harbor://task/<id>?tui=1` → open WebUI task page and also launch TUI follow view
+  - `agent-harbor://shared/<session_id>?st=<token>` → open the scoped read-only
+    shared-session viewer (`/shared/<session_id>?st=<token>`), the deep-link
+    equivalent of the web permalink `<origin>/s/<session_id>?st=<token>`. Optional
+    `owner=` / `scope=` hints are carried through to the viewer banner.
   - `agent-harbor://create?spec=<payload>` → optional fast path to create and queue a task from a payload
 - Validation:
-  - `<id>` MUST be `^[A-Za-z0-9_-]{6,128}$` (ULID/UUID/slug subset). Reject otherwise.
+  - `<id>` / `<session_id>` MUST be `^[A-Za-z0-9_-]{6,128}$` (ULID/UUID/slug subset). Reject otherwise.
   - Reject unknown hosts and extra path segments.
+  - The `st` token is opaque and passed through unchanged (it is **not** validated
+    as an id); missing `st` is tolerated (the viewer resolves it or shows a
+    not-authorized banner).
   - For `spec`, accept percent‑encoded UTF‑8 text. Do not require secrets; reject payloads over 256KB.
 
 ### Configuration and Defaults
@@ -344,6 +364,13 @@ xdg-open "http://127.0.0.1:8787/tasks/1234" >/dev/null 2>&1 &
   - Ensure WebUI is running.
   - Open default browser to `${webuiBase}/tasks/<id>`.
   - If an Electron shell (AH GUI) is hosting the WebUI, prefer delegating focus and navigation via IPC to the GUI main process so the existing window/tab is reused; else open in the OS default browser.
+
+- `shared/<session_id>?st=<token>`:
+  - Ensure WebUI is running.
+  - Open default browser (or the AH GUI window, if hosting) to
+    `${webuiBase}/shared/<session_id>?st=<token>` — the scoped read-only viewer.
+    The viewer resolves the token server-side to a scoped view descriptor; a
+    revoked/expired token renders a not-authorized banner rather than the run.
 
 - `task/<id>?tui=1`:
   - Perform the same as `task/<id>`.

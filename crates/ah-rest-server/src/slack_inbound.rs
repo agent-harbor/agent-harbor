@@ -557,11 +557,11 @@ impl ProductionSlackDispatcher {
         // field is required by the trait; for Slack we don't drive
         // through `ChannelRegistry`, so we build a stub that names
         // the channel type and (when set) the workspace.
-        let ctx = HandlerContext {
-            session_id: session_id.clone(),
-            registration: slack_registration(),
-            tenant: target_tenant.clone(),
-        };
+        let ctx = HandlerContext::new(
+            session_id.clone(),
+            slack_registration(),
+            target_tenant.clone(),
+        );
 
         let reply = match self.handler.handle(&inbound, &ctx).await {
             Ok(Some(reply)) => reply,
@@ -677,11 +677,11 @@ impl ProductionSlackDispatcher {
         }
 
         // Invoke: hand to the agent handler.
-        let ctx = HandlerContext {
-            session_id: session_id.clone(),
-            registration: slack_registration(),
-            tenant: target_tenant.clone(),
-        };
+        let ctx = HandlerContext::new(
+            session_id.clone(),
+            slack_registration(),
+            target_tenant.clone(),
+        );
         let reply = match self.handler.handle(&inbound, &ctx).await {
             Ok(Some(reply)) => reply,
             Ok(None) => return Ok(()),

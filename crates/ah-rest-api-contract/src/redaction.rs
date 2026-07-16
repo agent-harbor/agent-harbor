@@ -1,0 +1,209 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Content-redaction filter for the read-only session viewer
+//! (Session-Sharing **M4**, `Session-Sharing.md` §"Read-Only Viewer").
+//!
+//! A shared session is a projection of the owner's event stream. What a grantee
+//! (viewer) may see is **content-filtered by policy**: secrets, credential
+//! values, and (optionally) tool-output/path fragments are scrubbed from the
+//! shared view *without affecting the owner's own view*. This module is the
+//! load-bearing security piece — it is applied at the server layer so redaction
+//! is enforced regardless of client (the owner path never calls it).
+//!
+//! The pattern table consolidates the same best-effort secret shapes used by the
+//! platform's existing scrubbers (`ah_hang_diag::evidence::redact_string` and the
+//! Delegated-Agent output-filter), so a viewer stream is scrubbed with the same
+//! detectors the rest of the platform trusts. Detection is **best-effort** and
+//! **irreversible**: patterns may miss novel token formats and the original value
+//! cannot be recovered from a redacted stream.
+//!
+//! # Example
+//!
+//! ```
+//! use ah_rest_api_contract::redaction::{redact_secrets, contains_known_secret};
+//!
+//! let owner_view = "deploy key AKIAIOSFODNN7EXAMPLE for prod";
+//! assert!(contains_known_secret(owner_view));
+//! let grantee_view = redact_secrets(owner_view);
+//! assert!(!grantee_view.contains("AKIAIOSFODNN7EXAMPLE"));
+//! ```
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+/// Generic placeholder substituted for a redacted value when a pattern does not
+/// provide its own descriptive tag.
+pub const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
+
+/// Best-effort secret/credential patterns and their replacements.
+///
+/// Each entry is `(regex, replacement)`. Replacements may reference capture
+/// groups (`$1`) to keep a non-sensitive key prefix while masking its value.
+/// Patterns are intentionally conservative: they may over-match (false
+/// positives are acceptable for a shared view) but should not miss real secrets.
+const SECRET_PATTERNS: &[(&str, &str)] = &[
+    // General api_key=/token:/password= style key/value pairs.
+    (
+        r"(?i)(api[_-]?key|token|secret|password|passwd|pwd|auth|credential)\s*[=:]\s*\S+",
+        "$1=[REDACTED]",
+    ),
+    // Bearer JWTs (header.payload.signature).
+    (
+        r"Bearer\s+[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+",
+        "Bearer [JWT_REDACTED]",
+    ),
+    // GitHub personal access tokens (classic + fine-grained).
+    (r"ghp_[A-Za-z0-9]{36}", "[GITHUB_TOKEN_REDACTED]"),
+    (r"github_pat_[A-Za-z0-9_]{22,}", "[GITHUB_PAT_REDACTED]"),
+    // Anthropic keys — matched before the generic OpenAI `sk-` shape.
+    (r"sk-ant-[A-Za-z0-9\-_]{90,}", "[ANTHROPIC_KEY_REDACTED]"),
+    // OpenAI project keys (newer `sk-proj-` prefix) then classic `sk-` keys.
+    (
+        r"sk-proj-[A-Za-z0-9\-_]{50,}",
+        "[OPENAI_PROJECT_KEY_REDACTED]",
+    ),
+    (r"sk-[A-Za-z0-9]{48}", "[OPENAI_KEY_REDACTED]"),
+    // AWS access key IDs and secret access keys.
+    (r"AKIA[A-Z0-9]{16}", "[AWS_KEY_REDACTED]"),
+    (
+        r"(?i)(aws_secret_access_key\s*[=:]\s*)[A-Za-z0-9/+=]{40}",
+        "$1[AWS_SECRET_REDACTED]",
+    ),
+    // URL-embedded credentials (https://user:pass@host).
+    (r"(https?://)[^:/@\s]+:[^@/\s]+@", "$1[CREDENTIALS]@"),
+    // Azure connection strings.
+    (
+        r"(?i)(DefaultEndpointsProtocol|AccountKey|SharedAccessSignature)\s*=\s*[^;]+",
+        "$1=[AZURE_REDACTED]",
+    ),
+    // SSH / PEM private key headers.
+    (
+        r"-----BEGIN\s+(RSA|DSA|EC|OPENSSH)\s+PRIVATE\s+KEY-----",
+        "[PRIVATE_KEY_REDACTED]",
+    ),
+    // Hex-shaped secrets in common auth headers.
+    (
+        r"(?i)(x-api-key|authorization|x-auth-token)\s*[=:]\s*[A-Fa-f0-9]{32,}",
+        "$1=[HEX_TOKEN_REDACTED]",
+    ),
+    // Slack tokens.
+    (r"xox[bpa]-[A-Za-z0-9\-]+", "[SLACK_TOKEN_REDACTED]"),
+    // Stripe keys.
+    (r"sk_live_[A-Za-z0-9]{24,}", "[STRIPE_KEY_REDACTED]"),
+    (r"sk_test_[A-Za-z0-9]{24,}", "[STRIPE_TEST_KEY_REDACTED]"),
+    // Basic auth base64 blobs.
+    (
+        r"(?i)(basic\s+)[A-Za-z0-9+/]{20,}={0,2}",
+        "$1[BASIC_AUTH_REDACTED]",
+    ),
+];
+
+struct CompiledPattern {
+    re: Regex,
+    replacement: &'static str,
+}
+
+static COMPILED: LazyLock<Vec<CompiledPattern>> = LazyLock::new(|| {
+    SECRET_PATTERNS
+        .iter()
+        .filter_map(|(pattern, replacement)| {
+            Regex::new(pattern).ok().map(|re| CompiledPattern { re, replacement })
+        })
+        .collect()
+});
+
+/// Scrub best-effort secrets/credentials from a free-text string, returning a
+/// new string with matches replaced by descriptive placeholders. Non-sensitive
+/// text is returned unchanged.
+pub fn redact_secrets(input: &str) -> String {
+    let mut result = std::borrow::Cow::Borrowed(input);
+    for pattern in COMPILED.iter() {
+        if pattern.re.is_match(&result) {
+            result = std::borrow::Cow::Owned(
+                pattern.re.replace_all(&result, pattern.replacement).into_owned(),
+            );
+        }
+    }
+    result.into_owned()
+}
+
+/// Returns `true` when `input` matches at least one known secret pattern.
+/// Useful for assertions and pre-mint visibility previews.
+pub fn contains_known_secret(input: &str) -> bool {
+    COMPILED.iter().any(|pattern| pattern.re.is_match(input))
+}
+
+/// Recursively redact every string value inside a JSON document in place.
+///
+/// This is the shared-view transform applied to a public event payload: because
+/// event content can surface in many differently-named fields (log messages,
+/// tool output, diffs, thoughts, ...), redacting *all* string leaves is the
+/// robust, field-agnostic policy for a grantee stream. Object keys are left
+/// untouched — only values are scrubbed.
+pub fn redact_json_in_place(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => {
+            if contains_known_secret(s) {
+                *s = redact_secrets(s);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                redact_json_in_place(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (_key, v) in map.iter_mut() {
+                redact_json_in_place(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrubs_common_secret_shapes() {
+        let cases = [
+            "AKIAIOSFODNN7EXAMPLE",
+            "sk-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRST1234",
+            "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+            "api_key=super-secret-value-123",
+            "Bearer eyJhbGciOiJI.eyJzdWIiOiIx.abcDEF123",
+        ];
+        for raw in cases {
+            assert!(contains_known_secret(raw), "should detect: {raw}");
+            let out = redact_secrets(raw);
+            assert!(!out.contains("EXAMPLE") || !raw.contains("EXAMPLE"));
+            assert_ne!(out, raw, "should have redacted: {raw}");
+        }
+    }
+
+    #[test]
+    fn leaves_benign_text_untouched() {
+        let benign = "The build passed in 12s and touched src/main.rs";
+        assert!(!contains_known_secret(benign));
+        assert_eq!(redact_secrets(benign), benign);
+    }
+
+    #[test]
+    fn redacts_nested_json_values_only() {
+        let mut value = serde_json::json!({
+            "type": "log",
+            "message": "using AKIAIOSFODNN7EXAMPLE to deploy",
+            "nested": ["ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", "harmless"],
+        });
+        redact_json_in_place(&mut value);
+        let serialized = value.to_string();
+        assert!(!serialized.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!serialized.contains("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"));
+        // Object keys and benign values survive.
+        assert_eq!(value["type"], serde_json::json!("log"));
+        assert_eq!(value["nested"][1], serde_json::json!("harmless"));
+    }
+}

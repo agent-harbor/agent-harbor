@@ -35,8 +35,10 @@ pub mod scheduled_tasks;
 pub mod schema;
 pub mod session_events;
 pub mod session_fence;
+pub mod session_suggestions;
 pub mod shard_coordinator;
 pub mod shards;
+pub mod share_grants;
 pub mod starting_point_selection;
 pub mod team_membership;
 pub mod tenant;
@@ -149,6 +151,10 @@ pub use resource_intents::{
 /// hooks (M17): a repo/repo-user hook is consent-gated, the consent is durable
 /// so it is not re-prompted, and a changed command text re-prompts.
 pub use hook_consent::{HookConsentRecord, HookConsentStore, hash_command_text};
+pub use session_suggestions::{
+    NewSessionSuggestion, SessionSuggestionRecord, SessionSuggestionStore,
+};
+pub use share_grants::{NewShareGrant, ShareGrantRecord, ShareGrantStore};
 
 /// Independent safety-action store (Durable-Execution-State-and-HA M8 §4):
 /// the emergency ledger that keeps stop/terminate available during a Postgres
