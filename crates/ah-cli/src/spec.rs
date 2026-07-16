@@ -1263,12 +1263,105 @@ impl SpecRefineArgs {
                 let query_config = query_config.clone();
                 async move { parallel_query::query_parallel(&prompt, &providers, &query_config).await }
             },
+            &|project_dir: &Path, findings: &[TriagedFinding]| {
+                let project_dir = project_dir.to_path_buf();
+                let findings = findings.to_vec();
+                async move { self.apply_findings_with_agent(&project_dir, &findings).await }
+            },
             &default_git_commit,
         )
         .await
     }
 
-    async fn run_rigid_round_with_query<F, Fut, C>(
+    /// Apply triaged refinement findings by launching a LOCAL CODING AGENT that
+    /// edits the target spec file(s) IN PLACE, one agent invocation per targeted
+    /// file. Returns the set of touched spec paths so the caller commits them.
+    ///
+    /// This replaces the previous chat-model whole-document regeneration flow,
+    /// which was a data-loss hazard: a browser chat service cannot reliably
+    /// re-emit a large document, and in a real dogfood run one returned a 2-line
+    /// summary that `std::fs::write` then wrote over a 2580-line spec. Because
+    /// the agent edits the file with its own tools and never re-emits it as a
+    /// text blob, unrelated content is preserved verbatim.
+    ///
+    /// The agent is invoked exactly as the campaign's other agentic launches
+    /// are (`ah <agent> --non-interactive --working-copy <mode> --prompt-file …`),
+    /// but WITHOUT the relaunch watchdog or campaign REST server — a single
+    /// edit-and-exit invocation in the campaign working copy is sufficient.
+    async fn apply_findings_with_agent(
+        &self,
+        project_dir: &Path,
+        findings: &[TriagedFinding],
+    ) -> Result<Vec<PathBuf>> {
+        // Group findings by the spec file they target so each file is edited by
+        // a single agent invocation (preserving surrounding sections once).
+        let mut by_location: BTreeMap<String, Vec<&TriagedFinding>> = BTreeMap::new();
+        for finding in findings {
+            by_location.entry(finding.location.clone()).or_default().push(finding);
+        }
+
+        let mut touched = Vec::new();
+        for (location, group) in &by_location {
+            let doc_path = project_dir.join(location);
+            let original = std::fs::read_to_string(&doc_path)
+                .with_context(|| format!("Failed to read {}", doc_path.display()))?;
+
+            let issues = group
+                .iter()
+                .map(|finding| {
+                    format!(
+                        "- Section: {}\n  Summary: {}\n  Instruction: {}",
+                        finding.section, finding.summary, finding.instruction
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let prompt = APPLY_AGENT_PROMPT
+                .replace("{{DOCUMENT_PATH}}", &doc_path.display().to_string())
+                .replace("{{ISSUES_LIST}}", &issues);
+
+            let agent = self.agent.clone();
+            let model = self.model.clone();
+            let working_copy = self.working_copy;
+            let pin_agent = self.pin_agent;
+            let project_dir_owned = project_dir.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                launch_apply_agent(
+                    &agent,
+                    model.as_deref(),
+                    working_copy,
+                    pin_agent,
+                    &project_dir_owned,
+                    &prompt,
+                )
+            })
+            .await
+            .context("refine apply agent task panicked")??;
+
+            // Defensive guard against a misbehaving agent that gutted the file
+            // (e.g. emptied it instead of editing in place). This is a floor, not
+            // the primary protection — the primary protection is that the agent
+            // edits in place rather than regenerating the whole document.
+            let updated = std::fs::read_to_string(&doc_path)
+                .with_context(|| format!("Failed to read {}", doc_path.display()))?;
+            let original_len = original.trim().len();
+            if original_len > 0 && updated.trim().len() * 4 < original_len {
+                anyhow::bail!(
+                    "refine apply agent collapsed {} from {} to {} bytes — refusing to \
+                     accept a gutted document (the agent must edit in place, not rewrite)",
+                    doc_path.display(),
+                    original.len(),
+                    updated.len()
+                );
+            }
+            lint_design_as_planned_voice(&original, &updated)?;
+            touched.push(doc_path);
+        }
+        Ok(touched)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_rigid_round_with_query<F, Fut, A, AFut, C>(
         &self,
         project_dir: &Path,
         ledger_path: &Path,
@@ -1276,11 +1369,14 @@ impl SpecRefineArgs {
         providers: &[ResolvedReviewer],
         query_config: &QueryConfig,
         query: &F,
+        apply: &A,
         commit: &C,
     ) -> Result<()>
     where
         F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
         Fut: Future<Output = Vec<ProviderResult>>,
+        A: Fn(&Path, &[TriagedFinding]) -> AFut,
+        AFut: Future<Output = Result<Vec<PathBuf>>>,
         C: Fn(&Path, &str, &[&Path]) -> Result<String>,
     {
         let selected_bundles =
@@ -1386,14 +1482,7 @@ impl SpecRefineArgs {
                 }
 
                 if !all_findings.is_empty() {
-                    let touched = apply_findings_with_query(
-                        project_dir,
-                        &all_findings,
-                        &apply_providers,
-                        query_config,
-                        query,
-                    )
-                    .await?;
+                    let touched = apply(project_dir, &all_findings).await?;
                     let touched_refs: Vec<&Path> = touched.iter().map(PathBuf::as_path).collect();
                     let commit_sha = commit(
                         project_dir,
@@ -1660,7 +1749,8 @@ impl SpecRefineArgs {
     /// with only the LLM mocked (no agent subprocess).
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    async fn run_agentic_campaign_with_query<F, Fut, C>(
+    #[allow(clippy::too_many_arguments)]
+    async fn run_agentic_campaign_with_query<F, Fut, A, AFut, C>(
         &self,
         project_dir: &Path,
         ledger_path: &Path,
@@ -1668,6 +1758,7 @@ impl SpecRefineArgs {
         providers: &[ResolvedReviewer],
         query_config: &QueryConfig,
         query: &F,
+        apply: &A,
         commit: &C,
         max_rounds: usize,
         kill_after: Option<usize>,
@@ -1675,6 +1766,8 @@ impl SpecRefineArgs {
     where
         F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
         Fut: Future<Output = Vec<ProviderResult>>,
+        A: Fn(&Path, &[TriagedFinding]) -> AFut,
+        AFut: Future<Output = Result<Vec<PathBuf>>>,
         C: Fn(&Path, &str, &[&Path]) -> Result<String>,
     {
         // Precompute the selected bundle set once so the terminal-state check and
@@ -1720,6 +1813,7 @@ impl SpecRefineArgs {
                     providers,
                     query_config,
                     query,
+                    apply,
                     commit,
                 )
                 .await?;
@@ -2498,6 +2592,14 @@ or changelog. If nothing needs consolidating, return the document unchanged.
 {{DOCUMENT_CONTENT}}
 "#;
 
+/// Chat-model whole-document regeneration prompt. RETAINED ONLY for
+/// `apply_findings_with_query`, which is kept for potential non-destructive
+/// call sites and its regression coverage. The rigid refine apply path NO
+/// LONGER uses this: a chat model cannot reliably re-emit a large document, and
+/// in a real dogfood run one returned a 2-line summary that overwrote a
+/// 2580-line spec. Refine now applies findings via an in-place editing agent
+/// (`APPLY_AGENT_PROMPT` + `apply_findings_with_agent`).
+#[cfg(test)]
 const APPLY_PROMPT: &str = r#"# Specification Refinement
 
 Provide the complete updated document in design-as-planned voice. Do not use history wording such
@@ -2507,6 +2609,38 @@ as previously, now, changed from, fixed, updated, or changelog.
 {{DOCUMENT_CONTENT}}
 
 ## Issues To Address
+{{ISSUES_LIST}}
+"#;
+
+/// Instruction handed to a LOCAL CODING AGENT (`ah <agent> --non-interactive
+/// --prompt-file`) launched in the campaign working copy. The agent edits the
+/// target spec file IN PLACE with its own file-editing tools, so unrelated
+/// content is preserved verbatim — the whole-document regeneration data-loss
+/// hazard cannot occur because the agent never re-emits the document as text.
+const APPLY_AGENT_PROMPT: &str = r#"# Apply Specification-Refinement Findings
+
+You are editing an existing specification file in this repository. Apply the
+findings below by making SURGICAL, in-place edits to the target file using your
+file-editing tools. This is an EDIT task, not a rewrite task.
+
+## Target File (edit this file in place)
+{{DOCUMENT_PATH}}
+
+## Absolute rules
+- Preserve ALL unrelated content exactly as-is. Do NOT rewrite, reflow, or
+  re-emit the whole document. Touch only the sections named by the findings.
+- Do NOT delete sections, headings, or requirements that the findings do not
+  ask you to change. The file must retain essentially all of its original
+  length and structure after your edits.
+- Write in design-as-planned voice. Do NOT use history/changelog wording such
+  as previously, now, changed from, fixed, updated, removed, or "addresses
+  issue". State each fact as if it were always the plan.
+- Make the minimal edits that satisfy each finding, then stop. Do not add
+  unrelated requirements.
+- Do NOT commit; leave the edited file in the working tree. The campaign commits
+  your changes.
+
+## Findings To Apply
 {{ISSUES_LIST}}
 "#;
 
@@ -3030,6 +3164,11 @@ fn extract_triage_field(block: &str, key: &str) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("triage output missing {key} field"))
 }
 
+/// Chat-model whole-document apply. RETAINED for its regression coverage and
+/// as the reference for the destructive behavior the agent-edit flow replaces.
+/// The production rigid refine apply path no longer calls this — it launches an
+/// in-place editing agent (`apply_findings_with_agent`). Kept `#[cfg(test)]`.
+#[cfg(test)]
 async fn apply_findings_with_query<F, Fut>(
     project_dir: &Path,
     findings: &[TriagedFinding],
@@ -4059,6 +4198,81 @@ fn default_git_commit(repo: &Path, message: &str, paths: &[&Path]) -> Result<Str
         .to_string())
 }
 
+/// Launch a single local coding-agent invocation that edits spec files in the
+/// working copy in place, then exits. Used by the rigid refine apply step.
+///
+/// Writes the prompt to a process-scoped file under `<project_dir>/.ah/`, builds
+/// the argv exactly as the campaign's other agentic launches do (via
+/// [`crate::implement::build_agentic_launch_args`]), and runs `ah <agent>
+/// --non-interactive --working-copy <mode> --prompt-file …` in `project_dir`.
+/// It deliberately omits the relaunch watchdog and the campaign REST server: a
+/// single edit-and-exit invocation is all the apply step needs.
+#[allow(clippy::disallowed_methods)]
+fn launch_apply_agent(
+    agent: &str,
+    model: Option<&str>,
+    working_copy: ah_fs_snapshots::WorkingCopyMode,
+    pin_agent: bool,
+    project_dir: &Path,
+    prompt: &str,
+) -> Result<()> {
+    let ah_bin = std::env::current_exe()
+        .context("cannot resolve the ah binary path for the refine apply agent")?;
+
+    let prompt_path = project_dir.join(format!(
+        ".ah/spec-refine-apply.{}.prompt.md",
+        std::process::id()
+    ));
+    if let Some(parent) = prompt_path.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    std::fs::write(&prompt_path, prompt).with_context(|| {
+        format!(
+            "failed to write apply-agent prompt to {}",
+            prompt_path.display()
+        )
+    })?;
+
+    let launch_args = crate::implement::build_agentic_launch_args(
+        agent,
+        model,
+        working_copy,
+        &prompt_path.display().to_string(),
+    );
+
+    // Prepend this executable's directory to PATH so a bare `ah` the agent may
+    // shell out to resolves to THIS binary.
+    let launch_path = ah_bin.parent().and_then(|bin_dir| {
+        let prev = std::env::var_os("PATH").unwrap_or_default();
+        let mut entries = vec![bin_dir.to_path_buf()];
+        entries.extend(std::env::split_paths(&prev));
+        std::env::join_paths(entries).ok()
+    });
+
+    let mut cmd = std::process::Command::new(&ah_bin);
+    cmd.args(&launch_args);
+    cmd.current_dir(project_dir);
+    cmd.env("AH_AGENT", agent);
+    if pin_agent {
+        cmd.env("AH_FORCE_AGENT", agent);
+    }
+    if let Some(ref joined) = launch_path {
+        cmd.env("PATH", joined);
+    }
+
+    let status = cmd
+        .status()
+        .map_err(|e| anyhow::anyhow!("failed to launch refine apply agent ({agent}): {e}"))?;
+    let _ = std::fs::remove_file(&prompt_path);
+    if !status.success() {
+        anyhow::bail!(
+            "refine apply agent ({agent}) exited with status: {}",
+            status.code().unwrap_or(-1)
+        );
+    }
+    Ok(())
+}
+
 // =============================================================================
 // Single-source-of-truth contradiction detection (M6)
 // =============================================================================
@@ -4760,17 +4974,23 @@ mod tests {
             ),
         ])));
 
+        let reviewers = test_reviewers(&["mock:security"]);
+        let query = move |_prompt: &str,
+                          _providers: &[provider_discovery::Provider],
+                          _config: &QueryConfig| {
+            let responses = Arc::clone(&responses);
+            async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
+        };
+        let apply = apply_via_query_double(&query, &reviewers);
         let err = args
             .run_rigid_round_with_query(
                 &project_dir,
                 &ledger_path,
                 BundlesConfig::new(),
-                &test_reviewers(&["mock:security"]),
+                &reviewers,
                 &test_query_config(),
-                &move |_prompt, _providers, _config| {
-                    let responses = Arc::clone(&responses);
-                    async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
-                },
+                &query,
+                &apply,
                 &default_git_commit,
             )
             .await
@@ -4780,6 +5000,243 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(project_dir.join("Architecture.md")).unwrap(),
             "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n"
+        );
+    }
+
+    /// Build a large, multi-section spec document (hundreds of lines) whose
+    /// `## Reliability` section is the finding target. Used by the data-loss
+    /// regression test.
+    fn build_large_spec() -> String {
+        let mut doc = String::from("# Architecture\n\n");
+        doc.push_str("## Reliability\n\n- Keep the first release simple.\n\n");
+        // Many unrelated sections that MUST survive an apply that only touches
+        // Reliability. This mirrors the 2580-line dogfood spec that a 2-line
+        // chat summary destroyed.
+        for section in 0..60 {
+            doc.push_str(&format!("## Section {section}\n\n"));
+            for bullet in 0..4 {
+                doc.push_str(&format!(
+                    "- Requirement {section}.{bullet}: the system enforces invariant {section}-{bullet}.\n"
+                ));
+            }
+            doc.push('\n');
+        }
+        doc
+    }
+
+    /// DATA-LOSS REGRESSION (dogfood bug): the rigid refine apply step used to
+    /// regenerate the whole document via a browser chat model and write its raw
+    /// response over the spec. A chat model cannot reliably re-emit a large
+    /// document — in a real run ChatGPT returned a 2-line SUMMARY, which refine
+    /// wrote over a 2580-line spec (`1 file changed, 2 insertions, 2580
+    /// deletions`), then auto-committed the gutted file.
+    ///
+    /// This test proves BOTH halves:
+    /// 1. FAIL-BEFORE — the old chat-regenerate-and-write flow
+    ///    (`apply_findings_with_query`) with a provider that returns a 2-line
+    ///    summary collapses the spec to a tiny stub.
+    /// 2. PASS-AFTER — the new agent-edit apply path
+    ///    (`run_rigid_round_with_query` driving an in-place editing agent double)
+    ///    preserves essentially the entire document and only mutates the
+    ///    targeted section.
+    #[tokio::test]
+    async fn test_refine_apply_agent_does_not_gut_large_spec() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = tmp.path().join("specs").join("demo");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let doc_path = project_dir.join("Architecture.md");
+        let original = build_large_spec();
+        let original_line_count = original.lines().count();
+        assert!(
+            original_line_count > 300,
+            "seed spec should be large (got {original_line_count} lines)"
+        );
+        std::fs::write(&doc_path, &original).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "specs/demo/Architecture.md"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["commit", "-m", "chore: seed large spec"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // Findings cite the bare doc name (as triage emits it); apply joins it
+        // onto the project directory.
+        let finding = TriagedFinding {
+            location: "Architecture.md".to_string(),
+            section: "Reliability".to_string(),
+            summary: "Define retry budgets.".to_string(),
+            instruction: "Specify bounded retries with exponential backoff.".to_string(),
+        };
+
+        // ---- FAIL-BEFORE: the old chat-regenerate-and-write flow guts the file.
+        // A browser chat model returns a 2-line summary instead of the full
+        // document; the old apply wrote it verbatim over the 300+-line spec.
+        {
+            std::fs::write(&doc_path, &original).unwrap();
+            let summary_provider = |_prompt: &str,
+                                    _providers: &[provider_discovery::Provider],
+                                    _config: &QueryConfig| async move {
+                vec![mock_result(
+                    "# Specification\n\nThe complete specification incorporates the findings.\n"
+                        .to_string(),
+                )]
+            };
+            apply_findings_with_query(
+                &project_dir,
+                std::slice::from_ref(&finding),
+                &[],
+                &test_query_config(),
+                &summary_provider,
+            )
+            .await
+            .unwrap();
+            let gutted = std::fs::read_to_string(&doc_path).unwrap();
+            assert!(
+                gutted.lines().count() < 10,
+                "witness the data-loss bug: the old flow collapsed a {original_line_count}-line \
+                 spec to {} lines",
+                gutted.lines().count()
+            );
+        }
+
+        // ---- PASS-AFTER: the agent-edit apply path preserves the document.
+        // Restore the seed, then run a full rigid round whose apply step is an
+        // in-place editing-agent DOUBLE: it edits only the target section and
+        // leaves every other line untouched (what a real coding agent does).
+        std::fs::write(&doc_path, &original).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["checkout", "--", "specs/demo/Architecture.md"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let ledger_root = tmp.path().join(".spec-refinement");
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        args.until_converged = false;
+        args.rounds = Some(1);
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        let mut bundles = BundlesConfig::new();
+        bundles.insert(
+            "full-spec".to_string(),
+            ah_config_types::bundles::BundleConfig {
+                include: vec!["specs/demo/Architecture.md".to_string()],
+                ..Default::default()
+            },
+        );
+
+        // security ACCEPTs one Reliability finding; sre is clean.
+        let responses = Arc::new(Mutex::new(VecDeque::from([
+            String::from(
+                "SEVERITY: HIGH\nLocation: Architecture.md / Reliability\nProblem: Architecture.md omits bounded retries.\n",
+            ),
+            String::from(
+                "- STATUS: ACCEPT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: Define retry budgets.\n  INSTRUCTION: Specify bounded retries with exponential backoff.\n",
+            ),
+            String::from(
+                "SEVERITY: LOW\nLocation: Architecture.md / Reliability\nProblem: No additional issues found in Architecture.md.\n",
+            ),
+            String::from(
+                "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n",
+            ),
+        ])));
+        let reviewers = test_reviewers(&["mock:security", "mock:sre"]);
+        let query = move |_prompt: &str,
+                          _providers: &[provider_discovery::Provider],
+                          _config: &QueryConfig| {
+            let responses = Arc::clone(&responses);
+            async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
+        };
+
+        // The in-place editing-agent DOUBLE: apply the finding by a SURGICAL edit
+        // (append a bullet under `## Reliability`), preserving every other line.
+        // This is what launching a real coding agent achieves; we cannot run a
+        // real agent in a unit test.
+        let apply = |project_dir: &Path, findings: &[TriagedFinding]| {
+            let project_dir = project_dir.to_path_buf();
+            let findings = findings.to_vec();
+            async move {
+                let mut touched = Vec::new();
+                for finding in &findings {
+                    let path = project_dir.join(&finding.location);
+                    let text = std::fs::read_to_string(&path)?;
+                    let mut out = String::new();
+                    let mut edited = false;
+                    for line in text.lines() {
+                        out.push_str(line);
+                        out.push('\n');
+                        if !edited && line.trim() == "## Reliability" {
+                            // insert a blank line then the new requirement bullet
+                            out.push_str(
+                                "\n- Bound retries with exponential backoff for remote dependencies.",
+                            );
+                            out.push('\n');
+                            edited = true;
+                        }
+                    }
+                    assert!(edited, "target section not found for surgical edit");
+                    std::fs::write(&path, &out)?;
+                    touched.push(path);
+                }
+                Ok::<_, anyhow::Error>(touched)
+            }
+        };
+
+        args.run_rigid_round_with_query(
+            &project_dir,
+            &ledger_path,
+            bundles,
+            &reviewers,
+            &test_query_config(),
+            &query,
+            &apply,
+            &default_git_commit,
+        )
+        .await
+        .unwrap();
+
+        let updated = std::fs::read_to_string(&doc_path).unwrap();
+        let updated_line_count = updated.lines().count();
+
+        // The document was NOT gutted: it retains essentially all of its lines
+        // (grew by exactly the surgical insertion), never collapsed to a stub.
+        assert!(
+            updated_line_count >= original_line_count,
+            "agent-edit apply must preserve the whole document: {updated_line_count} lines vs \
+             {original_line_count} original"
+        );
+        // Every unrelated section survived verbatim.
+        for section in 0..60 {
+            assert!(
+                updated.contains(&format!("## Section {section}\n")),
+                "unrelated Section {section} must survive the apply"
+            );
+            assert!(
+                updated.contains(&format!(
+                    "- Requirement {section}.0: the system enforces invariant {section}-0.\n"
+                )),
+                "unrelated requirement {section}.0 must survive the apply"
+            );
+        }
+        // Only the targeted section changed.
+        assert!(
+            updated.contains("Bound retries with exponential backoff"),
+            "the targeted Reliability section must carry the applied finding"
         );
     }
 
@@ -4932,21 +5389,27 @@ mod tests {
             ),
         ])));
 
+        let reviewers = test_reviewers(&["mock:security", "mock:sre"]);
+        let query = move |prompt: &str,
+                          _providers: &[provider_discovery::Provider],
+                          _config: &QueryConfig| {
+            let responses = Arc::clone(&responses);
+            let seen_prompts = Arc::clone(&seen_prompts_for_query);
+            let prompt = prompt.to_string();
+            async move {
+                seen_prompts.lock().unwrap().push(prompt);
+                vec![mock_result(responses.lock().unwrap().pop_front().unwrap())]
+            }
+        };
+        let apply = apply_via_query_double(&query, &reviewers);
         args.run_rigid_round_with_query(
             &project_dir,
             &ledger_path,
             bundles,
-            &test_reviewers(&["mock:security", "mock:sre"]),
+            &reviewers,
             &test_query_config(),
-            &move |prompt, _providers, _config| {
-                let responses = Arc::clone(&responses);
-                let seen_prompts = Arc::clone(&seen_prompts_for_query);
-                let prompt = prompt.to_string();
-                async move {
-                    seen_prompts.lock().unwrap().push(prompt);
-                    vec![mock_result(responses.lock().unwrap().pop_front().unwrap())]
-                }
-            },
+            &query,
+            &apply,
             &default_git_commit,
         )
         .await
@@ -5096,14 +5559,17 @@ mod tests {
         // security raises a finding for 2 rounds, then goes clean; sre is always
         // clean. Convergence therefore needs 4 rounds: 2 dirty + 2 clean re-reviews.
         let mock = agentic_campaign_mock(2);
+        let reviewers = test_reviewers(&["mock:security", "mock:sre"]);
+        let apply = apply_via_query_double(&mock, &reviewers);
         let outcome = args
             .run_agentic_campaign_with_query(
                 &project_dir,
                 &ledger_path,
                 BundlesConfig::new(),
-                &test_reviewers(&["mock:security", "mock:sre"]),
+                &reviewers,
                 &test_query_config(),
                 &mock,
+                &apply,
                 &default_git_commit,
                 20,
                 None,
@@ -5193,6 +5659,8 @@ mod tests {
         // security reviewer's round counter (and apply counter) persist exactly as
         // a durable campaign would — the relaunch must NOT reset campaign state.
         let mock = agentic_campaign_mock(2);
+        let reviewers = test_reviewers(&["mock:security", "mock:sre"]);
+        let apply = apply_via_query_double(&mock, &reviewers);
 
         // FIRST launch: run the campaign but simulate an external kill after 2
         // committed rounds (the watchdog's crash point).
@@ -5201,9 +5669,10 @@ mod tests {
                 &project_dir,
                 &ledger_path,
                 BundlesConfig::new(),
-                &test_reviewers(&["mock:security", "mock:sre"]),
+                &reviewers,
                 &test_query_config(),
                 &mock,
+                &apply,
                 &default_git_commit,
                 20,
                 Some(2),
@@ -5250,9 +5719,10 @@ mod tests {
                 &project_dir,
                 &ledger_path,
                 BundlesConfig::new(),
-                &test_reviewers(&["mock:security", "mock:sre"]),
+                &reviewers,
                 &test_query_config(),
                 &mock,
+                &apply,
                 &default_git_commit,
                 20,
                 None,
@@ -5505,13 +5975,16 @@ mod tests {
                 }
             };
 
+        let reviewers = test_reviewers(&["mock:security", "mock:sre"]);
+        let apply = apply_via_query_double(&mock, &reviewers);
         args.run_rigid_round_with_query(
             &project_dir,
             &ledger_path,
             BundlesConfig::new(),
-            &test_reviewers(&["mock:security", "mock:sre"]),
+            &reviewers,
             &test_query_config(),
             &mock,
+            &apply,
             &default_git_commit,
         )
         .await
@@ -5719,16 +6192,22 @@ write-off transition.\n";
             ),
         ])));
 
+        let reviewers = test_reviewers(&["mock:security", "mock:sre"]);
+        let query = move |_prompt: &str,
+                          _providers: &[provider_discovery::Provider],
+                          _config: &QueryConfig| {
+            let responses = Arc::clone(&responses);
+            async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
+        };
+        let apply = apply_via_query_double(&query, &reviewers);
         args.run_rigid_round_with_query(
             &project_dir,
             &ledger_path,
             BundlesConfig::new(),
-            &test_reviewers(&["mock:security", "mock:sre"]),
+            &reviewers,
             &test_query_config(),
-            &move |_prompt, _providers, _config| {
-                let responses = Arc::clone(&responses);
-                async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
-            },
+            &query,
+            &apply,
             &default_git_commit,
         )
         .await
@@ -5779,23 +6258,29 @@ write-off transition.\n";
             ),
         ])));
 
+        let reviewers = test_reviewers(&["mock:security", "mock:sre"]);
+        let query = move |prompt: &str,
+                          providers: &[provider_discovery::Provider],
+                          config: &QueryConfig| {
+            let prompt = prompt.to_string();
+            let calls = Arc::clone(&calls_for_query);
+            let responses = Arc::clone(&responses);
+            let provider_count = providers.len();
+            let incognito = config.incognito;
+            async move {
+                calls.lock().unwrap().push((provider_count, incognito, prompt.clone()));
+                vec![mock_result(responses.lock().unwrap().pop_front().unwrap())]
+            }
+        };
+        let apply = apply_via_query_double(&query, &reviewers);
         args.run_rigid_round_with_query(
             &project_dir,
             &ledger_path,
             BundlesConfig::new(),
-            &test_reviewers(&["mock:security", "mock:sre"]),
+            &reviewers,
             &test_query_config(),
-            &move |prompt, providers, config| {
-                let prompt = prompt.to_string();
-                let calls = Arc::clone(&calls_for_query);
-                let responses = Arc::clone(&responses);
-                let provider_count = providers.len();
-                let incognito = config.incognito;
-                async move {
-                    calls.lock().unwrap().push((provider_count, incognito, prompt.clone()));
-                    vec![mock_result(responses.lock().unwrap().pop_front().unwrap())]
-                }
-            },
+            &query,
+            &apply,
             &default_git_commit,
         )
         .await
@@ -5852,25 +6337,31 @@ write-off transition.\n";
             ),
         ])));
 
+        let reviewers = test_reviewers(&["mock:security", "mock:sre"]);
+        let query = move |_prompt: &str,
+                          _providers: &[provider_discovery::Provider],
+                          config: &QueryConfig| {
+            let seen = Arc::clone(&seen_for_query);
+            let responses = Arc::clone(&responses);
+            let config = config.clone();
+            async move {
+                seen.lock().unwrap().push((config.deep_research, config.thinking_level));
+                vec![mock_result(responses.lock().unwrap().pop_front().unwrap())]
+            }
+        };
+        let apply = apply_via_query_double(&query, &reviewers);
         args.run_rigid_round_with_query(
             &project_dir,
             &ledger_path,
             BundlesConfig::new(),
-            &test_reviewers(&["mock:security", "mock:sre"]),
+            &reviewers,
             &QueryConfig {
                 deep_research: false,
                 thinking_level: ThinkingLevel::DeepThink,
                 ..test_query_config()
             },
-            &move |_prompt, _providers, config| {
-                let seen = Arc::clone(&seen_for_query);
-                let responses = Arc::clone(&responses);
-                let config = config.clone();
-                async move {
-                    seen.lock().unwrap().push((config.deep_research, config.thinking_level));
-                    vec![mock_result(responses.lock().unwrap().pop_front().unwrap())]
-                }
-            },
+            &query,
+            &apply,
             &default_git_commit,
         )
         .await
@@ -6224,17 +6715,23 @@ write-off transition.\n";
             ),
         ])));
 
+        let reviewers = test_reviewers(&["mock:security", "mock:sre"]);
+        let query = move |_prompt: &str,
+                          _providers: &[provider_discovery::Provider],
+                          _config: &QueryConfig| {
+            let responses = Arc::clone(&responses);
+            async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
+        };
+        let apply = apply_via_query_double(&query, &reviewers);
         let err = args
             .run_rigid_round_with_query(
                 &project_dir,
                 &ledger_path,
                 BundlesConfig::new(),
-                &test_reviewers(&["mock:security", "mock:sre"]),
+                &reviewers,
                 &test_query_config(),
-                &move |_prompt, _providers, _config| {
-                    let responses = Arc::clone(&responses);
-                    async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
-                },
+                &query,
+                &apply,
                 &default_git_commit,
             )
             .await
@@ -6571,14 +7068,17 @@ write-off transition.\n";
         // technical is always clean. Completeness therefore needs 4 rounds:
         // 2 with a new-feature gap + 2 clean re-sweeps.
         let mock = research_campaign_mock(2);
+        let reviewers = test_reviewers(&["mock:market", "mock:technical"]);
+        let apply = apply_via_query_double(&mock, &reviewers);
         let outcome = args
             .run_agentic_campaign_with_query(
                 &project_dir,
                 &ledger_path,
                 BundlesConfig::new(),
-                &test_reviewers(&["mock:market", "mock:technical"]),
+                &reviewers,
                 &test_query_config(),
                 &mock,
+                &apply,
                 &default_git_commit,
                 20,
                 None,
@@ -6672,17 +7172,23 @@ write-off transition.\n";
             ),
         ])));
 
+        let reviewers = test_reviewers(&["mock:market"]);
+        let query = move |_prompt: &str,
+                          _providers: &[provider_discovery::Provider],
+                          _config: &QueryConfig| {
+            let responses = Arc::clone(&responses);
+            async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
+        };
+        let apply = apply_via_query_double(&query, &reviewers);
         let err = args
             .run_rigid_round_with_query(
                 &project_dir,
                 &ledger_path,
                 BundlesConfig::new(),
-                &test_reviewers(&["mock:market"]),
+                &reviewers,
                 &test_query_config(),
-                &move |_prompt, _providers, _config| {
-                    let responses = Arc::clone(&responses);
-                    async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
-                },
+                &query,
+                &apply,
                 &default_git_commit,
             )
             .await
@@ -6697,6 +7203,41 @@ write-off transition.\n";
             std::fs::read_to_string(project_dir.join("Architecture.md")).unwrap(),
             "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n"
         );
+    }
+
+    /// Test double for the rigid apply step that reproduces the OLD
+    /// chat-model whole-document regeneration behavior by routing findings
+    /// through `apply_findings_with_query` against the supplied query mock.
+    /// Used by tests that assert on the post-apply document content produced by
+    /// their mock (round-numbered lines, etc.), so they keep their existing
+    /// expectations after the production apply path moved to an editing agent.
+    type ApplyDoubleFut<'a> = std::pin::Pin<Box<dyn Future<Output = Result<Vec<PathBuf>>> + 'a>>;
+
+    fn apply_via_query_double<'a, F, Fut>(
+        query: &'a F,
+        providers: &'a [ResolvedReviewer],
+    ) -> impl Fn(&Path, &[TriagedFinding]) -> ApplyDoubleFut<'a> + 'a
+    where
+        F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
+        Fut: Future<Output = Vec<ProviderResult>>,
+    {
+        let apply_providers =
+            providers.iter().map(|reviewer| reviewer.provider.clone()).collect::<Vec<_>>();
+        move |project_dir: &Path, findings: &[TriagedFinding]| {
+            let project_dir = project_dir.to_path_buf();
+            let findings = findings.to_vec();
+            let apply_providers = apply_providers.clone();
+            Box::pin(async move {
+                apply_findings_with_query(
+                    &project_dir,
+                    &findings,
+                    &apply_providers,
+                    &test_query_config(),
+                    query,
+                )
+                .await
+            })
+        }
     }
 
     fn test_query_config() -> QueryConfig {
