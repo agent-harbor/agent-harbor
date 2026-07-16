@@ -1,0 +1,33 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: GARM nested runner smoke
+
+on:
+  pull_request:
+    branches:
+      - dev
+
+jobs:
+  nested-runner:
+    name: Nested ephemeral runner
+    runs-on: eph-linux-x64-nested
+    timeout-minutes: 10
+    steps:
+      - name: Verify nested runner capabilities
+        run: |
+          set -euo pipefail
+          echo "RUNNER_NAME=${RUNNER_NAME}"
+          test "$(uname -m)" = x86_64
+          test -c /dev/kvm
+          python3 -c 'import fcntl, os; fd = os.open("/dev/kvm", os.O_RDWR | os.O_CLOEXEC); assert fcntl.ioctl(fd, 0xAE00, 0) == 12; os.close(fd)'
+          sudo -n systemctl start containerd docker
+          for _ in $(seq 1 40); do
+            if sudo -n docker info >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          sudo -n docker info >/dev/null
+          nix --version
+          echo "AGENT_HARBOR_NESTED_GARM_SMOKE=ok"
