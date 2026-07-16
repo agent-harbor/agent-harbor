@@ -272,6 +272,34 @@
       inject-shim/target aarch64 2+1; 0 failed, 0 ignored, no hang;
       ~cargo build -p ah-static-inject~ warning-clean; the ~build.rs~ aarch64 hybrid
       shim stays ~0 DT_NEEDED~.
+    - SBI-A (REAL grok binary, GREEN on aarch64 HW): the aarch64 hybrid is now
+      validated on the REAL, closed-source ~grok-linux-aarch64~ binary (statically
+      linked ELF, no ~PT_INTERP~, grok 0.2.101 — the exact LD_PRELOAD-immune class
+      the initiative targets), NOT a synthetic musl fixture. Two bugs surfaced only
+      by real grok were fixed: (1) SCANNER LOOKBACK — real grok loads the syscall nr
+      a few instructions BEFORE the ~svc~ (its execve stub is ~movz x8,#221; mov
+      x29,sp; svc #0~), so ~scan_syscall_sites_aarch64~ now walks backward (bounded
+      by ~A64_NR_LOOKBACK~=8 and basic-block boundaries) to the nearest x8-toucher
+      instead of only the immediately-preceding word; a non-~movz~ x8 write leaves
+      the site unclassified (→ backstop). (2) INSTALLER VARIABLE-SVC-OFFSET +
+      NEAR-.text HOOK POOL — ~h1_installer_aarch64.c~ discovers the ~svc~ offset per
+      site (~ah_h1_find_svc_off~, forward-bounded), re-issues the ACTUAL prologue
+      incl. any ~mov x29,sp~ (relocating branches, refusing adr/adrp/ldr-literal →
+      safe skip), replays only the post-~svc~ tail, SKIPS a site whose ~svc~ falls
+      beyond the 16-byte abs-jump window (unpatched, backstop-covered — never
+      mis-patched), and places the hook-pool page near the target ~.text~ via
+      ~MAP_FIXED_NOREPLACE~ upward-probe so grok's low-loaded static ~.text~ keeps
+      relocated ~bl~ tails in ~imm26~ range. Proven by ~tests/grok_real_aarch64.rs~
+      (~AH_GROK_BIN~-gated, skips only on real host gates): the read-only scan cell
+      found grok's real ~execve(221)~ site (349 ~svc #0~ total, 307 decodable-nr,
+      1 execve, 10 openat); the inject/scan/body-patch cell followed grok's exec to
+      the terminal, injected the aarch64 shim, scanned, and BODY-PATCHED the real
+      ~execve(221)~ site at ~0x5b38140~ (~patched=1 last_diagnostic=0~ — previously
+      ~patched=0 last_diagnostic=11~). Full aarch64 ~cargo test -p ah-static-inject~
+      suite green in the ~sbi-arm~ VM incl. both real-grok cells + the 3 new scanner
+      lookback unit tests (frame-setup nr / basic-block boundary / non-~movz~ x8);
+      the synthetic ~svc_off=4~ exec-route fixture unregressed; 0 failed, 0 ignored,
+      no hang; ~cargo build~ warning-clean; shim stays ~0 DT_NEEDED~.
     - [ ] Run the ~remote_agent_matrix~ static-hybrid cells on an ARM64 runner.
     - Hand-off: point an agent on an ARM64 Linux host at this milestone; sequence mirrors x86_64 (H1→H2→H3→H4; F1/F2/F3 are mostly arch-agnostic once GETREGSET lands). ARM64 infra exists (an aarch64-linux portable daemon is bundled).
 

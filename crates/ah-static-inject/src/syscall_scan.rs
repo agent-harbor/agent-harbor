@@ -140,7 +140,7 @@ fn a64_word(image: &[u8], i: usize) -> Option<u32> {
 }
 
 /// If `word` is `movz x8, #imm16` or `movz w8, #imm16` (LSL #0), return the
-/// immediate — the syscall number a musl A64 stub loads before `svc #0`.
+/// immediate — the syscall number an A64 stub loads before `svc #0`.
 fn movz_x8_imm(word: u32) -> Option<u32> {
     // MOVZ Xd,#imm16 (hw=0): base 0xD2800000; MOVZ Wd (32-bit): 0x52800000.
     // Mask clears imm16 (bits 20:5); keep opcode/hw/Rd. Rd must be x8 (== 8).
@@ -153,12 +153,47 @@ fn movz_x8_imm(word: u32) -> Option<u32> {
     }
 }
 
+/// True if `word`'s destination/first-operand register field (bits [4:0]) is
+/// `x8`. Used as a conservative "this instruction touches x8" test when walking
+/// backward from an `svc`: the search stops at the NEAREST x8-toucher — if it is
+/// a `movz x8,#nr` that is the syscall number; anything else means x8 was set by
+/// something we cannot statically decode (a load, a register move, an add, or a
+/// `str x8` table write), so the site is left unclassified (→ the kernel-boundary
+/// backstop handles it). Biasing toward "unclassified" is safe; a wrong static
+/// `execve` classification would install the exec-route hook on a non-exec site.
+fn a64_touches_x8(word: u32) -> bool {
+    word & 0x1F == 8
+}
+
+/// True if `word` is a control-flow / basic-block boundary (`b`/`bl`,
+/// `br`/`blr`/`ret`, `svc`/`brk`/`hlt`, `b.cond`, `cbz`/`cbnz`, `tbz`/`tbnz`) —
+/// the backward nr search must not cross one (an `x8` set in another block does
+/// not control this `svc`).
+fn a64_is_boundary(word: u32) -> bool {
+    word & 0xFC00_0000 == 0x1400_0000       // b   imm26
+        || word & 0xFC00_0000 == 0x9400_0000 // bl  imm26
+        || word & 0xFE00_0000 == 0xD600_0000 // br/blr/ret
+        || word & 0xFF00_0000 == 0xD400_0000 // svc/brk/hlt (exception gen)
+        || word & 0xFF00_0010 == 0x5400_0000 // b.cond
+        || word & 0x7E00_0000 == 0x3400_0000 // cbz/cbnz
+        || word & 0x7E00_0000 == 0x3600_0000 // tbz/tbnz
+}
+
+/// How many instructions to scan backward from an `svc` for the controlling
+/// `movz x8,#nr`. Real static binaries interleave frame setup / argument loads
+/// between the nr load and the `svc` (e.g. grok's `mov x8,#221; mov x29,sp;
+/// svc`), so the immediately-preceding instruction is often not the nr.
+const A64_NR_LOOKBACK: usize = 8;
+
 /// Scan `image` (a `.text` byte slice loaded at virtual address `base`) for A64
-/// `svc #0` sites, classifying each by a directly-preceding `movz x8/w8, #nr`.
+/// `svc #0` sites, classifying each by the controlling `movz x8/w8, #nr` found by
+/// walking backward (bounded by [`A64_NR_LOOKBACK`] and basic-block boundaries)
+/// to the nearest instruction that touches `x8`.
 ///
-/// [`SyscallSite::nr`] is populated only when that MOVZ prologue is present; the
-/// `syscall_addr` is the `svc` word's address and `window_len` is 8 for a
-/// `movz; svc` stub (2 instructions), else 4.
+/// [`SyscallSite::nr`] is populated only when that nearest x8-toucher is a
+/// `movz x8,#nr`; `addr` is then the `movz` address and `window_len` spans from
+/// it up to and including the `svc`. Otherwise `nr` is `None`, `addr` is the
+/// `svc` address, and `window_len` is 4.
 #[must_use]
 pub fn scan_syscall_sites_aarch64(image: &[u8], base: u64) -> Vec<SyscallSite> {
     let mut sites = Vec::new();
@@ -166,14 +201,29 @@ pub fn scan_syscall_sites_aarch64(image: &[u8], base: u64) -> Vec<SyscallSite> {
     while i + 4 <= image.len() {
         if a64_word(image, i) == Some(A64_SVC0) {
             let syscall_addr = base + i as u64;
-            let (nr, addr, window_len) = if i >= 4 {
-                match a64_word(image, i - 4).and_then(movz_x8_imm) {
-                    Some(imm) => (Some(imm), base + (i - 4) as u64, 8usize),
-                    None => (None, syscall_addr, 4usize),
+            let mut nr = None;
+            let mut addr = syscall_addr;
+            let mut window_len = 4usize;
+            // Walk backward to the nearest instruction that touches x8.
+            let mut j = i;
+            for _ in 0..A64_NR_LOOKBACK {
+                if j < 4 {
+                    break;
                 }
-            } else {
-                (None, syscall_addr, 4usize)
-            };
+                j -= 4;
+                let Some(w) = a64_word(image, j) else { break };
+                if a64_is_boundary(w) {
+                    break; // do not cross a basic-block boundary
+                }
+                if a64_touches_x8(w) {
+                    if let Some(imm) = movz_x8_imm(w) {
+                        nr = Some(imm);
+                        addr = base + j as u64;
+                        window_len = i - j + 4;
+                    }
+                    break; // nearest x8-toucher decides (movz → nr; else → None)
+                }
+            }
             sites.push(SyscallSite {
                 addr,
                 syscall_addr,
@@ -264,6 +314,56 @@ mod tests_aarch64 {
         assert_eq!(
             sites[0].nr, None,
             "movz x0 must not be read as a syscall nr"
+        );
+    }
+
+    /// REAL grok's stub shape: `movz x8,#221; mov x29,sp; svc` — the nr is loaded
+    /// with a frame-setup instruction BETWEEN it and the `svc`. The bounded
+    /// backward search must still classify it (this is the layout the
+    /// immediately-preceding-only heuristic missed on the real aarch64 grok
+    /// binary).
+    #[test]
+    fn classifies_execve_stub_with_frame_setup_between_nr_and_svc() {
+        let mut image = Vec::new();
+        image.extend_from_slice(&0xD280_1BA8u32.to_le_bytes()); // movz x8,#221
+        image.extend_from_slice(&0x9100_03FDu32.to_le_bytes()); // mov x29,sp
+        image.extend_from_slice(&0xD400_0001u32.to_le_bytes()); // svc #0
+        let sites = scan_syscall_sites_aarch64(&image, 0x400000);
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].nr, Some(221), "must see nr across the frame setup");
+        assert_eq!(sites[0].addr, 0x400000, "addr is the movz, not the svc");
+        assert_eq!(sites[0].syscall_addr, 0x400008);
+        assert_eq!(sites[0].window_len, 12, "movz..svc inclusive = 12 bytes");
+    }
+
+    /// The backward nr search must NOT cross a basic-block boundary: a `ret`
+    /// between a `movz x8` and the `svc` means that `movz` does not control the
+    /// `svc`, so the site is unclassified.
+    #[test]
+    fn backward_search_stops_at_basic_block_boundary() {
+        let mut image = Vec::new();
+        image.extend_from_slice(&0xD280_1BA8u32.to_le_bytes()); // movz x8,#221
+        image.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret (boundary)
+        image.extend_from_slice(&0xD503_201Fu32.to_le_bytes()); // nop
+        image.extend_from_slice(&0xD400_0001u32.to_le_bytes()); // svc #0
+        let sites = scan_syscall_sites_aarch64(&image, 0);
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].nr, None, "must not cross the ret boundary");
+    }
+
+    /// If the nearest instruction touching x8 before the `svc` is NOT a `movz`
+    /// (here `ldr x8,[x0]`), the nr is not statically decodable → unclassified.
+    #[test]
+    fn nearest_x8_toucher_non_movz_is_unclassified() {
+        let mut image = Vec::new();
+        image.extend_from_slice(&0xD280_1BA8u32.to_le_bytes()); // movz x8,#221
+        image.extend_from_slice(&0xF940_0008u32.to_le_bytes()); // ldr x8,[x0] (clobbers x8)
+        image.extend_from_slice(&0xD400_0001u32.to_le_bytes()); // svc #0
+        let sites = scan_syscall_sites_aarch64(&image, 0);
+        assert_eq!(sites.len(), 1);
+        assert_eq!(
+            sites[0].nr, None,
+            "x8 last set by a non-movz must be unclassified (→ backstop)"
         );
     }
 }

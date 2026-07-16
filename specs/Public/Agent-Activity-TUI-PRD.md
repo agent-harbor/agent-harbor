@@ -367,6 +367,33 @@ session viewer's `Ctrl+Shift+S`, see [`ah-agent-record.md`](ah-agent-record.md))
 > reachable from the dashboard — see [`TUI-PRD.md`](TUI-PRD.md) and
 > [`Session-Analytics.md`](Session-Analytics.md).
 
+### Share Popup
+
+The terminal counterpart of the WebUI top-bar Share control. Triggered by
+`keys:share-session` (Default: `Ctrl+Alt+S`) while viewing a session, it lets a
+terminal user share the running (or completed) session without leaving the TUI. The
+popup mirrors the [WebUI Share menu](Session-Sharing.md#the-share-control-webui-top-bar):
+
+- **Share mode**: a segmented choice — **View only**, **Can suggest**, or **Can
+  drive**. For a completed session only **View only** is offered.
+- **Who can open the link**: a scope choice gated by the tenant policy — _Anyone
+  with the link_, _Signed-in users_, or _People in {org}_. Scopes the caller may not
+  mint are disabled; picking _Anyone with the link_ requires an explicit confirm.
+- **Expiry**: a TTL selector — _1 hour / 24 hours / 7 days / no expiry_.
+- **Copy link**: mints the permalink via `POST /api/v1/sessions/{id}/shares` (if not
+  already minted for this mode+scope+TTL) and yanks it into the kill ring / system
+  clipboard. The origin is resolved from the server's `service-base-url` /
+  `sharing.share-base-url`, so self-hosted servers produce links under their own
+  domain.
+- **Manage**: a second page listing active links (mode/scope/expiry) with per-link
+  **Revoke**, and the live **participant roster** (viewing / suggesting / driving)
+  with per-participant **Remove** and **Downgrade to suggest / view**.
+
+While any share is active, the footer shows a small **shared** badge with the
+current external-viewer count, matching the WebUI badge. The popup drives the same
+[REST surface](Session-Sharing.md#rest-surface) and origin resolution as the
+[`ah session share`](CLI.md#ah-session-share) CLI command.
+
 ## Keyboard Shortcuts
 
 The Agent Activity TUI follows the standard keyboard operations defined in [`TUI-Keyboard-Shortcuts.md`](./TUI-Keyboard-Shortcuts.md).
@@ -431,6 +458,7 @@ Active when the activity timeline is focused (default state).
 - **System**:
   - `keys:copy`: Copy the content of the selected card.
   - `keys:stop`: Pause/Stop the agent execution.
+  - `keys:share-session`: Open the [Share Popup](#share-popup) for this session.
 
 ### 4.2 `DRAFT_TEXT_EDITING_MODE`
 

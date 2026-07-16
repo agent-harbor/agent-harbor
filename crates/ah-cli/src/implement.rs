@@ -1589,7 +1589,7 @@ fn normalize_driver_api_url(api_url: &str) -> String {
 /// `ah codex` uses codex's own default (`gpt-5.3-codex`), which a ChatGPT
 /// account rejects with a 400 and the supervisor never starts. Mirrors the
 /// mapping the rigid loop-driver path uses (`default_model_for_agent`).
-fn build_agentic_launch_args(
+pub(crate) fn build_agentic_launch_args(
     agent: &str,
     model: Option<&str>,
     working_copy: ah_fs_snapshots::WorkingCopyMode,

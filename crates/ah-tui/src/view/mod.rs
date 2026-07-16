@@ -98,6 +98,7 @@ pub mod launch_options_modal; // Launch options modal rendering components
 pub mod modals; // Modal rendering components
 pub mod repository_selector; // Repository selector widget for multi-repo support
 pub mod session_viewer; // Session viewer rendering components
+pub mod share_view; // Share popup rendering (Session-Sharing M12)
 pub mod sudo_approval_view; // Sudo-broker approval dialog rendering (M4)
 pub mod text_utils; // Text sanitization utilities for safe display
 pub mod title_box; // Shared floating title boxes
