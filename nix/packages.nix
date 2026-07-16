@@ -1324,6 +1324,7 @@
           CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
 
           nativeBuildInputs = with staticPkgs; [
+            pkgs.git
             pkg-config
           ];
           buildInputs = with staticPkgs; [

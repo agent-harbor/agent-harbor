@@ -61,7 +61,14 @@ fn main() {
         std::process::exit(1);
     }
 
+    // The local `GetProcAddress` extern above declares `lpProcName` as
+    // `*const u8` (matching `windows-sys`'s `PCSTR = *const u8`). A byte
+    // string with an explicit trailing NUL is the correct pointer type
+    // without any cast. A `c""` literal would give `*const c_char` and
+    // require an extra cast.
+    #[allow(clippy::manual_c_str_literals)]
     let load_lib_a = unsafe { GetProcAddress(kernel32, b"LoadLibraryA\0".as_ptr()) };
+    #[allow(clippy::manual_c_str_literals)]
     let get_proc_addr = unsafe { GetProcAddress(kernel32, b"GetProcAddress\0".as_ptr()) };
     if load_lib_a.is_null() || get_proc_addr.is_null() {
         let _ = writeln!(

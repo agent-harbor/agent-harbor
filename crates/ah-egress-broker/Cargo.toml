@@ -15,20 +15,13 @@ name = "ah_egress_broker"
 path = "src/lib.rs"
 
 [dependencies]
-# The reusable, generic approval bus (ApprovalDecider / PendingRegistry /
-# MockDecider / Gate / RequestIdSource / ApprovalOutcome) plus PeerIdentity /
-# Decision / PolicyScope and the unix peer-credential capture.
+# The consolidated broker: the approval bus (ApprovalDecider / PendingRegistry /
+# MockDecider / …), the domain payload/grant-seam types (DomainApprovalRequest /
+# EgressGrantSink / normalize_host), the one request socket env (SOCKET_ENV), and
+# the RequestKind wire enum + transport helpers the request-domain client uses.
 ah-sudo-broker = { workspace = true }
-anyhow = { workspace = true }
-libc = { workspace = true }
-nix = { workspace = true, features = ["socket", "uio"] }
 # The resolver control-message wire format (single source of truth for the
-# `AddHost` grant line the resolver decodes).
-sandbox-core = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-shlex = "1.3"
-tracing = { workspace = true }
-
-[dev-dependencies]
-tempfile = { workspace = true }
+# `AddHost` grant line the resolver decodes) — used by ControlSocketGrantSink.
+# Lives in the cross-platform `sandbox-proto` crate — the Linux-only
+# `sandbox-core` resolver re-exports it — so the broker builds on every platform.
+sandbox-proto = { workspace = true }

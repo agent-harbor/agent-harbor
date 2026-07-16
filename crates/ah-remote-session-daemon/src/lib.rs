@@ -40,14 +40,24 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
+// Context, and all of the tracing macros, are only used from unix-side
+// code paths (the daemon's `bind` / `run` / `teardown` are all
+// `#[cfg(unix)]`).
+#[cfg(unix)]
+use anyhow::Context;
+#[cfg(unix)]
 use tracing::{error, info, warn};
 
 pub mod command_exec;
 pub mod inplace;
 
-use inplace::{FsBackend, InPlaceConfig};
+use inplace::FsBackend;
+#[cfg(unix)]
+use inplace::InPlaceConfig;
 
+// Only referenced from the unix-side idle/shutdown loop diagnostics.
+#[cfg(unix)]
 const COMPONENT: &str = "ah-remote-session-daemon";
 
 /// Which server backend the daemon serves the FS + command-exec services with
@@ -270,20 +280,31 @@ impl ChildRegistry {
 }
 
 /// Shared shutdown + liveness state for the running daemon.
+///
+/// The daemon's `bind` / `run` are `#[cfg(unix)]` (they own Unix listeners),
+/// so all of `Shared`'s state is only used from unix code paths. On Windows
+/// the struct still exists so `RemoteSessionDaemon::shutdown_handle` can
+/// compile a shape-compatible signature, but no state is meaningfully
+/// mutated there.
 struct Shared {
     /// Set when teardown has been requested (signal or idle timeout).
     shutdown: AtomicBool,
     /// Number of FS connections currently being served.
+    #[cfg_attr(not(unix), allow(dead_code))]
     active_connections: AtomicU64,
     /// Monotonic timestamp (ms since process start) of the last connection
     /// activity, used by the idle-timeout watcher.
+    #[cfg_attr(not(unix), allow(dead_code))]
     last_activity_ms: AtomicU64,
     /// Live command-exec child PIDs, reaped on shutdown (M7).
+    #[cfg_attr(not(unix), allow(dead_code))]
     children: ChildRegistry,
+    #[cfg_attr(not(unix), allow(dead_code))]
     start: Instant,
 }
 
 impl Shared {
+    #[cfg(unix)]
     fn new() -> Self {
         Self {
             shutdown: AtomicBool::new(false),
@@ -294,6 +315,7 @@ impl Shared {
         }
     }
 
+    #[cfg(unix)]
     fn mark_activity(&self) {
         let elapsed = self.start.elapsed().as_millis() as u64;
         self.last_activity_ms.store(elapsed, Ordering::SeqCst);
@@ -303,6 +325,7 @@ impl Shared {
         self.shutdown.store(true, Ordering::SeqCst);
     }
 
+    #[cfg(unix)]
     fn is_shutting_down(&self) -> bool {
         self.shutdown.load(Ordering::SeqCst)
     }
@@ -321,19 +344,26 @@ pub struct RemoteSessionDaemon {
     fs_socket: PathBuf,
     command_exec_socket: PathBuf,
     /// Scratch directory removed on teardown when the daemon created it.
+    #[cfg_attr(not(unix), allow(dead_code))]
     owned_scratch_dir: Option<PathBuf>,
     /// Scratch dir to recursively remove on shutdown regardless of who created
     /// it (M7 ungraceful-kill cleanup).
+    #[cfg_attr(not(unix), allow(dead_code))]
     cleanup_scratch_dir: Option<PathBuf>,
     /// The pluggable FS backend (in-place real-FS, or the agentfs overlay).
+    #[cfg_attr(not(unix), allow(dead_code))]
     fs_backend: FsBackend,
     /// Which server mode is active (governs command-exec shim injection too).
+    #[cfg_attr(not(unix), allow(dead_code))]
     mode: ServerMode,
     shared: Arc<Shared>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     idle_timeout: Option<Duration>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     fs_shim_path: Option<PathBuf>,
     /// Routing-witness nonce injected into command-exec children (see
     /// [`RemoteSessionConfig::command_exec_nonce`]).
+    #[cfg_attr(not(unix), allow(dead_code))]
     command_exec_nonce: Option<String>,
 }
 
@@ -790,6 +820,9 @@ fn idle_watch_loop(shared: Arc<Shared>, timeout: Duration) {
 }
 
 /// Remove the sockets and, when we created it, the scratch directory.
+///
+/// Called from `RemoteSessionDaemon::run`, which is `#[cfg(unix)]`.
+#[cfg(unix)]
 fn teardown(
     fs_socket: &Path,
     command_exec_socket: &Path,
@@ -813,6 +846,12 @@ fn teardown(
 }
 
 /// Derive a command-exec socket path adjacent to the FS socket.
+/// Derive the command-exec socket path from a given FS socket path.
+///
+/// Only called from unix-side code (`RemoteSessionDaemon::bind`) and from
+/// unit tests, so gate accordingly to avoid `dead_code` on the Windows lib
+/// build (which has no `bind`).
+#[cfg(any(unix, test))]
 fn derive_command_exec_socket(fs_socket: &Path) -> PathBuf {
     let parent = fs_socket.parent().unwrap_or_else(|| Path::new("."));
     parent.join("command-exec.sock")

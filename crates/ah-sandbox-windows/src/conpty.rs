@@ -42,14 +42,20 @@ mod windows_impl {
     use windows_sys::Win32::System::Pipes::CreatePipe;
 
     // ConPTY APIs are not in windows-sys 0.60, so we declare them manually.
-    // They are exported from kernel32.dll.
+    // They are exported from kernel32.dll. The names are canonical Win32
+    // typedefs (`HPCON`, `COORD` — see `wincon.h` / `consoleapi3.h`); keeping
+    // them uppercase makes cross-referencing MSDN and matching the ABI
+    // trivial, so we opt this module's Win32 typedefs out of the
+    // upper-case-acronyms lint.
 
     /// Opaque handle to a pseudo console.
+    #[allow(clippy::upper_case_acronyms)]
     type HPCON = *mut c_void;
 
     /// COORD structure for console dimensions.
     #[repr(C)]
     #[derive(Clone, Copy)]
+    #[allow(clippy::upper_case_acronyms)]
     struct COORD {
         x: i16,
         y: i16,

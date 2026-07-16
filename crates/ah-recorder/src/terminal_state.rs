@@ -2472,6 +2472,16 @@ mod tests {
         }
     }
 
+    impl std::io::Write for TestLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.file.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.file.flush()
+        }
+    }
+
     impl Drop for TestLog {
         fn drop(&mut self) {
             if std::thread::panicking() {
@@ -4978,8 +4988,7 @@ mod tests {
     fn test_visible_line_absolute_index_includes_frame_scrollback() {
         use std::io::Write;
 
-        let log_path = "/tmp/test_visible_line_absolute_index_includes_frame_scrollback.log";
-        let mut log = std::fs::File::create(log_path).unwrap();
+        let mut log = TestLog::new("visible_line_absolute_index_includes_frame_scrollback");
 
         // Create a small terminal (5 rows, 40 cols, no scrollback)
         let mut state = TerminalState::new_with_scrollback(5, 40, 0);
@@ -5073,8 +5082,7 @@ mod tests {
     fn test_record_snapshot_consistent_with_visible_line_index() {
         use std::io::Write;
 
-        let log_path = "/tmp/test_record_snapshot_consistent_with_visible_line_index.log";
-        let mut log = std::fs::File::create(log_path).unwrap();
+        let mut log = TestLog::new("record_snapshot_consistent_with_visible_line_index");
 
         let mut state = TerminalState::new_with_scrollback(5, 40, 0);
 
@@ -5197,8 +5205,7 @@ mod tests {
     /// should have their screen content captured into virtual scrollback before each redraw.
     #[test]
     fn test_frame_scrollback_captures_tui_redraws() {
-        let log_path = "/tmp/test_frame_scrollback_captures_tui_redraws.log";
-        let _log = std::fs::File::create(log_path).unwrap();
+        let _log = TestLog::new("frame_scrollback_captures_tui_redraws");
 
         // 5-row screen, 40 cols
         let mut state = TerminalState::new_with_scrollback(5, 40, 100);
@@ -5275,8 +5282,7 @@ mod tests {
     /// Subsequent identical frames are suppressed.
     #[test]
     fn test_frame_scrollback_deduplicates_identical_frames() {
-        let log_path = "/tmp/test_frame_scrollback_deduplicates_identical_frames.log";
-        let _log = std::fs::File::create(log_path).unwrap();
+        let _log = TestLog::new("frame_scrollback_deduplicates_identical_frames");
 
         let mut state = TerminalState::new_with_scrollback(3, 40, 100);
 
@@ -5509,8 +5515,7 @@ mod tests {
     /// Blank screens should not be captured into scrollback.
     #[test]
     fn test_frame_scrollback_skips_blank_screens() {
-        let log_path = "/tmp/test_frame_scrollback_skips_blank_screens.log";
-        let _log = std::fs::File::create(log_path).unwrap();
+        let _log = TestLog::new("frame_scrollback_skips_blank_screens");
 
         let mut state = TerminalState::new_with_scrollback(3, 40, 100);
 
@@ -5527,8 +5532,7 @@ mod tests {
     /// (e.g., shell sessions that scroll content past the bottom of the screen).
     #[test]
     fn test_frame_scrollback_disabled_for_natural_scrollback() {
-        let log_path = "/tmp/test_frame_scrollback_disabled_for_natural_scrollback.log";
-        let _log = std::fs::File::create(log_path).unwrap();
+        let _log = TestLog::new("frame_scrollback_disabled_for_natural_scrollback");
 
         let mut state = TerminalState::new_with_scrollback(3, 40, 100);
 
@@ -5558,8 +5562,7 @@ mod tests {
     /// Formatted content should be preserved in frame scrollback for rendering with colors.
     #[test]
     fn test_frame_scrollback_preserves_ansi_formatting() {
-        let log_path = "/tmp/test_frame_scrollback_preserves_ansi_formatting.log";
-        let _log = std::fs::File::create(log_path).unwrap();
+        let _log = TestLog::new("frame_scrollback_preserves_ansi_formatting");
 
         let mut state = TerminalState::new_with_scrollback(3, 40, 100);
 
@@ -5776,7 +5779,7 @@ mod tests {
     /// for readline to recognize them as history navigation.
     #[test]
     fn term_features_reads_decckm_from_parser() {
-        let _log = std::fs::File::create("/tmp/ah-test-decckm-parser.log").unwrap();
+        let _log = TestLog::new("decckm_parser");
 
         let mut state = TerminalState::new(24, 80);
 

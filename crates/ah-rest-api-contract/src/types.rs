@@ -3958,6 +3958,54 @@ pub struct SessionAgentQuestionEvent {
     pub timestamp: u64,
 }
 
+/// Session-lifecycle event: the session parked because it needs an
+/// **interactive provider login** to continue (Interactive-Login-Requests M1).
+///
+/// This is the first-class contract signal for a durable `LoginRequest`. Exactly
+/// like [`SessionAgentQuestionEvent`] mirrors a blocking agent-question, this
+/// event mirrors a login park: it is emitted **alongside**
+/// [`SessionEvent::SessionAwaitingInput`] when a session parks awaiting a login
+/// (see [`crate::SessionEvent::login_required`]) and is released **only** by
+/// delivering a synthetic "authenticated" message through `Session::deliver`
+/// (which emits `SessionResumed{deliverer = system}`). The WebUI "LOGIN REQUIRED"
+/// blocked-bucket card keys off this event, correlated to the `LoginRequest` id.
+///
+/// The `surface` is an opaque, optional viewer-reachable handle for the login
+/// surface. It is a placeholder in M1 (the request-owned surface registry is
+/// M2); when absent it round-trips as an empty byte string.
+///
+/// See `specs/Public/Interactive-Login-Requests.md` §"Park / resume substrate".
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionLoginRequiredEvent {
+    /// The originating `LoginRequest` id that opened the wait — correlates with
+    /// the [`SessionAwaitingInputEvent::request`] emitted for the same park.
+    /// UTF-8 encoded for SSZ compatibility.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub request: Vec<u8>,
+    /// The target chat service to sign into (`chatgpt` / `gemini` / …). UTF-8
+    /// encoded for SSZ compatibility.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub provider: Vec<u8>,
+    /// Opaque, viewer-reachable handle for the login surface (M2 fleshes this
+    /// out). Empty when no surface handle is attached yet. UTF-8 encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub surface: Vec<u8>,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
 )]
@@ -4043,6 +4091,12 @@ pub enum SessionEvent {
     /// `specs/Public/Multi-Participant-Sessions.md` §"Prompt-Engineering
     /// Conventions".
     ContextInjection(SessionContextInjectionEvent),
+    /// Session-lifecycle: the session parked because it needs an **interactive
+    /// provider login** to continue, awaiting a synthetic "authenticated"
+    /// delivery via `Session::deliver`. Emitted alongside `SessionAwaitingInput`,
+    /// mirroring `AgentQuestion`. See
+    /// `specs/Public/Interactive-Login-Requests.md`.
+    LoginRequired(SessionLoginRequiredEvent),
     /// Click-to-open-file source map: a batch of resolved link spans produced
     /// eagerly by the executor's path resolver (see
     /// `specs/Public/Click-To-Open-File.md`). Carried as an ordinary session
@@ -4101,6 +4155,7 @@ impl SessionEvent {
             SessionEvent::AgentQuestion(event) => event.timestamp,
             SessionEvent::Participant(event) => event.timestamp,
             SessionEvent::ContextInjection(event) => event.timestamp,
+            SessionEvent::LoginRequired(event) => event.timestamp,
             SessionEvent::LinkSpans(event) => event.timestamp,
         }
     }
@@ -4695,6 +4750,27 @@ impl SessionEvent {
             kind,
             prompt: prompt.into().into_bytes(),
             options_json,
+            timestamp,
+        })
+    }
+
+    /// Create a `LoginRequired` lifecycle event — the session parked because it
+    /// needs an interactive `provider` login, correlated with the `request` (the
+    /// `LoginRequest` id, the same id carried by the `SessionAwaitingInput`
+    /// emitted for the same park). `surface` is an opaque viewer-reachable handle
+    /// for the login surface (a placeholder in M1; pass an empty string when no
+    /// handle is attached yet). Mirrors [`Self::agent_question`]. See
+    /// `specs/Public/Interactive-Login-Requests.md`.
+    pub fn login_required(
+        request: impl Into<String>,
+        provider: impl Into<String>,
+        surface: impl Into<String>,
+        timestamp: u64,
+    ) -> Self {
+        Self::LoginRequired(SessionLoginRequiredEvent {
+            request: request.into().into_bytes(),
+            provider: provider.into().into_bytes(),
+            surface: surface.into().into_bytes(),
             timestamp,
         })
     }

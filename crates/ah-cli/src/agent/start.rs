@@ -3097,20 +3097,16 @@ impl AgentStartArgs {
             self.build_agent_config(agent_software, &resolved_credentials).await?
         };
 
-        // Sudo broker (M3): when armed via flags/config/env, start a per-session
-        // broker, prepend the `sudo` shim to the agent's PATH, export
-        // `AH_SUDO_*`, and inject the privileged-commands prompt preamble. The
-        // returned guard disarms + cleans up the shim on session end (drop). When
-        // disarmed (the default) this is a no-op and the agent is unchanged.
+        // Request broker (M3 sudo + EG0/EG2a domain): the ONE guest↔host request
+        // socket. Armed when the sudo vertical (flags/config/env) OR the domain
+        // knob (`--allow-dynamic-domains` / `AH_NET_ALLOW_DYNAMIC_DOMAINS` /
+        // `[network] allow-dynamic-domains`) is on. It binds one socket serving
+        // BOTH `request-sudo` and `request-domain`, prepends the `sudo` shim to
+        // PATH (sudo only), exports the socket + `AH_SUDO_*`/`AH_NET_*` markers,
+        // and injects the privileged-commands + network-access preambles (each
+        // gated on its vertical). The returned guard disarms + cleans up on
+        // session end (drop). Disarmed (the default) ⇒ no-op, agent unchanged.
         let _sudo_broker_guard = self.arm_sudo_broker(&mut config)?;
-
-        // Egress broker (EG0): when armed via `--allow-dynamic-domains` /
-        // `AH_NET_ALLOW_DYNAMIC_DOMAINS` / `[network] allow-dynamic-domains`,
-        // start a per-session domain broker, export `AH_NET_REQUEST_SOCKET` +
-        // `AH_NET_SESSION_ACTIVE`, and inject the "Network access:" prompt
-        // preamble so the agent knows how to request a domain. The returned guard
-        // tears the broker down on session end (drop). Disarmed (default) ⇒ no-op.
-        let _domain_broker_guard = self.arm_domain_broker(&mut config)?;
 
         // Extras (EX4): resolve the effective Extra set from the layered config
         // (`[extras] default`) plus the `--with`/`--without` launch flags,
@@ -3592,7 +3588,7 @@ impl AgentStartArgs {
                 // fail-closed — a grant reports it could not open egress rather
                 // than falsely claiming it did.
                 let resolver_control_fd =
-                    _domain_broker_guard.as_ref().and_then(|g| match g.wire_resolver_control() {
+                    _sudo_broker_guard.as_ref().and_then(|g| match g.wire_resolver_control() {
                         Ok(fd) => fd,
                         Err(e) => {
                             tracing::warn!(
@@ -4707,27 +4703,42 @@ impl AgentStartArgs {
     ) -> anyhow::Result<Option<crate::agent::sudo::ArmedBroker>> {
         use crate::agent::sudo::ArmedBroker;
 
-        let settings = self.resolve_sudo_settings();
-        let Some(armed) = ArmedBroker::arm(settings)? else {
+        // EG2a: ONE broker for the ONE guest↔host request socket. It is armed when
+        // the sudo vertical OR the domain (egress) knob is on; the single socket
+        // then serves `request-sudo` and/or `request-domain`.
+        let sudo = self.resolve_sudo_settings();
+        let domain = self.resolve_domain_settings();
+        let Some(armed) = ArmedBroker::arm(sudo, domain)? else {
             return Ok(None);
         };
 
-        // Prepend the shim dir to the agent's PATH (merging the inherited value).
-        // `AgentLaunchConfig` exposes its env_vars/prompt fields directly, so we
-        // mutate them in place rather than through the consuming builder methods.
-        let base_path = std::env::var("PATH").unwrap_or_default();
-        let merged_path = armed.prepend_path(&base_path);
-        config.env_vars.retain(|(k, _)| k != "PATH");
-        config.env_vars.push(("PATH".to_string(), merged_path));
+        // Prepend the `sudo` shim dir to the agent's PATH only when the sudo
+        // vertical is armed — a domain-only session must not shadow the real
+        // `sudo`. `AgentLaunchConfig` exposes its env_vars/prompt fields directly,
+        // so we mutate them in place rather than through the consuming builders.
+        if armed.sudo_armed() {
+            let base_path = std::env::var("PATH").unwrap_or_default();
+            let merged_path = armed.prepend_path(&base_path);
+            config.env_vars.retain(|(k, _)| k != "PATH");
+            config.env_vars.push(("PATH".to_string(), merged_path));
+        }
 
-        // Export the broker socket + AH_SUDO_* settings to the agent env.
+        // Export the ONE request socket (+ AH_SUDO_*/AH_NET_* markers as armed) to
+        // the agent env.
         for (k, v) in armed.env_vars() {
             config.env_vars.retain(|(ek, _)| ek != &k);
             config.env_vars.push((k, v));
         }
 
-        // Inject the privileged-commands preamble into the agent's prompt.
+        // Inject the privileged-commands preamble (sudo) and the network-access
+        // preamble (domain), each gated on its own vertical being armed.
         if let Some(preamble) = armed.prompt_preamble() {
+            config.prompt = Some(match config.prompt.take() {
+                Some(existing) if !existing.is_empty() => format!("{preamble}\n{existing}"),
+                _ => preamble,
+            });
+        }
+        if let Some(preamble) = armed.domain_preamble() {
             config.prompt = Some(match config.prompt.take() {
                 Some(existing) if !existing.is_empty() => format!("{preamble}\n{existing}"),
                 _ => preamble,
@@ -4740,6 +4751,12 @@ impl AgentStartArgs {
     /// Resolve the effective egress-broker (network domain) settings from the
     /// `--allow-dynamic-domains` flag, the `AH_NET_ALLOW_DYNAMIC_DOMAINS` env var,
     /// and the `[network]` config section (this precedence, highest first).
+    ///
+    /// The egress broker is currently Unix-only; the Windows path skips arming
+    /// entirely, so this helper (consumed by [`Self::arm_sudo_broker`], which
+    /// arms the consolidated one-socket broker for both sudo and domain) is
+    /// gated too.
+    #[cfg(unix)]
     fn resolve_domain_settings(&self) -> crate::agent::network::DomainSettings {
         use crate::agent::network::{DomainFlags, DomainSettings};
         let flags = DomainFlags {
@@ -4753,39 +4770,6 @@ impl AgentStartArgs {
             serde_json::from_str::<ah_config_types::network::NetworkAccessConfig>(&s).ok()
         });
         DomainSettings::resolve(config.as_ref(), &flags)
-    }
-
-    /// Arm the egress broker for this session if the resolved settings call for
-    /// it. On success exports `AH_NET_REQUEST_SOCKET` + `AH_NET_SESSION_ACTIVE`
-    /// and injects the "Network access:" prompt preamble, then returns the armed
-    /// broker guard (kept alive for the session). Returns `Ok(None)` when the
-    /// broker is not armed (no behavior change — the default).
-    fn arm_domain_broker(
-        &self,
-        config: &mut AgentLaunchConfig,
-    ) -> anyhow::Result<Option<crate::agent::network::ArmedDomainBroker>> {
-        use crate::agent::network::ArmedDomainBroker;
-
-        let settings = self.resolve_domain_settings();
-        let Some(armed) = ArmedDomainBroker::arm(settings)? else {
-            return Ok(None);
-        };
-
-        // Export the broker socket + session marker to the agent env (last-wins).
-        for (k, v) in armed.env_vars() {
-            config.env_vars.retain(|(ek, _)| ek != &k);
-            config.env_vars.push((k, v));
-        }
-
-        // Inject the network-access preamble into the agent's prompt.
-        if let Some(preamble) = armed.prompt_preamble() {
-            config.prompt = Some(match config.prompt.take() {
-                Some(existing) if !existing.is_empty() => format!("{preamble}\n{existing}"),
-                _ => preamble,
-            });
-        }
-
-        Ok(Some(armed))
     }
 
     /// Resolve, materialize, inject, and arm teardown for the effective Extra
@@ -13817,7 +13801,7 @@ trust_level = "trusted"
     /// known campaign-hijack variables.
     #[test]
     fn agent_start_removes_internal_env_vars() {
-        let _log = std::fs::File::create("/tmp/ah-test-agent-start-removes-env-vars.log").unwrap();
+        let _log = tempfile::tempfile().expect("create isolated agent-start test log");
 
         let sentinel = "ds159-test-sentinel";
 
@@ -16085,16 +16069,11 @@ AH_AGENT_NIX_DEVELOP = "always"
             .unwrap_or(false)
     }
 
-    /// Probe the host for the QEMU/KVM backend's required binaries.
+    /// Probe the host through the production QEMU/KVM availability contract.
     #[allow(dead_code)] // platform-gated helper; gating conditions evolve
     fn host_has_qemu_kvm() -> bool {
-        std::process::Command::new("qemu-img")
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new()
+            .is_ok_and(|orchestrator| orchestrator.is_available())
     }
 
     /// `--vm-orchestrator` validation accepts the new `tart` value and

@@ -41,7 +41,10 @@ tracing = { workspace = true }
 # EG0 egress-broker end-to-end test (`verify_agent_domain_request_grants_egress`).
 # This is a dev-dependency cycle (ah-egress-broker depends on sandbox-core), which
 # Cargo permits because dev-dependencies are excluded from the normal build graph.
+# `ah-sudo-broker` hosts the consolidated broker (`Broker::bind_with_domain`) the
+# EG2a e2e drives the domain request through the ONE socket with.
 ah-egress-broker = { workspace = true }
+ah-sudo-broker = { workspace = true }
 ci-skip-tracker = { workspace = true }
 serial_test = { version = "3", features = ["file_locks"] }
 tempfile = { workspace = true }

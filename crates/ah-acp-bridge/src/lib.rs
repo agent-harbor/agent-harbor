@@ -183,6 +183,10 @@ pub fn session_event_to_notification(
             evt.tag,
             bytes_to_string(&evt.text)
         )),
+        ApiSessionEvent::LoginRequired(evt) => agent_chunk(&format!(
+            "[login required] sign in to {}",
+            bytes_to_string(&evt.provider)
+        )),
         // Click-to-open link spans are a client-side source map (M4); ACP has
         // no surface for them, so emit an empty agent chunk (no visible text).
         ApiSessionEvent::LinkSpans(_) => agent_chunk(""),
@@ -1210,6 +1214,13 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "tag": evt.tag,
             "participantId": evt.participant_id.as_ref().map(|p| bytes_to_string(p)),
             "text": bytes_to_string(&evt.text),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::LoginRequired(evt) => json!({
+            "type": "login_required",
+            "request": bytes_to_string(&evt.request),
+            "provider": bytes_to_string(&evt.provider),
+            "surface": bytes_to_string(&evt.surface),
             "timestamp": evt.timestamp,
         }),
         ApiSessionEvent::LinkSpans(evt) => json!({

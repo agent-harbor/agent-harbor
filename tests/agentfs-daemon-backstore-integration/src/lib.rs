@@ -6,6 +6,7 @@
 //! This test suite verifies that the AgentFS daemon can start with different
 //! backstore configurations and provides correct backstore status information.
 
+#[cfg(unix)]
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -46,22 +47,31 @@ impl Drop for GuardedChild {
 }
 
 use agentfs_core::config::BackstoreMode;
+// The handshake / proto / debug! symbols are only used from the unix
+// impl of `query_backstore_status`; the non-unix stub short-circuits.
+#[cfg(unix)]
 use agentfs_daemon::handshake::{
     AllowlistInfo, HandshakeData, HandshakeMessage, ProcessInfo, ShimInfo,
 };
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
 use agentfs_e2e_tests::{decode_ssz_message, encode_ssz_message};
+use agentfs_proto::BackstoreStatus;
+#[cfg(unix)]
 use agentfs_proto::{
-    BackstoreStatus, DaemonStateBackstoreRequest, DaemonStateResponse, DaemonStateResponseWrapper,
-    Request, Response,
+    DaemonStateBackstoreRequest, DaemonStateResponse, DaemonStateResponseWrapper, Request, Response,
 };
 use anyhow::Result;
 use tempfile::tempdir;
+#[cfg(unix)]
 use tracing::debug;
 #[cfg(test)]
 use tracing::info;
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+// The ssz_helpers module only serves the unix stub of
+// `query_backstore_status` on non-macOS/Linux unix platforms (currently
+// unused in practice, but keeps the impl-of-record for future unix
+// platforms). On Windows nothing calls it.
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 mod ssz_helpers {
     use ssz::{Decode, Encode};
 
@@ -74,7 +84,7 @@ mod ssz_helpers {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 use ssz_helpers::{decode_ssz_message, encode_ssz_message};
 
 /// Find the path to the agentfs-daemon binary

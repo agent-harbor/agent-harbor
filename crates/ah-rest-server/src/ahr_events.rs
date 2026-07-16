@@ -248,7 +248,8 @@ fn session_event_kind_tag(event: &SessionEvent) -> u8 {
         | SessionEvent::SessionLeadershipMigrated(_)
         | SessionEvent::AgentQuestion(_)
         | SessionEvent::Participant(_)
-        | SessionEvent::ContextInjection(_) => EVENT_TAG_SESSION_INFO,
+        | SessionEvent::ContextInjection(_)
+        | SessionEvent::LoginRequired(_) => EVENT_TAG_SESSION_INFO,
         SessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
     }
 }

@@ -80,14 +80,14 @@ let
       curl -L https://nixos.org/nix/install | sh -s -- --daemon --yes
     fi
 
-    # Trust the AH cachix substituters so the first `nix develop` against the
+    # Trust the public substituters so the first `nix develop` against the
     # AH source tree pulls from cache rather than rebuilding from source.
     mkdir -p /etc/nix
     cat > /etc/nix/nix.conf <<EOF
     experimental-features = nix-command flakes
     trusted-users = root agent
-    substituters = https://cache.nixos.org https://agent-harbor.cachix.org https://mcl-public-cache.cachix.org https://nix-community.cachix.org
-    trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA= mcl-public-cache.cachix.org-1:OcUzMeoSAwNEd3YCaEbNjLV5/Gd+U5VFxdN2WGHfpCI= nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=
+    substituters = https://cache.nixos.org https://nix-community.cachix.org
+    trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=
     EOF
     systemctl restart nix-daemon 2>/dev/null || true
 

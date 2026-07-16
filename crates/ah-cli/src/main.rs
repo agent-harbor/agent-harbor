@@ -410,6 +410,7 @@ async fn main() -> Result<()> {
                 };
                 std::process::exit(code);
             }
+            #[cfg(unix)]
             AgentCommands::RequestDomain(args) => {
                 // Grant/deny outcome carried by the exit code (0 = granted), per
                 // the egress-broker spec.

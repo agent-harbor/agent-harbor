@@ -356,6 +356,11 @@ fn try_snapshot_via_fuse_env(
 /// Returns None if:
 /// - No repo root env var is set
 /// - The workspace path is not inside the repo root
+///
+/// Callers all live behind `#[cfg(any(target_os = "macos", target_os = "linux"))]`
+/// (interpose is a POSIX-only path today), so gate the helper the same way to
+/// avoid `dead_code` on the Windows build.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn compute_vfs_relative_path(workspace_path: &std::path::Path) -> Option<String> {
     // Try AGENTFS_INTERPOSE_REPO_ROOT first (set by test harness), then AGENTFS_REPO_ROOT
     let repo_root = std::env::var("AGENTFS_INTERPOSE_REPO_ROOT")
@@ -590,7 +595,10 @@ impl AgentFsProvider {
     }
 
     // FUSE workspace preparation is available on both Linux and macOS
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    // (Windows uses the WinFsp path, not FUSE). Callers of this method all
+    // live behind `#[cfg(any(target_os = "macos", target_os = "linux"))]`,
+    // so gate the definition the same way to avoid `dead_code`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn prepare_fuse_workspace(
         &self,
         repo: &Path,
@@ -2336,6 +2344,11 @@ impl FsSnapshotProvider for AgentFsProvider {
                 // unreachable there; it remains live on macOS for the
                 // FSKit-owns-mount fall-through.
                 #[cfg_attr(not(target_os = "macos"), allow(unreachable_patterns))]
+                // On macOS this catches FSKit-with-owns_mount (and any future
+                // owns-process-local variant); on Linux `MacOsSession` has only
+                // Fuse/Interpose, so the arms above are exhaustive for `Some` and
+                // this is unreachable — allowed so `-D warnings` passes on Linux.
+                #[allow(unreachable_patterns)]
                 Some(session) => {
                     self._state
                         .lock()
@@ -4094,7 +4107,10 @@ mod fuse {
         ///
         /// Backs `AgentFsProvider::snapshot_usage` for FUSE-mode
         /// sessions; interpose-mode sessions never invoke this
-        /// (their snapshots are metadata-only).
+        /// (their snapshots are metadata-only). Only reachable on
+        /// macOS/Linux — the Windows WinFsp path uses a different
+        /// mechanism to report snapshot cost.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         pub fn snapshot_info(&self, snapshot_id: &str) -> Result<(u64, u64)> {
             let request = Request::snapshot_info(snapshot_id.to_string());
             match self.send_request(request)? {

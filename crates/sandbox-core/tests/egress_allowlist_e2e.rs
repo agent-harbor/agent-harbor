@@ -733,10 +733,10 @@ fn spawn_grant_stub_dns(ip: Ipv4Addr, signal: Arc<AtomicU8>, ip_target: Ipv4Addr
 /// the mutable allowlist are all exercised together against the real sandbox.
 #[test]
 fn verify_agent_domain_request_grants_egress() {
-    use ah_egress_broker::{
-        ApprovalOutcome, ControlSocketGrantSink, Decision, DomainApprovalRequest, DomainBroker,
-        DomainBrokerConfig, DomainBrokerContext, PendingRegistry, PolicyScope, REQUEST_SOCKET_ENV,
-        request_domain,
+    use ah_egress_broker::{ControlSocketGrantSink, request_domain};
+    use ah_sudo_broker::{
+        ApprovalDecider, ApprovalOutcome, Broker, BrokerConfig, Decision, DomainApprovalRequest,
+        EgressGrantSink, PendingRegistry, PolicyScope, SOCKET_ENV,
     };
 
     // ---- Self-gate on the capabilities the genuine enforcement needs. ----
@@ -796,28 +796,33 @@ fn verify_agent_domain_request_grants_egress() {
     // fork; the guest `exec`s with only stdio (CLOEXEC drops this fd from it).
     let resolver_control_fd = resolver_control_end.into_raw_fd();
 
-    // ---- Stand up the REAL egress broker: reused PendingRegistry approval bus +
-    // the control-socket grant sink that opens egress on approval. ----
+    // ---- Stand up the REAL consolidated broker (EG2a): the ONE guest↔host
+    // request socket, serving `RequestKind::Domain` via the reused
+    // PendingRegistry approval bus + the control-socket grant sink that opens
+    // egress on approval. It is domain-only here (`arm_sudo = false`): no sudo
+    // credential is taken, only domain requests are served. ----
     let broker_dir = tempfile::tempdir().expect("broker tempdir");
-    let broker_socket = broker_dir.path().join("egress-broker.sock");
+    let broker_socket = broker_dir.path().join("request-broker.sock");
     let registry: PendingRegistry<DomainApprovalRequest> = PendingRegistry::new();
-    let grant_sink = Arc::new(ControlSocketGrantSink::new(broker_control_end));
-    let broker_cfg = DomainBrokerConfig {
-        socket_path: broker_socket.clone(),
-        ready_file: None,
-        session_id: "eg0-e2e".to_string(),
-    };
-    let broker_ctx = DomainBrokerContext::new(&broker_cfg, Arc::new(registry.clone()), grant_sink);
-    let broker = Arc::new(DomainBroker::bind(broker_cfg, broker_ctx).expect("bind egress broker"));
+    let grant_sink: Arc<dyn EgressGrantSink> =
+        Arc::new(ControlSocketGrantSink::new(broker_control_end));
+    let decider: Arc<dyn ApprovalDecider<DomainApprovalRequest>> = Arc::new(registry.clone());
+    let mut broker_cfg = BrokerConfig::new(broker_socket.clone(), String::new(), false);
+    broker_cfg.session_id = "eg0-e2e".to_string();
+    broker_cfg.arm_sudo = false;
+    let broker = Arc::new(
+        Broker::bind_with_domain(broker_cfg, Some((decider, grant_sink)))
+            .expect("bind request broker"),
+    );
     let broker_stop = broker.stop_flag();
     let serve_broker = Arc::clone(&broker);
     let serve_handle = thread::spawn(move || {
         let _ = serve_broker.serve();
     });
 
-    // The `request-domain` client resolves the broker from this env var.
+    // The `request-domain` client resolves the ONE broker from this env var.
     // SAFETY: single-threaded at this point in the test; the value is a path.
-    unsafe { std::env::set_var(REQUEST_SOCKET_ENV, &broker_socket) };
+    unsafe { std::env::set_var(SOCKET_ENV, &broker_socket) };
 
     // ---- The grant orchestrator: on the guest's signal, drive the real
     // ask→approve→grant flow (agent requests, human approves, broker grants). ----

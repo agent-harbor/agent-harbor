@@ -5,6 +5,13 @@
 //!
 //! These tests verify that the bridge correctly converts command trace events
 //! from the shim to SessionEvents that can be consumed by the TUI.
+//!
+//! Every #[tokio::test] here is `#[cfg(any(target_os = "linux", target_os = "macos"))]`
+//! (the CommandTraceBridge is a LD_PRELOAD / DYLD_INSERT_LIBRARIES path), so gate
+//! the whole file at the module level to avoid dead-code / unused-import
+//! diagnostics on the Windows clippy pass.
+
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use ah_agents::command_trace_bridge::{CommandTraceBridge, CommandTraceBridgeConfig};
 use ah_command_trace_e2e_tests::execute_test_scenario;

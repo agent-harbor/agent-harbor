@@ -369,6 +369,7 @@ fn classify(event: &SessionEvent) -> (u64, bool) {
         | SessionEvent::AgentQuestion(_)
         | SessionEvent::Participant(_)
         | SessionEvent::ContextInjection(_)
+        | SessionEvent::LoginRequired(_)
         | SessionEvent::LinkSpans(_) => (0, true),
     }
 }

@@ -199,7 +199,13 @@ pub fn request_sudo(_command: &str, _reason: &str, _cwd: Option<&str>) -> GrantR
 /// Non-unix mirror of [`crate::client::run_client`]. Returns a non-zero exit
 /// so the shim front-end that would have execed this reports "broker not
 /// available" rather than silently succeeding.
+///
+/// Uses `writeln!(stderr(), ...)` rather than `eprintln!` to comply with
+/// the workspace's `disallowed-methods` policy — the message is a
+/// user-facing CLI error, not a diagnostic log, so it goes to stderr
+/// directly (same pattern as `crate::client::warn`).
 pub fn run_client(_front_end_argv: &[String]) -> i32 {
-    eprintln!("{}", NOT_SUPPORTED_MSG);
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{}", NOT_SUPPORTED_MSG);
     2
 }

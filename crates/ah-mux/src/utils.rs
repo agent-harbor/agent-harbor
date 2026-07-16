@@ -398,8 +398,12 @@ pub(crate) fn command_output_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Duration/Instant and the two log helpers are only referenced by the
+    // `#[cfg(not(windows))]` timeout-regression tests below.
+    #[cfg(not(windows))]
     use std::time::{Duration, Instant};
 
+    #[cfg(not(windows))]
     fn unique_test_log_path(test_name: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -413,6 +417,7 @@ mod tests {
         ))
     }
 
+    #[cfg(not(windows))]
     fn log_status(path: &std::path::Path) -> String {
         let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
         format!("log: {}, size: {} bytes", path.display(), size)

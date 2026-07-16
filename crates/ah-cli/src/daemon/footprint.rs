@@ -216,7 +216,8 @@ enum DaemonRunner {
         pid: u32,
     },
     InProc {
-        handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<Result<()>>>>,
+        shutdown: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        handle: tokio::sync::Mutex<Option<std::thread::JoinHandle<Result<()>>>>,
         pid: u32,
         pid_file: PathBuf,
         control_sock: PathBuf,
@@ -296,11 +297,35 @@ impl DaemonRunner {
             target_tokens_per_sec: None,
             upgrade_from: None,
         };
-        let handle = tokio::spawn(async move { serve_args.run().await });
+        // The complete daemon future legitimately contains borrowed store
+        // helpers whose concrete lifetimes are local to individual request
+        // futures. Requiring that opaque aggregate future to be `Send` through
+        // `tokio::spawn` over-constrains those higher-ranked borrows and can make
+        // an otherwise valid release build fail with "Send is not general
+        // enough". The footprint harness only needs concurrency, not migration
+        // between executor threads, so host it on a dedicated current-thread
+        // runtime and construct/poll the non-Send future inside that thread.
+        let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+        let handle = std::thread::Builder::new()
+            .name("ah-footprint-daemon".to_string())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .context("building in-process footprint runtime")?;
+                runtime.block_on(async move {
+                    tokio::select! {
+                        result = serve_args.run() => result,
+                        _ = shutdown_rx => Ok(()),
+                    }
+                })
+            })
+            .context("spawning in-process footprint runtime")?;
 
         wait_for_pid_file_with_tm_sock(&env.pid_file, phase_timeout()).await?;
 
         Ok(DaemonRunner::InProc {
+            shutdown: tokio::sync::Mutex::new(Some(shutdown)),
             handle: tokio::sync::Mutex::new(Some(handle)),
             pid: std::process::id(),
             pid_file: env.pid_file.clone(),
@@ -333,16 +358,20 @@ impl DaemonRunner {
                 }
             }
             DaemonRunner::InProc {
+                shutdown,
                 handle,
                 pid_file,
                 control_sock,
                 task_manager_sock,
                 ..
             } => {
-                let mut guard = handle.lock().await;
-                if let Some(h) = guard.take() {
-                    h.abort();
-                    let _ = h.await;
+                if let Some(sender) = shutdown.lock().await.take() {
+                    let _ = sender.send(());
+                }
+                if let Some(thread) = handle.lock().await.take() {
+                    // Joining can briefly block while dropping the server
+                    // future. Keep that blocking wait off the caller's runtime.
+                    let _ = tokio::task::spawn_blocking(move || thread.join()).await;
                 }
                 let _ = std::fs::remove_file(pid_file);
                 let _ = std::fs::remove_file(control_sock);
@@ -570,6 +599,46 @@ async fn wait_for_pid_file_with_tm_sock(path: &std::path::Path, timeout: Duratio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inproc_runner_shutdown_joins_thread_and_cleans_runtime_files() {
+        let tmp = tempfile::tempdir().expect("footprint runner tmpdir");
+        let pid_file = tmp.path().join("daemon.pid");
+        let control_sock = tmp.path().join("daemon.sock");
+        let task_manager_sock = tmp.path().join("task-manager.sock");
+        for path in [&pid_file, &control_sock, &task_manager_sock] {
+            std::fs::write(path, b"test").expect("create runtime file");
+        }
+
+        let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+        let handle = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build test runtime");
+            runtime.block_on(async move {
+                let _ = shutdown_rx.await;
+                Ok(())
+            })
+        });
+        let runner = DaemonRunner::InProc {
+            shutdown: tokio::sync::Mutex::new(Some(shutdown)),
+            handle: tokio::sync::Mutex::new(Some(handle)),
+            pid: std::process::id(),
+            pid_file: pid_file.clone(),
+            control_sock: control_sock.clone(),
+            task_manager_sock: task_manager_sock.clone(),
+        };
+
+        tokio::time::timeout(Duration::from_secs(2), runner.shutdown())
+            .await
+            .expect("shutdown should not block the caller runtime");
+
+        for path in [pid_file, control_sock, task_manager_sock] {
+            assert!(!path.exists(), "{} should be removed", path.display());
+        }
+    }
 
     #[test]
     fn footprint_report_round_trips_through_serde() {

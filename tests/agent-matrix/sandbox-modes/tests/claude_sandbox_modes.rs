@@ -38,7 +38,10 @@
 
 use std::process::Command;
 
-use agent_matrix_sandbox_modes::{resolve_ah_bin, resolve_shim_bin};
+#[cfg(unix)]
+use agent_matrix_sandbox_modes::resolve_ah_bin;
+use agent_matrix_sandbox_modes::resolve_shim_bin;
+#[cfg(unix)]
 use tempfile::TempDir;
 
 /// Initialize one-time tracing so test failures get useful context.
@@ -57,6 +60,7 @@ fn init_tracing() {
 /// `ah claude` resolves the workspace through `ah-fs-snapshots`; pointing it
 /// at an empty directory aborts early in the snapshot provider with
 /// "no git repository found". A throwaway git init is enough.
+#[cfg(unix)]
 fn prepare_workspace() -> anyhow::Result<TempDir> {
     let dir = TempDir::new()?;
     let path = dir.path();
@@ -75,6 +79,7 @@ fn prepare_workspace() -> anyhow::Result<TempDir> {
 }
 
 /// Identifier for the columns of the sandbox-mode matrix.
+#[cfg(unix)]
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 enum SandboxMode {
@@ -88,6 +93,7 @@ enum SandboxMode {
     AllowNetwork,
 }
 
+#[cfg(unix)]
 impl SandboxMode {
     fn flags(self) -> &'static [&'static str] {
         match self {
@@ -115,6 +121,7 @@ impl SandboxMode {
 /// Returns `None` when the test is skipped in CI (the matrix relies on
 /// `cargo build` artifacts that aren't present in CI containers); callers
 /// gate their assertions on `Some(stdout)`.
+#[cfg(unix)]
 fn run_cell_capturing_opt(mode: SandboxMode) -> Option<String> {
     init_tracing();
     if ci_skip_tracker::is_ci() {
@@ -203,6 +210,7 @@ fn run_cell_capturing_opt(mode: SandboxMode) -> Option<String> {
 
 /// Convenience wrapper for cells that only care about the success/failure
 /// result, not the runtime payload of the shim's OK line.
+#[cfg(unix)]
 fn run_cell(mode: SandboxMode) {
     let _ = run_cell_capturing_opt(mode);
 }

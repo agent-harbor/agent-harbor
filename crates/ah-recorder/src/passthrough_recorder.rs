@@ -100,6 +100,16 @@ use tracing::{debug, error, info, trace, warn};
 #[cfg(unix)]
 static SESSION_SOCKET_BIND_UMASK_LOCK: Mutex<()> = Mutex::new(());
 
+/// Return type of the Windows `spawn_piped_backend` path — factored out so
+/// clippy's `type_complexity` lint has a name to render.
+#[cfg(windows)]
+type PipedBackend = (
+    Option<Box<dyn std::io::Write + Send>>,
+    std::thread::JoinHandle<Result<()>>,
+    Box<dyn portable_pty::ChildKiller + Send + Sync>,
+    mpsc::UnboundedReceiver<PtyEvent>,
+);
+
 /// Configuration for the passthrough recorder
 #[derive(Debug, Clone)]
 pub struct PassthroughRecorderConfig {
@@ -1195,14 +1205,7 @@ impl PassthroughRecorder {
     /// otherwise, which is best done as a follow-up. See
     /// `specs/Public/Command-Execution-Tracing.md` § "Platform Backends".
     #[cfg(windows)]
-    fn spawn_piped_backend(
-        config: &PassthroughRecorderConfig,
-    ) -> Result<(
-        Option<Box<dyn std::io::Write + Send>>,
-        std::thread::JoinHandle<Result<()>>,
-        Box<dyn portable_pty::ChildKiller + Send + Sync>,
-        mpsc::UnboundedReceiver<PtyEvent>,
-    )> {
+    fn spawn_piped_backend(config: &PassthroughRecorderConfig) -> Result<PipedBackend> {
         use portable_pty::ChildKiller;
         use std::io::Read;
         use std::process::{Command, Stdio};

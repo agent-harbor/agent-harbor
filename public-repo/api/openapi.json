@@ -8558,6 +8558,29 @@
           {
             "allOf": [
               {
+                "$ref": "#/components/schemas/SessionLoginRequiredEvent",
+                "description": "Session-lifecycle: the session parked because it needs an **interactive\nprovider login** to continue, awaiting a synthetic \"authenticated\"\ndelivery via `Session::deliver`. Emitted alongside `SessionAwaitingInput`,\nmirroring `AgentQuestion`. See\n`specs/Public/Interactive-Login-Requests.md`."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "login_required"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Session-lifecycle: the session parked because it needs an **interactive\nprovider login** to continue, awaiting a synthetic \"authenticated\"\ndelivery via `Session::deliver`. Emitted alongside `SessionAwaitingInput`,\nmirroring `AgentQuestion`. See\n`specs/Public/Interactive-Login-Requests.md`."
+          },
+          {
+            "allOf": [
+              {
                 "$ref": "#/components/schemas/SessionLinkSpansEvent",
                 "description": "Click-to-open-file source map: a batch of resolved link spans produced\neagerly by the executor's path resolver (see\n`specs/Public/Click-To-Open-File.md`). Carried as an ordinary session\nevent and persisted as an AHR `RecAgentEvent` (event-kind tag\n`EVENT_TAG_LINK_SPANS`); clients hit-test it to linkify content."
               },
@@ -9478,6 +9501,51 @@
           "warn",
           "error"
         ]
+      },
+      "SessionLoginRequiredEvent": {
+        "type": "object",
+        "description": "Session-lifecycle event: the session parked because it needs an\n**interactive provider login** to continue (Interactive-Login-Requests M1).\n\nThis is the first-class contract signal for a durable `LoginRequest`. Exactly\nlike [`SessionAgentQuestionEvent`] mirrors a blocking agent-question, this\nevent mirrors a login park: it is emitted **alongside**\n[`SessionEvent::SessionAwaitingInput`] when a session parks awaiting a login\n(see [`crate::SessionEvent::login_required`]) and is released **only** by\ndelivering a synthetic \"authenticated\" message through `Session::deliver`\n(which emits `SessionResumed{deliverer = system}`). The WebUI \"LOGIN REQUIRED\"\nblocked-bucket card keys off this event, correlated to the `LoginRequest` id.\n\nThe `surface` is an opaque, optional viewer-reachable handle for the login\nsurface. It is a placeholder in M1 (the request-owned surface registry is\nM2); when absent it round-trips as an empty byte string.\n\nSee `specs/Public/Interactive-Login-Requests.md` §\"Park / resume substrate\".",
+        "required": [
+          "request",
+          "provider",
+          "surface",
+          "timestamp"
+        ],
+        "properties": {
+          "provider": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The target chat service to sign into (`chatgpt` / `gemini` / …). UTF-8\nencoded for SSZ compatibility."
+          },
+          "request": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The originating `LoginRequest` id that opened the wait — correlates with\nthe [`SessionAwaitingInputEvent::request`] emitted for the same park.\nUTF-8 encoded for SSZ compatibility."
+          },
+          "surface": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Opaque, viewer-reachable handle for the login surface (M2 fleshes this\nout). Empty when no surface handle is attached yet. UTF-8 encoded."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          }
+        }
       },
       "SessionLogsResponse": {
         "type": "object",

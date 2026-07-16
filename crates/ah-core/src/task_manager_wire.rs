@@ -305,9 +305,8 @@ fn ensure_socket_dir(base_dir: &std::path::Path) {
                 e
             );
         }
-        Ok(()) =>
-        {
-            #[cfg(unix)]
+        #[cfg(unix)]
+        Ok(()) => {
             if let Err(e) = set_owner_only_socket_dir_permissions(base_dir) {
                 tracing::warn!(
                     "Failed to secure socket directory {}: {}",
@@ -316,6 +315,10 @@ fn ensure_socket_dir(base_dir: &std::path::Path) {
                 );
             }
         }
+        // On non-unix platforms, the created directory needs no further
+        // hardening (there is no POSIX mode/ownership to set).
+        #[cfg(not(unix))]
+        Ok(()) => {}
     }
 }
 

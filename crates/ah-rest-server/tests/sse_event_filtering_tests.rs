@@ -530,6 +530,7 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::AgentQuestion(_) => "AgentQuestion",
         SessionEvent::Participant(_) => "Participant",
         SessionEvent::ContextInjection(_) => "ContextInjection",
+        SessionEvent::LoginRequired(_) => "LoginRequired",
         SessionEvent::LinkSpans(_) => "LinkSpans",
     }
 }

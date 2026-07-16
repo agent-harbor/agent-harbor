@@ -449,6 +449,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::AgentQuestion(_) => "agent_question",
         SessionEvent::Participant(_) => "participant",
         SessionEvent::ContextInjection(_) => "context_injection",
+        SessionEvent::LoginRequired(_) => "login_required",
         SessionEvent::LinkSpans(_) => "link_spans",
     }
 }
@@ -580,6 +581,10 @@ fn event_label(event: &SessionEvent) -> String {
         }
         SessionEvent::ContextInjection(event) => {
             format!("Context injection ({:?})", event.tag)
+        }
+        SessionEvent::LoginRequired(event) => {
+            let provider = String::from_utf8_lossy(&event.provider);
+            format!("Login required: sign in to {}", provider.trim())
         }
         SessionEvent::LinkSpans(event) => {
             format!("Link spans: {} span(s)", event.spans.len())

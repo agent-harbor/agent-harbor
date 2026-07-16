@@ -6,14 +6,21 @@
 //! This program attempts to ptrace host processes, which should fail
 //! due to namespace isolation even in debug mode.
 
+// `Parser`, `fs`, `std::process`, and `error!` are only used by the unix
+// implementation; the non-unix `main` just logs an `info!` skip line.
+#[cfg(unix)]
 use clap::Parser;
 #[cfg(unix)]
 use nix::sys::ptrace;
 #[cfg(unix)]
 use nix::unistd::Pid;
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::process;
-use tracing::{error, info};
+#[cfg(unix)]
+use tracing::error;
+use tracing::info;
 
 #[cfg(unix)]
 #[derive(Parser, Debug)]

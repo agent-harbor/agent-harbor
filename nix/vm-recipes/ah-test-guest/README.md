@@ -30,9 +30,10 @@ provisions:
 - **pixi**, **just**, **mutagen**, **mutagen-compose** — the rest of the
   AH developer tooling triad referenced by `pixi.toml`, the AH `Justfile`,
   and `ah-mutagen-sync`.
-- **Nix** (multi-user) with the AH cachix substituters trusted, so the
-  first `nix develop` against the synced AH source tree pulls from cache
-  instead of rebuilding rustc/playwright/chromium from source.
+- **Nix** (multi-user) with the public substituters (`cache.nixos.org`,
+  `nix-community.cachix.org`) trusted, so the first `nix develop` against the
+  synced AH source tree pulls from cache instead of rebuilding
+  rustc/playwright/chromium from source.
 - **System libraries the AH `nix/devshell.nix` Linux branch lists**:
   `openssl`, `libseccomp`, `libcap`, `fuse3`, `libuv`, `btrfs-progs`,
   `pkg-config`, `cmake`, `ninja`, `gcc`, `binutils`.

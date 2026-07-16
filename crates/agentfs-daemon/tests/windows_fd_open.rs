@@ -51,8 +51,14 @@ fn try_daemon_binary() -> Option<PathBuf> {
 
 /// Print a `[skip]` line and return.  The caller should `return` after
 /// invoking this so the rest of the test body does not execute.
+///
+/// Uses `writeln!(stdout, ...)` rather than `println!` to comply with the
+/// workspace's `disallowed-methods` lint. The line is the test's captured
+/// diagnostic output, not a diagnostic log — nextest surfaces it in the
+/// per-test report.
 fn skip(test_name: &str, reason: &str) {
-    println!("[skip] {}: {}", test_name, reason);
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout(), "[skip] {}: {}", test_name, reason);
 }
 
 /// RAII wrapper around the spawned daemon process.  Kills the child on

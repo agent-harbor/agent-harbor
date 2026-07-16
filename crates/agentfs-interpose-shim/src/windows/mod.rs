@@ -438,7 +438,7 @@ pub(crate) fn is_win32_reserved_device(path: &str) -> bool {
     // (`/` or `\`).  If there's no separator, the whole path is the basename.
     // Handles both Win32 and NT prefixes implicitly because the prefixes
     // contain separators — `\??\nul` → basename `nul`.
-    let basename = match path.rfind(|c| c == '\\' || c == '/') {
+    let basename = match path.rfind(['\\', '/']) {
         Some(idx) => &path[idx + 1..],
         None => path,
     };
@@ -470,14 +470,12 @@ pub(crate) fn is_win32_reserved_device(path: &str) -> bool {
     // Numbered variants: `com[0-9]`, `lpt[0-9]` — exactly the prefix plus
     // one ASCII digit.  Anything longer (`com10`, `lpt99`) is NOT reserved.
     let bytes = lower.as_bytes();
-    if bytes.len() == 4 {
-        if (bytes[0] == b'c' && bytes[1] == b'o' && bytes[2] == b'm')
-            || (bytes[0] == b'l' && bytes[1] == b'p' && bytes[2] == b't')
-        {
-            if bytes[3].is_ascii_digit() {
-                return true;
-            }
-        }
+    if bytes.len() == 4
+        && ((bytes[0] == b'c' && bytes[1] == b'o' && bytes[2] == b'm')
+            || (bytes[0] == b'l' && bytes[1] == b'p' && bytes[2] == b't'))
+        && bytes[3].is_ascii_digit()
+    {
+        return true;
     }
     false
 }
@@ -957,31 +955,40 @@ pub(crate) fn backstore_to_workspace_path(path: &str) -> Option<String> {
 /// instrumentation, not a feature).  See comment at the call site
 /// in `init()` for why this matters.
 fn write_fork_probe_marker(dir: &str) {
+    // Use the canonical windows-sys signatures here so this local extern
+    // agrees with the ones the stackable_hooks::hook! macro emits inside
+    // `super::hooks` (HANDLE = *mut c_void, SECURITY_ATTRIBUTES = the real
+    // struct). Two divergent extern declarations for the same symbol
+    // triggers -Wclashing-extern-declarations and, worse, produces
+    // silently miscompiled stack layouts on some ABIs.
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateFileW(
             lpFileName: *const u16,
             dwDesiredAccess: u32,
             dwShareMode: u32,
-            lpSecurityAttributes: *const core::ffi::c_void,
+            lpSecurityAttributes: *const SECURITY_ATTRIBUTES,
             dwCreationDisposition: u32,
             dwFlagsAndAttributes: u32,
-            hTemplateFile: usize,
-        ) -> usize;
+            hTemplateFile: HANDLE,
+        ) -> HANDLE;
         fn WriteFile(
-            hFile: usize,
+            hFile: HANDLE,
             lpBuffer: *const u8,
             nNumberOfBytesToWrite: u32,
             lpNumberOfBytesWritten: *mut u32,
-            lpOverlapped: *const core::ffi::c_void,
+            lpOverlapped: *mut core::ffi::c_void,
         ) -> i32;
-        fn CloseHandle(hObject: usize) -> i32;
+        fn CloseHandle(hObject: HANDLE) -> i32;
         fn GetCurrentProcessId() -> u32;
     }
     const GENERIC_WRITE: u32 = 0x40000000;
     const CREATE_ALWAYS: u32 = 2;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
-    const INVALID_HANDLE: usize = usize::MAX;
+    // INVALID_HANDLE_VALUE in Win32 is (HANDLE)-1 == 0xFFFF_FFFF_FFFF_FFFF as a pointer.
+    let invalid_handle: HANDLE = usize::MAX as HANDLE;
 
     let pid = unsafe { GetCurrentProcessId() };
     let ppid = parent_pid();
@@ -997,10 +1004,10 @@ fn write_fork_probe_marker(dir: &str) {
             std::ptr::null(),
             CREATE_ALWAYS,
             FILE_ATTRIBUTE_NORMAL,
-            0,
+            std::ptr::null_mut(),
         )
     };
-    if handle == INVALID_HANDLE || handle == 0 {
+    if handle == invalid_handle || handle.is_null() {
         return;
     }
 
@@ -1019,7 +1026,7 @@ fn write_fork_probe_marker(dir: &str) {
             body.as_ptr(),
             body.len() as u32,
             &mut written,
-            std::ptr::null(),
+            std::ptr::null_mut(),
         );
         let _ = CloseHandle(handle);
     }
@@ -1050,12 +1057,15 @@ fn current_process_cmdline() -> String {
 
 /// Look up the parent process ID via toolhelp snapshot.
 fn parent_pid() -> u32 {
+    // Use canonical HANDLE to match the extern declarations elsewhere in
+    // the crate (avoids -Wclashing-extern-declarations for `CloseHandle`).
+    use windows_sys::Win32::Foundation::HANDLE;
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) -> usize;
-        fn Process32FirstW(hSnapshot: usize, lppe: *mut ProcessEntry32W) -> i32;
-        fn Process32NextW(hSnapshot: usize, lppe: *mut ProcessEntry32W) -> i32;
-        fn CloseHandle(h: usize) -> i32;
+        fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) -> HANDLE;
+        fn Process32FirstW(hSnapshot: HANDLE, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(hSnapshot: HANDLE, lppe: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(h: HANDLE) -> i32;
     }
     const TH32CS_SNAPPROCESS: u32 = 0x00000002;
     #[repr(C)]
@@ -1071,8 +1081,9 @@ fn parent_pid() -> u32 {
         dw_flags: u32,
         sz_exe_file: [u16; 260],
     }
+    let invalid_handle: HANDLE = usize::MAX as HANDLE;
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snap == 0 || snap == usize::MAX {
+    if snap.is_null() || snap == invalid_handle {
         return 0;
     }
     let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };

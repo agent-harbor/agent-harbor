@@ -348,6 +348,7 @@ pub fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::AgentQuestion(_) => "agent_question",
         SessionEvent::Participant(_) => "participant",
         SessionEvent::ContextInjection(_) => "context_injection",
+        SessionEvent::LoginRequired(_) => "login_required",
         SessionEvent::LinkSpans(_) => "link_spans",
     }
 }
