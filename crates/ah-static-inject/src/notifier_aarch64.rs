@@ -705,29 +705,45 @@ fn service_missed_exec(
     }
 }
 
-/// Service one missed NON-exec syscall (F2). The H5 policy at the kernel
-/// boundary. Unlike exec, a non-exec `CONTINUE` does NOT loop (the kernel runs
-/// the notified syscall once and returns past it), but a `CONTINUE` uses the
-/// ORIGINAL latched args — ptrace register rewrites are ignored. So:
+/// Service one missed NON-exec syscall (F2 + SBI-FU1). The H5 policy at the
+/// kernel boundary. Unlike exec, a non-exec `CONTINUE` does NOT loop (the kernel
+/// runs the notified syscall once and returns past it), but a `CONTINUE` uses the
+/// ORIGINAL latched register args — ptrace *register* rewrites are ignored,
+/// while ptrace *memory* rewrites ARE honoured (the syscall re-reads user memory
+/// when the kernel actually runs it). SBI-FU1 exploits exactly that split:
 ///   * `openat` under `AH_H5_FS_INTERPOSE_PREFIX` with WRITE intent → the
 ///     notifier OPENS the redirect target itself and injects that fd into the
 ///     tracee via `SECCOMP_IOCTL_NOTIF_ADDFD` (`FLAG_SEND`), completing the
 ///     notification with the injected fd as the openat result. The tracee's
 ///     subsequent write/close on that fd then land on the redirect target
 ///     (`routed=true`). Falls back to CONTINUE if ADDFD is unavailable.
-///   * `openat` not under the prefix / read-only, and `write`/`close`/`connect`
-///     → CONTINUE unchanged (OBSERVE + record; full notifier-side redirect for
-///     write/close/connect + the connect sockaddr rewrite is a documented
-///     deferral — the in-`.text` body-patch remains their full-fidelity
-///     interpose route). This guarantees the miss is caught + run (never
-///     silently dropped).
+///   * **`connect` (SBI-FU1 REWRITE)** to an `AF_INET` destination matching an
+///     `AH_H5_CONNECT_REDIRECT` (`FROMIP:PORT=TOIP:PORT`) rule → the notifier
+///     rewrites the tracee's `sockaddr_in` IN PLACE (a MEMORY write, honoured by
+///     CONTINUE) to the local MITM address, then CONTINUEs so the tracee's own
+///     `connect` re-issues to the rewritten destination. A non-matching /
+///     non-`AF_INET` destination passes through (CONTINUE unchanged).
+///   * **`write` (SBI-FU1 REDIRECT)** whose fd resolves (via `/proc/<pid>/fd`)
+///     to a path under `AH_H5_FS_INTERPOSE_PREFIX` → the notifier reads the
+///     bytes from the tracee and forwards them to the filesystem redirect target
+///     (the same `AH_H5_FS_INTERPOSE_REDIR` base F2 uses), then answers the
+///     notification with a SYNTHETIC SUCCESS (the original `write` never runs, so
+///     the bytes never touch the original path). A write to any other fd passes
+///     through (CONTINUE unchanged).
+///   * `close`, read-only / non-prefix `openat` → CONTINUE unchanged (OBSERVE).
+///
+/// Coverage note: the `write` redirect routes to the FILESYSTEM redirect target
+/// (a path rewrite, matching F2's model in this suite), NOT the AgentFS SSZ
+/// socket sink — the in-`.text` H5 body-patch remains the full-fidelity
+/// socket-forwarding route. This guarantees a miss is always caught + serviced
+/// (never silently dropped or leaked to the host).
 fn service_missed_nonexec(listener_fd: RawFd, agent_pid: i32, obs: &ObservedExec) -> bool {
     if !notif_id_is_valid(listener_fd, obs.id) {
         return false;
     }
     let pid = obs.pid as i32;
 
-    // openat redirect via ADDFD when the open is a write under the prefix.
+    // F2 openat redirect via ADDFD when the open is a write under the prefix.
     if obs.nr == NR_OPENAT {
         if let Some(new_path) = openat_redirect_target(agent_pid, obs) {
             match redirect_openat_via_addfd(listener_fd, obs, &new_path) {
@@ -753,19 +769,277 @@ fn service_missed_nonexec(listener_fd: RawFd, agent_pid: i32, obs: &ObservedExec
         }
     }
 
-    // Everything else (non-prefix openat, write/close/connect): OBSERVE + record
-    // and CONTINUE unchanged.
-    tracing::warn!(
+    // SBI-FU1 connect REWRITE: a missed connect to an AF_INET destination that
+    // matches an AH_H5_CONNECT_REDIRECT rule → rewrite the sockaddr in the tracee
+    // IN PLACE, then CONTINUE so the tracee's own connect re-issues to the MITM.
+    if obs.nr == NR_CONNECT {
+        if let Some((addr, new_bytes)) = connect_redirect_target(agent_pid, obs) {
+            match rewrite_connect_sockaddr(pid, listener_fd, obs.id, addr, &new_bytes) {
+                Ok(()) => {
+                    tracing::info!(
+                        agent_pid,
+                        pid,
+                        "static-hybrid notifier: FU1 REWROTE missed connect sockaddr → MITM \
+                         (CONTINUE re-issues to the redirect target)"
+                    );
+                    if notif_id_is_valid(listener_fd, obs.id) {
+                        let _ = respond_continue(listener_fd, obs.id);
+                    }
+                    return true;
+                }
+                Err(e) => {
+                    tracing::error!(
+                        agent_pid, pid, error = %e,
+                        "static-hybrid notifier: FU1 connect sockaddr rewrite FAILED — running the \
+                         original connect unchanged (CONTINUE)"
+                    );
+                    if notif_id_is_valid(listener_fd, obs.id) {
+                        let _ = respond_continue(listener_fd, obs.id);
+                    }
+                    return false;
+                }
+            }
+        }
+        // Non-matching / non-AF_INET destination: pass through unchanged.
+        let _ = respond_continue(listener_fd, obs.id);
+        return false;
+    }
+
+    // SBI-FU1 write REDIRECT: a missed write whose fd maps (via /proc/<pid>/fd) to
+    // a path under the interpose prefix → forward the bytes to the redirect target
+    // and answer with a SYNTHETIC SUCCESS (the original write does NOT run, so the
+    // bytes never land on the original path).
+    if obs.nr == NR_WRITE {
+        if let Some((target, bytes)) = write_redirect_target(agent_pid, obs) {
+            match forward_write_bytes(&target, &bytes) {
+                Ok(n) => {
+                    tracing::info!(
+                        agent_pid, pid, redirected = %target, bytes = n,
+                        "static-hybrid notifier: FU1 REDIRECTED missed write → interpose target \
+                         (synthetic success; original write not run)"
+                    );
+                    if notif_id_is_valid(listener_fd, obs.id) {
+                        let _ = respond_success(listener_fd, obs.id, n as i64);
+                    }
+                    return true;
+                }
+                Err(e) => {
+                    tracing::error!(
+                        agent_pid, pid, redirected = %target, error = %e,
+                        "static-hybrid notifier: FU1 write redirect FAILED — running the original \
+                         write unchanged (CONTINUE)"
+                    );
+                    if notif_id_is_valid(listener_fd, obs.id) {
+                        let _ = respond_continue(listener_fd, obs.id);
+                    }
+                    return false;
+                }
+            }
+        }
+        // Write to a non-redirected fd: pass through unchanged.
+        let _ = respond_continue(listener_fd, obs.id);
+        return false;
+    }
+
+    // Everything else (non-prefix openat, close): OBSERVE + record and CONTINUE.
+    tracing::debug!(
         agent_pid,
         pid,
         nr = obs.nr,
-        "static-hybrid notifier: F2 observed MISSED non-exec ({}) — running unchanged (CONTINUE); \
-         notifier-side redirect for this class is a documented deferral, the patched site is the \
-         full interpose route",
+        "static-hybrid notifier: observed MISSED non-exec ({}) — running unchanged (CONTINUE)",
         nonexec_name(obs.nr),
     );
     let _ = respond_continue(listener_fd, obs.id);
     false
+}
+
+/// Answer a notification with a SYNTHETIC SUCCESS: the original syscall does NOT
+/// run; the kernel returns `val` (>= 0) to the tracee. Used by the FU1 write
+/// redirect — the notifier has already forwarded the bytes to the redirect
+/// target, so the tracee's `write` "succeeds" with `val` = bytes forwarded
+/// WITHOUT the original write touching the host path.
+fn respond_success(listener_fd: RawFd, id: u64, val: i64) -> io::Result<()> {
+    let resp = libc::seccomp_notif_resp {
+        id,
+        val,
+        error: 0,
+        flags: 0,
+    };
+    let rc = unsafe {
+        libc::ioctl(
+            listener_fd,
+            ioctl_notif_send() as _,
+            std::ptr::addr_of!(resp),
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Parse `"A.B.C.D:PORT"` into `(ipv4, port)` with the IPv4 packed MSB-first into
+/// a `u32` (the same host representation `connect_redirect_target` compares
+/// against). Returns `None` on malformed input. Mirrors the in-`.text`
+/// `ah_parse_ip_port`.
+fn parse_ip_port(s: &str) -> Option<(u32, u16)> {
+    let (ip, port) = s.trim().rsplit_once(':')?;
+    let port: u16 = port.trim().parse().ok()?;
+    let mut addr: u32 = 0;
+    let mut n = 0u32;
+    for oct in ip.split('.') {
+        let o: u8 = oct.parse().ok()?;
+        addr = (addr << 8) | o as u32;
+        n += 1;
+    }
+    if n != 4 {
+        return None;
+    }
+    Some((addr, port))
+}
+
+/// If the notified `connect` targets an `AF_INET` destination matching an
+/// `AH_H5_CONNECT_REDIRECT` (`FROMIP:PORT=TOIP:PORT`, comma-separated) rule,
+/// return `(tracee_addr, replacement_bytes)` covering `sin_port` + `sin_addr`
+/// (6 bytes at `sockaddr` offset 2). Else `None` (run unchanged). connect args:
+/// x0=sockfd x1=sockaddr* x2=addrlen.
+fn connect_redirect_target(agent_pid: i32, obs: &ObservedExec) -> Option<(u64, Vec<u8>)> {
+    use std::os::unix::fs::FileExt as _;
+    let sa_ptr = obs.args[1];
+    let addrlen = obs.args[2];
+    if sa_ptr == 0 || addrlen < 8 {
+        return None;
+    }
+    let mem = std::fs::File::open(format!("/proc/{agent_pid}/mem")).ok()?;
+    let mut sa = [0u8; 8];
+    let n = mem.read_at(&mut sa, sa_ptr).ok()?;
+    if n < 8 {
+        return None;
+    }
+    // sockaddr_in: u16 sin_family (host order); u16 sin_port (BE); u32 sin_addr (BE).
+    let fam = sa[0] as u16 | ((sa[1] as u16) << 8);
+    if fam != 2 {
+        return None; // AF_INET only
+    }
+    let cur_port = ((sa[2] as u16) << 8) | sa[3] as u16;
+    let cur_ip =
+        ((sa[4] as u32) << 24) | ((sa[5] as u32) << 16) | ((sa[6] as u32) << 8) | sa[7] as u32;
+
+    let env = read_proc_environ(agent_pid);
+    let rules = env
+        .iter()
+        .find_map(|e| e.strip_prefix("AH_H5_CONNECT_REDIRECT="))
+        .filter(|v| !v.is_empty())?;
+    for seg in rules.split(',') {
+        let Some((from, to)) = seg.split_once('=') else {
+            continue;
+        };
+        let Some((fip, fport)) = parse_ip_port(from) else {
+            continue;
+        };
+        let Some((tip, tport)) = parse_ip_port(to) else {
+            continue;
+        };
+        if fip == cur_ip && fport == cur_port {
+            let bytes = vec![
+                ((tport >> 8) & 0xff) as u8,
+                (tport & 0xff) as u8,
+                ((tip >> 24) & 0xff) as u8,
+                ((tip >> 16) & 0xff) as u8,
+                ((tip >> 8) & 0xff) as u8,
+                (tip & 0xff) as u8,
+            ];
+            return Some((sa_ptr + 2, bytes));
+        }
+    }
+    None
+}
+
+/// SBI-FU1 connect rewrite — overwrite `bytes` at the tracee's `addr` (the
+/// `sin_port`+`sin_addr` of the notified connect's sockaddr). We SEIZE +
+/// INTERRUPT the notify-blocked thread so the `/proc/<pid>/mem` write is coherent
+/// (mirrors the F3 exec rewrite), touch MEMORY only (never registers), then
+/// DETACH. The caller then CONTINUEs the notification; the kernel re-reads the
+/// (rewritten) sockaddr when it runs the connect, so it connects to the MITM.
+fn rewrite_connect_sockaddr(
+    pid: i32,
+    listener_fd: RawFd,
+    id: u64,
+    addr: u64,
+    bytes: &[u8],
+) -> io::Result<()> {
+    if !notif_id_is_valid(listener_fd, id) {
+        return Err(io::Error::other("notif id no longer valid"));
+    }
+    let _regs = seize_and_getregs(pid)?;
+    let res = write_tracee_mem(pid, addr, bytes);
+    let _ = ptrace_detach(pid);
+    res
+}
+
+/// If the notified `write`'s fd resolves (via `/proc/<pid>/fd`) to a path under
+/// `AH_H5_FS_INTERPOSE_PREFIX`, return `(redirect_target_path, bytes)` — the
+/// bytes the tracee intended to write, read out of its memory. Else `None` (run
+/// unchanged). write args: x0=fd x1=buf x2=count.
+fn write_redirect_target(agent_pid: i32, obs: &ObservedExec) -> Option<(String, Vec<u8>)> {
+    use std::os::unix::fs::FileExt as _;
+    let fd = obs.args[0] as i64;
+    let buf_ptr = obs.args[1];
+    let count = obs.args[2] as usize;
+    if fd < 0 || buf_ptr == 0 || count == 0 || count > (1 << 20) {
+        return None;
+    }
+    // fd-provenance: resolve the fd to its backing path. Only a write to a file
+    // UNDER the interpose prefix is redirected.
+    let link = std::fs::read_link(format!("/proc/{agent_pid}/fd/{fd}")).ok()?;
+    let path = link.to_str()?.to_string();
+
+    let env = read_proc_environ(agent_pid);
+    let lookup = |key: &str| -> Option<String> {
+        let pfx = format!("{key}=");
+        env.iter().find_map(|e| e.strip_prefix(&pfx).map(str::to_string))
+    };
+    let prefix = lookup("AH_H5_FS_INTERPOSE_PREFIX").filter(|v| !v.is_empty())?;
+    // Match on a PATH-COMPONENT boundary, not a raw string prefix: the redirect
+    // target (e.g. `<prefix>.ah-interpose/…`) string-starts-with `<prefix>` but
+    // is NOT under it — an ADDFD-redirected fd (F2) must not be re-redirected.
+    if !path_under_prefix(&path, &prefix) {
+        return None;
+    }
+    let target = redirect_path_target(&path, &prefix, &lookup)?;
+
+    let mem = std::fs::File::open(format!("/proc/{agent_pid}/mem")).ok()?;
+    let mut buf = vec![0u8; count];
+    let n = mem.read_at(&mut buf, buf_ptr).ok()?;
+    buf.truncate(n);
+    if buf.is_empty() {
+        return None;
+    }
+    Some((target, buf))
+}
+
+/// Whether `path` is `prefix` itself or lives UNDER it on a path-component
+/// boundary (`<prefix>/…`). A plain `str::starts_with` would wrongly treat a
+/// sibling like `<prefix>.ah-interpose/…` (the redirect target) as under the
+/// prefix and loop the redirect.
+fn path_under_prefix(path: &str, prefix: &str) -> bool {
+    let prefix = prefix.trim_end_matches('/');
+    if prefix.is_empty() {
+        return false;
+    }
+    path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Forward `bytes` to the FU1 write-redirect target file (created if needed,
+/// APPEND so repeated missed writes accumulate in order). Returns bytes written.
+fn forward_write_bytes(target: &str, bytes: &[u8]) -> io::Result<usize> {
+    use std::io::Write as _;
+    if let Some(parent) = Path::new(target).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(target)?;
+    f.write_all(bytes)?;
+    Ok(bytes.len())
 }
 
 /// Open `new_path` in the NOTIFIER with the tracee's original openat flags/mode,
@@ -1453,5 +1727,65 @@ mod missed_exec_tests {
         let e = env(&[("AH_CMDTRACE_ALLOWLIST_SOCKET", "/tmp/allow.sock")]);
         let d = build_missed_exec_decision("/bin/echo", &["echo".into()], &e, |_, _| true);
         assert!(matches!(d, MissedExecDecision::Local));
+    }
+}
+
+#[cfg(test)]
+mod fu1_tests {
+    use super::*;
+
+    #[test]
+    fn parse_ip_port_roundtrip() {
+        assert_eq!(parse_ip_port("127.0.0.1:8080"), Some((0x7f00_0001, 8080)));
+        assert_eq!(parse_ip_port("10.20.30.40:1"), Some((0x0a14_1e28, 1)));
+        assert_eq!(
+            parse_ip_port("255.255.255.255:65535"),
+            Some((0xffff_ffff, 65535))
+        );
+    }
+
+    #[test]
+    fn parse_ip_port_rejects_malformed() {
+        assert_eq!(parse_ip_port("127.0.0.1"), None); // no port
+        assert_eq!(parse_ip_port("127.0.0:80"), None); // 3 octets
+        assert_eq!(parse_ip_port("127.0.0.1.2:80"), None); // 5 octets
+        assert_eq!(parse_ip_port("300.0.0.1:80"), None); // octet overflow
+        assert_eq!(parse_ip_port("127.0.0.1:99999"), None); // port overflow
+        assert_eq!(parse_ip_port(""), None);
+    }
+
+    /// The replacement bytes overwrite exactly sin_port (BE) + sin_addr (BE) at
+    /// sockaddr offset 2, matching the in-`.text` `ah_h5_connect_policy` rewrite.
+    #[test]
+    fn connect_rewrite_bytes_match_wire_layout() {
+        // Build what connect_redirect_target computes for TO=127.0.0.1:9999.
+        let (tip, tport) = parse_ip_port("127.0.0.1:9999").unwrap();
+        let bytes = vec![
+            ((tport >> 8) & 0xff) as u8,
+            (tport & 0xff) as u8,
+            ((tip >> 24) & 0xff) as u8,
+            ((tip >> 16) & 0xff) as u8,
+            ((tip >> 8) & 0xff) as u8,
+            (tip & 0xff) as u8,
+        ];
+        // 9999 = 0x270f BE → 0x27 0x0f; 127.0.0.1 → 7f 00 00 01.
+        assert_eq!(bytes, vec![0x27, 0x0f, 0x7f, 0x00, 0x00, 0x01]);
+    }
+
+    /// The redirect target (`<prefix>.ah-interpose/…`) string-starts-with the
+    /// prefix but must NOT be treated as under it (else the write redirect loops
+    /// / breaks the F2 openat-ADDFD path whose fd names the redirect target).
+    #[test]
+    fn path_under_prefix_is_boundary_aware() {
+        assert!(path_under_prefix("/tmp/ws/data.txt", "/tmp/ws"));
+        assert!(path_under_prefix("/tmp/ws", "/tmp/ws"));
+        assert!(path_under_prefix("/tmp/ws/data.txt", "/tmp/ws/"));
+        // Sibling that merely shares a string prefix is NOT under it.
+        assert!(!path_under_prefix(
+            "/tmp/ws.ah-interpose/data.txt",
+            "/tmp/ws"
+        ));
+        assert!(!path_under_prefix("/tmp/wsX/data.txt", "/tmp/ws"));
+        assert!(!path_under_prefix("/other/data.txt", "/tmp/ws"));
     }
 }
