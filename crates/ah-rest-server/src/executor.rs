@@ -4995,6 +4995,87 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
     }
 }
 
+/// FM3: extract agent-*thought* text from a forwarded contract [`SessionEvent`]
+/// for executor-side link resolution.
+///
+/// Only [`SessionEvent::Thought`] carries agent reasoning text that the WebUI
+/// renders on a *linkable* `thought` card (see
+/// `webui/shared/src/hooks/useActivityTimeline.ts` — `ACTIVITY_TEXT_CARD_TYPES`
+/// is `{thought, ran}`). Assistant *message* text arrives as
+/// [`SessionEvent::Log`] (the "assistant: …" taxonomy wrinkle), which the WebUI
+/// renders on a non-linkable `orchestration` card; resolving it here would emit
+/// spans that mis-attach to the *previous* thought/ran card, so we deliberately
+/// do not. The thought text is delivered verbatim to the client as the thought
+/// card's text, so char offsets from [`LinkResolver::resolve_activity_text`]
+/// correlate exactly with what the WebUI renders.
+fn session_event_thought_text(event: &SessionEvent) -> Option<String> {
+    match event {
+        SessionEvent::Thought(ev) => Some(String::from_utf8_lossy(&ev.thought).into_owned()),
+        _ => None,
+    }
+}
+
+/// FM3: run the executor-side link resolver over a forwarded thought event and,
+/// if any path token resolves, build the [`SessionEvent::LinkSpans`] source-map
+/// event to emit immediately AFTER the thought event.
+///
+/// This reuses the SAME `LinkResolver`/`WorkspaceIndex` machinery that
+/// linkifies command output in `start_command_trace_bridge` — no second path
+/// detector — and produces a `SPAN_ACTIVITY` batch whose char offsets correlate
+/// to the thought text the WebUI renders. Returns `None` when the event is not
+/// a thought or no token resolves (zero-target spans are never emitted).
+fn thought_link_spans_event(
+    resolver: &ah_recorder::link_resolver::LinkResolver,
+    event: &SessionEvent,
+) -> Option<SessionEvent> {
+    let text = session_event_thought_text(event)?;
+    let spans = resolver.resolve_activity_text(&text);
+    if spans.is_empty() {
+        return None;
+    }
+    Some(SessionEvent::LinkSpans(
+        ah_rest_api_contract::SessionLinkSpansEvent {
+            source: ah_rest_api_contract::SPAN_ACTIVITY,
+            spans,
+            timestamp: chrono::Utc::now().timestamp_millis() as u64,
+        },
+    ))
+}
+
+/// FM3: build the executor-side eager file-link resolver for a session's
+/// workspace, mirroring `start_command_trace_bridge`'s M4 resolver.
+///
+/// Executor-side-only constraint: the resolver is built ONLY when the session's
+/// workspace `mount_path` is a real directory on this host. A broker (which does
+/// not own the workspace) sees no local dir and builds no resolver, so it never
+/// resolves and never emits spans — resolution happens exclusively on the
+/// executor that owns the workspace, exactly like command-output linkification.
+async fn build_session_link_resolver(
+    session_store: &Arc<dyn SessionStore>,
+    session_id: &str,
+) -> Option<ah_recorder::link_resolver::LinkResolver> {
+    let session = session_store.get_session(session_id).await.ok().flatten()?;
+    let workspace_root = PathBuf::from(&session.session.workspace.mount_path);
+    if !workspace_root.is_dir() {
+        return None;
+    }
+    match ah_recorder::link_resolver::WorkspaceIndex::build(&workspace_root) {
+        Ok(index) => Some(ah_recorder::link_resolver::LinkResolver::new(
+            index,
+            None,
+            std::collections::HashSet::new(),
+        )),
+        Err(e) => {
+            warn!(
+                session_id = %session_id,
+                error = %e,
+                "FM3: failed to build workspace index for thought link resolver"
+            );
+            None
+        }
+    }
+}
+
 /// Handle a single recorder connection for the task manager socket.
 // (consumer side — see M7's RecordingAggregator for the symmetric
 // implementation in `crates/ah-daemon/src/recorder.rs`.) This function is
@@ -5029,6 +5110,28 @@ async fn handle_recorder_connection(
         ),
         Err(_) => String::from_utf8(open_buf)?,
     };
+
+    // FM3: build the executor-side link resolver for this session's workspace
+    // once per recorder connection, so agent-thought text can be linkified on
+    // the SAME forwarding path M6 uses for command output. `None` on a broker
+    // (no local workspace dir) — resolution stays executor-side.
+    let link_resolver = build_session_link_resolver(&session_store, &session_id).await;
+
+    // FM4: a per-connection terminal link scanner (the M8 deferral). It reuses
+    // the SAME `LinkResolver`/`WorkspaceIndex` machinery FM3 uses for thought
+    // text — no second path detector — but scans the live PTY byte stream a
+    // WebUI-viewed session relays. At each line boundary (`\n`) or overwrite
+    // (`\r`) it emits a `source=terminal` `SessionEvent::LinkSpans` (with
+    // `anchor_byte` + line index + column range) over the SAME `/events` stream
+    // the WebUI already consumes — no new PTY frame kind, no sidecar. Present
+    // only when the workspace resolver was built above, so a broker (no local
+    // workspace dir) never scans: resolution stays executor-side, exactly like
+    // command-output and thought-text linkification. This mirrors the recorder's
+    // `RecordingSession::scan_link_spans` (`crates/ah-recorder/src/pty.rs`) which
+    // does the same at the AHR-write seam for `ah agent record`.
+    let mut terminal_link_scanner = link_resolver
+        .as_ref()
+        .map(|r| ah_recorder::link_resolver::TerminalLinkScanner::new(r.clone()));
 
     // M8c: this recorder connection is one session-runner generation. Open at
     // `max_producer_epoch + 1` so a recreated runner never reuses a prior
@@ -5145,7 +5248,18 @@ async fn handle_recorder_connection(
                         next_seq -= 1;
                     }
                 }
+                // FM3: resolve agent-thought text BEFORE the event is moved into
+                // the store so we can emit its link-span source map immediately
+                // AFTER the thought event — the WebUI attaches an activity
+                // `link_spans` batch to the most-recent thought/ran card, so the
+                // ordering (thought, then its spans) is what correlates the spans
+                // to the correct card.
+                let link_event =
+                    link_resolver.as_ref().and_then(|r| thought_link_spans_event(r, &event));
                 let _ = session_store.add_session_event(&session_id, event).await;
+                if let Some(link_event) = link_event {
+                    let _ = session_store.add_session_event(&session_id, link_event).await;
+                }
             }
             Ok(TaskManagerMessage::InjectInput(_)) => {
                 debug!(
@@ -5154,6 +5268,23 @@ async fn handle_recorder_connection(
                 );
             }
             Ok(TaskManagerMessage::PtyData(bytes)) => {
+                // FM4: scan the relayed terminal bytes for path tokens and emit
+                // any resolved `source=terminal` link spans over the existing
+                // `/events` stream BEFORE fanning the bytes out to terminal
+                // followers, so the WebUI xterm.js overlay can map them onto the
+                // grid by `anchor_byte`. Executor-side only (scanner is `None` on
+                // a broker); the raw PTY fan-out is unchanged.
+                if let Some(scanner) = terminal_link_scanner.as_mut() {
+                    for line in scanner.push(&bytes) {
+                        let ts = chrono::Utc::now().timestamp_millis() as u64;
+                        let ev = SessionEvent::link_spans(
+                            ah_rest_api_contract::SPAN_TERMINAL,
+                            line.spans,
+                            ts,
+                        );
+                        let _ = session_store.add_session_event(&session_id, ev).await;
+                    }
+                }
                 hub.record(&session_id, TaskManagerMessage::PtyData(bytes)).await;
             }
             Ok(TaskManagerMessage::PtyResize(resize)) => {
@@ -5230,7 +5361,14 @@ async fn handle_recorder_connection(
                         )
                         .await;
                     }
+                    // FM3: same thought-text linkification as the plain
+                    // SessionEvent arm (see above), for sequence-numbered frames.
+                    let link_event =
+                        link_resolver.as_ref().and_then(|r| thought_link_spans_event(r, &event));
                     let _ = session_store.add_session_event(&session_id, event).await;
+                    if let Some(link_event) = link_event {
+                        let _ = session_store.add_session_event(&session_id, link_event).await;
+                    }
                 } else {
                     debug!(session = %session_id, "Received SessionEventSeq with undecodable inner event");
                 }
@@ -5259,6 +5397,17 @@ async fn handle_recorder_connection(
                     );
                 }
             }
+        }
+    }
+
+    // FM4: flush the scanner's final unterminated line so a path on the last
+    // line (no trailing `\n`) still emits its `source=terminal` spans — persisted
+    // for events catch-up / AHR replay just like the per-line emissions above.
+    if let Some(scanner) = terminal_link_scanner.as_mut() {
+        if let Some(line) = scanner.flush() {
+            let ts = chrono::Utc::now().timestamp_millis() as u64;
+            let ev = SessionEvent::link_spans(ah_rest_api_contract::SPAN_TERMINAL, line.spans, ts);
+            let _ = session_store.add_session_event(&session_id, ev).await;
         }
     }
 
@@ -7252,6 +7401,371 @@ mod tests {
             ),
             "log event from recorder should be stored and broadcast"
         );
+        Ok(())
+    }
+
+    /// FM3: a production `ah serve` activity session emits
+    /// `SessionEvent::LinkSpans` for a file path cited in agent *thought* text.
+    ///
+    /// This drives the REAL executor emission seam (`handle_recorder_connection`
+    /// — the same forwarder that persists every forwarded `SessionEvent` and
+    /// that M6 already uses for command output) with a real on-disk workspace and
+    /// a real `SessionEvent::Thought` frame. Nothing is hand-injected: the
+    /// resolver is built from the session's workspace, and the asserted
+    /// `LinkSpans` event is the one the executor itself emits right after the
+    /// thought event. We assert the span's target resolves to the workspace file
+    /// and its char offsets correlate to the path substring within the actual
+    /// thought text delivered to the client (the thought card's rendered text).
+    #[tokio::test]
+    async fn test_ah_serve_emits_link_spans_for_agent_thought_text() -> anyhow::Result<()> {
+        // A real workspace on disk with a real file the thought will cite.
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        std::fs::create_dir_all(workspace.path().join("src"))?;
+        std::fs::write(workspace.path().join("src/lib.rs"), b"pub fn demo() {}\n")?;
+
+        let store = Arc::new(InMemorySessionStore::new());
+        let request = CreateTaskRequest {
+            tenant_id: None,
+            project_id: None,
+            prompt: "verify thought linkification".into(),
+            repo: RepoConfig {
+                mode: RepoMode::None,
+                url: None,
+                branch: None,
+                commit: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Local,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: None,
+            // The executor builds the link resolver from this workspace path,
+            // exactly like the production command-output resolver.
+            workspace_path: Some(workspace.path().to_string_lossy().into_owned()),
+            working_copy_mode: None,
+            sandbox: None,
+            secret_shielding: None,
+            sudo: None,
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".into(),
+                },
+                model: "sonnet".into(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }],
+            llm_provider: None,
+            statistics: None,
+            delivery: None,
+            output: ah_rest_api_contract::OutputConfig::default(),
+            task_executor: None,
+            extras: None,
+            manager: None,
+            labels: HashMap::new(),
+            webhooks: vec![],
+            fleet: None,
+            from_snapshot: None,
+            context_files: None,
+            task_context_files: None,
+            with_desktop: None,
+            allow_desktop_sharing: false,
+            parent_session_id: None,
+        };
+        let session_id = store.create_session(&request).await?.pop().unwrap();
+
+        let recorder_senders: Arc<
+            Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>,
+        > = Arc::new(Mutex::new(HashMap::new()));
+        let hub = Arc::new(crate::task_socket::TaskSocketHub::new());
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let mut client = client;
+        let store_clone = Arc::clone(&store) as Arc<dyn SessionStore>;
+        let handle = tokio::spawn(handle_recorder_connection(
+            Box::new(server),
+            Arc::clone(&recorder_senders),
+            hub,
+            store_clone,
+            None,
+            None,
+        ));
+
+        // Register the session (legacy leading length-prefixed id handshake).
+        let id_bytes = session_id.as_bytes();
+        client.write_all(&(id_bytes.len() as u32).to_le_bytes()).await?;
+        client.write_all(id_bytes).await?;
+
+        // A real agent thought that cites the workspace file (plus a URL and a
+        // flag the resolver must NOT linkify).
+        let thought_text =
+            "Looking at src/lib.rs — see https://example.com and pass --verbose next.";
+        let thought = SessionEvent::thought(
+            thought_text.to_string(),
+            None,
+            chrono::Utc::now().timestamp_millis() as u64,
+        );
+        let envelope = TaskManagerMessage::SessionEvent(thought.clone()).to_length_prefixed_bytes();
+        client.write_all(&envelope).await?;
+        client.shutdown().await?;
+        drop(client);
+
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("recorder handler should exit");
+
+        let events = store.get_session_events(&session_id).await?;
+
+        // The thought event itself is persisted...
+        let thought_idx = events
+            .iter()
+            .position(
+                |e| matches!(e, SessionEvent::Thought(ev) if ev.thought == thought_text.as_bytes()),
+            )
+            .expect("thought event should be stored");
+
+        // ...and the executor emitted a LinkSpans event right AFTER it (so the
+        // WebUI attaches the spans to the thought card it just created).
+        let link_idx = events
+            .iter()
+            .position(|e| matches!(e, SessionEvent::LinkSpans(_)))
+            .expect("executor should emit a LinkSpans event for the thought text");
+        assert!(
+            link_idx == thought_idx + 1,
+            "LinkSpans must immediately follow the thought event (thought at {thought_idx}, link at {link_idx})"
+        );
+
+        let SessionEvent::LinkSpans(link) = &events[link_idx] else {
+            unreachable!("indexed a LinkSpans event above");
+        };
+        assert_eq!(
+            link.source,
+            ah_rest_api_contract::SPAN_ACTIVITY,
+            "thought linkification is an activity-text source map"
+        );
+        assert_eq!(
+            link.spans.len(),
+            1,
+            "exactly one path resolves: {:?}",
+            link.spans
+        );
+        let span = &link.spans[0];
+
+        // The span's char offsets correlate to the "src/lib.rs" substring within
+        // the actual thought text delivered to the client.
+        let expected_start = thought_text.find("src/lib.rs").unwrap() as u32;
+        let expected_end = expected_start + "src/lib.rs".len() as u32;
+        assert_eq!(
+            span.start, expected_start,
+            "span start correlates to path substring"
+        );
+        assert_eq!(
+            span.end, expected_end,
+            "span end correlates to path substring"
+        );
+        assert_eq!(
+            &thought_text[span.start as usize..span.end as usize],
+            "src/lib.rs",
+            "the span covers exactly the cited path"
+        );
+
+        // The span resolves to the real workspace file.
+        assert_eq!(
+            span.targets.len(),
+            1,
+            "unique resolution: {:?}",
+            span.targets
+        );
+        assert_eq!(span.targets[0].path_str(), "src/lib.rs");
+        assert!(
+            span.targets[0].exists,
+            "resolved target exists in the workspace"
+        );
+
+        Ok(())
+    }
+
+    /// FM4: a WebUI-viewed session's terminal produces `anchor_byte`-mapped
+    /// `source=terminal` link spans over the `/events` stream (the M8 deferral).
+    ///
+    /// This drives the REAL executor emission seam (`handle_recorder_connection`)
+    /// with a real on-disk workspace and REAL `TaskManagerMessage::PtyData`
+    /// frames — the same frames a WebUI-viewed session relays to the xterm.js
+    /// panel. Nothing is hand-injected: the executor builds the terminal link
+    /// scanner (the SAME `TerminalLinkScanner` the recorder's AHR-write path uses)
+    /// from the session workspace and emits the asserted `SessionEvent::LinkSpans`
+    /// itself. We assert `source=terminal`, that the `anchor_byte` + line index +
+    /// column range map to the right grid location (the path's cell on the second
+    /// terminal line), and that the target resolves to the workspace file.
+    #[tokio::test]
+    async fn test_terminal_link_spans_emitted_for_webui_session() -> anyhow::Result<()> {
+        // A real workspace on disk with a real file the terminal output cites.
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        std::fs::create_dir_all(workspace.path().join("src"))?;
+        std::fs::write(workspace.path().join("src/lib.rs"), b"pub fn demo() {}\n")?;
+
+        let store = Arc::new(InMemorySessionStore::new());
+        let request = CreateTaskRequest {
+            tenant_id: None,
+            project_id: None,
+            prompt: "verify terminal linkification".into(),
+            repo: RepoConfig {
+                mode: RepoMode::None,
+                url: None,
+                branch: None,
+                commit: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Local,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: None,
+            // The executor builds the terminal link scanner from this workspace
+            // path, exactly like the production command-output / thought resolver.
+            workspace_path: Some(workspace.path().to_string_lossy().into_owned()),
+            working_copy_mode: None,
+            sandbox: None,
+            secret_shielding: None,
+            sudo: None,
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".into(),
+                },
+                model: "sonnet".into(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }],
+            llm_provider: None,
+            statistics: None,
+            delivery: None,
+            output: ah_rest_api_contract::OutputConfig::default(),
+            task_executor: None,
+            extras: None,
+            manager: None,
+            labels: HashMap::new(),
+            webhooks: vec![],
+            fleet: None,
+            from_snapshot: None,
+            context_files: None,
+            task_context_files: None,
+            with_desktop: None,
+            allow_desktop_sharing: false,
+            parent_session_id: None,
+        };
+        let session_id = store.create_session(&request).await?.pop().unwrap();
+
+        let recorder_senders: Arc<
+            Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>,
+        > = Arc::new(Mutex::new(HashMap::new()));
+        let hub = Arc::new(crate::task_socket::TaskSocketHub::new());
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let mut client = client;
+        let store_clone = Arc::clone(&store) as Arc<dyn SessionStore>;
+        let handle = tokio::spawn(handle_recorder_connection(
+            Box::new(server),
+            Arc::clone(&recorder_senders),
+            hub,
+            store_clone,
+            None,
+            None,
+        ));
+
+        // Register the session (legacy leading length-prefixed id handshake).
+        let id_bytes = session_id.as_bytes();
+        client.write_all(&(id_bytes.len() as u32).to_le_bytes()).await?;
+        client.write_all(id_bytes).await?;
+
+        // Two terminal lines relayed as raw PTY bytes: the path is on the SECOND
+        // line, so both the line index (1) and the `anchor_byte` (past the first
+        // line) are non-trivial — proving the anchor maps to the right grid cell,
+        // not just the first line at byte 0.
+        let first_line = "Building project...\n";
+        let second_line = "Compiling src/lib.rs now\n";
+        for chunk in [first_line, second_line] {
+            let envelope =
+                TaskManagerMessage::PtyData(chunk.as_bytes().to_vec()).to_length_prefixed_bytes();
+            client.write_all(&envelope).await?;
+        }
+        client.shutdown().await?;
+        drop(client);
+
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("recorder handler should exit");
+
+        let events = store.get_session_events(&session_id).await?;
+
+        // The executor emitted exactly one terminal LinkSpans event (only the
+        // second line carries a resolvable path).
+        let link_events: Vec<&ah_rest_api_contract::SessionLinkSpansEvent> = events
+            .iter()
+            .filter_map(|e| match e {
+                SessionEvent::LinkSpans(ev) => Some(ev),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            link_events.len(),
+            1,
+            "exactly one terminal link-span event should be emitted: {link_events:?}"
+        );
+        let link = link_events[0];
+        assert_eq!(
+            link.source,
+            ah_rest_api_contract::SPAN_TERMINAL,
+            "terminal-buffer linkification is a terminal source map"
+        );
+        assert_eq!(link.spans.len(), 1, "one path resolves: {:?}", link.spans);
+        let span = &link.spans[0];
+
+        assert_eq!(
+            span.kind,
+            ah_rest_api_contract::SPAN_TERMINAL,
+            "span carries the terminal kind"
+        );
+
+        // The span is anchored to the SECOND terminal line (index 1) at its PTY
+        // byte offset (the length of the first line, including its newline).
+        assert_eq!(span.line, 1, "path is on the second terminal line");
+        assert_eq!(
+            span.anchor_byte,
+            first_line.len() as u64,
+            "anchor_byte is the PTY byte offset of the second line's first byte"
+        );
+
+        // The column range maps to the `src/lib.rs` cells on that line.
+        let content = second_line.trim_end_matches('\n');
+        let expected_start = content.find("src/lib.rs").unwrap() as u32;
+        let expected_end = expected_start + "src/lib.rs".len() as u32;
+        assert_eq!(span.start, expected_start, "span start = path column");
+        assert_eq!(span.end, expected_end, "span end = path column end");
+        assert_eq!(
+            &content[span.start as usize..span.end as usize],
+            "src/lib.rs",
+            "the column range covers exactly the cited path on the grid line"
+        );
+
+        // The span resolves to the real workspace file.
+        assert_eq!(
+            span.targets.len(),
+            1,
+            "unique resolution: {:?}",
+            span.targets
+        );
+        assert_eq!(span.targets[0].path_str(), "src/lib.rs");
+        assert!(
+            span.targets[0].exists,
+            "resolved target exists in the workspace"
+        );
+
         Ok(())
     }
 

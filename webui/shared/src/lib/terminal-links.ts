@@ -1,0 +1,143 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+/**
+ * xterm.js terminal-buffer click-to-open overlay (Session-Viewer-UI-Extensions
+ * FM4 — the M8 deferral).
+ *
+ * The server (`ah serve` executor) scans the live PTY byte stream a
+ * WebUI-viewed session relays and emits `source=terminal` link spans over the
+ * existing `/events` stream, each stamped with the PTY byte offset of its line's
+ * first byte (`anchor_byte`) plus the absolute vt100 line index and column
+ * range (see `crates/ah-recorder/src/link_resolver.rs`'s `TerminalLinkScanner`
+ * and `crates/ah-rest-server/src/executor.rs`'s `handle_recorder_connection`).
+ *
+ * This module positions those server-provided spans onto the xterm grid. It
+ * performs NO path detection of its own — it only maps spans the executor
+ * already resolved (the no-client-side-detection rule of
+ * `specs/Public/Click-To-Open-File.md`). Two pieces:
+ *
+ * 1. {@link TerminalAnchorTracker} — mirrors the same PTY byte stream xterm
+ *    renders and records, for each line start, which xterm absolute buffer line
+ *    it landed on, so a span's `anchor_byte` maps to a live grid line even when
+ *    xterm wraps or scrolls (which the server's simple line index does not
+ *    track).
+ * 2. {@link terminalGridLinksForBufferLine} — given the spans and a buffer line,
+ *    returns the clickable column ranges to register with xterm's link provider.
+ */
+
+import { SPAN_TERMINAL, type LinkSpan, type LinkTarget } from './hit-test.js';
+
+/** A clickable terminal link resolved onto one xterm buffer line. */
+export interface TerminalGridLink {
+  /** 1-based inclusive start column (xterm's `IBufferRange` convention). */
+  startCol: number;
+  /** 1-based inclusive end column. */
+  endCol: number;
+  /** The span's resolved targets (already ranked by the executor). */
+  targets: LinkTarget[];
+  /** Display label — the top-ranked target's path. */
+  text: string;
+}
+
+/**
+ * Records the correspondence between PTY byte offsets (the `anchor_byte` the
+ * executor stamps on each terminal link span) and xterm absolute buffer lines.
+ *
+ * It is fed the exact same PTY byte stream xterm renders. At every `\n` it asks
+ * the terminal where the cursor now sits (its 0-based absolute buffer line) and
+ * records that as the buffer line of the *next* line's first byte — the byte the
+ * server will report as a subsequent span's `anchor_byte`. Because it observes
+ * the real terminal (via {@link WriteSegment}'s post-write callback), it stays
+ * correct across auto-wrap and scrollback, unlike the server's naive
+ * newline-count line index.
+ */
+export type CurrentBufferLine = () => number;
+
+/**
+ * Writes one PTY segment to the terminal, invoking `done` once the terminal has
+ * parsed it (so the cursor position reflects the write). In production this is
+ * `term.write(seg, done)`.
+ */
+export type WriteSegment = (segment: Uint8Array, done: () => void) => void;
+
+const NEWLINE = 0x0a;
+
+export class TerminalAnchorTracker {
+  private writtenBytes = 0;
+  private readonly byteToLine = new Map<number, number>();
+
+  constructor(private readonly currentBufferLine: CurrentBufferLine) {
+    // The first terminal line begins at PTY byte 0 on the cursor's current
+    // buffer line (0 for a fresh terminal).
+    this.byteToLine.set(0, this.currentBufferLine());
+  }
+
+  /**
+   * Feed a PTY chunk, writing it to the terminal split at line boundaries so the
+   * post-`\n` cursor line can be sampled for each new line start.
+   */
+  feed(bytes: Uint8Array, write: WriteSegment): void {
+    let segStart = 0;
+    for (let i = 0; i < bytes.length; i += 1) {
+      if (bytes[i] !== NEWLINE) continue;
+      const segment = bytes.subarray(segStart, i + 1);
+      const nextLineByte = this.writtenBytes + segment.length;
+      write(segment, () => {
+        // After the '\n' the cursor sits at the start of the next buffer line.
+        this.byteToLine.set(nextLineByte, this.currentBufferLine());
+      });
+      this.writtenBytes += segment.length;
+      segStart = i + 1;
+    }
+    if (segStart < bytes.length) {
+      const segment = bytes.subarray(segStart);
+      write(segment, () => {});
+      this.writtenBytes += segment.length;
+    }
+  }
+
+  /** The 0-based absolute buffer line a span's `anchor_byte` maps to, if known. */
+  lineFor(anchorByte: number): number | undefined {
+    return this.byteToLine.get(anchorByte);
+  }
+
+  /** Total PTY bytes fed so far (the running global byte offset). */
+  get bytesWritten(): number {
+    return this.writtenBytes;
+  }
+}
+
+/**
+ * Return the clickable grid links on `absoluteLine` (0-based xterm buffer line).
+ *
+ * Each terminal span is positioned by its `anchor_byte` via `lineForAnchor`
+ * (the {@link TerminalAnchorTracker}); when the tracker has no entry for the
+ * anchor (e.g. a line not yet written) the span's own absolute `line` index is
+ * used as a fallback. Zero-target spans never produce a link. No path detection
+ * happens here — the spans are already resolved by the executor.
+ */
+export function terminalGridLinksForBufferLine(
+  spans: LinkSpan[],
+  absoluteLine: number,
+  lineForAnchor: (anchorByte: number) => number | undefined,
+): TerminalGridLink[] {
+  const links: TerminalGridLink[] = [];
+  for (const span of spans) {
+    if (span.kind !== SPAN_TERMINAL) continue;
+    if (span.targets.length === 0) continue;
+    if (span.end <= span.start) continue;
+    const mapped = span.anchorByte !== undefined ? lineForAnchor(span.anchorByte) : undefined;
+    const line = mapped ?? span.line ?? -1;
+    if (line !== absoluteLine) continue;
+    links.push({
+      // Span columns are 0-based `[start, end)`; xterm ranges are 1-based and
+      // inclusive, so start+1 .. end.
+      startCol: span.start + 1,
+      endCol: span.end,
+      targets: span.targets,
+      text: span.targets[0]!.path,
+    });
+  }
+  return links;
+}

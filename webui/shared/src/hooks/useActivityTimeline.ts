@@ -279,8 +279,19 @@ function buildCommandDescription(event: ToolExecutionEvent): string {
   const toolName = event.tool_name;
   const args = event.tool_args;
 
-  // Special handling for common tools
-  if (toolName === 'bash' || toolName === 'shell') {
+  // Shell/bash-like tools: show the ACTUAL command line the tool ran (e.g.
+  // `echo "hello" > out.txt`) instead of the tool name. Agent frameworks vary
+  // in casing and naming (Claude Code's `Bash`, Codex's shell call, etc.), so
+  // the match is case-insensitive and covers the same tool set as the TUI's
+  // `is_bash_like_tool` — keeping the RAN card consistent across both surfaces.
+  const lowerToolName = toolName.toLowerCase();
+  if (
+    lowerToolName === 'bash' ||
+    lowerToolName === 'shell' ||
+    lowerToolName === 'execute' ||
+    lowerToolName === 'terminal' ||
+    lowerToolName === 'run_command'
+  ) {
     const cmd = args['command'] || args['cmd'] || '';
     return typeof cmd === 'string' ? cmd : JSON.stringify(cmd);
   }

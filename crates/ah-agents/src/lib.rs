@@ -295,6 +295,11 @@ pub use session_watchers::{
     SessionWatcherResult, content_hash, create_watcher_for_path, infer_agent_type_from_path,
 };
 
+// Re-export recorder-side native session-file ingestion helpers (FM1).
+pub use session_watchers::recorder_ingest::{
+    agent_has_recorder_session_watcher, native_session_watch_roots, spawn_recorder_session_watcher,
+};
+
 // Convenience constructors for each agent
 #[cfg(feature = "claude")]
 pub fn claude() -> claude::ClaudeAgent {
