@@ -1,6 +1,15 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// This is a Windows-only test-helper binary (see the `[[bin]]` block in
+// `crates/ah-cli/Cargo.toml`). Its stdout writes are the wire signal the
+// integration test asserts on (`OPENED=<path>`, `RESOLVED_<label>=<out>`,
+// `RESOLVED=<out>`). It runs inside a sandboxed child process with no
+// tracing subscriber initialised — same category as the DLL-injection
+// shim binaries. Opt out of the workspace-level ban on `println!` at the
+// file level rather than lifting it for all of ah-cli.
+#![allow(clippy::disallowed_methods)]
+
 //! `get_final_path_probe` — a tiny Win32 helper that exists ONLY to be
 //! launched from inside an `ah agent sandbox --fs-snapshots
 //! agentfs-interpose` test process so the integration tests in

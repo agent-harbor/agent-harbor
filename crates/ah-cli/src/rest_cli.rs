@@ -614,6 +614,12 @@ fn force_kill_local_daemon_process(pid: u32) {
             }
         }
     }
+    // The Windows equivalent would be TerminateProcess via OpenProcess; it is
+    // not yet wired here. Consume the parameter so this compiles on non-unix.
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
 }
 
 fn local_daemon_ensure_options(

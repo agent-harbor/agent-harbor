@@ -7213,6 +7213,9 @@ exit {}
             format!("http://127.0.0.1:{}/v1", self.port)
         }
 
+        // Only called by the `integration_test_codex_sandbox` test, which is
+        // gated to `any(target_os = "linux", target_os = "macos")`. Match the
+        // gate here so Windows clippy does not flag the method as dead.
         #[cfg(target_os = "linux")]
         fn sandbox_url(&self) -> String {
             // slirp4netns exposes the host at 10.0.2.2 from the sandbox's
@@ -7220,7 +7223,7 @@ exit {}
             format!("http://10.0.2.2:{}/v1", self.port)
         }
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         fn sandbox_url(&self) -> String {
             self.host_url()
         }

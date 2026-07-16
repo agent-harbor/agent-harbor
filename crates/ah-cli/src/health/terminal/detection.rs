@@ -6,6 +6,7 @@
 use crate::health::types::{ShellInfo, TerminalEnvironmentInfo};
 use ah_mux::{ScreenMultiplexer, TmuxMultiplexer};
 use std::env;
+#[cfg(unix)]
 use std::path::Path;
 
 #[cfg(target_os = "linux")]
@@ -37,7 +38,11 @@ pub fn detect_current_shell() -> Option<ShellInfo> {
     detect_shell_from_process_tree().or_else(detect_shell_from_env)
 }
 
-/// Known shell executable names (lowercase, without path)
+/// Known shell executable names (lowercase, without path).
+/// Only consumed by the unix `detect_shell_from_process_tree` implementations
+/// (Linux reads `/proc/{pid}/comm`; other-unix shells out to `ps`). The
+/// Windows implementation just returns `None`.
+#[cfg(unix)]
 const KNOWN_SHELLS: &[&str] = &[
     "bash",
     "zsh",
@@ -175,6 +180,7 @@ fn read_command_via_ps(pid: u32) -> Option<String> {
     }
 }
 
+#[cfg(unix)]
 fn is_known_shell(raw_name: &str) -> bool {
     let base_name = Path::new(raw_name)
         .file_name()

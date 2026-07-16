@@ -19,19 +19,32 @@
 //! - [`run_unified_server`] — runs the server to completion (returns
 //!   when the accept loop exits or a SIGTERM/SIGINT is received).
 
+// The runtime entry point (`run_unified_server`) is `#[cfg(unix)]`; the
+// `#[cfg(not(unix))]` variant just bails. Every helper import below is
+// consumed only from the unix implementation and its unix-only test harness,
+// so gate them to match.
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::io::ErrorKind;
 use std::net::IpAddr;
+#[cfg(unix)]
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use ah_rest_server::enrollment::svid::SvidIssuer;
 
+#[cfg(unix)]
 use anyhow::Context;
 use anyhow::{Result, bail};
+#[cfg(unix)]
 use chrono::Utc;
+#[cfg(unix)]
 use tracing::{debug, info, warn};
 
 #[cfg(unix)]
@@ -42,15 +55,18 @@ use super::serve::pin_daemon_runtime_root_if_configured;
 // `run_unified_server` below — gate the import to match so Windows builds.
 #[cfg(unix)]
 use super::serve::should_reconcile_stale_recordings_on_startup;
+#[cfg(unix)]
 use super::serve::{
     bind_rest_listener, handle_acp_connection, load_daemon_rendezvous_url,
     resolve_active_threshold, resolve_webui_shim_path,
 };
+#[cfg(unix)]
 use super::upgrade::signal_readiness_if_requested;
 #[cfg(unix)]
 use super::upgrade::{
     request_upgrade_drain, should_fail_upgrade_before_drain, validate_upgrade_before_drain,
 };
+#[cfg(unix)]
 use super::{
     DaemonPidFile, RestEndpoint, absolutize, is_pid_alive, read_pid_file_opt,
     write_pid_file_atomic, write_webui_pid_shim,
@@ -131,12 +147,19 @@ pub struct UnifiedServerConfig {
         Option<Arc<ah_rest_server::executor_routing::StaticExecutorRouter>>,
 }
 
+// The four helpers below (`nonempty_env`, `resolve_presence_tick_interval`,
+// `spawn_executor_presence_tick_loop`, `image_gc_reconciliation_counters`) are
+// only reached from the `#[cfg(unix)]` `run_unified_server` implementation and
+// the `#[cfg(all(test, unix))]` test-only harness below. Gate them so Windows
+// clippy does not flag them as dead code.
+#[cfg(unix)]
 fn nonempty_env(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .and_then(|value| (!value.trim().is_empty()).then_some(value))
 }
 
+#[cfg(unix)]
 fn resolve_presence_tick_interval() -> Duration {
     std::env::var("AH_PRESENCE_TICK_INTERVAL_MS")
         .ok()
@@ -146,6 +169,7 @@ fn resolve_presence_tick_interval() -> Duration {
         .max(Duration::from_millis(25))
 }
 
+#[cfg(unix)]
 fn spawn_executor_presence_tick_loop(
     presence: Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
     interval: Duration,
@@ -193,23 +217,12 @@ impl ShutdownSignals {
     }
 }
 
-#[cfg(not(unix))]
-struct ShutdownSignals;
+// The non-unix stub of `ShutdownSignals` used to exist to keep
+// `run_unified_server` compileable on Windows, but the entry point now bails
+// out on non-unix (see below) and never installs signal handlers — so the stub
+// would be dead code. Delete it rather than `#[allow(dead_code)]`-ing.
 
-#[cfg(not(unix))]
-impl ShutdownSignals {
-    fn install() -> Result<Self> {
-        Ok(Self)
-    }
-
-    async fn recv(&mut self) -> &'static str {
-        match tokio::signal::ctrl_c().await {
-            Ok(()) => "CTRL_C",
-            Err(_) => "CTRL_C_ERROR",
-        }
-    }
-}
-
+#[cfg(unix)]
 fn image_gc_reconciliation_counters(
     outcome: &crate::gc::ImageGcReconcileOutcome,
 ) -> ah_local_db::ImageGcReconciliationCounters {
@@ -2039,6 +2052,8 @@ fn remove_daemon_pid_file_if_owned(path: &PathBuf, owner_pid: u32, label: &str) 
     }
 }
 
+// Both helpers below are only reached from `run_unified_server` (unix-only).
+#[cfg(unix)]
 fn resolve_configured_webui_shim_path(
     override_path: Option<&std::path::Path>,
     pid_file_path: &std::path::Path,
@@ -2052,6 +2067,7 @@ fn resolve_configured_webui_shim_path(
         .unwrap_or_else(|| resolve_webui_shim_path(None))
 }
 
+#[cfg(unix)]
 fn remove_json_pid_file_if_owned(path: &PathBuf, owner_pid: u32, label: &str) {
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
@@ -2134,11 +2150,8 @@ fn resolve_operations_worker_orchestrators_blocking()
     orchestrators
 }
 
-#[cfg(not(unix))]
-async fn resolve_operations_worker_orchestrators()
--> std::collections::BTreeMap<String, Arc<dyn ah_cloud_vm::CloudOrchestrator>> {
-    std::collections::BTreeMap::new()
-}
+// No non-unix stub for `resolve_operations_worker_orchestrators`: the only
+// caller (`run_unified_server`) is itself `#[cfg(unix)]`.
 
 #[cfg(all(test, unix))]
 mod tests {

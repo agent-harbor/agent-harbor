@@ -19,6 +19,10 @@ pub struct ShellInfo {
 }
 
 impl ShellInfo {
+    /// Only called from the `#[cfg(unix)]` `detect_shell_from_process_tree`
+    /// implementations (Linux `/proc/{pid}/comm`, other-unix `ps`); the
+    /// Windows detector uses `ShellInfo::from_path` via env-var lookup.
+    #[cfg(unix)]
     pub fn new(
         name: impl Into<String>,
         path: Option<String>,

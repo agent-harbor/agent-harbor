@@ -69,6 +69,9 @@ const SECURITY_SUITE_REVIEWERS: &[&str] = &[
 ];
 
 const FILE_LIST_PROMPT_LIMIT: usize = 20_000;
+// Only referenced by the `#[cfg(unix)]` process-group termination path
+// (SIGTERM → grace → SIGKILL); Windows relies on JobObject teardown.
+#[cfg(unix)]
 const REVIEWER_PROCESS_TERM_GRACE_SECONDS: u64 = 5;
 const REVIEW_RECORDING_DAEMON_PUBLICATION_GRACE: Duration = Duration::from_secs(2);
 const REVIEW_RECORDING_DAEMON_TERM_GRACE: Duration = Duration::from_secs(5);
@@ -7310,6 +7313,9 @@ mod tests {
         ));
     }
 
+    // Only consumed by the `#[cfg(unix)]` reviewer-cancellation/remote-stop
+    // integration tests below (SIGTERM/SIGINT/child-tree cleanup).
+    #[cfg(unix)]
     async fn spawn_review_session_status_server(sessions: Vec<Session>) -> (u16, JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await

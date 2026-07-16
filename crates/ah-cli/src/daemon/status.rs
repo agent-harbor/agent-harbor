@@ -182,6 +182,9 @@ pub fn render_status_json(outcome: &StatusOutcome) -> Result<(String, i32)> {
 
 #[cfg(test)]
 mod tests {
+    // `write_pid_file_atomic` is only called from the `#[cfg(unix)]` test at
+    // line 216 below (writing a POSIX PID file to a tempdir).
+    #[cfg(unix)]
     use super::super::write_pid_file_atomic;
     use super::*;
 

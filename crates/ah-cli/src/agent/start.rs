@@ -3133,6 +3133,12 @@ impl AgentStartArgs {
         // clean tree. Keep the guard mutable and in scope so those sites reach it.
         let (mut extras_teardown_guard, extras_sandbox_posture) =
             self.apply_launch_extras(agent_software, &mut config)?;
+        // Windows doesn't yet plumb the trust-tier sandbox posture through the
+        // Job-Object sandbox (see TODO below), so the binding is intentionally
+        // unread on Windows. Suppress the unused-variable lint without moving
+        // the destructure, so the Linux / macOS consumers keep their tight scope.
+        #[cfg(windows)]
+        let _ = &extras_sandbox_posture;
 
         // EX7/EX8: the effective `allow_network` after the trust-tier posture.
         // A third-party Extra set narrows network egress; this can only ever
@@ -3151,7 +3157,15 @@ impl AgentStartArgs {
         #[cfg(target_os = "linux")]
         let (extras_effective_allow_network, extras_egress_allowlist_hosts) =
             self.resolve_extras_egress(&extras_sandbox_posture);
-        #[cfg(not(target_os = "linux"))]
+        // Only macOS consumes the coarse "any-network" clamp
+        // (`configure_macos_launcher` at line 3448). The Windows Job-Object
+        // sandbox path (line 3691) does NOT currently honour it — see
+        // TODO(agent-harbor#windows-egress-posture): threading the posture
+        // through `ah_sandbox_windows::run_in_job_object` is a real gap that
+        // must be wired before `--allow-network` / restricted postures can
+        // affect a Windows-hosted agent. Gating the binding to macOS keeps
+        // Windows clippy honest about that gap.
+        #[cfg(target_os = "macos")]
         let extras_effective_allow_network = extras_sandbox_posture
             .coarse_effective_allow_network(self.allow_network.unwrap_or(false));
 
@@ -12857,10 +12871,16 @@ trust_level = "trusted"
                 use std::io::ErrorKind;
                 // ERROR_PRIVILEGE_NOT_HELD = 1314.
                 if err.kind() == ErrorKind::PermissionDenied || err.raw_os_error() == Some(1314) {
-                    eprintln!(
-                        "skipping: Windows symlink creation requires Developer Mode \
-                         or SeCreateSymbolicLinkPrivilege (got {err:?})"
-                    );
+                    // Direct stderr write in a `#[test]` for a graceful skip
+                    // notice — the test harness is not wired to structured
+                    // tracing here.
+                    #[allow(clippy::disallowed_methods)]
+                    {
+                        eprintln!(
+                            "skipping: Windows symlink creation requires Developer Mode \
+                             or SeCreateSymbolicLinkPrivilege (got {err:?})"
+                        );
+                    }
                     return;
                 }
             }

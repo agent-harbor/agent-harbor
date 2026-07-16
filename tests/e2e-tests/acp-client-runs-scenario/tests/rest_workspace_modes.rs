@@ -645,8 +645,9 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
 #[cfg(not(unix))]
 #[tokio::test]
 async fn test_workspace_zfs_snapshot() -> Result<()> {
+    // `skip!` records the skip and expands to `return Ok(())` internally,
+    // so no trailing return is needed.
     skip!("ZFS workspace tests require a Unix platform");
-    Ok(())
 }
 
 // =============================================================================
