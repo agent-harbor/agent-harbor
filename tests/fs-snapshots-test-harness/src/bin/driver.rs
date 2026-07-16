@@ -3,7 +3,11 @@
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ah_fs_snapshots_daemon::client::AgentfsFuseStatusData;
-use anyhow::{Context, Result};
+use anyhow::Result;
+// `Context::with_context` is only called from the FUSE-daemon path, which
+// itself is `#[cfg(any(target_os = "macos", target_os = "linux"))]`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use anyhow::Context;
 use clap::{Parser, Subcommand};
 use fs_snapshots_test_harness::agentfs::{self, Transport};
 #[cfg(any(target_os = "macos", target_os = "linux"))]

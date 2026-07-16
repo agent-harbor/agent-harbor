@@ -1613,7 +1613,9 @@ enum ZfsCommandStdout {
 }
 
 impl SystemZfsGcCommandRunner {
-    #[cfg(test)]
+    // Only called from the `#[cfg(unix)] #[test]` sudo-fallback tests below
+    // (the Windows tests do not fake ZFS via a shebang wrapper).
+    #[cfg(all(test, unix))]
     fn non_root_for_tests() -> Self {
         Self {
             force_non_root_for_tests: true,
@@ -3296,6 +3298,8 @@ mod zfs_gc_tests {
         .expect("create test log")
     }
 
+    // Only used by the `#[cfg(unix)]` sudo-fallback tests below.
+    #[cfg(unix)]
     fn write_test_log(name: &str, body: &str) -> PathBuf {
         let dir = PathBuf::from("target/test-logs/ah-cli-gc-zfs");
         std::fs::create_dir_all(&dir).expect("create test log dir");

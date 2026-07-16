@@ -1,6 +1,18 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// This is a Windows-only test-helper binary (see the `[[bin]]` block in
+// `crates/ah-cli/Cargo.toml`). Its stdout writes (`ENTRY=<name>`, `DONE`)
+// are the wire signal the integration test asserts on. Runs inside a
+// sandboxed child with no tracing subscriber — same category as the
+// DLL-injection shim binaries. Opt out of the workspace-level ban on
+// `println!` at the file level rather than lifting it for all of ah-cli.
+// `NTSTATUS` mirrors the Win32 typedef that the NT-API prototype expects;
+// keeping the ALL-CAPS spelling matches the header and every other
+// windows-sys / windows binding in the tree.
+#![allow(clippy::disallowed_methods)]
+#![allow(clippy::upper_case_acronyms)]
+
 //! `nt_query_dir_probe` — a tiny Win32/NT-API helper that exists ONLY to
 //! be launched from inside an `ah agent sandbox --fs-snapshots
 //! agentfs-interpose` test process so the integration test

@@ -271,7 +271,13 @@ fn parse_canonical_payload(path: &Path) -> Result<BootstrapPayload> {
 }
 
 fn seed_enrollment_if_needed(targets: &BootstrapTargets, payload: &BootstrapPayload) -> Result<()> {
+    // `changed` is only consulted on unix (chown-after-write). Bind it on unix,
+    // discard the return on Windows.
+    #[cfg(unix)]
     let changed = seed_enrollment(&targets.enrollments_toml, &targets.bootstrap_json, payload)
+        .context("seed enrollments.toml")?;
+    #[cfg(not(unix))]
+    let _ = seed_enrollment(&targets.enrollments_toml, &targets.bootstrap_json, payload)
         .context("seed enrollments.toml")?;
 
     // Chown enrollments.toml to ah-enroll:ah-enroll-admin so the

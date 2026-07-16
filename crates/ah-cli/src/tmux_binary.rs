@@ -222,12 +222,20 @@ fn prepend_dir_to_path(existing_path: &OsStr, preferred_dir: &Path) -> Option<Os
 
 #[cfg(test)]
 mod tests {
+    // Every test in this module that touches the fake-tmux script fixtures is
+    // `#[cfg(unix)]` (they install shebang scripts into a tempdir and rely on
+    // the +x permission bit). Gate the helpers to match.
+    #[cfg(unix)]
     use super::*;
+    #[cfg(unix)]
     use std::io::Write;
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    #[cfg(unix)]
     static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+    #[cfg(unix)]
     fn unique_temp_dir(test_name: &str) -> PathBuf {
         let mut path = std::env::temp_dir();
         let nonce = UNIQUE_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -249,6 +257,7 @@ mod tests {
         std::fs::set_permissions(path, perms).expect("set executable bit");
     }
 
+    #[cfg(unix)]
     fn fake_tmux_failure_script() -> &'static str {
         r#"#!/usr/bin/env bash
 if [ "$1" = "-V" ]; then
@@ -272,6 +281,7 @@ exit 0
 "#
     }
 
+    #[cfg(unix)]
     fn fake_tmux_server_exit_on_default_socket_script() -> &'static str {
         r#"#!/usr/bin/env bash
 if [ "$1" = "-V" ]; then
@@ -292,6 +302,7 @@ exit 0
 "#
     }
 
+    #[cfg(unix)]
     fn fake_tmux_success_script() -> &'static str {
         r#"#!/usr/bin/env bash
 if [ "$1" = "-V" ]; then
@@ -308,6 +319,7 @@ exit 0
 "#
     }
 
+    #[cfg(unix)]
     fn fake_tmux_only_isolated_socket_script() -> &'static str {
         r#"#!/usr/bin/env bash
 if [ "$1" = "-V" ]; then

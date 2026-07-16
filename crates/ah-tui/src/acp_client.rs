@@ -2465,6 +2465,10 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
             // so the Share popup degrades gracefully (M12): it opens and drives
             // its view model, but there is no live mint/list/revoke seam here.
             session_share_api: None,
+            // The ACP interactive path does not thread a resolved agent display
+            // name here; the Activity footer switch affordance falls back to
+            // "Switch to Native TUI".
+            agent_display_name: None,
         })
     } else {
         None

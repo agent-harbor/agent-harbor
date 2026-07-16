@@ -3758,7 +3758,10 @@ fn hash_identity_field(hasher: &mut sha2::Sha256, value: &[u8]) {
     hasher.update(value);
 }
 
-#[cfg(test)]
+// Only used from the `#[cfg(all(test, any(target_os = "linux", target_os =
+// "macos")))]` tests module below; gate to match so Windows clippy does not
+// flag it dead.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 fn prepare_starting_point_git_bundles(
     recipe_root: &Path,
     target_commit: &str,

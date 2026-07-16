@@ -912,16 +912,34 @@ pub(crate) fn detect_best_cow_provider(repo_path: &Path) -> Option<FsSnapshotsTy
     }
 }
 
+// The whole ah-fs-snapshots-daemon auto-start subsystem is Unix-only:
+// `ensure_privileged_snapshot_daemon_if_needed` bails on non-unix before
+// touching any of it, and the daemon binary itself is a POSIX-only sudo
+// helper. Gate every constant, enum variant, struct, and trait consumed by
+// that subsystem (plus the corresponding tests below) to `#[cfg(unix)]` so
+// Windows clippy does not flag them as dead code.
+#[cfg(unix)]
 const FS_SNAPSHOTS_DAEMON_AUTOSTART_ENV: &str = "AH_FS_SNAPSHOTS_DAEMON_AUTOSTART";
+#[cfg(unix)]
 const FS_SNAPSHOTS_DAEMON_START_SCRIPT: &str = "scripts/start-ah-fs-snapshots-daemon.sh";
 
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SnapshotDaemonEnsureOutcome {
     NotRequired,
     AlreadyRunning,
     Started,
 }
+// On non-unix hosts only the `NotRequired` outcome is ever produced; the
+// caller pattern-matches without needing the two auto-start variants, so
+// expose a Windows-shaped stub with the single reachable value.
+#[cfg(not(unix))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotDaemonEnsureOutcome {
+    NotRequired,
+}
 
+#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SnapshotDaemonStartOutput {
     status: Option<i32>,
@@ -929,6 +947,7 @@ struct SnapshotDaemonStartOutput {
     stderr: String,
 }
 
+#[cfg(unix)]
 trait SnapshotDaemonController {
     fn ping(&mut self) -> Result<(), String>;
     fn start(&mut self, script: &Path) -> anyhow::Result<SnapshotDaemonStartOutput>;
@@ -955,6 +974,7 @@ fn privileged_snapshot_daemon_required(
         )
 }
 
+#[cfg(unix)]
 fn snapshot_daemon_autostart_enabled() -> bool {
     std::env::var(FS_SNAPSHOTS_DAEMON_AUTOSTART_ENV)
         .ok()
@@ -968,6 +988,7 @@ fn snapshot_daemon_autostart_enabled() -> bool {
         .unwrap_or(true)
 }
 
+#[cfg(unix)]
 fn snapshot_daemon_socket_override() -> Option<String> {
     std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
         .ok()
@@ -1002,7 +1023,11 @@ fn snapshot_daemon_sudo_preflight() -> anyhow::Result<()> {
     );
 }
 
-#[cfg(not(target_os = "linux"))]
+// The only caller (`ensure_privileged_snapshot_daemon_if_needed`) drops into a
+// `#[cfg(unix)]` branch on non-Linux Unix (macOS/BSD) and passes this preflight
+// as a no-op. Windows has no caller — narrow the fallback to unix-non-linux so
+// the Windows build doesn't carry an unreferenced fn.
+#[cfg(all(unix, not(target_os = "linux")))]
 fn snapshot_daemon_sudo_preflight() -> anyhow::Result<()> {
     Ok(())
 }
@@ -1065,6 +1090,7 @@ fn ensure_privileged_snapshot_daemon_if_needed(
     }
 }
 
+#[cfg(unix)]
 fn ensure_privileged_snapshot_daemon_with_controller<C: SnapshotDaemonController>(
     fs_snapshots: FsSnapshotsType,
     working_copy: WorkingCopyMode,
@@ -1145,6 +1171,7 @@ fn ensure_privileged_snapshot_daemon_with_controller<C: SnapshotDaemonController
     }
 }
 
+#[cfg(unix)]
 fn snapshot_daemon_start_failure(
     fs_snapshots: FsSnapshotsType,
     script: &Path,
@@ -1167,6 +1194,7 @@ fn snapshot_daemon_start_failure(
     )
 }
 
+#[cfg(unix)]
 fn truncate_for_error(value: &str) -> String {
     let value = value.trim();
     const MAX: usize = 2000;
@@ -1177,6 +1205,7 @@ fn truncate_for_error(value: &str) -> String {
     format!("{prefix}...[truncated]")
 }
 
+#[cfg(unix)]
 fn find_snapshot_daemon_start_script(repo_path: &Path) -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
@@ -1184,6 +1213,7 @@ fn find_snapshot_daemon_start_script(repo_path: &Path) -> Option<PathBuf> {
         .or_else(|| snapshot_daemon_start_script_from_repo_root(repo_path))
 }
 
+#[cfg(unix)]
 fn snapshot_daemon_start_script_from_repo_root(repo_path: &Path) -> Option<PathBuf> {
     let root = Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
@@ -1197,6 +1227,7 @@ fn snapshot_daemon_start_script_from_repo_root(repo_path: &Path) -> Option<PathB
     snapshot_daemon_start_script_in_root(&root)
 }
 
+#[cfg(unix)]
 fn snapshot_daemon_start_script_from_anchor(anchor: &Path) -> Option<PathBuf> {
     let mut cursor = if anchor.is_dir() {
         anchor.to_path_buf()
@@ -1213,6 +1244,7 @@ fn snapshot_daemon_start_script_from_anchor(anchor: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(unix)]
 fn snapshot_daemon_start_script_in_root(root: &Path) -> Option<PathBuf> {
     let script = root.join(FS_SNAPSHOTS_DAEMON_START_SCRIPT);
     let ah_cli_manifest = root.join("crates").join("ah-cli").join("Cargo.toml");
@@ -1625,9 +1657,15 @@ mod tests {
     use super::*;
     use crate::common_agent_flags::CommonAgentFlags;
     use clap::{CommandFactory, Parser};
+    // Only consumed by the unix-gated `FakeSnapshotDaemonController` below.
+    #[cfg(unix)]
     use std::collections::VecDeque;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    // `SnapshotDaemonController` and friends only exist on unix (see the
+    // module-level gate above); the mock and every test that drives it are
+    // gated to match.
+    #[cfg(unix)]
     #[derive(Debug)]
     struct FakeSnapshotDaemonController {
         pings: VecDeque<Result<(), String>>,
@@ -1635,6 +1673,7 @@ mod tests {
         output: SnapshotDaemonStartOutput,
     }
 
+    #[cfg(unix)]
     impl FakeSnapshotDaemonController {
         fn new(pings: impl IntoIterator<Item = Result<(), String>>) -> Self {
             Self {
@@ -1649,6 +1688,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl SnapshotDaemonController for FakeSnapshotDaemonController {
         fn ping(&mut self) -> Result<(), String> {
             self.pings.pop_front().expect("test must provide a ping result")
@@ -1952,6 +1992,7 @@ mod tests {
         assert!(diagnostic.is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn explicit_zfs_isolated_autostarts_snapshot_daemon_after_failed_ping() {
         let log_path =
@@ -1985,6 +2026,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn git_isolated_workspace_does_not_probe_snapshot_daemon() {
         let log_path = create_test_log("git-isolated-workspace-does-not-probe-snapshot-daemon");
@@ -2014,6 +2056,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn zfs_in_place_workspace_does_not_autostart_snapshot_daemon() {
         let log_path = create_test_log("zfs-in-place-workspace-does-not-autostart-snapshot-daemon");
@@ -2043,6 +2086,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn zfs_daemon_autostart_disabled_reports_setup_path() {
         let log_path = create_test_log("zfs-daemon-autostart-disabled-reports-setup-path");
@@ -2076,6 +2120,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn zfs_daemon_autostart_missing_script_reports_manual_setup() {
         let log_path = create_test_log("zfs-daemon-autostart-missing-script-reports-manual-setup");
@@ -2107,6 +2152,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn zfs_daemon_socket_override_failure_does_not_start_default_daemon() {
         let log_path =
@@ -2142,6 +2188,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn snapshot_daemon_start_failure_includes_startup_output() {
         let log_path = create_test_log("snapshot-daemon-start-failure-includes-startup-output");

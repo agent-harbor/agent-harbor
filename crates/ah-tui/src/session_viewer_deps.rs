@@ -61,6 +61,11 @@ pub struct AgentSessionDependencies {
     /// sessions with no REST server (graceful degradation — the popup still
     /// opens, only the network round-trip is absent).
     pub session_share_api: Option<Arc<dyn crate::view_model::share_modal::SessionShareApi>>,
+    /// Display name of the third-party agent this session is recording (e.g.
+    /// "Codex", "Claude Code"), used to name the destination TUI in the Activity
+    /// view's footer switch affordance. `None` when the agent identity is
+    /// unknown/generic — the affordance then falls back to "Switch to Native TUI".
+    pub agent_display_name: Option<String>,
 }
 
 impl Clone for AgentSessionDependencies {
@@ -81,6 +86,7 @@ impl Clone for AgentSessionDependencies {
             terminal_link_spans: self.terminal_link_spans.clone(),
             workspace_root: self.workspace_root.clone(),
             session_share_api: self.session_share_api.clone(),
+            agent_display_name: self.agent_display_name.clone(),
         }
     }
 }
@@ -109,6 +115,7 @@ impl AgentSessionDependencies {
             terminal_link_spans: Vec::new(),
             workspace_root: None,
             session_share_api: None,
+            agent_display_name: None,
         }
     }
 
@@ -138,6 +145,7 @@ impl AgentSessionDependencies {
             terminal_link_spans: Vec::new(),
             workspace_root: None,
             session_share_api: None,
+            agent_display_name: None,
         }
     }
 }

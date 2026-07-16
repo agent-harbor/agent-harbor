@@ -105,8 +105,12 @@ use crate::server::pull_rpc_dispatcher::{ExecuteAgentRequest, LocalServices};
 
 const AGENT_FAILURE_OUTPUT_TAIL_BYTES: usize = 16 * 1024;
 const GIT_WORKSPACE_INSPECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+// Only referenced by the `#[cfg(unix)]` process-group SIGTERM/SIGKILL grace
+// path in `terminate_git_inspection_process_group`.
+#[cfg(unix)]
 const GIT_WORKSPACE_INSPECTION_TERM_GRACE: std::time::Duration =
     std::time::Duration::from_millis(250);
+#[cfg(unix)]
 const GIT_WORKSPACE_INSPECTION_KILL_GRACE: std::time::Duration =
     std::time::Duration::from_millis(250);
 const LIVE_AHR_UPLOAD_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
@@ -775,7 +779,15 @@ async fn write_agent_prompt_file(
     Ok(home.join(relative_path))
 }
 
+/// `DirectDrop` and `SudoDrop` are only constructed by
+/// `agent_privilege_wrapper_for` (Unix-only), which in turn is only reached
+/// from `should_drop_to_agent`'s Unix arm. On Windows the enum is still
+/// referenced through function signatures and pattern matches (which need
+/// the variant names to remain in scope), but no code path ever produces a
+/// value. Suppress "variants never constructed" on Windows rather than
+/// gating the variants themselves — gating would break the match arms.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
 enum AgentPrivilegeWrapper {
     DirectDrop { user: String, home: PathBuf },
     SudoDrop { user: String, home: PathBuf },
@@ -1641,6 +1653,13 @@ fn propagate_agentfs_interpose_launch_env(env_vars: &mut Vec<(String, String)>, 
                  agent writes may bypass the AgentFS branch"
             );
         }
+    }
+    // On Windows the AgentFS interpose is loaded via a DLL install rather than
+    // LD_PRELOAD/DYLD_INSERT_LIBRARIES, so `session_id` is unused in the shim
+    // injection path — consume it here to keep the signature stable.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = session_id;
     }
 }
 
@@ -5061,6 +5080,13 @@ fn configure_git_inspection_process_group(command: &mut tokio::process::Command)
     #[cfg(unix)]
     {
         command.process_group(0);
+    }
+    // No process-group primitive to configure on Windows (JobObject/CTRL_BREAK
+    // are used at a different layer); the caller still expects a normal
+    // Command back.
+    #[cfg(not(unix))]
+    {
+        let _ = command;
     }
 }
 

@@ -104,6 +104,7 @@ pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Resul
         deps.terminal_link_spans,
         deps.workspace_root,
         deps.session_share_api,
+        deps.agent_display_name,
     )
     .await
 }
@@ -205,6 +206,10 @@ pub struct AgentActivityParams {
     /// revoke against it live; `None` for local / mock / ACP sessions
     /// (graceful degradation, the arm just logs the intent).
     pub session_share_api: Option<Arc<dyn crate::view_model::share_modal::SessionShareApi>>,
+    /// Display name of the third-party agent this session is recording (e.g.
+    /// "Codex", "Claude Code"), used to name the destination TUI in the Activity
+    /// view's footer switch affordance. `None` ⇒ "Switch to Native TUI".
+    pub agent_display_name: Option<String>,
 }
 
 /// Run the Agent Activity loop. This function is designed to be called from a separate thread.
@@ -230,6 +235,7 @@ pub fn run_agent_activity_on_thread(params: AgentActivityParams) -> anyhow::Resu
         params.terminal_link_spans,
         params.workspace_root,
         params.session_share_api,
+        params.agent_display_name,
     )
 }
 
@@ -284,6 +290,7 @@ fn run_agent_activity_loop_sync(
     // remote/REST sessions; `None` for local / mock / ACP sessions (the
     // ShareIntent arm then degrades to logging the intent).
     session_share_api: Option<Arc<dyn crate::view_model::share_modal::SessionShareApi>>,
+    agent_display_name: Option<String>,
 ) -> anyhow::Result<()> {
     use crate::switchable::{
         ActiveUi, CrosstermModeSwitch, NativeKeyOutcome, SwitchKeyOutcome, SwitchMouseOutcome,
@@ -358,6 +365,9 @@ fn run_agent_activity_loop_sync(
         theme.clone(),
     );
     session.set_follower_split_mode(follower_split_mode);
+    // Name the destination TUI in the Activity view's footer switch affordance
+    // (e.g. " F4 Switch to Codex TUI "); falls back to "Native" when unknown.
+    session.set_agent_display_name(agent_display_name);
 
     // Outer/new-pane multiplexer backend selection (Session-Viewer-UI-Extensions
     // M3, ah-agent-record §6.0.4): prefer an already-active external multiplexer
@@ -914,6 +924,7 @@ async fn run_agent_activity_loop(
     terminal_link_spans: Vec<ah_rest_api_contract::LinkSpan>,
     workspace_root: Option<std::path::PathBuf>,
     session_share_api: Option<Arc<dyn crate::view_model::share_modal::SessionShareApi>>,
+    agent_display_name: Option<String>,
 ) -> anyhow::Result<()> {
     // Convert tokio mpsc to crossbeam channel via a bridge thread if needed
     let crossbeam_rx = if let Some(rx_live) = live_activity_rx {
@@ -958,6 +969,7 @@ async fn run_agent_activity_loop(
             terminal_link_spans,
             workspace_root,
             session_share_api,
+            agent_display_name,
         )
     })
     .await?

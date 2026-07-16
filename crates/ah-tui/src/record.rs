@@ -7521,6 +7521,15 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             // Post-record playback is a local session with no REST server, so the
             // Share popup (M12) has no live mint/list/revoke seam here.
             session_share_api: None,
+            // Name the destination TUI in the Activity view's footer switch
+            // affordance from the recorder's agent software (e.g. "Codex",
+            // "Claude"); `None` ⇒ "Switch to Native TUI". Uses the concise
+            // form so the label plus the trailing footer status both fit.
+            agent_display_name: args
+                .agent_software
+                .as_deref()
+                .and_then(|value| value.parse::<AgentSoftware>().ok())
+                .map(|software| software.short_display_name().to_string()),
         };
         // Best-effort playback; don't fail the recording if the viewer errors.
         if let Err(err) = run_session_viewer(deps).await {

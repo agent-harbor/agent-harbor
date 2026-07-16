@@ -2125,16 +2125,14 @@ async fn reauth_account(
                 "browser_profile": if method == ReauthMethod::Web { Some(browser_profile) } else { None }
             }))?
         );
+    } else if method == ReauthMethod::Web {
+        println!(
+            "Re-authenticated {} via browser profile {}",
+            updated.name.as_str().green(),
+            browser_profile.green()
+        );
     } else {
-        if method == ReauthMethod::Web {
-            println!(
-                "Re-authenticated {} via browser profile {}",
-                updated.name.as_str().green(),
-                browser_profile.green()
-            );
-        } else {
-            println!("Re-authenticated {}", updated.name.as_str().green());
-        }
+        println!("Re-authenticated {}", updated.name.as_str().green());
     }
     Ok(())
 }

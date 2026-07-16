@@ -171,7 +171,7 @@ pub struct SpecNewArgs {
     #[arg(long, value_name = "NAME")]
     pub browser_profile: Option<String>,
 
-    /// Per-service timeout in seconds (default: 600).
+    /// Per-service timeout in seconds (default: 3600 — 1 hour).
     #[arg(long, value_name = "SECONDS")]
     pub timeout: Option<u64>,
 
@@ -238,6 +238,16 @@ pub struct SpecRefineArgs {
     #[arg(long)]
     pub project_name: Option<String>,
 
+    /// Optional operator steering guidance interpolated into the campaign.
+    ///
+    /// Agentic mode threads it into the driver prompt (as `${guidance}` or an
+    /// appended "## Operator steering guidance" section); rigid mode appends it
+    /// to each reviewer's prompt framing as an "## Additional reviewer guidance"
+    /// section so it steers every review. Empty/absent leaves behavior unchanged.
+    /// Mirrors [`crate::implement::ImplementArgs::guidance`].
+    #[arg(long, value_name = "TEXT")]
+    pub guidance: Option<String>,
+
     /// Browser/remote reviewers to run, optionally with a persona lens.
     #[arg(long, value_delimiter = ',', value_name = "SPEC")]
     pub reviewers: Option<Vec<String>>,
@@ -250,11 +260,11 @@ pub struct SpecRefineArgs {
     #[arg(long, conflicts_with = "with_agents")]
     pub only_agents: bool,
 
-    /// Use deep-research mode for all review dispatches (default).
+    /// Use deep-research mode for all review dispatches.
     #[arg(long, conflicts_with_all = ["deep_think", "instant"])]
     pub deep_research: bool,
 
-    /// Use deep-think mode for all review dispatches.
+    /// Use deep-think mode for all review dispatches (default).
     #[arg(long, conflicts_with_all = ["deep_research", "instant"])]
     pub deep_think: bool,
 
@@ -382,6 +392,7 @@ impl SpecConsolidateArgs {
             dry_run: false,
             output_dir: self.output_dir.clone(),
             project_name: Some(project_name.clone()),
+            guidance: None,
             reviewers: self.reviewers.clone(),
             with_agents: self.with_agents,
             only_agents: self.only_agents,
@@ -563,8 +574,12 @@ impl RefinementDomain {
 }
 
 impl SpecNewArgs {
-    /// Default timeout for spec generation (10 minutes).
-    const SPEC_TIMEOUT: u64 = 600;
+    /// Default per-service timeout for spec generation and review dispatches
+    /// (1 hour). This is an upper bound, not a fixed wait — a deep-think review
+    /// of a large spec bundle can legitimately take several minutes, and Deep
+    /// Research longer, so the default is generous enough not to cut a slow
+    /// reviewer off mid-answer. Override with `--timeout`.
+    const SPEC_TIMEOUT: u64 = 3600;
 
     /// Execute the `ah spec` command.
     #[allow(clippy::disallowed_methods)]
@@ -974,6 +989,7 @@ impl SpecNewArgs {
             dry_run: false,
             output_dir: self.output_dir.clone(),
             project_name: Some(project_name.to_string()),
+            guidance: None,
             reviewers: None,
             with_agents: false,
             only_agents: false,
@@ -1011,7 +1027,9 @@ impl SpecRefineArgs {
             SpecRefineLoopMode::Rigid => {
                 self.run_rigid_round(config, &project_dir, &ledger_path).await
             }
-            SpecRefineLoopMode::Agentic => self.run_agentic(&project_dir, &ledger_path).await,
+            SpecRefineLoopMode::Agentic => {
+                self.run_agentic(config, &project_dir, &ledger_path).await
+            }
             SpecRefineLoopMode::Smart => anyhow::bail!(
                 "`ah spec refine --loop smart` is reserved and not implemented yet; \
                  use `--loop agentic` (default) or `--loop rigid`."
@@ -1025,7 +1043,12 @@ impl SpecRefineArgs {
     /// steps. The runtime supplies a shared campaign REST server, per-round
     /// checkpoint discipline (each rigid round commits before the next), and an
     /// external relaunch watchdog that resumes from the ledger after a crash.
-    async fn run_agentic(&self, project_dir: &Path, ledger_path: &Path) -> Result<()> {
+    async fn run_agentic(
+        &self,
+        config: &Config,
+        project_dir: &Path,
+        ledger_path: &Path,
+    ) -> Result<()> {
         let project_name = self
             .project_name
             .clone()
@@ -1042,6 +1065,7 @@ impl SpecRefineArgs {
             &self.agent,
             self.pin_agent,
             self.domain,
+            self.guidance.as_deref(),
         )?;
 
         if self.dry_run {
@@ -1055,6 +1079,18 @@ impl SpecRefineArgs {
             println!("\n--- BEGIN SPEC-REFINEMENT DRIVER PROMPT ---\n");
             println!("{prompt}");
             println!("\n--- END SPEC-REFINEMENT DRIVER PROMPT ---");
+
+            // Additionally render what the supervisor's inner review sub-rounds
+            // would dispatch: the resolved modality, reviewer roster, bundles,
+            // and — per reviewer × bundle — the conceptual `ah ask …` / real
+            // local-agent command plus the full review prompt. No supervisor,
+            // browser, or agent is launched.
+            let ctx = self.resolve_dry_run_context(config, project_dir, ledger_path).await;
+            println!(
+                "\n=== Inner review sub-round dispatches (would be driven by the supervisor) ===\n"
+            );
+            print!("{}", self.render_dispatch_dry_run(&ctx));
+
             println!("\n=== End of dry run (no supervisor was launched) ===");
             return Ok(());
         }
@@ -1165,6 +1201,24 @@ impl SpecRefineArgs {
         project_dir: &Path,
         ledger_path: &Path,
     ) -> Result<()> {
+        // Dry-run: this is the deterministically-enumerable path, so render the
+        // complete per-reviewer × per-bundle dispatch preview (modality, roster,
+        // bundles, conceptual `ah ask …` / real local-agent command, and the
+        // full review prompt) and return WITHOUT dispatching any browser or
+        // agent work. No supervisor, browser, or agent is launched.
+        if self.dry_run {
+            let ctx = self.resolve_dry_run_context(config, project_dir, ledger_path).await;
+            println!("=== Dry Run: rigid spec-refinement round ===\n");
+            println!("Loop mode: rigid");
+            if let Some(project) = &self.project_name {
+                println!("Project: {project}");
+            }
+            println!("Ledger: {}", ledger_path.display());
+            print!("{}", self.render_dispatch_dry_run(&ctx));
+            println!("\n=== End of dry run (no reviewers were dispatched) ===");
+            return Ok(());
+        }
+
         let ask_config = config.ask().cloned().unwrap_or_default();
         let research_config = config.research().cloned().unwrap_or_default();
         let browser_profile = ask_config.browser_profile.as_deref();
@@ -1272,6 +1326,7 @@ impl SpecRefineArgs {
                         query,
                         &review_dir,
                         self.domain,
+                        self.guidance.as_deref(),
                     )
                     .await?;
 
@@ -1673,12 +1728,16 @@ impl SpecRefineArgs {
     }
 
     fn resolve_review_modality(&self) -> RefineReviewModality {
-        if self.deep_think {
-            RefineReviewModality::DeepThink
+        // Default (no flag) is deep-think: it matches the proven manual review
+        // flow (`ah ask --deep-think`), Deep Research is much slower/heavier, and
+        // the Gemini Deep Research toggle is currently broken. `--deep-research`
+        // and `--instant` remain explicit opt-ins.
+        if self.deep_research {
+            RefineReviewModality::DeepResearch
         } else if self.instant {
             RefineReviewModality::Instant
         } else {
-            RefineReviewModality::DeepResearch
+            RefineReviewModality::DeepThink
         }
     }
 
@@ -1753,6 +1812,248 @@ impl SpecRefineArgs {
         }
         Ok(resolved)
     }
+
+    /// Resolve the same provider/modality/query/bundle context a real rigid
+    /// round uses, for the `--dry-run` dispatch preview. Runs the REAL discovery,
+    /// reviewer-resolution, and bundle-resolution functions (no hardcoding), but
+    /// performs NO network, browser, or agent dispatch. Discovery reads local
+    /// browser profiles / agent health only; any failure to resolve is surfaced
+    /// as a `note` rather than aborting the dry run, so the preview still shows
+    /// what WOULD be resolved from the reviewer specs plus discovery.
+    async fn resolve_dry_run_context(
+        &self,
+        config: &Config,
+        project_dir: &Path,
+        ledger_path: &Path,
+    ) -> DryRunDispatchContext {
+        let ask_config = config.ask().cloned().unwrap_or_default();
+        let research_config = config.research().cloned().unwrap_or_default();
+        let browser_profile = ask_config.browser_profile.as_deref();
+        let chat_services = provider_discovery::discover_chat_services(browser_profile);
+        let agents = if self.with_agents || self.only_agents {
+            provider_discovery::discover_agents().await
+        } else {
+            Vec::new()
+        };
+
+        let modality = self.resolve_review_modality();
+        let query_config = QueryConfig {
+            timeout_secs: research_config.timeout.unwrap_or(SpecNewArgs::SPEC_TIMEOUT),
+            stream: research_config.stream_enabled(),
+            deep_research: modality.deep_research(),
+            thinking_level: modality.thinking_level(),
+            continuation: Default::default(),
+            browser_engine: Default::default(),
+            incognito: true,
+            non_interactive: false,
+        };
+
+        let mut notes = Vec::new();
+        let providers = match self.resolve_review_providers(
+            chat_services,
+            agents,
+            &ask_config.service_preference_or_default(),
+            &ask_config.agent_preference_or_default(),
+        ) {
+            Ok(providers) if !providers.is_empty() => providers,
+            Ok(_) => {
+                notes.push(
+                    "No providers resolved from local discovery. A real run needs at least one \
+                     authenticated browser service or local agent; dry-run reflects the current \
+                     (empty) roster from `--reviewers` + discovery."
+                        .to_string(),
+                );
+                Vec::new()
+            }
+            Err(err) => {
+                notes.push(format!(
+                    "Reviewer resolution could not complete in dry-run (would resolve from \
+                     --reviewers + discovery at run time): {err}"
+                ));
+                Vec::new()
+            }
+        };
+
+        let selected_bundles = match resolve_refinement_bundles(
+            self.bundle_glob.as_deref(),
+            &config.bundles().cloned().unwrap_or_default(),
+            project_dir,
+        ) {
+            Ok(bundles) => bundles,
+            Err(err) => {
+                notes.push(format!(
+                    "Bundle resolution could not complete in dry-run: {err}"
+                ));
+                Vec::new()
+            }
+        };
+
+        let _ = ledger_path;
+        DryRunDispatchContext {
+            providers,
+            modality,
+            query_config,
+            selected_bundles,
+            notes,
+        }
+    }
+
+    /// Render the comprehensive per-reviewer × per-bundle dispatch preview shown
+    /// in `--dry-run`. For each reviewer this prints the command-line parameters
+    /// a real dispatch uses — a CONCEPTUAL `ah ask …` line for browser services
+    /// (there is no real `ah ask` subprocess; browser reviewers go through an
+    /// in-process RPC, so the line documents the manual flow it reproduces) and
+    /// the REAL `<agent> --print …` command for local agents — followed by the
+    /// FULL review prompt (`render_review_prompt`) inside a delimited block.
+    ///
+    /// The embedded `{{SUBSYSTEM_BUNDLE}}` body is truncated past
+    /// [`DRY_RUN_BUNDLE_PREVIEW_BYTES`] with a clear `[… N bytes elided …]`
+    /// marker so the review INSTRUCTIONS (what matters for verification) always
+    /// print in full even for large bundles.
+    fn render_dispatch_dry_run(&self, ctx: &DryRunDispatchContext) -> String {
+        use std::fmt::Write as _;
+        let providers = &ctx.providers;
+        let modality = ctx.modality;
+        let query_config = &ctx.query_config;
+        let selected_bundles = &ctx.selected_bundles;
+        let mut out = String::new();
+
+        let level = query_config.thinking_level;
+        writeln!(
+            out,
+            "Review modality: {} (thinking_level={level:?}, deep_research={})",
+            modality.label(),
+            query_config.deep_research,
+        )
+        .ok();
+        writeln!(out, "Review timeout: {}s", query_config.timeout_secs).ok();
+
+        if let Some(guidance) = self.guidance.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+            writeln!(out, "Operator steering guidance: {guidance}").ok();
+        }
+
+        for note in &ctx.notes {
+            writeln!(out, "NOTE: {note}").ok();
+        }
+
+        writeln!(out, "\nResolved reviewer roster ({}):", providers.len()).ok();
+        for reviewer in providers {
+            let kind = match &reviewer.provider {
+                provider_discovery::Provider::ChatService { .. } => "browser service",
+                provider_discovery::Provider::Agent { .. } => "local agent",
+            };
+            writeln!(
+                out,
+                "  - {} [{kind}]  persona: {}",
+                reviewer.distinct_perspective_key, reviewer.persona,
+            )
+            .ok();
+        }
+
+        writeln!(out, "\nBundles selected ({}):", selected_bundles.len()).ok();
+        for (bundle_name, _) in selected_bundles {
+            writeln!(out, "  - {bundle_name}").ok();
+        }
+
+        for (bundle_name, bundle_content) in selected_bundles {
+            for reviewer in providers {
+                let review_prompt = render_review_prompt(
+                    bundle_content,
+                    reviewer,
+                    self.domain,
+                    self.guidance.as_deref(),
+                );
+                let bundle_path = format!("bundles/{bundle_name}.review.md");
+                writeln!(
+                    out,
+                    "\n### dispatch: {bundle_name} × {}",
+                    reviewer.distinct_perspective_key
+                )
+                .ok();
+                match &reviewer.provider {
+                    provider_discovery::Provider::ChatService { .. } => {
+                        writeln!(
+                            out,
+                            "ah ask --service {svc} --browser chromium {flag} --non-interactive \
+                             --no-stream --timeout {timeout} --prompt-file {path}   # persona: {persona}",
+                            svc = reviewer.provider.name(),
+                            flag = modality.ask_flag(),
+                            timeout = query_config.timeout_secs,
+                            path = bundle_path,
+                            persona = reviewer.persona,
+                        )
+                        .ok();
+                    }
+                    provider_discovery::Provider::Agent { name } => {
+                        writeln!(
+                            out,
+                            "{name} --print --prompt-file {path}   # persona: {persona} (real local-agent dispatch)",
+                            path = bundle_path,
+                            persona = reviewer.persona,
+                        )
+                        .ok();
+                    }
+                }
+                writeln!(
+                    out,
+                    "--- BEGIN REVIEW PROMPT ({}/{}) ---",
+                    reviewer.provider.name(),
+                    reviewer.persona,
+                )
+                .ok();
+                out.push_str(&elide_bundle_body(&review_prompt, bundle_content));
+                writeln!(
+                    out,
+                    "\n--- END REVIEW PROMPT ({}/{}) ---",
+                    reviewer.provider.name(),
+                    reviewer.persona,
+                )
+                .ok();
+            }
+        }
+        out
+    }
+}
+
+/// The resolved context a `--dry-run` dispatch preview renders from: the same
+/// providers, modality, query config, and bundles a real round would use, plus
+/// any `notes` explaining what could not be probed locally (dry-run performs no
+/// network/browser/agent side effects).
+struct DryRunDispatchContext {
+    providers: Vec<ResolvedReviewer>,
+    modality: RefineReviewModality,
+    query_config: QueryConfig,
+    selected_bundles: Vec<(String, String)>,
+    notes: Vec<String>,
+}
+
+/// Max bytes of the embedded subsystem-bundle body to print in a dry-run review
+/// prompt before eliding. The review INSTRUCTIONS (the part that matters for
+/// verifying the tool reproduces the manual flow) always print in full; only the
+/// large `{{SUBSYSTEM_BUNDLE}}` body is truncated.
+const DRY_RUN_BUNDLE_PREVIEW_BYTES: usize = 800;
+
+/// Truncate the embedded bundle body inside a rendered review prompt so large
+/// bundles do not swamp the dry-run output, while keeping every review
+/// instruction intact. If the whole prompt (or the bundle) is small the prompt
+/// is returned unchanged.
+fn elide_bundle_body(review_prompt: &str, bundle_content: &str) -> String {
+    if bundle_content.len() <= DRY_RUN_BUNDLE_PREVIEW_BYTES
+        || !review_prompt.contains(bundle_content)
+    {
+        return review_prompt.to_string();
+    }
+    // Keep a UTF-8-safe prefix of the bundle body.
+    let mut cut = DRY_RUN_BUNDLE_PREVIEW_BYTES;
+    while cut < bundle_content.len() && !bundle_content.is_char_boundary(cut) {
+        cut += 1;
+    }
+    let elided = bundle_content.len() - cut;
+    let preview = format!(
+        "{}\n[… bundle {elided} bytes elided … pass no truncation flag / see BUNDLE_GLOB to inspect in full …]",
+        &bundle_content[..cut],
+    );
+    review_prompt.replacen(bundle_content, &preview, 1)
 }
 
 impl SpecStatusArgs {
@@ -1797,6 +2098,25 @@ impl RefineReviewModality {
         match self {
             Self::DeepResearch | Self::DeepThink => ThinkingLevel::DeepThink,
             Self::Instant => ThinkingLevel::Instant,
+        }
+    }
+
+    /// Human-readable modality label used in dry-run output.
+    fn label(self) -> &'static str {
+        match self {
+            Self::DeepResearch => "deep-research",
+            Self::DeepThink => "deep-think",
+            Self::Instant => "instant",
+        }
+    }
+
+    /// The `ah ask` flag a manual reviewer dispatch would carry for this
+    /// modality (the CONCEPTUAL command-line shape a browser reviewer maps to).
+    fn ask_flag(self) -> &'static str {
+        match self {
+            Self::DeepResearch => "--deep-research",
+            Self::DeepThink => "--deep-think",
+            Self::Instant => "--instant",
         }
     }
 }
@@ -2275,16 +2595,171 @@ fn bundle_topic(bundle_name: &str, bundle_content: &str) -> BundleTopic {
             name.ends_with(".md").then(|| name.to_string())
         })
         .collect::<BTreeSet<_>>();
+    // Distinctive content tokens make on-topic detection content-based rather than
+    // filename-based: a thorough review of a cross-referencing spec legitimately
+    // names foreign `.md` files (the mandatory "External dependencies I could not
+    // verify" section), so we must recognise a review by the vocabulary of the
+    // subsystem it actually engages, not by which filenames it cites.
+    let mut content_tokens = collect_distinctive_tokens(bundle_content);
+    // The stems of the bundle's own files are strong on-topic anchors even when the
+    // reviewer paraphrases the filename (e.g. `enterprise-control-plane` for
+    // `Enterprise-Control-Plane.md`).
+    for file in &files {
+        if let Some(stem) = file.strip_suffix(".md") {
+            let stem = stem.to_ascii_lowercase();
+            if stem.len() >= MIN_DISTINCTIVE_TOKEN_LEN {
+                content_tokens.insert(stem);
+            }
+        }
+    }
     BundleTopic {
         bundle_name: bundle_name.to_string(),
         files,
+        content_tokens,
     }
 }
+
+/// Minimum length for a token to count as "distinctive" (short tokens are too
+/// generic to tie a review to a specific subsystem).
+const MIN_DISTINCTIVE_TOKEN_LEN: usize = 6;
+
+/// Number of distinctive bundle tokens a review must share to be classed on-topic
+/// on content grounds alone (when it names none of the bundle's files or name).
+const ON_TOPIC_TOKEN_THRESHOLD: usize = 3;
+
+/// Ubiquitous words that appear across essentially every spec and therefore carry
+/// no signal about which subsystem a review engages.
+const GENERIC_CONTENT_TOKENS: &[&str] = &[
+    "should",
+    "shall",
+    "system",
+    "design",
+    "review",
+    "section",
+    "policy",
+    "policies",
+    "server",
+    "client",
+    "request",
+    "requests",
+    "response",
+    "service",
+    "services",
+    "verify",
+    "verified",
+    "version",
+    "example",
+    "content",
+    "control",
+    "region",
+    "regions",
+    "default",
+    "failure",
+    "failover",
+    "scenario",
+    "recommended",
+    "location",
+    "problem",
+    "severity",
+    "finding",
+    "findings",
+    "specification",
+    "document",
+    "bundle",
+    "external",
+    "dependencies",
+    "subsystem",
+    "current",
+    "update",
+    "updated",
+    "changed",
+    "internal",
+    "provider",
+    "operation",
+    "operations",
+    "generation",
+    "process",
+    "processed",
+    "support",
+    "database",
+    "network",
+    "state",
+    "states",
+    "record",
+    "records",
+    "value",
+    "values",
+    "change",
+    "changes",
+    "column",
+    "unique",
+    "index",
+    "table",
+    "tables",
+    "schema",
+    "schemas",
+    "identity",
+    "identifier",
+];
 
 #[derive(Debug, Clone)]
 struct BundleTopic {
     bundle_name: String,
     files: BTreeSet<String>,
+    content_tokens: BTreeSet<String>,
+}
+
+/// Extract distinctive vocabulary from bundle content: `snake_case` identifiers,
+/// and backtick-delimited identifiers. Generic words are filtered out so the set is
+/// reasonably specific to this bundle. All tokens are lowercased.
+fn collect_distinctive_tokens(bundle_content: &str) -> BTreeSet<String> {
+    let generic: BTreeSet<&str> = GENERIC_CONTENT_TOKENS.iter().copied().collect();
+    let mut tokens = BTreeSet::new();
+
+    // snake_case identifiers anywhere in the prose (e.g. `auth_domain_policy`).
+    for word in bundle_content.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {
+        let word = word.trim_matches('_');
+        if word.len() < MIN_DISTINCTIVE_TOKEN_LEN {
+            continue;
+        }
+        // Require a snake_case shape (an internal underscore joining alnum runs):
+        // these are the schema/field identifiers that pin a review to a subsystem.
+        if word.contains('_') && word.chars().any(|c| c.is_ascii_alphabetic()) {
+            let lowered = word.to_ascii_lowercase();
+            if !generic.contains(lowered.as_str()) {
+                tokens.insert(lowered);
+            }
+        }
+    }
+
+    // Backtick-delimited identifiers, including single-word ones that are long
+    // enough to be distinctive (e.g. `verified_domain`, `include_subdomains`).
+    for segment in bundle_content.split('`').skip(1).step_by(2) {
+        add_delimited_token(segment, &generic, &mut tokens);
+    }
+
+    tokens
+}
+
+fn add_delimited_token(segment: &str, generic: &BTreeSet<&str>, tokens: &mut BTreeSet<String>) {
+    let token = segment.trim();
+    // Only keep single-token identifiers (no whitespace): backticked code spans
+    // that are whole clauses are not distinctive vocabulary.
+    if token.is_empty() || token.chars().any(char::is_whitespace) {
+        return;
+    }
+    let token: String = token
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '-')
+        .collect();
+    let token = token.trim_matches(|ch| ch == '_' || ch == '-');
+    if token.len() < MIN_DISTINCTIVE_TOKEN_LEN {
+        return;
+    }
+    let lowered = token.to_ascii_lowercase();
+    if !generic.contains(lowered.as_str()) {
+        tokens.insert(lowered);
+    }
 }
 
 fn review_is_on_topic(review_output: &str, topic: &BundleTopic) -> bool {
@@ -2297,22 +2772,62 @@ fn review_is_on_topic(review_output: &str, topic: &BundleTopic) -> bool {
         })
         .collect::<BTreeSet<_>>();
 
+    // Vacuous case: a review that names no `.md` files carries no filename signal to
+    // adjudicate. Stay lenient — a false rejection aborts the whole campaign.
     if referenced_files.is_empty() {
         return true;
     }
 
-    if referenced_files.iter().any(|file| !topic.files.contains(file)) {
-        return false;
+    // Positive signal 1: the review names one of this bundle's files, or a file's
+    // stem (the reviewer sometimes paraphrases `Foo-Bar.md` as `foo-bar`).
+    let names_own_file = referenced_files.iter().any(|file| topic.files.contains(file))
+        || topic.files.iter().any(|file| {
+            file.strip_suffix(".md")
+                .map(|stem| {
+                    stem.len() >= MIN_DISTINCTIVE_TOKEN_LEN
+                        && lowered.contains(&stem.to_ascii_lowercase())
+                })
+                .unwrap_or(false)
+        });
+    if names_own_file {
+        return true;
     }
 
-    lowered.contains(&topic.bundle_name.to_ascii_lowercase())
-        || referenced_files.iter().any(|file| topic.files.contains(file))
+    // Positive signal 2: the review mentions the bundle name.
+    if lowered.contains(&topic.bundle_name.to_ascii_lowercase()) {
+        return true;
+    }
+
+    // Positive signal 3: the review shares enough of this bundle's distinctive
+    // vocabulary — this is what recognises a thorough, on-topic review that cites
+    // foreign specs only in its mandatory external-dependencies section.
+    let shared_tokens = topic
+        .content_tokens
+        .iter()
+        .filter(|token| lowered.contains(token.as_str()))
+        .count();
+    if shared_tokens >= ON_TOPIC_TOKEN_THRESHOLD {
+        return true;
+    }
+
+    // No positive signal. Foreign `.md` mentions alone MUST NOT reject a review, so
+    // classify as off-topic only when the review clearly engages a DIFFERENT
+    // subsystem: it references foreign files, names none of this bundle's
+    // files/stems/name, and shares essentially none of its distinctive vocabulary.
+    // When the bundle has no distinctive vocabulary of its own to compare against
+    // (nothing to be "different" from), default to on-topic (lenient).
+    if topic.content_tokens.is_empty() {
+        return true;
+    }
+    let references_foreign = referenced_files.iter().any(|file| !topic.files.contains(file));
+    !(references_foreign && shared_tokens == 0)
 }
 
 fn render_review_prompt(
     bundle_content: &str,
     reviewer: &ResolvedReviewer,
     domain: RefinementDomain,
+    guidance: Option<&str>,
 ) -> String {
     let mut prompt = render_external_design_review_prompt(bundle_content, &reviewer.persona);
     // In the research (completeness) domain the "review" is a facet angle probing
@@ -2344,6 +2859,13 @@ fn render_review_prompt(
             "\nUse web research where needed to verify external dependencies, standards, and current platform behavior.\n",
         );
     }
+    // Operator steering guidance steers each reviewer via a clearly-delimited
+    // section appended to the framing. Empty/absent leaves the prompt unchanged.
+    if let Some(guidance) = guidance.map(str::trim).filter(|g| !g.is_empty()) {
+        prompt.push_str(&format!(
+            "\n## Additional reviewer guidance\n\n{guidance}\n"
+        ));
+    }
     prompt
 }
 
@@ -2356,12 +2878,13 @@ async fn query_reviewer_with_retry<F, Fut>(
     query: &F,
     review_dir: &Path,
     domain: RefinementDomain,
+    guidance: Option<&str>,
 ) -> Result<AcceptedReview>
 where
     F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
     Fut: Future<Output = Vec<ProviderResult>>,
 {
-    let review_prompt = render_review_prompt(bundle_content, reviewer, domain);
+    let review_prompt = render_review_prompt(bundle_content, reviewer, domain, guidance);
     let mut review_query_config = query_config.clone();
     review_query_config.incognito = true;
     for attempt in 1..=2 {
@@ -2760,6 +3283,7 @@ fn render_spec_refinement_driver_prompt(
     agent: &str,
     pin_agent: bool,
     domain: RefinementDomain,
+    guidance: Option<&str>,
 ) -> Result<String> {
     let workflow_path =
         crate::implement::resolve_workflow_path(repo_root, domain.driver_workflow())?;
@@ -2781,13 +3305,29 @@ fn render_spec_refinement_driver_prompt(
     // path and `${workspace}` → the repo. Spec refinement additionally uses
     // `${project_name}`, which we substitute here before delegating.
     let body = body.replace("${project_name}", project_name);
-    Ok(crate::implement::substitute_driver_vars(
+    // Operator steering guidance: substitute `${guidance}` if the workflow
+    // template exposes the placeholder; otherwise append a clearly-delimited
+    // section so the steering still reaches the supervisor. When guidance is
+    // empty/absent the `${guidance}` placeholder collapses to nothing and no
+    // section is appended, keeping the prompt byte-identical to before.
+    let guidance = guidance.map(str::trim).filter(|g| !g.is_empty());
+    let has_placeholder = body.contains("${guidance}");
+    let body = body.replace("${guidance}", guidance.unwrap_or(""));
+    let mut rendered = crate::implement::substitute_driver_vars(
         &body,
         &ledger_path.display().to_string(),
         &workspace.display().to_string(),
         agent,
         &agent_policy,
-    ))
+    );
+    if let Some(guidance) = guidance {
+        if !has_placeholder {
+            rendered.push_str(&format!(
+                "\n\n## Operator steering guidance\n\n{guidance}\n"
+            ));
+        }
+    }
+    Ok(rendered)
 }
 
 fn all_selected_bundles_converged(
@@ -5014,12 +5554,139 @@ mod tests {
         assert!(subsystem_contradictory_keys(&project_dir, &topic).is_empty());
     }
 
+    /// A faithful representative excerpt of a real ChatGPT review that was rejected
+    /// twice (aborting a campaign) despite being rigorously on-topic. It reviews
+    /// Enterprise-Control-Plane content by section/identifier and, as the review
+    /// prompt MANDATES, names foreign specs in its "External dependencies I could
+    /// not verify" section. It mentions neither the bundle name (`full-spec`) nor
+    /// the literal `Enterprise-Control-Plane.md`, so only a content-based check can
+    /// classify it correctly.
+    const ONTOPIC_ECP_REVIEW: &str = "\
+External Design Review\n\
+Disposition: REJECT for Enterprise GA in the current form.\n\n\
+Finding 1 — Auth Domain Gate can fail open\n\
+SEVERITY: CRITICAL\n\
+Exact location: §1.1.2 \"Domain normalization\"; §3.1 auth_domain_policy and the \
+login-match rule.\n\
+Precise problem: The design conflates the claimed FQDN with its registrable eTLD+1. \
+With include_subdomains=true the rule covers every subdomain of example.com. \
+auth_domain_policy.verified_domain is documented as an eTLD+1 even though its source \
+can be a delegated FQDN.\n\
+Recommended fix: the only valid match is login_domain == claim_fqdn OR \
+include_subdomains AND login_domain ends with the claim. Retain registrable_domain \
+separately from claim_fqdn_normalized.\n\n\
+Finding 2 — Residency label can claim a migration completed before any data moved\n\
+SEVERITY: CRITICAL\n\
+Precise problem: tenant_policy.data_region is directly mutable. There is no invariant \
+tying the residency label to actual placement. current_org_id routing switches before \
+the physical migration occurs.\n\n\
+External dependencies I could not verify\n\
+This review was limited to the supplied bundle. I could not verify:\n\
+- The referenced Platform-Threat-Model.md, Platform-Commercial.md, \
+Platform-Hosted-Front-Door-and-Identity.md, or Durable-Execution-State-and-HA.md. \
+They may describe compensating controls, but those controls are not incorporated into \
+this bundle's operative schemas.\n";
+
+    /// An Enterprise-Control-Plane-like bundle carrying the distinctive identifiers
+    /// the on-topic review engages.
+    const ECP_BUNDLE: &str = "\
+# File: Enterprise-Control-Plane.md\n\n\
+# Enterprise Control Plane\n\n\
+## 1.1.2 Domain normalization\n\n\
+The `auth_domain_policy` binds a `verified_domain` to a tenant. When \
+`include_subdomains` is true the policy covers descendants. Store \
+`current_org_id` on each session.\n";
+
+    #[test]
+    fn test_review_is_on_topic_accepts_review_that_names_external_dependency_specs() {
+        // Regression: a rigorous review that engages this bundle's content but names
+        // foreign specs only in its mandatory external-dependencies section must be
+        // classed ON-TOPIC. Under the old "any foreign .md ⇒ off-topic" rule this
+        // returned false and aborted the campaign.
+        let topic = bundle_topic("full-spec", ECP_BUNDLE);
+        // The bundle's distinctive vocabulary is captured for content matching.
+        assert!(topic.content_tokens.contains("auth_domain_policy"));
+        assert!(topic.content_tokens.contains("verified_domain"));
+        assert!(topic.content_tokens.contains("include_subdomains"));
+        assert!(topic.content_tokens.contains("current_org_id"));
+        // The review names 4 foreign specs but shares this bundle's vocabulary.
+        assert!(
+            review_is_on_topic(ONTOPIC_ECP_REVIEW, &topic),
+            "a review that engages the bundle's identifiers must be on-topic even \
+             when it names external-dependency specs"
+        );
+    }
+
+    #[test]
+    fn test_review_is_on_topic_rejects_different_subsystem() {
+        // The off-topic guard is preserved: a review entirely about a DIFFERENT
+        // subsystem — names only foreign files, engages none of the bundle's
+        // vocabulary — must still be rejected.
+        let topic = bundle_topic("full-spec", ECP_BUNDLE);
+        let off_topic = "\
+External Design Review\n\
+Finding 1 — Payments settlement ledger lacks idempotent capture\n\
+SEVERITY: HIGH\n\
+Location: Payments.md / Settlement Ledger\n\
+Problem: The settlement ledger in Billing.md does not reconcile card chargebacks \
+via dual-entry bookkeeping, and the invoice_dunning_state machine has no terminal \
+write-off transition.\n";
+        assert!(
+            !review_is_on_topic(off_topic, &topic),
+            "a review about a genuinely different subsystem must stay off-topic"
+        );
+    }
+
+    #[test]
+    fn test_review_is_on_topic_names_own_file_or_stem() {
+        let topic = bundle_topic("full-spec", ECP_BUNDLE);
+        // Directly naming the bundle's file is on-topic even without shared tokens.
+        assert!(review_is_on_topic(
+            "The design in Enterprise-Control-Plane.md needs work. See also Other.md.",
+            &topic
+        ));
+        // Naming the file's stem (paraphrased) is also on-topic.
+        assert!(review_is_on_topic(
+            "The enterprise-control-plane subsystem, per Platform-Commercial.md, is fine.",
+            &topic
+        ));
+    }
+
+    #[test]
+    fn test_review_is_on_topic_vacuous_when_no_files_named() {
+        let topic = bundle_topic("full-spec", ECP_BUNDLE);
+        // No `.md` references at all → lenient (on-topic).
+        assert!(review_is_on_topic(
+            "SEVERITY: LOW\nProblem: nothing to add.\n",
+            &topic
+        ));
+    }
+
+    #[test]
+    fn test_bundle_topic_filters_generic_tokens() {
+        let topic = bundle_topic("full-spec", ECP_BUNDLE);
+        // Distinctive schema identifiers are kept.
+        assert!(topic.content_tokens.contains("auth_domain_policy"));
+        // The bundle's own file stem is an anchor token.
+        assert!(topic.content_tokens.contains("enterprise-control-plane"));
+    }
+
     #[tokio::test]
     async fn test_refine_rejects_off_topic_review() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
 
         let project_dir = seed_refine_project(tmp.path());
+        // Give the bundle distinctive vocabulary so off-topic detection is
+        // content-based: a review that engages a different subsystem shares none of
+        // these `retry_budget_ms` / `circuit_breaker_state` identifiers.
+        std::fs::write(
+            project_dir.join("Architecture.md"),
+            "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n- \
+             The `retry_budget_ms` and `circuit_breaker_state` fields govern \
+             remote_dependency_backoff.\n",
+        )
+        .unwrap();
         let ledger_root = tmp.path().join(".spec-refinement");
         let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
         // Single rigid round: this test seeds exactly one round of mock responses.
@@ -5028,11 +5695,15 @@ mod tests {
             args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
 
         let responses = Arc::new(Mutex::new(VecDeque::from([
+            // Off-topic: this review is entirely about a DIFFERENT subsystem. It
+            // names only a foreign file and shares none of the bundle's distinctive
+            // identifiers — so it is rejected on content grounds, not merely because
+            // it happens to cite a foreign `.md`.
             String::from(
-                "SEVERITY: HIGH\nLocation: Payments.md / Retry Budget\nProblem: The payments subsystem is missing retry caps.\n",
+                "SEVERITY: HIGH\nLocation: Payments.md / Settlement Ledger\nProblem: The payments settlement ledger lacks idempotent capture and dual-entry reconciliation for card chargebacks.\n",
             ),
             String::from(
-                "SEVERITY: HIGH\nLocation: Architecture.md / Reliability\nProblem: Architecture.md omits bounded retries.\n",
+                "SEVERITY: HIGH\nLocation: Architecture.md / Reliability\nProblem: Architecture.md omits bounded retries for remote_dependency_backoff.\n",
             ),
             String::from(
                 "- STATUS: ACCEPT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: Define retry budgets and circuit breaking.\n  INSTRUCTION: Specify bounded retries with exponential backoff and a circuit breaker around remote dependencies.\n",
@@ -5212,6 +5883,288 @@ mod tests {
         }));
     }
 
+    /// Build a browser-service (ChatService) reviewer for dispatch-line tests
+    /// without touching the filesystem: `ProfileMetadata` derives `Default`, so
+    /// a `DiscoveredProfile` can be synthesised in-memory.
+    fn chat_reviewer(service: ChatService, persona: &str) -> ResolvedReviewer {
+        let profile = agent_browser_profiles::DiscoveredProfile {
+            name: "default".to_string(),
+            path: PathBuf::from("/tmp/profile"),
+            metadata: agent_browser_profiles::ProfileMetadata::default(),
+        };
+        let provider = provider_discovery::Provider::ChatService {
+            service,
+            profile: Box::new(profile),
+        };
+        let name = provider.name().to_string();
+        ResolvedReviewer {
+            distinct_perspective_key: format!("{name}:{persona}"),
+            artifact_slug: sanitize_artifact_slug(&format!("{name}-{persona}")),
+            provider,
+            persona: persona.to_string(),
+        }
+    }
+
+    // Change 3: `--deep-think` is the default review modality. No flag → DeepThink;
+    // explicit `--deep-research`/`--instant` still opt in to their modality.
+    #[test]
+    fn test_resolve_review_modality_defaults_to_deep_think() {
+        let root = std::path::Path::new("/tmp");
+
+        let mut args = test_refine_args(root, vec!["mock:security"]);
+        // Simulate "no flag passed".
+        args.deep_research = false;
+        args.deep_think = false;
+        args.instant = false;
+        assert_eq!(
+            args.resolve_review_modality(),
+            RefineReviewModality::DeepThink
+        );
+        assert_eq!(
+            args.resolve_review_modality().thinking_level(),
+            ThinkingLevel::DeepThink
+        );
+        assert!(!args.resolve_review_modality().deep_research());
+
+        // Explicit `--deep-research` still opts in.
+        let mut dr = test_refine_args(root, vec!["mock:security"]);
+        dr.deep_research = true;
+        dr.deep_think = false;
+        dr.instant = false;
+        assert_eq!(
+            dr.resolve_review_modality(),
+            RefineReviewModality::DeepResearch
+        );
+        assert!(dr.resolve_review_modality().deep_research());
+
+        // Explicit `--instant` still opts in.
+        let mut instant = test_refine_args(root, vec!["mock:security"]);
+        instant.deep_research = false;
+        instant.deep_think = false;
+        instant.instant = true;
+        assert_eq!(
+            instant.resolve_review_modality(),
+            RefineReviewModality::Instant
+        );
+        assert_eq!(
+            instant.resolve_review_modality().thinking_level(),
+            ThinkingLevel::Instant
+        );
+
+        // Explicit `--deep-think`.
+        let mut dt = test_refine_args(root, vec!["mock:security"]);
+        dt.deep_research = false;
+        dt.deep_think = true;
+        dt.instant = false;
+        assert_eq!(
+            dt.resolve_review_modality(),
+            RefineReviewModality::DeepThink
+        );
+    }
+
+    // Change 1: the comprehensive `--dry-run` renderer prints the resolved
+    // roster, a per-reviewer conceptual `ah ask … --deep-think …` dispatch line
+    // (browser services) and a real `<agent> --print …` line (local agents),
+    // plus the full review-prompt instructions — and dispatches NOTHING (the
+    // renderer is a pure string function; it never calls query/commit).
+    #[test]
+    fn test_dry_run_renders_dispatches_without_side_effects() {
+        let root = std::path::Path::new("/tmp");
+        let mut args = test_refine_args(root, vec![]);
+        args.dry_run = true;
+        args.deep_research = false;
+        args.deep_think = false;
+        args.instant = false;
+
+        // Mixed roster: a browser service (conceptual `ah ask`) + a local agent
+        // (real `--print` command).
+        let providers = vec![
+            chat_reviewer(ChatService::Gemini, "security reviewer"),
+            test_reviewers(&["claude:sre"]).pop().unwrap(),
+        ];
+        let bundle_body =
+            "# File: Architecture.md\n\n## Reliability\n\n- Keep the first release simple.\n";
+        let bundles = vec![("core".to_string(), bundle_body.to_string())];
+
+        let ctx = DryRunDispatchContext {
+            providers,
+            modality: args.resolve_review_modality(),
+            query_config: test_query_config(),
+            selected_bundles: bundles,
+            notes: Vec::new(),
+        };
+        let out = args.render_dispatch_dry_run(&ctx);
+
+        // Resolved reviewer roster is shown, tagged by kind.
+        assert!(
+            out.contains("Resolved reviewer roster (2)"),
+            "roster header:\n{out}"
+        );
+        assert!(
+            out.contains("gemini:security reviewer [browser service]"),
+            "roster:\n{out}"
+        );
+        assert!(out.contains("claude:sre [local agent]"), "roster:\n{out}");
+
+        // Default modality is deep-think and is reported as such.
+        assert!(
+            out.contains("Review modality: deep-think"),
+            "modality:\n{out}"
+        );
+
+        // Conceptual `ah ask … --deep-think …` line for the browser service, in
+        // the manual-flow shape.
+        assert!(
+            out.contains(
+                "ah ask --service gemini --browser chromium --deep-think --non-interactive"
+            ),
+            "conceptual ah ask dispatch line missing:\n{out}"
+        );
+        assert!(
+            out.contains("--prompt-file bundles/core.review.md"),
+            "prompt-file:\n{out}"
+        );
+        // Real local-agent command for the agent reviewer.
+        assert!(
+            out.contains("claude --print --prompt-file bundles/core.review.md"),
+            "agent cmd:\n{out}"
+        );
+
+        // The review-prompt INSTRUCTIONS render in full (header + persona +
+        // mandatory closing section), inside delimited blocks.
+        assert!(
+            out.contains("--- BEGIN REVIEW PROMPT (gemini/security reviewer) ---"),
+            "begin:\n{out}"
+        );
+        assert!(
+            out.contains("# External Design Review"),
+            "review header:\n{out}"
+        );
+        assert!(
+            out.contains("rigorous, skeptical security reviewer"),
+            "persona:\n{out}"
+        );
+        assert!(
+            out.contains("External dependencies I could not verify"),
+            "mandatory closing section:\n{out}"
+        );
+        assert!(
+            out.contains("--- END REVIEW PROMPT (gemini/security reviewer) ---"),
+            "end:\n{out}"
+        );
+    }
+
+    // Change 1 (rigid path, end to end): `--loop rigid --dry-run` resolves
+    // providers + bundles and prints the dispatch preview WITHOUT dispatching
+    // any reviewer. A query closure that panics if ever called proves no
+    // browser/agent work happened; the ledger stays empty (no rounds recorded).
+    #[tokio::test]
+    async fn test_rigid_dry_run_no_dispatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".spec-refinement");
+
+        let mut args = test_refine_args(tmp.path(), vec!["claude:security", "claude:sre"]);
+        args.with_agents = true;
+        args.dry_run = true;
+        args.deep_research = false;
+        args.deep_think = false;
+        args.instant = false;
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+        let ledger_before = std::fs::read_to_string(&ledger_path).unwrap();
+
+        let empty_config: Config = serde_json::from_value(serde_json::json!({}))
+            .expect("empty CLI config should deserialize");
+        // Rigid dry-run must return Ok WITHOUT dispatching. `run_rigid_round`
+        // takes the dry-run branch before any query/commit is constructed.
+        args.run_rigid_round(&empty_config, &project_dir, &ledger_path).await.unwrap();
+
+        // No round was recorded: the ledger is byte-identical to bootstrap.
+        let ledger_after = std::fs::read_to_string(&ledger_path).unwrap();
+        assert_eq!(
+            ledger_before, ledger_after,
+            "rigid dry-run must not mutate the ledger"
+        );
+        // No review/triage artifacts were written.
+        assert!(
+            !ledger_root.join("reviews").exists(),
+            "no reviews dir in dry-run"
+        );
+        assert!(
+            !ledger_root.join("triage").exists(),
+            "no triage dir in dry-run"
+        );
+    }
+
+    // Change 2: `--guidance` threads into the rigid review-prompt framing (as an
+    // "## Additional reviewer guidance" section) and into the agentic driver
+    // prompt (as a "## Operator steering guidance" section). Empty leaves both
+    // unchanged.
+    #[test]
+    fn test_guidance_flows_into_review_prompt_and_driver_prompt() {
+        let reviewer = test_reviewers(&["claude:security"]).pop().unwrap();
+
+        // Rigid framing carries the guidance section verbatim.
+        let with = render_review_prompt(
+            "# File: Architecture.md\n",
+            &reviewer,
+            RefinementDomain::Spec,
+            Some("Prioritize the auth boundary and rate limits."),
+        );
+        assert!(
+            with.contains("## Additional reviewer guidance"),
+            "section:\n{with}"
+        );
+        assert!(
+            with.contains("Prioritize the auth boundary and rate limits."),
+            "text:\n{with}"
+        );
+
+        // Empty/whitespace guidance adds no section.
+        let without = render_review_prompt(
+            "# File: Architecture.md\n",
+            &reviewer,
+            RefinementDomain::Spec,
+            None,
+        );
+        assert!(
+            !without.contains("## Additional reviewer guidance"),
+            "no section when absent"
+        );
+        let blank = render_review_prompt(
+            "# File: Architecture.md\n",
+            &reviewer,
+            RefinementDomain::Spec,
+            Some("   "),
+        );
+        assert!(
+            !blank.contains("## Additional reviewer guidance"),
+            "no section for blank guidance"
+        );
+
+        // Guidance surfaces in the rigid dry-run preview too.
+        let mut args = test_refine_args(std::path::Path::new("/tmp"), vec![]);
+        args.guidance = Some("Prioritize the auth boundary and rate limits.".to_string());
+        let ctx = DryRunDispatchContext {
+            providers: vec![reviewer.clone()],
+            modality: RefineReviewModality::DeepThink,
+            query_config: test_query_config(),
+            selected_bundles: vec![("core".to_string(), "# File: Architecture.md\n".to_string())],
+            notes: Vec::new(),
+        };
+        let out = args.render_dispatch_dry_run(&ctx);
+        assert!(
+            out.contains("Operator steering guidance: Prioritize the auth boundary"),
+            "dry-run header:\n{out}"
+        );
+        assert!(
+            out.contains("## Additional reviewer guidance"),
+            "dry-run framing:\n{out}"
+        );
+    }
+
     #[tokio::test]
     async fn test_refine_apply_rejects_history_voice_during_rigid_round() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5237,6 +6190,7 @@ mod tests {
             dry_run: false,
             output_dir: tmp.path().join("specs"),
             project_name: Some("demo".to_string()),
+            guidance: None,
             reviewers: Some(vec!["mock:security".to_string(), "mock:sre".to_string()]),
             with_agents: false,
             only_agents: false,
@@ -5770,6 +6724,7 @@ mod tests {
             dry_run: false,
             output_dir: root.join("specs"),
             project_name: Some("demo".to_string()),
+            guidance: None,
             reviewers: Some(reviewers.into_iter().map(str::to_string).collect()),
             with_agents: false,
             only_agents: false,

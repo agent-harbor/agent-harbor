@@ -1833,10 +1833,12 @@ pub fn render_agent_session(
         render_search_footer(frame, footer_area, vm, theme);
     } else {
         // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a
-        // clickable "⇄ Native (F4)" segment docked at the far-right edge of the
-        // footer. Reserve its width so the target/context status never overlaps
-        // it, then draw + register the hit zone below.
-        let switch_label = crate::switchable::SWITCH_LABEL_TO_NATIVE;
+        // clickable "<key> Switch to <Agent> TUI" segment docked at the far-right
+        // edge of the footer. The label (with its dynamically-resolved key hint
+        // and the recorded agent's display name) is computed by the switchable
+        // session loop. Reserve its width so the target/context status never
+        // overlaps it, then draw + register the hit zone below.
+        let switch_label = vm.switch_affordance_label();
         let switch_width = switch_label.chars().count() as u16;
         let switch_rect = if vm.show_switch_affordance()
             && footer_area.width > switch_width + CONTENT_MARGIN_X + 1

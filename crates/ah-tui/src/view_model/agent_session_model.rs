@@ -236,6 +236,12 @@ pub struct AgentSessionViewModel {
     /// enables it; standalone renders (dashboard preview, snapshot goldens)
     /// leave it off so the footer is unchanged.
     show_switch_affordance: bool,
+
+    /// The footer runtime UI-switch affordance label (e.g. ` F4 Switch to Codex TUI `).
+    /// Computed with the dynamically-resolved key hint and recorded agent name by
+    /// the switchable session loop; empty until that loop sets it. Only rendered
+    /// when `show_switch_affordance` is enabled.
+    switch_affordance_label: String,
 }
 
 /// Mouse actions produced by hit testing in the Agent Activity view.
@@ -339,6 +345,7 @@ impl AgentSessionViewModel {
             clock: Arc::new(SystemClock),
             activity_retain_max: AGENT_ACTIVITY_RETAIN_MAX,
             show_switch_affordance: false,
+            switch_affordance_label: String::new(),
         }
     }
 
@@ -351,6 +358,18 @@ impl AgentSessionViewModel {
     /// Whether the footer runtime UI-switch affordance should render.
     pub fn show_switch_affordance(&self) -> bool {
         self.show_switch_affordance
+    }
+
+    /// Set the footer runtime UI-switch affordance label (computed with the
+    /// dynamically-resolved key hint + recorded agent name by the switchable
+    /// session loop).
+    pub fn set_switch_affordance_label(&mut self, label: impl Into<String>) {
+        self.switch_affordance_label = label.into();
+    }
+
+    /// The footer runtime UI-switch affordance label.
+    pub fn switch_affordance_label(&self) -> &str {
+        &self.switch_affordance_label
     }
 
     /// Override the retained-timeline bound (Session-Viewer-UI-Extensions M1).
