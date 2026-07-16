@@ -721,6 +721,10 @@ struct ProxyCredentialMaterial {
 /// agent at a non-default LLM endpoint. Scanned by [`llm_endpoint_egress_hosts`]
 /// so a provider override (e.g. an OpenRouter account, a self-hosted gateway)
 /// lands on the base egress allowlist accurately, not just the agent default.
+// The egress-firewall helpers below are only consumed from the
+// `#[cfg(target_os = "linux")]` sandbox arm (nftables in-netns filtering).
+// On other platforms nothing calls them.
+#[cfg(target_os = "linux")]
 const LLM_BASE_URL_ENV_NAMES: [&str; 6] = [
     "ANTHROPIC_BASE_URL",
     "OPENAI_BASE_URL",
@@ -732,6 +736,7 @@ const LLM_BASE_URL_ENV_NAMES: [&str; 6] = [
 
 /// Push the bare host of `url` onto `hosts` (case-insensitively deduplicated),
 /// skipping URLs without an authority component.
+#[cfg(target_os = "linux")]
 fn push_egress_host(hosts: &mut Vec<String>, url: &str) {
     if let Some(host) = crate::agent::extras_launch::egress_host_from_url(url) {
         if !hosts.iter().any(|existing| existing.eq_ignore_ascii_case(&host)) {
@@ -760,6 +765,7 @@ fn push_egress_host(hosts: &mut Vec<String>, url: &str) {
 ///
 /// Returns bare hosts (no scheme/port/path), matching how the in-netns
 /// filtering resolver's allowlist matches DNS QNAMEs.
+#[cfg(target_os = "linux")]
 fn llm_endpoint_egress_hosts(
     api_server: Option<&str>,
     launch_env: &[(String, String)],
@@ -804,6 +810,7 @@ fn llm_endpoint_egress_hosts(
 ///
 /// `firewall_active` mirrors that gate: true when a resolver control channel is
 /// wired (`--allow-dynamic-domains`) or an Extra already declared egress hosts.
+#[cfg(target_os = "linux")]
 fn assemble_base_egress_allowlist(
     extras_hosts: &[String],
     llm_hosts: &[String],
@@ -3209,6 +3216,12 @@ impl AgentStartArgs {
         // and injects the privileged-commands + network-access preambles (each
         // gated on its vertical). The returned guard disarms + cleans up on
         // session end (drop). Disarmed (the default) ⇒ no-op, agent unchanged.
+        // The unified sudo+egress broker depends on Unix-domain sockets,
+        // `SO_PEERCRED`/`getpeereid` peer verification, and inherited-fd
+        // resolver control channels. On Windows the `ah-sudo-broker` stubs
+        // return `Unsupported` at runtime for any arm attempt, so skip the
+        // arming step entirely rather than always failing closed here.
+        #[cfg(unix)]
         let _sudo_broker_guard = self.arm_sudo_broker(&mut config)?;
 
         // Extras (EX4): resolve the effective Extra set from the layered config
@@ -4837,6 +4850,11 @@ impl AgentStartArgs {
     /// Resolve the effective sudo-broker settings from the launch flags, the
     /// `AH_SUDO_*` env vars, and the `[sudo]` config section (this precedence,
     /// highest first).
+    ///
+    /// The unified sudo+egress broker is currently Unix-only (see the
+    /// `#[cfg(unix)]` gate on the caller). Gate this helper and
+    /// `arm_sudo_broker` below to match; the Windows launch path skips arming.
+    #[cfg(unix)]
     fn resolve_sudo_settings(&self) -> crate::agent::sudo::SudoSettings {
         use crate::agent::sudo::{SudoFlags, SudoSettings};
         let flags = SudoFlags {
@@ -4859,6 +4877,7 @@ impl AgentStartArgs {
     /// privileged-commands prompt preamble to `config`, and returns the armed
     /// broker guard (kept alive for the session). Returns `Ok(None)` when the
     /// broker is not armed (no behavior change).
+    #[cfg(unix)]
     fn arm_sudo_broker(
         &self,
         config: &mut AgentLaunchConfig,
@@ -10173,10 +10192,14 @@ mod tests {
     // ==================================================================
     // EG3 — the base egress allowlist always includes the agent's LLM
     // endpoint so a sandboxed agent can reach its model.
+    // (Gated to Linux because the callers `llm_endpoint_egress_hosts` and
+    // `assemble_base_egress_allowlist` are Linux-only: they only exist to
+    // seed the in-netns filtering resolver's allowlist.)
     // ==================================================================
 
     /// An explicit `--llm-api` / proxy URL is authoritative: its host (and only
     /// its host, no scheme/port/path) is the LLM egress host.
+    #[cfg(target_os = "linux")]
     #[test]
     fn eg3_llm_host_from_explicit_api_server() {
         let hosts =
@@ -10197,6 +10220,7 @@ mod tests {
 
     /// With no explicit override, a base-URL env the launcher injected for a
     /// non-default provider is honoured (accurate for e.g. OpenRouter accounts).
+    #[cfg(target_os = "linux")]
     #[test]
     fn eg3_llm_host_from_base_url_env() {
         let hosts = llm_endpoint_egress_hosts(
@@ -10214,6 +10238,7 @@ mod tests {
     /// provider endpoint is used (Claude → api.anthropic.com, Codex →
     /// api.openai.com). This is the common `ah claude --allow-dynamic-domains`
     /// production shape.
+    #[cfg(target_os = "linux")]
     #[test]
     fn eg3_llm_host_falls_back_to_agent_default_provider() {
         assert_eq!(
@@ -10228,6 +10253,7 @@ mod tests {
 
     /// The base allowlist admits the LLM host ALONGSIDE Extra-declared hosts when
     /// the firewall is active, and dedupes case-insensitively.
+    #[cfg(target_os = "linux")]
     #[test]
     fn eg3_base_allowlist_includes_llm_host_when_firewall_active() {
         let extras = vec!["mcp.vendor.example".to_string()];
@@ -10251,6 +10277,7 @@ mod tests {
     /// When the firewall is INACTIVE (no resolver control channel, no Extra
     /// hosts), the LLM host is NOT added — a plain open-network launch must never
     /// be silently forced onto the deny-by-default dynamic path.
+    #[cfg(target_os = "linux")]
     #[test]
     fn eg3_base_allowlist_stays_empty_when_firewall_inactive() {
         let assembled =
@@ -10264,6 +10291,7 @@ mod tests {
     /// The `--allow-dynamic-domains` case: an empty Extra host list but an active
     /// firewall (resolver control channel wired) still admits the LLM host, so a
     /// real agent launched with only the domain knob can reach its model.
+    #[cfg(target_os = "linux")]
     #[test]
     fn eg3_dynamic_domains_only_still_admits_llm_host() {
         let assembled =

@@ -7325,6 +7325,10 @@ mod tests {
     /// marker exists. Cancellation monitoring races the command it supervises,
     /// so process-tree tests use this gate to ensure they exercise cleanup of a
     /// child that was actually launched rather than cancelling during spawn.
+    /// Both callers (the sibling `spawn_review_session_status_server` helper
+    /// and `reviewer_process_cancelled_session_cleans_up_child_process_tree`)
+    /// are Unix-only, so gate this helper the same way.
+    #[cfg(unix)]
     async fn spawn_review_session_status_server_after_file(
         sessions: Vec<Session>,
         ready_file: Option<PathBuf>,
