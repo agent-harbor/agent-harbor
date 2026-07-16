@@ -192,6 +192,16 @@ in
     pkgs.git
     pkgs.jq
     pkgs.iputils
+    # Browser + computer-use stack. On NixOS these are first-class packages on
+    # every arch (unlike Debian/Ubuntu, where chromium is snap-only) — so the
+    # image is browser-capable by construction. Mirrors the nfpm hard deps.
+    pkgs.chromium # real system browser for OAuth/login surfaces (Electron is blocked there)
+    pkgs.sway # nested headless Wayland compositor for the automation browser/desktop
+    pkgs.nodejs # Appium / browser-automation runtime
+    pkgs.ffmpeg # session recording
+    pkgs.grim # screenshots (Wayland)
+    pkgs.tesseract # OCR fallback for computer-use
+    pkgs.at-spi2-core # accessibility bus for desktop automation
   ];
 
   # --------------------------------------------------------------------
