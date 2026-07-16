@@ -3646,6 +3646,55 @@ export class ApiClient {
             body: JSON.stringify(request),
         });
     }
+    // ===========================================================================
+    // Interactive Login Requests
+    // ===========================================================================
+    /**
+     * Lists login requests, optionally filtered by status.
+     *
+     * Backed by `GET /api/v1/login-requests`. A `LoginRequest` is a durable,
+     * top-level resource that turns a missing/expired provider session into a
+     * user-visible Inbox task; the WebUI blocked-bucket "LOGIN REQUIRED" card
+     * surfaces `pending` requests. See
+     * `specs/Public/Interactive-Login-Requests.md`.
+     *
+     * @param status - Optional status filter (e.g. `pending`)
+     * @returns The matching login requests
+     */
+    async listLoginRequests(status) {
+        const query = status ? `?status=${encodeURIComponent(status)}` : '';
+        return this.request(`/login-requests${query}`);
+    }
+    /**
+     * Gets a single login request by id.
+     *
+     * Backed by `GET /api/v1/login-requests/{id}`. The card polls this to observe
+     * the request advancing to `completed` (render the explicit success state) or
+     * an inline carry error (kept `pending`).
+     *
+     * @param requestId - Login request id
+     * @returns The login request record
+     */
+    async getLoginRequest(requestId) {
+        return this.request(`/login-requests/${requestId}`);
+    }
+    /**
+     * Transitions a login request to a terminal state.
+     *
+     * Backed by `POST /api/v1/login-requests/{id}/transition`. The WebUI Cancel
+     * action transitions the request to `withdrawn`, tearing down the owned
+     * surface. Only a `pending` request may transition.
+     *
+     * @param requestId - Login request id
+     * @param request - The target terminal status
+     * @returns The new status
+     */
+    async transitionLoginRequest(requestId, request) {
+        return this.request(`/login-requests/${requestId}/transition`, {
+            method: 'POST',
+            body: JSON.stringify(request),
+        });
+    }
 }
 function toUint8Array(buffer) {
     if (buffer instanceof Uint8Array) {

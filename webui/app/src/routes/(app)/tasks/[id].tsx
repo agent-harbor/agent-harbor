@@ -104,6 +104,8 @@ import { useSudoApprovals } from '../../../hooks/useSudoApprovals';
 import { SudoApprovalCard } from '../../../components/task-details/cards/SudoApprovalCard';
 import { useDomainApprovals } from '../../../hooks/useDomainApprovals';
 import { DomainApprovalCard } from '../../../components/task-details/cards/DomainApprovalCard';
+import { useLoginRequests } from '../../../hooks/useLoginRequests';
+import { LoginRequiredCard } from '../../../components/task-details/cards/LoginRequiredCard';
 import type { StatusFilter } from '../../../viewmodel/modified-files-vm';
 import { TaskDetailsLayoutVM } from '../../../viewmodel/task-details-layout-vm';
 import type { DiffSummaryStats } from '../../../viewmodel/task-diff-summary-vm';
@@ -1486,6 +1488,13 @@ export default function TaskDetailsPage() {
   // resolved. The analog of the sudo auto-mount above.
   const domainApprovals = useDomainApprovals({ sessionId: liveFocusedSessionId });
 
+  // Interactive login request (M3 auto-mount): polls the durable login-request
+  // stream and surfaces the blocked-bucket `LoginRequiredCard` — sorted ahead of
+  // async feedback — whenever a `LoginRequest` for this task is pending, keeping
+  // a just-completed request visible long enough to render its ✓ success state
+  // in place. Cancelling withdraws the request (tearing down the surface).
+  const loginRequests = useLoginRequests({ taskId: taskScopedId });
+
   const sessionInfos = createMemo((): SessionInfo[] => {
     const resp = taskSessionGraph();
     if (!resp) return [];
@@ -2175,6 +2184,16 @@ export default function TaskDetailsPage() {
                     />
                   </div>
                 </Show>
+              </Show>
+              <Show when={loginRequests.hasPending()}>
+                <div class="border-t border-bdr px-3 py-2" data-testid="login-required-host">
+                  <LoginRequiredCard
+                    vm={loginRequests.vm}
+                    revision={loginRequests.requests}
+                    onCancelled={() => loginRequests.sync()}
+                    onResolved={() => loginRequests.sync()}
+                  />
+                </div>
               </Show>
               <Show when={sudoApprovals.hasPending()}>
                 <div class="border-t border-bdr px-3 py-2" data-testid="sudo-approval-host">
