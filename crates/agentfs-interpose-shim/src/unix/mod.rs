@@ -2852,12 +2852,16 @@ mod interpose {
             s.st_dev = stat_data.st_dev;
             s.st_ino = stat_data.st_ino;
             s.st_mode = stat_data.st_mode;
-            s.st_nlink = stat_data.st_nlink as u64;
+            // `as _` lets the compiler infer the destination width: on
+            // x86_64-linux these fields are u64/i64, on aarch64-linux
+            // they're u32/i32. Hard-coding either width breaks the
+            // other; `as _` adapts.
+            s.st_nlink = stat_data.st_nlink as _;
             s.st_uid = stat_data.st_uid;
             s.st_gid = stat_data.st_gid;
             s.st_rdev = stat_data.st_rdev;
             s.st_size = st_size as i64;
-            s.st_blksize = stat_data.st_blksize as i64;
+            s.st_blksize = stat_data.st_blksize as _;
             s.st_blocks = stat_data.st_blocks as i64;
             s.st_atime = stat_data.st_atime as i64;
             s.st_atime_nsec = stat_data.st_atime_nsec as i64;
