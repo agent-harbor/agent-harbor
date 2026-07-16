@@ -115,6 +115,7 @@ All such variables are in under the "[tui.keymap]" section.
 |                                 | Stop/Pause                                    | `stop`                           | Pause, Cmd+. (macOS)                                                            |
 |                                 | Show Help                                     | `show-help`                      | ?, Ctrl+?                                                                       |
 |                                 | Delete current task                           | `delete-current-task`            | Ctrl+W (CUA/PC), Cmd+W (macOS), C-x k (Emacs)                                   |
+|                                 | Share session                                 | `share-session`                  | Ctrl+Alt+S                                                                      |
 | **Session Viewer Task Entry**   | Move to next snapshot                         | `move-to-next-snapshot`          | Ctrl+Shift+Down                                                                 |
 |                                 | Move to previous snapshot                     | `move-to-previous-snapshot`      | Ctrl+Shift+Up                                                                   |
 | **General Navigation**          | Navigate Down                                 | `navigate-down`                  | `Down`, `Alt+Down`                                                              |

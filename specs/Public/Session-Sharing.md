@@ -145,6 +145,55 @@ current viewers), so the owner always knows a session is shared. A per-scope
 confirmation is required the first time an owner mints an _Anyone with the link_
 share, because that publishes session content beyond the organization.
 
+## Sharing from the CLI and TUI
+
+The Share control is not WebUI-only. The same mint / list / revoke operations —
+against the same [REST surface](#rest-surface) and the same
+[origin resolution](#deployment-oss-server-and-the-hosted-platform) — are exposed
+from the CLI and the terminal UI, so a session started or watched from a terminal
+can be shared without opening the browser.
+
+### CLI — `ah session share`
+
+`ah session share` mints, lists, and revokes shares for a session and prints the
+resulting **permalink** to stdout (see [CLI.md](CLI.md#ah-session-share)
+for the full signature). It maps one-to-one onto the WebUI menu:
+
+- `ah session share <SESSION_ID> [--mode view|suggest|drive] [--scope
+anyone-with-link|signed-in|org-members] [--ttl <duration>] [--copy]` mints (or
+  reuses) a share for that mode+scope+TTL and prints its permalink. `--mode`
+  mirrors the segmented **Share mode** choice (`suggest` = moderated driving);
+  `--scope` mirrors **Who can open the link** and is gated by the same tenant
+  policy (a scope broader than `sharing.max-scope` is refused with the same audited
+  `403`); `--ttl` mirrors **Expiry**; `--copy` additionally places the permalink on
+  the clipboard where a clipboard is available. Minting an _anyone-with-link_ share
+  requires `--yes` (or an interactive confirmation), matching the WebUI's per-scope
+  first-time confirmation.
+- `ah session share list <SESSION_ID>` prints the active links (mode, scope,
+  expiry, current participant counts) — the **Manage** panel's link list.
+- `ah session share revoke <SESSION_ID> --link <LINK_ID>` (or `--all`) revokes,
+  matching the per-link **Revoke**.
+
+The command resolves the permalink origin from the server's `service-base-url` /
+`sharing.share-base-url` exactly as the WebUI does, so a self-hosted server prints
+links under its own domain. `--remote-server <URL>` targets a non-default server as
+with the other `ah session` verbs.
+
+### TUI — the Share affordance
+
+The [Agent Activity TUI](Agent-Activity-TUI-PRD.md) — the per-session live view —
+carries a **Share** affordance bound to `keys:share-session` (default `Ctrl+Alt+S`)
+and shown in the footer shortcut hints whenever the viewed session is shareable by
+the current user. Activating it opens a **Share popup** that mirrors the WebUI menu:
+a mode segment (**View only / Can suggest / Can drive**, collapsed to view-only for a
+completed session), a policy-gated scope choice, a TTL selector, and **Copy link**,
+which mints via `POST /api/v1/sessions/{id}/shares` and yanks the permalink into the
+kill ring / system clipboard. A **Manage** page in the same popup lists active links
+and the live roster with per-link revoke and per-participant remove/downgrade,
+mirroring the WebUI Manage panel. The footer badge shows a viewer count while any
+share is active, matching the WebUI badge. All of this drives the same endpoints and
+origin resolution as the CLI and WebUI; only the presentation differs.
+
 ## Permalink and Token Model
 
 A permalink identifies a shared session and encodes the capability to open it. The
