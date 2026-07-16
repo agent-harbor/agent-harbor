@@ -95,7 +95,7 @@
 *** Deliverables
     The x86_64 reference maps to the following aarch64 equivalents:
     - [X] Syscall instruction: ~0f 05~ → ~svc #0~ (~d4 00 00 01~) in the ~.text~ scanner (~src/syscall_scan.rs~ ~scan_syscall_sites_aarch64~). A64 is fixed 4-byte (no variable-length decode). DONE + unit-tested.
-    - [X] Syscall reg ABI: nr ~rax~/args ~rdi rsi rdx r10 r8 r9~/ret ~rax~ → nr ~x8~/args ~x0..x5~/ret ~x0~. SBI-A5a: the in-tracee EXEC route policy is A64-ported (~csrc/h1_installer_aarch64.c~) — the hand-written A64 hook stub captures the live exec args ~x0/x1/x2~, calls ~ah_h2_exec_policy(nr, x0, x1, x2, 0)~ under an AAPCS64 frame, and on Local/miss re-issues ~movz x8,#nr; svc #0~ (passthrough); the policy renders the command + issues the ~AllowlistMatchConsume~ RPC + re-execs the Route argv via ~stackable_linux_aarch64_raw_syscall6~ (all aarch64 nrs). The scanner classifies by ~movz x8,#nr~ (DONE). SBI-A5c-1 additionally A64-ports the in-tracee NON-EXEC H5 FILE policy: the ~AH_HOOK_H5_NONEXEC~ hook stub saves the full caller-saved set ~x0..x15~, calls ~ah_h5_file_policy(nr, x0..x4)~ under an AAPCS64 frame, and honors the ~{skip, rc}~ protocol returned in ~x0:x1~ (the A64 analogue of the x86_64 ~rax:rdx~ pair) — on SKIP it puts the synthetic ~rc~ in ~x0~ and branches back past the site WITHOUT re-issuing the ~svc~; on PASSTHROUGH it re-issues ~movz x8,#nr; svc #0~ and replays the relocated tail. The SBI-F1 AgentFS SSZ ~FsRequest~ byte-forwarding client is ported to ~csrc/agentfs_fs_client_aarch64.c~ (wire bytes identical — LE SSZ is arch-agnostic; only the raw-syscall nrs change: read=63 write=64 close=57 socket=198 connect=203 setsockopt=208 getpid=172 getppid=173 getuid=174 getgid=176 memfd_create=279 openat=56, cross-checked against the VM's ~<asm-generic/unistd.h>~). The H5 connect-redirect policy + the AgentFS notifier (F2/F3) remain x86_64-only.
+    - [X] Syscall reg ABI: nr ~rax~/args ~rdi rsi rdx r10 r8 r9~/ret ~rax~ → nr ~x8~/args ~x0..x5~/ret ~x0~. SBI-A5a: the in-tracee EXEC route policy is A64-ported (~csrc/h1_installer_aarch64.c~) — the hand-written A64 hook stub captures the live exec args ~x0/x1/x2~, calls ~ah_h2_exec_policy(nr, x0, x1, x2, 0)~ under an AAPCS64 frame, and on Local/miss re-issues ~movz x8,#nr; svc #0~ (passthrough); the policy renders the command + issues the ~AllowlistMatchConsume~ RPC + re-execs the Route argv via ~stackable_linux_aarch64_raw_syscall6~ (all aarch64 nrs). The scanner classifies by ~movz x8,#nr~ (DONE). SBI-A5c-1 additionally A64-ports the in-tracee NON-EXEC H5 FILE policy: the ~AH_HOOK_H5_NONEXEC~ hook stub saves the full caller-saved set ~x0..x15~, calls ~ah_h5_file_policy(nr, x0..x4)~ under an AAPCS64 frame, and honors the ~{skip, rc}~ protocol returned in ~x0:x1~ (the A64 analogue of the x86_64 ~rax:rdx~ pair) — on SKIP it puts the synthetic ~rc~ in ~x0~ and branches back past the site WITHOUT re-issuing the ~svc~; on PASSTHROUGH it re-issues ~movz x8,#nr; svc #0~ and replays the relocated tail. The SBI-F1 AgentFS SSZ ~FsRequest~ byte-forwarding client is ported to ~csrc/agentfs_fs_client_aarch64.c~ (wire bytes identical — LE SSZ is arch-agnostic; only the raw-syscall nrs change: read=63 write=64 close=57 socket=198 connect=203 setsockopt=208 getpid=172 getppid=173 getuid=174 getgid=176 memfd_create=279 openat=56, cross-checked against the VM's ~<asm-generic/unistd.h>~). SBI-A5c-3 additionally A64-ports the in-tracee H5 CONNECT-redirect policy (~ah_h5_connect_policy~, routed through the SAME ~AH_HOOK_H5_NONEXEC~ stub): a body-patched ~connect(203)~ to a redirect-matched ~AF_INET~ destination has its ~sockaddr_in~ REWRITTEN IN PLACE (in-process) to the local MITM per ~AH_H5_CONNECT_REDIRECT~ and the ~{skip=0}~ passthrough re-issues ~connect~ to the rewritten address — reaching x86_64 parity for the in-.text FAST path. ~renameat(38)~/~renameat2(276)~ under the prefix remain a documented PASSTHROUGH deferral on BOTH arches (the ~FsRequest~ interpose union has no rename verb — Open/Create/Close/Read/Write/GetAttr/Mkdir/Unlink/ReadDir/Truncate only — so a prefix-scoped rename lands on the local FS), i.e. rename is already at x86_64 parity and was never redirected there. The AgentFS notifier connect-rewrite backstop (FU1) already exists on aarch64; only the notifier F2/F3 exec/openat path is tracked separately.
     - [X] Decoder + branch relocation: ~decode_one_x86_64~ + ~relocate_window~ (rel32/rel8) → A64 fixed-width decode + relocate ~b~/~bl~ (imm26 ±128 MB), ~b.cond~/~cbz~/~cbnz~ (imm19), ~tbz~/~tbnz~ (imm14); refuses ~adr~/~adrp~/~ldr~-literal (~csrc/stackable_linux_bodypatch_aarch64.c~). DONE + proven on HW.
     - [X] Absolute-jump body-patch: ~movabs r11,hook; jmp r11~ (13 B) → ~ldr x16,#8; br x16; .quad target~ (16 B) + ~__clear_cache~. DONE + proven on HW (patched fn routes to hook).
     - [X] ptrace registers: ~PTRACE_GETREGS/SETREGS~ ~user_regs_struct~ → ~PTRACE_GETREGSET~ + ~NT_PRSTATUS~ iovec, aarch64 layout (pc/sp/regs[31]) (~src/driver.rs~, ~exec_follow.rs~, ~notifier.rs~). SBI-A2: the ~TraceeSession~ driver is ported (~src/driver_aarch64.rs~, mapped to the ~driver~ path) — GETREGSET/SETREGSET register save/restore, ~svc #0~ syscall injection (nr ~x8~, args ~x0..x5~, ret ~x0~), ~NT_ARM_TLS~ ~tpidr_el0~ thread pointer, ~x30~ link-register blob/fn returns. DONE + tested on aarch64 HW (see Verification). ~exec_follow.rs~/~notifier.rs~ still call the x86_64 driver and are ported later (H4b/H3).
@@ -165,9 +165,42 @@
       LOCALLY (passthrough) and did NOT leak into the overlay. Full aarch64 suite
       green in the VM: lib 24 passed; hybrid-h5-interpose 1; hybrid-backstop 1;
       hybrid-exec-route 1; elf-loader/driver aarch64 2+1; 0 failed, 0 ignored;
-      ~cargo build -p ah-static-inject~ clean. NOTE: this proves the FILE redirect
-      + byte-forwarding path only; the H5 connect-redirect policy and the external
-      USER_NOTIF notifier (F2/F3) remain x86_64-only.
+      ~cargo build -p ah-static-inject~ clean. NOTE: this bullet proves the FILE
+      redirect + byte-forwarding path; the H5 connect-redirect policy is now ALSO
+      ported (see SBI-A5c-3); the external USER_NOTIF notifier F2/F3 exec/openat
+      path remains x86_64-only.
+    - SBI-A5c-3 (H5 connect-redirect, GREEN on aarch64 HW): the in-tracee NON-EXEC
+      H5 connect-redirect policy is now A64-ported and proven end-to-end on a
+      static-pie aarch64 musl fixture, POST-DETACH with NO tracer attached.
+      ~ah_h5_connect_policy~ (byte-identical logic to the x86_64 port, incl.
+      ~ah_parse_ipv4~/~ah_parse_ip_port~) is routed through the existing
+      ~AH_HOOK_H5_NONEXEC~ ~{skip,rc}~ stub: on a redirect-matched ~AF_INET~ dest
+      it rewrites the ~sockaddr_in~ (~sin_port~/~sin_addr~, both BE) IN PLACE to
+      the local MITM per ~AH_H5_CONNECT_REDIRECT~ and returns ~skip=0~, so the
+      stub re-issues ~movz x8,#203; svc #0~ against the rewritten address; a
+      non-matching / non-AF_INET / no-config dest passes through unchanged.
+      ~tests/hybrid_h5_interpose_aarch64.rs::a5c_connect_redirected_to_local_mitm_listener_aarch64~
+      (sibling of ~hybrid_h5_interpose.rs~'s connect case) builds a fixture that
+      ~socket(198)~ + ~connect(203)~ to a FIXED unroutable dest (~203.0.113.7:9~,
+      TEST-NET-3) via a ~movz x8,#203; svc #0~ stub with a 4-~nop~ tail; injects
+      the aarch64 hybrid shim → scan ~svc~ → body-patch ONLY the connect(203)
+      site with the A64 ~AH_HOOK_H5_NONEXEC~ hook → DETACH. A mock TCP listener on
+      ~127.0.0.1:<ephemeral>~ is the redirect TO target (it accepts + replies
+      'R'); FROM (~203.0.113.7:9~) has no listener. Observed (real, post-detach,
+      no tracer): ~connect ok~ + ~reply=R~ — the connect landed on the local MITM,
+      proving the sockaddr was rewritten in place (an unroutable FROM could not
+      have answered). Shim verified still ~0 DT_NEEDED~ / 0 undefined dynsyms with
+      ~ah_h5_connect_policy~ folded in. Full aarch64 ~cargo test -p
+      ah-static-inject~ suite green: 44 tests, 0 failed, 0 ignored, no hang;
+      ~cargo build -p ah-static-inject~ warning-clean. NOTE (rename, honest): the
+      ~renameat~/~renameat2~ sites are classified into the H5 file policy on both
+      arches but PASS THROUGH to the local FS — the ~agentfs-proto~ ~FsRequest~
+      interpose union has NO rename verb (Open/Create/Close/Read/Write/GetAttr/
+      Mkdir/Unlink/ReadDir/Truncate only) and the real ~serve_inplace_fs_connection~
+      sink cannot serve one, so a "rename observable at the sink" outcome is not
+      achievable on EITHER arch. aarch64 rename therefore already matches the
+      x86_64 documented deferral; it was never redirected on x86_64, so no
+      x86_64-vs-aarch64 rename gap exists to close.
     - SBI-A5c-2 (external USER_NOTIF notifier — F3 missed-exec REWRITE + F2
       missed-openat REDIRECT, GREEN on aarch64 HW): the external notifier that
       services a scan-MISSED exec/openat routed to ~SECCOMP_RET_USER_NOTIF~ is

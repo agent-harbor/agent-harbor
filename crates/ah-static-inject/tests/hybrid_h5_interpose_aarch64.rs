@@ -39,7 +39,7 @@
 
 use std::ffi::CString;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -433,4 +433,153 @@ fn a5c_file_write_redirected_to_interpose_server_with_local_passthrough_aarch64(
     );
 
     drop(server);
+}
+
+// ---------------------------------------------------------------------------
+// CONNECT REDIRECT (aarch64) — the sibling of hybrid_h5_interpose.rs's
+// `h5_connect_redirected_to_local_mitm_listener`. A body-patched connect(203)
+// to a redirect-matched AF_INET dest has its sockaddr_in REWRITTEN IN PLACE by
+// the in-.text H5 non-exec hook (ah_h5_connect_policy) to a local MITM address
+// per AH_H5_CONNECT_REDIRECT; the passthrough then re-issues connect there.
+// ---------------------------------------------------------------------------
+
+/// Build a static-pie aarch64 musl fixture that connects to a fixed AF_INET dest
+/// (203.0.113.7:9 — TEST-NET-3, unroutable, so a reply can ONLY come from the
+/// redirect target) and, on success, writes a byte then reads a 1-byte reply,
+/// printing it. The connect(203) stub carries a 4-`nop` tail so the 16-byte
+/// abs-jump patch has a relocatable post-`svc` window; socket/write/read stubs
+/// are plain (not patched).
+fn build_connect_fixture(dir: &Path, musl: &str) -> Option<PathBuf> {
+    let src = dir.join("a5c_connect_fixture.c");
+    let bin = dir.join("a5c_connect_fixture");
+    // socket(AF_INET=2, SOCK_STREAM=1, 0) = nr 198 ; connect = nr 203 ;
+    // write = 64 ; read = 63. sockaddr_in: family(2 LE) port(BE) addr(BE) + pad.
+    let source = r#"
+static long stub_socket(long d, long t, long p){
+  register long x0 __asm__("x0") = d;
+  register long x1 __asm__("x1") = t;
+  register long x2 __asm__("x2") = p;
+  __asm__ volatile("mov x8, #198\n\t svc #0\n\t"
+    : "+r"(x0) : "r"(x1),"r"(x2) : "x8","memory");
+  return x0;
+}
+static long stub_connect(long fd, const void *sa, long len){
+  register long x0 __asm__("x0") = fd;
+  register long x1 __asm__("x1") = (long)sa;
+  register long x2 __asm__("x2") = len;
+  __asm__ volatile("mov x8, #203\n\t svc #0\n\t nop\n\t nop\n\t nop\n\t nop\n\t"
+    : "+r"(x0) : "r"(x1),"r"(x2) : "x8","memory");
+  return x0;
+}
+static long stub_write(long fd, const char *b, long n){
+  register long x0 __asm__("x0") = fd;
+  register long x1 __asm__("x1") = (long)b;
+  register long x2 __asm__("x2") = n;
+  __asm__ volatile("mov x8, #64\n\t svc #0\n\t"
+    : "+r"(x0) : "r"(x1),"r"(x2) : "x8","memory");
+  return x0;
+}
+static long stub_read(long fd, char *b, long n){
+  register long x0 __asm__("x0") = fd;
+  register long x1 __asm__("x1") = (long)b;
+  register long x2 __asm__("x2") = n;
+  __asm__ volatile("mov x8, #63\n\t svc #0\n\t"
+    : "+r"(x0) : "r"(x1),"r"(x2) : "x8","memory");
+  return x0;
+}
+static void wr2(const char*s){ long n=0; while(s[n]) n++; stub_write(2,s,n); }
+int main(void){
+  wr2("FIXTURE start\n");
+  long fd = stub_socket(2,1,0);
+  if (fd < 0) { wr2("socket failed\n"); return 1; }
+  unsigned char sa[16];
+  for (int i=0;i<16;i++) sa[i]=0;
+  sa[0]=2; sa[1]=0;             /* AF_INET */
+  sa[2]=0x00; sa[3]=0x09;       /* port 9 (BE) */
+  sa[4]=203; sa[5]=0; sa[6]=113; sa[7]=7; /* 203.0.113.7 (BE) */
+  long c = stub_connect(fd, sa, 16);
+  if (c < 0) { wr2("connect failed\n"); return 2; }
+  wr2("connect ok\n");
+  stub_write(fd, "X", 1);
+  char reply[2]={0,0};
+  long r = stub_read(fd, reply, 1);
+  if (r == 1) { wr2("reply="); stub_write(2, reply, 1); wr2("\n"); }
+  wr2("FIXTURE done\n");
+  return 0;
+}
+"#;
+    fs::write(&src, source).expect("write connect fixture");
+    compile_static_pie(musl, &src, &bin).then_some(bin)
+}
+
+/// Bind a mock TCP listener on 127.0.0.1:<ephemeral>. On accept it reads a byte
+/// and replies 'R'. Returns the port + a join handle.
+fn spawn_mock_tcp_listener() -> (u16, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock tcp");
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut b = [0u8; 1];
+            let _ = stream.read(&mut b);
+            let _ = stream.write_all(b"R");
+            let _ = stream.flush();
+        }
+    });
+    (port, handle)
+}
+
+#[test]
+fn a5c_connect_redirected_to_local_mitm_listener_aarch64() {
+    if ptrace_scope() >= 2 {
+        eprintln!("SKIP: kernel.yama.ptrace_scope >= 2; needs <= 1.");
+        return;
+    }
+    let musl = match find_musl_gcc() {
+        Some(m) => m,
+        None => {
+            eprintln!("SKIP: no musl-gcc to build the static-pie aarch64 connect fixture.");
+            return;
+        }
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shim = match build_shim(dir.path()) {
+        Some(s) => s,
+        None => return,
+    };
+    assert_shim_self_contained(&shim);
+
+    let fixture = match build_connect_fixture(dir.path(), &musl) {
+        Some(f) => f,
+        None => return,
+    };
+
+    // TO: a mock MITM listener on 127.0.0.1:<port> that ACCEPTS + replies 'R'.
+    // FROM (203.0.113.7:9) is TEST-NET-3 and has no listener — a reply is only
+    // possible if the sockaddr was rewritten to the TO address.
+    let (port, listener) = spawn_mock_tcp_listener();
+    eprintln!("mock MITM listener on 127.0.0.1:{port}");
+
+    let env = vec![
+        format!("PATH={}", std::env::var("PATH").unwrap_or_default()),
+        format!("AH_H5_CONNECT_REDIRECT=203.0.113.7:9=127.0.0.1:{port}"),
+    ];
+    // Patch only the connect(203) site; the redirect happens in-.text.
+    let captured = match run_patched(&fixture, &shim, &env, &[203]) {
+        Some(c) => c,
+        None => return,
+    };
+    eprintln!("=== aarch64 connect-redirect captured ===\n{captured}");
+
+    // The connect landed on the local MITM (203.0.113.7:9 is unroutable, so a
+    // successful reply proves the sockaddr was rewritten to the local listener).
+    assert!(
+        captured.contains("connect ok"),
+        "the redirected connect must have succeeded on the local MITM: {captured:?}"
+    );
+    assert!(
+        captured.contains("reply=R"),
+        "the MITM listener (the redirect TO target) must have answered — proving \
+         the sockaddr was rewritten in place and FROM never accepted: {captured:?}"
+    );
+    let _ = listener.join();
 }

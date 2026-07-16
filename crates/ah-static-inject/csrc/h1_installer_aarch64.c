@@ -454,8 +454,14 @@ long ah_h2_exec_policy(long nr, long a1, long a2, long a3, long a4) {
  *
  * Env is read from /proc/self/environ (non-exec syscalls carry no envp), all via
  * raw syscalls so the shim stays zero-DT_NEEDED. renameat/renameat2 under the
- * prefix are passed through (no FsRequest rename verb) — a documented deferral,
- * matching x86_64. connect-redirect is NOT ported here (x86_64-only for now).
+ * prefix are passed through (the FsRequest interpose union has no rename verb) —
+ * a documented deferral, matching x86_64.
+ *
+ * connect-redirect (ah_h5_connect_policy, below) is now ALSO ported here — a
+ * body-patched connect(2) to a redirect-matched AF_INET destination has its
+ * sockaddr_in REWRITTEN IN PLACE (in-process) to a local MITM address per
+ * AH_H5_CONNECT_REDIRECT, then the H5 non-exec passthrough re-issues connect to
+ * the rewritten address. This reaches x86_64 parity for the in-.text FAST path.
  * ========================================================================== */
 
 #define AH_NR_openat    56
@@ -619,6 +625,118 @@ struct ah_h5_ctl ah_h5_file_policy(long nr, long a1, long a2, long a3, long a4,
   }
   struct ah_h5_ctl ctl = {skip, rc};
   return ctl;
+}
+
+/* Parse "A.B.C.D" into a host-order u32, or return 0 (an invalid/reserved value
+ * we treat as no-match) on malformed input. Byte-identical to the x86_64 port. */
+static unsigned int ah_parse_ipv4(const char *s, const char *end) {
+  unsigned int acc = 0;
+  int octet = 0, ndigits = 0, dots = 0, val = 0;
+  const char *p = s;
+  while (p < end) {
+    char c = *p++;
+    if (c >= '0' && c <= '9') {
+      val = val * 10 + (c - '0');
+      ndigits++;
+      if (val > 255) return 0;
+    } else if (c == '.') {
+      if (ndigits == 0) return 0;
+      acc = (acc << 8) | (unsigned int)val;
+      octet++; dots++; val = 0; ndigits = 0;
+      if (dots > 3) return 0;
+    } else {
+      return 0;
+    }
+  }
+  if (ndigits == 0 || dots != 3) return 0;
+  acc = (acc << 8) | (unsigned int)val;
+  (void)octet;
+  return acc; /* host order; caller converts to BE for sin_addr */
+}
+
+/* Parse "IP:PORT" from `s`..`end`; write host-order ip + port. Returns 1 on
+ * success, 0 on malformed input. Byte-identical to the x86_64 port. */
+static int ah_parse_ip_port(const char *s, const char *end, unsigned int *ip,
+                            unsigned int *port) {
+  const char *colon = (const char *)0;
+  for (const char *p = s; p < end; p++) {
+    if (*p == ':') colon = p;
+  }
+  if (!colon) return 0;
+  unsigned int v = ah_parse_ipv4(s, colon);
+  if (v == 0) return 0;
+  unsigned int pv = 0; int nd = 0;
+  for (const char *p = colon + 1; p < end; p++) {
+    if (*p < '0' || *p > '9') return 0;
+    pv = pv * 10 + (unsigned int)(*p - '0');
+    nd++;
+    if (pv > 65535) return 0;
+  }
+  if (nd == 0) return 0;
+  *ip = v; *port = pv;
+  return 1;
+}
+
+/* The connect(2) redirect policy. `nr` is 203 (connect); the args are the LIVE
+ * syscall registers: x0=sockfd x1=sockaddr* x2=addrlen. If the destination
+ * (AF_INET) matches a configured redirect rule (AH_H5_CONNECT_REDIRECT =
+ * "FROMIP:PORT=TOIP:PORT"), the sockaddr is REWRITTEN IN PLACE to the redirect
+ * target and the policy returns PASSTHROUGH so the re-issued connect goes to the
+ * local MITM address (mirroring the shim's net_redirect). Non-matching / non-AF_
+ * INET / no config → passthrough unchanged. Byte-identical logic to x86_64. */
+struct ah_h5_ctl ah_h5_connect_policy(long nr, long a1, long a2, long a3);
+struct ah_h5_ctl ah_h5_connect_policy(long nr, long a1, long a2, long a3) {
+  struct ah_h5_ctl pass = {0, 0};
+  (void)nr; (void)a1;
+  unsigned char *sa = (unsigned char *)(uintptr_t)a2;
+  long addrlen = a3;
+  if (!sa || addrlen < 8) return pass;
+
+  /* AF_INET only (family is a u16 at offset 0). sockaddr_in:
+   *   u16 sin_family; u16 sin_port(BE); u32 sin_addr(BE). */
+  unsigned int fam = (unsigned int)sa[0] | ((unsigned int)sa[1] << 8);
+  if (fam != 2 /*AF_INET*/) return pass;
+  unsigned int cur_port = ((unsigned int)sa[2] << 8) | (unsigned int)sa[3];
+  unsigned int cur_ip =
+      ((unsigned int)sa[4] << 24) | ((unsigned int)sa[5] << 16) |
+      ((unsigned int)sa[6] << 8) | (unsigned int)sa[7];
+
+  struct ah_arena arena;
+  if (!ah_arena_init(&arena, 1 << 17)) return pass; /* 128 KiB (environ + vec) */
+  char **envp = ah_read_environ(&arena);
+  const char *rules = ah_env_lookup(envp, "AH_H5_CONNECT_REDIRECT");
+  if (!rules || !rules[0]) return pass;
+
+  /* rules is a comma-separated list of FROM=TO. Find a FROM matching the
+   * current destination and rewrite in place to TO. */
+  const char *p = rules;
+  while (*p) {
+    const char *seg = p;
+    while (*p && *p != ',') p++;
+    const char *seg_end = p;
+    if (*p == ',') p++;
+    /* split seg on '=' */
+    const char *eq = (const char *)0;
+    for (const char *q = seg; q < seg_end; q++) {
+      if (*q == '=') { eq = q; break; }
+    }
+    if (!eq) continue;
+    unsigned int fip, fport, tip, tport;
+    if (!ah_parse_ip_port(seg, eq, &fip, &fport)) continue;
+    if (!ah_parse_ip_port(eq + 1, seg_end, &tip, &tport)) continue;
+    if (fip == cur_ip && fport == cur_port) {
+      /* Rewrite sin_port + sin_addr in place (both big-endian on the wire). */
+      sa[2] = (unsigned char)((tport >> 8) & 0xff);
+      sa[3] = (unsigned char)(tport & 0xff);
+      sa[4] = (unsigned char)((tip >> 24) & 0xff);
+      sa[5] = (unsigned char)((tip >> 16) & 0xff);
+      sa[6] = (unsigned char)((tip >> 8) & 0xff);
+      sa[7] = (unsigned char)(tip & 0xff);
+      break;
+    }
+  }
+  /* Passthrough: the (possibly-rewritten) sockaddr is re-issued by the stub. */
+  return pass;
 }
 
 /* ==========================================================================
@@ -906,6 +1024,12 @@ long ah_h1_install(unsigned long req_addr) {
        * the byte lifecycle (Write/Read/Close over agentfs-proto) for the fds it
        * minted at a forwarded openat. */
       policy_fn = (unsigned long)(uintptr_t)&ah_h5_file_policy;
+      policy_kind = AH_HOOK_H5_NONEXEC;
+    } else if (nr == AH_NR_connect) {
+      /* SBI-H5 connect-redirect: the same {skip,rc} non-exec stub. The policy
+       * rewrites the sockaddr IN PLACE and returns passthrough, so the stub
+       * re-issues connect to the (possibly-rewritten) local MITM address. */
+      policy_fn = (unsigned long)(uintptr_t)&ah_h5_connect_policy;
       policy_kind = AH_HOOK_H5_NONEXEC;
     }
 
