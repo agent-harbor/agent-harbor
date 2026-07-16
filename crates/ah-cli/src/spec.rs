@@ -2595,16 +2595,171 @@ fn bundle_topic(bundle_name: &str, bundle_content: &str) -> BundleTopic {
             name.ends_with(".md").then(|| name.to_string())
         })
         .collect::<BTreeSet<_>>();
+    // Distinctive content tokens make on-topic detection content-based rather than
+    // filename-based: a thorough review of a cross-referencing spec legitimately
+    // names foreign `.md` files (the mandatory "External dependencies I could not
+    // verify" section), so we must recognise a review by the vocabulary of the
+    // subsystem it actually engages, not by which filenames it cites.
+    let mut content_tokens = collect_distinctive_tokens(bundle_content);
+    // The stems of the bundle's own files are strong on-topic anchors even when the
+    // reviewer paraphrases the filename (e.g. `enterprise-control-plane` for
+    // `Enterprise-Control-Plane.md`).
+    for file in &files {
+        if let Some(stem) = file.strip_suffix(".md") {
+            let stem = stem.to_ascii_lowercase();
+            if stem.len() >= MIN_DISTINCTIVE_TOKEN_LEN {
+                content_tokens.insert(stem);
+            }
+        }
+    }
     BundleTopic {
         bundle_name: bundle_name.to_string(),
         files,
+        content_tokens,
     }
 }
+
+/// Minimum length for a token to count as "distinctive" (short tokens are too
+/// generic to tie a review to a specific subsystem).
+const MIN_DISTINCTIVE_TOKEN_LEN: usize = 6;
+
+/// Number of distinctive bundle tokens a review must share to be classed on-topic
+/// on content grounds alone (when it names none of the bundle's files or name).
+const ON_TOPIC_TOKEN_THRESHOLD: usize = 3;
+
+/// Ubiquitous words that appear across essentially every spec and therefore carry
+/// no signal about which subsystem a review engages.
+const GENERIC_CONTENT_TOKENS: &[&str] = &[
+    "should",
+    "shall",
+    "system",
+    "design",
+    "review",
+    "section",
+    "policy",
+    "policies",
+    "server",
+    "client",
+    "request",
+    "requests",
+    "response",
+    "service",
+    "services",
+    "verify",
+    "verified",
+    "version",
+    "example",
+    "content",
+    "control",
+    "region",
+    "regions",
+    "default",
+    "failure",
+    "failover",
+    "scenario",
+    "recommended",
+    "location",
+    "problem",
+    "severity",
+    "finding",
+    "findings",
+    "specification",
+    "document",
+    "bundle",
+    "external",
+    "dependencies",
+    "subsystem",
+    "current",
+    "update",
+    "updated",
+    "changed",
+    "internal",
+    "provider",
+    "operation",
+    "operations",
+    "generation",
+    "process",
+    "processed",
+    "support",
+    "database",
+    "network",
+    "state",
+    "states",
+    "record",
+    "records",
+    "value",
+    "values",
+    "change",
+    "changes",
+    "column",
+    "unique",
+    "index",
+    "table",
+    "tables",
+    "schema",
+    "schemas",
+    "identity",
+    "identifier",
+];
 
 #[derive(Debug, Clone)]
 struct BundleTopic {
     bundle_name: String,
     files: BTreeSet<String>,
+    content_tokens: BTreeSet<String>,
+}
+
+/// Extract distinctive vocabulary from bundle content: `snake_case` identifiers,
+/// and backtick-delimited identifiers. Generic words are filtered out so the set is
+/// reasonably specific to this bundle. All tokens are lowercased.
+fn collect_distinctive_tokens(bundle_content: &str) -> BTreeSet<String> {
+    let generic: BTreeSet<&str> = GENERIC_CONTENT_TOKENS.iter().copied().collect();
+    let mut tokens = BTreeSet::new();
+
+    // snake_case identifiers anywhere in the prose (e.g. `auth_domain_policy`).
+    for word in bundle_content.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {
+        let word = word.trim_matches('_');
+        if word.len() < MIN_DISTINCTIVE_TOKEN_LEN {
+            continue;
+        }
+        // Require a snake_case shape (an internal underscore joining alnum runs):
+        // these are the schema/field identifiers that pin a review to a subsystem.
+        if word.contains('_') && word.chars().any(|c| c.is_ascii_alphabetic()) {
+            let lowered = word.to_ascii_lowercase();
+            if !generic.contains(lowered.as_str()) {
+                tokens.insert(lowered);
+            }
+        }
+    }
+
+    // Backtick-delimited identifiers, including single-word ones that are long
+    // enough to be distinctive (e.g. `verified_domain`, `include_subdomains`).
+    for segment in bundle_content.split('`').skip(1).step_by(2) {
+        add_delimited_token(segment, &generic, &mut tokens);
+    }
+
+    tokens
+}
+
+fn add_delimited_token(segment: &str, generic: &BTreeSet<&str>, tokens: &mut BTreeSet<String>) {
+    let token = segment.trim();
+    // Only keep single-token identifiers (no whitespace): backticked code spans
+    // that are whole clauses are not distinctive vocabulary.
+    if token.is_empty() || token.chars().any(char::is_whitespace) {
+        return;
+    }
+    let token: String = token
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '-')
+        .collect();
+    let token = token.trim_matches(|ch| ch == '_' || ch == '-');
+    if token.len() < MIN_DISTINCTIVE_TOKEN_LEN {
+        return;
+    }
+    let lowered = token.to_ascii_lowercase();
+    if !generic.contains(lowered.as_str()) {
+        tokens.insert(lowered);
+    }
 }
 
 fn review_is_on_topic(review_output: &str, topic: &BundleTopic) -> bool {
@@ -2617,16 +2772,55 @@ fn review_is_on_topic(review_output: &str, topic: &BundleTopic) -> bool {
         })
         .collect::<BTreeSet<_>>();
 
+    // Vacuous case: a review that names no `.md` files carries no filename signal to
+    // adjudicate. Stay lenient — a false rejection aborts the whole campaign.
     if referenced_files.is_empty() {
         return true;
     }
 
-    if referenced_files.iter().any(|file| !topic.files.contains(file)) {
-        return false;
+    // Positive signal 1: the review names one of this bundle's files, or a file's
+    // stem (the reviewer sometimes paraphrases `Foo-Bar.md` as `foo-bar`).
+    let names_own_file = referenced_files.iter().any(|file| topic.files.contains(file))
+        || topic.files.iter().any(|file| {
+            file.strip_suffix(".md")
+                .map(|stem| {
+                    stem.len() >= MIN_DISTINCTIVE_TOKEN_LEN
+                        && lowered.contains(&stem.to_ascii_lowercase())
+                })
+                .unwrap_or(false)
+        });
+    if names_own_file {
+        return true;
     }
 
-    lowered.contains(&topic.bundle_name.to_ascii_lowercase())
-        || referenced_files.iter().any(|file| topic.files.contains(file))
+    // Positive signal 2: the review mentions the bundle name.
+    if lowered.contains(&topic.bundle_name.to_ascii_lowercase()) {
+        return true;
+    }
+
+    // Positive signal 3: the review shares enough of this bundle's distinctive
+    // vocabulary — this is what recognises a thorough, on-topic review that cites
+    // foreign specs only in its mandatory external-dependencies section.
+    let shared_tokens = topic
+        .content_tokens
+        .iter()
+        .filter(|token| lowered.contains(token.as_str()))
+        .count();
+    if shared_tokens >= ON_TOPIC_TOKEN_THRESHOLD {
+        return true;
+    }
+
+    // No positive signal. Foreign `.md` mentions alone MUST NOT reject a review, so
+    // classify as off-topic only when the review clearly engages a DIFFERENT
+    // subsystem: it references foreign files, names none of this bundle's
+    // files/stems/name, and shares essentially none of its distinctive vocabulary.
+    // When the bundle has no distinctive vocabulary of its own to compare against
+    // (nothing to be "different" from), default to on-topic (lenient).
+    if topic.content_tokens.is_empty() {
+        return true;
+    }
+    let references_foreign = referenced_files.iter().any(|file| !topic.files.contains(file));
+    !(references_foreign && shared_tokens == 0)
 }
 
 fn render_review_prompt(
@@ -5360,12 +5554,139 @@ mod tests {
         assert!(subsystem_contradictory_keys(&project_dir, &topic).is_empty());
     }
 
+    /// A faithful representative excerpt of a real ChatGPT review that was rejected
+    /// twice (aborting a campaign) despite being rigorously on-topic. It reviews
+    /// Enterprise-Control-Plane content by section/identifier and, as the review
+    /// prompt MANDATES, names foreign specs in its "External dependencies I could
+    /// not verify" section. It mentions neither the bundle name (`full-spec`) nor
+    /// the literal `Enterprise-Control-Plane.md`, so only a content-based check can
+    /// classify it correctly.
+    const ONTOPIC_ECP_REVIEW: &str = "\
+External Design Review\n\
+Disposition: REJECT for Enterprise GA in the current form.\n\n\
+Finding 1 — Auth Domain Gate can fail open\n\
+SEVERITY: CRITICAL\n\
+Exact location: §1.1.2 \"Domain normalization\"; §3.1 auth_domain_policy and the \
+login-match rule.\n\
+Precise problem: The design conflates the claimed FQDN with its registrable eTLD+1. \
+With include_subdomains=true the rule covers every subdomain of example.com. \
+auth_domain_policy.verified_domain is documented as an eTLD+1 even though its source \
+can be a delegated FQDN.\n\
+Recommended fix: the only valid match is login_domain == claim_fqdn OR \
+include_subdomains AND login_domain ends with the claim. Retain registrable_domain \
+separately from claim_fqdn_normalized.\n\n\
+Finding 2 — Residency label can claim a migration completed before any data moved\n\
+SEVERITY: CRITICAL\n\
+Precise problem: tenant_policy.data_region is directly mutable. There is no invariant \
+tying the residency label to actual placement. current_org_id routing switches before \
+the physical migration occurs.\n\n\
+External dependencies I could not verify\n\
+This review was limited to the supplied bundle. I could not verify:\n\
+- The referenced Platform-Threat-Model.md, Platform-Commercial.md, \
+Platform-Hosted-Front-Door-and-Identity.md, or Durable-Execution-State-and-HA.md. \
+They may describe compensating controls, but those controls are not incorporated into \
+this bundle's operative schemas.\n";
+
+    /// An Enterprise-Control-Plane-like bundle carrying the distinctive identifiers
+    /// the on-topic review engages.
+    const ECP_BUNDLE: &str = "\
+# File: Enterprise-Control-Plane.md\n\n\
+# Enterprise Control Plane\n\n\
+## 1.1.2 Domain normalization\n\n\
+The `auth_domain_policy` binds a `verified_domain` to a tenant. When \
+`include_subdomains` is true the policy covers descendants. Store \
+`current_org_id` on each session.\n";
+
+    #[test]
+    fn test_review_is_on_topic_accepts_review_that_names_external_dependency_specs() {
+        // Regression: a rigorous review that engages this bundle's content but names
+        // foreign specs only in its mandatory external-dependencies section must be
+        // classed ON-TOPIC. Under the old "any foreign .md ⇒ off-topic" rule this
+        // returned false and aborted the campaign.
+        let topic = bundle_topic("full-spec", ECP_BUNDLE);
+        // The bundle's distinctive vocabulary is captured for content matching.
+        assert!(topic.content_tokens.contains("auth_domain_policy"));
+        assert!(topic.content_tokens.contains("verified_domain"));
+        assert!(topic.content_tokens.contains("include_subdomains"));
+        assert!(topic.content_tokens.contains("current_org_id"));
+        // The review names 4 foreign specs but shares this bundle's vocabulary.
+        assert!(
+            review_is_on_topic(ONTOPIC_ECP_REVIEW, &topic),
+            "a review that engages the bundle's identifiers must be on-topic even \
+             when it names external-dependency specs"
+        );
+    }
+
+    #[test]
+    fn test_review_is_on_topic_rejects_different_subsystem() {
+        // The off-topic guard is preserved: a review entirely about a DIFFERENT
+        // subsystem — names only foreign files, engages none of the bundle's
+        // vocabulary — must still be rejected.
+        let topic = bundle_topic("full-spec", ECP_BUNDLE);
+        let off_topic = "\
+External Design Review\n\
+Finding 1 — Payments settlement ledger lacks idempotent capture\n\
+SEVERITY: HIGH\n\
+Location: Payments.md / Settlement Ledger\n\
+Problem: The settlement ledger in Billing.md does not reconcile card chargebacks \
+via dual-entry bookkeeping, and the invoice_dunning_state machine has no terminal \
+write-off transition.\n";
+        assert!(
+            !review_is_on_topic(off_topic, &topic),
+            "a review about a genuinely different subsystem must stay off-topic"
+        );
+    }
+
+    #[test]
+    fn test_review_is_on_topic_names_own_file_or_stem() {
+        let topic = bundle_topic("full-spec", ECP_BUNDLE);
+        // Directly naming the bundle's file is on-topic even without shared tokens.
+        assert!(review_is_on_topic(
+            "The design in Enterprise-Control-Plane.md needs work. See also Other.md.",
+            &topic
+        ));
+        // Naming the file's stem (paraphrased) is also on-topic.
+        assert!(review_is_on_topic(
+            "The enterprise-control-plane subsystem, per Platform-Commercial.md, is fine.",
+            &topic
+        ));
+    }
+
+    #[test]
+    fn test_review_is_on_topic_vacuous_when_no_files_named() {
+        let topic = bundle_topic("full-spec", ECP_BUNDLE);
+        // No `.md` references at all → lenient (on-topic).
+        assert!(review_is_on_topic(
+            "SEVERITY: LOW\nProblem: nothing to add.\n",
+            &topic
+        ));
+    }
+
+    #[test]
+    fn test_bundle_topic_filters_generic_tokens() {
+        let topic = bundle_topic("full-spec", ECP_BUNDLE);
+        // Distinctive schema identifiers are kept.
+        assert!(topic.content_tokens.contains("auth_domain_policy"));
+        // The bundle's own file stem is an anchor token.
+        assert!(topic.content_tokens.contains("enterprise-control-plane"));
+    }
+
     #[tokio::test]
     async fn test_refine_rejects_off_topic_review() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
 
         let project_dir = seed_refine_project(tmp.path());
+        // Give the bundle distinctive vocabulary so off-topic detection is
+        // content-based: a review that engages a different subsystem shares none of
+        // these `retry_budget_ms` / `circuit_breaker_state` identifiers.
+        std::fs::write(
+            project_dir.join("Architecture.md"),
+            "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n- \
+             The `retry_budget_ms` and `circuit_breaker_state` fields govern \
+             remote_dependency_backoff.\n",
+        )
+        .unwrap();
         let ledger_root = tmp.path().join(".spec-refinement");
         let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
         // Single rigid round: this test seeds exactly one round of mock responses.
@@ -5374,11 +5695,15 @@ mod tests {
             args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
 
         let responses = Arc::new(Mutex::new(VecDeque::from([
+            // Off-topic: this review is entirely about a DIFFERENT subsystem. It
+            // names only a foreign file and shares none of the bundle's distinctive
+            // identifiers — so it is rejected on content grounds, not merely because
+            // it happens to cite a foreign `.md`.
             String::from(
-                "SEVERITY: HIGH\nLocation: Payments.md / Retry Budget\nProblem: The payments subsystem is missing retry caps.\n",
+                "SEVERITY: HIGH\nLocation: Payments.md / Settlement Ledger\nProblem: The payments settlement ledger lacks idempotent capture and dual-entry reconciliation for card chargebacks.\n",
             ),
             String::from(
-                "SEVERITY: HIGH\nLocation: Architecture.md / Reliability\nProblem: Architecture.md omits bounded retries.\n",
+                "SEVERITY: HIGH\nLocation: Architecture.md / Reliability\nProblem: Architecture.md omits bounded retries for remote_dependency_backoff.\n",
             ),
             String::from(
                 "- STATUS: ACCEPT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: Define retry budgets and circuit breaking.\n  INSTRUCTION: Specify bounded retries with exponential backoff and a circuit breaker around remote dependencies.\n",
