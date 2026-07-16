@@ -334,6 +334,38 @@ determined while the firewall is active, egress is NOT opened to a fallback wide
 network — the launcher logs a warning and the agent surfaces the reachability
 failure honestly.
 
+## Installing the firewall under the production non-root uid_map (EG4)
+
+The deny-by-default firewall is installed from the sandbox grandchild (which owns
+its user + network namespace and therefore holds `CAP_NET_ADMIN` over the netns).
+Loopback (`ip link set lo up`) and the nftables ruleset (`nft -f -`), plus the
+resolver's dynamic-set population (`nft add element`), are installed by
+**exec'ing** the external `ip`/`nft` binaries.
+
+Production launches map the caller's real, **non-zero** uid to itself
+(`uid_map = "<uid> <uid> 1"`, so `getuid()` inside the sandbox is the real user's,
+not 0). Linux zeroes a process's permitted + effective capability sets when a
+**non-root euid** `execve`s a binary carrying no file capabilities. So although
+the grandchild's in-process syscalls (mounts, `SO_MARK`) succeed, an exec'd
+`ip`/`nft` would lose `CAP_NET_ADMIN` and fail closed with `Operation not
+permitted` (`RTNETLINK` for loopback; `cache initialization failed` for nft) —
+which aborted every real `ah <agent> --sandbox --allow-dynamic-domains` session.
+
+The fix raises `CAP_NET_ADMIN` into the **ambient** capability set of the forked
+`ip`/`nft` child (a `Command::pre_exec` step:
+`capget` → add to inheritable via `capset` →
+`prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, CAP_NET_ADMIN)`). Ambient
+capabilities survive an `execve` that performs no uid transition and are added to
+the exec'd program's permitted + effective sets, restoring the capability the
+direct-syscall path already had. The nftables ruleset text is unchanged
+(deny-by-default semantics identical). The raise is scoped to those short-lived
+helper processes only — the guest command's exec path independently clears all
+ambient caps, drops the bounding set, and locks securebits, so nothing leaks to
+the sandboxed workload — and stays **fail-closed** (a failed raise aborts the
+session rather than running with an open network). The regression is guarded by
+`verify_egress_firewall_installs_under_nonroot_uid_map`, which drives the exact
+production uid mapping (not the ns-root `uid_map: None` the other e2e cells use).
+
 ## Security considerations
 
 - **Peer verification**: every request is checked with `SO_PEERCRED` /

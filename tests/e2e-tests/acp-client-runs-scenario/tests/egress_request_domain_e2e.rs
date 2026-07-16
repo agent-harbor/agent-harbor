@@ -20,9 +20,13 @@
 //!    becomes reachable, and a never-requested host stays blocked (tests #1 + #3).
 //!    See that test's own docs for why the request is driven by the real CLI in an
 //!    `exec_as_pid1` sandbox rather than an LLM-driven `ah <agent> --sandbox`
-//!    launch (the mock LLM is unreachable under deny-by-default egress, and the
-//!    tokio-forked `ah`-launch sandbox cannot initialize `nft` in this
-//!    environment). The real-agent aspect is carried by tests 2 & 4.
+//!    launch: the mock LLM proxy lives on host loopback and is unreachable from
+//!    the sandbox's separate netns under deny-by-default egress. (Before EG4 a
+//!    second blocker was misattributed to the "tokio-forked" launch failing to
+//!    initialize `nft`; the real cause was the production non-root `uid_map`
+//!    dropping `nft`/`ip`'s CAP_NET_ADMIN on execve — EG4 fixed that, so the
+//!    firewall now installs in a real launch too.) The real-agent aspect is
+//!    carried by tests 2 & 4.
 //! 2. **Instructions-gating** (`e2e_domain_request_preamble_absent_when_disabled`):
 //!    with a REAL agent, the domain-access preamble (`Network access:` / `ah agent
 //!    request-domain`) is ABSENT from every proxy-captured model request when
@@ -628,18 +632,27 @@ fn spawn_loopback_backend() -> Option<u16> {
 // ==========================================================================
 //
 // Honest scope: this cell does NOT drive the request from an LLM-driven agent
-// launched via `ah <agent> --sandbox`. Two architectural facts in this
-// environment make that impossible, so we exercise the vertical the faithful way
-// that genuinely RUNS here:
-//   1. The mock LLM proxy lives on host loopback and is UNREACHABLE from inside
-//      a deny-by-default egress sandbox (the nft `output` chain drops everything
-//      except loopback, the resolver's marked DNS socket, and granted-host IPs) —
-//      so an LLM-driven agent cannot even receive its first instruction.
-//   2. The `ah <agent> --sandbox` / `ah agent sandbox` launch forks the sandbox
-//      from a multi-threaded tokio runtime; in this environment `nft` then fails
-//      to initialize its netlink cache ("Operation not permitted") inside that
-//      namespace, whereas the single-threaded `exec_as_pid1` path (the one EG0
-//      uses, and which this cell reuses) installs the firewall cleanly.
+// launched via `ah <agent> --sandbox`. The reason it genuinely cannot run in
+// this environment, so we exercise the vertical the faithful way that RUNS:
+//   The mock LLM proxy lives on host loopback and is UNREACHABLE from inside a
+//   deny-by-default egress sandbox (the nft `output` chain drops everything
+//   except loopback, the resolver's marked DNS socket, and granted-host IPs) —
+//   so an LLM-driven agent cannot even receive its first instruction.
+//
+// NOTE (EG4 — corrected root cause): earlier revisions listed a SECOND blocker,
+// claiming the "multi-threaded tokio runtime" of the `ah <agent>` launch made
+// `nft` fail to initialize its netlink cache ("Operation not permitted"). That
+// attribution was WRONG. The real cause was the production non-root `uid_map`
+// (`<uid> <uid> 1`): a non-root euid execve of `nft`/`ip` (which carry no file
+// capabilities) ZEROES the permitted+effective capability sets, dropping
+// CAP_NET_ADMIN — nothing to do with threading. It was invisible only because
+// these tests build the sandbox with `uid_map: None` (ns-root, where execve
+// RETAINS caps). EG4 fixes it by raising CAP_NET_ADMIN into the ambient set of
+// the forked `nft`/`ip` child, so the firewall now installs under the production
+// non-root uid_map as well (see sandbox-core `raise_net_admin_ambient` and
+// `verify_egress_firewall_installs_under_nonroot_uid_map`). The single-threaded
+// `exec_as_pid1` path this cell reuses installs the firewall cleanly, and — post
+// EG4 — so does the real `ah <agent>` launch.
 // So the REAL-agent aspect is covered by tests 2 (instructions-gating) and 4
 // (sandbox-disabled inert), which launch real Codex/Claude. THIS cell proves the
 // grant vertical for real: a real sandbox (deny-by-default egress + in-netns
@@ -1072,23 +1085,31 @@ async fn e2e_domain_feature_inert_without_sandbox() -> Result<()> {
 // The intended flagship — launch a REAL Codex/Claude via the LLM API Proxy under
 // `ah <agent> --allow-dynamic-domains` and let the model drive the
 // deny→request→approve→reachable flow — genuinely CANNOT run in this environment,
-// and EG3 does not change that. Two independent, empirically-confirmed blockers:
+// and EG3 does not change that. The remaining blocker is the loopback proxy
+// address, NOT the firewall:
 //
-//   1. **The `ah <agent>` launch forks the sandbox from a multi-threaded tokio
-//      runtime**, and in this environment `nft` then fails to initialize its
-//      netlink cache: `nft rejected egress allowlist ruleset ... netlink: Error:
-//      cache initialization failed: Operation not permitted`. The session
-//      fail-closes (aborts) before the agent ever execs. This is the SAME blocker
-//      EG2b documented for its test 1; it is orthogonal to the allowlist contents,
-//      so EG3 cannot fix it. The single-threaded `exec_as_pid1` path (the one EG0
-//      and EG2b test 1 use, and which THIS cell reuses) installs the firewall
-//      cleanly.
-//   2. **The LLM API Proxy lives on host loopback**, which is a DIFFERENT netns
-//      from the sandbox's own loopback and is not a routable DNS host — so even
-//      with EG3's allowlist fix a mock proxy on `127.0.0.1` is unreachable from
-//      inside the sandbox. In PRODUCTION the LLM endpoint is a real routable DNS
-//      host (`api.anthropic.com`, a proxy on a real address), which EG3 allowlists
-//      and the in-netns resolver resolves — so the production shape works.
+//   **The LLM API Proxy lives on host loopback**, which is a DIFFERENT netns
+//   from the sandbox's own loopback and is not a routable DNS host — so even
+//   with EG3's allowlist fix a mock proxy on `127.0.0.1` is unreachable from
+//   inside the sandbox. In PRODUCTION the LLM endpoint is a real routable DNS
+//   host (`api.anthropic.com`, a proxy on a real address), which EG3 allowlists
+//   and the in-netns resolver resolves — so the production shape works.
+//
+// NOTE (EG4 — corrected root cause): earlier revisions listed a SECOND blocker,
+// claiming the "multi-threaded tokio runtime" of the `ah <agent>` launch made
+// `nft` fail to initialize its netlink cache (`netlink: Error: cache
+// initialization failed: Operation not permitted`), aborting the session before
+// the agent execs. That attribution was WRONG. The real cause was the production
+// non-root `uid_map` (`<uid> <uid> 1`): a non-root euid execve of `nft`/`ip`
+// (no file capabilities) ZEROES the permitted+effective capability sets,
+// dropping CAP_NET_ADMIN — nothing to do with threading. It was masked because
+// these tests use `uid_map: None` (ns-root, where execve RETAINS caps). EG4
+// fixes it by raising CAP_NET_ADMIN into the ambient set of the forked
+// `nft`/`ip` (sandbox-core `raise_net_admin_ambient`), so the firewall now
+// installs under the production non-root uid_map — proven by
+// `verify_egress_firewall_installs_under_nonroot_uid_map`. So that former
+// blocker is resolved; only the loopback-proxy address above keeps the flagship
+// from running in THIS environment.
 //
 // So this cell proves the load-bearing EG3 property the faithful way that RUNS
 // here: a real deny-by-default egress sandbox (real nft `output` chain + real

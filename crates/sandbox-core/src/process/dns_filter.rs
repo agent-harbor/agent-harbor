@@ -36,6 +36,7 @@ use std::collections::HashSet;
 use std::io::BufRead;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::process::CommandExt;
 use std::process::Command as StdCommand;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -537,9 +538,17 @@ fn populate_nft_sets(ips: &[(IpAddr, u32)], min_ttl: u32) {
 /// `nft add element inet <table> <set> { <elem>, ... }`.
 fn add_elements(set: &str, elems: &[String]) {
     let spec = format!("{{ {} }}", elems.join(", "));
-    let status = StdCommand::new("nft")
-        .args(["add", "element", "inet", NFT_TABLE, set, &spec])
-        .status();
+    let mut nft_cmd = StdCommand::new("nft");
+    nft_cmd.args(["add", "element", "inet", NFT_TABLE, set, &spec]);
+    // EG4: the filtering resolver is forked from the sandbox grandchild and runs
+    // under the production non-root `uid_map`, so an execve of `nft` here would
+    // lose CAP_NET_ADMIN and the dynamic-set update would fail. Raise the cap into
+    // the ambient set of the forked `nft` child (only) so `add element` succeeds —
+    // this is the grant path that opens egress for an approved/allowed host.
+    unsafe {
+        nft_cmd.pre_exec(super::raise_net_admin_ambient);
+    }
+    let status = nft_cmd.status();
     match status {
         Ok(s) if s.success() => {}
         Ok(s) => tracing::warn!(
