@@ -2461,6 +2461,10 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
             // The ACP interactive path has no workspace-scanned link spans.
             terminal_link_spans: Vec::new(),
             workspace_root: None,
+            // The ACP interactive path is a local session with no REST server,
+            // so the Share popup degrades gracefully (M12): it opens and drives
+            // its view model, but there is no live mint/list/revoke seam here.
+            session_share_api: None,
         })
     } else {
         None

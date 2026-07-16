@@ -832,26 +832,34 @@
       description: A share minted via =ah session share= is openable at the same =/s/<id>?st== route the WebUI mints against, and appears in the WebUI Manage roster — proving CLI/TUI/WebUI share the M5/M6 surface with no divergent link shape.
       status: passing
       file: crates/ah-rest-server/tests/session_sharing_cli_tui_m12.rs
+    - test_name: test_share_intent_dispatch_mints_and_copies_through_loop_arm
+      description: The exact =dispatch_share_intent= function the agent-session loop's =ShareIntent= arm calls mints via an injected =SessionShareApi=, writes the resolved permalink to the clipboard, and updates the popup state — proving the live-loop wiring drives the M6 endpoints, not just the view model.
+      status: passing
+      file: crates/ah-tui/tests/share_popup.rs
 
 *** Outstanding Tasks
     - The command and TUI popup consume only the existing M5/M6 REST surface and the
       M7 access-control baseline; any commercial metering/enforced-SSO behavior is
       inherited from the M11 seams unchanged (no CLI/TUI-specific commercial work).
-    - TUI live-loop wiring (follow-up). The =ah session share= CLI path is fully
-      functional. In the TUI, the Share popup opens on =share-session= (Ctrl+Alt+S),
-      its mode/scope/TTL selectors and scope-ceiling gating work, and Copy / Manage /
-      Revoke emit a =ShareIntent= the model surfaces — but the crossbeam
-      =agent_session_loop= currently only logs the intent and redraws: it has no
-      =RestClient= plumbed in, so it does not yet drive the mint / list / revoke
-      live. The mint+copy path itself is real and tested end-to-end through the
-      =SessionShareApi= seam (=share_copy_link= / =share_refresh_links= /
-      =share_revoke_link=, backed by the real =RestClient= impl and exercised by
-      =crates/ah-tui/tests/share_popup.rs=). Remaining work is to thread a
-      =RestClient= (plus a system-clipboard writer and completed-flag / scope-ceiling
-      capabilities read) into =run_agent_activity_loop_sync= so the popup's Copy
-      button mints against a live server from inside the shipping TUI. Until then the
-      TUI Copy action is a no-op in the running binary; the CLI is the functional
-      surface.
+    - TUI share is wired end-to-end but not yet reachable in the shipping binary
+      (follow-up). The =ah session share= CLI path is fully functional. In the TUI the
+      Share popup opens on =share-session= (Ctrl+Alt+S), its mode/scope/TTL selectors
+      and scope-ceiling gating work, and the crossbeam =agent_session_loop= now drives
+      the live mint / list / revoke: its =ShareIntent= arm calls =dispatch_share_intent=,
+      which =block_on=s the =SessionShareApi= seam (=share_copy_link= /
+      =share_refresh_links= / =share_revoke_link=, backed by the real =RestClient=
+      impl) and yanks the permalink to the system clipboard via the TUI's existing
+      copy path — exercised by =test_share_intent_dispatch_mints_and_copies_through_loop_arm=.
+      The real remaining gap is a **launch path**, not plumbing: the agent-activity
+      viewer that hosts the popup is today launched only for **local** record / ACP
+      sessions (=record.rs=, =acp_client.rs=), neither of which has a REST server URL
+      in scope, so no production caller threads =Some(client)= into the loop and the
+      viewer never runs against a remote session. Closing this needs a TUI
+      **remote-session viewer launch path** (e.g. an =ah session view <ID>
+      --remote-server= that opens the activity viewer against a REST session and
+      constructs the =RestClient= there); once such a caller exists, the completed
+      share seam activates automatically with no further wiring. Until then the CLI is
+      the functional terminal share surface.
 
 * References
   - [[file:Multi-Participant-Sessions.md][Multi-Participant Sessions]]

@@ -19,10 +19,11 @@ use ah_rest_api_contract::sharing::{
     MintShareRequest, MintShareResponse, ShareGrant, ShareListResponse, ShareMode, ShareScope,
     visibility_preview,
 };
+use ah_tui::agent_session_loop::dispatch_share_intent;
 use ah_tui::theme::Theme;
 use ah_tui::view_model::agent_session_model::{AgentSessionMsg, AgentSessionViewModel, FocusArea};
 use ah_tui::view_model::share_modal::{
-    SessionShareApi, ShareField, ShareModalIntent, share_copy_link,
+    ClipboardWriter, SessionShareApi, ShareField, ShareModalIntent, share_copy_link,
 };
 use async_trait::async_trait;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -186,5 +187,81 @@ async fn test_tui_share_session_opens_popup_and_mints() {
         Some(permalink.as_str())
     );
     // The footer "shared" badge is now active.
+    assert!(vm.share_modal().unwrap().is_shared());
+}
+
+/// Loop-level proof (Session-Sharing M12): the agent-activity loop's live Share
+/// dispatch (`dispatch_share_intent` — the exact function the `ShareIntent` arm
+/// calls) mints via the injected `SessionShareApi`, writes the permalink back
+/// into the popup, AND yanks it to the clipboard. This exercises the real arm
+/// body (not just the view-model helper) with a fake API + capturing clipboard,
+/// closing the gap where the running binary only logged the intent.
+#[test]
+fn test_share_intent_dispatch_mints_and_copies_through_loop_arm() {
+    // Open the Share popup through the real view model + key sequence, exactly
+    // as the running loop would before it emits the `ShareIntent`.
+    let mut vm = AgentSessionViewModel::new(
+        "demo/session".to_string(),
+        Vec::new(),
+        24,
+        settings(),
+        None,
+        Theme::default(),
+    );
+    vm.set_session_id("sess-loop-1");
+    vm.set_focus_area(FocusArea::Timeline);
+
+    vm.handle_key_with_minor_modes(KeyEvent::new(
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+    assert!(vm.share_modal().is_some(), "share popup must open");
+
+    // Focus order Mode -> Scope -> Ttl -> Copy; then activate Copy.
+    for _ in 0..3 {
+        vm.handle_key_with_minor_modes(mk_key(KeyCode::Tab));
+    }
+    assert_eq!(vm.share_modal().unwrap().focus(), ShareField::Copy);
+    let copy_msg = vm.handle_key_with_minor_modes(mk_key(KeyCode::Enter));
+    let intent = match copy_msg {
+        Some(AgentSessionMsg::ShareIntent(intent)) => intent,
+        other => panic!("expected ShareIntent(CopyRequested), got {other:?}"),
+    };
+    assert_eq!(intent, ShareModalIntent::CopyRequested);
+
+    // Now run the loop's live dispatch with a fake API + a capturing clipboard
+    // writer + a real current-thread runtime (mirroring what the loop builds).
+    let api = FakeShareApi {
+        origin: "https://ah.example.com".to_string(),
+        ..Default::default()
+    };
+    let clipboard: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let clip = clipboard.clone();
+    let writer: Box<ClipboardWriter> =
+        Box::new(move |s: &str| clip.lock().unwrap().push(s.to_string()));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("share runtime");
+
+    let redraw = dispatch_share_intent(&mut vm, &intent, &api, &rt, writer.as_ref());
+    assert!(redraw, "a handled share intent must request a redraw");
+
+    // The fake API received a create_session_share call for this session.
+    let minted = api.minted.lock().unwrap();
+    assert_eq!(
+        minted.len(),
+        1,
+        "dispatch must mint via the SessionShareApi seam"
+    );
+    assert_eq!(minted[0].0, "sess-loop-1");
+
+    // The server-resolved permalink reached the clipboard AND the popup state.
+    let expected = "https://ah.example.com/s/sess-loop-1?st=tok-abc";
+    assert_eq!(
+        clipboard.lock().unwrap().as_slice(),
+        std::slice::from_ref(&expected.to_string())
+    );
+    assert_eq!(vm.share_modal().unwrap().last_permalink(), Some(expected));
     assert!(vm.share_modal().unwrap().is_shared());
 }

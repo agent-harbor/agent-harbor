@@ -7518,6 +7518,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 Vec::new()
             },
             workspace_root: viewer_workspace_root.clone(),
+            // Post-record playback is a local session with no REST server, so the
+            // Share popup (M12) has no live mint/list/revoke seam here.
+            session_share_api: None,
         };
         // Best-effort playback; don't fail the recording if the viewer errors.
         if let Err(err) = run_session_viewer(deps).await {
