@@ -17,11 +17,23 @@ fn main() {
     // embeds these files at compile time, but Cargo does not otherwise track
     // them, so without this directive an incremental build can re-link `ah`
     // against a stale (or empty) webui embed after the CSR bundle is rebuilt.
-    // The directory may be absent (`#[allow_missing = true]`); watching a
-    // not-yet-existent path is fine — Cargo re-runs the build script once it
-    // appears. Watch the directory and its Vite manifest so any rebuild shows.
-    println!("cargo:rerun-if-changed=../../webui/app/dist/client");
-    println!("cargo:rerun-if-changed=../../webui/app/dist/client/.vite/manifest.json");
+    //
+    // CRITICAL: only watch the bundle path WHEN IT EXISTS. Cargo treats a
+    // `rerun-if-changed` path that is missing as perpetually stale
+    // (`StaleItem(MissingFile)`), which forces THIS build script — and thus
+    // `ah-rest-server` and everything that depends on it (ah-cli, ah-daemon,
+    // ah-tui, the acp-client-runs-scenario test suite, …) — to recompile on
+    // EVERY build in any checkout that has not run `build-webui-csr-embed`
+    // (the normal state for backend / test iteration). The `#[folder]` embed
+    // is `allow_missing = true`, so an absent bundle simply embeds nothing.
+    // When the bundle is later built, the `AH_WEBUI_EMBED_REBUILD` env escape
+    // hatch below (or a `cargo clean` of this crate) forces the re-embed —
+    // that is what CI/release tooling flips right after the CSR build.
+    let webui_client = std::path::Path::new("../../webui/app/dist/client");
+    if webui_client.exists() {
+        println!("cargo:rerun-if-changed=../../webui/app/dist/client");
+        println!("cargo:rerun-if-changed=../../webui/app/dist/client/.vite/manifest.json");
+    }
     // Escape hatch for CI/release tooling to force a re-embed (e.g. right after
     // `build-webui-csr-embed`) without having to touch tracked source.
     println!("cargo:rerun-if-env-changed=AH_WEBUI_EMBED_REBUILD");
