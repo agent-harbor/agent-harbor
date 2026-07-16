@@ -7,16 +7,21 @@
 //! as specified in REST-Service.md. These types are shared between
 //! the mock server, production server, and REST client implementations.
 
+pub mod cross_agent_messaging;
 pub mod domain;
 pub mod error;
 pub mod fleet;
 pub mod link_map;
 pub mod recording;
+pub mod redaction;
+pub mod sharing;
 pub mod sudo;
+pub mod suggestions;
 pub mod types;
 pub mod validation;
 
 pub use ah_domain_types::{AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel};
+pub use cross_agent_messaging::*;
 pub use domain::*;
 pub use error::*;
 pub use fleet::*;
@@ -100,6 +105,20 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionContextFilesEvent,
             SessionOrchestrationEvent,
             SessionDeliverer,
+            ParticipantKind,
+            ParticipantTrust,
+            ParticipantState,
+            ParticipantTransition,
+            ParticipantOrigin,
+            Participant,
+            RosterEntry,
+            SessionRoster,
+            SessionParticipantsResponse,
+            DowngradeParticipantRequest,
+            SessionParticipantEvent,
+            ContextInjectionTag,
+            SessionContextInjectionEvent,
+            PromptFrom,
             SessionEndOutcome,
             SessionStartedEvent,
             SessionAwaitingInputEvent,
@@ -113,6 +132,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionAgentQuestionKind,
             SessionAgentQuestionOption,
             SessionAgentQuestionEvent,
+            SessionLoginRequiredEvent,
             SessionEvent,
             // M4 click-to-open source map + resolve-path fallback
             LinkTarget,
@@ -372,6 +392,18 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SudoApprovalListResponse,
             ResolveSudoApprovalRequest,
             ResolveSudoApprovalResponse,
+            // Session-Sharing M6 — permalinks, capability tokens, access control
+            sharing::ShareScope,
+            sharing::ShareMode,
+            sharing::ApprovalPolicy,
+            sharing::WorkspaceRole,
+            sharing::ShareGrant,
+            sharing::VisibilityPreview,
+            sharing::SharedViewDescriptor,
+            sharing::MintShareRequest,
+            sharing::MintShareResponse,
+            sharing::ShareListResponse,
+            sharing::SharePreviewResponse,
             // Egress (Domain) Broker EG1 — REST integration
             DomainPolicyScope,
             DomainDecision,

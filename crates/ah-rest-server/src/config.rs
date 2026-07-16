@@ -10,6 +10,7 @@
 //!
 //! Configuration is loaded in that order, with later sources overriding earlier ones.
 
+use ah_config_types::sharing::SharingConfig;
 use ah_config_types::starting_point::StartingPointConfig;
 use ah_core::EventStoragePolicy;
 use serde::{Deserialize, Serialize};
@@ -200,6 +201,24 @@ pub struct ServerConfig {
 
     /// Platform feature configuration for commercial/hosted deployments.
     pub platform: PlatformConfig,
+
+    /// Session-sharing origin and audience-scope policy (Session-Sharing M5/M11,
+    /// `Session-Sharing.md` §"Custom Domains and Permalink Base URL" / §"Access
+    /// Control"). Mirrors `ah_config_types::sharing::SharingConfig`:
+    ///
+    /// * `share_base_url` — optional dedicated share origin distinct from
+    ///   `public_base_url` (`service-base-url`).
+    /// * `default_scope` — the audience scope the Share control pre-selects
+    ///   (defaults to the narrowest, keeping *Anyone with the link* an explicit
+    ///   opt-in rather than a default).
+    /// * `max_scope` — the operator's **scope ceiling**. A mint of a scope
+    ///   broader than this is refused by [`crate::handlers::sharing::mint_share`].
+    ///   `None` means no operator ceiling (a single-server OSS deployment has one
+    ///   trust domain, so the ceiling is an operator config, not a multi-tenant
+    ///   boundary). The hosted platform's per-tenant `share_policy` (default
+    ///   ceiling *Signed-in users*) is a commercial overlay layered on top of this
+    ///   OSS-enforced baseline — see `platform/specs/Platform-Commercial.md`.
+    pub sharing: SharingConfig,
 
     /// Event storage policy controlling how session events are persisted.
     ///
@@ -591,6 +610,7 @@ impl Default for ServerConfig {
             enable_webui: false,
             deployment_mode,
             platform: PlatformConfig::default(),
+            sharing: SharingConfig::default(),
             event_storage_policy: EventStoragePolicy::default(),
             recordings_dir: None,
             rendezvous_url: None,

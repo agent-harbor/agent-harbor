@@ -117,6 +117,9 @@ All such variables are in under the "[tui.keymap]" section.
 |                                 | Delete current task                           | `delete-current-task`            | Ctrl+W (CUA/PC), Cmd+W (macOS), C-x k (Emacs)                                   |
 | **Session Viewer Task Entry**   | Move to next snapshot                         | `move-to-next-snapshot`          | Ctrl+Shift+Down                                                                 |
 |                                 | Move to previous snapshot                     | `move-to-previous-snapshot`      | Ctrl+Shift+Up                                                                   |
+| **Session Viewer Views**        | Toggle between the native agent TUI and the Agent Harbor Activity UI | `toggle-agent-activity-ui`       | F4                                                                              |
+|                                 | Open/cycle the status-bar view switcher (all session views + opened files) | `open-view-switcher`             | F6                                                                              |
+|                                 | Toggle the in-viewer sandbox tool-execution follower pane | `show-execution-follower`        | Ctrl+Shift+T                                                                    |
 | **General Navigation**          | Navigate Down                                 | `navigate-down`                  | `Down`, `Alt+Down`                                                              |
 |                                 | Navigate Up                                   | `navigate-up`                    | `Up`, `Alt+Up`                                                                  |
 |                                 | Navigate Left                                 | `navigate-left`                  | `Left`, `Alt+Left`                                                              |

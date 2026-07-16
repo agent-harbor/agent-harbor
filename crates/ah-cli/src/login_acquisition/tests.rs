@@ -100,6 +100,53 @@ impl LoginAcquisitionRuntime for MockRuntime {
     }
 }
 
+/// Mock durable-login gateway (Interactive-Login-Requests M1): records the
+/// requests it was asked to raise and returns a scripted terminal outcome from
+/// the durable wait, so the orchestrator's raise-and-block path is exercised
+/// without a real REST server or browser surface. Mocks ONLY the durable
+/// request/wait boundary; the orchestrator sequence under test runs for real.
+#[derive(Clone)]
+struct MockLoginGateway {
+    state: Arc<Mutex<MockGatewayState>>,
+}
+
+struct MockGatewayState {
+    raised: Vec<RaiseLoginRequest>,
+    next_id: u64,
+    wait_outcome: LoginWaitOutcome,
+}
+
+impl MockLoginGateway {
+    fn new(wait_outcome: LoginWaitOutcome) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(MockGatewayState {
+                raised: Vec::new(),
+                next_id: 1,
+                wait_outcome,
+            })),
+        }
+    }
+
+    fn raised(&self) -> Vec<RaiseLoginRequest> {
+        self.state.lock().expect("lock").raised.clone()
+    }
+}
+
+#[async_trait]
+impl crate::login_acquisition::LoginRequestGateway for MockLoginGateway {
+    async fn raise(&self, request: RaiseLoginRequest) -> Result<String> {
+        let mut state = self.state.lock().expect("lock");
+        let id = state.next_id;
+        state.next_id += 1;
+        state.raised.push(request);
+        Ok(id.to_string())
+    }
+
+    async fn wait_for_completion(&self, _request_id: &str) -> Result<LoginWaitOutcome> {
+        Ok(self.state.lock().expect("lock").wait_outcome.clone())
+    }
+}
+
 #[derive(Default)]
 struct RecordingReporter {
     events: Vec<LoginAcquisitionProgress>,
@@ -913,6 +960,275 @@ fn default_runtime_import_session_reports_deferred_backend_for_non_empty_survey(
             imported: false,
             skipped_reason: Some("no importable browser installs found".to_string()),
         }
+    );
+}
+
+/// test_ensure_authenticated_raises_login_request_on_fallback
+///
+/// When the fast path (StatusCheck → BrowserSurvey → SessionImport →
+/// FinalStatusCheck) does NOT restore a session and a durable login gateway is
+/// attached, `ensure_authenticated` raises a `LoginRequest` and blocks on the
+/// durable wait instead of driving the ad-hoc `acquire_interactively` tail. The
+/// provider/status boundary is mocked (per Designing-Automated-Tests.md); the
+/// orchestrator sequence and the raise-and-block path run for real.
+#[test]
+fn test_ensure_authenticated_raises_login_request_on_fallback() {
+    let runtime = MockRuntime::new(
+        vec![
+            // Initial status: logged out.
+            LoginCheck {
+                authenticated: false,
+                username: None,
+                status: "logged-out".to_string(),
+            },
+            // Post-import status: still logged out (fast path did not restore).
+            LoginCheck {
+                authenticated: false,
+                username: None,
+                status: "logged-out".to_string(),
+            },
+            // Final status after the durable login request completes: authenticated.
+            LoginCheck {
+                authenticated: true,
+                username: Some("alice".to_string()),
+                status: "authenticated".to_string(),
+            },
+        ],
+        LoginSurface::RemoteView,
+        ImportAttempt {
+            imported: false,
+            skipped_reason: Some("no importable session".to_string()),
+        },
+        // If the legacy interactive tail were driven this would "succeed" — the
+        // test asserts it is NOT reached.
+        InteractiveLoginResult {
+            completed: true,
+            detail: Some("legacy tail must not run".to_string()),
+        },
+    );
+    let runtime_handle = runtime.clone();
+    let gateway = MockLoginGateway::new(LoginWaitOutcome::Completed);
+    let gateway_handle = gateway.clone();
+    let orchestrator = LoginAcquisitionOrchestrator::new(runtime)
+        .with_login_gateway(Arc::new(gateway))
+        .with_owner(Some("task-42".to_string()), Some("session-42".to_string()));
+
+    let outcome = tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            orchestrator
+                .ensure_authenticated(
+                    ChatService::Gemini,
+                    PathBuf::from("/tmp/managed-profile"),
+                    LoginAcquisitionTrigger::SessionExpired,
+                    false,
+                    &mut NoopProgressReporter,
+                )
+                .await
+        })
+        .expect("acquisition succeeds after login request completes");
+
+    // The interactive tail was NOT driven — the durable gateway path was used.
+    assert!(
+        runtime_handle.interactive_requests().is_empty(),
+        "the ad-hoc interactive tail must not run when a login gateway is attached"
+    );
+    assert!(
+        !runtime_handle.calls().iter().any(|c| c.starts_with("interactive:")),
+        "acquire_interactively must not be called; got {:?}",
+        runtime_handle.calls()
+    );
+
+    // Exactly one LoginRequest was raised, for the right provider/profile, linked
+    // to the owning task/session.
+    let raised = gateway_handle.raised();
+    assert_eq!(raised.len(), 1, "exactly one login request raised");
+    assert_eq!(raised[0].service, ChatService::Gemini);
+    assert_eq!(
+        raised[0].profile_path,
+        PathBuf::from("/tmp/managed-profile")
+    );
+    assert_eq!(raised[0].task_id.as_deref(), Some("task-42"));
+    assert_eq!(raised[0].session_id.as_deref(), Some("session-42"));
+
+    // The final re-check (after the durable completion) restored the session.
+    assert_eq!(outcome.username.as_deref(), Some("alice"));
+    assert_eq!(
+        runtime_handle.calls(),
+        vec![
+            "verify:gemini",
+            "survey",
+            "import:gemini",
+            "verify:gemini",
+            "surface",
+            "verify:gemini",
+        ],
+        "fast path runs, surface is resolved, then a single final re-check"
+    );
+}
+
+/// A withdrawn/expired durable login request fails cleanly (no retry, no legacy
+/// interactive tail).
+#[test]
+fn ensure_authenticated_fails_cleanly_when_login_request_is_withdrawn() {
+    let runtime = MockRuntime::new(
+        vec![
+            LoginCheck {
+                authenticated: false,
+                username: None,
+                status: "logged-out".to_string(),
+            },
+            LoginCheck {
+                authenticated: false,
+                username: None,
+                status: "logged-out".to_string(),
+            },
+        ],
+        LoginSurface::RemoteView,
+        ImportAttempt {
+            imported: false,
+            skipped_reason: Some("no importable session".to_string()),
+        },
+        InteractiveLoginResult {
+            completed: true,
+            detail: None,
+        },
+    );
+    let gateway = MockLoginGateway::new(LoginWaitOutcome::Withdrawn);
+    let orchestrator =
+        LoginAcquisitionOrchestrator::new(runtime).with_login_gateway(Arc::new(gateway));
+
+    let error = tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(async {
+            orchestrator
+                .ensure_authenticated(
+                    ChatService::Gemini,
+                    PathBuf::from("/tmp/managed-profile"),
+                    LoginAcquisitionTrigger::SessionExpired,
+                    false,
+                    &mut NoopProgressReporter,
+                )
+                .await
+        })
+        .expect_err("acquisition fails when the login request is withdrawn");
+
+    assert!(
+        error.to_string().contains("Withdrawn"),
+        "error surfaces the withdrawn terminal state: {error}"
+    );
+}
+
+/// e2e_ah_ask_blocks_on_login_request_and_retries
+///
+/// A task-less `ah ask` hitting an authentication error raises a `LoginRequest`,
+/// blocks on it durably, and retries the provider query exactly once when the
+/// request completes. The provider is mocked (fails with an auth error on the
+/// first call, succeeds on the retry after completion); the durable
+/// raise-block-retry loop under test runs for real.
+#[test]
+fn e2e_ah_ask_blocks_on_login_request_and_retries() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let gateway = MockLoginGateway::new(LoginWaitOutcome::Completed);
+    let gateway_handle = gateway.clone();
+    let provider_calls = Arc::new(AtomicUsize::new(0));
+    let calls_handle = provider_calls.clone();
+
+    let request = RaiseLoginRequest {
+        service: ChatService::Gemini,
+        profile_path: PathBuf::from("/tmp/managed-profile"),
+        provider_class: ProviderLoginClass::OAuthGated,
+        surface: LoginSurface::RemoteView,
+        trigger: LoginAcquisitionTrigger::SessionExpired,
+        task_id: None,
+        session_id: None,
+    };
+
+    let result: Result<String> = tokio::runtime::Runtime::new().expect("runtime").block_on(async {
+        crate::login_acquisition::block_on_login_and_retry(
+            &gateway,
+            request,
+            |e| e.to_string().contains("Not authenticated"),
+            || {
+                let calls = provider_calls.clone();
+                async move {
+                    // First call: not authenticated. After the login request
+                    // completes, the retry succeeds.
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        Err(anyhow!("Not authenticated: gemini session missing"))
+                    } else {
+                        Ok("assistant reply after login".to_string())
+                    }
+                }
+            },
+        )
+        .await
+    });
+
+    // The provider query was retried once after the durable login completed and
+    // the second attempt succeeded.
+    assert_eq!(
+        calls_handle.load(Ordering::SeqCst),
+        2,
+        "provider is called once (auth error), then retried exactly once after completion"
+    );
+    assert_eq!(
+        result.expect("retry succeeds"),
+        "assistant reply after login"
+    );
+
+    // Exactly one durable login request was raised for the blocked query (a
+    // task-less request: no task/session linkage).
+    let raised = gateway_handle.raised();
+    assert_eq!(raised.len(), 1, "exactly one login request raised");
+    assert_eq!(raised[0].service, ChatService::Gemini);
+    assert!(raised[0].task_id.is_none(), "task-less ah ask");
+    assert!(raised[0].session_id.is_none(), "task-less ah ask");
+}
+
+/// A task-less `ah ask` whose login request is withdrawn does not retry and
+/// fails cleanly.
+#[test]
+fn ah_ask_login_request_withdrawn_fails_without_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let gateway = MockLoginGateway::new(LoginWaitOutcome::Withdrawn);
+    let provider_calls = Arc::new(AtomicUsize::new(0));
+    let calls_handle = provider_calls.clone();
+
+    let request = RaiseLoginRequest {
+        service: ChatService::Gemini,
+        profile_path: PathBuf::from("/tmp/managed-profile"),
+        provider_class: ProviderLoginClass::OAuthGated,
+        surface: LoginSurface::RemoteView,
+        trigger: LoginAcquisitionTrigger::SessionExpired,
+        task_id: None,
+        session_id: None,
+    };
+
+    let result: Result<String> = tokio::runtime::Runtime::new().expect("runtime").block_on(async {
+        crate::login_acquisition::block_on_login_and_retry(
+            &gateway,
+            request,
+            |e| e.to_string().contains("Not authenticated"),
+            || {
+                let calls = provider_calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err::<String, _>(anyhow!("Not authenticated"))
+                }
+            },
+        )
+        .await
+    });
+
+    assert!(result.is_err(), "withdrawn login request fails the query");
+    assert_eq!(
+        calls_handle.load(Ordering::SeqCst),
+        1,
+        "no retry when the login request is withdrawn"
     );
 }
 

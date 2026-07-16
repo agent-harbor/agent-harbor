@@ -51,7 +51,7 @@ use ah_core::task_manager::TaskManager;
 use ah_domain_types::{AcpLaunchCommand, AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
     CreateTaskRequest, LlmProviderConfig, OutputConfig, RepoConfig, RepoMode, RuntimeConfig,
-    RuntimeType,
+    RuntimeType, WorkspaceConfig,
 };
 use ah_rest_client::{RestClient, auth::AuthConfig};
 use ah_rest_server::{Server, config::ServerConfig, dependencies::DefaultServerDependencies};
@@ -244,6 +244,10 @@ pub struct RestTaskHarness {
     /// - `"snapshot"`: Use filesystem snapshots (ZFS/Btrfs) for isolation
     working_copy_mode: Option<String>,
 
+    /// Ordered filesystem snapshot providers sent through the REST workspace
+    /// contract when the scenario needs an explicit native backend.
+    snapshot_preference: Vec<String>,
+
     /// Sandbox configuration for security isolation.
     ///
     /// Controls the security sandbox environment in which the agent executes,
@@ -292,6 +296,10 @@ pub struct RestTaskHarness {
     /// Last stop reason observed
     last_stop_reason: Option<StopReason>,
 
+    /// File bytes captured when an overlay marker edit is observed, before the
+    /// nested agent invocation releases its branch.
+    captured_overlay_evidence: Option<CapturedFilesystemEvidence>,
+
     /// Per-harness Agent Harbor state root used by child agent processes.
     ///
     /// REST E2E cells run in parallel under nextest. If spawned `ah agent
@@ -301,6 +309,14 @@ pub struct RestTaskHarness {
     /// through `ServerConfig.execution.agent_env_overrides` remain valid for the
     /// whole harness lifetime.
     _isolated_agent_harbor: Option<IsolatedAgentHarborEnv>,
+}
+
+/// Files captured from a live AgentFS branch for verification after the branch
+/// and executor pull route have been cleaned up.
+#[derive(Debug, Clone)]
+pub(crate) struct CapturedFilesystemEvidence {
+    pub(crate) marker_content: Option<Vec<u8>>,
+    pub(crate) seed_content: Vec<u8>,
 }
 
 struct IsolatedAgentHarborEnv {
@@ -380,6 +396,7 @@ impl std::fmt::Debug for RestTaskHarness {
             .field("timeout", &self.timeout)
             .field("prompt", &self.prompt)
             .field("working_copy_mode", &self.working_copy_mode)
+            .field("snapshot_preference", &self.snapshot_preference)
             .field("sandbox_config", &self.sandbox_config)
             .field("session_id", &self.session_id)
             .field("server_addr", &self.server_addr)
@@ -416,6 +433,7 @@ impl RestTaskHarness {
             timeout,
             prompt: "Test scenario execution".to_string(),
             working_copy_mode: None,
+            snapshot_preference: Vec::new(),
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
@@ -428,6 +446,7 @@ impl RestTaskHarness {
             task_id: None,
             all_events: Vec::new(),
             last_stop_reason: None,
+            captured_overlay_evidence: None,
             _isolated_agent_harbor: None,
         }
     }
@@ -454,6 +473,7 @@ impl RestTaskHarness {
             timeout,
             prompt,
             working_copy_mode: None,
+            snapshot_preference: Vec::new(),
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
@@ -466,6 +486,7 @@ impl RestTaskHarness {
             task_id: None,
             all_events: Vec::new(),
             last_stop_reason: None,
+            captured_overlay_evidence: None,
             _isolated_agent_harbor: None,
         }
     }
@@ -689,7 +710,9 @@ impl RestTaskHarness {
                 devcontainer_path: None,
                 resources: None,
             },
-            workspace: None,
+            workspace: (!self.snapshot_preference.is_empty()).then(|| WorkspaceConfig {
+                snapshot_preference: self.snapshot_preference.clone(),
+            }),
             // Pass the working directory as workspace_path so the server can provision
             // an isolated workspace (e.g., git worktree) from this source directory.
             // Without this, workspace_config in create_session is None and no
@@ -857,6 +880,12 @@ impl RestTaskHarness {
                         }
                     }
 
+                    if let ah_core::task_manager::SessionEvent::FileEdit { ref file_path, .. } =
+                        task_event
+                    {
+                        self.capture_overlay_files_at_edit(file_path)?;
+                    }
+
                     // Convert SessionEvent to TestEvent
                     if let Some(test_event) = self.convert_session_event(task_event) {
                         events.push(test_event.clone());
@@ -908,6 +937,45 @@ impl RestTaskHarness {
         );
 
         Ok(events)
+    }
+
+    /// Capture filesystem evidence as soon as the marker edit is observed.
+    /// The nested `ah agent start` invocation owns the AgentFS branch and may
+    /// clean it before the terminal event reaches this harness, so waiting for
+    /// completion would race the intended lifecycle.
+    fn capture_overlay_files_at_edit(&mut self, edited_path: &str) -> Result<()> {
+        if self.working_copy_mode.as_deref() != Some("overlay")
+            || self.captured_overlay_evidence.is_some()
+            || PathBuf::from(edited_path).file_name().and_then(|name| name.to_str())
+                != Some(".fs_test_marker")
+        {
+            return Ok(());
+        }
+
+        let workspace = self.effective_working_dir().clone();
+        let marker_content =
+            std::fs::read(workspace.join(".fs_test_marker")).with_context(|| {
+                format!(
+                    "read marker from live overlay workspace {}",
+                    workspace.display()
+                )
+            })?;
+        let seed_content = std::fs::read(workspace.join(".seed_file")).with_context(|| {
+            format!(
+                "read seed from live overlay workspace {}",
+                workspace.display()
+            )
+        })?;
+
+        self.captured_overlay_evidence = Some(CapturedFilesystemEvidence {
+            marker_content: Some(marker_content),
+            seed_content,
+        });
+        info!(
+            workspace = %workspace.display(),
+            "Captured live overlay evidence for post-cleanup REST verification"
+        );
+        Ok(())
     }
 
     /// Convert a SessionEvent to a TestEvent
@@ -1215,6 +1283,12 @@ impl RestTaskHarness {
         self.rest_client.as_ref()
     }
 
+    /// Return file bytes captured from the live overlay workspace when its
+    /// marker edit was observed.
+    pub(crate) fn captured_overlay_evidence(&self) -> Option<&CapturedFilesystemEvidence> {
+        self.captured_overlay_evidence.as_ref()
+    }
+
     /// Get the base URL of the harness REST server, if it is still running.
     pub fn base_url(&self) -> Option<String> {
         self.server_addr.map(|addr| format!("http://{addr}"))
@@ -1306,6 +1380,10 @@ pub struct RestTaskHarnessBuilder {
     /// - `"snapshot"`: Use filesystem snapshots (ZFS/Btrfs) for isolation
     working_copy_mode: Option<String>,
 
+    /// Ordered filesystem snapshot providers forwarded through
+    /// `workspace.snapshotPreference`.
+    snapshot_preference: Vec<String>,
+
     /// Sandbox configuration for security isolation.
     sandbox_config: Option<SandboxConfig>,
 
@@ -1340,6 +1418,7 @@ impl RestTaskHarnessBuilder {
             timeout: None,
             prompt: None,
             working_copy_mode: None,
+            snapshot_preference: Vec::new(),
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
@@ -1373,6 +1452,7 @@ impl RestTaskHarnessBuilder {
             timeout: None,
             prompt: None,
             working_copy_mode: None,
+            snapshot_preference: Vec::new(),
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
@@ -1388,6 +1468,7 @@ impl RestTaskHarnessBuilder {
             timeout: None,
             prompt: None,
             working_copy_mode: None,
+            snapshot_preference: Vec::new(),
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
@@ -1439,6 +1520,12 @@ impl RestTaskHarnessBuilder {
     /// ```
     pub fn working_copy_mode(mut self, mode: impl Into<String>) -> Self {
         self.working_copy_mode = Some(mode.into());
+        self
+    }
+
+    /// Set the ordered filesystem provider preferences for this workspace.
+    pub fn snapshot_preference(mut self, providers: Vec<String>) -> Self {
+        self.snapshot_preference = providers;
         self
     }
 
@@ -1601,6 +1688,7 @@ impl RestTaskHarnessBuilder {
                     working_copy_mode: Some(
                         self.working_copy_mode.unwrap_or_else(|| "in_place".into()),
                     ),
+                    snapshot_preference: self.snapshot_preference,
                     sandbox_config: self.sandbox_config,
                     commit_hash: self.commit_hash,
                     log_dir: self.log_dir,
@@ -1613,6 +1701,7 @@ impl RestTaskHarnessBuilder {
                     task_id: None,
                     all_events: Vec::new(),
                     last_stop_reason: None,
+                    captured_overlay_evidence: None,
                     _isolated_agent_harbor: None,
                 })
             }
@@ -1637,6 +1726,7 @@ impl RestTaskHarnessBuilder {
                     working_copy_mode: Some(
                         self.working_copy_mode.unwrap_or_else(|| "in_place".into()),
                     ),
+                    snapshot_preference: self.snapshot_preference,
                     sandbox_config: self.sandbox_config,
                     commit_hash: self.commit_hash,
                     log_dir: self.log_dir,
@@ -1649,6 +1739,7 @@ impl RestTaskHarnessBuilder {
                     task_id: None,
                     all_events: Vec::new(),
                     last_stop_reason: None,
+                    captured_overlay_evidence: None,
                     _isolated_agent_harbor: None,
                 })
             }

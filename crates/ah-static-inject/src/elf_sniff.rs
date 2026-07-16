@@ -92,10 +92,20 @@ pub fn is_ld_preload_immune(path: &Path) -> bool {
 /// to a terminal ELF returns `false` (keep the dynamic path — fail-safe).
 #[must_use]
 pub fn is_ld_preload_immune_resolving_wrappers(path: &Path) -> bool {
-    match resolve_wrapper_chain(path, 8) {
-        Some(terminal) => is_ld_preload_immune(&terminal),
-        None => is_ld_preload_immune(path),
+    let terminal = resolve_wrapper_chain(path, 8);
+    let target = terminal.as_deref().unwrap_or(path);
+    // On macOS the injection vector is `DYLD_INSERT_LIBRARIES`, not `LD_PRELOAD`,
+    // and a static / hardened-runtime Mach-O silently ignores it (the exact leak
+    // the guard exists to prevent). Consult the Mach-O sniff there; the ELF sniff
+    // returns `false` for a Mach-O, so without this the guard would no-op on
+    // every macOS agent. SBI-macOS Tier 1.
+    #[cfg(target_os = "macos")]
+    {
+        if crate::macho_sniff::is_dyld_immune(target) {
+            return true;
+        }
     }
+    is_ld_preload_immune(target)
 }
 
 /// Public wrapper-chain resolver: given a launch path (possibly a chain of

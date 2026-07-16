@@ -1236,7 +1236,8 @@ Request:
 
 ```json
 {
-  "prompt": "rerun the failing checkout tests and paste the failure output"
+  "prompt": "rerun the failing checkout tests and paste the failure output",
+  "from": { "kind": "collaborator", "on_behalf_of": "ah_user_01H…" }
 }
 ```
 
@@ -1246,9 +1247,16 @@ Behavior:
 - If the session is paused, the server responds `400 Bad Request` and does not enqueue the prompt.
 - Rate limited per tenant/project (same bucket as `session/prompt` over ACP); bodies are capped at 16 KiB to align with recorder guardrails.
 
+Participant attribution (`from`):
+
+- **Optional.** When omitted, the message is attributed to the **authenticated caller** — the historical behavior, unchanged.
+- When present, `from.kind` is one of `owner | collaborator | manager | channel | agent` and `from.on_behalf_of` (optional) names the AH user. The server **authorizes the claimed identity against the caller's credential**: a client cannot assert an identity the caller does not already hold or that a capability grant does not authorize. A [share](../Session-Sharing.md) **drive** token resolves to a `collaborator`; a **suggest** token is rejected here and routed to `POST /api/v1/sessions/{id}/suggestions`; a peer session's server-side call yields `agent`.
+- The message is recorded with its `participant_id` and rendered to the agent with an attribution header/envelope — see [Multi-Participant Sessions](../Multi-Participant-Sessions.md#delivery-surface-cli-and-rest).
+
 Compatibility:
 
 - Legacy `message` (string) requests remain supported as an alias for `prompt`.
+- Requests without `from` are unchanged; the field is purely additive.
 
 Responses:
 

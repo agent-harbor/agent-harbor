@@ -37,6 +37,7 @@ use std::sync::Arc;
 /// Create a minimal scenario with the given timeline events
 fn scenario_with_timeline(name: &str, timeline: Vec<TimelineEvent>) -> Arc<Scenario> {
     Arc::new(Scenario {
+        participants: Vec::new(),
         name: name.to_string(),
         tags: vec![],
         terminal_ref: None,
@@ -59,6 +60,7 @@ fn scenario_with_acp_caps(
     capabilities: AcpCapabilities,
 ) -> Arc<Scenario> {
     Arc::new(Scenario {
+        participants: Vec::new(),
         name: name.to_string(),
         tags: vec![],
         terminal_ref: None,
@@ -185,6 +187,7 @@ fn test_session_load_optional_mapping() {
         // Historical events (before sessionStart)
         TimelineEvent::UserInputs {
             user_inputs: vec![UserInputEntry {
+                as_actor: None,
                 relative_time: 0,
                 input: InputContent::Text("historical prompt".to_string()),
                 target: None,
@@ -275,6 +278,7 @@ fn test_session_prompt_content_mapping() {
         },
         TimelineEvent::UserInputs {
             user_inputs: vec![UserInputEntry {
+                as_actor: None,
                 relative_time: 100,
                 input: InputContent::Text("Test prompt content".to_string()),
                 target: None,
@@ -518,6 +522,7 @@ fn test_content_block_image_delivery() {
         },
         TimelineEvent::UserInputs {
             user_inputs: vec![UserInputEntry {
+                as_actor: None,
                 relative_time: 0,
                 input: InputContent::Rich(vec![RichContentBlock::Image {
                     mime_type: "image/png".to_string(),
@@ -642,6 +647,7 @@ fn test_content_block_resource_embedding() {
         },
         TimelineEvent::UserInputs {
             user_inputs: vec![UserInputEntry {
+                as_actor: None,
                 relative_time: 0,
                 input: InputContent::Rich(vec![RichContentBlock::Resource {
                     resource: EmbeddedResource {
@@ -759,6 +765,7 @@ fn test_content_block_mixed_prompts() {
         },
         TimelineEvent::UserInputs {
             user_inputs: vec![UserInputEntry {
+                as_actor: None,
                 relative_time: 0,
                 input: InputContent::Rich(vec![
                     RichContentBlock::Text {
@@ -851,6 +858,7 @@ fn test_session_lifecycle_complete_flow() {
         },
         TimelineEvent::UserInputs {
             user_inputs: vec![UserInputEntry {
+                as_actor: None,
                 relative_time: 0,
                 input: InputContent::Text("Test prompt".to_string()),
                 target: None,
@@ -989,6 +997,7 @@ fn test_session_mcp_server_integration() {
     };
 
     let scenario = Arc::new(Scenario {
+        participants: Vec::new(),
         name: "test_mcp_integration".to_string(),
         tags: vec![],
         terminal_ref: None,
@@ -1069,6 +1078,7 @@ fn test_acp_meta_fields_preservation() {
     // Verifies `_meta` fields in ACP messages are preserved and accessible in scenarios
     let timeline = vec![TimelineEvent::UserInputs {
         user_inputs: vec![UserInputEntry {
+            as_actor: None,
             relative_time: 0,
             input: InputContent::Text("test".to_string()),
             target: None,
@@ -1243,6 +1253,7 @@ fn test_acp_session_model_switching() {
     ];
 
     let scenario = Arc::new(Scenario {
+        participants: Vec::new(),
         name: "test_model_switching".to_string(),
         tags: vec![],
         terminal_ref: None,
@@ -1368,6 +1379,7 @@ fn test_scenario_format_exhaustive_coverage() {
         // UserInputs (prompt)
         TimelineEvent::UserInputs {
             user_inputs: vec![UserInputEntry {
+                as_actor: None,
                 relative_time: 0,
                 input: InputContent::Text("test".to_string()),
                 target: None,
@@ -1478,6 +1490,11 @@ fn test_scenario_format_exhaustive_coverage() {
                 git: None,
                 acp: None,
                 channel_outbound: None,
+                delivered: None,
+                redacted: None,
+                roster: None,
+                audit: None,
+                suggestions: None,
             },
         },
         TimelineEvent::Complete { complete: true },
@@ -1549,6 +1566,7 @@ fn test_scenario_initialprompt_rich_content() {
         },
         TimelineEvent::UserInputs {
             user_inputs: vec![UserInputEntry {
+                as_actor: None,
                 relative_time: 0,
                 input: InputContent::Rich(vec![
                     RichContentBlock::Text {
@@ -1622,6 +1640,7 @@ fn test_scenario_timeline_comprehensive_events() {
         // Prompt turn with all notification types
         TimelineEvent::UserInputs {
             user_inputs: vec![UserInputEntry {
+                as_actor: None,
                 relative_time: 0,
                 input: InputContent::Text("prompt".to_string()),
                 target: None,
@@ -1846,6 +1865,7 @@ fn test_library_scenario_driven_execution() {
         },
         TimelineEvent::UserInputs {
             user_inputs: vec![UserInputEntry {
+                as_actor: None,
                 relative_time: 0,
                 input: InputContent::Text("library test prompt".to_string()),
                 target: None,
@@ -2444,6 +2464,7 @@ fn test_acp_comprehensive_scenario_execution() {
         // Phase 2: Historical events (before sessionStart)
         TimelineEvent::UserInputs {
             user_inputs: vec![UserInputEntry {
+                as_actor: None,
                 relative_time: 0,
                 input: InputContent::Rich(vec![
                     RichContentBlock::Text {
@@ -2528,6 +2549,7 @@ fn test_acp_comprehensive_scenario_execution() {
         },
         TimelineEvent::UserInputs {
             user_inputs: vec![UserInputEntry {
+                as_actor: None,
                 relative_time: 0,
                 input: InputContent::Text("Now refactor the authentication module".to_string()),
                 target: None,
@@ -2793,6 +2815,7 @@ fn test_session_load_historical_replay() {
         // Historical events
         TimelineEvent::UserInputs {
             user_inputs: vec![UserInputEntry {
+                as_actor: None,
                 relative_time: 0,
                 input: InputContent::Text("historical prompt 1".to_string()),
                 target: None,
@@ -2811,6 +2834,7 @@ fn test_session_load_historical_replay() {
         },
         TimelineEvent::UserInputs {
             user_inputs: vec![UserInputEntry {
+                as_actor: None,
                 relative_time: 0,
                 input: InputContent::Text("historical prompt 2".to_string()),
                 target: None,
@@ -2895,6 +2919,7 @@ fn test_session_load_live_streaming() {
         // Historical
         TimelineEvent::UserInputs {
             user_inputs: vec![UserInputEntry {
+                as_actor: None,
                 relative_time: 0,
                 input: InputContent::Text("historical".to_string()),
                 target: None,
@@ -3045,6 +3070,7 @@ fn test_multiple_scenarios_new_session_matching() {
             },
             TimelineEvent::UserInputs {
                 user_inputs: vec![UserInputEntry {
+                    as_actor: None,
                     relative_time: 0,
                     input: InputContent::Text("Please analyze the codebase structure".to_string()),
                     target: None,
@@ -3067,6 +3093,7 @@ fn test_multiple_scenarios_new_session_matching() {
             },
             TimelineEvent::UserInputs {
                 user_inputs: vec![UserInputEntry {
+                    as_actor: None,
                     relative_time: 0,
                     input: InputContent::Text("Refactor the authentication module".to_string()),
                     target: None,

@@ -13,6 +13,11 @@ use ah_domain_types::executor_features::{
 };
 use async_trait::async_trait;
 use std::collections::BTreeMap;
+use std::time::Duration;
+
+/// Version discovery is optional probe metadata, so an installed desktop app
+/// must not be able to stall executor feature discovery indefinitely.
+const SIGNAL_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------
 // iMessage (macOS only)
@@ -151,7 +156,20 @@ impl Probe for MessagingSignalDesktopProbe {
 
 async fn read_signal_version() -> Option<String> {
     use tokio::process::Command;
-    let out = Command::new("signal-desktop").arg("--version").output().await.ok()?;
+    let mut command = Command::new("signal-desktop");
+    command.arg("--version");
+    read_signal_version_output(&mut command, SIGNAL_VERSION_TIMEOUT).await
+}
+
+async fn read_signal_version_output(
+    command: &mut tokio::process::Command,
+    deadline: Duration,
+) -> Option<String> {
+    // `signal-desktop --version` can enter Electron startup and hang on a busy
+    // or display-less host. Ensure cancellation also terminates the child
+    // instead of leaving an orphan behind after the timeout future is dropped.
+    command.kill_on_drop(true);
+    let out = tokio::time::timeout(deadline, command.output()).await.ok()?.ok()?;
     if !out.status.success() {
         return None;
     }
@@ -286,5 +304,22 @@ mod tests {
         let _ = MessagingSignalDesktopProbe::default().run().await.expect("signal-desktop");
         let _ = MessagingKakaoTalkDesktopProbe::default().run().await.expect("kakaotalk");
         let _ = MessagingWeChatDesktopProbe::default().run().await.expect("wechat");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signal_version_probe_terminates_a_hung_process() {
+        let mut command = tokio::process::Command::new("sleep");
+        command.arg("30");
+        let started = tokio::time::Instant::now();
+
+        assert_eq!(
+            read_signal_version_output(&mut command, Duration::from_millis(50)).await,
+            None
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "hung version process must be cancelled at the probe deadline"
+        );
     }
 }

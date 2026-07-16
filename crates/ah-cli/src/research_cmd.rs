@@ -159,6 +159,11 @@ pub struct ResearchRefineArgs {
     #[arg(long, value_delimiter = ',', value_name = "SPEC")]
     pub facets: Option<Vec<String>>,
 
+    /// Optional operator steering guidance threaded into the campaign (driver
+    /// prompt in agentic mode, per-reviewer framing in rigid mode).
+    #[arg(long, value_name = "TEXT")]
+    pub guidance: Option<String>,
+
     /// Route facet angles to local agents (fed the same prompt, told to use web
     /// research) in addition to browser-automated services.
     #[arg(long)]
@@ -168,11 +173,11 @@ pub struct ResearchRefineArgs {
     #[arg(long, conflicts_with = "with_agents")]
     pub only_agents: bool,
 
-    /// Use deep-research modality for all facet-angle dispatches (default).
+    /// Use deep-research modality for all facet-angle dispatches.
     #[arg(long, conflicts_with_all = ["deep_think", "instant"])]
     pub deep_research: bool,
 
-    /// Use deep-think modality for all facet-angle dispatches.
+    /// Use deep-think modality for all facet-angle dispatches (default).
     #[arg(long, conflicts_with_all = ["deep_research", "instant"])]
     pub deep_think: bool,
 
@@ -181,7 +186,13 @@ pub struct ResearchRefineArgs {
     pub instant: bool,
 
     /// Continue until every tracked catalog area satisfies the completeness gate.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set
+    )]
     pub until_converged: bool,
 
     /// Maximum number of campaign rounds to run before stopping.
@@ -214,6 +225,7 @@ impl ResearchRefineArgs {
             dry_run: self.dry_run,
             output_dir: self.output_dir,
             project_name: self.project_name,
+            guidance: self.guidance,
             reviewers: self.facets,
             with_agents: self.with_agents,
             only_agents: self.only_agents,

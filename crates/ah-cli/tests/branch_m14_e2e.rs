@@ -391,8 +391,26 @@ fn create_agentfs_branch(repo: &Path, home: &Path, mount: &Path) -> AgentFsBranc
         String::from_utf8_lossy(&out.stderr)
     );
     let json = parse_json(&out);
+    agentfs_branch_from_json(&json, mount)
+}
+
+/// Recover the exact provider branch allocated by `ah branch create` from its
+/// response. The AgentFS mount inventory is shared by every process using the
+/// mount, so inferring ownership by diffing inventory snapshots can select a
+/// concurrent test's branch instead of the one returned by this command.
+fn agentfs_branch_from_json(json: &serde_json::Value, mount: &Path) -> AgentFsBranch {
     let exec_path = PathBuf::from(json["exec_path"].as_str().expect("exec_path"));
     let branch_id = json["branch_id"].as_str().expect("branch_id").to_string();
+    agentfs_branch_from_identity(exec_path, branch_id, mount)
+}
+
+/// Validate an identity reported by the branch command itself and recover the
+/// provider's internal branch id from its exact execution path.
+fn agentfs_branch_from_identity(
+    exec_path: PathBuf,
+    branch_id: String,
+    mount: &Path,
+) -> AgentFsBranch {
     assert!(
         exec_path.starts_with(mount),
         "the AgentFS branch view {} must live inside the mount {}",
@@ -584,8 +602,10 @@ fn e2e_branch_side_effects_visible_in_branch_invisible_on_host() {
 
     // --- (2) `ah branch create --exec` side effect: create a FRESH branch C and
     //         run a command INSIDE its view (interleaved with the tmux effect).
-    //         Locate C by diffing the control-plane inventory across the call. ---
-    let ids_before = list_branch_ids(&mount);
+    //         The command exports C's exact logical id and exec path. Capture
+    //         those values outside the branch because the mount inventory is
+    //         shared with concurrent processes and cannot establish ownership. ---
+    let branch_c_identity = home.path().join("branch-c-identity.txt");
     let exec_out = ah()
         .args([
             "branch",
@@ -598,7 +618,13 @@ fn e2e_branch_side_effects_visible_in_branch_invisible_on_host() {
         .arg("--cwd")
         .arg(&repo_path)
         .arg("--exec")
-        .args(["bash", "-c", "printf exec-in-C > exec_marker.txt"])
+        .args([
+            "bash",
+            "-c",
+            "printf exec-in-C > exec_marker.txt && printf '%s\\n%s\\n' \"$AH_BRANCH_ID\" \"$AH_BRANCH_EXEC_PATH\" > \"$1\"",
+            "branch-c",
+        ])
+        .arg(&branch_c_identity)
         .env("HOME", home.path())
         .env("AH_HOME", home.path())
         .env("AGENTFS_FSKIT_MOUNT_POINT", &mount)
@@ -610,16 +636,17 @@ fn e2e_branch_side_effects_visible_in_branch_invisible_on_host() {
         "ah branch create --exec (agentfs) failed:\nstderr:{}",
         String::from_utf8_lossy(&exec_out.stderr)
     );
-    let ids_after = list_branch_ids(&mount);
-    let branch_c_id = ids_after
-        .iter()
-        .find(|id| !ids_before.contains(*id))
-        .cloned()
-        .expect("the --exec call must create a new AgentFS branch (C)");
-    reaper.track(&branch_c_id);
-    let workspace_relative =
-        repo_path.strip_prefix(&mount).expect("AgentFS source repository under mount");
-    let branch_c_view = mount.join("branches").join(&branch_c_id).join(workspace_relative);
+    let identity = std::fs::read_to_string(&branch_c_identity)
+        .expect("branch C command must report its exported identity");
+    let mut identity_lines = identity.lines();
+    let branch_c_owner = identity_lines.next().expect("branch C logical owner id").to_string();
+    let branch_c_exec_path = PathBuf::from(identity_lines.next().expect("branch C exec path"));
+    assert!(
+        identity_lines.next().is_none(),
+        "branch C identity must contain exactly its logical id and exec path"
+    );
+    let branch_c = agentfs_branch_from_identity(branch_c_exec_path, branch_c_owner, &mount);
+    reaper.track(&branch_c.internal_id);
 
     // --- Visibility asymmetry assertions (the adversarial core). ---
     // (a) Both effects are visible in THEIR branch views (branch-state inspection).
@@ -632,7 +659,7 @@ fn e2e_branch_side_effects_visible_in_branch_invisible_on_host() {
         "from-tmux-in-A"
     );
     assert!(
-        branch_c_view.join("exec_marker.txt").exists(),
+        branch_c.exec_path.join("exec_marker.txt").exists(),
         "ah branch --exec side effect must be visible in branch C's AgentFS view"
     );
 
@@ -669,7 +696,11 @@ fn e2e_branch_side_effects_visible_in_branch_invisible_on_host() {
     );
 
     // --- Cleanup + leak proof: delete every branch, confirm gone, no new mount. ---
-    for id in [&branch_a.internal_id, &branch_b.internal_id, &branch_c_id] {
+    for id in [
+        &branch_a.internal_id,
+        &branch_b.internal_id,
+        &branch_c.internal_id,
+    ] {
         assert!(
             reaper.delete(id),
             "branch {id} must be confirmed gone by the control-plane list-back after delete"

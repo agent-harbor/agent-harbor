@@ -409,6 +409,7 @@ mod tests {
             },
             workspace: WorkspaceInfo {
                 snapshot_provider: "git".to_string(),
+                snapshot_preference: Vec::new(),
                 mount_path: "/tmp/workspace".to_string(),
                 host: None,
                 devcontainer_details: None,

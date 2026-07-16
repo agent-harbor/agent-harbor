@@ -227,6 +227,9 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         delegated_agent_outbound_transport: None,
         delegated_agent_outbound_audit_writer: None,
         cost_budget_notifier: None,
+        suggestion_notifier: None,
+        share_meter: None,
+        grantee_sso_gate: None,
         scheduled_tasks_wakeup_tx: None,
         scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
         vm_session_launcher: ah_rest_server::vm_session_launcher::unconfigured_launcher(),
@@ -525,6 +528,9 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::AntiHaltingResumeConfirmed(_) => "AntiHaltingResumeConfirmed",
         SessionEvent::SessionLeadershipMigrated(_) => "SessionLeadershipMigrated",
         SessionEvent::AgentQuestion(_) => "AgentQuestion",
+        SessionEvent::Participant(_) => "Participant",
+        SessionEvent::ContextInjection(_) => "ContextInjection",
+        SessionEvent::LoginRequired(_) => "LoginRequired",
         SessionEvent::LinkSpans(_) => "LinkSpans",
     }
 }

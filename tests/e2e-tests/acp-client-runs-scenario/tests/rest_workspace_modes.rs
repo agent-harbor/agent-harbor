@@ -149,15 +149,7 @@ fn available_rest_overlay_mode() -> Option<&'static str> {
     // for the current worktree if none is running, since REST overlay-mode tests
     // do not exercise privileged daemon RPC operations.
     let capabilities = TestFilesystemCapabilities::detect_for_overlay();
-    if capabilities.is_mode_available("overlay") {
-        Some("overlay")
-    } else if capabilities.fskit_ready {
-        Some("overlay_fskit")
-    } else if capabilities.interpose_ready {
-        Some("overlay_interpose")
-    } else {
-        None
-    }
+    capabilities.preferred_rest_overlay_mode()
 }
 
 /// Check if ZFS is available and properly configured.
@@ -428,17 +420,16 @@ async fn test_workspace_git_worktree_isolation() -> Result<()> {
 }
 
 // =============================================================================
-// AgentFS Overlay Mode Tests
+// Copy-on-Write Overlay Mode Tests
 // =============================================================================
 
-/// Test AgentFS overlay workspace mode.
+/// Test REST copy-on-write overlay workspace mode.
 ///
-/// This mode uses AgentFS (the project's FUSE-based overlay filesystem) to provide
-/// copy-on-write isolation. All writes go to an upper layer while reads fall through
-/// to the lower (source).
+/// This mode uses the best available AgentFS or native filesystem transport to
+/// provide copy-on-write isolation.
 ///
 /// # Requirements
-/// - AgentFS daemon running (`just start-ah-fs-snapshots-daemon`)
+/// - At least one ready CoW transport (AgentFS, FSKit, interpose, ZFS, or Btrfs)
 ///
 /// For comprehensive overlay isolation testing via REST API, see:
 /// `sandboxed_matrix_fs_isolation.rs::test_overlay_isolation_via_rest_api`
@@ -461,7 +452,7 @@ async fn test_workspace_overlay() -> Result<()> {
     });
 
     let temp_dir = TempDir::new()?;
-    info!("Test workspace (AgentFS overlay): {:?}", temp_dir.path());
+    info!("Test workspace (REST COW overlay): {:?}", temp_dir.path());
 
     // Create source directory with content
     let source_dir = temp_dir.path().join("source");
@@ -470,7 +461,7 @@ async fn test_workspace_overlay() -> Result<()> {
     std::fs::write(source_dir.join("config.json"), r#"{"setting": "original"}"#)?;
 
     // Use the REST API harness with overlay working copy mode
-    // This tests the full stack: REST API → TaskExecutor → AgentFS provider
+    // This validates the REST API's transport-specific working-copy setting.
     let harness = RestTaskHarnessBuilder::new_real_agent("mock-agent")
         .working_dir(source_dir.clone())
         .working_copy_mode(overlay_mode)
@@ -480,7 +471,10 @@ async fn test_workspace_overlay() -> Result<()> {
         .await?;
 
     assert!(harness.spawn_mode().is_real_agent());
-    info!("AgentFS overlay harness created successfully");
+    info!(
+        mode = overlay_mode,
+        "REST COW overlay harness created successfully"
+    );
 
     // Verify source files exist
     assert!(source_dir.join("source.txt").exists());
@@ -493,7 +487,7 @@ async fn test_workspace_overlay() -> Result<()> {
     // This test validates that the harness can be configured with overlay mode.
     // The actual CoW behavior is exercised by the REST API when executing scenarios.
 
-    info!("AgentFS overlay workspace test passed");
+    info!("REST COW overlay workspace test passed");
     Ok(())
 }
 

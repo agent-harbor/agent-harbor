@@ -160,6 +160,7 @@ async fn main() -> anyhow::Result<()> {
         show_task_entry: true,
         terminal_link_spans: Vec::new(),
         workspace_root: None,
+        agent_display_name: None,
     };
 
     run_session_viewer(deps).await
@@ -257,6 +258,7 @@ fn notifications_to_activity(
                 push(
                     AgentActivityRow::ToolUse {
                         tool_name: call.title.clone(),
+                        command: None,
                         tool_execution_id: call.id.0.to_string(),
                         last_line: None,
                         completed: false,
@@ -285,6 +287,7 @@ fn notifications_to_activity(
                 push(
                     AgentActivityRow::ToolUse {
                         tool_name: update.fields.title.clone().unwrap_or_else(|| "tool".into()),
+                        command: None,
                         tool_execution_id: update.id.0.to_string(),
                         last_line,
                         completed: is_completed,

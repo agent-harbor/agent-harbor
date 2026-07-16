@@ -13,7 +13,8 @@
 //!
 //! 1. It builds a `cdylib` with **zero `DT_NEEDED`** entries and **zero
 //!    undefined dynamic symbols** — it depends on no C runtime at all.
-//! 2. It carries its own **raw x86_64 syscall layer** (`raw_syscall`), a
+//! 2. It carries its own **raw syscall layer** (`raw_syscall`, x86_64 +
+//!    aarch64), a
 //!    **bump allocator** over an `mmap`'d arena (`alloc`), a **futex mutex**
 //!    (`futex`), and a **`/proc/self/maps` walker** (`maps`) — all libc-free.
 //! 3. It installs a **constructor in `.init_array`** that performs a raw
@@ -44,7 +45,10 @@
 //! artifact is exclusively the release/abort build, which
 //! `scripts/check-static-shim-invariants.sh` asserts against.
 //!
-//! aarch64 is a follow-up; everything here is x86_64-linux only.
+//! Both x86_64-linux and aarch64-linux are supported: the arch-specific
+//! raw-syscall trap (`syscall` vs `svc #0`) and syscall-number table live in
+//! `raw_syscall`; the allocator, futex mutex and `/proc/self/maps` walker are
+//! arch-agnostic once the raw-syscall layer is in place.
 
 #![cfg_attr(panic = "abort", no_std)]
 
@@ -136,4 +140,81 @@ static SBI_INIT: extern "C" fn() = sbi_ctor;
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     unsafe { sys_exit_group(134) }
+}
+
+// ---------------------------------------------------------------------------
+// aarch64 freestanding `getauxval` (no libc).
+// ---------------------------------------------------------------------------
+
+/// Freestanding `getauxval` for the aarch64 `-nostdlib` build.
+///
+/// On aarch64, `compiler_builtins` carries CPU-feature / LSE-atomics detection
+/// (`init_have_lse_atomics`, `__init_cpu_features`) that calls libc's
+/// `getauxval`. In this zero-`DT_NEEDED` cdylib there is no libc, so
+/// `-Wl,--no-undefined` refuses to link unless we supply the symbol ourselves.
+///
+/// We satisfy it libc-free by parsing `/proc/self/auxv` (an array of
+/// `(a_type, a_val)` `usize` pairs, `AT_NULL`-terminated) with the raw syscalls
+/// this crate already carries. Returns 0 for a missing key or on any read
+/// failure — for `AT_HWCAP` that conservatively selects the ll/sc atomics
+/// fallback, which is always correct on ARMv8. x86_64 does not reference
+/// `getauxval`, so this symbol only exists on aarch64.
+#[cfg(all(panic = "abort", target_arch = "aarch64"))]
+#[no_mangle]
+pub extern "C" fn getauxval(kind: core::ffi::c_ulong) -> core::ffi::c_ulong {
+    use raw_syscall::{AT_FDCWD, O_RDONLY, sys_close, sys_openat, sys_read};
+
+    const PATH: &[u8] = b"/proc/self/auxv\0";
+    const WORD: usize = core::mem::size_of::<usize>();
+
+    let fd = unsafe { sys_openat(AT_FDCWD, PATH.as_ptr(), O_RDONLY, 0) };
+    if fd < 0 {
+        return 0;
+    }
+    let fd = fd as i32;
+
+    // auxv is tiny (a few hundred bytes); read it fully into a fixed buffer.
+    // The buffer is left UNINITIALISED (MaybeUninit) on purpose: a plain
+    // `[0u8; 4096]` would lower to a `memset` call, which does not exist in this
+    // `-nostdlib` freestanding build. We only ever read within `filled` bytes.
+    const CAP: usize = 4096;
+    let mut buf = core::mem::MaybeUninit::<[u8; CAP]>::uninit();
+    let base = buf.as_mut_ptr() as *mut u8;
+    let mut filled = 0usize;
+    while filled < CAP {
+        let n = unsafe { sys_read(fd, base.add(filled), CAP - filled) };
+        if n <= 0 {
+            break;
+        }
+        filled += n as usize;
+    }
+    let _ = unsafe { sys_close(fd) };
+
+    // Read one native-endian machine word from `base[off..off+WORD]` byte-wise
+    // (aarch64 Linux is little-endian). Byte-wise assembly avoids any `memcpy`
+    // intrinsic. SAFETY: callers only pass `off` with `off + WORD <= filled`.
+    let read_word = |off: usize| -> usize {
+        let mut w: usize = 0;
+        let mut i = 0usize;
+        while i < WORD {
+            w |= (unsafe { *base.add(off + i) } as usize) << (i * 8);
+            i += 1;
+        }
+        w
+    };
+
+    let stride = WORD * 2;
+    let mut off = 0usize;
+    while off + stride <= filled {
+        let a_type = read_word(off);
+        let a_val = read_word(off + WORD);
+        if a_type == 0 {
+            break; // AT_NULL terminator
+        }
+        if a_type as core::ffi::c_ulong == kind {
+            return a_val as core::ffi::c_ulong;
+        }
+        off += stride;
+    }
+    0
 }

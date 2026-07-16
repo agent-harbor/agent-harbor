@@ -7,9 +7,10 @@
 
 fn main() {
     let is_linux = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() == "linux";
-    let is_x86_64 = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default() == "x86_64";
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let is_supported_arch = arch == "x86_64" || arch == "aarch64";
 
-    if is_linux && is_x86_64 {
+    if is_linux && is_supported_arch {
         // The whole point of SBI-M1: produce a cdylib with ZERO DT_NEEDED and
         // ZERO undefined dynamic symbols. By default rustc links a cdylib via
         // the C compiler driver, which pulls in the CRT startup objects and

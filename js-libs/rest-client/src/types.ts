@@ -756,6 +756,7 @@ export interface Session {
   /** Workspace mounted for this session. */
   workspace?: {
     snapshotProvider: string;
+    snapshotPreference?: string[];
     mountPath: string;
     host?: string;
     devcontainerDetails?: unknown;
@@ -4534,6 +4535,128 @@ export interface ResolveDomainApprovalResponse {
   resolved: boolean;
 }
 
+// =============================================================================
+// Interactive Login Request Types
+// =============================================================================
+//
+// A `LoginRequest` is a first-class durable resource — a login-specific sibling
+// of the feedback request — that turns a missing/expired provider session into
+// a user-visible, resumable Inbox task. These types mirror the Rust contract in
+// `crates/ah-rest-api-contract/src/types.rs` (the M0 `LoginStatus` /
+// `LoginRequest` / transition shapes). See
+// `specs/Public/Interactive-Login-Requests.md`.
+
+/**
+ * Status of a login request in its lifecycle.
+ *
+ * Mirrors {@link FeedbackStatus} with `answered` replaced by `completed`: a
+ * login request is `pending` while the browser surface is alive and the
+ * requester is blocked, and resolves to exactly one of the three terminal
+ * states.
+ */
+export type LoginStatus = 'pending' | 'completed' | 'expired' | 'withdrawn';
+
+/** Kind of live login surface embedded in the WebUI card. */
+export type LoginSurfaceKind = 'localDesktop' | 'remoteView';
+
+/**
+ * The viewer-reachable surface descriptor attached to a `LoginRequest`.
+ *
+ * For a `remoteView` surface the `webClientUrl` is the request-scoped,
+ * same-origin `/novnc/{request_id}/…` proxy path the WebUI loads in an
+ * `<iframe>`; for a `localDesktop` surface it is the top-level-window handoff.
+ * The surface is alive for exactly as long as the request is `pending`.
+ */
+export interface LoginSurface {
+  /** Whether the surface is a local top-level window or a remote noVNC view. */
+  kind: LoginSurfaceKind;
+  /**
+   * Request-scoped, same-origin noVNC web-client URL to load in an `<iframe>`
+   * for a `remoteView` surface (e.g. `/novnc/{request_id}/vnc.html?...`).
+   * Present only while the request is `pending` and a viewer endpoint is
+   * reachable.
+   */
+  webClientUrl?: string;
+}
+
+/** Links for login request resources. */
+export interface LoginRequestLinks {
+  /** Link to this login request resource. */
+  self: string;
+  /** Link to transition (complete/withdraw) this login request. */
+  transition: string;
+}
+
+/**
+ * A durable login request surfaced to REST clients. Mirrors the Rust
+ * `LoginRequest` record. The WebUI blocked-bucket "LOGIN REQUIRED" card keys off
+ * this resource (correlated to the `LoginRequired` event by `id`).
+ */
+export interface LoginRequest {
+  /** Stable request id; the registry key for the owned surface. */
+  id: string;
+  /** Target chat service to sign into (`chatgpt` / `gemini` / `claude` / …). */
+  provider: string;
+  /** Current status of this login request. */
+  status: LoginStatus;
+  /** Optional owning task (absent for a bare `ah ask`). */
+  taskId?: string;
+  /** Optional parked session to resume through `Session::deliver`. */
+  sessionId?: string;
+  /** Identity permitted to drive the surface (WebUI session/user owner). */
+  owner?: string;
+  /**
+   * The live surface descriptor. In M3 this may be a structured
+   * {@link LoginSurface} (preferred) or, for backwards-compatibility with the
+   * M0 placeholder record, an opaque string.
+   */
+  surface?: LoginSurface | string;
+  /** The managed automation profile the login must land in. */
+  profilePath: string;
+  /** ISO 8601 timestamp when this request was created. */
+  createdAt: string;
+  /** ISO 8601 timestamp when this request reached a terminal state. */
+  completedAt?: string;
+  /** Optional generous outer bound (ISO 8601). */
+  expiresAt?: string;
+  /**
+   * Inline carry/verification error surfaced on the card while the request
+   * stays `pending` (the login succeeded in the surface but the automation
+   * profile has not confirmed). Absent unless a carry failure occurred.
+   */
+  error?: string;
+  /** Links to related resources. */
+  links: LoginRequestLinks;
+}
+
+/** Response body for `GET /api/v1/login-requests`. */
+export interface LoginRequestListResponse {
+  /** List of login requests. */
+  items: LoginRequest[];
+  /** Total number of login requests returned. */
+  total: number;
+}
+
+/**
+ * Request body for transitioning a login request to a terminal state.
+ * `POST /api/v1/login-requests/{id}/transition`. Only `pending` may transition;
+ * the target must be one of `completed` / `expired` / `withdrawn`.
+ */
+export interface TransitionLoginRequest {
+  /** Target terminal status. */
+  status: LoginStatus;
+}
+
+/** Response body for a login request transition. */
+export interface TransitionLoginResponse {
+  /** Login request id. */
+  id: string;
+  /** New status. */
+  status: LoginStatus;
+  /** Human-readable message about the operation result. */
+  message?: string;
+}
+
 /**
  * Metadata for one feedback content file.
  */
@@ -5782,4 +5905,122 @@ export interface SessionFileDocument {
   snapshotId?: string;
   path?: string;
   headers: Headers;
+}
+
+// =============================================================================
+// Session Sharing Types (Session-Sharing M6/M7)
+// =============================================================================
+// The capability-grant surface behind the Share Control (WebUI top bar). The
+// share grant / mint / list / preview types use the camelCase JSON wire format
+// of `ah_rest_api_contract::sharing`; the participant roster types use the
+// snake_case wire format of `ah_rest_api_contract` (Multi-Participant-Sessions
+// M0). See specs/Public/Session-Sharing.md.
+
+/** The capability mode a share grant confers (`view` < `suggest` < `drive`). */
+export type ShareMode = 'view' | 'suggest' | 'drive';
+
+/** The audience a share grant is gated to. */
+export type ShareScope = 'org_members' | 'signed_in' | 'anyone_with_link';
+
+/** Approval routing policy carried by a `suggest` grant. */
+export type ApprovalPolicy = 'always_human' | 'auto_within_boundary' | 'auto_after_delay';
+
+/** A `share_grant` record (`Session-Sharing.md` §"Token record"). */
+export interface ShareGrant {
+  id: string;
+  sessionId: string;
+  tenantId: string;
+  createdBy?: string;
+  mode: ShareMode;
+  scope: ShareScope;
+  /** Expiry (unix epoch seconds). Absent = no expiry. */
+  expiresAt?: number;
+  /** Revocation time (unix epoch seconds). Present = revoked. */
+  revokedAt?: number;
+  maxDrivers?: number;
+  approvalPolicy?: ApprovalPolicy;
+  createdAt: number;
+}
+
+/** The pre-mint / resolve-time visibility preview for a scope. */
+export interface VisibilityPreview {
+  scope: ShareScope;
+  redactionForced: boolean;
+  summary: string;
+  redactedCategories: string[];
+}
+
+/** Request body for `POST /api/v1/sessions/{id}/shares` (mint). */
+export interface MintShareRequest {
+  mode: ShareMode;
+  scope: ShareScope;
+  /** Optional expiry (unix epoch seconds). */
+  expiresAt?: number;
+  maxDrivers?: number;
+  approvalPolicy?: ApprovalPolicy;
+}
+
+/** Response body for a successful mint. */
+export interface MintShareResponse {
+  grant: ShareGrant;
+  token: string;
+  permalink: string;
+  preview: VisibilityPreview;
+}
+
+/** Response body for `GET /api/v1/sessions/{id}/shares` (list). */
+export interface ShareListResponse {
+  shares: ShareGrant[];
+}
+
+/** A participant's trust posture in the roster. */
+export type ParticipantTrust = 'trusted' | 'untrusted';
+
+/** The kind of a roster participant. */
+export type ParticipantKind =
+  | 'owner'
+  | 'collaborator'
+  | 'manager'
+  | 'channel_participant'
+  | 'peer_agent'
+  | 'system';
+
+/** A participant's liveness within the session roster. */
+export type ParticipantState = 'active' | 'idle' | 'left';
+
+/** Origin provenance for a participant. */
+export interface ParticipantOrigin {
+  channel?: string;
+  platform_handle?: string;
+  peer_session_id?: string;
+}
+
+/** A roster participant (Multi-Participant-Sessions M0; snake_case wire form). */
+export interface Participant {
+  participant_id: string;
+  kind: ParticipantKind;
+  display_name: string;
+  ah_user_id?: string;
+  trust: ParticipantTrust;
+  origin?: ParticipantOrigin;
+}
+
+/** One entry in the reconstructed session roster (Participant + state). */
+export interface RosterEntry extends Participant {
+  state: ParticipantState;
+}
+
+/** Response body for `GET /api/v1/sessions/{id}/participants`. */
+export interface SessionParticipantsResponse {
+  session_id: string;
+  participants: RosterEntry[];
+}
+
+/**
+ * Request body for `PATCH /api/v1/sessions/{id}/participants/{participant_id}`
+ * — downgrade a participant's authority (Session-Sharing M7).
+ */
+export interface DowngradeParticipantRequest {
+  /** The mode the participant is downgraded to (`view` | `suggest`). */
+  toMode?: ShareMode;
 }

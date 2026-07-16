@@ -134,6 +134,7 @@ fn create_mock_session(mock_control: &MockControlState, prompt: &str) -> (String
         },
         workspace: WorkspaceInfo {
             snapshot_provider: "git".to_string(),
+            snapshot_preference: Vec::new(),
             mount_path: "/tmp".to_string(),
             host: None,
             devcontainer_details: None,

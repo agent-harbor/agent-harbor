@@ -825,13 +825,19 @@ fn task_event_to_activity_row(
 
         CoreSessionEvent::ToolUse {
             tool_name,
+            tool_args,
             tool_execution_id,
             status,
             ..
         } => {
-            // Create or update the tool use row
+            // Create or update the tool use row, carrying the actual command
+            // line for shell/bash-like tools so the RAN card renders the real
+            // command (`$ echo …`) instead of just the tool name (`$ Bash`).
             let row = AgentActivityRow::ToolUse {
                 tool_name: tool_name.clone(),
+                command: crate::view_model::task_execution::command_from_tool_args(
+                    tool_name, tool_args,
+                ),
                 tool_execution_id: tool_execution_id.clone(),
                 last_line: None,
                 completed: false,
@@ -873,6 +879,7 @@ fn task_event_to_activity_row(
             let now = std::time::Instant::now();
             Some(AgentActivityRow::ToolUse {
                 tool_name: tool_name.clone(),
+                command: None,
                 tool_execution_id: tool_execution_id.clone(),
                 last_line: Some(tool_output.clone()),
                 completed: true,
@@ -891,6 +898,7 @@ fn task_event_to_activity_row(
             // Render sandbox commands as ToolUse rows
             let row = AgentActivityRow::ToolUse {
                 tool_name: "sandbox".to_string(),
+                command: None,
                 tool_execution_id: execution_id.clone(),
                 last_line: Some(command.clone()),
                 completed: false,
@@ -965,6 +973,7 @@ fn task_event_to_activity_row(
             let now = std::time::Instant::now();
             Some(AgentActivityRow::ToolUse {
                 tool_name: "sandbox".to_string(),
+                command: None,
                 tool_execution_id: execution_id.clone(),
                 last_line: None,
                 completed: true,
@@ -1026,6 +1035,7 @@ fn task_event_to_activity_row(
             };
             Some(AgentActivityRow::ToolUse {
                 tool_name: format!("cmd[{}]", pid),
+                command: None,
                 tool_execution_id: execution_id.clone(),
                 last_line: Some(command_str),
                 completed: false,
@@ -2451,6 +2461,10 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
             // The ACP interactive path has no workspace-scanned link spans.
             terminal_link_spans: Vec::new(),
             workspace_root: None,
+            // The ACP interactive path does not thread a resolved agent display
+            // name here; the Activity footer switch affordance falls back to
+            // "Switch to Native TUI".
+            agent_display_name: None,
         })
     } else {
         None

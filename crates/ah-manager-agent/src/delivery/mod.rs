@@ -62,7 +62,7 @@
 
 use std::sync::Arc;
 
-use ah_rest_api_contract::SessionDeliverer;
+use ah_rest_api_contract::{Participant, SessionDeliverer};
 use ah_running_agent::{RunningAgentError, Session, SessionDeliveryOutcome};
 use async_trait::async_trait;
 
@@ -270,7 +270,13 @@ impl ManagerDelivery {
         // if the delivery below has to resume a dormant process.
         self.feedback.mark_answered(session.session_id(), request_id, answer).await?;
 
-        let outcome = session.deliver(answer, SessionDeliverer::Manager).await?;
+        // Multi-Participant M2 (deliverable 1): the Manager continuation is
+        // delivered as a `Manager`-kind participant, so the agent receives a
+        // `[from: Manager]` header (M1 rendering) and can distinguish a
+        // coordination instruction from a human request. The coarse
+        // `SessionDeliverer::Manager` projection (which the Prevented-Halts
+        // metric reads) is preserved via `Participant::deliverer()`.
+        let outcome = session.deliver_as(answer, manager_participant()).await?;
 
         Ok(DeliveredDecision {
             kind: DecisionKind::Answer,
@@ -289,7 +295,9 @@ impl ManagerDelivery {
         action: &ManagerAction,
     ) -> Result<DeliveredDecision, DeliveryError> {
         let message = continuation_message(action)?;
-        let outcome = session.deliver(&message, SessionDeliverer::Manager).await?;
+        // Delivered as a `Manager` participant → `[from: Manager]` header
+        // (Multi-Participant M2 deliverable 1); see `deliver_answer`.
+        let outcome = session.deliver_as(&message, manager_participant()).await?;
         Ok(DeliveredDecision {
             kind: DecisionKind::Continue,
             action: action.action,
@@ -298,6 +306,14 @@ impl ManagerDelivery {
             outcome,
         })
     }
+}
+
+/// The canonical [`Participant`] a Manager continuation is delivered as
+/// (Multi-Participant M2). `Manager` kind → `[from: Manager]` attribution and
+/// the `SessionDeliverer::Manager` coarse projection the Prevented-Halts metric
+/// reads.
+fn manager_participant() -> Participant {
+    Participant::from_deliverer(SessionDeliverer::Manager)
 }
 
 /// The text a non-answer action delivers into the session.
@@ -326,10 +342,11 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    use ah_rest_api_contract::{SessionEvent, SessionStatus};
+    use ah_rest_api_contract::{ParticipantKind, ParticipantTrust, SessionEvent, SessionStatus};
     use ah_running_agent::mock::MockRunningAgent;
     use ah_running_agent::{
-        RunningAgentResult, SessionInbox, SessionLifecycleSink, SessionResumer, SharedRunningAgent,
+        AgentInput, RunningAgentResult, SessionInbox, SessionLifecycleSink, SessionResumer,
+        SharedRunningAgent,
     };
 
     use crate::decision::{ConsentBoundary, ManagerAction, ManagerActionKind};
@@ -593,6 +610,83 @@ mod tests {
         assert!(
             !events.iter().any(|e| matches!(e, SessionEvent::SessionResumed(_))),
             "a non-awaiting live push must not emit SessionResumed"
+        );
+    }
+
+    /// Snapshot the prompt strings a mock agent received.
+    async fn recorded_prompts(agent: &Arc<MockRunningAgent>) -> Vec<String> {
+        agent
+            .recorded_inputs()
+            .await
+            .into_iter()
+            .filter_map(|input| match input {
+                AgentInput::Prompt(text) => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Multi-Participant M2 (deliverable 1) verification
+    /// `test_manager_message_marked_from_manager`: a Manager continuation
+    /// carried out through [`ManagerDelivery`] reaches the live agent framed
+    /// with a `[from: Manager]` header — distinct from how a human owner's
+    /// message is framed (`[from: … (owner)]`), which the agent can tell apart.
+    #[tokio::test]
+    async fn test_manager_message_marked_from_manager() {
+        let feedback = Arc::new(RecordingFeedback::default());
+        let delivery = ManagerDelivery::new(feedback);
+        let sink = Arc::new(RecordingSink::default());
+
+        // Build a live session while keeping the mock handle so we can inspect
+        // exactly what text the agent received.
+        let agent = Arc::new(MockRunningAgent::new("s-manager-mark", vec![]));
+        let mut session = Session::live("s-manager-mark", agent.clone() as SharedRunningAgent);
+        session.set_lifecycle_sink(sink);
+        session.set_inbox(Arc::new(RecordingInbox::default()));
+
+        let dp = DecisionPoint::turn_end("Implemented parser; what next?", vec![]);
+        let outcome = act_outcome(continue_action("proceed with the tests"), &dp);
+        delivery.carry_out(&mut session, &dp, &outcome).await.expect("deliver");
+
+        let prompts = recorded_prompts(&agent).await;
+        assert_eq!(
+            prompts.len(),
+            1,
+            "one Manager continuation pushed to the agent"
+        );
+        // The Manager is the first participant here, so no preamble is injected:
+        // the pushed text is exactly the Manager-attributed continuation.
+        let manager_framed = &prompts[0];
+        assert!(
+            manager_framed.contains("[from: Manager]\nproceed with the tests"),
+            "Manager continuation carries its own [from: Manager] header; got: {manager_framed:?}"
+        );
+
+        // Contrast: a human owner's delivery on the SAME session is framed with
+        // the owner header, NOT the Manager header — the agent can distinguish
+        // the two senders.
+        let owner = Participant {
+            participant_id: "alice".into(),
+            kind: ParticipantKind::Owner,
+            display_name: "Alice".into(),
+            ah_user_id: Some("alice".into()),
+            trust: ParticipantTrust::Trusted,
+            origin: Default::default(),
+        };
+        session.deliver_as("what about the docs?", owner).await.expect("owner deliver");
+
+        let prompts = recorded_prompts(&agent).await;
+        let owner_framed = prompts.last().expect("owner message pushed");
+        // The owner's message carries its OWN attribution header, distinct from
+        // the Manager's — the agent reads the human request under `(owner)`, not
+        // as a Manager coordination instruction. (The lazily-injected
+        // multi-participant preamble that precedes a second participant's first
+        // message mentions `[from: Manager]` only as a format *example*, so we
+        // assert on the owner's concrete header + body line, not a bare
+        // substring.)
+        assert!(
+            owner_framed.contains("[from: Alice (owner)]\nwhat about the docs?"),
+            "owner message carries the owner header, not the Manager's; got: {owner_framed:?}"
         );
     }
 

@@ -46,10 +46,69 @@ pub fn resolve_wezterm_socket_path() -> Option<String> {
     if let Ok(socket) = std::env::var("WEZTERM_TEST_UNIX_SOCKET") {
         return Some(socket);
     }
+    if let Some(runtime_dir) = resolve_wezterm_process_runtime_dir() {
+        return Some(runtime_dir.join("srv.sock").to_string_lossy().into_owned());
+    }
     if let Ok(socket) = std::env::var("WEZTERM_UNIX_SOCKET") {
         return Some(socket);
     }
     None
+}
+
+/// Resolve the test-only runtime directory for WezTerm child processes.
+///
+/// WezTerm's mux server uses `$XDG_RUNTIME_DIR/wezterm/pid` even when its unix
+/// socket is overridden. The Xvfb harness therefore supplies a private root
+/// through `WEZTERM_TEST_RUNTIME_ROOT`; every nextest process derives its own
+/// runtime below that root. Applying it only to WezTerm children preserves the
+/// parent's runtime namespace for AgentFS and other services.
+fn resolve_wezterm_process_runtime_dir() -> Option<std::path::PathBuf> {
+    if let Some(runtime_dir) =
+        std::env::var_os("WEZTERM_TEST_RUNTIME_DIR").filter(|value| !value.is_empty())
+    {
+        return Some(runtime_dir.into());
+    }
+
+    let runtime_root =
+        std::env::var_os("WEZTERM_TEST_RUNTIME_ROOT").filter(|value| !value.is_empty())?;
+    let runtime_dir =
+        std::path::PathBuf::from(runtime_root).join(format!("process-{}", std::process::id()));
+    if let Err(err) = std::fs::create_dir_all(&runtime_dir) {
+        warn!(
+            path = %runtime_dir.display(),
+            error = %err,
+            "failed to create private WezTerm process runtime"
+        );
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) =
+            std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700))
+        {
+            warn!(
+                path = %runtime_dir.display(),
+                error = %err,
+                "failed to secure private WezTerm process runtime"
+            );
+            return None;
+        }
+    }
+    Some(runtime_dir)
+}
+
+fn configure_wezterm_child_environment(
+    cmd: &mut Command,
+    socket: Option<&str>,
+    runtime_dir: Option<&str>,
+) {
+    if let Some(socket) = socket {
+        cmd.env("WEZTERM_UNIX_SOCKET", socket);
+    }
+    if let Some(runtime_dir) = runtime_dir {
+        cmd.env("XDG_RUNTIME_DIR", runtime_dir);
+    }
 }
 
 /// Build a `Command` that invokes `wezterm` and propagates the per-test
@@ -61,10 +120,36 @@ pub fn resolve_wezterm_socket_path() -> Option<String> {
 /// the user might have running.
 pub fn wezterm_command() -> Command {
     let mut cmd = Command::new("wezterm");
-    if let Some(socket) = resolve_wezterm_socket_path() {
-        cmd.env("WEZTERM_UNIX_SOCKET", socket);
-    }
+    let socket = resolve_wezterm_socket_path();
+    let runtime_dir = resolve_wezterm_process_runtime_dir();
+    configure_wezterm_child_environment(
+        &mut cmd,
+        socket.as_deref(),
+        runtime_dir.as_deref().and_then(std::path::Path::to_str),
+    );
     cmd
+}
+
+fn wezterm_mux_server_command() -> Command {
+    let mut cmd = Command::new("wezterm-mux-server");
+    let socket = resolve_wezterm_socket_path();
+    let runtime_dir = resolve_wezterm_process_runtime_dir();
+    configure_wezterm_child_environment(
+        &mut cmd,
+        socket.as_deref(),
+        runtime_dir.as_deref().and_then(std::path::Path::to_str),
+    );
+    cmd
+}
+
+/// WezTerm's client may lose a single connection attempt while a busy mux
+/// server is draining several spawn/title requests. Listing is read-only, so a
+/// short retry is safe and avoids treating transient socket backpressure as a
+/// dead server.
+fn is_transient_mux_connection_failure(stderr: &str) -> bool {
+    stderr.contains("failed to connect")
+        || stderr.contains("after spawning server failed to connect")
+        || stderr.contains("Connection refused")
 }
 
 /// WezTerm multiplexer implementation
@@ -149,31 +234,45 @@ impl WezTermMultiplexer {
     fn list_all_entities(&self) -> Result<Value, MuxError> {
         info!("Retrieving complete WezTerm entity listing");
 
-        let output = wezterm_command()
-            .arg("cli")
-            .arg("--prefer-mux")
-            .arg("list")
-            .arg("--format")
-            .arg("json")
-            .output()
-            .map_err(|e| {
-                error!("Failed to execute wezterm cli list command: {}", e);
-                MuxError::Other(format!("Failed to list wezterm entities: {}", e))
-            })?;
+        const MAX_ATTEMPTS: usize = 3;
+        for attempt in 1..=MAX_ATTEMPTS {
+            let output = wezterm_command()
+                .arg("cli")
+                .arg("--prefer-mux")
+                .arg("list")
+                .arg("--format")
+                .arg("json")
+                .output()
+                .map_err(|e| {
+                    error!("Failed to execute wezterm cli list command: {}", e);
+                    MuxError::Other(format!("Failed to list wezterm entities: {}", e))
+                })?;
 
-        if !output.status.success() {
+            if output.status.success() {
+                let entities_json = Self::parse_json_response(&output.stdout)?;
+                debug!("WezTerm entity listing retrieved successfully");
+                info!("Successfully retrieved complete WezTerm entity listing");
+                return Ok(entities_json);
+            }
+
             let stderr = String::from_utf8_lossy(&output.stderr);
+            if attempt < MAX_ATTEMPTS && is_transient_mux_connection_failure(&stderr) {
+                warn!(
+                    attempt,
+                    max_attempts = MAX_ATTEMPTS,
+                    "WezTerm list hit a transient mux connection failure; retrying"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                continue;
+            }
+
             error!("WezTerm list command failed: {}", stderr);
             return Err(MuxError::CommandFailed(format!(
-                "wezterm list failed: {}",
-                stderr
+                "wezterm list failed after {attempt} attempt(s): {stderr}"
             )));
         }
 
-        let entities_json = Self::parse_json_response(&output.stdout)?;
-        debug!("WezTerm entity listing retrieved successfully");
-        info!("Successfully retrieved complete WezTerm entity listing");
-        Ok(entities_json)
+        unreachable!("WezTerm list retry loop always returns")
     }
 
     /// Find the tab containing a given pane ID
@@ -892,7 +991,6 @@ impl Multiplexer for WezTermMultiplexer {
 
 impl TestMultiplexer for WezTermMultiplexer {
     fn start_session(name: &str) -> Option<(String, Vec<(String, String)>)> {
-        use std::process::Command;
         use std::thread;
         use std::time::Duration;
 
@@ -902,15 +1000,25 @@ impl TestMultiplexer for WezTermMultiplexer {
             return None;
         }
 
-        // Check if a mux-server is already running (e.g., auto-started by a prior
-        // `wezterm cli --prefer-mux` call during the availability check).  If so, re-use
-        // it instead of trying to start a second daemon which would fail with a PID-file
-        // lock conflict.
-        let already_running = wezterm_command()
-            .args(["cli", "--prefer-mux", "list"])
-            .output()
-            .ok()
-            .is_some_and(|o| o.status.success());
+        // `wezterm cli --prefer-mux list` may itself auto-start a mux server.
+        // Only issue that probe when this process namespace already contains
+        // server evidence; probing an empty namespace and immediately starting
+        // another server races the auto-started process for the singleton pid
+        // lock.
+        let socket_path = resolve_wezterm_socket_path();
+        let runtime_dir = resolve_wezterm_process_runtime_dir();
+        let server_may_be_running = socket_path
+            .as_deref()
+            .is_some_and(|socket| std::path::Path::new(socket).exists())
+            || runtime_dir
+                .as_deref()
+                .is_some_and(|runtime| runtime.join("wezterm").join("pid").exists());
+        let already_running = server_may_be_running
+            && wezterm_command()
+                .args(["cli", "--prefer-mux", "list"])
+                .output()
+                .ok()
+                .is_some_and(|o| o.status.success());
 
         if !already_running {
             // For headless testing (e.g., in Xvfb), start the mux server in daemon mode.
@@ -919,24 +1027,42 @@ impl TestMultiplexer for WezTermMultiplexer {
             // env so our per-test socket isolation (set by `setup_test_wezterm`)
             // is preserved.  Without this, --daemonize would bind to WezTerm's
             // default socket and we'd lose isolation.
-            let mut daemon_cmd = Command::new("wezterm-mux-server");
-            daemon_cmd.arg("--daemonize");
-            if let Some(socket) = resolve_wezterm_socket_path() {
-                daemon_cmd.env("WEZTERM_UNIX_SOCKET", socket);
+            let mut daemon_cmd = wezterm_mux_server_command();
+            if let Some(socket_path) = socket_path.as_deref() {
+                // WEZTERM_UNIX_SOCKET selects the client endpoint but the mux
+                // server still binds its configured unix domain (normally
+                // `$XDG_RUNTIME_DIR/wezterm/sock`). Point both sides at the
+                // same per-process socket explicitly.
+                let unix_domain = format!(
+                    "unix_domains = {{ {{ name = 't', socket_path = '{}' }} }}",
+                    socket_path
+                );
+                daemon_cmd.args(["--config", &unix_domain]);
             }
+            daemon_cmd.arg("--daemonize");
             let daemon_result = daemon_cmd.spawn();
 
             if daemon_result.is_err() {
                 return None;
             }
 
-            // Give the mux server time to start
-            thread::sleep(Duration::from_secs(2));
+            // Verify CLI connectivity with enough headroom for a saturated
+            // workspace-wide test run. A fixed sleep can be both too short on
+            // a loaded host and unnecessarily long when the server starts
+            // immediately.
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let mut ready = false;
+            while std::time::Instant::now() < deadline {
+                let list_check =
+                    wezterm_command().args(["cli", "--prefer-mux", "list"]).output().ok();
+                if list_check.is_some_and(|o| o.status.success()) {
+                    ready = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
 
-            // Verify CLI connectivity
-            let list_check = wezterm_command().args(["cli", "--prefer-mux", "list"]).output().ok();
-
-            if !list_check.is_some_and(|o| o.status.success()) {
+            if !ready {
                 return None;
             }
         }
@@ -1172,7 +1298,7 @@ mod tests {
     /// Prepare a WezTerm environment for integration tests.
     ///
     /// Each test process gets its own `wezterm-mux-server` running on a
-    /// process-local Unix socket under `/tmp/wt-<pid>.sock`.  The socket path
+    /// process-local Unix socket under `/tmp/wt-<pid>/srv.sock`. The socket path
     /// is exported as `WEZTERM_UNIX_SOCKET` (and our own
     /// `WEZTERM_TEST_UNIX_SOCKET`) so every subsequent `wezterm cli` call —
     /// and therefore every multiplexer test — speaks to the private daemon
@@ -1220,6 +1346,7 @@ mod tests {
             unsafe {
                 std::env::set_var("WEZTERM_UNIX_SOCKET", &socket_path);
                 std::env::set_var("WEZTERM_TEST_UNIX_SOCKET", &socket_path);
+                std::env::set_var("WEZTERM_TEST_RUNTIME_DIR", &socket_dir);
             }
 
             // Spawn our own mux-server bound to the per-process socket.  We
@@ -1231,16 +1358,30 @@ mod tests {
                 "unix_domains = {{ {{ name = 't', socket_path = '{}' }} }}",
                 socket_path
             );
-            let mut spawn_cmd = std::process::Command::new("wezterm-mux-server");
+            let log_path = private_runtime_test_log_path("test_mux_server");
+            let log = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&log_path)
+                .map_err(|e| {
+                    anyhow::anyhow!("create wezterm mux log {}: {e}", log_path.display())
+                })?;
+            eprintln!("WezTerm test mux log: {}", log_path.display());
+            let mut spawn_cmd = wezterm_mux_server_command();
             spawn_cmd
                 .arg("--config")
                 .arg(&unix_domain)
-                .env("WEZTERM_UNIX_SOCKET", &socket_path)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            let child = spawn_cmd
-                .spawn()
-                .map_err(|e| anyhow::anyhow!("failed to spawn wezterm-mux-server: {e}"))?;
+                .stdout(log.try_clone().map_err(|e| {
+                    anyhow::anyhow!("clone wezterm mux log {}: {e}", log_path.display())
+                })?)
+                .stderr(log);
+            let mut child = spawn_cmd.spawn().map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to spawn wezterm-mux-server: {e}; log={}",
+                    log_path.display()
+                )
+            })?;
 
             // Wait for the socket to become responsive.  Bound deadline keeps
             // a misconfigured environment from hanging the test indefinitely.
@@ -1250,7 +1391,15 @@ mod tests {
             // for CPU and the prior 10 s window left no margin).
             let deadline = std::time::Instant::now() + Duration::from_secs(30);
             let mut ready = false;
+            let mut exit_status = None;
             while std::time::Instant::now() < deadline {
+                if let Some(status) = child
+                    .try_wait()
+                    .map_err(|e| anyhow::anyhow!("query wezterm-mux-server status: {e}"))?
+                {
+                    exit_status = Some(status);
+                    break;
+                }
                 if std::path::Path::new(&socket_path).exists() {
                     let probe =
                         wezterm_command().args(["cli", "--prefer-mux", "list"]).output().ok();
@@ -1270,8 +1419,11 @@ mod tests {
                     socket_dir: Some(socket_dir.clone()),
                 });
                 return Err(anyhow::anyhow!(
-                    "wezterm-mux-server did not become ready on {} within 30s",
-                    socket_path
+                    "wezterm-mux-server did not become ready on {} within 30s; status={:?}; log={} ({} bytes)",
+                    socket_path,
+                    exit_status,
+                    log_path.display(),
+                    std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or_default(),
                 ));
             }
 
@@ -1306,6 +1458,194 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    fn private_runtime_test_log_path(test_name: &str) -> std::path::PathBuf {
+        let root = std::env::var_os("AH_TEST_WORKTREE_ROOT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let log_dir = root.join("target").join("test-logs").join("ah-mux").join("wezterm");
+        std::fs::create_dir_all(&log_dir)
+            .unwrap_or_else(|err| panic!("failed to create {}: {err}", log_dir.display()));
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock should follow Unix epoch")
+            .as_nanos();
+        log_dir.join(format!("{test_name}-{}-{nonce}.log", std::process::id()))
+    }
+
+    #[test]
+    fn transient_mux_connection_errors_are_retryable() {
+        let log_path = private_runtime_test_log_path("transient_mux_connection_errors");
+        std::fs::write(
+            &log_path,
+            "verifying retry classification for saturated mux socket failures\n",
+        )
+        .unwrap_or_else(|err| panic!("failed to write {}: {err}", log_path.display()));
+
+        assert!(is_transient_mux_connection_failure(
+            "after spawning server failed to connect: Connection refused"
+        ));
+        assert!(is_transient_mux_connection_failure(
+            "failed to connect to private socket"
+        ));
+        assert!(!is_transient_mux_connection_failure(
+            "invalid json in configuration"
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn private_mux_server_ready(socket: &str, runtime_dir: &str, log: &mut std::fs::File) -> bool {
+        use std::io::Write;
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut last_status = String::from("socket not created");
+        while std::time::Instant::now() < deadline {
+            if Path::new(socket).exists() {
+                let mut probe = Command::new("wezterm");
+                configure_wezterm_child_environment(&mut probe, Some(socket), Some(runtime_dir));
+                match probe.args(["cli", "--prefer-mux", "list"]).output() {
+                    Ok(output) if output.status.success() => {
+                        let _ = writeln!(log, "ready: socket={socket} runtime={runtime_dir}");
+                        return true;
+                    }
+                    Ok(output) => {
+                        last_status = format!(
+                            "status={} stderr={}",
+                            output.status,
+                            String::from_utf8_lossy(&output.stderr).trim()
+                        );
+                    }
+                    Err(err) => last_status = format!("probe error: {err}"),
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let _ = writeln!(
+            log,
+            "not-ready: socket={socket} runtime={runtime_dir} last={last_status}"
+        );
+        false
+    }
+
+    /// WezTerm's socket override alone does not isolate its singleton pid lock.
+    /// Two real servers must remain live concurrently when each child receives
+    /// its own XDG runtime namespace.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_runtime_dirs_allow_concurrent_mux_servers() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let log_path =
+            private_runtime_test_log_path("private_runtime_dirs_allow_concurrent_mux_servers");
+        let mut log = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&log_path)
+            .unwrap_or_else(|err| panic!("failed to create {}: {err}", log_path.display()));
+        writeln!(
+            log,
+            "starting concurrent WezTerm runtime isolation regression"
+        )
+        .expect("write regression log header");
+        let version =
+            Command::new("wezterm-mux-server")
+                .arg("--version")
+                .output()
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "wezterm-mux-server must be available: {err}; log={}",
+                        log_path.display()
+                    )
+                });
+        assert!(
+            version.status.success(),
+            "wezterm-mux-server --version failed with {}; log={}",
+            version.status,
+            log_path.display()
+        );
+
+        let temp = tempfile::tempdir().expect("create concurrent WezTerm runtime root");
+        let first_runtime = temp.path().join("first");
+        let second_runtime = temp.path().join("second");
+        for runtime in [&first_runtime, &second_runtime] {
+            std::fs::create_dir(runtime).unwrap_or_else(|err| {
+                panic!(
+                    "failed to create {}: {err}; log={}",
+                    runtime.display(),
+                    log_path.display()
+                )
+            });
+            std::fs::set_permissions(runtime, std::fs::Permissions::from_mode(0o700))
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "failed to chmod {}: {err}; log={}",
+                        runtime.display(),
+                        log_path.display()
+                    )
+                });
+        }
+        let first_socket = first_runtime.join("srv.sock").to_string_lossy().into_owned();
+        let second_socket = second_runtime.join("srv.sock").to_string_lossy().into_owned();
+
+        let spawn_server = |socket: &str, runtime: &Path, output_log: &std::fs::File| {
+            let unix_domain = format!(
+                "unix_domains = {{ {{ name = 't', socket_path = '{}' }} }}",
+                socket
+            );
+            let mut command = Command::new("wezterm-mux-server");
+            configure_wezterm_child_environment(&mut command, Some(socket), runtime.to_str());
+            command
+                .arg("--config")
+                .arg(unix_domain)
+                .stdout(output_log.try_clone().expect("clone WezTerm regression stdout log"))
+                .stderr(output_log.try_clone().expect("clone WezTerm regression stderr log"))
+                .spawn()
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "failed to spawn WezTerm mux server for {socket}: {err}; log={}",
+                        log_path.display()
+                    )
+                })
+        };
+
+        let first_child = spawn_server(&first_socket, &first_runtime, &log);
+        let _first_guard = TestWezTermGuard {
+            child: Some(first_child),
+            socket_path: first_socket.clone(),
+            socket_dir: None,
+        };
+        let first_runtime_text = first_runtime.to_string_lossy();
+        assert!(
+            private_mux_server_ready(&first_socket, &first_runtime_text, &mut log),
+            "first WezTerm mux server did not become ready; log={} ({} bytes)",
+            log_path.display(),
+            log.metadata().map(|metadata| metadata.len()).unwrap_or_default()
+        );
+
+        let second_child = spawn_server(&second_socket, &second_runtime, &log);
+        let _second_guard = TestWezTermGuard {
+            child: Some(second_child),
+            socket_path: second_socket.clone(),
+            socket_dir: None,
+        };
+        let second_runtime_text = second_runtime.to_string_lossy();
+        assert!(
+            private_mux_server_ready(&second_socket, &second_runtime_text, &mut log),
+            "second WezTerm mux server collided with the first; log={} ({} bytes)",
+            log_path.display(),
+            log.metadata().map(|metadata| metadata.len()).unwrap_or_default()
+        );
+        assert!(
+            private_mux_server_ready(&first_socket, &first_runtime_text, &mut log),
+            "first WezTerm mux server stopped after the second started; log={} ({} bytes)",
+            log_path.display(),
+            log.metadata().map(|metadata| metadata.len()).unwrap_or_default()
+        );
+        writeln!(log, "concurrent=true first_alive=true second_alive=true")
+            .expect("write WezTerm regression result");
     }
 
     /// Clean up test panes after a test completes
@@ -1360,17 +1700,12 @@ mod tests {
     /// Verifies CLI connectivity to running WezTerm instance.
     #[test]
     fn test_cli_connectivity() {
-        // Test CLI connectivity separately from constructor
-        // Only test if WezTerm is available and running
-        if wezterm_command()
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-        {
-            let result = WezTermMultiplexer::test_cli_connectivity();
-            assert!(result.is_ok());
+        if !ensure_wezterm_ready() {
+            return;
         }
+
+        let result = WezTermMultiplexer::test_cli_connectivity();
+        assert!(result.is_ok());
     }
 
     /// Verifies JSON response parsing from WezTerm CLI commands.
@@ -2138,27 +2473,26 @@ mod tests {
     /// Verifies that version() returns a valid version string when WezTerm is available.
     #[test]
     fn test_version_returns_value() {
-        // Test that version() returns Some value when wezterm is available
-        // This is a simple sanity check that the function works
         use ah_mux_core::Multiplexer;
 
-        // If wezterm is installed, we should get a version
-        if wezterm_command().arg("--version").output().is_ok() {
-            let mux = WezTermMultiplexer::new().expect("Should create WezTerm multiplexer");
-            let version = Multiplexer::version(&mux);
-
-            assert!(
-                version.is_some(),
-                "version() should return Some when wezterm is available"
-            );
-            let v = version.unwrap();
-            assert!(!v.is_empty(), "version string should not be empty");
-            // Version should contain at least one digit or dash (build date format)
-            assert!(
-                v.chars().any(|c| c.is_numeric() || c == '-'),
-                "version should contain numbers or dashes"
-            );
+        if !ensure_wezterm_ready() {
+            return;
         }
+
+        let mux = WezTermMultiplexer::new().expect("Should create WezTerm multiplexer");
+        let version = Multiplexer::version(&mux);
+
+        assert!(
+            version.is_some(),
+            "version() should return Some when wezterm is available"
+        );
+        let v = version.unwrap();
+        assert!(!v.is_empty(), "version string should not be empty");
+        // Version should contain at least one digit or dash (build date format)
+        assert!(
+            v.chars().any(|c| c.is_numeric() || c == '-'),
+            "version should contain numbers or dashes"
+        );
     }
 
     /// Regression test: a test that panics while holding a TestWezTermGuard

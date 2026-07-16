@@ -311,6 +311,7 @@ fn test_render_output_size_indicator() {
     // Manually push row with pipeline since SessionEvent doesn't support it yet
     let now = std::time::Instant::now();
     vm.push_row(AgentActivityRow::ToolUse {
+        command: None,
         tool_name: "cat large_file.txt".into(),
         tool_execution_id: "cat1".into(),
         last_line: Some("File displayed successfully".into()),
@@ -483,6 +484,7 @@ fn test_render_pipeline_success() {
 
     let now = std::time::Instant::now();
     vm.push_row(AgentActivityRow::ToolUse {
+        command: None,
         tool_name: "cat data.txt | grep important | sort".into(),
         tool_execution_id: "pipe1".into(),
         last_line: Some("Processing complete".into()),
@@ -514,6 +516,7 @@ fn test_render_pipeline_partial_failure() {
 
     let now = std::time::Instant::now();
     vm.push_row(AgentActivityRow::ToolUse {
+        command: None,
         tool_name: "cat data.txt | grep foo | sort".into(),
         tool_execution_id: "pipe2".into(),
         last_line: Some("grep: pattern not found".into()),

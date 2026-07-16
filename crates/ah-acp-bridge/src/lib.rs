@@ -172,6 +172,21 @@ pub fn session_event_to_notification(
             evt.kind,
             bytes_to_string(&evt.prompt)
         )),
+        ApiSessionEvent::Participant(evt) => agent_chunk(&format!(
+            "[participant {:?}] {} ({})",
+            evt.transition,
+            bytes_to_string(&evt.display_name),
+            bytes_to_string(&evt.participant_id)
+        )),
+        ApiSessionEvent::ContextInjection(evt) => agent_chunk(&format!(
+            "[context injection {:?}] {}",
+            evt.tag,
+            bytes_to_string(&evt.text)
+        )),
+        ApiSessionEvent::LoginRequired(evt) => agent_chunk(&format!(
+            "[login required] sign in to {}",
+            bytes_to_string(&evt.provider)
+        )),
         // Click-to-open link spans are a client-side source map (M4); ACP has
         // no surface for them, so emit an empty agent chunk (no visible text).
         ApiSessionEvent::LinkSpans(_) => agent_chunk(""),
@@ -1183,6 +1198,29 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "prompt": bytes_to_string(&evt.prompt),
             "options": serde_json::from_slice::<serde_json::Value>(&evt.options_json)
                 .unwrap_or(serde_json::Value::Array(vec![])),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::Participant(evt) => json!({
+            "type": "participant",
+            "participantId": bytes_to_string(&evt.participant_id),
+            "kind": evt.kind,
+            "displayName": bytes_to_string(&evt.display_name),
+            "trust": evt.trust,
+            "transition": evt.transition,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::ContextInjection(evt) => json!({
+            "type": "context_injection",
+            "tag": evt.tag,
+            "participantId": evt.participant_id.as_ref().map(|p| bytes_to_string(p)),
+            "text": bytes_to_string(&evt.text),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::LoginRequired(evt) => json!({
+            "type": "login_required",
+            "request": bytes_to_string(&evt.request),
+            "provider": bytes_to_string(&evt.provider),
+            "surface": bytes_to_string(&evt.surface),
             "timestamp": evt.timestamp,
         }),
         ApiSessionEvent::LinkSpans(evt) => json!({

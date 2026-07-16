@@ -214,6 +214,9 @@ impl RestHarness {
             safety_controller: None,
             sudo_approvals: ah_rest_server::sudo_approvals::SudoApprovalBridge::new(),
             domain_approvals: ah_rest_server::domain_approvals::DomainApprovalBridge::new(),
+            suggestion_notifier: None,
+            share_meter: None,
+            grantee_sso_gate: None,
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");

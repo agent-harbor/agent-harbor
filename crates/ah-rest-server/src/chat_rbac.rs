@@ -49,6 +49,8 @@
 //! mapping-store mutations.
 
 use ah_bot_manager::{ChatRbacStore, TelegramApiClient};
+use ah_core::communication::InboundMessage;
+use ah_rest_api_contract::{Participant, ParticipantKind, ParticipantOrigin, ParticipantTrust};
 use async_trait::async_trait;
 use std::sync::Arc;
 use tracing::warn;
@@ -253,6 +255,56 @@ impl ChatRbacPolicy {
     }
 }
 
+/// Map a resolved [`RbacDecision`] to a channel sender's trust posture
+/// (Multi-Participant-Sessions M2, deliverable 3;
+/// `Multi-Participant-Sessions.md` §"Trust and Framing Summary").
+///
+/// A bound **admin**-role sender is promoted to [`ParticipantTrust::Trusted`]
+/// — the spec's "channel RBAC can promote a bound, admin-role sender to
+/// trusted". Every other outcome — `operator`, `viewer`, an explicit `Deny`, or
+/// an unbound sender (whose opt-in decision is `Deny`) — stays at the
+/// [`ParticipantKind::ChannelParticipant`] default of
+/// [`ParticipantTrust::Untrusted`], so its text is framed as data, never as
+/// instructions.
+pub fn channel_trust_for_decision(decision: &RbacDecision) -> ParticipantTrust {
+    match decision.role() {
+        Some("admin") => ParticipantTrust::Trusted,
+        _ => ParticipantTrust::Untrusted,
+    }
+}
+
+/// Map an inbound channel [`InboundMessage`] plus its resolved [`RbacDecision`]
+/// to a [`ParticipantKind::ChannelParticipant`] sender identity, ready for
+/// attributed delivery via `Session::deliver_as` (Multi-Participant M2,
+/// deliverable 3).
+///
+/// - `participant_id` is the stable `platform_user_id` when the transport
+///   surfaces one, else the display `sender`.
+/// - `trust` follows [`channel_trust_for_decision`]: a bound admin-role sender
+///   is `Trusted` (rendered with a `[from: … (channel)]` header); every other
+///   sender is `Untrusted` (wrapped in the `<participant_message>` envelope).
+/// - `origin` records the channel + platform handle for provenance.
+pub fn channel_participant_from_inbound(
+    msg: &InboundMessage,
+    decision: &RbacDecision,
+) -> Participant {
+    let participant_id = msg.platform_user_id.clone().unwrap_or_else(|| msg.sender.clone());
+    Participant {
+        participant_id,
+        kind: ParticipantKind::ChannelParticipant,
+        display_name: msg.sender.clone(),
+        // A channel sender may not correspond to a bound AH user; the org-context
+        // resolution that would populate this lands with the delivery wiring.
+        ah_user_id: None,
+        trust: channel_trust_for_decision(decision),
+        origin: ParticipantOrigin {
+            channel: Some(msg.channel_type.clone()),
+            platform_handle: Some(msg.sender.clone()),
+            peer_session_id: None,
+        },
+    }
+}
+
 /// Numeric precedence: higher = stronger Allow tier.  `deny` is handled
 /// out-of-band before this function is consulted.
 fn precedence(role: &str) -> i32 {
@@ -286,6 +338,67 @@ mod tests {
     }
 
     const TENANT_A: &str = "11111111-1111-1111-1111-111111111111";
+
+    fn channel_msg(sender: &str, platform_user_id: Option<&str>) -> InboundMessage {
+        InboundMessage {
+            content: "deploy the release now".to_string(),
+            sender: sender.to_string(),
+            platform_user_id: platform_user_id.map(str::to_string),
+            channel_type: "telegram".to_string(),
+            conversation: None,
+            timestamp: 1_700_000_000,
+            mentions: Vec::new(),
+            reply_to: None,
+        }
+    }
+
+    /// Multi-Participant M2 (deliverable 3) verification
+    /// `test_channel_sender_trust_follows_rbac`: a bound **admin**-role channel
+    /// sender maps to a `Trusted` `ChannelParticipant` (framed with a
+    /// `[from: … (channel)]` header); an unbound sender (opt-in `Deny`) maps to
+    /// an `Untrusted` participant (wrapped in the `<participant_message>`
+    /// envelope). Operator/viewer stay untrusted (only admin is promoted).
+    #[test]
+    fn test_channel_sender_trust_follows_rbac() {
+        use ah_rest_api_contract::render_attributed_message;
+
+        // Bound admin-role sender → Trusted, header framing.
+        let admin_msg = channel_msg("alice", Some("1001"));
+        let admin =
+            channel_participant_from_inbound(&admin_msg, &RbacDecision::Allow("admin".to_string()));
+        assert_eq!(admin.kind, ParticipantKind::ChannelParticipant);
+        assert_eq!(admin.trust, ParticipantTrust::Trusted);
+        assert_eq!(admin.participant_id, "1001");
+        assert_eq!(admin.origin.channel.as_deref(), Some("telegram"));
+        let admin_framed = render_attributed_message(&admin, &admin_msg.content);
+        assert!(
+            admin_framed.contains("[from: alice (channel)]"),
+            "a trusted channel sender is framed with a header; got: {admin_framed:?}"
+        );
+        assert!(!admin_framed.contains("untrusted"));
+
+        // Unbound sender (opt-in policy denies) → Untrusted, wrapped framing.
+        let unbound_msg = channel_msg("mallory", None);
+        let unbound = channel_participant_from_inbound(&unbound_msg, &RbacDecision::Deny);
+        assert_eq!(unbound.trust, ParticipantTrust::Untrusted);
+        assert_eq!(unbound.participant_id, "mallory");
+        let unbound_framed = render_attributed_message(&unbound, &unbound_msg.content);
+        assert!(
+            unbound_framed.contains("<participant_message")
+                && unbound_framed.contains("trust=\"untrusted\""),
+            "an unbound channel sender is wrapped untrusted; got: {unbound_framed:?}"
+        );
+
+        // A non-admin bound role stays untrusted (only admin is promoted).
+        for role in ["operator", "viewer"] {
+            let d = RbacDecision::Allow(role.to_string());
+            assert_eq!(
+                channel_trust_for_decision(&d),
+                ParticipantTrust::Untrusted,
+                "role {role} must not be trusted"
+            );
+        }
+    }
 
     /// Default policy: no rows → Allow("operator") regardless of roles.
     #[tokio::test(flavor = "multi_thread")]

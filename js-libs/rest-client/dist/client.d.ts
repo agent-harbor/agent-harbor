@@ -28,7 +28,7 @@
  * console.log(`Session status: ${session.status}`);
  * ```
  */
-import type { AdminCustomer, AdminCustomerDetail, AdminExecutorFleetItem, AgentType, AcceptInvitationResponse, AppendContextFileRequest, AgentFsAhrDocument, AgentFsAhrExportQuery, AgentFsBranchDiffResponse, AgentFsBranchFileDocument, AgentFsBranchInfo, AgentFsBlobDocument, AgentFsManifestQuery, AgentFsManifestResponse, AgentFsBranchStatusResponse, AgentFsPrefetchRequest, AgentFsPrefetchResponse, BranchFsMoveRequest, BranchFsMutationResponse, AuthMessageResponse, BrowserSignInResponse, BillingPeriodSummary, BranchMaintenanceStatusResponse, ChangeRoleRequest, ConversationExportDocument, ConversationExportDownloadFormat, CheckoutSessionResponse, ConversationExportResponse, CreateSnapshotRequest, CreateAgentFsBranchRequest, CreateAgentFsImportRequest, CreateAgentFsImportResponse, CreateAgentFsShareRequest, CreateAgentFsShareResponse, CreateOrgRequest, CreateTaskRequest, CreateWorkspaceRequest, DeleteOrgConfirmation, DeleteSnapshotResponse, DeleteAgentFsBranchResponse, DeleteAgentFsShareResponse, CreateTaskResponse, DraftCreate, DraftTask, DraftUpdate, ExecutorSummaryResponse, ExecutorUsageData, ExtraInfo, ExtrasListResponse, AddExtraRequest, ExtrasMutationResponse, ExtraSku, EntitlementCheck, MarketplaceBrowseResponse, EditorWindowFocusResponse, EditorWindowInfo, EditorWindowListResponse, RegisterEditorWindowRequest, EditorStashDocument, EditorStashResponse, FeatureCatalogResponse, CreateFeedbackRequest, CreateFeedbackResponse, FeedbackContentListResponse, FeedbackContentPutResponse, FeedbackListResponse, FeedbackResponse, FeedbackResponseItem, FleetAvailabilityQuery, FleetAvailabilityResponse, Invitation, Invoice, InviteMembersRequest, ListContextFilesResponse, ListSnapshotsQuery, ListAgentFsBranchesQuery, ListAgentFsBranchesResponse, ListSessionFilesQuery, ListSessionFilesResponse, ListSnapshotsResponse, LogsResponse, MachineClass, ManagedExecutor, ManagerVoiceDescriptorsResponse, MilestoneProgressResponse, OrgDeletionJob, OrgMember, OrgResponse, OrgSettings, PaymentMethod, PlanInfo, PortalSessionResponse, SetupIntentResponse, ProvisionExecutorRequest, RefreshTokenRequest, RepositoriesListResponse, RepositoryItem, ResetPasswordConfirmRequest, ResetPasswordRequest, RecordingAppendRequest, RecordingAppendResponse, RecordingFinalizeRequest, RecordingFinalizeResponse, ResearchThreadsResponse, ResolveSudoApprovalRequest, ResolveSudoApprovalResponse, DomainApprovalListResponse, ResolveDomainApprovalRequest, ResolveDomainApprovalResponse, AgentQuestionAnswer, RespondToFeedbackRequest, RespondToFeedbackResponse, RevenueMetrics, RuntimeType, SeatUsageData, SemanticSearchRequest, SemanticSearchResponse, SemanticSearchStatusResponse, SudoApprovalListResponse, SendInvitationRequest, Session, SandboxRetargetRequest, SandboxRetargetResponse, CreateSessionFsSnapshotRequest, CreateSessionMomentRequest, SessionBranchRequest, SessionBranchFromMomentRequest, SessionBranchFromMomentResponse, SessionBranchResponse, SessionBranchesResponse, SessionDiffResponse, SessionEventHandler, SessionFileDiffQuery, SessionFileDiffResponse, SessionFileDocument, SessionFileMetadata, SessionFileQuery, ListSessionFsSnapshotsQuery, ListSessionFsSnapshotsResponse, ReclaimSessionFsSnapshotsRequest, ReclaimSessionFsSnapshotsResponse, AnalyticsQuery, AnalyticsRollup, PlatformAnalyticsPayload, PromptFeedPayload, SessionPromptResponse, SessionRecordingQuery, SessionRecordingResponse, SessionSeekRequest, SessionSeekResponse, SessionSummarizeRequest, SessionSummarizeResponse, SessionTimelineResponse, SessionFsSnapshot, SessionMoment, SessionsListResponse, SignInRequest, SignInResponse, SignUpRequest, SnapshotDiffResponse, SnapshotMetadata, StartingPointImageGcStatusResponse, SubscriptionInfo, TaskDiffResponse, TaskExecutorRequest, TaskListResponse, TaskResponse, TaskSessionsResponse, UpdateOrgRequest, UsageExportParams, MemoryFile, MemoryFileContent, MemorySearchResult, SearchResponse, Workspace, WorkspaceDetail, ManagerNotification, NotificationListResponse, NotificationChannel, CreateChannelRequest, UpdateChannelRequest, Credential, CreateCredentialRequest, DesktopSession, RemoteViewStatusResponse, AccessibilityNode, VoiceSession, VoiceCallChunkJsonRequest, VoiceCallChunkResponse, VoiceCallFinalizeResponse, VoiceCallReconnectResponse, VoiceCallStartRequest, VoiceCallStartResponse, VoiceTtsBackendsResponse, VoiceTtsPreviewRequest, VoiceTtsPreviewResponse, VoiceTranscript, ConfigEntry, ConfigUpdateRequest, MilestoneTracker, BrowserProfile, BrowserProfileListResponse, FsBranch, SnapshotBrowserData, ArenaStartRequest, ArenaBattle, ArenaVoteRequest, ArenaVoteResponse, ArenaCategory, LeaderboardFilters, LeaderboardResponse, UserPreferences } from './types.js';
+import type { AdminCustomer, AdminCustomerDetail, AdminExecutorFleetItem, AgentType, AcceptInvitationResponse, AppendContextFileRequest, AgentFsAhrDocument, AgentFsAhrExportQuery, AgentFsBranchDiffResponse, AgentFsBranchFileDocument, AgentFsBranchInfo, AgentFsBlobDocument, AgentFsManifestQuery, AgentFsManifestResponse, AgentFsBranchStatusResponse, AgentFsPrefetchRequest, AgentFsPrefetchResponse, BranchFsMoveRequest, BranchFsMutationResponse, AuthMessageResponse, BrowserSignInResponse, BillingPeriodSummary, BranchMaintenanceStatusResponse, ChangeRoleRequest, ConversationExportDocument, ConversationExportDownloadFormat, CheckoutSessionResponse, ConversationExportResponse, CreateSnapshotRequest, CreateAgentFsBranchRequest, CreateAgentFsImportRequest, CreateAgentFsImportResponse, CreateAgentFsShareRequest, CreateAgentFsShareResponse, CreateOrgRequest, CreateTaskRequest, CreateWorkspaceRequest, DeleteOrgConfirmation, DeleteSnapshotResponse, DeleteAgentFsBranchResponse, DeleteAgentFsShareResponse, CreateTaskResponse, DraftCreate, DraftTask, DraftUpdate, ExecutorSummaryResponse, ExecutorUsageData, ExtraInfo, ExtrasListResponse, AddExtraRequest, ExtrasMutationResponse, ExtraSku, EntitlementCheck, MarketplaceBrowseResponse, EditorWindowFocusResponse, EditorWindowInfo, EditorWindowListResponse, RegisterEditorWindowRequest, EditorStashDocument, EditorStashResponse, FeatureCatalogResponse, CreateFeedbackRequest, CreateFeedbackResponse, FeedbackContentListResponse, FeedbackContentPutResponse, FeedbackListResponse, FeedbackResponse, FeedbackResponseItem, FleetAvailabilityQuery, FleetAvailabilityResponse, Invitation, Invoice, InviteMembersRequest, ListContextFilesResponse, ListSnapshotsQuery, ListAgentFsBranchesQuery, ListAgentFsBranchesResponse, ListSessionFilesQuery, ListSessionFilesResponse, ListSnapshotsResponse, LogsResponse, MachineClass, ManagedExecutor, ManagerVoiceDescriptorsResponse, MilestoneProgressResponse, OrgDeletionJob, OrgMember, OrgResponse, OrgSettings, PaymentMethod, PlanInfo, PortalSessionResponse, SetupIntentResponse, ProvisionExecutorRequest, RefreshTokenRequest, RepositoriesListResponse, RepositoryItem, ResetPasswordConfirmRequest, ResetPasswordRequest, RecordingAppendRequest, RecordingAppendResponse, RecordingFinalizeRequest, RecordingFinalizeResponse, ResearchThreadsResponse, ResolveSudoApprovalRequest, ResolveSudoApprovalResponse, DomainApprovalListResponse, ResolveDomainApprovalRequest, ResolveDomainApprovalResponse, LoginRequest, LoginRequestListResponse, TransitionLoginRequest, TransitionLoginResponse, AgentQuestionAnswer, RespondToFeedbackRequest, RespondToFeedbackResponse, RevenueMetrics, RuntimeType, SeatUsageData, SemanticSearchRequest, SemanticSearchResponse, SemanticSearchStatusResponse, SudoApprovalListResponse, SendInvitationRequest, Session, SandboxRetargetRequest, SandboxRetargetResponse, CreateSessionFsSnapshotRequest, CreateSessionMomentRequest, SessionBranchRequest, SessionBranchFromMomentRequest, SessionBranchFromMomentResponse, SessionBranchResponse, SessionBranchesResponse, SessionDiffResponse, SessionEventHandler, SessionFileDiffQuery, SessionFileDiffResponse, SessionFileDocument, SessionFileMetadata, SessionFileQuery, ListSessionFsSnapshotsQuery, ListSessionFsSnapshotsResponse, ReclaimSessionFsSnapshotsRequest, ReclaimSessionFsSnapshotsResponse, AnalyticsQuery, AnalyticsRollup, PlatformAnalyticsPayload, PromptFeedPayload, SessionPromptResponse, SessionRecordingQuery, SessionRecordingResponse, SessionSeekRequest, SessionSeekResponse, SessionSummarizeRequest, SessionSummarizeResponse, SessionTimelineResponse, MintShareRequest, MintShareResponse, ShareListResponse, SessionParticipantsResponse, DowngradeParticipantRequest, RosterEntry, SessionFsSnapshot, SessionMoment, SessionsListResponse, SignInRequest, SignInResponse, SignUpRequest, SnapshotDiffResponse, SnapshotMetadata, StartingPointImageGcStatusResponse, SubscriptionInfo, TaskDiffResponse, TaskExecutorRequest, TaskListResponse, TaskResponse, TaskSessionsResponse, UpdateOrgRequest, UsageExportParams, MemoryFile, MemoryFileContent, MemorySearchResult, SearchResponse, Workspace, WorkspaceDetail, ManagerNotification, NotificationListResponse, NotificationChannel, CreateChannelRequest, UpdateChannelRequest, Credential, CreateCredentialRequest, DesktopSession, RemoteViewStatusResponse, AccessibilityNode, VoiceSession, VoiceCallChunkJsonRequest, VoiceCallChunkResponse, VoiceCallFinalizeResponse, VoiceCallReconnectResponse, VoiceCallStartRequest, VoiceCallStartResponse, VoiceTtsBackendsResponse, VoiceTtsPreviewRequest, VoiceTtsPreviewResponse, VoiceTranscript, ConfigEntry, ConfigUpdateRequest, MilestoneTracker, BrowserProfile, BrowserProfileListResponse, FsBranch, SnapshotBrowserData, ArenaStartRequest, ArenaBattle, ArenaVoteRequest, ArenaVoteResponse, ArenaCategory, LeaderboardFilters, LeaderboardResponse, UserPreferences } from './types.js';
 /**
  * Name of the JS-readable CSRF mirror cookie set alongside the `__Host-`
  * session cookie by the browser cookie-session flow. The SPA reads it and
@@ -1293,6 +1293,47 @@ export declare class ApiClient {
      */
     getSessionTimeline(id: string): Promise<SessionTimelineResponse>;
     /**
+     * Mints a capability grant for a session and returns the permalink
+     * (`POST /api/v1/sessions/{id}/shares`, Session-Sharing M6). Used by the
+     * Share Control's Copy link action.
+     *
+     * @param id - Session ID
+     * @param request - Mode / scope / expiry to grant
+     * @returns The persisted grant, its opaque token, the permalink, and the
+     *   visibility preview.
+     */
+    mintShare(id: string, request: MintShareRequest): Promise<MintShareResponse>;
+    /**
+     * Lists the active grants for a session (`GET /api/v1/sessions/{id}/shares`).
+     * Powers the Share Control's Manage panel (active links list).
+     */
+    listShares(id: string): Promise<ShareListResponse>;
+    /**
+     * Revokes a grant (`DELETE /api/v1/sessions/{id}/shares/{grantId}`),
+     * invalidating its token without touching the session or other links.
+     */
+    revokeShare(id: string, grantId: string): Promise<void>;
+    /**
+     * Lists the live participant roster for a session
+     * (`GET /api/v1/sessions/{id}/participants`, Multi-Participant-Sessions M0).
+     * Powers the Share Control Manage panel's participant list.
+     */
+    listParticipants(id: string): Promise<SessionParticipantsResponse>;
+    /**
+     * Removes a participant from the roster
+     * (`DELETE /api/v1/sessions/{id}/participants/{participantId}`,
+     * Session-Sharing M7 — the Manage panel's per-participant Remove).
+     */
+    removeParticipant(id: string, participantId: string): Promise<void>;
+    /**
+     * Downgrades a participant's authority
+     * (`PATCH /api/v1/sessions/{id}/participants/{participantId}`,
+     * Session-Sharing M7 — the Manage panel's per-participant Downgrade).
+     *
+     * @returns The updated roster entry.
+     */
+    downgradeParticipant(id: string, participantId: string, request?: DowngradeParticipantRequest): Promise<RosterEntry>;
+    /**
      * Lists filesystem snapshots on a session timeline.
      */
     listSessionFsSnapshots(id: string, query?: ListSessionFsSnapshotsQuery): Promise<ListSessionFsSnapshotsResponse>;
@@ -1937,6 +1978,42 @@ export declare class ApiClient {
      * @returns Whether the pending request was found and resolved
      */
     resolveDomainApproval(sessionId: string, requestId: number, request: ResolveDomainApprovalRequest): Promise<ResolveDomainApprovalResponse>;
+    /**
+     * Lists login requests, optionally filtered by status.
+     *
+     * Backed by `GET /api/v1/login-requests`. A `LoginRequest` is a durable,
+     * top-level resource that turns a missing/expired provider session into a
+     * user-visible Inbox task; the WebUI blocked-bucket "LOGIN REQUIRED" card
+     * surfaces `pending` requests. See
+     * `specs/Public/Interactive-Login-Requests.md`.
+     *
+     * @param status - Optional status filter (e.g. `pending`)
+     * @returns The matching login requests
+     */
+    listLoginRequests(status?: string): Promise<LoginRequestListResponse>;
+    /**
+     * Gets a single login request by id.
+     *
+     * Backed by `GET /api/v1/login-requests/{id}`. The card polls this to observe
+     * the request advancing to `completed` (render the explicit success state) or
+     * an inline carry error (kept `pending`).
+     *
+     * @param requestId - Login request id
+     * @returns The login request record
+     */
+    getLoginRequest(requestId: string): Promise<LoginRequest>;
+    /**
+     * Transitions a login request to a terminal state.
+     *
+     * Backed by `POST /api/v1/login-requests/{id}/transition`. The WebUI Cancel
+     * action transitions the request to `withdrawn`, tearing down the owned
+     * surface. Only a `pending` request may transition.
+     *
+     * @param requestId - Login request id
+     * @param request - The target terminal status
+     * @returns The new status
+     */
+    transitionLoginRequest(requestId: string, request: TransitionLoginRequest): Promise<TransitionLoginResponse>;
 }
 /**
  * Creates a new API client.

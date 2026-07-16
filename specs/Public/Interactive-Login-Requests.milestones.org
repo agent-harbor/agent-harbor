@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M1 — detection raises the LoginRequest and the requester parks/resumes. Add SessionEvent::LoginRequired and Session::await_login (mirroring AgentQuestion), have LoginAcquisitionOrchestrator::ensure_authenticated raise a LoginRequest on the interactive fallback, and route task-less `ah ask` through a durable long-poll while task-backed callers park the Session. M0 (durable LoginRequest record, tenant-scoped store, REST resource, and Pending→Completed|Expired|Withdrawn status lifecycle mirroring FeedbackStatus) is complete and landed. Two failure modes observed live on 2026-07-15 (Gemini false-positive completion tearing the surface down mid-login while `ah ask --service gemini` still returned not_authenticated; success collapsing to a bare "No active remote-view session" empty state) remain pinned as regression tests in M4 and M3 respectively.
-  :last_updated: 2026-07-15
-  :current_milestone: M1
+  :next_steps: All milestones (M0–M6) are complete and landed. M6 removed the globally reachable ad-hoc remote-view session path and the global ah-remote-view-state.json entirely: the CLI `state_path()`/`save_state`/`load_state`/`clear_state` global helpers and the `ah desktop remote-view-{start,stop,status}` subcommands (and their MCP tools) are gone; the `ah-rest-server` legacy global `/novnc/` fallthrough, the global remote-view state reader, and the `GET /api/v1/desktop/remote-view` status endpoint were removed so all surface access flows exclusively through the request-scoped, owner-authorized `/novnc/{request_id}/…` proxy; `ah desktop login-session` runs on the request-id-keyed surface registry (a task-less standalone invocation still gets its own request-scoped entry, never a global one); the standalone WebUI `/remote-view` route was retired (the Inbox login card + `RemoteViewPanel` embed is the surface now); and documentation + CLI help describe the Inbox-task login flow. M5 (per-request authorization binding the request `owner` to the authenticated principal — the tenant middleware's tenant id, not an opaque string — enforced by the request-scoped /novnc/{id}/ proxy so one tenant's login surface is never reachable by another; viewer-centric surface selection via GET /login-requests/{id}/surface, where the surface KIND is decided by the viewer's environment (onAhHost + hasLocalDisplay) at Inbox-open time rather than by the possibly-headless requester, and request-driven `ah desktop login-session` always stands up a RemoteView transport; tenant-scoped surface resolution (cross-tenant → 404); and durability — a login-parked Session whose process dies resumes via the standard Session::deliver seam with no login-specific restart machinery) is complete and landed. M4 (handleAwaitLogin verifyLogin poll became the completion *detector*: the first authenticated observation against the *login* profile triggers the credential carry via carryLoginProfileCookiesIntoAutomationProfile/primeLinuxChromiumCookiesIntoSession, then re-verifies against the *automation* profile; Pending→Completed and the resume seam fire only once the automation profile authenticates, otherwise the request stays Pending with a surfaced carry_failed error and the login surface is left alive — the 2026-07-15 Gemini false-positive regression is pinned by test_login_profile_authenticated_does_not_tear_down_surface; completion fires deliver_login_completion_to_session mirroring respond_to_feedback with SessionDeliverer::System for task-backed sessions, or satisfies the long-poll for task-less callers) is complete and landed. M3 (WebUI blocked-bucket "LOGIN REQUIRED" card mirroring DomainApprovalCard, request-scoped /novnc/{request_id}/ live-surface embed via RemoteViewPanel, Cancel→Withdrawn, and the explicit in-place "✓ Signed in" success state fixing the 2026-07-15 empty-state-on-success regression) is complete and landed. M2 (request-id-keyed surface registry replacing the single global ah-remote-view-state.json, surface created on Pending and torn down on any terminal transition with no clock-based teardown, removed login_timeout_from_env / AH_LOGIN_TIMEOUT_SECS child-exit race, per-request DisplaySession/wayvnc ownership, LoginSurface descriptor pinned to a real system Chromium for every provider, and the owner-scoped /novnc/{request_id}/ proxy) is complete and landed. M1 (SessionEvent::LoginRequired + Session::await_login mirroring AgentQuestion/await_question, ensure_authenticated raising a LoginRequest on the interactive fallback, query_chat_service raise-and-wait + single retry, and task-less `ah ask` durable long-poll) is complete and landed. M0 (durable LoginRequest record, tenant-scoped store, REST resource, and Pending→Completed|Expired|Withdrawn status lifecycle mirroring FeedbackStatus) is complete and landed. The remaining 2026-07-15 failure mode (Gemini false-positive completion tearing the surface down mid-login while `ah ask --service gemini` still returned not_authenticated) remains pinned as a regression test in M4.
+  :last_updated: 2026-07-16
+  :current_milestone: M6 (all milestones M0-M6 complete)
   :executive_summary: Turn missing/expired provider logins into durable, resumable Inbox tasks reusing the feedback/agent-question request substrate; retire the ad-hoc timeout-bound login window and global remote-view state. Every login runs in a real system Chromium (never Electron), and the session is carried into and re-verified against the Electron automation profile before the requester resumes.
   :END:
 
@@ -51,7 +51,7 @@
 
 ** M1: Detection Raises The Request + Requester Park/Resume
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on: M0
    :END:
@@ -66,17 +66,17 @@
 *** Verification
     - test_name: test_session_await_login_parks_and_emits_login_required
       description: Session::await_login goes Dormant, sets awaiting_input, and emits SessionAwaitingInput plus LoginRequired correlated by request id
-      status: pending
+      status: passing
     - test_name: test_ensure_authenticated_raises_login_request_on_fallback
       description: When the fast path fails, ensure_authenticated raises a LoginRequest instead of driving the interactive tail
-      status: pending
+      status: passing
     - test_name: e2e_ah_ask_blocks_on_login_request_and_retries
       description: A task-less ah ask hitting an auth error raises a LoginRequest, blocks on it, and retries the provider query once the request completes
-      status: pending
+      status: passing
 
 ** M2: Request-Owned Surface Registry + Browser-Lifetime-Tied-To-Request
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on: M1
    :END:
@@ -91,20 +91,20 @@
 *** Verification
     - test_name: test_surface_registry_keyed_by_request_id
       description: Concurrent LoginRequests each own an isolated surface entry keyed by request id with no global collision
-      status: pending
+      status: passing
     - test_name: test_login_surface_engine_is_real_chromium_for_all_providers
       description: Every LoginSurface, regardless of provider class, is hosted in a real system Chromium and never in Electron
-      status: pending
+      status: passing
     - test_name: test_surface_torn_down_on_terminal_transition
       description: The owned surface is alive while Pending and torn down exactly on Completed/Expired/Withdrawn, with no timeout-driven teardown
-      status: pending
+      status: passing
     - test_name: e2e_login_surface_outlives_arbitrary_timeout
       description: A login surface stays alive past any former AH_LOGIN_TIMEOUT_SECS bound as long as the request remains Pending
-      status: pending
+      status: passing
 
 ** M3: WebUI Inbox Login Card + Live Surface Embed
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on: M2
    :END:
@@ -119,20 +119,20 @@
 *** Verification
     - test_name: e2e_login_required_card_appears_in_blocked_bucket
       description: A Pending LoginRequest surfaces as a LOGIN REQUIRED blocked-bucket card sorted ahead of async feedback requests
-      status: pending
+      status: passing
     - test_name: e2e_login_card_embeds_live_surface
       description: The card body embeds the request-scoped live login surface (novnc iframe / window handoff) rather than a static iframe
-      status: pending
+      status: passing
     - test_name: e2e_login_card_shows_explicit_success_state_on_completion
       description: "On Completed the card renders an explicit ✓ success confirmation in place on the same card before resolving — never collapsing to a bare 'No active remote-view session' empty state (regression for the 2026-07-15 empty-state-on-success observation)"
-      status: pending
+      status: passing
     - test_name: e2e_login_card_cancel_withdraws_request
       description: Cancelling from the card transitions the LoginRequest to Withdrawn and tears down the surface
-      status: pending
+      status: passing
 
 ** M4: Completion Auto-Detect → Resume Seam
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: medium
    :depends_on: M3
    :END:
@@ -147,26 +147,26 @@
 *** Verification
     - test_name: test_verify_login_detected_triggers_credential_carry
       description: The first authenticated verifyLogin observation against the login profile triggers the credential carry rather than completing the request directly
-      status: pending
+      status: passing
     - test_name: test_credential_carry_reencodes_into_automation_profile
       description: The carry re-encodes the system-Chromium login profile cookies into the Electron automation profile store layout
-      status: pending
+      status: passing
     - test_name: test_completion_gated_on_automation_profile_verifylogin
       description: The request transitions to Completed only after verifyLogin against the automation profile reports authenticated; a failed carry keeps it Pending with a surfaced error
-      status: pending
+      status: passing
     - test_name: test_login_profile_authenticated_does_not_tear_down_surface
       description: "A verifyLogin that reports authenticated on the login profile but NOT on the automation profile keeps the request Pending and leaves the surface alive — it must not exit/teardown (regression for the 2026-07-15 Gemini false positive where `ah desktop login-session` printed 'Login result: authenticated' and closed the surface while `ah ask --service gemini` still returned not_authenticated)"
-      status: pending
+      status: passing
     - test_name: e2e_login_completion_resumes_parked_session
       description: Completion delivers through Session::deliver, resuming the parked session which retries the provider call successfully
-      status: pending
+      status: passing
     - test_name: e2e_login_completion_unblocks_long_poll
       description: A task-less ah ask waiting on the request unblocks and retries when the request completes
-      status: pending
+      status: passing
 
 ** M5: Per-Request Auth + Hosted/Viewer-Centric Surface
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on: M4
    :END:
@@ -180,17 +180,17 @@
 *** Verification
     - test_name: test_login_surface_authorized_to_request_owner_only
       description: A non-owner (different WebUI session/tenant) cannot drive or reach another request's login surface
-      status: pending
+      status: passing
     - test_name: e2e_headless_requester_viewer_gets_remote_view
       description: A headless requester with no display raises a LoginRequest and the user opening the Inbox is served a viewer-reachable RemoteView surface
-      status: pending
+      status: passing
     - test_name: e2e_login_request_survives_process_death
       description: A login-parked session whose process dies is resumable once the durable LoginRequest completes
-      status: pending
+      status: passing
 
 ** M6: Remove Ad-Hoc /remote-view + Migrate
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: medium
    :depends_on: M5
    :END:
@@ -204,13 +204,13 @@
 *** Verification
     - test_name: verify_no_global_remote_view_state_remains
       description: No code path reads or writes the global ah-remote-view-state.json; surface state is request-id-keyed only
-      status: pending
+      status: passing
     - test_name: e2e_no_globally_reachable_remote_view
       description: There is no globally reachable remote-view session; every surface is created, scoped, authorized, and torn down through a LoginRequest
-      status: pending
+      status: passing
     - test_name: e2e_desktop_login_session_uses_login_request
       description: ah desktop login-session drives a LoginRequest end to end with no AH_LOGIN_TIMEOUT_SECS and no global state file
-      status: pending
+      status: passing
 
 * References
   - [[file:Interactive-Login-Requests.md][Interactive-Login-Requests.md]] — the design this plan implements.

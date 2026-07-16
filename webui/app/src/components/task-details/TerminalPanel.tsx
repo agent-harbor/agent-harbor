@@ -21,6 +21,12 @@
 import { onCleanup, onMount, type JSX } from 'solid-js';
 import { isServer } from 'solid-js/web';
 
+import type { LinkSpan, LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
+import {
+  TerminalAnchorTracker,
+  terminalGridLinksForBufferLine,
+} from '@agent-harbor/webui-shared/lib/terminal-links';
+
 // NOTE: `@xterm/xterm` and `@xterm/addon-fit` are CommonJS packages and must
 // never be evaluated during SSR (a top-level named import breaks the SSR module
 // runner). They are imported dynamically inside `onMount` (client-only) below,
@@ -31,14 +37,40 @@ export interface TerminalGridSize {
   rows: number;
 }
 
+/** A 1-based buffer cell position (xterm's `IBufferCellPosition`). */
+interface XtermBufferCellPosition {
+  x: number;
+  y: number;
+}
+
+/** A clickable link registered with xterm's link provider (`ILink`). */
+interface XtermLink {
+  range: { start: XtermBufferCellPosition; end: XtermBufferCellPosition };
+  text: string;
+  decorations?: { pointerCursor: boolean; underline: boolean };
+  activate(event: MouseEvent, text: string): void;
+}
+
+/** xterm `ILinkProvider`: asked to provide links for one absolute buffer line. */
+interface XtermLinkProvider {
+  provideLinks(
+    bufferLineNumber: number,
+    callback: (links: XtermLink[] | undefined) => void,
+  ): void;
+}
+
 /** Minimal xterm.js Terminal surface used by this panel. */
 interface TerminalInstance {
-  write(data: string | Uint8Array): void;
+  write(data: string | Uint8Array, callback?: () => void): void;
   resize(cols: number, rows: number): void;
   onData(handler: (data: string) => void): void;
   loadAddon(addon: unknown): void;
   open(container: HTMLElement): void;
   dispose(): void;
+  /** Registers a link provider; present on real xterm (absent in test mocks). */
+  registerLinkProvider?(provider: XtermLinkProvider): { dispose(): void };
+  /** The live buffer, used to read the cursor's absolute line. */
+  buffer?: { active: { baseY: number; cursorY: number } };
 }
 
 /** Minimal socket surface so tests can inject a fake without a real WebSocket. */
@@ -62,6 +94,18 @@ export interface TerminalPanelProps {
   class?: string;
   /** Test seam: build the socket (defaults to a real `WebSocket`). */
   createSocket?: (url: string) => TerminalSocket;
+  /**
+   * Terminal-source (`SPAN_TERMINAL`) link spans the executor emitted for this
+   * session over the `/events` stream. The panel overlays them onto the xterm
+   * grid by `anchor_byte`; it never detects paths itself (FM4 / M8 deferral).
+   */
+  spans?: LinkSpan[];
+  /**
+   * Opens a resolved file link in the files/diff sidebar. Reuses the M6
+   * sidebar-open path (the same `createFileLinkOpener` handler the activity
+   * timeline uses); called when a clickable terminal range is activated.
+   */
+  onOpenFileLink?: (target: LinkTarget) => void;
 }
 
 const DEFAULT_COLS = 80;
@@ -145,6 +189,52 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
       }
       term.open(host);
 
+      // FM4: track the correspondence between PTY byte offsets (`anchor_byte`)
+      // and xterm absolute buffer lines from the same byte stream xterm renders,
+      // so executor-emitted terminal link spans map onto the live grid by
+      // `anchor_byte` (robust across wrap/scroll).
+      const anchorTracker = new TerminalAnchorTracker(() => {
+        const active = term.buffer?.active;
+        return active ? active.baseY + active.cursorY : 0;
+      });
+
+      // Register the clickable-link overlay: for each buffer line under the
+      // cursor, position the server-provided terminal spans (no client-side
+      // detection) and, on activation, open the file in the sidebar via the M6
+      // path. Real xterm exposes `registerLinkProvider`; test mocks may not.
+      let linkDisposable: { dispose(): void } | undefined;
+      if (typeof term.registerLinkProvider === 'function') {
+        linkDisposable = term.registerLinkProvider({
+          provideLinks: (bufferLineNumber, callback) => {
+            // `bufferLineNumber` is a 1-based absolute buffer line index.
+            const absoluteLine = bufferLineNumber - 1;
+            const gridLinks = terminalGridLinksForBufferLine(
+              props.spans ?? [],
+              absoluteLine,
+              anchorByte => anchorTracker.lineFor(anchorByte),
+            );
+            if (gridLinks.length === 0) {
+              callback(undefined);
+              return;
+            }
+            callback(
+              gridLinks.map(link => ({
+                range: {
+                  start: { x: link.startCol, y: bufferLineNumber },
+                  end: { x: link.endCol, y: bufferLineNumber },
+                },
+                text: link.text,
+                decorations: { pointerCursor: true, underline: true },
+                activate: () => {
+                  const target = link.targets[0];
+                  if (target) props.onOpenFileLink?.(target);
+                },
+              })),
+            );
+          },
+        });
+      }
+
       // Forward keystrokes to the agent unless read-only.
       if (props.readOnly !== true) {
         term.onData((data: string) => {
@@ -179,7 +269,11 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
           case 'pty': {
             const data = frame['data'];
             if (typeof data === 'string') {
-              term.write(base64ToBytes(data));
+              // Feed through the anchor tracker (which writes to xterm split at
+              // line boundaries) so `anchor_byte` → buffer-line stays accurate.
+              anchorTracker.feed(base64ToBytes(data), (segment, done) =>
+                term.write(segment, done),
+              );
             }
             break;
           }
@@ -209,6 +303,11 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
       cleanup = () => {
         try {
           socket?.close();
+        } catch {
+          /* ignore */
+        }
+        try {
+          linkDisposable?.dispose();
         } catch {
           /* ignore */
         }

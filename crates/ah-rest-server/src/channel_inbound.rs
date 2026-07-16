@@ -28,8 +28,12 @@ use ah_core::communication::{
     Urgency,
 };
 use ah_local_db::{
-    ChannelMessageDirection, ChannelMessageRecord, ChannelMessageStore, Database, TenantContext,
-    TenantId,
+    ChannelMessageDirection, ChannelMessageFilter, ChannelMessageRecord, ChannelMessageStore,
+    Database, TenantContext, TenantId,
+};
+use ah_rest_api_contract::{
+    GroupBufferMessage, Participant, ParticipantKind, ParticipantOrigin, ParticipantTrust,
+    render_group_ambient_buffer,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -582,6 +586,36 @@ pub struct HandlerContext {
     pub registration: ChannelRegistration,
     /// Tenant the registry/store are scoped to.
     pub tenant: TenantContext,
+    /// Multi-Participant M2 (deliverable 3): the inbound sender resolved to a
+    /// [`ParticipantKind::ChannelParticipant`] with trust following the RBAC
+    /// decision. `None` on the legacy per-user / non-RBAC paths. A handler that
+    /// drives a session delivers the message via `Session::deliver_as(sender)`.
+    pub sender: Option<Participant>,
+    /// Multi-Participant M2 (deliverable 4): the recent buffered, un-addressed
+    /// group messages rendered as a run of per-sender attributed lines
+    /// (`render_group_ambient_buffer`), so an invoked handler can hand the agent
+    /// the ambient turn-cluster as attributed context rather than an anonymous
+    /// block. `None` when there is no buffered context (DM / legacy path).
+    pub ambient_buffer: Option<String>,
+}
+
+impl HandlerContext {
+    /// Build a context for the common path (no resolved channel participant, no
+    /// ambient buffer). The M2 group-invoke path augments the result with
+    /// [`HandlerContext::sender`] and [`HandlerContext::ambient_buffer`].
+    pub fn new(
+        session_id: impl Into<String>,
+        registration: ChannelRegistration,
+        tenant: TenantContext,
+    ) -> Self {
+        Self {
+            session_id: session_id.into(),
+            registration,
+            tenant,
+            sender: None,
+            ambient_buffer: None,
+        }
+    }
 }
 
 /// Pluggable processor for inbound channel messages.
@@ -927,11 +961,11 @@ impl ChannelInboundDispatcher {
             })
             .await?;
 
-        let ctx = HandlerContext {
-            session_id: session_id.clone(),
-            registration: registration.clone(),
-            tenant: target_tenant.clone(),
-        };
+        let ctx = HandlerContext::new(
+            session_id.clone(),
+            registration.clone(),
+            target_tenant.clone(),
+        );
 
         let reply = match self.handler.handle(&msg, &ctx).await {
             Ok(Some(reply)) => reply,
@@ -994,6 +1028,67 @@ impl ChannelInboundDispatcher {
 
     fn is_platform_channel(&self, channel_type: &str) -> bool {
         self.purposes.get(channel_type).map(|s| s == "platform").unwrap_or(false)
+    }
+
+    /// Multi-Participant M2 (deliverable 4): read the recent buffered,
+    /// un-addressed inbound messages for a conversation — the ambient
+    /// turn-cluster in the linked chat that arrived *before* `before_timestamp`
+    /// (the current invoking message's timestamp) and within the dispatcher's
+    /// idle window of it — and render them as a run of per-sender attributed
+    /// lines via [`render_group_ambient_buffer`], so the agent reads the ambient
+    /// turn-cluster with attribution rather than as an anonymous block.
+    ///
+    /// Returns `Ok(None)` when there is no buffered context. Each buffered
+    /// sender is framed as an `Untrusted` [`ParticipantKind::ChannelParticipant`]
+    /// (un-addressed ambient chatter is data, not per-message-RBAC-resolved
+    /// instructions); the invoking message itself is excluded by the timestamp
+    /// bound. The lookback is scoped by the conversation + idle window rather
+    /// than the resolved session id, because session bucketing keys off
+    /// wall-clock recency and would otherwise split a single live turn-cluster.
+    pub async fn assemble_ambient_buffer(
+        &self,
+        store: &ChannelMessageStore<'_>,
+        channel_type: &str,
+        conversation_id: &str,
+        before_timestamp: u64,
+    ) -> anyhow::Result<Option<String>> {
+        let before = before_timestamp as i64;
+        let since = before.saturating_sub(self.idle_window.as_secs() as i64);
+        let rows = store
+            .list(&ChannelMessageFilter {
+                channel_type: Some(channel_type.to_string()),
+                conversation_id: Some(conversation_id.to_string()),
+                session_id: None,
+                since_timestamp: Some(since),
+                limit: None,
+            })
+            .await?;
+
+        let buffered: Vec<GroupBufferMessage> = rows
+            .into_iter()
+            .filter(|r| matches!(r.direction, ChannelMessageDirection::Inbound))
+            .filter(|r| r.timestamp < before)
+            .map(|r| {
+                let from = Participant {
+                    participant_id: r.sender.clone(),
+                    kind: ParticipantKind::ChannelParticipant,
+                    display_name: r.sender.clone(),
+                    ah_user_id: None,
+                    trust: ParticipantTrust::Untrusted,
+                    origin: ParticipantOrigin {
+                        channel: Some(r.channel_type.clone()),
+                        platform_handle: Some(r.sender.clone()),
+                        peer_session_id: None,
+                    },
+                };
+                GroupBufferMessage::new(from, r.content)
+            })
+            .collect();
+
+        if buffered.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(render_group_ambient_buffer(&buffered)))
     }
 
     /// M5: enforce per-team start-token scoping.
@@ -1324,7 +1419,8 @@ impl ChannelInboundDispatcher {
             // refusal is auditable (no silent ignore).  When the policy
             // is not wired up (Slice 1/2 back-compat or pre-Slice 3
             // tests), fall through to the agent — equivalent to the
-            // spec's default policy.
+            // spec's default policy (`Allow("operator")`).
+            let mut rbac_decision = crate::chat_rbac::RbacDecision::Allow("operator".to_string());
             if let (Some(policy), Some(platform_user_id)) =
                 (hooks.rbac_policy.as_ref(), msg.platform_user_id.as_deref())
             {
@@ -1357,22 +1453,37 @@ impl ChannelInboundDispatcher {
                     };
                     return self.route_reply(&msg, &conv, reply, &session_id, &store).await;
                 }
-                // Allow path falls through; the decided role is
-                // available via decision.role() if the agent handler
-                // needs it.  Slice 3 does not yet thread the role into
-                // the HandlerContext (the agent's tool surface enforces
-                // its own per-tool authorization); this is a
-                // straightforward forward-compat hook.
+                rbac_decision = decision;
             }
 
+            // Multi-Participant M2 (deliverable 3): resolve the inbound sender to
+            // a ChannelParticipant whose trust follows the RBAC decision (bound
+            // admin → Trusted, everyone else → Untrusted).
+            let sender = crate::chat_rbac::channel_participant_from_inbound(&msg, &rbac_decision);
+
+            // Multi-Participant M2 (deliverable 4): render the recent buffered,
+            // un-addressed group messages (everything in this session before the
+            // current invoking message) as a run of per-sender attributed lines,
+            // so the invoked handler can hand the agent the ambient turn-cluster
+            // as attributed context rather than an anonymous block.
+            let ambient_buffer = self
+                .assemble_ambient_buffer(
+                    &store,
+                    &msg.channel_type,
+                    &conv.conversation_id,
+                    msg.timestamp,
+                )
+                .await?;
+
             // Invoke path: hand off to the agent handler.  The handler
-            // sees the message as-is; the recent buffered context is
-            // available to it via `chat_recent_history` / direct
-            // `ChannelMessageStore` reads.
+            // sees the message as-is, plus the resolved sender identity
+            // and the attributed ambient buffer on the HandlerContext.
             let ctx = HandlerContext {
                 session_id: session_id.clone(),
                 registration: registration.clone(),
                 tenant: target_tenant.clone(),
+                sender: Some(sender),
+                ambient_buffer,
             };
             let reply = match self.handler.handle(&msg, &ctx).await {
                 Ok(Some(reply)) => reply,

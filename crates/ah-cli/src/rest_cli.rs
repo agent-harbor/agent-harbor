@@ -366,7 +366,7 @@ fn validate_http_base_url(base: String) -> Result<String> {
     Ok(base)
 }
 
-fn discover_local_daemon_rest_base_url() -> Result<String> {
+pub(crate) fn discover_local_daemon_rest_base_url() -> Result<String> {
     let pid_file_path = crate::daemon::resolve_active_pid_file_path();
     local_daemon_rest_base_url_from_pid_file(&pid_file_path)
 }

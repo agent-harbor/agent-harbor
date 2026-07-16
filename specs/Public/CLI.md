@@ -468,13 +468,23 @@ remote commands.
 ah session list [--task <TASK_ID>] [--status <STATUS>] [--remote-server <URL>]
 ah session show <SESSION_ID> [--remote-server <URL>]
 ah session logs <SESSION_ID> [-f|--follow] [--tail <N>] [--remote-server <URL>]
-ah session prompt <SESSION_ID> --message <TEXT> [--remote-server <URL>]
-ah session prompt <SESSION_ID> --message-file <FILE> [--remote-server <URL>]
+ah session prompt <SESSION_ID> --message <TEXT> [--as <PARTICIPANT>] [--remote-server <URL>]
+ah session prompt <SESSION_ID> --message-file <FILE> [--as <PARTICIPANT>] [--remote-server <URL>]
+ah session participants <SESSION_ID> [--remote-server <URL>]
 ```
 
 `show` has alias `get`, and `logs` has alias `tail`. If neither prompt input
 flag is supplied, `prompt` reads stdin and posts to
 `POST /api/v1/sessions/{id}/prompt`.
+
+`--as <PARTICIPANT>` (alias `--on-behalf-of <USER>`) attributes the delivered
+message to a specific [participant](Multi-Participant-Sessions.md) — e.g. a bridge
+relaying a channel user, or a manager tool — instead of the authenticated caller.
+The server authorizes the claimed identity against the caller's credential (a
+capability grant or the caller's own identity); it is the CLI form of the REST
+`from` field. Omitting it attributes the message to the caller, unchanged.
+`ah session participants` lists the live roster (viewers, suggesters, drivers,
+agents) via `GET /api/v1/sessions/{id}/participants`.
 
 #### ah session pause/resume/stop/cancel
 
@@ -4226,6 +4236,50 @@ migrated.
 
 Status: provisional; the orchestration is new, but it composes existing primitives (durable
 leases, the AHR append/ack pipeline, the VCS workspace-delta transfer, and session resume).
+
+##### ah agent command message
+
+```text
+ah agent command message <RECIPIENT> --message <TEXT> [OPTIONS]
+ah agent command message <RECIPIENT> --message-file <FILE> [OPTIONS]
+
+DESCRIPTION
+  Send a message from the current agent session to another agent — typically one that has
+  access to a resource this session lacks (a different OS, particular hardware, a live
+  deployment, or a subsystem it owns) — or, subject to policy, to a person in the
+  organization. It is the canonical way an agent sends such a message (the agent is
+  instructed via its prompt to run this command; program-writing modes use the SDK
+  equivalent — there is no bespoke function-call tool).
+  Agent recipients receive an attributed participant ([from: <this> (agent)]); human
+  recipients are reached via Notification Routing. See Cross-Agent-Messaging.md.
+
+ARGS
+  <RECIPIENT>              A recipient descriptor resolved through the directory:
+                            - capability   (e.g. `os=windows`, `hardware=fpga`)
+                            - responsibility label (e.g. `staging-deploy`, `payments-subsystem`)
+                            - `role:<org-role>` (e.g. `role:product-owner`) for a person
+                            - a session id or ah user id
+                          Only recipients the policy permits are addressable.
+
+OPTIONS
+  --message <TEXT>         Message body (or --message-file <FILE>; reads stdin if neither given).
+  --await                 Park the current session until the recipient replies; the reply
+                          resumes it as an attributed participant.
+  --category <CAT>        The org-context request category this message falls under (e.g.
+                          `product.decision`, `publication.approve`); governs policy/approval.
+  --advisory              Force the recipient's approval queue instead of direct delivery;
+                          the default follows the sender→recipient edge policy.
+```
+
+Behavior: resolves the current session from the environment, resolves `<RECIPIENT>` through the
+directory (task [session DAG](WebUI-PRD.md), executor capability advertisement, org-context
+roles, or explicit id), enforces the policy + per-session message budget / loop caps, and
+dispatches on the resolved path — an agent recipient's delivery endpoint with `from: { kind:
+"agent", session: <this_session> }` (resuming/starting it), or a human recipient via
+Notification Routing. When the edge is advisory (or `--advisory`/a human recipient), the message
+enters the recipient's approval queue instead (see
+[Cross-Agent-Messaging.md](Cross-Agent-Messaging.md#policy-and-governance) and
+[Session-Sharing.md](Session-Sharing.md#moderated-driving-suggest-and-approve)).
 
 #### ah agent sandbox
 

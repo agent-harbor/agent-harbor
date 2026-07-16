@@ -680,6 +680,69 @@ describe('ActivityTimeline WebUI wrapper', () => {
     });
   });
 
+  it('forwards the selected card moment when a branch insertion reports only its position', async () => {
+    const logPath = writeTestLog(
+      'activity-timeline-wrapper-branch-moment-recovery',
+      [
+        'shared_branch_callback=position only',
+        'expected=route callback receives the selected durable card id',
+      ].join('\n'),
+    );
+    const onBranch = vi.fn();
+
+    render(() => (
+      <ActivityTimeline
+        sessionId="session-branch-moment"
+        sessionStatus="completed"
+        initialEvents={[
+          {
+            type: 'tool_execution',
+            sessionId: 'session-branch-moment',
+            tool_name: 'bash',
+            tool_args: { command: 'printf first' },
+            ts: '2026-07-13T20:00:01.000Z',
+          } as SessionEvent,
+          {
+            type: 'tool_execution',
+            sessionId: 'session-branch-moment',
+            tool_name: 'bash',
+            tool_args: { command: 'printf second' },
+            ts: '2026-07-13T20:00:02.000Z',
+          } as SessionEvent,
+        ]}
+        subscribeToSessionEvents={() => vi.fn()}
+        onBranch={onBranch}
+      />
+    ));
+
+    let firstCardId = '';
+    await waitFor(() => {
+      const cards = document.querySelectorAll<HTMLElement>('[data-card-id]');
+      expect(cards, `log: ${logPath}`).toHaveLength(2);
+      firstCardId = cards[0]?.dataset['cardId'] ?? '';
+      expect(firstCardId, `log: ${logPath}`).not.toBe('');
+    });
+
+    const insertionPoint = document.querySelector<HTMLElement>(
+      '[data-testid="branch-insertion-point"][data-position="1"]',
+    );
+    expect(insertionPoint, `log: ${logPath}`).not.toBeNull();
+    fireEvent.mouseEnter(insertionPoint!);
+
+    const branchButton = await waitFor(() => {
+      const button = document.querySelector<HTMLElement>('[data-testid="branch-insertion-button"]');
+      expect(button, `log: ${logPath}`).not.toBeNull();
+      return button!;
+    });
+    fireEvent.click(branchButton);
+
+    expect(onBranch, `log: ${logPath}`).toHaveBeenCalledWith(1, firstCardId);
+    appendTestLog(logPath, [
+      `selected_card_id=${firstCardId}`,
+      `branch_callback=${JSON.stringify(onBranch.mock.calls[0])}`,
+    ]);
+  });
+
   it('starts route-owned timeline hydration and SSE subscriptions from client render effects', () => {
     const sourcePath = resolve(process.cwd(), 'src/components/task-details/ActivityTimeline.tsx');
     const source = readFileSync(sourcePath, 'utf8');

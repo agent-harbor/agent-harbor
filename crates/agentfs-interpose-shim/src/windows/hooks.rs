@@ -265,8 +265,7 @@ unsafe fn attach_detour(
         );
         return;
     }
-    let attach_rc =
-        unsafe { ::detours_rs::DetourAttach(&mut target as *mut _, detour) };
+    let attach_rc = unsafe { ::detours_rs::DetourAttach(&mut target as *mut _, detour) };
     if attach_rc != 0 {
         let _ = unsafe { ::detours_rs::DetourTransactionAbort() };
         log_hook_str(

@@ -25,6 +25,10 @@
 // Cross-platform modules — pure logic + host-testable types.
 mod approval;
 mod audit;
+// Domain-egress payload + grant seam (pure serde + a trait), consumed by the
+// unix-only `server`. Cross-platform so downstream re-exporters compile on every
+// host.
+mod domain;
 mod parse;
 mod policy;
 mod store;
@@ -78,6 +82,7 @@ pub use approval::{
     RequestIdSource, SudoApprovalRequest,
 };
 pub use audit::{AuditDecision, AuditEntry, AuditLog, default_audit_path};
+pub use domain::{DomainApprovalRequest, EgressGrantSink, RecordingGrantSink, normalize_host};
 pub use parse::{ParseError, RawInvocation, parse_invocation};
 pub use policy::{PolicyEngine, PolicyError};
 pub use store::{SessionStore, UserStore, default_user_store_path};
@@ -92,15 +97,17 @@ pub use client::{GrantResult, request_sudo, run_client};
 #[cfg(unix)]
 pub use pty_exec::Backend;
 #[cfg(unix)]
-pub use server::{Broker, BrokerConfig, BrokerContext, handle_connection};
+pub use server::{Broker, BrokerConfig, BrokerContext, DomainWiring, handle_connection};
 #[cfg(unix)]
 pub use shim::{REAL_SUDO_ENV, SESSION_ACTIVE_ENV, SOCKET_ENV, Shim};
 // Wire types are cross-platform (they are pure serde structs); the
 // unix-only helpers (`peer_identity`, `recv_request_with_fds`, `send_response`)
 // only exist on unix.
-pub use transport::{BrokerRequest, BrokerResponse, FD_COUNT};
+pub use transport::{BrokerRequest, BrokerResponse, DomainRequest, FD_COUNT, RequestKind};
 #[cfg(unix)]
-pub use transport::{peer_identity, recv_request_with_fds, send_response};
+pub use transport::{
+    peer_identity, recv_request_with_fds, recv_response, send_request_with_fds, send_response,
+};
 
 #[cfg(not(unix))]
 pub use not_unix_stubs::{

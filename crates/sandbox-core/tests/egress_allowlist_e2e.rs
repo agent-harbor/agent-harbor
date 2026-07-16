@@ -107,6 +107,19 @@ fn host_ipv4_addrs() -> Vec<Ipv4Addr> {
     addrs
 }
 
+/// Read a numeric id field (`Uid:` / `Gid:`) — the *real* id (first column) —
+/// from `/proc/self/status`. Pure std, no external process. Returns `None` if
+/// the field is missing (never on Linux).
+fn read_self_real_id(prefix: &str) -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            return rest.split_whitespace().next()?.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
 fn binary_on_path(name: &str) -> bool {
     StdCommand::new("sh")
         .arg("-c")
@@ -733,10 +746,10 @@ fn spawn_grant_stub_dns(ip: Ipv4Addr, signal: Arc<AtomicU8>, ip_target: Ipv4Addr
 /// the mutable allowlist are all exercised together against the real sandbox.
 #[test]
 fn verify_agent_domain_request_grants_egress() {
-    use ah_egress_broker::{
-        ApprovalOutcome, ControlSocketGrantSink, Decision, DomainApprovalRequest, DomainBroker,
-        DomainBrokerConfig, DomainBrokerContext, PendingRegistry, PolicyScope, REQUEST_SOCKET_ENV,
-        request_domain,
+    use ah_egress_broker::{ControlSocketGrantSink, request_domain};
+    use ah_sudo_broker::{
+        ApprovalDecider, ApprovalOutcome, Broker, BrokerConfig, Decision, DomainApprovalRequest,
+        EgressGrantSink, PendingRegistry, PolicyScope, SOCKET_ENV,
     };
 
     // ---- Self-gate on the capabilities the genuine enforcement needs. ----
@@ -796,28 +809,33 @@ fn verify_agent_domain_request_grants_egress() {
     // fork; the guest `exec`s with only stdio (CLOEXEC drops this fd from it).
     let resolver_control_fd = resolver_control_end.into_raw_fd();
 
-    // ---- Stand up the REAL egress broker: reused PendingRegistry approval bus +
-    // the control-socket grant sink that opens egress on approval. ----
+    // ---- Stand up the REAL consolidated broker (EG2a): the ONE guest↔host
+    // request socket, serving `RequestKind::Domain` via the reused
+    // PendingRegistry approval bus + the control-socket grant sink that opens
+    // egress on approval. It is domain-only here (`arm_sudo = false`): no sudo
+    // credential is taken, only domain requests are served. ----
     let broker_dir = tempfile::tempdir().expect("broker tempdir");
-    let broker_socket = broker_dir.path().join("egress-broker.sock");
+    let broker_socket = broker_dir.path().join("request-broker.sock");
     let registry: PendingRegistry<DomainApprovalRequest> = PendingRegistry::new();
-    let grant_sink = Arc::new(ControlSocketGrantSink::new(broker_control_end));
-    let broker_cfg = DomainBrokerConfig {
-        socket_path: broker_socket.clone(),
-        ready_file: None,
-        session_id: "eg0-e2e".to_string(),
-    };
-    let broker_ctx = DomainBrokerContext::new(&broker_cfg, Arc::new(registry.clone()), grant_sink);
-    let broker = Arc::new(DomainBroker::bind(broker_cfg, broker_ctx).expect("bind egress broker"));
+    let grant_sink: Arc<dyn EgressGrantSink> =
+        Arc::new(ControlSocketGrantSink::new(broker_control_end));
+    let decider: Arc<dyn ApprovalDecider<DomainApprovalRequest>> = Arc::new(registry.clone());
+    let mut broker_cfg = BrokerConfig::new(broker_socket.clone(), String::new(), false);
+    broker_cfg.session_id = "eg0-e2e".to_string();
+    broker_cfg.arm_sudo = false;
+    let broker = Arc::new(
+        Broker::bind_with_domain(broker_cfg, Some((decider, grant_sink)))
+            .expect("bind request broker"),
+    );
     let broker_stop = broker.stop_flag();
     let serve_broker = Arc::clone(&broker);
     let serve_handle = thread::spawn(move || {
         let _ = serve_broker.serve();
     });
 
-    // The `request-domain` client resolves the broker from this env var.
+    // The `request-domain` client resolves the ONE broker from this env var.
     // SAFETY: single-threaded at this point in the test; the value is a path.
-    unsafe { std::env::set_var(REQUEST_SOCKET_ENV, &broker_socket) };
+    unsafe { std::env::set_var(SOCKET_ENV, &broker_socket) };
 
     // ---- The grant orchestrator: on the guest's signal, drive the real
     // ask→approve→grant flow (agent requests, human approves, broker grants). ----
@@ -989,5 +1007,376 @@ exit 0
     assert!(
         backend_a.hits.load(Ordering::SeqCst) >= 1,
         "the granted host's backend should have served >=1 request from inside the sandbox"
+    );
+}
+
+// ==========================================================================
+// EG4: the egress firewall MUST install under the PRODUCTION non-root uid_map.
+//
+// Every test above builds the sandbox with `uid_map: None`, so the grandchild
+// runs as ns-root (euid 0) where execve'ing `ip`/`nft` RETAINS capabilities.
+// Production (`create_sandbox` in `crates/ah-cli/src/sandbox.rs`) instead sets
+// `uid_map = "<real_uid> <real_uid> 1"`, so the grandchild is NON-ROOT inside
+// the user namespace. A non-root euid execve of a file with no file-capabilities
+// ZEROES the permitted+effective cap sets, so before EG4 the exec'd `ip`/`nft`
+// lost CAP_NET_ADMIN and the firewall fail-closed (session aborted with EPERM:
+// "RTNETLINK: Operation not permitted" / "cache initialization failed").
+//
+// These two cells rebuild the EX8 (static) and EX8b (dynamic) proofs but under
+// the EXACT production uid mapping, so they would have caught EG4 and now guard
+// against its regression. EG4's fix raises CAP_NET_ADMIN into the ambient set of
+// the forked `ip`/`nft` children (see `raise_net_admin_ambient`), so the exec
+// keeps the capability the grandchild's in-process syscalls already had.
+// ==========================================================================
+
+/// Build the production non-root user-namespace mapping (`<real_id> <real_id>
+/// 1`) — identity-mapping the caller's own uid/gid, so the sandbox runs
+/// **non-root inside the userns**, exactly like `create_sandbox`. Returns `None`
+/// (with a tracked skip printed by the caller) when the caller is uid 0, because
+/// then the mapping is ns-root and would not exercise the cap-drop-on-execve
+/// path this cell exists to prove.
+fn production_nonroot_uid_gid_map() -> Option<(String, String)> {
+    let uid = read_self_real_id("Uid:")?;
+    let gid = read_self_real_id("Gid:")?;
+    if uid == 0 {
+        return None;
+    }
+    Some((format!("{uid} {uid} 1"), format!("{gid} {gid} 1")))
+}
+
+/// **EG4 (static / EX8) acceptance under the production uid_map.** The
+/// deny-by-default per-host IP allowlist installs AND enforces when the sandbox
+/// runs NON-ROOT inside its user namespace: an allowlisted host is REACHABLE and
+/// a non-allowlisted host is BLOCKED. This is the load-bearing regression test —
+/// it drives the same firewall-install code path production uses (loopback via
+/// `ip`, ruleset via `nft`), but under `uid_map = "<uid> <uid> 1"`, so the
+/// EG4 cap-drop-on-execve bug can never hide behind `uid_map: None` again.
+#[test]
+fn verify_egress_firewall_installs_under_nonroot_uid_map() {
+    // ---- Self-gate on the capabilities the genuine enforcement needs. ----
+    if !binary_on_path("slirp4netns") {
+        skip_void!("slirp4netns not available — cannot exercise the sandbox egress uplink");
+    }
+    if !binary_on_path("nft") {
+        skip_void!("nft (nftables) not available — cannot install the egress allowlist");
+    }
+    let Some(curl) = curl_path() else {
+        skip_void!("curl not available — cannot probe reachability inside the sandbox");
+    };
+    let Some((uid_map, gid_map)) = production_nonroot_uid_gid_map() else {
+        skip_void!(
+            "running as uid 0 — the production non-root uid_map cannot be exercised as root \
+             (mapping would be ns-root, not the cap-drop-on-execve case EG4 fixes)"
+        );
+    };
+    let host_ips = host_ipv4_addrs();
+    if host_ips.len() < 2 {
+        skip_void!(&format!(
+            "need >=2 distinct non-loopback host IPv4 addresses for a two-directional \
+             IP-allowlist proof, found {host_ips:?}"
+        ));
+    }
+
+    // ---- Bind two backends on two DISTINCT host IPs (A allowed, B denied). ----
+    let mut backends: Vec<Backend> = Vec::new();
+    for ip in host_ips {
+        if backends.len() == 2 {
+            break;
+        }
+        if let Some(b) = spawn_backend(ip) {
+            backends.push(b);
+        }
+    }
+    if backends.len() < 2 {
+        skip_void!("could not bind two backend listeners on distinct host IPs");
+    }
+    let allowed = &backends[0];
+    let denied = &backends[1];
+    assert_ne!(allowed.ip, denied.ip, "backends must be on distinct IPs");
+
+    // Sanity: both reachable from the HOST before enforcement.
+    for b in [allowed, denied] {
+        let ok = StdCommand::new(&curl)
+            .args([
+                "-s",
+                "-o",
+                "/dev/null",
+                "--connect-timeout",
+                "2",
+                &format!("http://{}:{}/", b.ip, b.port),
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(
+            ok,
+            "control: backend {}:{} must be reachable from host",
+            b.ip, b.port
+        );
+    }
+    allowed.hits.store(0, Ordering::SeqCst);
+    denied.hits.store(0, Ordering::SeqCst);
+
+    let script = format!(
+        r#"
+set -u
+A="http://{a_ip}:{a_port}/"
+B="http://{b_ip}:{b_port}/"
+CURL="{curl}"
+
+ok_a=0
+i=0
+while [ "$i" -lt 40 ]; do
+    if "$CURL" -s -o /dev/null --connect-timeout 2 "$A"; then ok_a=1; break; fi
+    i=$((i+1))
+    sleep 0.5
+done
+if [ "$ok_a" != "1" ]; then
+    echo "EG4-FAIL: allowlisted host A ({a_ip}) unreachable" >&2
+    exit 10
+fi
+
+if "$CURL" -s -o /dev/null --connect-timeout 4 "$B"; then
+    echo "EG4-FAIL: non-allowlisted host B ({b_ip}) was REACHABLE — egress not enforced" >&2
+    exit 11
+fi
+
+echo "EG4-OK: A reachable, B blocked (non-root uid_map)"
+exit 0
+"#,
+        a_ip = allowed.ip,
+        a_port = allowed.port,
+        b_ip = denied.ip,
+        b_port = denied.port,
+        curl = curl,
+    );
+
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), script],
+        working_dir: None,
+        env: vec![(
+            "PATH".to_string(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+        )],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: true,
+        agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
+        allow_containers: false,
+        init_files: vec![],
+        egress_allowlist_ips: vec![std::net::IpAddr::V4(allowed.ip)],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
+    };
+
+    // THE load-bearing difference from every EX8/EG0 cell: the PRODUCTION
+    // non-root user-namespace mapping (`create_sandbox`'s `<uid> <uid> 1`),
+    // NOT `uid_map: None`.
+    let ns_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: false,
+        ipc_ns: false,
+        net_ns: true,
+        time_ns: false,
+        uid_map: Some(uid_map),
+        gid_map: Some(gid_map),
+    };
+
+    let manager = ProcessManager::with_config(config).with_namespace_config(ns_config);
+    let result = manager.exec_as_pid1();
+
+    assert!(
+        result.is_ok(),
+        "EG4 regression: the egress firewall failed to install/enforce under the PRODUCTION \
+         non-root uid_map (loopback + nft must succeed via ambient CAP_NET_ADMIN, not abort with \
+         'Operation not permitted'). allowed={}:{} denied={}:{} err={:?}",
+        allowed.ip,
+        allowed.port,
+        denied.ip,
+        denied.port,
+        result.err()
+    );
+
+    assert!(
+        allowed.hits.load(Ordering::SeqCst) >= 1,
+        "allowlisted backend should have served >=1 request from inside the non-root sandbox"
+    );
+    assert_eq!(
+        denied.hits.load(Ordering::SeqCst),
+        0,
+        "non-allowlisted backend must NOT have been reached from inside the non-root sandbox"
+    );
+}
+
+/// **EG4 (dynamic / EX8b) acceptance under the production uid_map.** Proves the
+/// DNS-informed dynamic path also installs and enforces when the sandbox runs
+/// non-root: the in-netns filtering resolver (forked from the same non-root
+/// grandchild) installs the ruleset (`load_nft_ruleset`) and, on an allowed
+/// resolution, populates the dynamic set via `nft add element`
+/// (`populate_nft_sets`) — the grant path that OPENS egress. Under the
+/// non-root uid_map both `nft` invocations must retain CAP_NET_ADMIN (ambient),
+/// or the allowed host would resolve but stay unreachable.
+///
+/// Kept deliberately allow+deny only (no CDN rotation / timeout expiry) to
+/// isolate the capability property with minimal timing surface;
+/// `verify_third_party_extra_dns_egress_allowlist_enforced` covers rotation.
+#[test]
+fn verify_dynamic_egress_firewall_installs_under_nonroot_uid_map() {
+    if !binary_on_path("slirp4netns") {
+        skip_void!("slirp4netns not available — cannot exercise the sandbox egress uplink");
+    }
+    if !binary_on_path("nft") {
+        skip_void!("nft (nftables) not available — cannot install the dynamic egress allowlist");
+    }
+    let Some(curl) = curl_path() else {
+        skip_void!("curl not available — cannot probe reachability inside the sandbox");
+    };
+    let Some((uid_map, gid_map)) = production_nonroot_uid_gid_map() else {
+        skip_void!(
+            "running as uid 0 — the production non-root uid_map cannot be exercised as root"
+        );
+    };
+    let host_ips = host_ipv4_addrs();
+    if host_ips.len() < 2 {
+        skip_void!(&format!(
+            "need >=2 distinct non-loopback host IPv4 addresses for the DNS-informed \
+             allow/deny proof, found {host_ips:?}"
+        ));
+    }
+    let ip_a = host_ips[0];
+    let ip_b = host_ips[1];
+
+    // One backend for `allowed.test` (resolves to ip_a); ip_b is the
+    // never-allowlisted direct-connect target for the deny-by-default probe.
+    let Some(backend_a) = spawn_backend_at(ip_a, 0) else {
+        skip_void!("could not bind backend A");
+    };
+    let shared_port = backend_a.port;
+    let Some(backend_b) = spawn_backend_at(ip_b, shared_port) else {
+        skip_void!("could not bind backend B on the shared port");
+    };
+
+    // Controlled upstream DNS stub. `phase` stays 0 (no rotation): `allowed.test`
+    // always resolves to ip_a.
+    let phase = Arc::new(AtomicU8::new(0));
+    let Some(stub_port) = spawn_stub_dns(ip_a, Arc::clone(&phase), ip_a, ip_b) else {
+        skip_void!("could not bind the stub upstream DNS server");
+    };
+
+    for (ip, port) in [(ip_a, shared_port), (ip_b, shared_port)] {
+        let ok = StdCommand::new(&curl)
+            .args([
+                "-s",
+                "-o",
+                "/dev/null",
+                "--connect-timeout",
+                "2",
+                &format!("http://{ip}:{port}/"),
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(
+            ok,
+            "control: backend {ip}:{port} must be reachable from host"
+        );
+    }
+    backend_a.hits.store(0, Ordering::SeqCst);
+    backend_b.hits.store(0, Ordering::SeqCst);
+
+    let script = format!(
+        r#"
+set -u
+CURL="{curl}"
+AH="http://allowed.test:{port}/"
+DEN="http://denied.test:{port}/"
+IPB="http://{ip_b}:{port}/"
+
+# Allow: allowlisted host resolves via the in-netns resolver, whose `nft add
+# element` (under the non-root uid_map) admits its IP → reachable.
+ok=0; i=0
+while [ "$i" -lt 60 ]; do
+    if "$CURL" -s -o /dev/null --connect-timeout 2 "$AH"; then ok=1; break; fi
+    i=$((i+1)); sleep 0.5
+done
+if [ "$ok" != 1 ]; then echo "EG4b-FAIL: allowed.test unreachable — dynamic set not populated" >&2; exit 10; fi
+
+# Deny: non-allowlisted host NXDOMAINs (resolver refuses to forward).
+if "$CURL" -s -o /dev/null --connect-timeout 3 "$DEN"; then
+    echo "EG4b-FAIL: denied.test resolved/reachable — DNS filter not enforced" >&2; exit 11
+fi
+
+# Deny-by-default: direct connect to a non-allowlisted IP is dropped.
+if "$CURL" -s -o /dev/null --connect-timeout 3 "$IPB"; then
+    echo "EG4b-FAIL: non-allowlisted IP {ip_b} reachable — deny-by-default broken" >&2; exit 12
+fi
+
+echo "EG4b-OK: allow + deny proven under non-root uid_map"
+exit 0
+"#,
+        curl = curl,
+        port = shared_port,
+        ip_b = ip_b,
+    );
+
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), script],
+        working_dir: None,
+        env: vec![(
+            "PATH".to_string(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+        )],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: true,
+        agentfs_overlay: None,
+        agentfs_interpose_runtime_dir: None,
+        allow_containers: false,
+        init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec!["allowed.test".to_string()],
+        dns_upstream: Some(std::net::SocketAddr::from((ip_a, stub_port))),
+        dns_min_ttl_secs: Some(30),
+        resolver_control_fd: None,
+    };
+
+    // Production non-root user-namespace mapping.
+    let ns_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: false,
+        ipc_ns: false,
+        net_ns: true,
+        time_ns: false,
+        uid_map: Some(uid_map),
+        gid_map: Some(gid_map),
+    };
+
+    let manager = ProcessManager::with_config(config).with_namespace_config(ns_config);
+    let result = manager.exec_as_pid1();
+
+    assert!(
+        result.is_ok(),
+        "EG4 regression (dynamic): the DNS-informed egress firewall failed to install/enforce \
+         under the PRODUCTION non-root uid_map — the resolver's `nft add element` grant path must \
+         retain CAP_NET_ADMIN (ambient). ip_a={ip_a} ip_b={ip_b} port={shared_port} \
+         stub_port={stub_port} err={:?}",
+        result.err()
+    );
+
+    assert!(
+        backend_a.hits.load(Ordering::SeqCst) >= 1,
+        "allowlisted host's backend should have served >=1 request from the non-root sandbox"
+    );
+    assert_eq!(
+        backend_b.hits.load(Ordering::SeqCst),
+        0,
+        "non-allowlisted backend must NOT have been reached from the non-root sandbox"
     );
 }

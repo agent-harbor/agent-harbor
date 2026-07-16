@@ -148,6 +148,11 @@ async fn create_executor_startup_anchor_session(
                     .working_copy_mode
                     .clone()
                     .unwrap_or_else(|| "in_place".to_string()),
+                snapshot_preference: request
+                    .workspace
+                    .as_ref()
+                    .map(|workspace| workspace.snapshot_preference.clone())
+                    .unwrap_or_default(),
                 mount_path: workspace_path,
                 host: None,
                 devcontainer_details: None,

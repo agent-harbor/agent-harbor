@@ -342,16 +342,36 @@ if [ "${stage0_nim#/}" = "$stage0_nim" ]; then
 else
   stage0_cmd="$stage0_nim"
 fi
-# Point Nim at the host C compiler. On POSIX `cc` is always a real
-# clang/gcc alias; on Windows MinGW there is no `cc.exe`, only `gcc.exe`,
-# so trying `--clang.exe:cc` there dies with "Requested command not found:
-# 'cc.exe -c ...'". Use the MinGW `gcc` toolchain on Windows and keep
-# clang-as-cc on POSIX (which is where 438b62a8c's macOS interpose fix
-# originally needed the clang backend).
+# Point Nim at a C compiler backend matching the wrapped host compiler. Nim
+# adds backend-specific flags such as Clang's `-ferror-limit` and GCC's
+# `-fmax-errors`; selecting the wrong backend makes either compiler reject the
+# other's flags. See Nim's compiler-selection documentation:
+# https://nim-lang.org/docs/nimc.html#compiler-usage-compiler-selection
+#
+# Windows MinGW has no `cc.exe`, only `gcc.exe`, so use Nim's GCC backend
+# there. On POSIX, preserve the Nix/system `cc` wrapper because invoking its
+# underlying compiler directly can lose libc include and linker paths. Detect
+# the wrapper's compiler from its predefined macros, then use that same
+# absolute wrapper path for compilation and linking.
 if [ "$is_windows" = "1" ]; then
   nim_cc_flags=(--lib:"$repo_root/lib" --cc:gcc --nimcache:"$nimcache_dir")
 else
-  nim_cc_flags=(--lib:"$repo_root/lib" --cc:clang --clang.exe:cc --clang.linkerexe:cc --nimcache:"$nimcache_dir")
+  if ! nim_host_cc=$(command -v cc) || [ ! -x "$nim_host_cc" ]; then
+    echo "FATAL: cc not on PATH (required to build Nim on POSIX)." >&2
+    exit 3
+  fi
+  if ! nim_cc_predefines=$("$nim_host_cc" -dM -E - </dev/null); then
+    echo "FATAL: failed to inspect host C compiler: $nim_host_cc" >&2
+    exit 3
+  fi
+  if grep -q '^#define __clang__ ' <<<"$nim_cc_predefines"; then
+    nim_cc_flags=(--lib:"$repo_root/lib" --cc:clang --clang.exe:"$nim_host_cc" --clang.linkerexe:"$nim_host_cc" --nimcache:"$nimcache_dir")
+  elif grep -q '^#define __GNUC__ ' <<<"$nim_cc_predefines"; then
+    nim_cc_flags=(--lib:"$repo_root/lib" --cc:gcc --gcc.exe:"$nim_host_cc" --gcc.linkerexe:"$nim_host_cc" --nimcache:"$nimcache_dir")
+  else
+    echo "FATAL: unsupported host C compiler wrapper: $nim_host_cc" >&2
+    exit 3
+  fi
 fi
 "$stage0_cmd" c --noNimblePath --skipUserCfg --skipParentCfg --hints:off "${nim_cc_flags[@]}" koch
 ah_phase_end

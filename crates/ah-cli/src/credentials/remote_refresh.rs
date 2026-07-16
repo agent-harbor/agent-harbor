@@ -23,8 +23,9 @@
 //!   login backs it. The adapter *runs on the executor*; here we only address it.
 //! - **The WebUI remote-desktop surface.** The provider-neutral
 //!   [`RemoteViewConfig`] contract from [`ah_domain_types::remote_view`] (the
-//!   same types `ah desktop remote-view-start` uses). We surface the executor's
-//!   viewport URL so the operator can complete the login interactively.
+//!   same types the request-scoped login surface uses). We surface the
+//!   executor's viewport URL so the operator can complete the login
+//!   interactively.
 //! - **The M7-signed re-seal path.** Once the executor reports the minted
 //!   credential, it is written through the registry and, when shared, re-sealed
 //!   and **signed by the authorized refresher** and queued for sync via the M8

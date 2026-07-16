@@ -490,6 +490,29 @@ impl AgentStatusArgs {
                     timestamp, e.kind, prompt, request
                 );
             }
+            SessionEvent::Participant(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let name = String::from_utf8_lossy(&e.display_name);
+                let id = String::from_utf8_lossy(&e.participant_id);
+                println!(
+                    "[{}] PARTICIPANT {:?} ({}, id {}, {:?})",
+                    timestamp, e.transition, name, id, e.kind
+                );
+            }
+            SessionEvent::ContextInjection(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let text = String::from_utf8_lossy(&e.text);
+                println!("[{}] CONTEXT_INJECTION ({:?}): {}", timestamp, e.tag, text);
+            }
+            SessionEvent::LoginRequired(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let provider = String::from_utf8_lossy(&e.provider);
+                let request = String::from_utf8_lossy(&e.request);
+                println!(
+                    "[{}] LOGIN_REQUIRED ({}) [request {}]",
+                    timestamp, provider, request
+                );
+            }
             SessionEvent::LinkSpans(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!("[{}] LINK_SPANS ({} span(s))", timestamp, e.spans.len());

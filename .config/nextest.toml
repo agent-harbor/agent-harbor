@@ -178,6 +178,11 @@ activation-store-e2e = { max-threads = 1 }
 # metadata work. Run them one at a time so a saturated workspace does not turn
 # a deterministic cache-identity contract into a scheduler timeout.
 vm-starting-point-contract = { max-threads = 1 }
+# Live devcontainer image-launch tests build images and run nested Agent Harbor
+# servers through one host Docker/Podman daemon. Serializing the binary avoids
+# concurrent image builds and container lifecycle calls overwhelming the shared
+# runtime during a workspace-wide test burst.
+devcontainer-image-launch-live = { max-threads = 1 }
 
 [[profile.default.overrides]]
 # FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
@@ -512,6 +517,14 @@ test-group = 'browser-credentials-e2e'
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "20s" }
 
 [[profile.default.overrides]]
+# The two live task-launch cases each build an OCI image and boot a nested real
+# Agent Harbor REST target. They finish quickly alone, but sharing the container
+# runtime with each other under the full suite can cross the default 60s cap.
+filter = 'package(ah-rest-server) & binary(devcontainer_image_task_launch_live)'
+test-group = 'devcontainer-image-launch-live'
+slow-timeout = { period = "60s", terminate-after = 3, grace-period = "20s" }
+
+[[profile.default.overrides]]
 # Cookie verification unit tests build and inspect synthetic browser cookie
 # stores. The assertions are small, but under the full workspace run launching
 # every SQLite-backed cookie check at once has hit nextest's 60s timeout before
@@ -774,6 +787,20 @@ slow-timeout = { period = "120s", terminate-after = 6, grace-period = "20s" }
 filter = 'package(acp-client-runs-scenario) & binary(extras_marketplace_roundtrip)'
 test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "120s", terminate-after = 6, grace-period = "20s" }
+
+[[profile.default.overrides]]
+# EG2b flagship: `egress_request_domain_e2e` drives the REAL `ah <agent>` binary
+# end-to-end through the LLM API Proxy for the dynamic domain-access (egress
+# broker) feature. It launches real agents multiple times per test (the
+# instructions-gating test twice per cell; the grant test once per cell inside a
+# real userns+slirp+nft sandbox running a multi-step probe with `ah agent
+# request-domain` + curl retries) across the Codex / Claude Code / OpenCode
+# matrix, so it needs a generous budget well beyond the default 60s ceiling.
+# Serialize under acp-spawn-heavy so the many proxy/agent/sandbox forks do not
+# flood the host.
+filter = 'package(acp-client-runs-scenario) & binary(egress_request_domain_e2e)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "120s", terminate-after = 10, grace-period = "20s" }
 
 [[profile.default.overrides]]
 filter = 'package(acp-client-runs-scenario) & binary(session_file_ahr_agreement) & test(session_file_agreement_grok)'

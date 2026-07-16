@@ -123,6 +123,12 @@ Manager Agent, a channel adapter) sends a message into a session:
 This makes delivery **liveness-agnostic to the caller**. The caller does not need to know
 whether an agent process is alive; the `Session` decides whether to push or resume.
 
+Delivery is also **participant-aware**: `deliver` carries the sender as a
+`Participant`, and the injection step renders the message to the agent with an
+attribution header (or an untrusted-input envelope) rather than as an anonymous user
+message. The `SessionResumed` deliverer field below is the coarse `kind` projection of
+that participant. See [Multi-Participant Sessions](Multi-Participant-Sessions.md).
+
 ### Resume / Continuation
 
 Resuming a dormant session reuses existing machinery: `SessionForker` restores the filesystem
@@ -165,3 +171,7 @@ a Manager-resolved one.
 - [`Long-Horizon-Task-Execution.md`](Long-Horizon-Task-Execution.md) — the loop driver's
   restart-from-persisted-state pattern is a `Session` continuation.
 - [`Session-Events.md`](Session-Events.md) — the event stream the lifecycle events extend.
+- [`Multi-Participant-Sessions.md`](Multi-Participant-Sessions.md) — the participant
+  identity `deliver` carries and the attribution the injection step applies.
+- [`Session-Sharing.md`](Session-Sharing.md) — invited co-drivers deliver through this
+  path as attributed participants.

@@ -55,6 +55,11 @@ pub struct AgentSessionDependencies {
     pub terminal_link_spans: Vec<ah_rest_api_contract::LinkSpan>,
     /// Workspace root, used to read files opened in-viewer via click-to-open.
     pub workspace_root: Option<std::path::PathBuf>,
+    /// Display name of the third-party agent this session is recording (e.g.
+    /// "Codex", "Claude Code"), used to name the destination TUI in the Activity
+    /// view's footer switch affordance. `None` when the agent identity is
+    /// unknown/generic — the affordance then falls back to "Switch to Native TUI".
+    pub agent_display_name: Option<String>,
 }
 
 impl Clone for AgentSessionDependencies {
@@ -74,6 +79,7 @@ impl Clone for AgentSessionDependencies {
             show_task_entry: self.show_task_entry,
             terminal_link_spans: self.terminal_link_spans.clone(),
             workspace_root: self.workspace_root.clone(),
+            agent_display_name: self.agent_display_name.clone(),
         }
     }
 }
@@ -101,6 +107,7 @@ impl AgentSessionDependencies {
             show_task_entry: true,
             terminal_link_spans: Vec::new(),
             workspace_root: None,
+            agent_display_name: None,
         }
     }
 
@@ -129,6 +136,7 @@ impl AgentSessionDependencies {
             show_task_entry: true,
             terminal_link_spans: Vec::new(),
             workspace_root: None,
+            agent_display_name: None,
         }
     }
 }

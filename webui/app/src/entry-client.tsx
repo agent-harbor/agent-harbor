@@ -7,4 +7,6 @@
 import 'solid-devtools';
 import { mount, StartClient } from '@solidjs/start/client';
 
+// SolidStart's mount hydrates the server-rendered application. Electron swaps
+// this file for entry-client-csr.tsx during its static client build.
 export default mount(() => <StartClient />, document.getElementById('app')!);

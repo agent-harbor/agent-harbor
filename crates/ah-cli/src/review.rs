@@ -7245,6 +7245,7 @@ mod tests {
             },
             workspace: ah_rest_api_contract::WorkspaceInfo {
                 snapshot_provider: "git".to_string(),
+                snapshot_preference: Vec::new(),
                 mount_path: "/workspace".to_string(),
                 host: None,
                 devcontainer_details: None,
@@ -7317,6 +7318,17 @@ mod tests {
     // integration tests below (SIGTERM/SIGINT/child-tree cleanup).
     #[cfg(unix)]
     async fn spawn_review_session_status_server(sessions: Vec<Session>) -> (u16, JoinHandle<()>) {
+        spawn_review_session_status_server_after_file(sessions, None).await
+    }
+
+    /// Serve the terminal review status only after an optional process-ready
+    /// marker exists. Cancellation monitoring races the command it supervises,
+    /// so process-tree tests use this gate to ensure they exercise cleanup of a
+    /// child that was actually launched rather than cancelling during spawn.
+    async fn spawn_review_session_status_server_after_file(
+        sessions: Vec<Session>,
+        ready_file: Option<PathBuf>,
+    ) -> (u16, JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind fake review REST server");
@@ -7333,9 +7345,29 @@ mod tests {
                     break;
                 };
                 let body = body.clone();
+                let ready_file = ready_file.clone();
                 tokio::spawn(async move {
                     let mut buffer = [0_u8; 4096];
                     let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await;
+                    if let Some(ready_file) = ready_file {
+                        let ready = tokio::time::timeout(Duration::from_secs(1), async {
+                            while !ready_file.exists() {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        })
+                        .await
+                        .is_ok();
+                        if !ready {
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 503 Service Unavailable\r\n\
+                                      content-length: 0\r\n\
+                                      connection: close\r\n\r\n",
+                                )
+                                .await;
+                            return;
+                        }
+                    }
                     let headers = format!(
                         "HTTP/1.1 200 OK\r\n\
                          content-type: application/json\r\n\
@@ -9514,12 +9546,15 @@ mod tests {
         .expect("write log");
 
         let reviewer = "security-lifecycle";
-        let (port, server) = spawn_review_session_status_server(vec![review_session_for_status(
-            "cancelled-reviewer",
-            reviewer,
-            SessionStatus::Cancelled,
-            42,
-        )])
+        let (port, server) = spawn_review_session_status_server_after_file(
+            vec![review_session_for_status(
+                "cancelled-reviewer",
+                reviewer,
+                SessionStatus::Cancelled,
+                42,
+            )],
+            Some(child_pid_file.clone()),
+        )
         .await;
         let pid_file = dir.path().join("daemon.pid");
         crate::daemon::write_pid_file_atomic(

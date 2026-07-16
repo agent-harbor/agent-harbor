@@ -28,6 +28,7 @@ use nix::unistd::{
 use std::ffi::CString;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::process::{Command as StdCommand, Stdio};
 use tokio::process::Command as TokioCommand;
 use tracing::{debug, error, info, warn};
@@ -263,6 +264,130 @@ fn build_egress_nft_ruleset(allow_ips: &[std::net::IpAddr]) -> String {
     rules.push_str("  }\n");
     rules.push_str("}\n");
     rules
+}
+
+/// Raise `CAP_NET_ADMIN` into the **ambient** capability set of the calling
+/// (post-`fork`, pre-`exec`) process so it survives `execve` into an external
+/// helper binary (`ip`, `nft`) even under the production non-root `uid_map`.
+///
+/// # Why this is required (EG4)
+///
+/// The sandbox grandchild owns its user+network namespace and therefore holds
+/// `CAP_NET_ADMIN` in its permitted+effective capability sets — direct syscalls
+/// (mounts, `SO_MARK`) succeed. But production launches map the caller's real,
+/// **non-zero** uid to itself (`uid_map = "<uid> <uid> 1"`), so the grandchild's
+/// euid is non-root inside the namespace. Linux zeroes the permitted+effective
+/// capability sets when a **non-root euid** `execve`s a binary that carries no
+/// file capabilities. So an exec'd `ip`/`nft` loses `CAP_NET_ADMIN` and fails
+/// with `EPERM` — observed as `RTNETLINK: Operation not permitted` (loopback)
+/// and `nft ... cache initialization failed: Operation not permitted`
+/// (ruleset). Under the tests' default `uid_map = None` the grandchild is
+/// ns-root (euid 0), where execve RETAINS caps — which is exactly why the bug
+/// hid from every EG0/EG2b/EG3 e2e until it was exercised under the real map.
+///
+/// The fix: before the exec, add `CAP_NET_ADMIN` to the **inheritable** set and
+/// raise it in the **ambient** set. Ambient capabilities survive an `execve`
+/// that performs no uid transition and are OR'd into the exec'd program's
+/// permitted+effective sets — restoring the capability the direct-syscall path
+/// already had.
+///
+/// # Scope / safety
+///
+/// This MUST run only inside a [`CommandExt::pre_exec`] closure for `ip`/`nft`
+/// (i.e. in a child forked solely to exec that helper), so ONLY those
+/// short-lived helper processes gain the ambient cap. The grandchild's own
+/// capability state is never modified, and the guest command's exec path
+/// independently clears all ambient caps (`PR_CAP_AMBIENT_CLEAR_ALL`), drops the
+/// bounding set, and locks securebits — so nothing leaks to the sandboxed
+/// workload. Returns `Err` on any failure so the `spawn` **fails closed** (the
+/// egress firewall never silently degrades to an open network).
+///
+/// Only the constant `CAP_NET_ADMIN` is raised; no argument is attacker-derived.
+pub(crate) fn raise_net_admin_ambient() -> std::io::Result<()> {
+    use nix::libc;
+
+    // <linux/capability.h>: CAP_NET_ADMIN == 12, lives in the first 32-bit word.
+    const CAP_NET_ADMIN: u32 = 12;
+    const CAP_WORD: usize = (CAP_NET_ADMIN / 32) as usize;
+    const CAP_BIT: u32 = 1 << (CAP_NET_ADMIN % 32);
+    // Version 3 (64-bit) capability ABI: header + two 32-bit data words.
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
+    #[repr(C)]
+    struct CapHeader {
+        version: u32,
+        pid: libc::c_int,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CapData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+
+    let mut header = CapHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0, // 0 == the calling thread
+    };
+    let mut data = [CapData {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
+
+    // Read the inherited sets. The forked child copies the grandchild's full
+    // permitted set (it owns the user namespace), so CAP_NET_ADMIN is present.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_capget,
+            &mut header as *mut CapHeader,
+            data.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    // A capability must be in the permitted set to be promotable to
+    // inheritable/ambient. If it is not, fail closed rather than exec `nft`/`ip`
+    // and let them silently run without the privilege.
+    if data[CAP_WORD].permitted & CAP_BIT == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "CAP_NET_ADMIN absent from the permitted set — cannot install the egress \
+             firewall under the non-root uid_map (refusing to run with unrestricted network)",
+        ));
+    }
+
+    // Add CAP_NET_ADMIN to the inheritable set (prerequisite for the ambient
+    // raise); leave permitted/effective untouched.
+    data[CAP_WORD].inheritable |= CAP_BIT;
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_capset,
+            &mut header as *mut CapHeader,
+            data.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    // Raise CAP_NET_ADMIN in the ambient set so it survives the upcoming execve.
+    let rc = unsafe {
+        libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_RAISE as libc::c_ulong,
+            CAP_NET_ADMIN as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Configuration for snapshot overlay bind-mount integration.
@@ -2484,15 +2609,22 @@ impl ProcessManager {
         // Bring up the loopback interface using the `ip` command.
         // This is required for localhost connectivity (127.0.0.1).
         // Without this, even connections to localhost would fail.
-        let output = StdCommand::new("ip")
+        let mut ip_cmd = StdCommand::new("ip");
+        ip_cmd
             .args(["link", "set", "lo", "up"])
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| {
-                warn!("Failed to run 'ip link set lo up': {}", e);
-                Error::Execution(format!("Failed to bring up loopback interface: {}", e))
-            })?;
+            .stderr(Stdio::piped());
+        // EG4: under the production non-root `uid_map`, execve'ing `ip` as a
+        // non-root euid would zero its capabilities and `ip link set lo up` would
+        // fail with `RTNETLINK: Operation not permitted`. Raise CAP_NET_ADMIN into
+        // the ambient set of the forked child (only) so it survives the exec.
+        unsafe {
+            ip_cmd.pre_exec(raise_net_admin_ambient);
+        }
+        let output = ip_cmd.output().map_err(|e| {
+            warn!("Failed to run 'ip link set lo up': {}", e);
+            Error::Execution(format!("Failed to bring up loopback interface: {}", e))
+        })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2524,18 +2656,25 @@ impl ProcessManager {
         );
         debug!("nftables egress ruleset:\n{}", ruleset);
 
-        let mut child = StdCommand::new("nft")
+        let mut nft_cmd = StdCommand::new("nft");
+        nft_cmd
             .args(["-f", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                Error::Execution(format!(
-                    "Failed to spawn 'nft' to install egress allowlist \
-                     (is nftables installed?): {e}"
-                ))
-            })?;
+            .stderr(Stdio::piped());
+        // EG4: raise CAP_NET_ADMIN into the ambient set of the forked `nft` child
+        // so the ruleset installs under the production non-root `uid_map` (see
+        // `raise_net_admin_ambient`). Without it, `nft` fails closed with
+        // "cache initialization failed: Operation not permitted".
+        unsafe {
+            nft_cmd.pre_exec(raise_net_admin_ambient);
+        }
+        let mut child = nft_cmd.spawn().map_err(|e| {
+            Error::Execution(format!(
+                "Failed to spawn 'nft' to install egress allowlist \
+                 (is nftables installed?): {e}"
+            ))
+        })?;
 
         child
             .stdin
@@ -2615,18 +2754,23 @@ impl ProcessManager {
     /// Load an nftables ruleset via `nft -f -`, mapping a non-zero exit to a
     /// fail-closed error. Shared by the static (EX8) and dynamic (EX8b) paths.
     fn load_nft_ruleset(&self, ruleset: &str) -> Result<()> {
-        let mut child = StdCommand::new("nft")
+        let mut nft_cmd = StdCommand::new("nft");
+        nft_cmd
             .args(["-f", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                Error::Execution(format!(
-                    "Failed to spawn 'nft' to install egress allowlist \
-                     (is nftables installed?): {e}"
-                ))
-            })?;
+            .stderr(Stdio::piped());
+        // EG4: ambient CAP_NET_ADMIN so the dynamic (EX8b) ruleset installs under
+        // the production non-root `uid_map`. See `raise_net_admin_ambient`.
+        unsafe {
+            nft_cmd.pre_exec(raise_net_admin_ambient);
+        }
+        let mut child = nft_cmd.spawn().map_err(|e| {
+            Error::Execution(format!(
+                "Failed to spawn 'nft' to install egress allowlist \
+                 (is nftables installed?): {e}"
+            ))
+        })?;
         child
             .stdin
             .take()

@@ -20,7 +20,12 @@
 
 #![allow(clippy::disallowed_methods)] // Tests print diagnostics.
 
-use std::sync::Mutex;
+use std::{
+    fs::{File, metadata},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 use ah_ampa_ui_adapter_sdk::{MouseMotionOpts, Primitive, PrimitiveError, TypingCadenceOpts};
 use ah_cli::credentials::refresh::refresh_service_credential_via_primitive;
@@ -29,6 +34,35 @@ use ah_credentials::CredentialsConfig;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tempfile::tempdir;
+use uuid::Uuid;
+
+struct TestLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let mut path = std::env::temp_dir();
+        path.push(format!("ah-cli-refresh-{name}-{}.log", Uuid::new_v4()));
+        let file = File::create(&path).expect("create log file");
+        Self { path, file }
+    }
+
+    fn record(&mut self, message: impl AsRef<str>) {
+        writeln!(self.file, "{}", message.as_ref()).expect("write log line");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "test log: {} ({} bytes)", self.path.display(), size);
+        }
+    }
+}
 
 // =============================================================================
 // Deterministic mock provider "login page", exposed through a fake Primitive.
@@ -103,12 +137,18 @@ impl Primitive for MockLoginPagePrimitive {
 // Helpers
 // =============================================================================
 
-fn credentials_dir(ah_home: &std::path::Path) -> std::path::PathBuf {
+fn credentials_dir(ah_home: &Path) -> PathBuf {
     ah_home.join("credentials")
 }
 
-fn creds_config(ah_home: &std::path::Path) -> CredentialsConfig {
-    CredentialsConfig::default().with_base_config_dir(ah_home.to_path_buf())
+fn creds_config(ah_home: &Path) -> CredentialsConfig {
+    CredentialsConfig {
+        // `AH_HOME` intentionally takes precedence over `base_config_dir` in
+        // production. Use the dedicated test override so this fixture remains
+        // isolated even when the test runner provides its own `AH_HOME`.
+        ah_home_override: Some(ah_home.to_path_buf()),
+        ..CredentialsConfig::default()
+    }
 }
 
 // =============================================================================
@@ -119,8 +159,11 @@ fn creds_config(ah_home: &std::path::Path) -> CredentialsConfig {
 async fn e2e_local_refresh_service_seals_into_vault() {
     const PASSPHRASE: &str = "svc-refresh-passphrase-d7";
 
+    let mut log = TestLog::new("service-seals-into-vault");
     let home = tempdir().expect("tempdir");
     let creds = credentials_dir(home.path());
+    log.record(format!("test home: {}", home.path().display()));
+    log.record(format!("credentials directory: {}", creds.display()));
     std::fs::create_dir_all(&creds).expect("mkdir creds");
     let config = creds_config(home.path());
 
@@ -163,6 +206,10 @@ async fn e2e_local_refresh_service_seals_into_vault() {
     )
     .await
     .expect("service refresh mints + seals a credential");
+    log.record(format!(
+        "sealed credential: service={}, name={}, object_id={}",
+        report.service, report.name, report.object_id
+    ));
 
     assert_eq!(report.service, "figma");
     assert_eq!(report.name, "figma-pat");
@@ -175,6 +222,7 @@ async fn e2e_local_refresh_service_seals_into_vault() {
     // The adapter drove the full navigate → type → click → eval sequence against
     // the figma login URL (the deterministic stand-in for the live login).
     let actions = primitive.actions.lock().expect("lock").clone();
+    log.record(format!("adapter actions: {actions:?}"));
     assert!(
         actions.iter().any(|a| a.starts_with("navigate https://www.figma.com")),
         "adapter navigated to the figma login URL; actions={actions:?}"
@@ -219,4 +267,5 @@ async fn e2e_local_refresh_service_seals_into_vault() {
         v.service_credential_ids().expect("list ids")
     };
     assert_eq!(ids, vec![ah_vault::svc_object_id("figma-pat", "figma")]);
+    log.record("e2e_local_refresh_service_seals_into_vault: PASSED");
 }

@@ -67,8 +67,38 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// A request to open egress to a network **domain**, carried over the SAME
+/// broker socket as sudo requests (distinguished by [`RequestKind`]). Unlike a
+/// sudo request it passes **no** file descriptors: it grants egress, it never
+/// runs a command.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DomainRequest {
+    /// The fully-qualified hostname (or `*.suffix` wildcard) to request.
+    pub host: String,
+    /// A specific human-facing justification shown in the approval prompt.
+    pub reason: String,
+    /// The requester's working directory.
+    pub cwd: String,
+}
+
+/// The tagged request the shim/client sends over the one broker socket. The
+/// discriminant lets a single socket carry both the sudo vertical (which passes
+/// stdio FDs and runs a command) and the egress/domain vertical (which passes no
+/// FDs and grants egress). This is the consolidation that replaced the separate
+/// `AH_NET_REQUEST_SOCKET` egress socket: one guest↔host request channel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RequestKind {
+    /// A privileged-command request (the M1..M7 sudo path). Carries stdio FDs.
+    Sudo(BrokerRequest),
+    /// A network-domain egress request (`ah agent request-domain`). No FDs.
+    Domain(DomainRequest),
+}
+
 /// The broker's reply: the resulting exit status and an optional message that
-/// the shim prints on stderr (used for policy denials and broker errors).
+/// the shim prints on stderr (used for policy denials and broker errors). The
+/// optional `granted` field is set for domain responses (whether egress opened);
+/// it stays `None` for sudo responses so the sudo wire shape is unchanged.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BrokerResponse {
     /// Process exit status to propagate to the agent.
@@ -76,6 +106,10 @@ pub struct BrokerResponse {
     /// Optional human-readable message printed to the agent's stderr.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// For a domain (egress) response: whether egress was granted. `None` for a
+    /// sudo response (the shim reads `status`/`error` there).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted: Option<bool>,
 }
 
 impl BrokerResponse {
@@ -85,6 +119,7 @@ impl BrokerResponse {
         Self {
             status: 126,
             error: Some(message.into()),
+            granted: None,
         }
     }
 
@@ -93,6 +128,27 @@ impl BrokerResponse {
         Self {
             status: 1,
             error: Some(message.into()),
+            granted: None,
+        }
+    }
+
+    /// A domain-egress GRANT response: exit 0, `granted = true`, with a
+    /// human-readable note on the message channel.
+    pub fn domain_granted(message: impl Into<String>) -> Self {
+        Self {
+            status: 0,
+            error: Some(message.into()),
+            granted: Some(true),
+        }
+    }
+
+    /// A domain-egress DENY response (fail-closed default for any error): exit 1,
+    /// `granted = false`, with a human-readable reason.
+    pub fn domain_denied(message: impl Into<String>) -> Self {
+        Self {
+            status: 1,
+            error: Some(message.into()),
+            granted: Some(false),
         }
     }
 }
@@ -101,11 +157,14 @@ impl BrokerResponse {
 // therefore unix-only. The wire types (`BrokerRequest`, `BrokerResponse`,
 // `FD_COUNT`) above stay cross-platform because `win_transport` reuses them.
 
-/// Send a one-line JSON request and attach `fds` via `SCM_RIGHTS`.
+/// Send a one-line JSON [`RequestKind`] and attach `fds` via `SCM_RIGHTS`.
+///
+/// A sudo request passes exactly stdin/stdout/stderr; a domain request passes
+/// `&[]` (no control message is sent when `fds` is empty).
 #[cfg(unix)]
 pub fn send_request_with_fds(
     stream: &UnixStream,
-    req: &BrokerRequest,
+    req: &RequestKind,
     fds: &[RawFd],
 ) -> std::io::Result<()> {
     use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
@@ -113,10 +172,17 @@ pub fn send_request_with_fds(
     let mut line = serde_json::to_vec(req)?;
     line.push(b'\n');
     let iov = [IoSlice::new(&line)];
-    let cmsg = ControlMessage::ScmRights(fds);
-    retry_transient_sendmsg(|| {
-        sendmsg::<()>(stream.as_raw_fd(), &iov, &[cmsg], MsgFlags::empty(), None)
-    })
+    if fds.is_empty() {
+        // Domain requests carry no FDs — send without an SCM_RIGHTS cmsg.
+        retry_transient_sendmsg(|| {
+            sendmsg::<()>(stream.as_raw_fd(), &iov, &[], MsgFlags::empty(), None)
+        })
+    } else {
+        let cmsg = ControlMessage::ScmRights(fds);
+        retry_transient_sendmsg(|| {
+            sendmsg::<()>(stream.as_raw_fd(), &iov, &[cmsg], MsgFlags::empty(), None)
+        })
+    }
 }
 
 #[cfg(unix)]
@@ -146,7 +212,7 @@ fn retry_transient_sendmsg(
 /// close them). FDs are returned as raw integers so the caller can dup/use them
 /// for the child's stdio and close them deterministically.
 #[cfg(unix)]
-pub fn recv_request_with_fds(stream: &UnixStream) -> std::io::Result<(BrokerRequest, Vec<RawFd>)> {
+pub fn recv_request_with_fds(stream: &UnixStream) -> std::io::Result<(RequestKind, Vec<RawFd>)> {
     use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
 
     let mut collected: Vec<u8> = Vec::new();
@@ -193,7 +259,7 @@ pub fn recv_request_with_fds(stream: &UnixStream) -> std::io::Result<(BrokerRequ
         close_fds(&fds);
         return Err(std::io::Error::other("empty request"));
     }
-    match serde_json::from_slice::<BrokerRequest>(line) {
+    match serde_json::from_slice::<RequestKind>(line) {
         Ok(req) => Ok((req, fds)),
         Err(e) => {
             close_fds(&fds);

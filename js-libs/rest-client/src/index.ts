@@ -292,6 +292,15 @@ export type {
   DomainApprovalListResponse,
   ResolveDomainApprovalRequest,
   ResolveDomainApprovalResponse,
+  // Interactive login request types
+  LoginStatus,
+  LoginSurfaceKind,
+  LoginSurface,
+  LoginRequestLinks,
+  LoginRequest,
+  LoginRequestListResponse,
+  TransitionLoginRequest,
+  TransitionLoginResponse,
   // Feature catalog types
   FeatureEntry,
   FeatureStatusCounts,
@@ -518,6 +527,23 @@ export type {
   VoiceScreenContextModePreference,
   UserPreferences,
   UserVoicePreferences,
+  // Session Sharing types (Session-Sharing M6/M7)
+  ShareMode,
+  ShareScope,
+  ApprovalPolicy,
+  ShareGrant,
+  VisibilityPreview,
+  MintShareRequest,
+  MintShareResponse,
+  ShareListResponse,
+  ParticipantTrust,
+  ParticipantKind,
+  ParticipantState,
+  ParticipantOrigin,
+  Participant,
+  RosterEntry,
+  SessionParticipantsResponse,
+  DowngradeParticipantRequest,
 } from './types.js';
 
 // Re-export type guards for session events

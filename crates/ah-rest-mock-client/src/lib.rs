@@ -1048,6 +1048,7 @@ impl ah_core::RestApiClient for MockRestClient {
                 },
                 workspace: ah_rest_api_contract::WorkspaceInfo {
                     snapshot_provider: "none".to_string(),
+                    snapshot_preference: Vec::new(),
                     mount_path: "/tmp".to_string(),
                     host: None,
                     devcontainer_details: None,

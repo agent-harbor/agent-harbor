@@ -968,6 +968,7 @@ fn format_activity_row(
         }
         AgentActivityRow::ToolUse {
             tool_name,
+            command,
             tool_execution_id: _,
             last_line,
             completed,
@@ -977,6 +978,11 @@ fn format_activity_row(
             end_time,
         } => {
             let command_name = tool_name.split_whitespace().next().unwrap_or(tool_name);
+            // The `$ …` line shows the actual command the tool ran when we have
+            // it (e.g. a shell command from the tool_use args); otherwise it
+            // falls back to the tool name. The title box keeps the tool-name
+            // label ("RAN Bash") so the card type stays identifiable.
+            let display_command = command.as_deref().unwrap_or(tool_name);
             let title_label = if *completed {
                 format!("RAN {}", command_name)
             } else {
@@ -1026,7 +1032,7 @@ fn format_activity_row(
                 });
 
                 let formatted_line = format_command_line(
-                    tool_name, // Don't include "$ " prefix - it's added separately below
+                    display_command, // Don't include "$ " prefix - it's added separately below
                     theme,
                     Some(*status),
                     total_size.as_deref(),
@@ -1040,7 +1046,7 @@ fn format_activity_row(
                 content_lines.push(ContentLine::with_spans(spans));
             } else {
                 // Fallback to plain text for incomplete commands without pipeline metadata
-                content_lines.push(ContentLine::plain(format!("$ {}", tool_name)));
+                content_lines.push(ContentLine::plain(format!("$ {}", display_command)));
             }
 
             if let Some(line) = last_line {
@@ -1827,10 +1833,12 @@ pub fn render_agent_session(
         render_search_footer(frame, footer_area, vm, theme);
     } else {
         // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a
-        // clickable "⇄ Native (F4)" segment docked at the far-right edge of the
-        // footer. Reserve its width so the target/context status never overlaps
-        // it, then draw + register the hit zone below.
-        let switch_label = crate::switchable::SWITCH_LABEL_TO_NATIVE;
+        // clickable "<key> Switch to <Agent> TUI" segment docked at the far-right
+        // edge of the footer. The label (with its dynamically-resolved key hint
+        // and the recorded agent's display name) is computed by the switchable
+        // session loop. Reserve its width so the target/context status never
+        // overlaps it, then draw + register the hit zone below.
+        let switch_label = vm.switch_affordance_label();
         let switch_width = switch_label.chars().count() as u16;
         let switch_rect = if vm.show_switch_affordance()
             && footer_area.width > switch_width + CONTENT_MARGIN_X + 1
@@ -2202,6 +2210,7 @@ mod tests {
         let now = std::time::Instant::now();
         let row = AgentActivityRow::ToolUse {
             tool_name: "cat file.txt | grep error".to_string(),
+            command: None,
             tool_execution_id: "test-123".to_string(),
             last_line: Some("no matches found".to_string()),
             completed: true,
@@ -2264,6 +2273,7 @@ mod tests {
         let now = std::time::Instant::now();
         let row = AgentActivityRow::ToolUse {
             tool_name: "ls | wc | sort".to_string(),
+            command: None,
             tool_execution_id: "test-456".to_string(),
             last_line: None,
             completed: true,
@@ -2337,6 +2347,7 @@ mod tests {
         let now = std::time::Instant::now();
         let row = AgentActivityRow::ToolUse {
             tool_name: "cat file | grep pattern".to_string(),
+            command: None,
             tool_execution_id: "test-789".to_string(),
             last_line: None,
             completed: true,
@@ -2415,6 +2426,7 @@ mod tests {
         let now = std::time::Instant::now();
         let row = AgentActivityRow::ToolUse {
             tool_name: "find . -name '*.rs' | xargs grep TODO | head -10".to_string(),
+            command: None,
             tool_execution_id: "test-skipped".to_string(),
             last_line: None,
             completed: true,
@@ -2564,6 +2576,7 @@ mod tests {
         // Running command (not completed)
         let running_row = AgentActivityRow::ToolUse {
             tool_name: "npm run build".to_string(),
+            command: None,
             tool_execution_id: "test-running".to_string(),
             last_line: Some("Building...".to_string()),
             completed: false,
@@ -2611,6 +2624,7 @@ mod tests {
         let now = std::time::Instant::now();
         let completed_row = AgentActivityRow::ToolUse {
             tool_name: "npm run build".to_string(),
+            command: None,
             tool_execution_id: "test-completed".to_string(),
             last_line: Some("Build successful".to_string()),
             completed: true,
@@ -2647,6 +2661,94 @@ mod tests {
         assert_eq!(
             completed_card.control_box.segments[0].content, "❐",
             "First segment should be copy button for completed command"
+        );
+    }
+
+    /// FM2 verification: the RAN card renders the actual command line the tool
+    /// ran (from the `tool_use` event args), not just the tool name.
+    ///
+    /// Regression guard for the M7 dual-UI parity finding where the Agent
+    /// Activity RAN card showed `$ Bash` (the tool NAME) instead of the real
+    /// command (`$ echo "hello from terminal" > terminal-output.txt`). The
+    /// command flows in the `SessionEvent::ToolUse` args and is lifted into
+    /// `AgentActivityRow::ToolUse.command`; this test asserts it reaches the
+    /// rendered card content.
+    #[test]
+    fn test_activity_ran_card_renders_command_line() {
+        let theme = Theme::default();
+        let now = std::time::Instant::now();
+
+        let command = "echo \"hello from terminal\" > terminal-output.txt";
+        let row = AgentActivityRow::ToolUse {
+            tool_name: "Bash".to_string(),
+            command: Some(command.to_string()),
+            tool_execution_id: "exec-echo-1".to_string(),
+            last_line: None,
+            completed: true,
+            status: ToolStatus::Completed,
+            pipeline: None,
+            start_time: now,
+            end_time: Some(now),
+        };
+
+        let card = format_activity_row(&row, &theme, false, None);
+
+        // Collect the full rendered text of the command (`$ …`) line, joining
+        // both plain text and per-token spans.
+        let command_line = &card.content_area.lines[0];
+        let rendered: String = if command_line.has_spans() {
+            command_line.spans.iter().map(|(t, _)| t.as_str()).collect()
+        } else {
+            command_line.text.clone()
+        };
+
+        // The card must render the actual command, not the bare tool name.
+        assert!(
+            rendered.contains("echo") && rendered.contains("terminal-output.txt"),
+            "RAN card must render the real command line, got: {rendered:?}"
+        );
+        assert_ne!(
+            rendered.trim(),
+            "$ Bash",
+            "RAN card must not render just the tool name (`$ Bash`)"
+        );
+        assert!(
+            !rendered.contains("Bash"),
+            "RAN card command line must show the command, not the tool name 'Bash', got: {rendered:?}"
+        );
+
+        // The title box keeps the tool-name label so the card type stays
+        // identifiable ("RAN Bash").
+        let title = card.title_box.as_ref().expect("RAN card has a title box");
+        assert!(
+            title.label.contains("RAN"),
+            "completed tool card title should say RAN, got: {}",
+            title.label
+        );
+
+        // Sanity: when no command is carried, the card falls back to the tool
+        // name (preserving behavior for tools without a command string).
+        let fallback_row = AgentActivityRow::ToolUse {
+            tool_name: "Bash".to_string(),
+            command: None,
+            tool_execution_id: "exec-echo-2".to_string(),
+            last_line: None,
+            completed: true,
+            status: ToolStatus::Completed,
+            pipeline: None,
+            start_time: now,
+            end_time: Some(now),
+        };
+        let fallback_card = format_activity_row(&fallback_row, &theme, false, None);
+        let fb_line = &fallback_card.content_area.lines[0];
+        let fb_rendered: String = if fb_line.has_spans() {
+            fb_line.spans.iter().map(|(t, _)| t.as_str()).collect()
+        } else {
+            fb_line.text.clone()
+        };
+        assert!(
+            fb_rendered.contains("Bash"),
+            "without a command, the RAN card falls back to the tool name, got: {fb_rendered:?}"
         );
     }
 

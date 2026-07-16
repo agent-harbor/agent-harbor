@@ -31,8 +31,10 @@ use std::sync::{Arc, Mutex};
 
 use ah_domain_types::SessionLiveness;
 use ah_rest_api_contract::{
+    ContextInjectionTag, MULTI_PARTICIPANT_PREAMBLE, Participant, ParticipantTransition,
     SessionAgentQuestionKind, SessionAgentQuestionOption, SessionDeliverer, SessionEndOutcome,
-    SessionEvent, SessionStatus,
+    SessionEvent, SessionStatus, attribution_framing_marker, render_attributed_message,
+    render_join_announcement, render_leave_announcement,
 };
 use async_trait::async_trait;
 use tokio::sync::Mutex as AsyncMutex;
@@ -190,6 +192,19 @@ pub struct Session {
     /// push path when this flag is set. Cleared by every resume/deliver that
     /// resolves it.
     awaiting_input: bool,
+    /// In-memory set of participant ids that have already joined the roster in
+    /// this process, so [`Session::deliver_as`] emits a `Joined` transition on a
+    /// participant's first delivery and `Active` thereafter. The *durable*
+    /// roster is reconstructed from the recorded event stream
+    /// ([`ah_rest_api_contract::SessionRoster::from_events`]); this set only
+    /// avoids emitting a duplicate join within a single live process.
+    roster_seen: std::collections::HashSet<String>,
+    /// `true` once the multi-participant preamble has been injected in this
+    /// process. Injected lazily by [`Session::deliver_as`] the first time a
+    /// *second* distinct participant is about to appear, so a solo owner session
+    /// with no sharing / bound channel never pays for it (Multi-Participant M1,
+    /// static-framing-first per `specs/Public/Prompt-Engineering.md`).
+    preamble_injected: bool,
 }
 
 impl Session {
@@ -205,6 +220,8 @@ impl Session {
             inbox: None,
             resumer: None,
             awaiting_input: false,
+            roster_seen: std::collections::HashSet::new(),
+            preamble_injected: false,
         }
     }
 
@@ -218,6 +235,8 @@ impl Session {
             inbox: None,
             resumer: None,
             awaiting_input: false,
+            roster_seen: std::collections::HashSet::new(),
+            preamble_injected: false,
         }
     }
 
@@ -430,6 +449,52 @@ impl Session {
         ));
     }
 
+    /// Transition: the session parks because it needs an **interactive provider
+    /// login** to continue (Interactive-Login-Requests M1).
+    ///
+    /// This is the production park/release seam for a durable `LoginRequest`. It
+    /// reuses the exact same awaiting-input machinery as [`Session::await_input`]
+    /// and [`Session::await_question`] — drop the live handle, set
+    /// `awaiting_input`, persist a `Dormant`-mapped status (`Paused`) — but emits
+    /// **both** [`SessionEvent::SessionAwaitingInput`] (the generic park signal
+    /// consumers already key off) **and** the first-class
+    /// [`SessionEvent::LoginRequired`] (carrying the target `provider` and an
+    /// opaque `surface` handle), both correlated by the same `request_id` (the
+    /// `LoginRequest` id).
+    ///
+    /// Release is the **existing** [`Session::deliver`] path: delivering a
+    /// synthetic "authenticated" message clears `awaiting_input` and emits
+    /// `SessionResumed{deliverer}` (in production, `deliverer = system`). This
+    /// method adds **no** parallel release primitive — a login park is released
+    /// only by `deliver`, exactly like a blocking question.
+    ///
+    /// See `specs/Public/Interactive-Login-Requests.md` §"The requester parks and
+    /// resumes".
+    pub fn await_login(
+        &mut self,
+        request_id: impl Into<String>,
+        provider: impl Into<String>,
+        surface: impl Into<String>,
+    ) {
+        let request_id = request_id.into();
+        self.mark_dormant();
+        self.awaiting_input = true;
+        self.persist_status(SessionStatus::Paused);
+        // Emit the generic park signal first (so consumers that only key off
+        // SessionAwaitingInput still see the park), then the first-class
+        // login-required event carrying the provider/surface.
+        self.emit(SessionEvent::session_awaiting_input(
+            request_id.clone(),
+            now_millis(),
+        ));
+        self.emit(SessionEvent::login_required(
+            request_id,
+            provider,
+            surface,
+            now_millis(),
+        ));
+    }
+
     /// Transition: a queued/delivered message **resumes the session from
     /// `Dormant`**. Marks the session `Resuming` and emits
     /// [`SessionEvent::SessionResumed`] carrying the `deliverer` (human /
@@ -444,6 +509,72 @@ impl Session {
         self.awaiting_input = false;
         self.persist_status(SessionStatus::Resuming);
         self.emit(SessionEvent::session_resumed(deliverer, now_millis()));
+    }
+
+    /// Participant-aware variant of [`Session::resume`]: emits a
+    /// `SessionResumed` event that records the delivering [`Participant`]'s
+    /// `participant_id` (the coarse `deliverer` remains the `kind` projection).
+    /// See `specs/Public/Multi-Participant-Sessions.md` (M0).
+    fn resume_from(&mut self, participant: &Participant) {
+        self.mark_resuming();
+        self.awaiting_input = false;
+        self.persist_status(SessionStatus::Resuming);
+        self.emit(SessionEvent::session_resumed_from(
+            participant,
+            now_millis(),
+        ));
+    }
+
+    /// Emit the roster transition for a participant that is delivering a
+    /// message: `Joined` on its first appearance in this process, `Active`
+    /// thereafter. Idempotent within a process; the durable roster is folded
+    /// from these recorded events.
+    fn touch_roster(&mut self, participant: &Participant) {
+        let transition = if self.roster_seen.insert(participant.participant_id.clone()) {
+            ParticipantTransition::Joined
+        } else {
+            ParticipantTransition::Active
+        };
+        self.emit(SessionEvent::participant(
+            participant,
+            transition,
+            now_millis(),
+        ));
+    }
+
+    /// Record that a participant has gone **idle** (crossed the inactivity
+    /// window) — a roster transition, emitted into the recorded stream so the
+    /// durable roster reflects it. See Multi-Participant-Sessions.md §"Roster
+    /// lifecycle".
+    pub fn mark_participant_idle(&mut self, participant: &Participant) {
+        self.emit(SessionEvent::participant(
+            participant,
+            ParticipantTransition::Idle,
+            now_millis(),
+        ));
+    }
+
+    /// Record that a participant has **left** the roster (drive grant revoked /
+    /// expired, or the co-driver closed the session). Emits a `Left` roster
+    /// transition and forgets the in-memory join marker so a later return
+    /// re-announces a join.
+    pub fn mark_participant_left(&mut self, participant: &Participant) {
+        self.roster_seen.remove(&participant.participant_id);
+        let now = now_millis();
+        self.emit(SessionEvent::participant(
+            participant,
+            ParticipantTransition::Left,
+            now,
+        ));
+        // System-authored departure note, recorded into the session timeline so
+        // the agent's context reflects the participant leaving
+        // (Multi-Participant-Sessions M1 §"Join and leave announcements").
+        self.emit(SessionEvent::context_injection(
+            ContextInjectionTag::ParticipantLeft,
+            Some(&participant.participant_id),
+            render_leave_announcement(participant),
+            now,
+        ));
     }
 
     /// Transition: the session **terminates** (completed / failed / cancelled).
@@ -499,6 +630,100 @@ impl Session {
         message: &str,
         deliverer: SessionDeliverer,
     ) -> RunningAgentResult<SessionDeliveryOutcome> {
+        // Back-compatible path: no explicit participant. Routes exactly as
+        // before, emitting the legacy `SessionResumed{deliverer}` (no
+        // participant_id, no roster transition).
+        self.route_delivery(message, deliverer, None).await
+    }
+
+    /// **Attributed unified delivery** (`Multi-Participant-Sessions.md` §"The
+    /// Participant Model", M0): the same push/resume routing as
+    /// [`Session::deliver`], but the message carries a [`Participant`] sender.
+    ///
+    /// The sender rides along the *existing* delivery path — no new delivery
+    /// mechanism. In addition to routing, this:
+    ///
+    /// - emits a roster transition for the sender (`Joined` on first delivery,
+    ///   `Active` thereafter), so the durable roster reconstructs from the
+    ///   recorded stream; and
+    /// - records the sender's `participant_id` on any `SessionResumed` event it
+    ///   emits (the coarse `deliverer` tag stays the `kind` projection).
+    ///
+    /// Omitting the participant (calling [`Session::deliver`]) preserves today's
+    /// behavior exactly.
+    pub async fn deliver_as(
+        &mut self,
+        message: &str,
+        from: Participant,
+    ) -> RunningAgentResult<SessionDeliveryOutcome> {
+        let now = now_millis();
+        let is_first_appearance = !self.roster_seen.contains(&from.participant_id);
+
+        // Static framing first (cache-stable, per Prompt-Engineering.md §7): the
+        // multi-participant preamble is injected once, as a mid-session system
+        // note, the first time a *second* distinct participant is about to appear.
+        // A solo owner session (roster empty until this first sender) never pays
+        // for it.
+        let mut prefix = String::new();
+        if !self.preamble_injected && is_first_appearance && !self.roster_seen.is_empty() {
+            self.preamble_injected = true;
+            prefix.push_str(MULTI_PARTICIPANT_PREAMBLE);
+            prefix.push_str("\n\n");
+            self.emit(SessionEvent::context_injection(
+                ContextInjectionTag::Preamble,
+                None,
+                MULTI_PARTICIPANT_PREAMBLE,
+                now,
+            ));
+        }
+
+        // System-authored join announcement, delivered before the joiner's first
+        // message so the agent's context reflects the change. Emitted for a
+        // participant's first appearance once the session is multi-participant
+        // aware (i.e. the preamble has been injected); the lone session opener
+        // gets no self-announcement.
+        if is_first_appearance && self.preamble_injected {
+            let announcement = render_join_announcement(&from);
+            prefix.push_str(&announcement);
+            prefix.push_str("\n\n");
+            self.emit(SessionEvent::context_injection(
+                ContextInjectionTag::ParticipantJoined,
+                Some(&from.participant_id),
+                announcement,
+                now,
+            ));
+        }
+
+        // Announce the sender on the roster before routing so the agent's
+        // recorded context reflects who is delivering.
+        self.touch_roster(&from);
+
+        // Per-message attribution framing (host-generated, sender-immutable): a
+        // `[from: …]` header for trusted senders, or the untrusted
+        // `<participant_message>` envelope. Record the framing marker for audit,
+        // then deliver the framed body so the agent actually receives it.
+        self.emit(SessionEvent::context_injection(
+            ContextInjectionTag::Attribution,
+            Some(&from.participant_id),
+            attribution_framing_marker(&from),
+            now,
+        ));
+        let framed = format!("{prefix}{}", render_attributed_message(&from, message));
+
+        let deliverer = from.deliverer();
+        self.route_delivery(&framed, deliverer, Some(&from)).await
+    }
+
+    /// Shared routing for [`Session::deliver`] and [`Session::deliver_as`].
+    ///
+    /// When `participant` is `Some`, `SessionResumed` records the full
+    /// `participant_id`; when `None`, the legacy coarse-tag event is emitted.
+    async fn route_delivery(
+        &mut self,
+        message: &str,
+        deliverer: SessionDeliverer,
+        participant: Option<&Participant>,
+    ) -> RunningAgentResult<SessionDeliveryOutcome> {
         // Persist first so the message is never lost, even on the live path
         // (if the process dies before consuming it) — per the spec.
         self.persist_to_inbox(message);
@@ -509,13 +734,16 @@ impl Session {
                 // turn-end steer target) or that parked-then-was-kept-live is
                 // *awaiting user action to continue*. Delivering into it is a
                 // continuation the Prevented-Halts metric counts, so emit
-                // `SessionResumed{deliverer}` even though the process never went
-                // Dormant — this is the M4 crux: a Manager steer of a
-                // live-awaiting session must still be counted. A routine message
-                // to a live session that was NOT awaiting (mid-turn) emits
-                // nothing, so it is correctly not counted.
+                // `SessionResumed` even though the process never went Dormant —
+                // this is the M4 crux: a Manager steer of a live-awaiting
+                // session must still be counted. A routine message to a live
+                // session that was NOT awaiting (mid-turn) emits nothing, so it
+                // is correctly not counted.
                 if self.awaiting_input {
-                    self.emit(SessionEvent::session_resumed(deliverer, now_millis()));
+                    match participant {
+                        Some(p) => self.emit(SessionEvent::session_resumed_from(p, now_millis())),
+                        None => self.emit(SessionEvent::session_resumed(deliverer, now_millis())),
+                    }
                     self.awaiting_input = false;
                 }
                 let agent = self.agent.as_ref().expect("Live implies a backing handle");
@@ -533,8 +761,11 @@ impl Session {
                         "deliver to Dormant session without a resumer (message durably queued)",
                     )
                 })?;
-                // Transition Dormant -> Resuming and emit SessionResumed(deliverer).
-                self.resume(deliverer);
+                // Transition Dormant -> Resuming and emit SessionResumed.
+                match participant {
+                    Some(p) => self.resume_from(p),
+                    None => self.resume(deliverer),
+                }
                 // Materialize a fresh live handle that drains the queued inbox
                 // messages on startup, then adopt it (Resuming -> Live).
                 let agent = resumer.resume(self.session_id()).await?;

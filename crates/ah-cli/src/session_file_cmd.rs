@@ -820,6 +820,9 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::AntiHaltingResumeConfirmed(_)
         | SessionEvent::SessionLeadershipMigrated(_)
         | SessionEvent::AgentQuestion(_)
+        | SessionEvent::Participant(_)
+        | SessionEvent::ContextInjection(_)
+        | SessionEvent::LoginRequired(_)
         | SessionEvent::LinkSpans(_) => None,
     }
 }

@@ -183,3 +183,7 @@ parametric `Channel-Message.md`** covers group chat, issue-tracker/PR threads, a
   acts through.
 - [`External-Conversation-Routing.md`](External-Conversation-Routing.md) — channel-message
   routing.
+- [`Multi-Participant-Sessions.md`](Multi-Participant-Sessions.md) — a Manager
+  continuation is delivered as a `Manager` participant (`[from: Manager]`), and the
+  resolved `{{SENDER_IDENTITY}}` of an upstream channel message may be relayed through
+  as a nested attribution.

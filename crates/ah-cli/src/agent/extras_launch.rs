@@ -546,9 +546,13 @@ pub fn declared_egress_hosts(resolved: &[ResolvedExtra]) -> Vec<String> {
     hosts
 }
 
-/// Extract the bare host (no scheme, port, or path) from an MCP server `url`.
+/// Extract the bare host (no scheme, port, or path) from a `url`.
 /// Returns `None` for a URL without an authority component.
-fn egress_host_from_url(url: &str) -> Option<String> {
+///
+/// Shared with the EG3 base-egress-allowlist assembly in `agent::start`, which
+/// admits the agent's own LLM endpoint host the same way an Extra-declared MCP
+/// host is admitted.
+pub(crate) fn egress_host_from_url(url: &str) -> Option<String> {
     // Strip scheme.
     let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
     // Authority ends at the first '/', '?', or '#'.

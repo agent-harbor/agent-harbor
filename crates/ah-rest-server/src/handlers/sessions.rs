@@ -35,8 +35,9 @@ use ah_fs_snapshots_traits::{
     SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
 };
 use ah_local_db::{
-    FsSnapshotRecord, FsSnapshotStore, RecordingsIndexStore, TaskId, TaskLaunchParamsRecord,
-    TaskLaunchParamsStore, TaskStore, TenantContext,
+    AuditEventStore, AuditEventType, CreateAuditEventParams, FsOperation, FsSnapshotRecord,
+    FsSnapshotStore, RecordingsIndexStore, TaskId, TaskLaunchParamsRecord, TaskLaunchParamsStore,
+    TaskStore, TenantContext,
 };
 use ah_rest_api_contract::*;
 use axum::{
@@ -446,6 +447,9 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
         SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
         SessionEvent::AgentQuestion(_) => "agent_question",
+        SessionEvent::Participant(_) => "participant",
+        SessionEvent::ContextInjection(_) => "context_injection",
+        SessionEvent::LoginRequired(_) => "login_required",
         SessionEvent::LinkSpans(_) => "link_spans",
     }
 }
@@ -566,6 +570,21 @@ fn event_label(event: &SessionEvent) -> String {
                 "Agent question: {}",
                 prompt.trim().chars().take(80).collect::<String>()
             )
+        }
+        SessionEvent::Participant(event) => {
+            format!(
+                "Participant {} ({:?}): {:?}",
+                String::from_utf8_lossy(&event.display_name),
+                event.kind,
+                event.transition
+            )
+        }
+        SessionEvent::ContextInjection(event) => {
+            format!("Context injection ({:?})", event.tag)
+        }
+        SessionEvent::LoginRequired(event) => {
+            let provider = String::from_utf8_lossy(&event.provider);
+            format!("Login required: sign in to {}", provider.trim())
         }
         SessionEvent::LinkSpans(event) => {
             format!("Link spans: {} span(s)", event.spans.len())
@@ -1592,6 +1611,7 @@ fn legacy_internal_session_from_summary(
                 snapshot_provider: summary
                     .workspace_provider
                     .unwrap_or_else(|| "in_place".to_string()),
+                snapshot_preference: Vec::new(),
                 mount_path: summary.workspace_path.unwrap_or_else(|| "/tmp/workspace".to_string()),
                 host: None,
                 devcontainer_details: None,
@@ -1651,6 +1671,37 @@ fn named_header_value(name: &str, value: impl AsRef<str>) -> ServerResult<Header
 
 pub(crate) async fn load_session_events(state: &AppState, session_id: &str) -> Vec<SessionEvent> {
     load_session_events_with_ahr(state, session_id).await.events
+}
+
+/// Record a participant roster transition for an attributed delivery
+/// (Multi-Participant-Sessions M0). Reconstructs the current roster from the
+/// recorded stream to decide whether this is the participant's first appearance
+/// (`Joined`) or a subsequent one (`Active`), then appends the roster event so
+/// `GET /participants` reflects the sender. No-op semantics for a re-appearance
+/// keep the transition accurate across resume.
+pub(crate) async fn record_participant_roster(
+    state: &AppState,
+    session_id: &str,
+    participant: &Participant,
+) -> ServerResult<()> {
+    let events = load_session_events(state, session_id).await;
+    let roster = SessionRoster::from_events(&events);
+    let transition = match roster.get(&participant.participant_id) {
+        Some(entry) if entry.state != ParticipantState::Left => ParticipantTransition::Active,
+        _ => ParticipantTransition::Joined,
+    };
+    state
+        .session_store
+        .add_session_event(
+            session_id,
+            SessionEvent::participant(
+                participant,
+                transition,
+                chrono::Utc::now().timestamp_millis() as u64,
+            ),
+        )
+        .await?;
+    Ok(())
 }
 
 async fn load_session_events_with_ahr(state: &AppState, session_id: &str) -> LoadedSessionEvents {
@@ -2467,6 +2518,7 @@ pub async fn create_session(
             },
             workspace: WorkspaceInfo {
                 snapshot_provider: "in_place".to_string(),
+                snapshot_preference: Vec::new(),
                 mount_path: workspace_path.clone().unwrap_or_else(|| "/tmp/workspace".to_string()),
                 host: None,
                 devcontainer_details: None,
@@ -2928,6 +2980,7 @@ async fn create_session_branch_from_request(
         runtime: parent.session.runtime.clone(),
         workspace: WorkspaceInfo {
             snapshot_provider: parent.session.workspace.snapshot_provider.clone(),
+            snapshot_preference: parent.session.workspace.snapshot_preference.clone(),
             mount_path: workspace_mount.clone(),
             host: parent.session.workspace.host.clone(),
             devcontainer_details: parent.session.workspace.devcontainer_details.clone(),
@@ -5649,6 +5702,17 @@ pub async fn prompt_session(
 
     let mut session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
+    // Multi-Participant-Sessions M0: authorize the additive `from` sender
+    // against the caller's credential. Omitting `from` attributes the delivery
+    // to the caller unchanged (back-compatible); an identity the caller is not
+    // authorized for is rejected before anything is recorded.
+    let participant = match payload.from.as_ref() {
+        Some(from) => Some(
+            crate::handlers::running_agent::authorize_prompt_from_for_caller(&tenant_ctx, from)?,
+        ),
+        None => None,
+    };
+
     // Session-Lifecycle M0: a paused session is *Dormant*, not un-addressable.
     // Liveness is authoritative state (see `specs/Public/Session-Lifecycle.md`).
     // Rather than erroring on a paused session (the previous behavior), record
@@ -5665,6 +5729,9 @@ pub async fn prompt_session(
     ) {
         session.session.status = SessionStatus::Resuming;
         state.session_store.update_session(&session_id, &session).await?;
+        if let Some(participant) = participant.as_ref() {
+            record_participant_roster(&state, &session_id, participant).await?;
+        }
         state
             .session_store
             .add_session_event(
@@ -5724,6 +5791,10 @@ pub async fn prompt_session(
             .await?;
     }
 
+    if let Some(participant) = participant.as_ref() {
+        record_participant_roster(&state, &session_id, participant).await?;
+    }
+
     state
         .session_store
         .add_session_event(
@@ -5756,6 +5827,165 @@ pub async fn prompt_session(
         over_limit_by: None,
         remaining_chars: None,
     }))
+}
+
+/// List the live participant roster for a session
+/// (`GET /api/v1/sessions/{id}/participants`, Multi-Participant-Sessions M0).
+///
+/// The roster is reconstructed purely by folding the recorded
+/// [`SessionEvent::Participant`] transitions over the session's durable event
+/// stream, so it survives resume and OS migration.
+pub async fn get_session_participants(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ServerResult<Json<SessionParticipantsResponse>> {
+    // Authorize access to the session (tenant scoping) before reading.
+    let _session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let events = load_session_events(&state, &session_id).await;
+    let roster = SessionRoster::from_events(&events);
+    Ok(Json(SessionParticipantsResponse {
+        session_id,
+        participants: roster.participants,
+    }))
+}
+
+/// Remove a participant from the live roster
+/// (`DELETE /api/v1/sessions/{id}/participants/{participant_id}`,
+/// Session-Sharing M7 — the Manage panel's per-participant **Remove**).
+///
+/// Appends a `Left` roster transition for the participant so the reconstructed
+/// roster (and `GET /participants`) reflects the removal on the next read. The
+/// participant's identity is carried over from the current roster entry so the
+/// transition names a real participant; removing an unknown participant is a
+/// 404.
+pub async fn remove_session_participant(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path((session_id, participant_id)): Path<(String, String)>,
+) -> ServerResult<StatusCode> {
+    let _session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let events = load_session_events(&state, &session_id).await;
+    let roster = SessionRoster::from_events(&events);
+    let entry = roster
+        .get(&participant_id)
+        .ok_or_else(|| ServerError::NotFound(format!("participant {participant_id}")))?;
+
+    state
+        .session_store
+        .add_session_event(
+            &session_id,
+            SessionEvent::participant(
+                &entry.participant,
+                ParticipantTransition::Left,
+                chrono::Utc::now().timestamp_millis() as u64,
+            ),
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Downgrade a participant's authority
+/// (`PATCH /api/v1/sessions/{id}/participants/{participant_id}`, Session-Sharing
+/// M7 — the Manage panel's per-participant **Downgrade to suggest / view**).
+///
+/// The durable roster projection carries a trust posture, not a share mode, so a
+/// downgrade re-emits the participant with `Untrusted` trust (their text becomes
+/// data-only, matching a downgrade to suggest/view) while keeping them on the
+/// roster (`Active`). Returns the updated roster entry.
+pub async fn downgrade_session_participant(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path((session_id, participant_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Option<Json<DowngradeParticipantRequest>>,
+) -> ServerResult<Json<RosterEntry>> {
+    let _req = body.map(|Json(b)| b).unwrap_or_default();
+    let _session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let events = load_session_events(&state, &session_id).await;
+    let roster = SessionRoster::from_events(&events);
+    let entry = roster
+        .get(&participant_id)
+        .ok_or_else(|| ServerError::NotFound(format!("participant {participant_id}")))?;
+
+    let mut downgraded = entry.participant.clone();
+    downgraded.trust = ParticipantTrust::Untrusted;
+
+    state
+        .session_store
+        .add_session_event(
+            &session_id,
+            SessionEvent::participant(
+                &downgraded,
+                ParticipantTransition::Active,
+                chrono::Utc::now().timestamp_millis() as u64,
+            ),
+        )
+        .await?;
+
+    // Cross-mode audit (Session-Sharing M11, §"Access Control" → Audit):
+    // downgrading a participant's authority is recorded naming the actor (the
+    // owner performing it), the affected grant/participant, time, and origin —
+    // the same audit posture mint/open/view/suggest/drive/approve/revoke carry.
+    let actor = headers.get("x-ah-user-id").and_then(|v| v.to_str().ok());
+    audit_participant_authority_change(
+        &state,
+        &tenant_ctx,
+        "downgrade",
+        &session_id,
+        &participant_id,
+        actor,
+    )
+    .await;
+
+    Ok(Json(RosterEntry {
+        participant: downgraded,
+        state: ParticipantState::Active,
+    }))
+}
+
+/// Record a participant authority-change (downgrade / remove) audit event with
+/// actor, subject participant (the "grant" whose authority changed), time, and
+/// origin — Session-Sharing M11 cross-mode audit parity with the share
+/// mint/open/view/suggest/drive/approve/revoke records.
+async fn audit_participant_authority_change(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    action: &str,
+    session_id: &str,
+    participant_id: &str,
+    actor: Option<&str>,
+) {
+    let origin = ah_rest_api_contract::sharing::resolve_origins(
+        state.config.public_base_url.as_deref(),
+        state.config.sharing.share_base_url.as_deref(),
+        state.server_port.unwrap_or_else(|| state.config.bind_addr.port()),
+    )
+    .ok()
+    .map(|o| o.share_origin().as_str().to_string());
+    let store = AuditEventStore::new(state.db.pool(), tenant_ctx);
+    let params = CreateAuditEventParams {
+        session_id: Some(session_id.to_string()),
+        timestamp: chrono::Utc::now().timestamp(),
+        event_type: AuditEventType::ApiAccess,
+        path: format!("share:{action}:{participant_id}"),
+        operation: FsOperation::Other(action.to_string()),
+        pid: 0,
+        allowed: true,
+        reason: None,
+        details: Some(serde_json::json!({
+            "action": action,
+            "session_id": session_id,
+            "grant_id": participant_id,
+            "participant_id": participant_id,
+            "actor": actor,
+            "origin": origin,
+            "tenant_id": tenant_ctx.tenant_id().as_str(),
+        })),
+    };
+    if let Err(err) = store.create(&params).await {
+        tracing::warn!(error = %err, action, "failed to record participant authority-change audit event");
+    }
 }
 
 /// Get session logs
@@ -7076,7 +7306,7 @@ mod session_logs_tests {
     }
 }
 
-type SessionSseStream = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>;
+pub(crate) type SessionSseStream = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>;
 
 /// Stream session events via SSE
 pub async fn stream_session_events(
@@ -7088,12 +7318,38 @@ pub async fn stream_session_events(
     tracing::info!(session_id = %session_id, "SSE: stream_session_events called");
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
+    let after = query.get("after").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
+    // Session-Sharing M4: a shared/grantee view (`?view=shared`) has its content
+    // scrubbed by the redaction filter; the owner view (no param) is untouched.
+    // Session-Sharing M6 forces this scope server-side for a capability-token
+    // grantee via the `/s/<id>` permalink route (see `handlers::sharing`); here
+    // the scope is still selected explicitly so the owner timeline and any
+    // authenticated caller can exercise the redaction path directly.
+    let redact = viewer_scope_redacts(&query);
+    build_session_event_sse(&state, &session_id, after, redact).await
+}
+
+/// Build the session-events SSE stream (history replay from the durable cursor
+/// then the live tail, or an AHR recording tail after the session ends), with
+/// content redaction applied when `redact` is set.
+///
+/// Extracted from [`stream_session_events`] so the Session-Sharing **M6**
+/// permalink route (`/s/<session_id>`) can reuse the exact same M4 viewer
+/// streaming path after a capability token forces the grantee's redacted scope.
+/// The caller is responsible for authorization (tenant-session membership for
+/// the owner path; capability-token resolution for the permalink path).
+pub(crate) async fn build_session_event_sse(
+    state: &AppState,
+    session_id: &str,
+    after: usize,
+    redact: bool,
+) -> ServerResult<Sse<SessionSseStream>> {
     // IMPORTANT: Subscribe to the live broadcaster BEFORE fetching history.
     // This closes the race where events are broadcast after we fetch history
     // but before we subscribe — which would cause those events to be lost.
     // With subscribe-first, any events broadcast during the history fetch
     // are captured by the subscription.
-    let live_receiver = state.session_store.subscribe_session_events(&session_id).await;
+    let live_receiver = state.session_store.subscribe_session_events(session_id).await;
 
     // Fetch historical events from both SQL and the per-session AHR file.
     // Remote VM/devcontainer sessions keep status rows in SQL while native
@@ -7102,16 +7358,16 @@ pub async fn stream_session_events(
         events: history,
         ahr_event_count,
         ahr_events_path,
-    } = load_session_events_with_ahr(&state, &session_id).await;
+    } = load_session_events_with_ahr(state, session_id).await;
 
-    let after = query.get("after").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
+    let session_id = session_id.to_string();
     let replay_filter = live_receiver.as_ref().map(|_| history_replay_filter(&history));
     let history_is_terminal = history_has_terminal_status(&history);
 
     let history_stream = stream::iter(history.into_iter().enumerate().filter_map(
         move |(idx, event)| {
             let cursor = idx + 1;
-            (cursor > after).then_some(session_event_to_sse_with_id(cursor, event))
+            (cursor > after).then_some(session_event_to_sse_with_id(cursor, event, redact))
         },
     ));
 
@@ -7132,7 +7388,7 @@ pub async fn stream_session_events(
                         None
                     } else {
                         tracing::debug!("SSE: broadcasting live event: {:?}", event);
-                        Some(session_event_to_sse(event))
+                        Some(session_event_to_sse(event, redact))
                     }
                 }
                 Err(_) => None,
@@ -7146,8 +7402,12 @@ pub async fn stream_session_events(
                 session_id = %session_id,
                 "SSE: no live broadcaster, tailing recording-backed AHR events"
             );
-            let tail_stream =
-                legacy_ahr_tail_stream(ahr_events_path, session_id.clone(), ahr_event_count);
+            let tail_stream = legacy_ahr_tail_stream(
+                ahr_events_path,
+                session_id.clone(),
+                ahr_event_count,
+                redact,
+            );
             Box::pin(history_stream.chain(tail_stream))
         } else {
             tracing::info!(
@@ -7474,10 +7734,11 @@ fn legacy_ahr_tail_stream(
     events_path: PathBuf,
     session_id: String,
     next_cursor: usize,
+    redact: bool,
 ) -> SessionSseStream {
     Box::pin(stream::unfold(
         (events_path, session_id, next_cursor, false),
-        |(events_path, session_id, mut next_cursor, terminal_seen)| async move {
+        move |(events_path, session_id, mut next_cursor, terminal_seen)| async move {
             if terminal_seen {
                 return None;
             }
@@ -7491,7 +7752,7 @@ fn legacy_ahr_tail_stream(
                         next_cursor += 1;
                         let terminal_seen = session_event_is_terminal(&event);
                         return Some((
-                            session_event_to_sse_with_id(cursor, event),
+                            session_event_to_sse_with_id(cursor, event, redact),
                             (events_path, session_id, next_cursor, terminal_seen),
                         ));
                     }
@@ -7528,27 +7789,59 @@ fn session_event_is_terminal(event: &SessionEvent) -> bool {
     }
 }
 
-fn session_event_to_sse(event: SessionEvent) -> Result<Event, Infallible> {
-    session_event_to_sse_inner(None, event)
+fn session_event_to_sse(event: SessionEvent, redact: bool) -> Result<Event, Infallible> {
+    session_event_to_sse_inner(None, event, redact)
 }
 
 pub(crate) fn session_event_to_sse_with_id(
     cursor: usize,
     event: SessionEvent,
+    redact: bool,
 ) -> Result<Event, Infallible> {
-    session_event_to_sse_inner(Some(cursor), event)
+    session_event_to_sse_inner(Some(cursor), event, redact)
 }
 
 fn session_event_to_sse_inner(
     cursor: Option<usize>,
     event: SessionEvent,
+    redact: bool,
 ) -> Result<Event, Infallible> {
-    let payload = public_session_event_json(&event).to_string();
+    let payload = public_session_event_json_scoped(&event, redact).to_string();
     let event = Event::default().event("session").data(payload);
     Ok(match cursor {
         Some(cursor) => event.id(cursor.to_string()),
         None => event,
     })
+}
+
+/// Session-Sharing M4: decide whether a session-events request is a shared
+/// (grantee) view whose content must be redaction-filtered. A request opts into
+/// the shared scope with `?view=shared` (or the explicit `?redact=secrets`);
+/// the owner's own timeline sends neither and sees the unredacted stream. The
+/// M6 capability-token resolution will set this scope server-side for a grantee
+/// so it can never be downgraded by the client.
+fn viewer_scope_redacts(query: &HashMap<String, String>) -> bool {
+    let view_shared = query.get("view").is_some_and(|v| v.eq_ignore_ascii_case("shared"));
+    let redact_secrets = query
+        .get("redact")
+        .is_some_and(|v| v.eq_ignore_ascii_case("secrets") || v.eq_ignore_ascii_case("true"));
+    view_shared || redact_secrets
+}
+
+/// Session-Sharing M4: render the public event JSON for a viewer scope. When
+/// `redact` is set (a shared/grantee view), secrets and credential values are
+/// scrubbed from every string leaf via the shared content-redaction filter so
+/// the grantee stream omits them; the owner's view (`redact = false`) is
+/// untouched. See `ah_rest_api_contract::redaction`.
+pub(crate) fn public_session_event_json_scoped(
+    event: &SessionEvent,
+    redact: bool,
+) -> serde_json::Value {
+    let mut value = public_session_event_json(event);
+    if redact {
+        ah_rest_api_contract::redaction::redact_json_in_place(&mut value);
+    }
+    value
 }
 
 pub(crate) fn public_session_event_json(event: &SessionEvent) -> serde_json::Value {
@@ -7622,6 +7915,14 @@ pub struct EventHistoryQuery {
     pub limit: usize,
     /// Only return events before this timestamp (milliseconds since epoch)
     pub before: Option<u64>,
+    /// Session-Sharing M4: viewer scope. `Some("shared")` applies the
+    /// content-redaction filter to a grantee's paginated history; the owner's
+    /// view omits it. Mirrors the `?view=` param on the SSE stream.
+    #[serde(default)]
+    pub view: Option<String>,
+    /// Session-Sharing M4: explicit `redact=secrets` alias for the shared scope.
+    #[serde(default)]
+    pub redact: Option<String>,
 }
 
 fn default_history_limit() -> usize {
@@ -7661,9 +7962,16 @@ pub async fn get_session_events_history(
 
     let oldest_timestamp = page.first().map(|e| e.timestamp()).unwrap_or(0);
 
+    // Session-Sharing M4: a shared/grantee history view is redaction-filtered.
+    let redact = query.view.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("shared"))
+        || query
+            .redact
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("secrets") || v.eq_ignore_ascii_case("true"));
+
     // Serialize events in reverse chronological order (newest first)
     let events_json: Vec<serde_json::Value> =
-        page.iter().rev().map(public_session_event_json).collect();
+        page.iter().rev().map(|e| public_session_event_json_scoped(e, redact)).collect();
 
     Ok(Json(json!({
         "events": events_json,
@@ -8059,6 +8367,7 @@ mod tests {
             },
             workspace: WorkspaceInfo {
                 snapshot_provider: "vm".to_string(),
+                snapshot_preference: Vec::new(),
                 mount_path: "/home/agent/agent-harbor".to_string(),
                 host: Some("ah-agent-test".to_string()),
                 devcontainer_details: None,
@@ -8355,7 +8664,7 @@ mod tests {
         registry.write_event(session_id, &running, 0).expect("seed initial AHR event");
 
         let events_path = crate::ahr_events::events_ahr_path(tmp.path(), session_id);
-        let mut tail = legacy_ahr_tail_stream(events_path, session_id.to_string(), 1);
+        let mut tail = legacy_ahr_tail_stream(events_path, session_id.to_string(), 1, false);
         let appended = SessionEvent::log(
             SessionLogLevel::Info,
             "recording-backed live event".to_string(),

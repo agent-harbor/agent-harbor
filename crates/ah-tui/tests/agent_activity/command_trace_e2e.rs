@@ -1007,6 +1007,7 @@ fn test_pipeline_partial_failure() {
     // Manually push a ToolUse row with pipeline metadata
     let now = std::time::Instant::now();
     vm.push_row(AgentActivityRow::ToolUse {
+        command: None,
         tool_name: "cat file.txt | grep nonexistent".into(),
         tool_execution_id: "exec-pipeline-partial".into(),
         last_line: Some("grep: no matches found".into()),
@@ -1056,6 +1057,7 @@ fn test_pipeline_first_fails_rest_skipped() {
 
     let now = std::time::Instant::now();
     vm.push_row(AgentActivityRow::ToolUse {
+        command: None,
         tool_name: "cat missing.txt | sort | uniq".into(),
         tool_execution_id: "exec-pipeline-first-fail".into(),
         last_line: Some("cat: missing.txt: No such file or directory".into()),
@@ -1098,6 +1100,7 @@ fn test_pipeline_all_succeed() {
 
     let now = std::time::Instant::now();
     vm.push_row(AgentActivityRow::ToolUse {
+        command: None,
         tool_name: "cat server.log | grep ERROR | wc -l".into(),
         tool_execution_id: "exec-pipeline-success".into(),
         last_line: Some("42".into()),

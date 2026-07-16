@@ -64,7 +64,6 @@ use utoipa::OpenApi;
         crate::handlers::health::health_check,
         crate::handlers::health::readiness_check,
         crate::handlers::health::version,
-        crate::handlers::remote_view::get_remote_view_status,
         crate::handlers::extras::list_extras,
         crate::handlers::extras::get_extra,
         crate::handlers::extras::add_extra,

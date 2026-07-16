@@ -27,10 +27,12 @@ use ah_core::task_manager_ipc::{BoxedIpcStream, IpcListener, connect as ipc_conn
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_recorder::{
-    AhrWriter, InMemoryLineIndex, LineIndex, PtyEvent, PtyRecorder, PtyRecorderConfig,
-    RecordingSession, TerminalState, WriterConfig, apply_recorded_child_logging_defaults,
+    AhrWriter, FusionConfig, InMemoryLineIndex, LineIndex, PtyEvent, PtyRecorder,
+    PtyRecorderConfig, RecordingSession, TerminalState, WriterConfig,
+    apply_recorded_child_logging_defaults,
     format::{
-        EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_SESSION_INFO, EVENT_TAG_TOOL_EXECUTION, RecAgentEvent,
+        EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_SESSION_INFO, EVENT_TAG_TOOL_EXECUTION,
+        EVENT_TAG_USER_MESSAGE, RecAgentEvent,
     },
 };
 use ah_rest_api_contract::types::{SessionEvent, SessionToolStatus};
@@ -295,6 +297,7 @@ fn monitoring_capabilities_value(
     no_monitoring: bool,
     has_notification_socket: bool,
     secret_shielding: SecretShieldingPosture,
+    session_watcher_active: bool,
 ) -> serde_json::Value {
     if no_monitoring {
         serde_json::json!({
@@ -311,6 +314,13 @@ fn monitoring_capabilities_value(
             "secret_shielding": SecretShieldingPosture::Off.as_str(),
         })
     } else {
+        // FM1: event fusion is "full" when the recorder is feeding a real event
+        // source into its EventFusionBuffer — either the LLM proxy notification
+        // socket OR the per-agent native session-file watcher (which now runs
+        // inside `ah agent record` and routes parsed SessionEvents through the
+        // fusion buffer). Without either source there is nothing to fuse, so the
+        // profile stays "degraded".
+        let event_fusion_full = has_notification_socket || session_watcher_active;
         serde_json::json!({
             "enabled": true,
             "transport": if has_notification_socket { "transparent-mitm-or-proxy" } else { "command-trace/session-hooks" },
@@ -318,7 +328,7 @@ fn monitoring_capabilities_value(
             "token_usage_source": if has_notification_socket { "provider-response" } else { "session-file-if-available" },
             "tool_boundary_source": if has_notification_socket { "llm-proxy+session-file" } else { "session-file-or-command-trace" },
             "snapshot_indicators": true,
-            "event_fusion": if has_notification_socket { "full" } else { "degraded" },
+            "event_fusion": if event_fusion_full { "full" } else { "degraded" },
             "notification_socket": has_notification_socket,
             "secret_shielding": secret_shielding.as_str(),
         })
@@ -331,12 +341,14 @@ fn write_monitoring_capabilities_event(
     no_monitoring: bool,
     has_notification_socket: bool,
     secret_shielding: SecretShieldingPosture,
+    session_watcher_active: bool,
 ) -> Result<()> {
     let payload = serde_json::json!({
         "monitoring": monitoring_capabilities_value(
             no_monitoring,
             has_notification_socket,
             secret_shielding,
+            session_watcher_active,
         ),
     });
     let event =
@@ -448,6 +460,155 @@ fn write_session_metadata_event(session: &RecordingSession, args: &RecordArgs) -
         write_session_event_record(session, &event, 0, EVENT_TAG_SESSION_INFO)?;
     }
     Ok(())
+}
+
+// ── FM1: Recorder → EventFusionBuffer session-event wiring ─────────────────────
+//
+// `ah agent record` owns the recorded agent's PTY child, so it is the correct
+// place to run the agent's native session-file watcher and feed the parsed
+// SessionEvents into the recorder's EventFusionBuffer (per
+// specs/Public/AHR-Event-Fusion.md, source #4). Without this the AHR carried
+// only PTY RecData + shim RecSnapshots + tag-5 SESSION_INFO metadata and never
+// any tool/thought/message RecAgentEvents.
+
+/// Map the recorder's `--agent-software` value onto the [`AgentType`] used by the
+/// native session-file watchers. Returns `None` for agents without a watcher.
+fn agent_software_to_watcher_agent_type(
+    software: AgentSoftware,
+) -> Option<ah_core::observed_events::AgentType> {
+    use ah_core::observed_events::AgentType;
+    Some(match software {
+        AgentSoftware::Claude => AgentType::ClaudeCode,
+        AgentSoftware::Codex => AgentType::Codex,
+        AgentSoftware::Goose => AgentType::Goose,
+        AgentSoftware::Opencode => AgentType::OpenCode,
+        AgentSoftware::Grok => AgentType::Grok,
+        _ => return None,
+    })
+}
+
+/// Parse the recorder's `--env KEY=VALUE` overrides into pairs so the native
+/// session-file watch root can be resolved from the child agent's environment.
+fn parse_env_pairs(env_vars: &[String]) -> Vec<(String, String)> {
+    env_vars
+        .iter()
+        .filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+        .collect()
+}
+
+/// Lower one watcher-parsed [`SessionFileEvent`] into the durable contract
+/// [`SessionEvent`] the recorder persists as a `RecAgentEvent` payload, plus the
+/// fusion routing metadata (`event_kind_tag`, correlation `tool_use_id`, and
+/// whether the event `expects_snapshot`). The content is entirely the watcher's
+/// parse of the real agent session file — a semantic lowering, not fabrication.
+///
+/// This mirrors the REST executor's `session_file_event_to_api_event` but adds
+/// the fusion metadata the [`EventFusionBuffer`] needs for correlation.
+fn fusion_feed_from_session_file_event(
+    ev: &ah_agents::SessionFileEvent,
+    tool_names: &mut HashMap<String, String>,
+) -> Option<(SessionEvent, u8, Option<String>, bool)> {
+    use ah_agents::SessionEntryType;
+    let ts = ev.detected_at.timestamp_millis() as u64;
+    match &ev.entry_type {
+        SessionEntryType::UserMessage { content } => Some((
+            SessionEvent::user_input(
+                content.clone(),
+                "text",
+                None,
+                Some("native-session".into()),
+                ts,
+            ),
+            EVENT_TAG_USER_MESSAGE,
+            None,
+            false,
+        )),
+        SessionEntryType::AgentMessage {
+            content,
+            is_thinking,
+        } => {
+            if content.trim().is_empty() {
+                return None;
+            }
+            let reasoning = is_thinking.then(|| "session-file:thinking".to_string());
+            Some((
+                SessionEvent::thought(content.clone(), reasoning, ts),
+                EVENT_TAG_AGENT_MESSAGE,
+                None,
+                false,
+            ))
+        }
+        SessionEntryType::ToolUse {
+            tool_name,
+            tool_id,
+            args,
+        } => {
+            let id = tool_id.clone().unwrap_or_else(|| ev.event_id.clone());
+            tool_names.insert(id.clone(), tool_name.clone());
+            Some((
+                SessionEvent::tool_use(
+                    tool_name.clone(),
+                    args.to_string(),
+                    id.clone(),
+                    SessionToolStatus::Started,
+                    ts,
+                ),
+                EVENT_TAG_TOOL_EXECUTION,
+                // A ToolUse expects a filesystem snapshot: buffer it in the
+                // fusion layer keyed on tool_use_id so a shim/hook snapshot for
+                // the same id correlates. If no snapshot arrives it is flushed
+                // uncorrelated on timeout / at session end.
+                Some(id),
+                true,
+            ))
+        }
+        SessionEntryType::ToolResult {
+            tool_id,
+            content,
+            is_error,
+        } => {
+            let tool_name = tool_names.get(tool_id).cloned().unwrap_or_else(|| "Bash".to_string());
+            let status = if *is_error {
+                SessionToolStatus::Failed
+            } else {
+                SessionToolStatus::Completed
+            };
+            Some((
+                SessionEvent::tool_result(tool_name, content.clone(), tool_id.clone(), status, ts),
+                EVENT_TAG_TOOL_EXECUTION,
+                Some(tool_id.clone()),
+                false,
+            ))
+        }
+        SessionEntryType::SessionHeader { .. } | SessionEntryType::Unknown { .. } => None,
+    }
+}
+
+/// Feed one watcher-parsed session-file event into the recorder's
+/// [`EventFusionBuffer`] (via [`RecordingSession::feed_session_event`]), so the
+/// AHR gains correlated `RecSnapshot` + `RecAgentEvent` records.
+fn feed_session_file_event_into_fusion(
+    session: &mut RecordingSession,
+    tool_names: &mut HashMap<String, String>,
+    ev: &ah_agents::SessionFileEvent,
+) {
+    let Some((event, tag, tool_use_id, expects_snapshot)) =
+        fusion_feed_from_session_file_event(ev, tool_names)
+    else {
+        return;
+    };
+    let payload = match serde_json::to_vec(&event) {
+        Ok(p) => p,
+        Err(error) => {
+            warn!(%error, "Failed to serialize native session event for fusion");
+            return;
+        }
+    };
+    if let Err(error) =
+        session.feed_session_event(tool_use_id.as_deref(), tag, payload, expects_snapshot)
+    {
+        warn!(%error, "Failed to feed native session event into fusion buffer");
+    }
 }
 
 #[cfg(test)]
@@ -1499,13 +1660,22 @@ mod request_capture_record_tests {
 
     #[test]
     fn monitoring_capability_profiles_distinguish_full_and_disabled_modes() {
-        let full = monitoring_capabilities_value(false, true, SecretShieldingPosture::Full);
-        let disabled = monitoring_capabilities_value(true, false, SecretShieldingPosture::Off);
+        let full = monitoring_capabilities_value(false, true, SecretShieldingPosture::Full, false);
+        let disabled =
+            monitoring_capabilities_value(true, false, SecretShieldingPosture::Off, false);
 
         assert_eq!(full["llm_request_capture"], true);
         assert_eq!(full["event_fusion"], "full");
         assert_eq!(disabled["llm_request_capture"], false);
         assert_eq!(disabled["event_fusion"], "session-files-only");
+
+        // FM1: with only the native session-file watcher active (no proxy
+        // notification socket), event fusion is still "full" — the recorder is
+        // feeding parsed SessionEvents into the EventFusionBuffer.
+        let watcher_only =
+            monitoring_capabilities_value(false, false, SecretShieldingPosture::Off, true);
+        assert_eq!(watcher_only["event_fusion"], "full");
+        assert_eq!(watcher_only["llm_request_capture"], false);
     }
 
     /// M4: the monitoring capability summary reports the `secret_shielding`
@@ -1514,21 +1684,23 @@ mod request_capture_record_tests {
     #[test]
     fn test_monitoring_summary_secret_shielding_field() {
         // (1) Full: monitoring on, proxy in path, shielding active and scanned.
-        let full = monitoring_capabilities_value(false, true, SecretShieldingPosture::Full);
+        let full = monitoring_capabilities_value(false, true, SecretShieldingPosture::Full, false);
         assert_eq!(full["secret_shielding"], "full");
 
         // (2) Degraded: an `on`-mode unscannable forward (or backstop disabled).
-        let degraded = monitoring_capabilities_value(false, true, SecretShieldingPosture::Degraded);
+        let degraded =
+            monitoring_capabilities_value(false, true, SecretShieldingPosture::Degraded, false);
         assert_eq!(degraded["secret_shielding"], "degraded");
 
         // (3a) Off: shielding disabled even though monitoring is on.
-        let off_disabled = monitoring_capabilities_value(false, true, SecretShieldingPosture::Off);
+        let off_disabled =
+            monitoring_capabilities_value(false, true, SecretShieldingPosture::Off, false);
         assert_eq!(off_disabled["secret_shielding"], "off");
 
         // (3b) Off: monitoring disabled so the proxy is not in path — always off
         // regardless of the posture argument.
         let off_no_monitoring =
-            monitoring_capabilities_value(true, false, SecretShieldingPosture::Full);
+            monitoring_capabilities_value(true, false, SecretShieldingPosture::Full, false);
         assert_eq!(off_no_monitoring["secret_shielding"], "off");
 
         // The initial-posture classifier honors the launch env: off when
@@ -5369,6 +5541,57 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     if let Err(error) = write_session_metadata_event(&session, &args) {
         warn!(%error, "Failed to write session metadata event to AHR");
     }
+
+    // FM1: run the native session-file watcher inside the recorder and feed its
+    // parsed SessionEvents into the EventFusionBuffer, so the AHR carries real
+    // tool/thought/message RecAgentEvents (not just SESSION_INFO metadata). Only
+    // when we are recording to a file, monitoring is enabled, and the agent has
+    // a native session-file watcher we know how to parse.
+    let recorder_watcher_agent_type = args
+        .agent_software
+        .as_deref()
+        .and_then(|value| value.parse::<AgentSoftware>().ok())
+        .and_then(agent_software_to_watcher_agent_type);
+    let session_watcher_active = !args.no_monitoring
+        && args.out_file.is_some()
+        && recorder_watcher_agent_type
+            .as_ref()
+            .map(ah_agents::agent_has_recorder_session_watcher)
+            .unwrap_or(false);
+    let session_watcher_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut session_file_event_rx: Option<
+        tokio::sync::mpsc::Receiver<ah_agents::SessionFileEvent>,
+    > = None;
+    let mut fusion_tool_names: HashMap<String, String> = HashMap::new();
+    if session_watcher_active {
+        if let Some(agent_type) = recorder_watcher_agent_type {
+            // The earlier `workspace_root` binding is moved into a monitoring
+            // closure, so recompute the recording's workspace root here (same
+            // derivation) for the fusion buffer's snapshot workspace filter.
+            let fusion_workspace_root = args
+                .repo
+                .as_deref()
+                .map(std::path::PathBuf::from)
+                .or_else(|| std::env::current_dir().ok())
+                .and_then(|path| path.canonicalize().ok())
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            session.enable_fusion_buffer(FusionConfig {
+                correlation_timeout: std::time::Duration::from_secs(5),
+                workspace_root: fusion_workspace_root,
+                hooks_available: args.hooks_available,
+            });
+            info!(
+                ?agent_type,
+                "FM1: native session-file watcher feeding recorder EventFusionBuffer"
+            );
+            session_file_event_rx = ah_agents::spawn_recorder_session_watcher(
+                agent_type,
+                parse_env_pairs(&args.env_vars),
+                session_watcher_stop.clone(),
+            );
+        }
+    }
+
     let initial_shielding_posture =
         initial_secret_shielding_posture(args.no_monitoring, has_notification_socket);
     if let Err(error) = write_monitoring_capabilities_event(
@@ -5377,6 +5600,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         args.no_monitoring,
         has_notification_socket,
         initial_shielding_posture,
+        session_watcher_active,
     ) {
         warn!(%error, "Failed to write monitoring capabilities event to AHR");
     }
@@ -5685,6 +5909,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // auto-answers ONCE per question, so re-checking is safe).
     let mut question_safety_tick = tokio::time::interval(std::time::Duration::from_millis(500));
     question_safety_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    // FM1: periodic tick to flush fusion items whose correlation counterpart
+    // never arrived (only meaningful when the session-file watcher is active).
+    let mut fusion_flush_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    fusion_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // Main event loop - handle PTY events, IPC events, and user input. Re-render only
     // when something happened that could have changed what we display.
@@ -6292,6 +6521,32 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         agent_event_idx = agent_event_idx.saturating_add(1);
                         llm_request_events_written = llm_request_events_written.saturating_add(1);
                     }
+                }
+            }
+            // FM1: native session-file events parsed by the recorder's per-agent
+            // watcher — feed each into the EventFusionBuffer so the AHR gains
+            // correlated RecSnapshot + RecAgentEvent records (tool/thought/message).
+            session_file_event = async {
+                if let Some(rx) = session_file_event_rx.as_mut() {
+                    rx.recv().await
+                } else {
+                    future::pending().await
+                }
+            } => {
+                if let Some(ev) = session_file_event {
+                    feed_session_file_event_into_fusion(
+                        &mut session,
+                        &mut fusion_tool_names,
+                        &ev,
+                    );
+                }
+            }
+            // FM1: periodically flush fusion items whose correlation counterpart
+            // never arrived (e.g. a ToolUse with no shim snapshot for a read-only
+            // tool), so they are not stranded until session end.
+            _ = fusion_flush_tick.tick(), if session_watcher_active => {
+                if let Err(error) = session.flush_fusion_timed_out() {
+                    warn!(%error, "Failed to flush timed-out fusion items");
                 }
             }
             // Native-TUI question pipe: fire once the agent's terminal output
@@ -6984,6 +7239,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             args.no_monitoring,
             has_notification_socket,
             SecretShieldingPosture::Degraded,
+            session_watcher_active,
         ) {
             warn!(%error, "Failed to write degraded shielding capability event to AHR");
         }
@@ -7072,6 +7328,32 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
         if !drained_any {
             tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    // FM1: drain any native session-file events the watcher produced after the
+    // recorded process exited (agents often flush their session file at the very
+    // end of a turn), feed them into the fusion buffer, then flush every
+    // remaining buffered fusion item so no correlated / uncorrelated
+    // RecAgentEvent is lost from the durable AHR stream.
+    if session_watcher_active {
+        session_watcher_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(rx) = session_file_event_rx.as_mut() {
+            let drain_deadline = std::time::Instant::now() + Duration::from_millis(750);
+            while std::time::Instant::now() < drain_deadline {
+                match tokio::time::timeout(Duration::from_millis(150), rx.recv()).await {
+                    Ok(Some(ev)) => feed_session_file_event_into_fusion(
+                        &mut session,
+                        &mut fusion_tool_names,
+                        &ev,
+                    ),
+                    Ok(None) => break,
+                    Err(_) => break,
+                }
+            }
+        }
+        if let Err(error) = session.flush_fusion_all() {
+            warn!(%error, "Failed to flush fusion buffer at session end");
         }
     }
 
@@ -7236,6 +7518,14 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 Vec::new()
             },
             workspace_root: viewer_workspace_root.clone(),
+            // Name the destination TUI in the Activity view's footer switch
+            // affordance from the recorder's agent software (e.g. "Codex",
+            // "Claude Code"); `None` ⇒ "Switch to Native TUI".
+            agent_display_name: args
+                .agent_software
+                .as_deref()
+                .and_then(|value| value.parse::<AgentSoftware>().ok())
+                .map(|software| software.display_name().to_string()),
         };
         // Best-effort playback; don't fail the recording if the viewer errors.
         if let Err(err) = run_session_viewer(deps).await {
@@ -9500,5 +9790,121 @@ mod daemon_session_client_migration_tests {
             }
             other => panic!("unexpected event variants: {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod fm1_recorder_fusion_tests {
+    //! FM1: prove the recorder feeds native session-file events into its
+    //! EventFusionBuffer so the AHR carries real tool/thought RecAgentEvents.
+    use super::{FusionConfig, HashMap, feed_session_file_event_into_fusion};
+    use ah_agents::{CodexSessionWatcher, SessionFileWatcher};
+    use ah_recorder::{AhrEvent, AhrReader, AhrWriter, PtyEvent, RecordingSession, WriterConfig};
+    use ah_rest_api_contract::types::SessionEvent;
+    use std::time::Duration;
+
+    #[derive(Debug)]
+    struct NoopChildKiller;
+    impl portable_pty::ChildKiller for NoopChildKiller {
+        fn kill(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+            Box::new(NoopChildKiller)
+        }
+    }
+
+    async fn drain_codex_events(path: std::path::PathBuf) -> Vec<ah_agents::SessionFileEvent> {
+        let mut watcher = CodexSessionWatcher::new(path);
+        let mut rx = watcher.start(false).await.expect("start codex watcher");
+        let mut events = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_millis(1500), rx.recv()).await {
+                Ok(Some(ev)) => events.push(ev),
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        watcher.stop().await.ok();
+        events
+    }
+
+    /// A real codex rollout sample, parsed by the REAL `CodexSessionWatcher` and
+    /// fed through the production fusion feed into a `RecordingSession`'s
+    /// `EventFusionBuffer`, must produce tool_use / tool_result / thought
+    /// `RecAgentEvent`s in the AHR — not only SESSION_INFO metadata.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_recorder_fuses_session_file_events_into_ahr() {
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/dual_ui/codex.rollout.jsonl");
+        assert!(fixture.exists(), "fixture missing: {}", fixture.display());
+
+        let tmp = tempfile::tempdir().unwrap();
+        // Copy under a codex-native rollout filename so the watcher parses it.
+        let sample = tmp.path().join("rollout-2026-07-15T00-00-00-fm1.jsonl");
+        std::fs::copy(&fixture, &sample).unwrap();
+
+        let events = drain_codex_events(sample).await;
+        assert!(!events.is_empty(), "codex watcher parsed no session events");
+
+        // A RecordingSession writing to a temp AHR, with the fusion buffer on —
+        // exactly the production configuration `ah agent record` now uses.
+        let ahr_path = tmp.path().join("out.ahr");
+        let writer = AhrWriter::create(&ahr_path, WriterConfig::default()).unwrap();
+        let recorder_handle = std::thread::spawn(|| Ok(()));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<PtyEvent>();
+        drop(tx);
+        let child_killer =
+            Box::new(NoopChildKiller) as Box<dyn portable_pty::ChildKiller + Send + Sync>;
+        let mut session =
+            RecordingSession::new(None, recorder_handle, child_killer, rx, Some(writer), None);
+        session.enable_fusion_buffer(FusionConfig::default());
+
+        let mut tool_names: HashMap<String, String> = HashMap::new();
+        for ev in &events {
+            feed_session_file_event_into_fusion(&mut session, &mut tool_names, ev);
+        }
+        // Flush anything still buffered awaiting a (never-arriving) shim snapshot.
+        session.flush_fusion_all().expect("flush fusion buffer");
+        session.finalize().await.expect("finalize recording");
+
+        // Read the AHR back and decode each RecAgentEvent payload as a contract
+        // SessionEvent. Assert the real structured events are present.
+        let mut reader = AhrReader::new(&ahr_path).unwrap();
+        let ahr_events = reader.read_all_events().unwrap();
+
+        let mut tool_uses = 0usize;
+        let mut tool_results = 0usize;
+        let mut thoughts = 0usize;
+        for e in &ahr_events {
+            if let AhrEvent::AgentEvent { payload, .. } = e {
+                match serde_json::from_slice::<SessionEvent>(payload) {
+                    Ok(SessionEvent::ToolUse(t)) => {
+                        assert!(!t.tool_name.is_empty(), "tool_use must name a tool");
+                        tool_uses += 1;
+                    }
+                    Ok(SessionEvent::ToolResult(_)) => tool_results += 1,
+                    Ok(SessionEvent::Thought(th)) => {
+                        assert!(!th.thought.is_empty(), "thought must carry text");
+                        thoughts += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        assert!(
+            tool_uses >= 1,
+            "AHR must carry >=1 tool_use RecAgentEvent (got {tool_uses}); events={}",
+            ahr_events.len()
+        );
+        assert!(
+            tool_results >= 1,
+            "AHR must carry >=1 tool_result RecAgentEvent (got {tool_results})"
+        );
+        assert!(
+            thoughts >= 1,
+            "AHR must carry >=1 thought RecAgentEvent (got {thoughts})"
+        );
     }
 }

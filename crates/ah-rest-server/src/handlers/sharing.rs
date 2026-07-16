@@ -1,0 +1,1077 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Session-Sharing **M6** — permalinks, capability tokens, and the
+//! access-control baseline (`Session-Sharing.md` §"Permalink and Token Model" /
+//! §"Access Control").
+//!
+//! Routes:
+//!
+//! - `POST   /api/v1/sessions/{id}/shares` — **mint** a capability grant
+//!   (requires >= `operator` on the workspace). `?dryRun=true` returns only the
+//!   pre-mint visibility preview without persisting.
+//! - `GET    /api/v1/sessions/{id}/shares` — **list** the session's grants
+//!   (owner/operator only).
+//! - `DELETE /api/v1/sessions/{id}/shares/{grant_id}` — **revoke** a grant
+//!   (sets `revoked_at`, invalidating its token without touching the session or
+//!   other grants).
+//! - `GET    /api/v1/shared/{session_id}?st=<token>` — **resolve** a permalink
+//!   into a scoped [`SharedViewDescriptor`] (view/suggest/drive; live/completed).
+//! - `GET    /s/{session_id}?st=<token>` — the **stable permalink** SSE route:
+//!   resolves the token, forces the grantee's redacted scope, and reuses the M4
+//!   viewer streaming path (live history+tail while running, recording replay
+//!   after end).
+//!
+//! ## What is enforced vs. framework
+//!
+//! The **baseline** is enforced here: minting requires >= `operator`; the token
+//! is bound to `(session_id, mode, scope, exp)` and a lower-mode token cannot
+//! reach a higher-mode capability; external scopes force redaction with a
+//! pre-mint preview; every mint/open/view/revoke is audited; the minted link
+//! uses the M5-configured origin and fails closed on a bad external origin.
+//!
+//! The **effective-capability intersection with org context** is a *framework*
+//! (`effective_capability`): per-mode drive/suggest **enforcement** lands with
+//! M8/M9, and the [[Organizational-Context]] role grants it intersects with do
+//! not exist yet (M3 confirmed). Likewise, the OSS server has **no owner-vs-
+//! grantee RBAC identity** (`TenantContext` is tenant-only), so the caller's
+//! workspace role and the grantee's org-context authority are read from request
+//! headers as an explicit seam that a real identity resolver will replace. The
+//! *decisions* those inputs feed (`WorkspaceRole::can_mint_share`,
+//! `authorize_token`, `effective_capability`) are real and unit-tested.
+
+use ah_local_db::{
+    AuditEventStore, AuditEventType, CreateAuditEventParams, FsOperation, ShareGrantRecord,
+    ShareGrantStore, TenantContext, TenantId,
+};
+use ah_rest_api_contract::sharing::{
+    ApprovalPolicy, MintShareRequest, MintShareResponse, OrgContextAuthority, ShareGrant,
+    ShareListResponse, ShareMode, SharePreviewResponse, ShareScope, SharedViewDescriptor,
+    TokenClaims, TokenRejection, WorkspaceRole, authorize_token, check_mint, effective_capability,
+    resolve_origins, visibility_preview,
+};
+use ah_rest_api_contract::{
+    ContextInjectionTag, Participant, ParticipantKind, ParticipantOrigin, ParticipantState,
+    ParticipantTransition, ParticipantTrust, SessionEvent, SessionRoster, render_join_announcement,
+};
+use ah_running_agent::SessionDeliverer;
+use axum::{
+    Extension, Json,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::sse::Sse,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+use crate::error::{ServerError, ServerResult};
+use crate::handlers::sessions::{
+    SessionSseStream, build_session_event_sse, load_session_events, require_tenant_session,
+};
+use crate::models::InternalSession;
+use crate::session_delivery::deliver_to_session_as;
+use crate::share_metering::{ShareOpenEvent, ShareParticipantClass};
+use crate::state::AppState;
+
+// ── Header seams (stand in for unbuilt RBAC / org-context identity) ──────────
+
+/// Header the caller's workspace role is read from until the OSS server grows a
+/// real owner-vs-grantee identity. Absent = `owner` (the tenant owns its own
+/// sessions in single-user mode, so ordinary minting keeps working).
+const HDR_WORKSPACE_ROLE: &str = "x-ah-workspace-role";
+/// Header naming the minting owner (`ah_user_id`), when known.
+const HDR_USER_ID: &str = "x-ah-user-id";
+/// Org-context seam: the grantee is authenticated (signed in).
+const HDR_AUTHENTICATED: &str = "x-ah-authenticated";
+/// Org-context seam: the grantee resolves to a bound person.
+const HDR_BOUND_IDENTITY: &str = "x-ah-bound-identity";
+/// Org-context seam: the grantee's org role holds `task.steer` for the project.
+const HDR_TASK_STEER: &str = "x-ah-task-steer";
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+fn header_bool(headers: &HeaderMap, name: &str) -> bool {
+    header_str(headers, name).is_some_and(|v| {
+        let v = v.trim();
+        v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// Resolve the caller's workspace role from the seam header (default `owner`).
+fn caller_role(headers: &HeaderMap) -> ServerResult<WorkspaceRole> {
+    match header_str(headers, HDR_WORKSPACE_ROLE) {
+        None => Ok(WorkspaceRole::Owner),
+        Some(raw) => WorkspaceRole::parse(raw)
+            .ok_or_else(|| ServerError::BadRequest(format!("unknown workspace role {raw:?}"))),
+    }
+}
+
+/// Resolve the grantee's org-context authority from the seam headers. Absent =
+/// the conservative anonymous default (everything `false`), which the
+/// intersection caps at `view`.
+fn grantee_authority(headers: &HeaderMap) -> OrgContextAuthority {
+    OrgContextAuthority {
+        authenticated: header_bool(headers, HDR_AUTHENTICATED),
+        bound_identity: header_bool(headers, HDR_BOUND_IDENTITY),
+        holds_task_steer: header_bool(headers, HDR_TASK_STEER),
+    }
+}
+
+// ── Conversions ──────────────────────────────────────────────────────────────
+
+fn record_to_contract(rec: ShareGrantRecord) -> ShareGrant {
+    ShareGrant {
+        id: rec.id,
+        session_id: rec.session_id,
+        tenant_id: rec.tenant_id,
+        created_by: rec.created_by,
+        mode: ShareMode::parse(&rec.mode).unwrap_or(ShareMode::View),
+        scope: parse_scope(&rec.scope),
+        expires_at: rec.expires_at,
+        revoked_at: rec.revoked_at,
+        max_drivers: rec.max_drivers,
+        approval_policy: rec.approval_policy.as_deref().and_then(ApprovalPolicy::parse),
+        created_at: rec.created_at,
+    }
+}
+
+fn parse_scope(tag: &str) -> ShareScope {
+    match tag {
+        "anyone_with_link" => ShareScope::AnyoneWithLink,
+        "signed_in" => ShareScope::SignedIn,
+        _ => ShareScope::OrgMembers,
+    }
+}
+
+fn scope_tag(scope: ShareScope) -> &'static str {
+    match scope {
+        ShareScope::AnyoneWithLink => "anyone_with_link",
+        ShareScope::SignedIn => "signed_in",
+        ShareScope::OrgMembers => "org_members",
+    }
+}
+
+fn now_secs() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// Current wall-clock time in Unix milliseconds — the timestamp encoding used by
+/// the recorded [`SessionEvent`] stream (roster transitions, join announcements).
+fn now_millis() -> u64 {
+    chrono::Utc::now().timestamp_millis().max(0) as u64
+}
+
+/// Whether a session is still live (not in a terminal status).
+fn session_is_live(session: &InternalSession) -> bool {
+    use ah_rest_api_contract::SessionStatus;
+    !matches!(
+        session.session.status,
+        SessionStatus::Completed
+            | SessionStatus::Failed
+            | SessionStatus::Cancelled
+            | SessionStatus::Stopped
+    )
+}
+
+fn tenant_ctx_for(tenant_id: &str) -> TenantContext {
+    match TenantId::new(tenant_id.to_string()) {
+        Ok(id) => TenantContext::new(id),
+        Err(_) => TenantContext::default(),
+    }
+}
+
+// ── Origin resolution (M5) ───────────────────────────────────────────────────
+
+fn share_local_port(state: &AppState) -> u16 {
+    state.server_port.unwrap_or_else(|| state.config.bind_addr.port())
+}
+
+/// The configured share origin (`sharing.share-base-url` → `service-base-url` →
+/// loopback default) as a string, for the audit `origin` field. Best-effort: a
+/// misconfigured origin yields `None` rather than failing the read/stream path
+/// (the mint path is where a bad origin fails closed).
+fn resolved_share_origin(state: &AppState) -> Option<String> {
+    resolve_origins(
+        state.config.public_base_url.as_deref(),
+        state.config.sharing.share_base_url.as_deref(),
+        share_local_port(state),
+    )
+    .ok()
+    .map(|o| o.share_origin().as_str().to_string())
+}
+
+// ── Audit ────────────────────────────────────────────────────────────────────
+
+/// Record a share lifecycle event (mint / open / view / revoke) with actor,
+/// grant, time, and origin per `Session-Sharing.md` §"Access Control" (Audit).
+#[allow(clippy::too_many_arguments)]
+async fn audit_share(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    action: &str,
+    session_id: &str,
+    grant_id: &str,
+    actor: Option<&str>,
+    origin: Option<&str>,
+    allowed: bool,
+    reason: Option<String>,
+) {
+    let store = AuditEventStore::new(state.db.pool(), tenant_ctx);
+    let event_type = match action {
+        "mint" => AuditEventType::ResourceCreated,
+        "revoke" => AuditEventType::ResourceDeleted,
+        _ if !allowed => AuditEventType::AuthzFailure,
+        _ => AuditEventType::ApiAccess,
+    };
+    let params = CreateAuditEventParams {
+        session_id: Some(session_id.to_string()),
+        timestamp: now_secs(),
+        event_type,
+        path: format!("share:{action}:{grant_id}"),
+        operation: FsOperation::Other(action.to_string()),
+        pid: 0,
+        allowed,
+        reason,
+        details: Some(serde_json::json!({
+            "action": action,
+            "session_id": session_id,
+            "grant_id": grant_id,
+            "actor": actor,
+            "origin": origin,
+            "tenant_id": tenant_ctx.tenant_id().as_str(),
+        })),
+    };
+    if let Err(err) = store.create(&params).await {
+        tracing::warn!(error = %err, action, "failed to record share audit event");
+    }
+}
+
+// ── Metering + enforced-SSO seams (M11) ──────────────────────────────────────
+//
+// The OSS server invokes both seams on every external-share open but ships an
+// inert default: `share_meter`/`grantee_sso_gate` are `None`, so metering is a
+// no-op and grantee logins are permitted (one trust domain). The commercial
+// `@agent-harbor/platform` package injects real implementations — concurrent
+// viewer/driver metering for billing, and enforced-SSO / hosted identity on the
+// grantee login. Those backends are deliberately NOT implemented here.
+
+/// Build the [`ShareOpenEvent`] describing an external open of `rec`.
+fn share_open_event(
+    rec: &ShareGrantRecord,
+    actor: Option<&str>,
+    mode: ShareMode,
+    class: ShareParticipantClass,
+) -> ShareOpenEvent {
+    ShareOpenEvent {
+        tenant_id: rec.tenant_id.clone(),
+        session_id: rec.session_id.clone(),
+        grant_id: rec.id.clone(),
+        actor: actor.map(str::to_string),
+        scope: parse_scope(&rec.scope),
+        mode,
+        class,
+    }
+}
+
+/// Report an external viewer/driver open to the commercial metering seam. No-op
+/// on the OSS build (`share_meter` is `None`).
+async fn meter_share_open(state: &AppState, event: &ShareOpenEvent) {
+    if let Some(meter) = state.share_meter.clone() {
+        meter.record_open(event).await;
+    }
+}
+
+/// Apply the enforced-SSO seam to a grantee login. Permits on the OSS build
+/// (`grantee_sso_gate` is `None`). A denial from an installed gate maps to 403.
+async fn enforce_grantee_sso(state: &AppState, event: &ShareOpenEvent) -> ServerResult<()> {
+    if let Some(gate) = state.grantee_sso_gate.clone() {
+        gate.check_grantee_login(event).await.map_err(ServerError::Forbidden)?;
+    }
+    Ok(())
+}
+
+// ── Handlers ─────────────────────────────────────────────────────────────────
+
+/// `POST /api/v1/sessions/{id}/shares` — mint a capability grant.
+pub async fn mint_share(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    Json(req): Json<MintShareRequest>,
+) -> ServerResult<(StatusCode, Json<serde_json::Value>)> {
+    // Baseline: minting requires >= operator on the workspace.
+    let role = caller_role(&headers)?;
+    if !role.can_mint_share() {
+        audit_share(
+            &state,
+            &tenant_ctx,
+            "mint",
+            &session_id,
+            "-",
+            header_str(&headers, HDR_USER_ID),
+            None,
+            false,
+            Some(format!("role {role:?} may not mint shares")),
+        )
+        .await;
+        return Err(ServerError::Forbidden(format!(
+            "minting a share requires at least operator on the workspace; caller holds {role:?}"
+        )));
+    }
+
+    // The session must exist and belong to the caller's tenant.
+    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+
+    // Resolve the configured origin (M5) and fail closed on a bad external one.
+    let origins = resolve_origins(
+        state.config.public_base_url.as_deref(),
+        state.config.sharing.share_base_url.as_deref(),
+        share_local_port(&state),
+    )
+    .map_err(|e| ServerError::Internal(format!("share origin misconfigured: {e}")))?;
+
+    check_mint(origins.share_origin(), req.scope)
+        .map_err(|e| ServerError::BadRequest(format!("cannot mint a {:?} link: {e}", req.scope)))?;
+
+    // Tenant / operator scope ceiling (Session-Sharing M11, `Session-Sharing.md`
+    // §"Access Control" → "Scope ceiling by tenant policy"). `sharing.max-scope`
+    // is the broadest audience an operator permits on this server; a mint of a
+    // broader scope is refused. Because the narrowest `default-scope` is what the
+    // Share control pre-selects, *Anyone with the link* is never a default — it is
+    // an explicit opt-in the operator must both allow (`max-scope`) and the user
+    // must deliberately choose. When `max-scope` is unset there is no operator
+    // ceiling (a single-server OSS deployment has one trust domain); the hosted
+    // per-tenant `share_policy` (default ceiling *Signed-in users*) is a
+    // commercial overlay layered on this OSS-enforced baseline.
+    if let Some(ceiling) = state.config.sharing.max_scope {
+        if req.scope > ceiling {
+            audit_share(
+                &state,
+                &tenant_ctx,
+                "mint",
+                &session_id,
+                "-",
+                header_str(&headers, HDR_USER_ID),
+                Some(origins.share_origin().as_str()),
+                false,
+                Some(format!(
+                    "scope {:?} exceeds the configured share_policy ceiling {ceiling:?}",
+                    req.scope
+                )),
+            )
+            .await;
+            return Err(ServerError::Forbidden(format!(
+                "share scope {:?} exceeds this server's sharing.max-scope ceiling of {ceiling:?}; \
+                 broadening it (e.g. enabling \"Anyone with the link\") is an explicit operator \
+                 opt-in",
+                req.scope
+            )));
+        }
+    }
+
+    // Forced-redaction preview for scopes broader than org_members.
+    let preview = visibility_preview(req.scope);
+
+    // Dry-run: return the preview without persisting a grant.
+    let dry_run = params.get("dryRun").is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        || params.get("dry_run").is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    if dry_run {
+        return Ok((
+            StatusCode::OK,
+            Json(serde_json::to_value(SharePreviewResponse { preview }).unwrap()),
+        ));
+    }
+
+    let created_by = header_str(&headers, HDR_USER_ID).map(str::to_string);
+    let id = uuid::Uuid::new_v4().to_string();
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let created_at = now_secs();
+
+    let new_grant = ah_local_db::NewShareGrant {
+        id: id.clone(),
+        session_id: session_id.clone(),
+        tenant_id: tenant_ctx.tenant_id().as_str().to_string(),
+        created_by: created_by.clone(),
+        mode: req.mode.as_str().to_string(),
+        scope: scope_tag(req.scope).to_string(),
+        token: token.clone(),
+        expires_at: req.expires_at,
+        max_drivers: req.max_drivers,
+        approval_policy: req.approval_policy.map(|p| p.as_str().to_string()),
+        created_at,
+    };
+
+    let store = ShareGrantStore::new(state.db.pool());
+    store
+        .create(&new_grant)
+        .await
+        .map_err(|e| ServerError::Internal(format!("failed to persist share grant: {e}")))?;
+
+    let permalink = origins.permalink(&session_id, &token);
+
+    audit_share(
+        &state,
+        &tenant_ctx,
+        "mint",
+        &session_id,
+        &id,
+        created_by.as_deref(),
+        Some(origins.share_origin().as_str()),
+        true,
+        None,
+    )
+    .await;
+
+    let grant = ShareGrant {
+        id,
+        session_id: session_id.clone(),
+        tenant_id: tenant_ctx.tenant_id().as_str().to_string(),
+        created_by,
+        mode: req.mode,
+        scope: req.scope,
+        expires_at: req.expires_at,
+        revoked_at: None,
+        max_drivers: req.max_drivers,
+        approval_policy: req.approval_policy,
+        created_at,
+    };
+
+    let response = MintShareResponse {
+        grant,
+        token,
+        permalink,
+        preview,
+    };
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(response).unwrap()),
+    ))
+}
+
+/// `GET /api/v1/sessions/{id}/shares` — list the session's grants (owner/operator).
+pub async fn list_shares(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+) -> ServerResult<Json<ShareListResponse>> {
+    let role = caller_role(&headers)?;
+    if !role.can_mint_share() {
+        return Err(ServerError::Forbidden(format!(
+            "listing shares requires at least operator on the workspace; caller holds {role:?}"
+        )));
+    }
+    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+
+    let store = ShareGrantStore::new(state.db.pool());
+    let rows = store
+        .list_for_session(&session_id, tenant_ctx.tenant_id().as_str())
+        .await
+        .map_err(|e| ServerError::Internal(format!("failed to list share grants: {e}")))?;
+    let shares = rows.into_iter().map(record_to_contract).collect();
+    Ok(Json(ShareListResponse { shares }))
+}
+
+/// `DELETE /api/v1/sessions/{id}/shares/{grant_id}` — revoke a grant.
+pub async fn revoke_share(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path((session_id, grant_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> ServerResult<StatusCode> {
+    let role = caller_role(&headers)?;
+    if !role.can_mint_share() {
+        return Err(ServerError::Forbidden(format!(
+            "revoking a share requires at least operator on the workspace; caller holds {role:?}"
+        )));
+    }
+
+    let store = ShareGrantStore::new(state.db.pool());
+    let existing = store
+        .get_for_tenant(&grant_id, tenant_ctx.tenant_id().as_str())
+        .await
+        .map_err(|e| ServerError::Internal(format!("failed to load share grant: {e}")))?;
+    let existing = match existing {
+        Some(g) if g.session_id == session_id => g,
+        _ => return Err(ServerError::NotFound(format!("share grant {grant_id}"))),
+    };
+
+    let revoked = store
+        .revoke(&grant_id, tenant_ctx.tenant_id().as_str(), now_secs())
+        .await
+        .map_err(|e| ServerError::Internal(format!("failed to revoke share grant: {e}")))?;
+
+    let origin = resolved_share_origin(&state);
+    audit_share(
+        &state,
+        &tenant_ctx,
+        "revoke",
+        &session_id,
+        &grant_id,
+        header_str(&headers, HDR_USER_ID),
+        origin.as_deref(),
+        true,
+        (!revoked).then(|| "grant was already revoked".to_string()),
+    )
+    .await;
+
+    let _ = existing;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Resolve `st=<token>` for `session_id` at `requested_mode`, returning the
+/// grant record on success. Fail-closed via [`authorize_token`].
+async fn resolve_token(
+    state: &AppState,
+    session_id: &str,
+    token: &str,
+    requested_mode: ShareMode,
+) -> ServerResult<ShareGrantRecord> {
+    let store = ShareGrantStore::new(state.db.pool());
+    let rec = store
+        .get_by_token(token)
+        .await
+        .map_err(|e| ServerError::Internal(format!("failed to resolve share token: {e}")))?
+        .ok_or_else(|| ServerError::Forbidden("invalid share token".to_string()))?;
+
+    let granted_mode = ShareMode::parse(&rec.mode).unwrap_or(ShareMode::View);
+    let claims = TokenClaims {
+        session_id: &rec.session_id,
+        mode: granted_mode,
+        scope: parse_scope(&rec.scope),
+        expires_at: rec.expires_at,
+        revoked_at: rec.revoked_at,
+    };
+    authorize_token(&claims, session_id, requested_mode, now_secs()).map_err(reject_to_error)?;
+    Ok(rec)
+}
+
+fn reject_to_error(rej: TokenRejection) -> ServerError {
+    match rej {
+        TokenRejection::SessionMismatch => {
+            ServerError::Forbidden("share token does not authorize this session".to_string())
+        }
+        other => ServerError::Forbidden(other.to_string()),
+    }
+}
+
+/// `GET /api/v1/shared/{session_id}?st=<token>` — resolve a permalink into the
+/// scoped view descriptor.
+pub async fn resolve_shared(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> ServerResult<Json<SharedViewDescriptor>> {
+    let token = params
+        .get("st")
+        .map(String::as_str)
+        .ok_or_else(|| ServerError::Forbidden("missing share token (st)".to_string()))?;
+
+    // The mode the caller wants to exercise; a view token cannot reach a higher
+    // mode (`authorize_token` → InsufficientMode → 403).
+    let requested_mode =
+        params.get("mode").and_then(|m| ShareMode::parse(m)).unwrap_or(ShareMode::View);
+
+    let rec = resolve_token(&state, &session_id, token, requested_mode).await?;
+    let grant_scope = parse_scope(&rec.scope);
+    let granted_mode = ShareMode::parse(&rec.mode).unwrap_or(ShareMode::View);
+
+    // Drive/suggest are never anonymous: intersect the grant mode with the
+    // grantee's org-context authority (framework; per-mode enforcement is M8/M9).
+    let authority = grantee_authority(&headers);
+    let effective = effective_capability(granted_mode, authority);
+
+    // Resolve the session under the grant's owning tenant (the token is the
+    // authorization; tenant comes from the grant, not the caller).
+    let grant_tenant = tenant_ctx_for(&rec.tenant_id);
+    let internal = require_tenant_session(&state, &grant_tenant, &session_id).await?;
+    let live = session_is_live(&internal);
+
+    // External scopes force redaction on the grantee stream.
+    let redacted = grant_scope.is_external();
+
+    // Enforced-SSO seam (M11): gate the grantee login (no-op on OSS).
+    let actor = header_str(&headers, HDR_USER_ID);
+    let open = share_open_event(&rec, actor, effective, ShareParticipantClass::Viewer);
+    enforce_grantee_sso(&state, &open).await?;
+
+    let origin = resolved_share_origin(&state);
+    audit_share(
+        &state,
+        &grant_tenant,
+        "open",
+        &session_id,
+        &rec.id,
+        actor,
+        origin.as_deref(),
+        true,
+        None,
+    )
+    .await;
+
+    Ok(Json(SharedViewDescriptor {
+        session_id,
+        mode: effective,
+        scope: grant_scope,
+        live,
+        redacted,
+    }))
+}
+
+/// `GET /s/{session_id}?st=<token>` — the stable permalink route. Resolves the
+/// token, forces the grantee's redacted scope for external audiences, and reuses
+/// the M4 viewer streaming path (live history+tail while running, recording
+/// replay after end).
+pub async fn stream_permalink(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> ServerResult<Sse<SessionSseStream>> {
+    let token = params
+        .get("st")
+        .map(String::as_str)
+        .ok_or_else(|| ServerError::Forbidden("missing share token (st)".to_string()))?;
+
+    // Streaming is a view capability; a valid token of any mode authorizes it.
+    let rec = resolve_token(&state, &session_id, token, ShareMode::View).await?;
+    let grant_scope = parse_scope(&rec.scope);
+    let grant_tenant = tenant_ctx_for(&rec.tenant_id);
+
+    // Enforce tenant-session membership under the grant's tenant before we open
+    // the stream (404 on an unknown / mismatched session).
+    require_tenant_session(&state, &grant_tenant, &session_id).await?;
+
+    let after = params.get("after").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    // External scopes force redaction; internal (org_members) grantees see the
+    // unredacted stream.
+    let redact = grant_scope.is_external();
+
+    // Enforced-SSO + metering seams (M11): gate the grantee login (no-op on OSS)
+    // and report the viewer open to the metering seam (no-op on OSS).
+    let actor = header_str(&headers, HDR_USER_ID);
+    let open = share_open_event(&rec, actor, ShareMode::View, ShareParticipantClass::Viewer);
+    enforce_grantee_sso(&state, &open).await?;
+    meter_share_open(&state, &open).await;
+
+    let origin = resolved_share_origin(&state);
+    audit_share(
+        &state,
+        &grant_tenant,
+        "view",
+        &session_id,
+        &rec.id,
+        actor,
+        origin.as_deref(),
+        true,
+        None,
+    )
+    .await;
+
+    build_session_event_sse(&state, &session_id, after, redact).await
+}
+
+// ── Collaborative Driving (M8) ───────────────────────────────────────────────
+//
+// A **Drive** grant turns each authenticated grantee into an attributed
+// co-driving participant (`Session-Sharing.md` §"Collaborative Driving"):
+//
+// - Opening a drive link (`POST /shared/{id}/join?st=`) adds the grantee to the
+//   roster as a `Collaborator` and emits the join announcement (M1). Drive is
+//   never anonymous and requires the grantee's org-context `task.steer` grant
+//   (via the M6 header seams); a grantee lacking it is **capped at suggest** —
+//   for M8 we refuse drive input with a clear error and defer the suggestion
+//   queue itself to M9.
+// - A co-driver's message (`POST /shared/{id}/drive?st=`) is delivered through
+//   the M0 [`Session::deliver_as`] path (via [`deliver_to_session_as`]) so it
+//   reaches the agent framed `[from: Bob (guest)]` and is recorded — ordered
+//   through the same durable inbox, with an optional `max_drivers` cap.
+// - Owner authority: a driver the owner **downgraded** (Untrusted) or
+//   **removed** (Left) via the M7 participant PATCH/DELETE endpoints can no
+//   longer steer — their drive input is refused. A grant never exceeds the
+//   owner's access and ends with it (revoke / expiry via [`resolve_token`]).
+
+/// Request body for `POST /api/v1/shared/{session_id}/drive?st=<token>`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DriveMessageRequest {
+    /// The co-driver's message to steer the agent with.
+    pub message: String,
+    /// Optional display-name override for the attribution header. Defaults to
+    /// the grantee's id.
+    #[serde(default, rename = "displayName", alias = "display_name")]
+    pub display_name: Option<String>,
+}
+
+/// Response body for a successful co-driver drive submission.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveMessageResponse {
+    /// The session the message was delivered into.
+    pub session_id: String,
+    /// Whether the message was accepted for delivery.
+    pub accepted: bool,
+    /// The roster participant id the delivery is attributed to.
+    pub participant_id: String,
+    /// The host-generated attribution header the agent sees (`[from: Bob (guest)]`).
+    pub attribution: String,
+    /// The effective capability exercised (`drive`).
+    pub mode: ShareMode,
+}
+
+/// Response body for `POST /api/v1/shared/{session_id}/join?st=<token>`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveJoinResponse {
+    /// The session joined.
+    pub session_id: String,
+    /// The roster participant id assigned to the grantee.
+    pub participant_id: String,
+    /// The effective capability the grantee holds (`drive`).
+    pub mode: ShareMode,
+    /// `true` if this open added the grantee to the roster (first join), `false`
+    /// if they were already present.
+    pub joined: bool,
+    /// The system-authored join announcement emitted into the session.
+    pub announcement: String,
+}
+
+/// Build the `Collaborator` participant for a drive grantee.
+fn collaborator_participant(grantee_id: &str, display_name: Option<&str>) -> Participant {
+    Participant {
+        participant_id: grantee_id.to_string(),
+        kind: ParticipantKind::Collaborator,
+        display_name: display_name.map(str::to_string).unwrap_or_else(|| grantee_id.to_string()),
+        ah_user_id: Some(grantee_id.to_string()),
+        trust: ParticipantTrust::Trusted,
+        origin: ParticipantOrigin::default(),
+    }
+}
+
+/// Resolve a drive token and authorize the grantee to steer directly.
+///
+/// Fail-closed order: the token must grant **drive** (a lower-mode token is
+/// rejected by [`resolve_token`] with `InsufficientMode`); the grantee must be
+/// authenticated (drive is never anonymous — an authenticated id is required);
+/// and the org-context intersection ([`effective_capability`]) must yield
+/// `drive` (i.e. the grantee's role holds `task.steer`). A grantee capped at
+/// `suggest` is refused here — the suggestion queue itself lands with M9.
+async fn authorize_drive(
+    state: &AppState,
+    session_id: &str,
+    headers: &HeaderMap,
+    params: &HashMap<String, String>,
+) -> ServerResult<(ShareGrantRecord, String, TenantContext)> {
+    let token = params
+        .get("st")
+        .map(String::as_str)
+        .ok_or_else(|| ServerError::Forbidden("missing share token (st)".to_string()))?;
+
+    // Fail-closed: a view/suggest token cannot reach drive.
+    let rec = resolve_token(state, session_id, token, ShareMode::Drive).await?;
+    let grant_tenant = tenant_ctx_for(&rec.tenant_id);
+
+    // Drive is never anonymous: an authenticated grantee identity is required.
+    let grantee_id = header_str(headers, HDR_USER_ID).map(str::to_string).ok_or_else(|| {
+        ServerError::Forbidden(
+            "drive requires an authenticated grantee (no bound identity on the request)"
+                .to_string(),
+        )
+    })?;
+
+    // Intersect the grant mode with the grantee's org-context authority. Drive
+    // requires a bound identity holding `task.steer`; otherwise it caps at
+    // suggest and drive input is refused (M9 owns the suggestion queue).
+    let granted_mode = ShareMode::parse(&rec.mode).unwrap_or(ShareMode::View);
+    let authority = grantee_authority(headers);
+    let effective = effective_capability(granted_mode, authority);
+    if effective != ShareMode::Drive {
+        audit_share(
+            state,
+            &grant_tenant,
+            "drive",
+            session_id,
+            &rec.id,
+            Some(&grantee_id),
+            None,
+            false,
+            Some("grantee lacks org-context task.steer; capped at suggest".to_string()),
+        )
+        .await;
+        return Err(ServerError::Forbidden(
+            "drive requires the grantee's org-context task.steer grant; this grantee is capped at \
+             suggest (their input would be recorded as a suggestion — the suggestion queue lands \
+             with M9)"
+                .to_string(),
+        ));
+    }
+
+    // Enforced-SSO seam (M11): a drive grantee's login is gated on hosted
+    // deployments (no-op on OSS — one trust domain).
+    let open = share_open_event(
+        &rec,
+        Some(&grantee_id),
+        effective,
+        ShareParticipantClass::Driver,
+    );
+    enforce_grantee_sso(state, &open).await?;
+
+    Ok((rec, grantee_id, grant_tenant))
+}
+
+/// Enforce the grant's optional `max_drivers` cap when a *new* driver joins.
+/// Existing drivers (already on the roster) are unaffected.
+fn enforce_max_drivers(
+    roster: &SessionRoster,
+    rec: &ShareGrantRecord,
+    grantee_id: &str,
+) -> ServerResult<()> {
+    if let Some(cap) = rec.max_drivers {
+        let active = roster
+            .participants
+            .iter()
+            .filter(|e| {
+                e.participant.kind == ParticipantKind::Collaborator
+                    && e.state != ParticipantState::Left
+                    && e.participant.trust == ParticipantTrust::Trusted
+                    && e.participant.participant_id != grantee_id
+            })
+            .count() as i64;
+        if active >= cap {
+            return Err(ServerError::Forbidden(format!(
+                "drive link is at its concurrency cap (max_drivers = {cap})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `POST /api/v1/shared/{session_id}/join?st=<token>` — open a **drive** link.
+///
+/// Adds the authenticated grantee to the roster as a `Collaborator` and emits
+/// the join announcement (M1) so the agent knows a new co-driver can now send
+/// messages. Idempotent: re-opening a link the grantee already joined does not
+/// re-announce.
+pub async fn join_shared_drive(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> ServerResult<Json<DriveJoinResponse>> {
+    let (rec, grantee_id, grant_tenant) =
+        authorize_drive(&state, &session_id, &headers, &params).await?;
+    require_tenant_session(&state, &grant_tenant, &session_id).await?;
+
+    let participant =
+        collaborator_participant(&grantee_id, params.get("displayName").map(String::as_str));
+
+    // Is the grantee already actively on the roster?
+    let events = load_session_events(&state, &session_id).await;
+    let roster = SessionRoster::from_events(&events);
+    let already = roster
+        .get(&grantee_id)
+        .map(|e| e.state != ParticipantState::Left)
+        .unwrap_or(false);
+
+    let announcement = render_join_announcement(&participant);
+    if !already {
+        // Owner authority + concurrency cap apply to a *new* driver.
+        enforce_max_drivers(&roster, &rec, &grantee_id)?;
+        let ts = now_millis();
+        state
+            .session_store
+            .add_session_event(
+                &session_id,
+                SessionEvent::participant(&participant, ParticipantTransition::Joined, ts),
+            )
+            .await?;
+        state
+            .session_store
+            .add_session_event(
+                &session_id,
+                SessionEvent::context_injection(
+                    ContextInjectionTag::ParticipantJoined,
+                    Some(&grantee_id),
+                    announcement.clone(),
+                    ts,
+                ),
+            )
+            .await?;
+    }
+
+    // Metering seam (M11): report the driver open (no-op on OSS).
+    let open = share_open_event(
+        &rec,
+        Some(&grantee_id),
+        ShareMode::Drive,
+        ShareParticipantClass::Driver,
+    );
+    meter_share_open(&state, &open).await;
+
+    let origin = resolved_share_origin(&state);
+    audit_share(
+        &state,
+        &grant_tenant,
+        "open",
+        &session_id,
+        &rec.id,
+        Some(&grantee_id),
+        origin.as_deref(),
+        true,
+        None,
+    )
+    .await;
+
+    Ok(Json(DriveJoinResponse {
+        session_id,
+        participant_id: grantee_id,
+        mode: ShareMode::Drive,
+        joined: !already,
+        announcement,
+    }))
+}
+
+/// `POST /api/v1/shared/{session_id}/drive?st=<token>` — a co-driver steers the
+/// agent.
+///
+/// The message is delivered through the M0 [`Session::deliver_as`] path (via
+/// [`deliver_to_session_as`]) with a `Collaborator` sender, so it reaches the
+/// agent framed `[from: Bob (guest)]`, is recorded on the session, and is
+/// ordered through the same durable inbox. Owner authority is enforced: a driver
+/// the owner downgraded (Untrusted) or removed (Left) can no longer steer.
+pub async fn drive_shared(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    Json(req): Json<DriveMessageRequest>,
+) -> ServerResult<Json<DriveMessageResponse>> {
+    let message = req.message.trim().to_string();
+    if message.is_empty() {
+        return Err(ServerError::BadRequest(
+            "drive message cannot be empty".to_string(),
+        ));
+    }
+
+    let (rec, grantee_id, grant_tenant) =
+        authorize_drive(&state, &session_id, &headers, &params).await?;
+    let internal = require_tenant_session(&state, &grant_tenant, &session_id).await?;
+
+    let participant = collaborator_participant(&grantee_id, req.display_name.as_deref());
+
+    // Owner authority: a downgraded / removed driver may not steer (M7 Manage
+    // panel Remove/Downgrade are the durable roster edits this reads).
+    let events = load_session_events(&state, &session_id).await;
+    let roster = SessionRoster::from_events(&events);
+    let first_appearance = match roster.get(&grantee_id) {
+        Some(entry) => {
+            if entry.state == ParticipantState::Left {
+                audit_share(
+                    &state,
+                    &grant_tenant,
+                    "drive",
+                    &session_id,
+                    &rec.id,
+                    Some(&grantee_id),
+                    None,
+                    false,
+                    Some("driver was removed by the owner".to_string()),
+                )
+                .await;
+                return Err(ServerError::Forbidden(
+                    "drive capability was removed by the owner".to_string(),
+                ));
+            }
+            if entry.participant.trust == ParticipantTrust::Untrusted {
+                audit_share(
+                    &state,
+                    &grant_tenant,
+                    "drive",
+                    &session_id,
+                    &rec.id,
+                    Some(&grantee_id),
+                    None,
+                    false,
+                    Some("driver was downgraded by the owner".to_string()),
+                )
+                .await;
+                return Err(ServerError::Forbidden(
+                    "drive capability was downgraded by the owner; this participant may no longer \
+                     steer directly"
+                        .to_string(),
+                ));
+            }
+            false
+        }
+        None => {
+            enforce_max_drivers(&roster, &rec, &grantee_id)?;
+            true
+        }
+    };
+
+    // On the grantee's first appearance, emit the system join announcement so
+    // the agent's context reflects the new co-driver before their first message
+    // (the roster `Joined` transition itself rides the deliver_as path below).
+    if first_appearance {
+        state
+            .session_store
+            .add_session_event(
+                &session_id,
+                SessionEvent::context_injection(
+                    ContextInjectionTag::ParticipantJoined,
+                    Some(&grantee_id),
+                    render_join_announcement(&participant),
+                    now_millis(),
+                ),
+            )
+            .await?;
+    }
+
+    // Ordered, attributed delivery through the durable inbox / deliver_as.
+    deliver_to_session_as(
+        state.session_store.clone(),
+        state.task_controller.clone(),
+        None,
+        &session_id,
+        internal.session.status,
+        &message,
+        SessionDeliverer::Human,
+        Some(participant.clone()),
+    )
+    .await?;
+
+    // Metering seam (M11): report the driver steering open (no-op on OSS).
+    let open = share_open_event(
+        &rec,
+        Some(&grantee_id),
+        ShareMode::Drive,
+        ShareParticipantClass::Driver,
+    );
+    meter_share_open(&state, &open).await;
+
+    let origin = resolved_share_origin(&state);
+    audit_share(
+        &state,
+        &grant_tenant,
+        "drive",
+        &session_id,
+        &rec.id,
+        Some(&grantee_id),
+        origin.as_deref(),
+        true,
+        None,
+    )
+    .await;
+
+    Ok(Json(DriveMessageResponse {
+        session_id,
+        accepted: true,
+        attribution: participant.attribution_header(),
+        participant_id: participant.participant_id,
+        mode: ShareMode::Drive,
+    }))
+}

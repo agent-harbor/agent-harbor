@@ -579,6 +579,45 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
                 ts: datetime_ts,
             }
         }
+        ah_rest_api_contract::SessionEvent::Participant(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: format!(
+                "participant {} ({}): {:?}",
+                String::from_utf8_lossy(&event.display_name),
+                String::from_utf8_lossy(&event.participant_id),
+                event.transition
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        // Multi-participant framing the host injected (preamble / join-leave
+        // announcement / attribution). Surfaced as an info log so the audit
+        // trail is visible; the framing itself already rides on the delivered
+        // message (Multi-Participant-Sessions M1).
+        ah_rest_api_contract::SessionEvent::ContextInjection(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: format!(
+                "context injection ({:?}): {}",
+                event.tag,
+                String::from_utf8_lossy(&event.text)
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        // A login-required park (Interactive-Login-Requests M1) parks the session
+        // awaiting an interactive provider login. The dedicated "LOGIN REQUIRED"
+        // blocked-bucket card is M3; until then bridge it to an informational log
+        // so hydration stays lossless without a bespoke card here.
+        ah_rest_api_contract::SessionEvent::LoginRequired(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: format!(
+                "login required for {} (request {})",
+                String::from_utf8_lossy(&event.provider),
+                String::from_utf8_lossy(&event.request)
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
         // Click-to-open link spans are a client-side source map (M4); the core
         // task-manager model has no visible card for them. Represent them as a
         // trace-level log so hydration stays lossless without cluttering the
