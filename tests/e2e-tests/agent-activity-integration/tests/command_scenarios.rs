@@ -537,6 +537,7 @@ fn test_s4_large_output_size_indicator() {
     let now = std::time::Instant::now();
     harness2.vm().push_row(AgentActivityRow::ToolUse {
         tool_name: "test-output --stdout-bytes 15360".into(),
+        command: None,
         tool_execution_id: "large-output-exec".into(),
         last_line: Some("Completed with 15360 bytes".into()),
         completed: true,
@@ -749,6 +750,7 @@ fn test_s6_command_syntax_highlighting_simple() {
     let now = std::time::Instant::now();
     harness.vm().push_row(AgentActivityRow::ToolUse {
         tool_name: "test-output --stdout \"hello\"".into(),
+        command: None,
         tool_execution_id: "simple-cmd".into(),
         last_line: Some("hello".into()),
         completed: true,
@@ -782,6 +784,7 @@ fn test_s6_command_syntax_highlighting_pipeline() {
     let now = std::time::Instant::now();
     harness.vm().push_row(AgentActivityRow::ToolUse {
         tool_name: "test-output | test-pipeline-filter | test-pipeline-filter".into(),
+        command: None,
         tool_execution_id: "pipeline-cmd".into(),
         last_line: Some("Processed output".into()),
         completed: true,
@@ -805,6 +808,7 @@ fn test_s6_command_syntax_highlighting_chained() {
     let now = std::time::Instant::now();
     harness.vm().push_row(AgentActivityRow::ToolUse {
         tool_name: "test-exit --code 0 && test-output --stdout \"second\"".into(),
+        command: None,
         tool_execution_id: "chained-cmd".into(),
         last_line: Some("second".into()),
         completed: true,
@@ -832,6 +836,7 @@ fn test_s6_command_syntax_highlighting_all_patterns() {
     let now = std::time::Instant::now();
     harness.vm().push_row(AgentActivityRow::ToolUse {
         tool_name: "test-output --stdout \"hello\" --exit-code 0".into(),
+        command: None,
         tool_execution_id: "all-simple".into(),
         last_line: Some("hello".into()),
         completed: true,
@@ -850,6 +855,7 @@ fn test_s6_command_syntax_highlighting_all_patterns() {
     };
     harness.vm().push_row(AgentActivityRow::ToolUse {
         tool_name: "test-output | test-pipeline-filter".into(),
+        command: None,
         tool_execution_id: "all-pipeline".into(),
         last_line: Some("filtered".into()),
         completed: true,
@@ -862,6 +868,7 @@ fn test_s6_command_syntax_highlighting_all_patterns() {
     // 3. Chained commands with &&
     harness.vm().push_row(AgentActivityRow::ToolUse {
         tool_name: "test-exit --code 0 && test-output --stdout done".into(),
+        command: None,
         tool_execution_id: "all-chained".into(),
         last_line: Some("done".into()),
         completed: true,
@@ -1315,6 +1322,7 @@ fn test_s8_binary_mixed_output_visual() {
     let now = std::time::Instant::now();
     harness.vm().push_row(AgentActivityRow::ToolUse {
         tool_name: "test-binary --bytes 64 --stderr-range 16-32".into(),
+        command: None,
         tool_execution_id: "binary-exec".into(),
         last_line: Some("64 bytes (16 to stderr)".into()),
         completed: true,
