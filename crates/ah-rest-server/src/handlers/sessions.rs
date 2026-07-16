@@ -1611,6 +1611,7 @@ fn legacy_internal_session_from_summary(
                 snapshot_provider: summary
                     .workspace_provider
                     .unwrap_or_else(|| "in_place".to_string()),
+                snapshot_preference: Vec::new(),
                 mount_path: summary.workspace_path.unwrap_or_else(|| "/tmp/workspace".to_string()),
                 host: None,
                 devcontainer_details: None,
@@ -2517,6 +2518,7 @@ pub async fn create_session(
             },
             workspace: WorkspaceInfo {
                 snapshot_provider: "in_place".to_string(),
+                snapshot_preference: Vec::new(),
                 mount_path: workspace_path.clone().unwrap_or_else(|| "/tmp/workspace".to_string()),
                 host: None,
                 devcontainer_details: None,
@@ -2978,6 +2980,7 @@ async fn create_session_branch_from_request(
         runtime: parent.session.runtime.clone(),
         workspace: WorkspaceInfo {
             snapshot_provider: parent.session.workspace.snapshot_provider.clone(),
+            snapshot_preference: parent.session.workspace.snapshot_preference.clone(),
             mount_path: workspace_mount.clone(),
             host: parent.session.workspace.host.clone(),
             devcontainer_details: parent.session.workspace.devcontainer_details.clone(),
@@ -8364,6 +8367,7 @@ mod tests {
             },
             workspace: WorkspaceInfo {
                 snapshot_provider: "vm".to_string(),
+                snapshot_preference: Vec::new(),
                 mount_path: "/home/agent/agent-harbor".to_string(),
                 host: Some("ah-agent-test".to_string()),
                 devcontainer_details: None,

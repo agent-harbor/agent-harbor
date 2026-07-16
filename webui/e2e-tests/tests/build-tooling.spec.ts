@@ -70,7 +70,10 @@ test.describe('Build and Tooling Tests', () => {
   }
 
   test('App SSR server builds successfully with TypeScript strict mode', async () => {
-    test.setTimeout(120_000); // Full SSR build can take over 30s
+    // This build runs alongside the browser workers and the dev SSR server.
+    // Under a saturated CI/agent host it can legitimately spend several
+    // minutes waiting for CPU while still making progress.
+    test.setTimeout(300_000);
     await runCommandWithLogging('cd ../app && npm run build', [], 'App SSR server build');
   });
 

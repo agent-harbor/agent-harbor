@@ -75,6 +75,7 @@ fn make_task_vm(index: usize, state: TaskState) -> TaskExecutionViewModel {
             thought: format!("thinking {}", index),
         },
         AgentActivityRow::ToolUse {
+            command: None,
             tool_name: "rg".to_string(),
             tool_execution_id: format!("tool-{}", index),
             last_line: Some("Found matches".to_string()),

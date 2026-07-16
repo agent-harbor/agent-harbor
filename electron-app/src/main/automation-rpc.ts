@@ -1019,19 +1019,24 @@ export class AutomationRpcServer {
    * Interactive login handoff. Opens the automation browser as a **visible,
    * non-offscreen** window (rendered into the session compositor so a remote
    * display — wayvnc/noVNC surfaced in the WebUI — can show it) at the service's
-   * login page, using the *same* `browsers/chromium` profile the automation
-   * later drives. The user completes the login in that window; this polls
-   * `verifyLogin` until authenticated (or the timeout) and returns — the login
-   * cookies are already in the profile, so no cross-browser cookie transfer is
-   * needed. This is the spec's "surface the viewport, user logs in, resume"
-   * flow done with the real Electron browser.
+   * login page, using the *login* profile (`loginProfilePath`, or `profilePath`
+   * when the login and automation profiles coincide). The user completes the
+   * login in that window; this polls `verifyLogin` as the request's completion
+   * *detector*. On the first `authenticated` observation it runs the credential
+   * carry into the automation profile and re-verifies there (see
+   * {@link carryAndVerifyAutomationProfile}); it only returns `authenticated`
+   * once the automation profile confirms, otherwise it keeps the window alive and
+   * reports `carry_failed`. This is the spec's "surface the viewport, user logs
+   * in, carry + re-verify, resume" flow (Interactive-Login-Requests M4).
    *
-   * @param params - `{ provider, profilePath, options?: { timeout?, width?, height? } }`
-   * @returns `{ status, username? }` once authenticated (or on timeout)
+   * @param params - `{ provider, profilePath, loginProfilePath?, options?: { timeout?, width?, height? } }`
+   * @returns `{ status, username?, carryError? }`; `status` is `authenticated`
+   *   only after the automation profile re-verify passes
    */
   private async handleAwaitLogin(params: unknown): Promise<{
     status: string;
     username?: string;
+    carryError?: string;
   }> {
     const req = validateProviderLoginRequest(params, 'awaitLogin', true, MAX_LOGIN_TIMEOUT_SECS);
     const { options } = req;
@@ -1046,8 +1051,13 @@ export class AutomationRpcServer {
     const adapter = this.createAdapter(req.provider);
     const startUrl = providerUrlFor(req.provider);
 
+    // The login surface's profile: the system-Chromium *login* profile when the
+    // caller distinguishes it, otherwise the automation profile itself (legacy
+    // same-profile handoff). The window drives the login profile.
+    const loginProfilePath = req.loginProfilePath ?? req.profilePath;
+
     // Visible window (not offscreen) so the compositor/remote-display shows it.
-    const instance = await this.openBrowserAutomationInstance(req.profilePath, {
+    const instance = await this.openBrowserAutomationInstance(loginProfilePath, {
       closeOnTimeout: false,
       headless: false,
       startUrl,
@@ -1070,6 +1080,20 @@ export class AutomationRpcServer {
       let last = 'unknown';
       // Poll verifyLogin until authenticated or timeout. The window stays visible
       // the whole time so the user can complete any login/2FA steps.
+      //
+      // Interactive-Login-Requests M4 (normative decisions 6 + 7): this poll is
+      // the request's completion *detector*, not the completion itself. The first
+      // `authenticated` observation is against the *login* profile; it triggers
+      // the credential carry (login profile → automation profile) and a re-verify
+      // *against the automation profile*. The RPC only returns `authenticated`
+      // (which drives the request Pending → Completed and fires the resume seam)
+      // once the automation profile itself confirms. If the carry does not survive
+      // — the user is visibly signed in in the surface but the automation profile
+      // still reports logged-out — the RPC returns `carry_failed` and the login
+      // window is LEFT ALIVE (not torn down), so the user can retry. This is the
+      // direct fix for the 2026-07-15 Gemini false positive where the surface was
+      // torn down on a login-profile authenticated signal while `ah ask` still
+      // saw not_authenticated.
       while (Date.now() < deadline) {
         if (!this.isBrowserInstanceOpen(instance.id)) {
           throw new RpcError(
@@ -1088,8 +1112,27 @@ export class AutomationRpcServer {
           });
         }
         if (status.status === 'authenticated') {
-          const username = 'username' in status ? status.username : undefined;
-          return { status: 'authenticated', username };
+          // Detector fired against the login profile. Carry the credentials into
+          // the automation profile and re-verify there before completing.
+          const carry = await this.carryAndVerifyAutomationProfile(
+            req.provider,
+            loginProfilePath,
+            req.profilePath,
+            timeoutMs,
+          );
+          if (carry.status === 'authenticated') {
+            return { status: 'authenticated', username: carry.username };
+          }
+          // Carry did not survive into the automation profile. Surface the error,
+          // keep the login window alive, and keep polling so the user can retry.
+          if (last !== 'carry_failed') {
+            last = 'carry_failed';
+            this.sendNotification('awaitLoginStatus', {
+              provider: req.provider,
+              status: 'carry_failed',
+              carryError: carry.carryError,
+            });
+          }
         }
         await new Promise(r => setTimeout(r, 3000));
       }
@@ -1098,6 +1141,120 @@ export class AutomationRpcServer {
       // Tear down the login window; cookies persist in the profile on disk.
       await this.closeBrowserInstanceById(instance.id).catch(() => undefined);
     }
+  }
+
+  /**
+   * Interactive-Login-Requests M4 credential carry gate (normative decision 7).
+   *
+   * Runs after the login-profile detector observes `authenticated`. Re-encodes
+   * the system-Chromium *login* profile's cookies into the Electron *automation*
+   * profile store layout (`primeLinuxChromiumCookiesIntoSession` on Linux), then
+   * re-runs `verifyLogin` **against the automation profile** in a headless
+   * instance. Returns `authenticated` only when the automation profile confirms;
+   * otherwise returns `carry_failed` with a diagnostic `carryError`, leaving the
+   * caller's login window untouched so it stays alive for a retry.
+   *
+   * This is intentionally NOT a completion path: it never tears the login surface
+   * down and never reports success unless the profile the automation actually
+   * reads is authenticated.
+   */
+  private async carryAndVerifyAutomationProfile(
+    provider: ProviderType,
+    loginProfilePath: string,
+    automationProfilePath: string,
+    timeoutMs: number,
+  ): Promise<{ status: 'authenticated' | 'carry_failed'; username?: string; carryError?: string }> {
+    // 1. Credential carry: re-encode the login profile cookie store into the
+    //    automation profile's Electron session store layout.
+    try {
+      await this.carryLoginProfileCookiesIntoAutomationProfile(
+        loginProfilePath,
+        automationProfilePath,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        status: 'carry_failed',
+        carryError: `credential carry failed: ${message}`,
+      };
+    }
+
+    // 2. Carry verification gate: re-verify against the AUTOMATION profile (not
+    //    the login profile) in a headless instance. This is the exact profile
+    //    `ah ask` reads, so a pass here is the only thing that may complete the
+    //    request.
+    const adapter = this.createAdapter(provider);
+    const startUrl = providerUrlFor(provider);
+    const verifyTimeoutMs = Math.max(5000, Math.min(timeoutMs, 60000));
+    const instance = await this.openBrowserAutomationInstance(automationProfilePath, {
+      closeOnTimeout: false,
+      headless: true,
+      startUrl,
+      timeout: verifyTimeoutMs,
+    });
+    try {
+      const page = await this.attachPlaywrightToBrowserInstance(instance, verifyTimeoutMs);
+      await preparePageForProviderChecks(page, verifyTimeoutMs);
+      const frame = page.mainFrame();
+      let loginStatus = await adapter
+        .verifyLogin(frame)
+        .catch(() => ({ status: 'unknown' as const }));
+      const deadline = Date.now() + Math.min(verifyTimeoutMs, 25000);
+      while (loginStatus.status !== 'authenticated' && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        loginStatus = await adapter
+          .verifyLogin(frame)
+          .catch(() => ({ status: 'unknown' as const }));
+      }
+      if (loginStatus.status === 'authenticated') {
+        return {
+          status: 'authenticated',
+          username: 'username' in loginStatus ? loginStatus.username : undefined,
+        };
+      }
+      return {
+        status: 'carry_failed',
+        carryError: `automation profile still reports '${loginStatus.status}' after credential carry from the login profile`,
+      };
+    } finally {
+      await this.closeBrowserInstanceById(instance.id).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Re-encode the system-Chromium *login* profile's cookies into the Electron
+   * *automation* profile store layout — the credential-carry primitive for
+   * Interactive-Login-Requests M4 (normative decision 7). On Linux this reads the
+   * login profile's `--password-store=basic` Chrome-layout `Cookies` DB and
+   * primes the flat Electron session store the automation host consumes via
+   * {@link primeLinuxChromiumCookiesIntoSession}. When the login and automation
+   * profiles coincide (legacy same-profile handoff) this is still a well-defined
+   * (idempotent) prime.
+   */
+  private async carryLoginProfileCookiesIntoAutomationProfile(
+    loginProfilePath: string,
+    automationProfilePath: string,
+  ): Promise<void> {
+    const automationRoot = resolveAgentBrowserProfilePath(automationProfilePath);
+    const automationChromiumPath = ensureManagedChromiumProfilePath(automationRoot);
+    const automationSessionPath = resolveElectronSessionProfilePath(automationChromiumPath);
+    const usesManagedDefaultSession =
+      resolve(app.getPath('userData')) === resolve(automationSessionPath);
+    const automationSession = usesManagedDefaultSession
+      ? electronSession.defaultSession
+      : electronSession.fromPath(automationSessionPath);
+
+    // The source cookie DB is the LOGIN profile's managed Chromium cookie store —
+    // where the system-Chromium login surface wrote the authenticated session.
+    const loginRoot = resolveAgentBrowserProfilePath(loginProfilePath);
+    const loginChromiumPath = ensureManagedChromiumProfilePath(loginRoot);
+    const loginSessionPath = resolveElectronSessionProfilePath(loginChromiumPath);
+    const loginCookieDbPath = resolveManagedChromiumCookieDbPath(
+      loginSessionPath,
+      loginChromiumPath,
+    );
+
+    await primeLinuxChromiumCookiesIntoSession(automationSession, loginCookieDbPath);
   }
 
   private async handleVerifyLoginStatus(params: unknown): Promise<{
@@ -3862,11 +4019,13 @@ function validateProviderLoginRequest(
 ): {
   provider: ProviderType;
   profilePath: string;
+  loginProfilePath?: string;
   options: { timeout?: number; width?: number; height?: number; engine?: BrowserEngineDirective };
 } {
   const req = params as {
     provider: ProviderType;
     profilePath: string;
+    loginProfilePath?: unknown;
     options?: unknown;
   };
   if (!req || typeof req.provider !== 'string' || typeof req.profilePath !== 'string') {
@@ -3882,9 +4041,27 @@ function validateProviderLoginRequest(
     );
   }
 
+  // The *login* profile is where the system-Chromium login surface writes its
+  // cookies; the automation `profilePath` is what `ah ask` later reads. They
+  // differ whenever the login runs in a real system Chromium (the spec's normal
+  // case). When absent, the login and automation profiles coincide (the legacy
+  // same-profile handoff) — the carry gate still re-verifies the automation
+  // profile before completing.
+  let loginProfilePath: string | undefined;
+  if (req.loginProfilePath !== undefined) {
+    if (typeof req.loginProfilePath !== 'string' || req.loginProfilePath.trim() === '') {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidParams,
+        `${methodName} loginProfilePath must be a non-empty string when provided`,
+      );
+    }
+    loginProfilePath = req.loginProfilePath;
+  }
+
   return {
     provider: req.provider,
     profilePath: req.profilePath,
+    loginProfilePath,
     options: validateLoginRpcOptions(req.options, allowZeroTimeout, maxTimeoutSecs),
   };
 }

@@ -89,14 +89,62 @@ class InterposeStatusTests(unittest.TestCase):
 
 
 class NimBootstrapScriptTests(unittest.TestCase):
+    @staticmethod
+    def _script() -> str:
+        return (
+            Path(__file__).parent / "scripts/builtin/bench-nim-bootstrap.sh"
+        ).read_text()
+
     def test_nimble_vendor_submodules_are_preseeded(self) -> None:
-        script = (Path(__file__).parent / "scripts/builtin/bench-nim-bootstrap.sh").read_text()
+        script = self._script()
 
         self.assertIn("ah_preseed_git_submodules()", script)
         self.assertIn("git -C \"$inspect_root\" config -f .gitmodules", script)
         self.assertIn("git -C \"$inspect_root\" ls-tree HEAD \"$submodule_path\"", script)
         self.assertIn("ah_preseed_git_submodules dist/nimble", script)
         self.assertIn("ah_remove_nested_git_dirs_under dist/nimble", script)
+
+    def test_posix_nim_backend_matches_the_wrapped_compiler(self) -> None:
+        script = self._script()
+
+        self.assertIn("nim_host_cc=$(command -v cc)", script)
+        self.assertIn('"$nim_host_cc" -dM -E -', script)
+        self.assertIn("^#define __clang__ ", script)
+        self.assertIn('--clang.exe:"$nim_host_cc"', script)
+        self.assertIn('--clang.linkerexe:"$nim_host_cc"', script)
+        self.assertIn("^#define __GNUC__ ", script)
+        self.assertIn('--gcc.exe:"$nim_host_cc"', script)
+        self.assertIn('--gcc.linkerexe:"$nim_host_cc"', script)
+        self.assertNotIn("--clang.exe:cc", script)
+        self.assertNotIn("--clang.linkerexe:cc", script)
+
+
+class ConfigSelectionTests(unittest.TestCase):
+    def test_custom_script_matrix_honors_config_filter(self) -> None:
+        matrix = ah_bench._build_script_matrix(
+            sandbox="both",
+            fs_arg="disable,agentfs-interpose",
+        )
+
+        filtered = ah_bench._filter_configs(matrix, "in-place")
+
+        self.assertEqual([config.name for config in filtered], ["in-place"])
+
+    def test_config_filter_preserves_matrix_order(self) -> None:
+        matrix = ah_bench._build_script_matrix(
+            sandbox="both",
+            fs_arg="disable,agentfs-interpose",
+        )
+
+        filtered = ah_bench._filter_configs(
+            matrix,
+            " sandbox-agentfs-interpose, vanilla-worktree ",
+        )
+
+        self.assertEqual(
+            [config.name for config in filtered],
+            ["vanilla-worktree", "sandbox-agentfs-interpose"],
+        )
 
 
 class CellNamePlatformGateTests(unittest.TestCase):

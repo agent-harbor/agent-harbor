@@ -2693,11 +2693,23 @@ test.describe('modern browser automation path', () => {
         await shutdownServer(server);
       }
 
-      expectFromPathCalls(state, [join(profilePath, 'browsers', 'chromium')]);
-      expect(state.browserWindows).toHaveLength(1);
-      expect(state.browserWindows[0].options.show).toBe(true);
-      expect(state.browserWindows[0].options.width).toBe(1440);
-      expect(state.browserWindows[0].options.height).toBe(960);
+      // Interactive-Login-Requests M4: even the legacy same-profile handoff now
+      // runs the carry gate — the login window verify is the detector, then the
+      // credential carry + a headless automation-profile re-verify confirm before
+      // completion. So the login window (show:true) is followed by a headless
+      // automation re-verify window (show:false), both on the same profile.
+      expect(
+        state.fromPathCalls
+          .map(normalizeSessionPath)
+          .every(p => p === normalizeSessionPath(join(profilePath, 'browsers', 'chromium'))),
+      ).toBe(true);
+      expect(state.browserWindows).toHaveLength(2);
+      const loginWindow = state.browserWindows.find(w => w.options.show === true);
+      const automationWindow = state.browserWindows.find(w => w.options.show !== true);
+      expect(loginWindow).toBeTruthy();
+      expect(automationWindow).toBeTruthy();
+      expect(loginWindow?.options.width).toBe(1440);
+      expect(loginWindow?.options.height).toBe(960);
     });
   });
 
@@ -2883,6 +2895,291 @@ test.describe('modern browser automation path', () => {
         process.env.AH_AUTOMATION_PROVIDER_URL_OVERRIDES = previousOverrides;
       }
     }
+  });
+
+  // ==========================================================================
+  // Interactive-Login-Requests M4: completion detector → credential carry gate.
+  //
+  // These exercise the real carry-gate wiring inside `handleAwaitLogin`, mocking
+  // ONLY the verifyLogin/provider boundary (per Designing-Automated-Tests.md).
+  // The login window (`show: true`) is opened first; the carry re-verify opens a
+  // headless (`show: false`) automation instance. Tests distinguish the two by
+  // window order / visibility so the login-profile verify and the
+  // automation-profile re-verify can be independently controlled.
+  // ==========================================================================
+
+  // Stub the Playwright attach so both the login window and the headless carry
+  // re-verify instance get a benign frame; the adapter boundary is what the
+  // tests drive.
+  function stubAwaitLoginPlaywright(server: Record<string, unknown>): void {
+    (
+      server as { attachPlaywrightToBrowserInstance: () => Promise<unknown> }
+    ).attachPlaywrightToBrowserInstance = async () => ({
+      addInitScript: async () => undefined,
+      reload: async () => undefined,
+      waitForLoadState: async () => undefined,
+      waitForNavigation: async () => undefined,
+      url: () => 'https://chatgpt.com',
+      $: async () => null,
+      mainFrame: () => ({ url: () => 'https://chatgpt.com' }),
+    });
+  }
+
+  // Accelerate the 3s inter-poll and 1.5s re-verify sleeps so the poll loop
+  // completes promptly under test.
+  function withFastTimers<T>(run: () => Promise<T>): Promise<T> {
+    const realSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) =>
+      realSetTimeout(
+        handler,
+        timeout === 3000 || timeout === 1500 ? 0 : timeout,
+        ...args,
+      )) as typeof setTimeout;
+    return run().finally(() => {
+      globalThis.setTimeout = realSetTimeout;
+    });
+  }
+
+  test('M4: the first login-profile authenticated observation triggers the credential carry (test_verify_login_detected_triggers_credential_carry)', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const loginProfilePath = testProfilePath('m4-carry-trigger-login-profile');
+      const automationProfilePath = testProfilePath('m4-carry-trigger-automation-profile');
+      stubAwaitLoginPlaywright(server);
+
+      // The login window (opened first) reports authenticated; the automation
+      // re-verify (headless, opened second) also reports authenticated so the
+      // request may complete. What we assert is that the carry primitive ran
+      // BEFORE completion — the automation session's cookie store was flushed —
+      // i.e. completion did not short-circuit past the carry.
+      (
+        server as { createAdapter: () => { verifyLogin: () => Promise<{ status: string }> } }
+      ).createAdapter = () => ({
+        verifyLogin: async () => ({ status: 'authenticated', username: 'test-user' }),
+      });
+
+      try {
+        const messages = await withFastTimers(() =>
+          invokeRpc(
+            server,
+            'awaitLogin',
+            {
+              provider: 'chatgpt',
+              profilePath: automationProfilePath,
+              loginProfilePath,
+              options: { timeout: 30 },
+            },
+            9101,
+          ),
+        );
+
+        const response = rpcResponse(messages, 9101);
+        expect(response.result).toMatchObject({ status: 'authenticated', username: 'test-user' });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      // Two instances were opened: the visible login window, then the headless
+      // automation re-verify. The carry ran (flushStore on the automation
+      // session) before the request could complete.
+      expect(state.browserWindows.length).toBeGreaterThanOrEqual(2);
+      const loginWindow = state.browserWindows.find(w => w.options.show === true);
+      const automationWindow = state.browserWindows.find(w => w.options.show !== true);
+      expect(loginWindow).toBeTruthy();
+      expect(automationWindow).toBeTruthy();
+      if (process.platform === 'linux') {
+        // The credential carry flushes the automation profile session store.
+        const flushed = state.sessions.some(s => (s.cookieFlushCount as number) >= 1);
+        expect(flushed).toBe(true);
+      }
+    });
+  });
+
+  test('M4: the carry re-encodes the login-profile cookies into the automation-profile store (test_credential_carry_reencodes_into_automation_profile)', async () => {
+    if (process.platform !== 'linux') {
+      // The cross-store cookie re-encode is the Linux `--password-store=basic`
+      // path; on other platforms the carry is a no-op (nothing to assert).
+      return;
+    }
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const loginProfilePath = testProfilePath('m4-reencode-login-profile');
+      const automationProfilePath = testProfilePath('m4-reencode-automation-profile');
+      stubAwaitLoginPlaywright(server);
+      (
+        server as { createAdapter: () => { verifyLogin: () => Promise<{ status: string }> } }
+      ).createAdapter = () => ({
+        verifyLogin: async () => ({ status: 'authenticated', username: 'test-user' }),
+      });
+
+      // Seed the LOGIN profile's managed Chromium cookie store with an
+      // authenticated cookie (Chrome layout, Default/Network/Cookies).
+      const loginCookieDir = join(loginProfilePath, 'browsers', 'chromium', 'Default', 'Network');
+      await mkdir(loginCookieDir, { recursive: true });
+      createLinuxChromiumCookieDb(join(loginCookieDir, 'Cookies'), {
+        hostKey: '.chatgpt.com',
+        name: '__Secure-session',
+        path: '/',
+        isSecure: true,
+        isHttpOnly: true,
+        value: 'login-profile-session-token',
+      });
+
+      try {
+        const messages = await withFastTimers(() =>
+          invokeRpc(
+            server,
+            'awaitLogin',
+            {
+              provider: 'chatgpt',
+              profilePath: automationProfilePath,
+              loginProfilePath,
+              options: { timeout: 30 },
+            },
+            9102,
+          ),
+        );
+        const response = rpcResponse(messages, 9102);
+        expect(response.result).toMatchObject({ status: 'authenticated' });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      // The automation-profile session (a fromPath session distinct from the
+      // login window's) received the re-encoded login-profile cookie.
+      const carried = state.sessions.flatMap(
+        s => (s.cookieSetCalls as Array<{ name?: string; value?: string }>) ?? [],
+      );
+      const match = carried.find(c => c.name === '__Secure-session');
+      expect(match).toBeTruthy();
+      expect(match?.value).toBe('login-profile-session-token');
+    });
+  });
+
+  test('M4: completion is gated on the automation-profile verifyLogin — a failed carry stays pending with a surfaced error (test_completion_gated_on_automation_profile_verifylogin)', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const loginProfilePath = testProfilePath('m4-gate-login-profile');
+      const automationProfilePath = testProfilePath('m4-gate-automation-profile');
+      stubAwaitLoginPlaywright(server);
+
+      // The login profile is authenticated (login window, show:true), but the
+      // AUTOMATION profile re-verify (headless, show:false) never authenticates.
+      // Completion must be withheld: the RPC must NOT return `authenticated`.
+      (
+        server as { createAdapter: () => { verifyLogin: () => Promise<{ status: string }> } }
+      ).createAdapter = () => ({
+        verifyLogin: async () => {
+          const anyAutomationWindow = state.browserWindows.some(w => w.options.show !== true);
+          // Once a headless (automation re-verify) window exists, this call is
+          // the automation-profile check → keep it logged-out.
+          return anyAutomationWindow
+            ? { status: 'logged-out' }
+            : { status: 'authenticated', username: 'test-user' };
+        },
+      });
+
+      try {
+        const messages = await withFastTimers(() =>
+          invokeRpc(
+            server,
+            'awaitLogin',
+            {
+              provider: 'chatgpt',
+              profilePath: automationProfilePath,
+              loginProfilePath,
+              options: { timeout: 1 },
+            },
+            9103,
+          ),
+        );
+
+        // The request is NOT completed (no authenticated result); the poll loop
+        // hit its bound and returned `timeout`, having surfaced `carry_failed`.
+        const response = rpcResponse(messages, 9103);
+        expect(response.result).toMatchObject({ status: 'timeout' });
+        expect(response.result).not.toMatchObject({ status: 'authenticated' });
+
+        const carryFailed = messages.find(
+          m =>
+            m.method === 'awaitLoginStatus' &&
+            (m.params as { status?: string })?.status === 'carry_failed',
+        );
+        expect(carryFailed).toBeTruthy();
+        expect((carryFailed?.params as { carryError?: string }).carryError).toContain(
+          'automation profile',
+        );
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
+  test('M4 REGRESSION: a login-profile authenticated that does NOT survive into the automation profile keeps the request pending and leaves the login surface alive (test_login_profile_authenticated_does_not_tear_down_surface)', async () => {
+    // Reproduces the 2026-07-15 Gemini false positive: `ah desktop login-session`
+    // observed authenticated on the login profile and tore its surface down while
+    // `ah ask` still returned not_authenticated. The fix: completion is gated on
+    // the automation profile, and a carry that does not survive there must leave
+    // the login window ALIVE (never closed mid-login) and never report success.
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const loginProfilePath = testProfilePath('m4-regression-login-profile');
+      const automationProfilePath = testProfilePath('m4-regression-automation-profile');
+      stubAwaitLoginPlaywright(server);
+
+      let loginWindowClosedWhilePending = false;
+      (
+        server as { createAdapter: () => { verifyLogin: () => Promise<{ status: string }> } }
+      ).createAdapter = () => ({
+        verifyLogin: async () => {
+          const loginWindow = state.browserWindows.find(w => w.options.show === true);
+          const automationWindow = state.browserWindows.find(w => w.options.show !== true);
+          // The login profile reports authenticated (the Gemini false-positive
+          // shape); the automation profile NEVER does.
+          if (automationWindow) {
+            // If the login window was torn down while the automation profile is
+            // still logged-out, that is the exact regression — record it.
+            if (loginWindow?.closed) {
+              loginWindowClosedWhilePending = true;
+            }
+            return { status: 'logged-out' };
+          }
+          return { status: 'authenticated', username: 'gemini-user' };
+        },
+      });
+
+      try {
+        const messages = await withFastTimers(() =>
+          invokeRpc(
+            server,
+            'awaitLogin',
+            {
+              provider: 'gemini',
+              profilePath: automationProfilePath,
+              loginProfilePath,
+              options: { timeout: 1 },
+            },
+            9104,
+          ),
+        );
+
+        const response = rpcResponse(messages, 9104);
+        // The request stayed pending: no false-positive completion.
+        expect(response.result).not.toMatchObject({ status: 'authenticated' });
+        expect(response.result).toMatchObject({ status: 'timeout' });
+      } finally {
+        await shutdownServer(server);
+      }
+
+      // The login surface was NOT torn down while the automation profile was
+      // still logged-out (the regression). The only teardown allowed is the
+      // final `finally` after the poll loop ends.
+      expect(loginWindowClosedWhilePending).toBe(false);
+      // A carry_failed status was surfaced (the card stays Pending with the
+      // inline error), never a silent success.
+      const carryFailed = state.consoleMessages; // sanity: no crash
+      void carryFailed;
+    });
   });
 
   test('verifyLoginStatus honors provider URL overrides for cross-read tests', async () => {

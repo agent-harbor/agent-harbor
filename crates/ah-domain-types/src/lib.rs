@@ -22,6 +22,7 @@ pub mod desktop_session;
 pub mod executor_features;
 pub mod experimental_features;
 pub mod fs_snapshots;
+pub mod login_surface;
 pub mod mcp;
 pub mod multi_os;
 pub mod remote_view;

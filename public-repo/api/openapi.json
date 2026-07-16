@@ -12630,6 +12630,13 @@
           "mountPath": {
             "type": "string"
           },
+          "snapshotPreference": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ordered filesystem snapshot provider preferences retained from task\ncreation. The executor uses the first entry when a working-copy mode\nrequires an explicit provider; an empty list preserves auto/default\nselection."
+          },
           "snapshotProvider": {
             "type": "string"
           }

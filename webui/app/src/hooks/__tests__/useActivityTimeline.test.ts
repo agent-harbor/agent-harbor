@@ -341,6 +341,25 @@ describe('useActivityTimeline - Event Conversion', () => {
         expect((card!.content as RanContent).command).toBe('cargo build');
       });
 
+      // FM2: real agents (Claude Code, Codex) emit the shell tool as `Bash`
+      // (capital B). The RAN card must render the actual command line, not the
+      // tool name. Regression guard for the case-insensitive shell-tool match.
+      it('test_activity_ran_card_renders_command_line', () => {
+        const command = 'echo "hello from terminal" > terminal-output.txt';
+        const event = createToolExecutionEvent('Bash', {
+          command,
+          cwd: '/tmp/workspace',
+        });
+        const card = convertSessionEventToCard(event);
+
+        expect(card).not.toBeNull();
+        expect(card!.type).toBe('ran');
+        const rendered = (card!.content as RanContent).command;
+        // The card renders the real command, not the tool name.
+        expect(rendered).toBe(command);
+        expect(rendered).not.toContain('Bash');
+      });
+
       it('test_read_tool_formats_path', () => {
         const event = createToolExecutionEvent('Read', { file_path: '/src/main.rs' });
         const card = convertSessionEventToCard(event);

@@ -36,16 +36,31 @@
 //! [`missed_exec`]). This is the H3-required external observer for the exec
 //! tail (a rewritten `execve` resets an in-process `SIGSYS` handler).
 //!
-//! x86_64-linux only.
+//! Linux x86_64 + aarch64. The orchestration (follow exec chain → inject → scan
+//! → body-patch → arm backstop → detach → notifier) is arch-agnostic once it
+//! calls the arch-mapped `driver` / `elf_loader` / `hybrid` / `notifier` modules;
+//! only the syscall numbers and the raw-syscall-site scanner differ per arch, and
+//! those are `cfg`-selected below. The x86_64 codegen is unchanged.
 
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 
 use crate::Result;
 use crate::error::StaticInjectError;
-use crate::{hybrid, notifier, scan_syscall_sites, spawn_and_follow_to_terminal_exec};
+use crate::{hybrid, notifier, spawn_and_follow_to_terminal_exec};
+
+// The raw-syscall-site scanner is arch-specific (`0f 05` on x86_64, `svc #0` on
+// aarch64). Alias the arch-mapped scanner to a single name so the launcher body
+// stays identical across arches.
+#[cfg(target_arch = "x86_64")]
+use crate::scan_syscall_sites;
+#[cfg(target_arch = "aarch64")]
+use crate::scan_syscall_sites_aarch64 as scan_syscall_sites;
 
 /// Absolute path of the injectable hybrid shim `.so` built by this crate's
 /// `build.rs` (the freestanding H1/H2/H3 cdylib), overridable at runtime with
@@ -97,7 +112,9 @@ pub struct HybridLaunchOutcome {
 
 /// x86_64 `execve` / `execveat` syscall numbers (the exec sites we patch and
 /// the backstop routes to USER_NOTIF).
+#[cfg(target_arch = "x86_64")]
 const NR_EXECVE: i64 = 59;
+#[cfg(target_arch = "x86_64")]
 const NR_EXECVEAT: i64 = 322;
 
 /// SBI-H5 non-exec syscall numbers (x86_64) the in-tracee file/connect policies
@@ -107,20 +124,59 @@ const NR_EXECVEAT: i64 = 322;
 /// `AH_H5_FS_INTERPOSE_PREFIX`. The C installer (`ah_h1_install`) selects the
 /// right policy per site from the `nr` we pass alongside each site address, so
 /// wiring these here is just "also patch these classified sites".
+#[cfg(target_arch = "x86_64")]
 const NR_CONNECT: i64 = 42;
+#[cfg(target_arch = "x86_64")]
 const NR_OPENAT: i64 = 257;
+#[cfg(target_arch = "x86_64")]
 const NR_MKDIRAT: i64 = 258;
+#[cfg(target_arch = "x86_64")]
 const NR_UNLINKAT: i64 = 263;
+#[cfg(target_arch = "x86_64")]
 const NR_RENAMEAT: i64 = 264;
+#[cfg(target_arch = "x86_64")]
 const NR_RENAMEAT2: i64 = 316;
 /// SBI-F1: the byte-lifecycle syscalls a forwarded openat implies. A write/close
 /// (and best-effort read) on a synthetic fd minted at openat time must be caught
 /// at ITS OWN patched site so the actual file bytes reach the AgentFS daemon by
 /// handle. The in-tracee policy fast-passes any fd NOT in its synthetic table,
 /// so patching these sites is harmless for unrelated I/O.
+#[cfg(target_arch = "x86_64")]
 const NR_READ: i64 = 0;
+#[cfg(target_arch = "x86_64")]
 const NR_WRITE: i64 = 1;
+#[cfg(target_arch = "x86_64")]
 const NR_CLOSE: i64 = 3;
+
+/// aarch64 (asm-generic ABI) `execve` / `execveat` syscall numbers.
+#[cfg(target_arch = "aarch64")]
+const NR_EXECVE: i64 = 221;
+#[cfg(target_arch = "aarch64")]
+const NR_EXECVEAT: i64 = 281;
+
+/// SBI-H5 non-exec syscall numbers (aarch64, asm-generic ABI) — the aarch64
+/// analogue of the x86_64 set above. Same semantics: `connect` redirect + the
+/// file-mutating ops forwarded to the AgentFS interpose socket, selected per site
+/// by the C installer from the `nr` we pass.
+#[cfg(target_arch = "aarch64")]
+const NR_CONNECT: i64 = 203;
+#[cfg(target_arch = "aarch64")]
+const NR_OPENAT: i64 = 56;
+#[cfg(target_arch = "aarch64")]
+const NR_MKDIRAT: i64 = 34;
+#[cfg(target_arch = "aarch64")]
+const NR_UNLINKAT: i64 = 35;
+#[cfg(target_arch = "aarch64")]
+const NR_RENAMEAT: i64 = 38;
+#[cfg(target_arch = "aarch64")]
+const NR_RENAMEAT2: i64 = 276;
+/// SBI-F1 byte-lifecycle syscalls (aarch64) — see the x86_64 doc above.
+#[cfg(target_arch = "aarch64")]
+const NR_READ: i64 = 63;
+#[cfg(target_arch = "aarch64")]
+const NR_WRITE: i64 = 64;
+#[cfg(target_arch = "aarch64")]
+const NR_CLOSE: i64 = 57;
 
 /// True when the site's `nr` is a SBI-H5 non-exec interpose target (file
 /// mutation or connect). The installer only meaningfully patches these when the

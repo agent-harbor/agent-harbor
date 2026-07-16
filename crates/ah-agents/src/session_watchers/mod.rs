@@ -77,6 +77,7 @@ pub mod codex;
 pub mod goose;
 pub mod grok;
 pub mod opencode;
+pub mod recorder_ingest;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -540,8 +541,12 @@ pub async fn create_watcher_for_path(
 pub struct IncrementalJsonlParser {
     /// Current byte offset in the file
     offset: u64,
-    /// Buffer for incomplete lines (partial JSON that spans reads)
-    line_buffer: String,
+    /// Raw bytes for an incomplete line (partial JSON that spans reads).
+    ///
+    /// Keeping this buffer as bytes is important because an append/read
+    /// boundary may fall inside a multi-byte UTF-8 code point. Decoding only
+    /// after the terminating newline arrives preserves the original text.
+    line_buffer: Vec<u8>,
 }
 
 impl IncrementalJsonlParser {
@@ -549,7 +554,7 @@ impl IncrementalJsonlParser {
     pub fn new(start_offset: u64) -> Self {
         Self {
             offset: start_offset,
-            line_buffer: String::new(),
+            line_buffer: Vec::new(),
         }
     }
 
@@ -571,38 +576,28 @@ impl IncrementalJsonlParser {
     ///
     /// An iterator of (offset, json_string) pairs for each complete line.
     pub fn parse_new_content(&mut self, content: &[u8]) -> Vec<(u64, String)> {
-        let text = String::from_utf8_lossy(content);
         let mut results = Vec::new();
-        let mut line_start = self.offset;
+        let buffered_start = self.offset.saturating_sub(self.line_buffer.len() as u64);
+        self.line_buffer.extend_from_slice(content);
 
-        // Prepend any buffered partial line
-        let full_text = if self.line_buffer.is_empty() {
-            text.to_string()
-        } else {
-            let buffered = std::mem::take(&mut self.line_buffer);
-            line_start = self.offset - buffered.len() as u64;
-            format!("{}{}", buffered, text)
-        };
-
-        // Split into lines
-        let mut lines_iter = full_text.split('\n').peekable();
-        let mut current_offset = line_start;
-
-        while let Some(line) = lines_iter.next() {
-            if lines_iter.peek().is_none() {
-                // This is the last segment - might be incomplete
-                if !line.is_empty() {
-                    // Buffer the incomplete line
-                    self.line_buffer = line.to_string();
-                }
-            } else {
-                // Complete line
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    results.push((current_offset, trimmed.to_string()));
-                }
-                current_offset += line.len() as u64 + 1; // +1 for the newline
+        // A newline terminates the entire JSON record, so decoding here cannot
+        // mistake a valid UTF-8 prefix for malformed input merely because a
+        // previous file read ended in the middle of a code point.
+        let mut consumed = 0;
+        while let Some(relative_newline) =
+            self.line_buffer[consumed..].iter().position(|byte| *byte == b'\n')
+        {
+            let newline = consumed + relative_newline;
+            let line = String::from_utf8_lossy(&self.line_buffer[consumed..newline]);
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                results.push((buffered_start + consumed as u64, trimmed.to_string()));
             }
+            consumed = newline + 1;
+        }
+
+        if consumed > 0 {
+            self.line_buffer.drain(..consumed);
         }
 
         // Update offset to end of parsed content
@@ -774,6 +769,29 @@ mod tests {
         let results2 = parser.parse_new_content(chunk2);
         assert_eq!(results2.len(), 1);
         assert!(results2[0].1.contains("hello"));
+        assert!(!parser.has_partial_line());
+    }
+
+    #[test]
+    fn test_incremental_parser_preserves_multibyte_utf8_across_reads() {
+        let mut parser = IncrementalJsonlParser::new(0);
+        let line = "{\"content\":\"truncate…without corruption\"}\n";
+        let mut results = Vec::new();
+
+        // One byte per read exercises boundaries after every byte of the
+        // three-byte ellipsis as well as ordinary partial JSON boundaries.
+        for byte in line.as_bytes() {
+            results.extend(parser.parse_new_content(std::slice::from_ref(byte)));
+        }
+
+        assert_eq!(
+            results,
+            vec![(
+                0,
+                "{\"content\":\"truncate…without corruption\"}".to_string()
+            )]
+        );
+        assert_eq!(parser.offset(), line.len() as u64);
         assert!(!parser.has_partial_line());
     }
 

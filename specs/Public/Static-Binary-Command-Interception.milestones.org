@@ -72,8 +72,19 @@
 
 ** M5: SBI-A aarch64 port (REQUIRES ARM64 hardware)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :END:
+
+   H1 (the reusable A64 hooking primitive: svc scanner + fixed-width decoder +
+   branch relocator + 16-byte abs-jump body-patch + trampoline) is DONE and
+   proven on real aarch64 hardware — landed upstream in nim-stackable-hooks dev
+   (~linux_raw_syscalls_aarch64.nim~, commit 20085ca) and vendored into
+   ~csrc/stackable_linux_bodypatch_aarch64.c~ + ~src/bodypatch_aarch64.rs~ +
+   ~src/syscall_scan.rs~ (aarch64). ~cargo test -p ah-static-inject --lib~ = 19
+   passed in an aarch64 Linux VM (incl. 4 execute-on-HW bodypatch tests). The
+   REMAINDER (driver GETREGSET, seccomp, ucontext, brk trap, ELF relocs, shim
+   asm, and the end-to-end inject→patch→arm→detach→route fixture) is the
+   larger, still-open part below.
 
    Everything is host-gated: on non-x86_64 the C compile is skipped
    (~build.rs~ L45), tests skip, ~StaticInjectError::PlatformUnsupported~ is
@@ -83,36 +94,282 @@
    ~dev~ first (mirroring the x86_64 ones), then vendor into ~ah-static-inject/csrc/~.
 *** Deliverables
     The x86_64 reference maps to the following aarch64 equivalents:
-    - [ ] Syscall instruction: ~0f 05~ → ~svc #0~ (~d4 00 00 01~) in the ~.text~ scanner (~src/syscall_scan.rs~, ~csrc/h1_installer.c~). A64 is fixed 4-byte (no variable-length decode).
-    - [ ] Syscall reg ABI: nr ~rax~/args ~rdi rsi rdx r10 r8 r9~/ret ~rax~ → nr ~x8~/args ~x0..x5~/ret ~x0~ (all in-tracee policies: ~csrc/h1_installer.c~, ~agentfs_fs_client.c~).
-    - [ ] Decoder + branch relocation: ~decode_one_x86_64~ + ~relocate_window~ (rel32/rel8) → A64 fixed-width; relocate ~b~/~bl~ (imm26 ±128 MB), ~b.cond~/~cbz~/~tbz~ (~csrc/stackable_linux_bodypatch.c~).
-    - [ ] Absolute-jump body-patch: ~movabs r11,hook; jmp r11~ (13 B) → ~ldr x16,#8; br x16; .quad target~ (16 B).
-    - [ ] ptrace registers: ~PTRACE_GETREGS/SETREGS~ ~user_regs_struct~ → ~PTRACE_GETREGSET~ + ~NT_PRSTATUS~ iovec, aarch64 layout (pc/sp/regs[31]) (~src/driver.rs~, ~exec_follow.rs~, ~notifier.rs~).
-    - [ ] seccomp filter: ~AUDIT_ARCH_X86_64~ → ~AUDIT_ARCH_AARCH64~; same PC-range logic (~csrc/h3_backstop.c~ L104).
-    - [ ] Signal ucontext: fixed x86_64 ~mcontext.gregs[]~ offsets → aarch64 ~mcontext_t~ (pc/regs[]) (~csrc/h3_backstop.c~ ~L294).
-    - [ ] Breakpoint trap: ~0xCC~ (INT3) → ~brk #0~ (~d4 20 00 00~); ~SIGTRAP~ on both (~driver.rs~ ~run_blob_with_trap~, elf_loader ctor).
-    - [ ] ELF relocations: ~R_X86_64_RELATIVE/GLOB_DAT/JUMP_SLOT/64/TPOFF64~ → ~R_AARCH64_RELATIVE/GLOB_DAT/JUMP_SLOT/ABS64/TLS_TPREL64~ (~src/elf_loader.rs~).
-    - [ ] Shim ~raw_syscall~/opcodes: inline ~asm!("syscall")~ → ~asm!("svc #0")~ (~ah-command-trace-shim-static~).
+    - [X] Syscall instruction: ~0f 05~ → ~svc #0~ (~d4 00 00 01~) in the ~.text~ scanner (~src/syscall_scan.rs~ ~scan_syscall_sites_aarch64~). A64 is fixed 4-byte (no variable-length decode). DONE + unit-tested.
+    - [X] Syscall reg ABI: nr ~rax~/args ~rdi rsi rdx r10 r8 r9~/ret ~rax~ → nr ~x8~/args ~x0..x5~/ret ~x0~. SBI-A5a: the in-tracee EXEC route policy is A64-ported (~csrc/h1_installer_aarch64.c~) — the hand-written A64 hook stub captures the live exec args ~x0/x1/x2~, calls ~ah_h2_exec_policy(nr, x0, x1, x2, 0)~ under an AAPCS64 frame, and on Local/miss re-issues ~movz x8,#nr; svc #0~ (passthrough); the policy renders the command + issues the ~AllowlistMatchConsume~ RPC + re-execs the Route argv via ~stackable_linux_aarch64_raw_syscall6~ (all aarch64 nrs). The scanner classifies by ~movz x8,#nr~ (DONE). SBI-A5c-1 additionally A64-ports the in-tracee NON-EXEC H5 FILE policy: the ~AH_HOOK_H5_NONEXEC~ hook stub saves the full caller-saved set ~x0..x15~, calls ~ah_h5_file_policy(nr, x0..x4)~ under an AAPCS64 frame, and honors the ~{skip, rc}~ protocol returned in ~x0:x1~ (the A64 analogue of the x86_64 ~rax:rdx~ pair) — on SKIP it puts the synthetic ~rc~ in ~x0~ and branches back past the site WITHOUT re-issuing the ~svc~; on PASSTHROUGH it re-issues ~movz x8,#nr; svc #0~ and replays the relocated tail. The SBI-F1 AgentFS SSZ ~FsRequest~ byte-forwarding client is ported to ~csrc/agentfs_fs_client_aarch64.c~ (wire bytes identical — LE SSZ is arch-agnostic; only the raw-syscall nrs change: read=63 write=64 close=57 socket=198 connect=203 setsockopt=208 getpid=172 getppid=173 getuid=174 getgid=176 memfd_create=279 openat=56, cross-checked against the VM's ~<asm-generic/unistd.h>~). The H5 connect-redirect policy + the AgentFS notifier (F2/F3) remain x86_64-only.
+    - [X] Decoder + branch relocation: ~decode_one_x86_64~ + ~relocate_window~ (rel32/rel8) → A64 fixed-width decode + relocate ~b~/~bl~ (imm26 ±128 MB), ~b.cond~/~cbz~/~cbnz~ (imm19), ~tbz~/~tbnz~ (imm14); refuses ~adr~/~adrp~/~ldr~-literal (~csrc/stackable_linux_bodypatch_aarch64.c~). DONE + proven on HW.
+    - [X] Absolute-jump body-patch: ~movabs r11,hook; jmp r11~ (13 B) → ~ldr x16,#8; br x16; .quad target~ (16 B) + ~__clear_cache~. DONE + proven on HW (patched fn routes to hook).
+    - [X] ptrace registers: ~PTRACE_GETREGS/SETREGS~ ~user_regs_struct~ → ~PTRACE_GETREGSET~ + ~NT_PRSTATUS~ iovec, aarch64 layout (pc/sp/regs[31]) (~src/driver.rs~, ~exec_follow.rs~, ~notifier.rs~). SBI-A2: the ~TraceeSession~ driver is ported (~src/driver_aarch64.rs~, mapped to the ~driver~ path) — GETREGSET/SETREGSET register save/restore, ~svc #0~ syscall injection (nr ~x8~, args ~x0..x5~, ret ~x0~), ~NT_ARM_TLS~ ~tpidr_el0~ thread pointer, ~x30~ link-register blob/fn returns. DONE + tested on aarch64 HW (see Verification). ~exec_follow.rs~/~notifier.rs~ still call the x86_64 driver and are ported later (H4b/H3).
+    - [X] seccomp filter: ~AUDIT_ARCH_X86_64~ → ~AUDIT_ARCH_AARCH64~ (~0xc00000b7~); same PC-range logic. SBI-A5b: ported to ~csrc/h3_backstop_aarch64.c~ (a SEPARATE file so ~csrc/h3_backstop.c~ / the x86_64 build stays byte-identical), compiled into the aarch64 hybrid shim by ~build.rs~ alongside ~h1_installer_aarch64.c~ (verified still ~0 DT_NEEDED~ / 0 undefined dynsyms). The classic-BPF program layout (check ~seccomp_data.arch~, PC-range allowlist over the shim ~.text~ + the A5a hook-pool range with RET_ALLOW, RET_TRAP/USER_NOTIF nr-dispatch otherwise) is identical to the x86_64 filter; only the arch constant and the aarch64 syscall-number values (execve=221, openat=56, write=64, close=57, connect=203) differ. ONE extra dispatch instruction unconditionally RET_ALLOWs ~rt_sigreturn~ (139) — the aarch64 analogue of the x86_64 SA_RESTORER-in-~.text~ trick, since aarch64 routes sigreturn through the vDSO ~sigtramp~ (outside the allowlisted ~.text~). Proven by ~tests/hybrid_backstop_aarch64.rs~ (see Verification). The H5 file/connect non-exec policies + the external USER_NOTIF notifier exec path remain x86_64-only (out of A5b scope).
+    - [X] Signal ucontext: fixed x86_64 ~mcontext.gregs[]~ offsets → aarch64 ~ucontext.uc_mcontext~ (~regs[0..30]~/~sp~/~pc~). SBI-A5b: the in-process ~SIGSYS~ handler in ~csrc/h3_backstop_aarch64.c~ reads the trapped registers by fixed byte offsets (verified in the aarch64 VM against ~<sys/ucontext.h>~: ~uc_mcontext~ @176, so ~regs[0]~ @184, ~sp~ @432, ~pc~ @440); ~regs[8]~=x8=nr, ~regs[0..5]~=args, ~regs[0]~=return. It re-issues the missed syscall through an allowlisted untraced ~svc~ stub (~ah_h3_untraced_syscall~, nr in x8, args x0..x5) and writes the result back into ~regs[0]~, leaving ~pc~ untouched (the seccomp RET_TRAP raises SIGSYS with ~pc~ already past the skipped ~svc~, mirroring x86_64's post-~syscall~ RIP). No SA_RESTORER is installed (aarch64's kernel ~struct sigaction~ is asm-generic without it; the kernel uses the vDSO sigtramp). Proven by ~tests/hybrid_backstop_aarch64.rs~.
+    - [X] Breakpoint trap: ~0xCC~ (INT3) → ~brk #0~ (~d4 20 00 00~); ~SIGTRAP~ on both (~driver.rs~ ~run_blob_with_trap~, elf_loader ctor). SBI-A2: ~driver_aarch64.rs~ ~run_blob_with_trap~/~call_fn_with_trap~ plant the 4-byte ~brk #0~ word and land on ~pc == trap_addr~ (aarch64 ~brk~ leaves ~pc~ AT the trap, unlike x86 INT3's ~rip+1~). DONE + tested. elf_loader ctor brk is part of the still-open ELF-loader port.
+    - [X] ELF relocations: ~R_X86_64_RELATIVE/GLOB_DAT/JUMP_SLOT/64/TPOFF64~ → ~R_AARCH64_RELATIVE/GLOB_DAT/JUMP_SLOT/ABS64/TLS_TPREL64~ (~src/elf_loader.rs~). SBI-A3: ported to ~src/elf_loader_aarch64.rs~ (mapped to the ~elf_loader~ path for aarch64, re-exporting ~LoadedImage/RelocStats/inject_runtime/spawn_and_inject~). Parses ~EM_AARCH64~ ET_DYN, maps + copies PT_LOAD, applies all five RELA reloc types (RELATIVE/GLOB_DAT/JUMP_SLOT/ABS64 as ~base+S+A~; TLS_TPREL64 as a POSITIVE variant-1 TP offset ~roundup(16,align)+S+A~), sets up initial-exec _TLS variant 1_ (~tpidr_el0~ → 2-word TCB, module block above at ~TP+roundup(16,align)~), and runs ~DT_INIT_ARRAY~ via the driver's ~brk #0~ landing trap. Proven on aarch64 HW by ~tests/inject_static_shim_aarch64.rs~: a freestanding zero-~DT_NEEDED~ ~.so~ whose ctor writes a marker via raw ~svc #0~ and prints "RELOC OK" only when its ~R_AARCH64_RELATIVE~-fixed pointer is correct — both markers observed, child exits 0.
+    - [X] Shim ~raw_syscall~/opcodes: inline ~asm!("syscall")~ → ~asm!("svc #0")~ (~ah-command-trace-shim-static~). SBI-A4: aarch64 raw-syscall layer ported (nr in ~x8~, args ~x0..x5~, ret ~x0~, trap ~svc #0~) with cfg-gated ~raw_syscall0..6~ + an aarch64 ~nr~ table (values verified against the VM's ~<asm/unistd.h>~); the allocator/futex/maps walker are arch-agnostic and reused unchanged. Built freestanding as a native aarch64 cdylib — ~0 DT_NEEDED~, 0 undefined dynsyms verified (~just check-static-shim~ green in the aarch64 VM, all four SBI-M1 invariants incl. ctor-fires marker). Freestanding blocker fixed additively: supplied a libc-free ~getauxval~ (parses ~/proc/self/auxv~ via raw syscalls) so ~compiler_builtins~' aarch64 LSE/FMV detection links under ~-nostdlib~/~--no-undefined~. x86_64 path unchanged.
     - [ ] NOT arch-specific (already portable, no change): ~elf_sniff.rs~ (byte parse), the SSZ FsRequest/allowlist wire clients, the exec-chain/bwrap follow logic, all Rust orchestration.
 *** Verification
-    - [ ] Un-skip the ~ah-static-inject~ suite on aarch64 (fixtures built with an aarch64 musl toolchain); green a static-pie aarch64 hybrid fixture end-to-end (inject → scan ~svc~ sites → patch → arm → detach → in-tracee route); ~just check-static-shim~ stays ~0 DT_NEEDED~.
+    - SBI-A5a (exec-route hybrid, GREEN on aarch64 HW): the scan → body-patch →
+      in-tracee EXEC-route core is proven end-to-end on a static-pie aarch64
+      musl fixture, POST-DETACH with NO tracer attached. ~tests/hybrid_exec_route_aarch64.rs~
+      (aarch64 sibling of ~hybrid_exec_route.rs~) forks two children that each
+      ~execve~ via one ~movz x8,#221; svc #0~ stub; inject the aarch64 hybrid
+      shim (~libah_hybrid_shim_aarch64.so~ from ~build.rs~, ~0 DT_NEEDED~ / 0
+      undefined dynsyms) → scan ~svc~ → body-patch the ~execve(221)~ site with
+      the A64 abs-jump to the exec-route hook → DETACH. Observed: the TOOL exec
+      was rewritten in-tracee to ~ROUTED … agent record --passthrough --cmd
+      /bin/sh -c 'echo TOOL' … -- /bin/sh -c echo TOOL~; the PROBE exec ran
+      unchanged; the ~AllowlistMatchConsume~ RPC round-tripped through the
+      canonical ~ah-command-trace-proto~ SSZ codec (TOOL routed, PROBE not); and
+      the fail-safe (no allowlist socket) ran BOTH Local. Full aarch64 suite
+      green in the VM: lib 24 passed; hybrid-exec-route 1; elf-loader/driver
+      aarch64 2+1; 0 failed, 0 ignored. NOTE: the seccomp backstop "arm" step,
+      the H5 file/connect non-exec policies, and the AgentFS SSZ client remain
+      x86_64-only — the exec-route body-patch is the proven A64 path; ~arm~ /
+      missed-site backstop is a later A64 pass.
+    - SBI-A5b (seccomp PC-range backstop, GREEN on aarch64 HW): the seccomp
+      filter + in-process ~SIGSYS~ backstop for a scan-MISSED ~svc~ site is proven
+      end-to-end on a static-pie aarch64 musl fixture, POST-DETACH with NO tracer.
+      ~tests/hybrid_backstop_aarch64.rs~ (aarch64 sibling of the ~hybrid_backstop.rs~
+      in-process non-exec proof) builds a fixture with TWO ~movz x8,#56; svc #0~
+      openat sites; injects the aarch64 H1+H3 shim (~0 DT_NEEDED~ / 0 undefined
+      dynsyms); PATCHES one openat (A5a body-patch) and DELIBERATELY LEAVES THE
+      OTHER UNPATCHED; arms the ~AUDIT_ARCH_AARCH64~ RET_TRAP PC-range filter
+      (~ah_h3_arm_req~, want_notif=false, hook-pool auto-allowlisted); DETACHES.
+      Observed (real captured stderr, no tracer): the PATCHED openat runs FREE via
+      the allowlisted hook (no backstop line) → ~FIXTURE opened A~; the UNPATCHED
+      openat is caught by the in-process SIGSYS handler → ~backstop caught nr=56~
+      → re-issued via the allowlisted untraced ~svc~ stub → ~FIXTURE opened B~;
+      exit 0. Full aarch64 suite green in the VM: lib 24 passed; hybrid-backstop 1;
+      hybrid-exec-route 1; elf-loader/driver aarch64 2+1; 0 failed, 0 ignored;
+      ~cargo build -p ah-static-inject~ clean; the ~build.rs~ aarch64 shim stays
+      ~0 DT_NEEDED~ with ~h3_backstop_aarch64.c~ folded in. NOTE: the external
+      USER_NOTIF missed-exec/missed-openat NOTIFIER (route rewrite / path redirect)
+      + H5 non-exec policies + AgentFS SSZ client remain x86_64-only — the
+      in-process non-exec backstop proof (what this test covers) is the A5b scope.
+    - SBI-A5c-1 (F1 AgentFS byte-forwarding + H5 file redirect, GREEN on aarch64
+      HW): the in-tracee NON-EXEC H5 file-interpose policy + the SBI-F1 AgentFS
+      SSZ ~FsRequest~ client are proven end-to-end on a static-pie aarch64 musl
+      fixture, POST-DETACH with NO tracer attached. ~tests/hybrid_h5_interpose_aarch64.rs~
+      (aarch64 sibling of ~hybrid_h5_interpose.rs~'s file-redirect case) builds a
+      fixture that ~openat(O_WRONLY|O_CREAT)~ + ~write~ + ~close~ TWO files via
+      single ~movz x8,#56/64/57; svc #0~ stubs — one path UNDER the interpose
+      ~AH_H5_FS_INTERPOSE_PREFIX~, one outside; injects the aarch64 hybrid shim
+      (with ~agentfs_fs_client_aarch64.c~ folded in — verified still ~0 DT_NEEDED~
+      / 0 undefined dynsyms, ~fsc_*~ + ~ah_h5_file_policy~ resolved internally) →
+      scan ~svc~ → body-patch the openat/write/close sites with the A64
+      ~AH_HOOK_H5_NONEXEC~ hook → DETACH. A REAL AgentFS interpose FS server (the
+      in-place remote-session backend, ~serve_inplace_fs_connection~) serves the
+      forwarded frames over the authoritative ~agentfs-proto~ SSZ wire under a
+      confined overlay root. Observed (real, post-detach, no tracer): the
+      redirected file's BYTES (~REDIRECTED-BYTES\n~) landed in the overlay at
+      ~overlay_root/<prefix>/secret.txt~ via the Create→Write→Close FsRequest
+      lifecycle; the host path was ABSENT (no leak); the non-matching path wrote
+      LOCALLY (passthrough) and did NOT leak into the overlay. Full aarch64 suite
+      green in the VM: lib 24 passed; hybrid-h5-interpose 1; hybrid-backstop 1;
+      hybrid-exec-route 1; elf-loader/driver aarch64 2+1; 0 failed, 0 ignored;
+      ~cargo build -p ah-static-inject~ clean. NOTE: this proves the FILE redirect
+      + byte-forwarding path only; the H5 connect-redirect policy and the external
+      USER_NOTIF notifier (F2/F3) remain x86_64-only.
+    - SBI-A5c-2 (external USER_NOTIF notifier — F3 missed-exec REWRITE + F2
+      missed-openat REDIRECT, GREEN on aarch64 HW): the external notifier that
+      services a scan-MISSED exec/openat routed to ~SECCOMP_RET_USER_NOTIF~ is
+      A64-ported to ~src/notifier_aarch64.rs~ (a SEPARATE file mapped to the
+      ~notifier~ module path so ~src/notifier.rs~ / the x86_64 build stays
+      byte-identical; gated in ~lib.rs~ for aarch64). Mechanism mirrors x86_64
+      exactly, only the register/gadget details change: it receives the seccomp
+      listener fd via ~SCM_RIGHTS~ (the ~h3_backstop_aarch64.c~ export the A5b
+      shim already carries), services ~SECCOMP_IOCTL_NOTIF_RECV~, validates the id
+      (~NOTIF_ID_VALID~, TOCTOU), and for a routable missed exec ~PTRACE_SEIZE~ +
+      ~INTERRUPT~ + ~GETREGSET(NT_PRSTATUS)~ the blocked thread, stages the Route
+      argv below ~sp~, sets ~regs[8]~=execve(221)/~regs[0]~=path/~regs[1]~=argv/
+      ~regs[2]~=envp and redirects ~pc~ to an allowlisted ~svc #0; ret~ gadget
+      (~01 00 00 d4  c0 03 5f d6~, scanned in the shim ~.text~ — the A64 analogue
+      of the x86_64 ~0f 05 c3~ ~syscall;ret~), then ~SETREGSET~ + CANCEL the
+      original notified execve so the rewritten exec runs UN-FILTERED. F2 missed
+      openat redirect reuses the arch-agnostic ~SECCOMP_IOCTL_NOTIF_ADDFD~
+      (~FLAG_SEND~) path unchanged. Proven end-to-end on static-pie aarch64 musl
+      fixtures, POST-DETACH with NO tracer, by ~tests/hybrid_notifier_aarch64.rs~
+      (aarch64 sibling of ~hybrid_backstop.rs~'s F3/F2 notifier proofs): F3 — a
+      DELIBERATELY-UNPATCHED ~movz x8,#221; svc #0~ execve is caught by the
+      seccomp→USER_NOTIF path and the notifier REWRITES it to
+      ~ROUTED agent record --passthrough --cmd /bin/echo EXECED --session-socket …
+      -- /bin/echo EXECED~ (the stub-ah ran; the literal ~echo EXECED~ did NOT run
+      as itself; ~routed=1~; child exit 0); F2 — a missed write-intent openat under
+      the interpose prefix is REDIRECTED via ADDFD so ~HELLO~ lands at the redirect
+      target and the original prefix path is ABSENT (~routed=1~; child exit 0).
+      ONE aarch64-specific robustness fix vs. the x86_64 loop: on this kernel
+      (6.8.0) a blocked ~NOTIF_RECV~ is NOT woken when the sole tracee becomes an
+      UNREAPED ZOMBIE (the zombie still pins the filter, and the notifier owns the
+      reap → a bare blocking RECV DEADLOCKS), so the aarch64 notifier POLLs the
+      listener fd with a short timeout and ~WNOHANG~-reaps the agent between polls
+      (reaping the zombie releases the filter and ends the loop). Confined to the
+      aarch64 file; no assertion weakened, no ~#[ignore]~. Full aarch64 suite green
+      in the VM: lib 28 passed; hybrid-notifier 2; hybrid-h5-interpose 1;
+      hybrid-backstop 1; hybrid-exec-route 1; inject-shim/target aarch64 2+1;
+      0 failed, 0 ignored; ~cargo build -p ah-static-inject~ clean; the ~build.rs~
+      aarch64 hybrid shim stays ~0 DT_NEEDED~ / 0 undefined dynsyms with
+      ~h3_backstop_aarch64.c~ folded in. NOTE: this proves the notifier F3/F2
+      rewrite half via the dedicated test (as x86_64 does); the single-pass
+      ~hybrid_launcher~ orchestration + the H5 connect-redirect notifier remain
+      x86_64-only.
+    - [X] Un-skip the FULL ~ah-static-inject~ suite on aarch64 with the seccomp
+      backstop armed (inject → scan ~svc~ → patch → ARM → detach → in-tracee
+      route + missed-site notifier); ~just check-static-shim~ stays ~0 DT_NEEDED~.
+      SBI-A5 capstone: the production single-pass ~hybrid_launcher~ +
+      ~exec_follow~ are now aarch64-live. Both were cfg-WIDENED (not duplicated) —
+      their bodies are arch-agnostic once they call the arch-mapped
+      ~driver_aarch64~ / ~elf_loader_aarch64~ / ~hybrid~ / ~notifier_aarch64~
+      modules; only ~hybrid_launcher~'s syscall-number constants (execve=221,
+      execveat=281, connect=203, openat=56, mkdirat=34, unlinkat=35, renameat=38,
+      renameat2=276, read=63, write=64, close=57) and the raw-site scanner
+      (~scan_syscall_sites_aarch64~, ~svc #0~) are ~cfg~-selected per arch, so the
+      x86_64 codegen is byte-identical (additive, arch-gated). ~hybrid_shim_path()~
+      resolves the ~build.rs~-exported ~AH_HYBRID_SHIM_SO~ (the aarch64 shim)
+      automatically. GREEN on aarch64 HW via a NEW production-driven test
+      ~tests/hybrid_launch_aarch64.rs~ (the aarch64 sibling of
+      ~hybrid_launch_h5_fs.rs~): a ~#!~-wrapper script ~exec~s a static-pie aarch64
+      terminal binary which ~exec~s a tool — ~run_hybrid_launch~ FOLLOWS the exec
+      chain past the dynamic ~dash~ wrapper to the terminal (~sites_scanned=8~,
+      ~exec_sites=1~, ~patched=1~), arms the backstop, DETACHES, and the terminal's
+      own tool ~execve~ is REWRITTEN in-tracee to
+      ~ah agent record --passthrough --cmd '/bin/sh -c ...' … -- /bin/sh -c echo TOOLRAN~
+      (a mock ~AllowlistMatchConsume~ answers ~route=true~; the stub ~ah~ records
+      the routed argv to a marker file), running to completion post-detach
+      (~exit_code=0~). No ~#[ignore]~, no weakened asserts. Full aarch64 suite green
+      in the ~sbi-arm~ VM: lib 32 passed; hybrid-launch 1; hybrid-backstop 1;
+      hybrid-exec-route 1; hybrid-h5-interpose 1; hybrid-notifier 2; hybrid-notifier-fu1 2;
+      inject-shim/target aarch64 2+1; 0 failed, 0 ignored, no hang;
+      ~cargo build -p ah-static-inject~ warning-clean; the ~build.rs~ aarch64 hybrid
+      shim stays ~0 DT_NEEDED~.
     - [ ] Run the ~remote_agent_matrix~ static-hybrid cells on an ARM64 runner.
     - Hand-off: point an agent on an ARM64 Linux host at this milestone; sequence mirrors x86_64 (H1→H2→H3→H4; F1/F2/F3 are mostly arch-agnostic once GETREGSET lands). ARM64 infra exists (an aarch64-linux portable daemon is bundled).
 
 ** M6: SBI-FU1 notifier-side redirect for missed write and connect
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
+
+   COMPLETED on aarch64 — BOTH ~connect~ REWRITE and ~write~ REDIRECT are green
+   and proven on aarch64 HW (the milestone scope). x86_64 FU1 is a SEPARATE
+   PARALLEL follow-up that needs an x86_64 host to test — the aarch64 work is
+   scoped entirely to ~src/notifier_aarch64.rs~ + ~tests/hybrid_notifier_fu1_aarch64.rs~,
+   additive and arch-gated, so ~src/notifier.rs~ / the x86_64 build stays
+   byte-identical. The aarch64 seccomp filter (~csrc/h3_backstop_aarch64.c~) already
+   routed missed ~write~(64)/~connect~(203) to ~SECCOMP_RET_USER_NOTIF~ (the
+   ~NONEXEC_H5~ dispatch, from SBI-A5b), so NO C change was needed — only the
+   external notifier changed from OBSERVE+CONTINUE to REWRITE.
 *** Deliverables
-    - [ ] Extend the USER_NOTIF notifier to REWRITE a missed ~write~/~connect~ (today observe+CONTINUE; the in-~.text~ body-patch remains their full-fidelity path). Pointers: ~src/notifier.rs~ (~L26/674/714), ~csrc/h1_installer.c~ (~L569/735). Not blocking: a missed non-exec site is rare (the scan patches the reachable sites).
+    - [X] Extend the USER_NOTIF notifier (aarch64) to REWRITE a missed
+      ~connect~ and REDIRECT a missed ~write~ (previously observe+CONTINUE; the
+      in-~.text~ body-patch remains their full-fidelity path). aarch64 mechanism
+      (~src/notifier_aarch64.rs~ ~service_missed_nonexec~):
+      * **connect REWRITE** — on a missed ~connect(2)~ to an ~AF_INET~ destination
+        matching an ~AH_H5_CONNECT_REDIRECT="FROMIP:PORT=TOIP:PORT"~ rule (read from
+        ~/proc/<pid>/environ~, same config the shim's ~net_redirect~ / the x86_64
+        ~ah_h5_connect_policy~ use), the notifier reads the ~sockaddr_in~ from the
+        tracee (the notif carries ~x1~=sockaddr* ~x2~=addrlen), and if the
+        destination matches, ~PTRACE_SEIZE~s the notify-blocked thread and rewrites
+        ~sin_port~+~sin_addr~ IN PLACE via ~/proc/<pid>/mem~ (a MEMORY write —
+        honoured by a USER_NOTIF ~CONTINUE~, unlike register rewrites), DETACHes,
+        then ~CONTINUE~s so the tracee's OWN ~connect~ re-issues to the MITM address.
+        Non-matching / non-~AF_INET~ → CONTINUE unchanged.
+      * **write REDIRECT** — on a missed ~write(2)~ whose fd resolves (via
+        ~/proc/<pid>/fd/<fd>~ fd-provenance) to a path UNDER
+        ~AH_H5_FS_INTERPOSE_PREFIX~ (path-component-boundary match, so the redirect
+        target's ~<prefix>.ah-interpose~ sibling does not re-match), the notifier
+        reads the intended bytes from the tracee and forwards them to the filesystem
+        redirect target (the same ~AH_H5_FS_INTERPOSE_REDIR~ base F2 uses), then
+        answers with a SYNTHETIC SUCCESS (~val~=bytes, the original ~write~ never
+        runs) so the bytes land at the sink and are ABSENT from the original path.
+        Coverage note: this routes to the FILESYSTEM redirect target (a path
+        rewrite, matching F2's model in this suite), NOT the AgentFS SSZ socket
+        sink — the in-~.text~ H5 body-patch remains the full-fidelity
+        socket-forwarding write route. Writes to any other fd pass through.
+    - NOTE (parallel track, NOT part of this milestone's aarch64 scope): x86_64
+      FU1 (~src/notifier.rs~ ~L26/674/714~, ~csrc/h1_installer.c~ ~L569/735~) needs
+      an x86_64 host to test and is a separate follow-up. Not blocking: a missed
+      non-exec site is rare (the scan patches the reachable sites).
 *** Verification
-    - [ ] Add focused static-fixture coverage for missed ~write~ and ~connect~ sites, including routed bytes and host non-leakage, then rerun the static-inject suite.
+    - [X] SBI-FU1 (aarch64, GREEN on aarch64 HW): ~tests/hybrid_notifier_fu1_aarch64.rs~,
+      POST-DETACH with NO tracer, proves BOTH halves on static-pie aarch64 musl
+      fixtures whose ~connect~/~write~ sites use the classified ~mov x8,#nr; svc #0~
+      shape and are DELIBERATELY LEFT UNPATCHED (the scan "miss"):
+      * ~fu1_notifier_rewrites_unpatched_connect_aarch64~ — two mock TCP listeners
+        bind ephemeral ports FROM/TO on 127.0.0.1; the fixture ~connect~s to FROM;
+        with ~AH_H5_CONNECT_REDIRECT=127.0.0.1:FROM=127.0.0.1:TO~ the notifier
+        rewrites the sockaddr so the TO (MITM) listener ACCEPTS the connection and
+        the FROM listener does NOT; the fixture saw ~connect~ succeed; ~routed=1~;
+        child exit 0.
+      * ~fu1_notifier_redirects_unpatched_write_aarch64~ — the fixture opens
+        ~<prefix>/data.txt~ (openat passes through unchanged — no interpose SOCKET,
+        so F2 does not ADDFD-redirect it; the fd names the ORIGINAL path, isolating
+        the WRITE-redirect path) and writes ~REDIRECTED-BYTES~; the notifier
+        forwards the bytes to ~<redir>/data.txt~ and returns synthetic success —
+        the redirect target contains the payload, the original prefix path does NOT
+        (no host leak); ~routed=1~; child exit 0.
+      No ~#[ignore]~, no weakened asserts. Full aarch64 suite green in the VM: lib
+      32 (incl. 4 FU1 unit tests: ~parse_ip_port~ roundtrip/reject, connect
+      rewrite wire-layout, ~path_under_prefix~ boundary); hybrid-notifier-fu1 2;
+      hybrid-notifier 2; hybrid-h5-interpose 1; hybrid-backstop 1;
+      hybrid-exec-route 1; inject-shim/target aarch64 2+1; 0 failed, 0 ignored;
+      ~cargo build -p ah-static-inject~ warning-clean; the aarch64 hybrid shim
+      stays ~0 DT_NEEDED~ / 0 undefined dynsyms.
+    - NOTE: x86_64 FU1 coverage is deferred to the parallel x86_64 follow-up
+      (separate track; needs an x86_64 host).
 
 ** M7: SBI-FU2 promote the raw-syscall layer into stackable-hooks
    :PROPERTIES:
-   :status: planned
+   :status: blocked
    :END:
+
+   BLOCKED BY PRECONDITION (honest deferral, not a fake-green): this milestone is
+   explicitly conditional — "move the raw-syscall layer into ~crates/stackable-hooks~
+   *once a second ~no_std~ consumer exists*". Today there is exactly ONE ~no_std~
+   consumer (the ~ah-command-trace-shim-static~ shim); ~crates/stackable-hooks~
+   itself still pulls in ~libc~/~ctor~ and is NOT ~no_std~. Extracting the layer now
+   would be premature make-work (a one-consumer abstraction) with no second consumer
+   to validate it against, and would regress the shim's hard-won zero-~DT_NEEDED~
+   invariant for no benefit. The correct action is to WAIT for a genuine second
+   ~no_std~ consumer to appear, then do the promotion + validate against both. Do
+   not spin an implementation agent on this until that precondition holds.
+   Pointers: ~ah-command-trace-shim-static/src/raw_syscall.rs~ (~L24) + README.
 *** Deliverables
-    - [ ] Move the shim's ~raw_syscall~ layer into ~crates/stackable-hooks~ once a second ~no_std~ consumer exists (that crate currently pulls in ~libc~/~ctor~ and is not ~no_std~). Pointers: ~ah-command-trace-shim-static/src/raw_syscall.rs~ (~L24) + README.
+    - [ ] (Blocked) Move the shim's ~raw_syscall~ layer into ~crates/stackable-hooks~ once a second ~no_std~ consumer exists.
 *** Verification
     - [ ] Verify the extracted layer with both ~no_std~ consumers, retain the shim's zero-~DT_NEEDED~ invariant, and rerun ~just check-static-shim~ plus the static-inject suite.
+
+** M8: SBI-macOS — macOS strategy + Tier-1 static-binary guard
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+   macOS has NO transparent syscall-trap parity (no ~PTRACE_SYSCALL~, no
+   ~seccomp~, no ~EXC_SYSCALL~), so this is strategy-first, not a port. The
+   chosen mechanism + rationale live in
+   [[file:Static-Binary-Command-Interception.macOS.md]] (tiered: (1) static-binary
+   GUARD, shipped default; (2) cooperative compile-time link for first-party
+   agents; (3) EndpointSecurity ~AUTH_EXEC~ observe/deny, gated on the Apple
+   ~com.apple.developer.endpoint-security.client~ entitlement; (4) cross-process
+   inject, dev-only SIP-off + the private ~com.apple.private.thread-set-state~).
+   Honest bound: no macOS mechanism transparently REWRITES an unmodified hardened
+   third-party agent's commands and ships SIP-on — a platform limitation.
+*** Deliverables
+    - [X] macOS strategy doc that PICKS the mechanism per the MCR analysis
+      (~Static-Binary-Command-Interception.macOS.md~).
+    - [X] Tier-1 Mach-O DYLD-immunity sniffer (~crates/ah-static-inject/src/macho_sniff.rs~):
+      immune iff a Mach-O has no ~LC_LOAD_DYLINKER~ (static) or is hardened
+      without ~allow-dyld-environment-variables~; fat-binary aware; fail-safe
+      non-immune on unparseable input. Native unit tests on Apple-Silicon.
+    - [X] Wire the Mach-O sniffer into the macOS branch of the leak guard:
+      ~is_ld_preload_immune_resolving_wrappers~ now consults ~macho_sniff~ under
+      ~cfg(target_os = "macos")~, so every guard call site (~start.rs~,
+      ~static_supervise.rs~, ~static_hybrid.rs~, ~pty_running_agent.rs~) inherits
+      it and a DYLD-immune macOS agent FAILS LOUD → ACP instead of silently
+      leaking (previously the ELF-only sniff returned not-immune for every
+      Mach-O). Ties into SSH-Remote-Sessions M5.
+    - [ ] Tier 2 (cooperative link) / Tier 3 (ES observer) / Tier 4 (inject):
+      gated on build control / the Apple ES entitlement / a SIP-off host — see
+      the strategy doc's Acceptance.
+*** Verification
+    - [X] ~macho_sniff~ flags a real static / hardened Mach-O as immune and a
+      normal dynamic Mach-O as not-immune (native tests on Apple-Silicon).
+    - [ ] The guard fires (loud fallback, no host leak) for a DYLD-immune macOS
+      agent on the SSH-remote macOS-target path (SSH-Remote-Sessions M5).

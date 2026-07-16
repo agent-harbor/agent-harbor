@@ -32,7 +32,7 @@ use ah_rest_server::fleet_assignment::DynamicHostRegistry;
 use ah_rest_server::models::{InMemorySessionStore, SessionStore};
 use ah_rest_server::state::AppState;
 use ah_rest_server::{Server, ServerConfig};
-use futures::StreamExt;
+use futures::{StreamExt, future::join_all};
 use reqwest::Client;
 use serial_test::serial;
 use tokio::sync::mpsc;
@@ -393,6 +393,42 @@ async fn collect_events_from_channel(
             Ok(Some(event)) => events.push(event),
             Ok(None) => break,  // Channel closed
             Err(_) => continue, // Timeout, check deadline
+        }
+    }
+
+    events
+}
+
+/// Collect events until every expected sequence marker arrives or the deadline
+/// expires. Waiting on the marker under test avoids using scheduler-sensitive
+/// propagation sleeps in the multi-client ordering assertion.
+async fn collect_sequence_events(
+    mut rx: mpsc::Receiver<SessionEvent>,
+    expected_count: usize,
+    timeout_duration: Duration,
+) -> Vec<SessionEvent> {
+    let mut events = Vec::new();
+    let mut sequence_count = 0;
+    let deadline = tokio::time::Instant::now() + timeout_duration;
+
+    while tokio::time::Instant::now() < deadline {
+        match timeout(Duration::from_millis(100), rx.recv()).await {
+            Ok(Some(event)) => {
+                let is_sequence = matches!(
+                    &event,
+                    SessionEvent::Log(log)
+                        if String::from_utf8_lossy(&log.message).starts_with("Sequence-")
+                );
+                events.push(event);
+                if is_sequence {
+                    sequence_count += 1;
+                    if sequence_count >= expected_count {
+                        break;
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(_) => continue,
         }
     }
 
@@ -843,15 +879,18 @@ async fn test_sse_event_ordering_consistent_across_clients() {
 
     for _ in 0..num_clients {
         let (connected_tx, mut connected_rx) = mpsc::channel(1);
-        let (event_tx, event_rx) = mpsc::channel(32);
+        // Session creation contributes backlog events before the ten ordering
+        // markers. Keep enough room that a loaded receiver cannot block on
+        // unrelated history before it reaches the markers under test.
+        let (event_tx, event_rx) = mpsc::channel(128);
 
         let h = spawn_sse_client_streaming(
             base_url.clone(),
             session_id.clone(),
             connected_tx,
             event_tx,
-            num_events + 5,
-            5,
+            128,
+            15,
         )
         .await;
 
@@ -866,9 +905,6 @@ async fn test_sse_event_ordering_consistent_across_clients() {
         event_receivers.push(event_rx);
     }
 
-    // Small delay to ensure all clients have subscribed
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
     // Inject events in a specific order with incrementing sequence numbers
     for i in 0..num_events {
         session_store
@@ -879,15 +915,15 @@ async fn test_sse_event_ordering_consistent_across_clients() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // Give time for all events to propagate
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    // Collect events from all clients
-    let mut all_client_events = Vec::new();
-    for rx in event_receivers {
-        let events = collect_events_from_channel(rx, Duration::from_millis(500)).await;
-        all_client_events.push(events);
-    }
+    // Drain all clients concurrently until each sees the complete sequence.
+    // Concurrent draining also prevents one client's backlog from applying
+    // channel backpressure while another client is being inspected.
+    let all_client_events = join_all(
+        event_receivers
+            .into_iter()
+            .map(|rx| collect_sequence_events(rx, num_events, Duration::from_secs(10))),
+    )
+    .await;
 
     // Extract sequence numbers from log messages for each client
     fn extract_sequence_numbers(events: &[SessionEvent]) -> Vec<i32> {
@@ -908,56 +944,13 @@ async fn test_sse_event_ordering_consistent_across_clients() {
             .collect()
     }
 
-    let client0_sequences = extract_sequence_numbers(&all_client_events[0]);
-
-    // Verify we received a reasonable number of events
-    assert!(
-        client0_sequences.len() >= num_events / 2,
-        "Client 0 should have received at least half of the events, got {}",
-        client0_sequences.len()
-    );
-
-    // Verify ordering is strictly increasing for client 0
-    for window in client0_sequences.windows(2) {
-        assert!(
-            window[0] < window[1],
-            "Events should be in strictly increasing order: {} should come before {}",
-            window[0],
-            window[1]
-        );
-    }
-
-    // Verify all clients have the same ordering
-    for (i, events) in all_client_events.iter().enumerate().skip(1) {
+    let expected_sequences: Vec<i32> = (0..num_events as i32).collect();
+    for (i, events) in all_client_events.iter().enumerate() {
         let client_sequences = extract_sequence_numbers(events);
-
-        // Both clients should have received events
-        if client_sequences.is_empty() {
-            continue; // Skip empty results (might have timed out)
-        }
-
-        // Find the common events between client 0 and this client
-        let common_events: Vec<i32> = client_sequences
-            .iter()
-            .filter(|seq| client0_sequences.contains(seq))
-            .copied()
-            .collect();
-
-        // The common events should be in the same relative order
-        for window in common_events.windows(2) {
-            let pos0_first = client0_sequences.iter().position(|&x| x == window[0]);
-            let pos0_second = client0_sequences.iter().position(|&x| x == window[1]);
-
-            if let (Some(p1), Some(p2)) = (pos0_first, pos0_second) {
-                assert!(
-                    p1 < p2,
-                    "Client {} has different ordering than client 0 for events {} and {}",
-                    i,
-                    window[0],
-                    window[1]
-                );
-            }
-        }
+        assert_eq!(
+            client_sequences, expected_sequences,
+            "Client {i} should receive every ordering marker exactly once and in order"
+        );
     }
 
     // Cleanup

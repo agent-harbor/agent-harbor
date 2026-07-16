@@ -26,8 +26,8 @@ use std::sync::Arc;
 
 use ah_config_types::sudo::SudoConfig;
 use ah_sudo_broker::{
-    ApprovalDecider, Broker, BrokerConfig, DomainApprovalRequest, EgressGrantSink, PendingRegistry,
-    SESSION_ACTIVE_ENV, SOCKET_ENV, Shim,
+    ApprovalDecider, ApprovalOutcome, Broker, BrokerConfig, Decision, DomainApprovalRequest,
+    EgressGrantSink, PendingRegistry, PolicyScope, SESSION_ACTIVE_ENV, SOCKET_ENV, Shim,
 };
 
 use crate::agent::network::{DomainSettings, LateBoundGrantSink, resolve_grant_sink};
@@ -191,6 +191,64 @@ fn resolve_broker_bin() -> std::io::Result<PathBuf> {
         .map_err(|_| std::io::Error::other("ah-sudo-broker binary not found"))
 }
 
+/// **Test/headless-only** gate: when this env var is truthy AND the domain
+/// (egress) knob is armed, the broker attaches a background *auto-approver* that
+/// supplies the human "Allow" decision headlessly for every pending
+/// [`DomainApprovalRequest`]. This exists solely so an unattended end-to-end test
+/// (EG2b: a real agent, launched for real, calling `ah agent request-domain`
+/// inside the sandbox) can drive the REAL broker → grant → resolver → egress
+/// vertical without a human at a TUI/WebUI/REST surface.
+///
+/// It is **not** a production default (fail-closed remains the default when the
+/// gate is absent) and it does **not** bypass the broker or the grant path: it
+/// drives the exact same [`PendingRegistry::resolve`] seam an out-of-process
+/// approval surface (EG1's REST endpoint / the TUI) drives — it merely furnishes
+/// the "Allow" verdict programmatically. The broker still parks on
+/// [`ApprovalDecider::decide`], mints the request, applies the `AddHost` grant
+/// through the real [`EgressGrantSink`], and fails closed if that grant cannot be
+/// applied. Think of it as a headless stand-in for the human clicking "Allow".
+pub const AUTO_APPROVE_DOMAINS_ENV: &str = "AH_NET_AUTO_APPROVE_DOMAINS";
+
+/// Whether the headless domain auto-approver gate ([`AUTO_APPROVE_DOMAINS_ENV`])
+/// is set to a truthy value. Absent/false/empty ⇒ disabled (fail-closed).
+fn auto_approve_domains_enabled() -> bool {
+    match std::env::var(AUTO_APPROVE_DOMAINS_ENV) {
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Err(_) => false,
+    }
+}
+
+/// Spawn the headless domain auto-approver thread (the [`AUTO_APPROVE_DOMAINS_ENV`]
+/// seam). It polls the domain approval-bus `registry` and resolves every pending
+/// [`DomainApprovalRequest`] with `AllowPersist{Session}` — exactly what a human
+/// approving at the EG1 surface would post — until `stop` is set. This drives the
+/// REAL broker/grant path unattended; it never bypasses it.
+fn spawn_domain_auto_approver(
+    registry: PendingRegistry<DomainApprovalRequest>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    use std::sync::atomic::Ordering;
+    std::thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            for req in registry.list_pending() {
+                // The headless "Allow": the same decision an approving human posts
+                // through the TUI/WebUI/REST surface. The broker's grant sink then
+                // applies the real `AddHost` grant (and fails closed if it can't).
+                registry.resolve(
+                    req.id,
+                    ApprovalOutcome::decision(Decision::AllowPersist {
+                        scope: PolicyScope::Session,
+                    }),
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    })
+}
+
 /// A live, armed **request broker** for an agent session — the ONE guest↔host
 /// request channel (EG2a consolidation). Holds the running [`Broker`] and the
 /// [`Shim`] (the 0700 runtime dir + 0600 socket + the `sudo` PATH stand-in).
@@ -219,6 +277,10 @@ pub struct ArmedBroker {
     // The serve loop runs on a background thread; the join handle is kept so the
     // thread is joined when the broker stops.
     serve_handle: Option<std::thread::JoinHandle<()>>,
+    // The headless domain auto-approver thread (EG2b test seam), present only when
+    // the domain knob is armed AND `AH_NET_AUTO_APPROVE_DOMAINS` is set. It shares
+    // the broker `stop` flag and is joined on drop.
+    approver_handle: Option<std::thread::JoinHandle<()>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     // `Broker` is dropped last (after the serve thread is signaled) to disarm.
     _broker: Arc<Broker>,
@@ -275,12 +337,35 @@ impl ArmedBroker {
             let _ = serve_broker.serve();
         });
 
+        // EG2b headless-approval seam: when the domain knob is armed AND the
+        // clearly-test/non-production `AH_NET_AUTO_APPROVE_DOMAINS` gate is set,
+        // attach a background auto-approver that resolves pending domain requests
+        // with the same `AllowPersist{Session}` verdict a human posts at the EG1
+        // surface. This lets an unattended real-agent e2e drive the REAL broker →
+        // grant → resolver → egress vertical. Absent the gate, requests fail
+        // closed (block for a real human), i.e. the production default is intact.
+        let approver_handle = match (&domain_registry, auto_approve_domains_enabled()) {
+            (Some(registry), true) => {
+                tracing::warn!(
+                    "egress broker: {} is set — attaching the HEADLESS domain auto-approver \
+                     (test/non-production). Domain requests will be auto-approved.",
+                    AUTO_APPROVE_DOMAINS_ENV
+                );
+                Some(spawn_domain_auto_approver(
+                    registry.clone(),
+                    Arc::clone(&stop),
+                ))
+            }
+            _ => None,
+        };
+
         Ok(Some(Self {
             shim,
             sudo,
             domain,
             sudo_armed,
             serve_handle: Some(serve_handle),
+            approver_handle,
             stop,
             _broker: broker,
             domain_registry,
@@ -388,6 +473,10 @@ impl Drop for ArmedBroker {
         // Signal the serve loop to stop, join it, then drop the broker (disarm).
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(h) = self.serve_handle.take() {
+            let _ = h.join();
+        }
+        // Join the headless auto-approver (shares the same stop flag).
+        if let Some(h) = self.approver_handle.take() {
             let _ = h.join();
         }
         self.shim.cleanup();
@@ -603,5 +692,76 @@ mod tests {
 
         std::env::remove_var(BROKER_BIN_ENV);
         std::env::remove_var("AH_NET_ALLOW_DYNAMIC_DOMAINS");
+    }
+
+    // The headless auto-approver (EG2b test seam) resolves a pending domain
+    // request with the same `AllowPersist{Session}` verdict a human posts at the
+    // EG1 surface — driving the REAL `PendingRegistry::resolve` seam, not a bypass.
+    #[test]
+    fn headless_auto_approver_resolves_pending_domain_request() {
+        use ah_sudo_broker::PeerIdentity;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let registry: PendingRegistry<DomainApprovalRequest> = PendingRegistry::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = spawn_domain_auto_approver(registry.clone(), Arc::clone(&stop));
+
+        // The broker would call `decide` (parks the request as pending). Drive that
+        // path from a worker thread; the auto-approver must unblock it.
+        let reg = registry.clone();
+        let worker = std::thread::spawn(move || {
+            let req = DomainApprovalRequest {
+                id: 42,
+                session_id: "eg2b-unit".to_string(),
+                requester: PeerIdentity {
+                    uid: Some(1000),
+                    gid: Some(1000),
+                    sid: None,
+                },
+                host: "api.example.com".to_string(),
+                reason: Some("unit test".to_string()),
+                cwd: "/tmp".to_string(),
+            };
+            <PendingRegistry<DomainApprovalRequest> as ApprovalDecider<DomainApprovalRequest>>::decide(
+                &reg, &req,
+            )
+        });
+
+        // The parked `decide` must be resolved by the auto-approver promptly.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !worker.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            worker.is_finished(),
+            "the headless auto-approver should have resolved the pending domain request"
+        );
+        let outcome = worker.join().unwrap().expect("decide should return an outcome");
+        assert_eq!(
+            outcome.decision,
+            Decision::AllowPersist {
+                scope: PolicyScope::Session
+            },
+            "auto-approver must post the AllowPersist{{Session}} human-Allow verdict"
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn auto_approve_domains_gate_defaults_off() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var(AUTO_APPROVE_DOMAINS_ENV);
+        assert!(
+            !auto_approve_domains_enabled(),
+            "the headless auto-approver is off by default (fail-closed)"
+        );
+        std::env::set_var(AUTO_APPROVE_DOMAINS_ENV, "1");
+        assert!(auto_approve_domains_enabled());
+        std::env::set_var(AUTO_APPROVE_DOMAINS_ENV, "0");
+        assert!(!auto_approve_domains_enabled());
+        std::env::remove_var(AUTO_APPROVE_DOMAINS_ENV);
     }
 }

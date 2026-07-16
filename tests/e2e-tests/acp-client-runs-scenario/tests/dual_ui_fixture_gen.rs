@@ -208,38 +208,40 @@ async fn gen_opencode_dual_ui_fixture() -> Result<()> {
 }
 
 // ===========================================================================
-// M7 fusion enrichment — populate the Activity side of the dual-UI parity
-// fixtures with REAL fusion-produced `RecAgentEvent`s.
+// FM1 fusion regeneration — populate the Activity side of the dual-UI parity
+// fixtures with recorder-produced `RecAgentEvent`s.
 // ===========================================================================
 //
-// The recorder path that `ah agent record` runs (`crates/ah-tui/src/record.rs`)
-// enables the `EventFusionBuffer` but — in the current codebase — never feeds
-// the agent's native session-file events into it (`RecordingSession::
-// feed_session_event` has no production caller; the recorder's TaskManager
-// socket reader explicitly ignores `TaskManagerMessage::SessionFileEvent`). So a
-// real codex/claude recording carries real PTY `RecData` + shim `RecSnapshot`s
-// but NO tool/message/thought `RecAgentEvent`s, and the Activity view hydrates
-// empty. This is a documented hard dependency on the AHR-Event-Fusion wiring
-// landing in `ah agent record` (see `specs/Public/AHR-Event-Fusion.md`).
+// FM1 wired `ah agent record` to feed the agent's native session-file events
+// into the recorder's `EventFusionBuffer` (`RecordingSession::feed_session_event`
+// now has a production caller — the recorder runs the per-agent session-file
+// watcher and routes each parsed SessionEvent through the fusion buffer). So a
+// real codex/claude `gen_<agent>_dual_ui_fixture` run now produces the
+// tool/message/thought `RecAgentEvent`s DIRECTLY in one stage — the Activity side
+// hydrates from the recording's own fused events, no separate splice needed.
 //
-// Until that wiring lands, these `#[ignore]`d generators demonstrate a
-// FUNCTIONAL rich-vs-rich parity by driving the SAME production components the
-// wiring would use, offline:
+// The `enrich_<agent>_dual_ui_fixture_with_fusion` regenerators below exist for
+// OFFLINE fixture maintenance in environments without the real third-party agent
+// installed. They drive the committed agent-native session-file sample through
+// the SAME production recorder fusion path FM1 wired into `ah agent record`:
 //
 //   agent native session file  (committed `*.jsonl` sample matching the
 //                                recorded TUI's echo/Bash turn)
-//     → REAL `CodexSessionWatcher` / `ClaudeCodeSessionWatcher`  (parse)
-//     → contract `SessionEvent`                                  (semantic map)
-//     → REAL `EventFusionBuffer`                                 (fuse/correlate)
-//     → `Record::AgentEvent` / correlated `Record::Snapshot`
+//     → REAL `CodexSessionWatcher` / `ClaudeCodeSessionWatcher`   (parse)
+//     → contract `SessionEvent`                                   (semantic map,
+//                                                                  same lowering
+//                                                                  the recorder uses)
+//     → PRODUCTION `RecordingSession::feed_session_event`
+//         → the recorder's `EventFusionBuffer`                    (fuse/correlate)
+//         → `Record::AgentEvent` / correlated `Record::Snapshot`
 //
-// The produced `RecAgentEvent`s are spliced INTO the real recorded `.ahr` (whose
+// The produced records are spliced onto the real recorded `.ahr` base (whose
 // `RecData` PTY bytes — the genuine third-party native TUI — are preserved
-// verbatim and in order, so the native goldens stay real). The Activity side now
-// hydrates from these real fusion-produced events. Nothing about the Activity
-// timeline is hand-authored: the only authored artifact is the agent-native
-// session file, exactly the artifact a real run leaves behind and the exact
-// input the future recorder wiring will consume.
+// verbatim and in order, so the native goldens stay real). Nothing about the
+// Activity timeline is hand-authored: the only authored artifact is the
+// agent-native session file, exactly the artifact a real run leaves behind and
+// the exact input the recorder wiring consumes. The offline snapshot correlation
+// stands in for the command-trace shim, which is absent offline.
 
 use ah_agents::session_watchers::{
     ClaudeCodeSessionWatcher, CodexSessionWatcher, SessionEntryType, SessionFileEvent,
@@ -249,10 +251,7 @@ use ah_recorder::format::{
     EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_SESSION_INFO, EVENT_TAG_TOOL_EXECUTION,
     EVENT_TAG_USER_MESSAGE,
 };
-use ah_recorder::{
-    AhrReader, AhrWriter, EventFusionBuffer, FusionConfig, Record, SnapshotTriggerSource,
-    WriterConfig,
-};
+use ah_recorder::{AhrReader, AhrWriter, FusionConfig, Record, RecordingSession, WriterConfig};
 use ah_rest_api_contract::{SessionEvent as ContractSessionEvent, SessionToolStatus};
 use std::collections::HashMap;
 
@@ -372,17 +371,45 @@ async fn drain_watcher_events(
     Ok(events)
 }
 
-/// Feed the watcher-parsed events through the REAL [`EventFusionBuffer`] and
-/// collect the records it produces (immediate `RecAgentEvent`s for
-/// messages/thoughts; correlated `RecSnapshot`+`RecAgentEvent` pairs for tool
-/// executions, triggered by a synthetic shim snapshot keyed on the same
-/// `tool_use_id`). Returns records in fusion emission order.
-fn fusion_records(events: &[SessionFileEvent]) -> Vec<Record> {
-    let mut buffer = EventFusionBuffer::new(FusionConfig::default());
+/// A no-op child killer so we can construct a [`RecordingSession`] purely for
+/// its fusion-feed path (there is no real PTY child in the regenerator).
+#[derive(Debug)]
+struct NoopChildKiller;
+impl portable_pty::ChildKiller for NoopChildKiller {
+    fn kill(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+        Box::new(NoopChildKiller)
+    }
+}
+
+/// Feed the watcher-parsed events through the PRODUCTION recorder fusion path —
+/// `RecordingSession::feed_session_event` → the recorder's `EventFusionBuffer`,
+/// exactly what FM1 wired into `ah agent record`. Tool executions buffer awaiting
+/// their snapshot; a synthetic shim snapshot keyed on the same `tool_use_id`
+/// (stand-in for the command-trace shim, which is not present offline) drives the
+/// REAL correlated flush. Returns the produced `RecAgentEvent` / `RecSnapshot`
+/// records in emission order.
+///
+/// This is the same production API a real `ah agent record` run now uses, so the
+/// regenerated fixtures' Activity events are recorder-produced, not spliced from
+/// a bespoke buffer harness.
+async fn fusion_records_via_recorder(events: &[SessionFileEvent]) -> Vec<Record> {
+    let tmp = TempDir::new().expect("tempdir for fusion recorder");
+    let ahr = tmp.path().join("fusion.ahr");
+    let writer = AhrWriter::create(&ahr, WriterConfig::default()).expect("create fusion AHR");
+    let recorder_handle = std::thread::spawn(|| Ok(()));
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    drop(tx);
+    let child_killer =
+        Box::new(NoopChildKiller) as Box<dyn portable_pty::ChildKiller + Send + Sync>;
+    let mut session =
+        RecordingSession::new(None, recorder_handle, child_killer, rx, Some(writer), None);
+    session.enable_fusion_buffer(FusionConfig::default());
+
     let mut tool_names: HashMap<String, String> = HashMap::new();
-    let mut records: Vec<Record> = Vec::new();
     let mut next_snapshot_id: u64 = FUSION_SNAPSHOT_ID_BASE;
-    let mut synthetic_pty_offset: u64 = 0;
 
     for ev in events {
         let Some((contract, tag, tool_use_id, expects_snapshot)) =
@@ -391,29 +418,36 @@ fn fusion_records(events: &[SessionFileEvent]) -> Vec<Record> {
             continue;
         };
         let payload = serde_json::to_vec(&contract).expect("serialize contract SessionEvent");
-        let out =
-            buffer.register_session_event(tool_use_id.as_deref(), tag, payload, expects_snapshot);
-        records.extend(out.records);
+        session
+            .feed_session_event(tool_use_id.as_deref(), tag, payload, expects_snapshot)
+            .expect("feed session event into recorder fusion buffer");
 
-        // A tool execution buffers awaiting its snapshot; supplying the shim
-        // completion for the same tool_use_id drives the REAL correlated flush.
         if expects_snapshot {
             if let Some(id) = tool_use_id.as_deref() {
                 next_snapshot_id += 1;
-                synthetic_pty_offset += 4096;
-                let out = buffer.register_snapshot(
-                    id,
-                    next_snapshot_id,
-                    synthetic_pty_offset,
-                    SnapshotTriggerSource::Shim,
-                );
-                records.extend(out.records);
+                session
+                    .process_snapshot_event_with_correlation(
+                        next_snapshot_id,
+                        Some(id),
+                        ah_recorder::now_ns(),
+                        Some(id),
+                        0,
+                    )
+                    .expect("drive correlated snapshot through recorder fusion buffer");
             }
         }
     }
 
-    records.extend(buffer.flush_all().records);
-    records
+    session.flush_fusion_all().expect("flush recorder fusion buffer");
+    session.finalize().await.expect("finalize fusion recorder");
+
+    let mut reader = AhrReader::new(&ahr).expect("reopen fusion AHR");
+    reader
+        .read_all_records()
+        .expect("read fusion AHR records")
+        .into_iter()
+        .filter(|r| matches!(r, Record::AgentEvent(_) | Record::Snapshot(_)))
+        .collect()
 }
 
 /// Splice `extra` records evenly across `base` (preserving `base`'s relative
@@ -522,7 +556,7 @@ async fn enrich_fixture_with_fusion(
         events.len()
     );
 
-    let extra = fusion_records(&events);
+    let extra = fusion_records_via_recorder(&events).await;
     let agent_event_count = extra.iter().filter(|r| matches!(r, Record::AgentEvent(_))).count();
     assert!(
         agent_event_count >= 3,

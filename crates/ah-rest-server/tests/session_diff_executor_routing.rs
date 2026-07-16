@@ -314,6 +314,7 @@ async fn insert_vm_session(
         },
         workspace: WorkspaceInfo {
             snapshot_provider: workspace_provider.to_string(),
+            snapshot_preference: Vec::new(),
             mount_path: "/home/agent/agent-harbor".to_string(),
             host: Some("ah-agent-test".to_string()),
             devcontainer_details: None,

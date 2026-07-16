@@ -262,6 +262,9 @@ pub async fn spawn_sub_session(
             snapshot_provider: template
                 .map(|session| session.workspace.snapshot_provider.clone())
                 .unwrap_or_else(|| "in_place".to_string()),
+            snapshot_preference: template
+                .map(|session| session.workspace.snapshot_preference.clone())
+                .unwrap_or_default(),
             mount_path: workspace_path.clone(),
             host: template.and_then(|session| session.workspace.host.clone()),
             devcontainer_details: template

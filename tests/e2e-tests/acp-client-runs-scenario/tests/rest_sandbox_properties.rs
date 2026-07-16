@@ -149,15 +149,7 @@ fn available_rest_overlay_mode() -> Option<&'static str> {
     // for the current worktree if none is running, since REST overlay-mode tests
     // do not exercise privileged daemon RPC operations.
     let capabilities = TestFilesystemCapabilities::detect_for_overlay();
-    if capabilities.is_mode_available("overlay") {
-        Some("overlay")
-    } else if capabilities.fskit_ready {
-        Some("overlay_fskit")
-    } else if capabilities.interpose_ready {
-        Some("overlay_interpose")
-    } else {
-        None
-    }
+    capabilities.preferred_rest_overlay_mode()
 }
 
 /// Check if ZFS is available and properly configured.
@@ -500,7 +492,7 @@ async fn test_read_through_visibility() -> Result<()> {
 // Overlay Mode Copy-on-Write Tests
 // =============================================================================
 
-/// Test AgentFS overlay copy-on-write behavior.
+/// Test REST overlay copy-on-write configuration.
 ///
 /// In overlay mode, writes should go to the upper layer while reads
 /// fall back to the lower (source) layer. This test verifies that
@@ -511,7 +503,8 @@ async fn test_read_through_visibility() -> Result<()> {
 ///
 /// # Requirements
 ///
-/// Requires AgentFS daemon running (`just start-ah-fs-snapshots-daemon`).
+/// Requires at least one ready CoW transport (AgentFS, FSKit, interpose, ZFS,
+/// or Btrfs).
 #[tokio::test]
 async fn test_overlay_mode_cow() -> Result<()> {
     init_tracing();
@@ -531,7 +524,7 @@ async fn test_overlay_mode_cow() -> Result<()> {
     });
 
     let temp_dir = TempDir::new()?;
-    info!("Test workspace (AgentFS COW): {:?}", temp_dir.path());
+    info!("Test workspace (REST COW): {:?}", temp_dir.path());
 
     // Create source directory with content
     let source_dir = create_source_directory(temp_dir.path(), "source")?;
@@ -547,7 +540,10 @@ async fn test_overlay_mode_cow() -> Result<()> {
         .await?;
 
     assert!(harness.spawn_mode().is_real_agent());
-    info!("AgentFS overlay harness created successfully");
+    info!(
+        mode = overlay_mode,
+        "REST COW overlay harness created successfully"
+    );
 
     // Verify source files exist
     assert!(source_dir.join("original_file.txt").exists());
@@ -561,7 +557,7 @@ async fn test_overlay_mode_cow() -> Result<()> {
     //
     // This test validates that the harness can be configured with overlay mode.
 
-    info!("AgentFS COW overlay test passed");
+    info!("REST COW overlay test passed");
     Ok(())
 }
 

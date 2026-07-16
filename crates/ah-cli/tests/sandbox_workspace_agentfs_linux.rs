@@ -297,6 +297,75 @@ fn write_sandbox_output_log(test_name: &str, stdout: &str, stderr: &str) -> Path
     path
 }
 
+/// The interpose library may be loaded into helper processes before an
+/// AgentFS socket is configured. In that state every hook must degrade to the
+/// native syscall; otherwise an unrelated metadata probe can break process
+/// startup even though AgentFS isolation was never requested for that process.
+#[test]
+fn linux_agentfs_interpose_statx_falls_back_without_configured_socket() {
+    let shim = ah_binary_path()
+        .parent()
+        .expect("ah binary should have a target dir")
+        .join("libagentfs_interpose_shim.so");
+    assert!(
+        shim.exists(),
+        "interpose shim not found at {}",
+        shim.display()
+    );
+
+    let native_root = ah_binary_path()
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| Path::new("target"))
+        .join("test-logs")
+        .join("ah-cli");
+    std::fs::create_dir_all(&native_root).expect("create native statx test root");
+    let native_dir = tempfile::Builder::new()
+        .prefix("agentfs-no-socket-statx-")
+        .tempdir_in(&native_root)
+        .expect("create native statx test directory");
+    let native_file = native_dir.path().join("native.txt");
+    let payload = b"native-statx-fallback\n";
+    std::fs::write(&native_file, payload).expect("write native statx test file");
+
+    let output = Command::new("stat")
+        .arg("--format=%s")
+        .arg(&native_file)
+        .env("LD_PRELOAD", &shim)
+        .env("AGENTFS_INTERPOSE_LOG", "1")
+        .env_remove("AGENTFS_INTERPOSE_SOCKET")
+        .env_remove("AGENTFS_INTERPOSE_EXE")
+        .env_remove("AGENTFS_INTERPOSE_FAIL_FAST")
+        .env_remove("AGENTFS_INTERPOSE_REMOTE")
+        .output()
+        .expect("run stat with unconfigured interpose shim");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let log_path = write_sandbox_output_log(
+        "linux_agentfs_interpose_statx_falls_back_without_configured_socket",
+        &stdout,
+        &stderr,
+    );
+
+    assert!(
+        output.status.success(),
+        "native statx fallback exited with {}; log: {}",
+        output.status,
+        log_path.display()
+    );
+    assert_eq!(
+        stdout.trim(),
+        payload.len().to_string(),
+        "stat reported the wrong native file size; log: {}",
+        log_path.display()
+    );
+    assert!(
+        stderr.contains("statx: socket not configured, falling back to native syscall"),
+        "the statx fallback path was not exercised; log: {}",
+        log_path.display()
+    );
+}
+
 /// The core file-isolation assertion. Mirrors the Windows variant in
 /// `sandbox_workspace_agentfs_windows.rs::assert_sandbox_does_not_leak`.
 fn assert_sandbox_does_not_leak(provider: &str) {
@@ -362,6 +431,109 @@ fn assert_sandbox_does_not_leak(provider: &str) {
 #[test]
 fn linux_sandbox_agentfs_interpose_does_not_leak_writes() {
     assert_sandbox_does_not_leak("agentfs-interpose");
+}
+
+#[test]
+fn linux_sandbox_agentfs_interpose_supports_large_bash_here_strings() {
+    let daemon = ensure_agentfs_daemon();
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
+
+    // Bash materializes sufficiently large here-strings through `mkstemp` in
+    // the sandbox's native temporary directory. Exercise a payload large
+    // enough to use that path instead of Bash's in-memory pipe fast path.
+    let bash_cmd = r#"set -euo pipefail
+export TMPDIR=/tmp
+payload=$(head -c 100000 /dev/zero | tr '\0' x)
+grep -q '^x' <<<"$payload"
+printf 'large-here-string-ok %s\n' "${#payload}"
+"#;
+    let (rc, stdout, stderr) = run_sandbox(
+        &ah,
+        workspace.path(),
+        "agentfs-interpose",
+        bash_cmd,
+        daemon.socket_path(),
+    );
+    let log_path = write_sandbox_output_log(
+        "linux_sandbox_agentfs_interpose_supports_large_bash_here_strings",
+        &stdout,
+        &stderr,
+    );
+
+    assert_eq!(
+        rc,
+        0,
+        "large Bash here-string exited non-zero ({rc}); log: {}",
+        log_path.display()
+    );
+    assert!(
+        stdout.contains("large-here-string-ok 100000"),
+        "large Bash here-string did not preserve its complete payload; log: {}",
+        log_path.display()
+    );
+
+    let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
+}
+
+#[test]
+fn linux_sandbox_agentfs_interpose_recreates_recursively_removed_directory() {
+    let daemon = ensure_agentfs_daemon();
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let source = workspace.path().join("source/test");
+    std::fs::create_dir_all(&source).expect("create recursive-copy source directory");
+    std::fs::write(source.join("payload.txt"), "recursive-copy-payload\n")
+        .expect("write recursive-copy source payload");
+    let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
+
+    // GNU cp opens an existing destination directory before creating its
+    // children. The second copy must observe the recursive rm's whiteout,
+    // recreate the destination root, and never reopen the stale lower entry.
+    let bash_cmd = r#"set -euo pipefail
+rm -rf copied
+cp -r source copied
+rm -rf copied
+cp -r source copied
+test "$(cat copied/test/payload.txt)" = recursive-copy-payload
+rm -rf copied
+printf 'recursive-directory-recreate-ok\n'
+"#;
+    let (rc, stdout, stderr) = run_sandbox(
+        &ah,
+        workspace.path(),
+        "agentfs-interpose",
+        bash_cmd,
+        daemon.socket_path(),
+    );
+    let log_path = write_sandbox_output_log(
+        "linux_sandbox_agentfs_interpose_recreates_recursively_removed_directory",
+        &stdout,
+        &stderr,
+    );
+
+    assert_eq!(
+        rc,
+        0,
+        "recursive remove-and-recreate exited non-zero ({rc}); log: {}",
+        log_path.display()
+    );
+    assert!(
+        stdout.contains("recursive-directory-recreate-ok"),
+        "recursive remove-and-recreate did not preserve the copied payload; log: {}",
+        log_path.display()
+    );
+    let leaked_payload = workspace.path().join("copied/test/payload.txt");
+    assert!(
+        !leaked_payload.exists(),
+        "recursive copy leaked its payload into the host workspace at {}; log: {}",
+        leaked_payload.display(),
+        log_path.display()
+    );
+
+    let _ = std::fs::remove_dir_all(workspace.path().join("copied"));
+    let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
 }
 
 #[test]
@@ -604,9 +776,7 @@ fn linux_sandbox_agentfs_interpose_realpath_sees_lower_only_file() {
     std::fs::write(lower_dir.join("since.nim"), "discard\n").expect("write lower-only file");
     let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
 
-    let bash_cmd = r#"set -euo pipefail
-cat >agentfs-realpath-probe.c <<'C'
-#include <errno.h>
+    let probe_source = r#"#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -624,19 +794,50 @@ int main(int argc, char **argv) {
     free(resolved);
     return 0;
 }
-C
-TMPDIR=/tmp cc agentfs-realpath-probe.c -o agentfs-realpath-probe
-resolved=$(./agentfs-realpath-probe lib/std/private/since.nim)
+"#;
+    std::fs::write(ws_path.join("agentfs-realpath-probe.c"), probe_source)
+        .expect("write realpath probe source");
+    let compile = Command::new("cc")
+        .args(["agentfs-realpath-probe.c", "-o", "agentfs-realpath-probe"])
+        .current_dir(ws_path)
+        .output()
+        .expect("compile realpath probe");
+    let compile_stdout = String::from_utf8_lossy(&compile.stdout);
+    let compile_stderr = String::from_utf8_lossy(&compile.stderr);
+    if !compile.status.success() {
+        let log_path = write_sandbox_output_log(
+            "linux_sandbox_agentfs_interpose_realpath_sees_lower_only_file",
+            &compile_stdout,
+            &compile_stderr,
+        );
+        panic!(
+            "compile realpath probe failed with {}; log: {}",
+            compile.status,
+            log_path.display()
+        );
+    }
+
+    // Compiling the fixture on the host keeps the sandbox workload focused on
+    // the realpath contract. Running cc under interposition adds hundreds of
+    // unrelated loader and linker operations that can starve the per-test
+    // daemon under a full workspace I/O burst.
+    let bash_cmd = r#"set -euo pipefail
+# Executables are launched from the branch backstore. Materialize the host-built
+# lower fixture with one copy instead of compiling it through the interposer.
+cp agentfs-realpath-probe agentfs-realpath-probe-overlay
+resolved=$(./agentfs-realpath-probe-overlay lib/std/private/since.nim)
 test "$resolved" = "$PWD/lib/std/private/since.nim"
 printf '%s\n' "$resolved"
 "#;
-    let (rc, stdout, stderr) = run_sandbox(
+    let (rc, sandbox_stdout, sandbox_stderr) = run_sandbox(
         &ah,
         ws_path,
         "agentfs-interpose",
         bash_cmd,
         daemon.socket_path(),
     );
+    let stdout = format!("host cc:\n{compile_stdout}\nsandbox:\n{sandbox_stdout}");
+    let stderr = format!("host cc:\n{compile_stderr}\nsandbox:\n{sandbox_stderr}");
     let log_path = write_sandbox_output_log(
         "linux_sandbox_agentfs_interpose_realpath_sees_lower_only_file",
         &stdout,
@@ -650,7 +851,7 @@ printf '%s\n' "$resolved"
         log_path.display()
     );
     assert!(
-        stdout.contains("lib/std/private/since.nim"),
+        sandbox_stdout.contains("lib/std/private/since.nim"),
         "realpath did not report the lower-only file; log: {}",
         log_path.display()
     );

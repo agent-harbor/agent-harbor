@@ -292,6 +292,15 @@ export type {
   DomainApprovalListResponse,
   ResolveDomainApprovalRequest,
   ResolveDomainApprovalResponse,
+  // Interactive login request types
+  LoginStatus,
+  LoginSurfaceKind,
+  LoginSurface,
+  LoginRequestLinks,
+  LoginRequest,
+  LoginRequestListResponse,
+  TransitionLoginRequest,
+  TransitionLoginResponse,
   // Feature catalog types
   FeatureEntry,
   FeatureStatusCounts,

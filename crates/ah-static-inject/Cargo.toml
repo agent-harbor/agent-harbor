@@ -44,6 +44,17 @@ libc.workspace = true
 # The integration test builds and injects into a real static ELF target.
 tempfile.workspace = true
 
+# SBI-A2: the aarch64 ptrace suspended-start driver (src/driver_aarch64.rs)
+# needs the same nix wrappers (traceme/cont/step/detach/kill/read/write/waitpid,
+# personality) as the x86_64 driver.
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+nix = { workspace = true, features = [
+  "ptrace",
+  "personality",
+  "process",
+  "signal",
+] }
+
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 nix = { workspace = true, features = [
   "ptrace",

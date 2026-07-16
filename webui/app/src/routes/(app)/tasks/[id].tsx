@@ -49,6 +49,10 @@ import {
 import { useNavigate, useParams } from '@solidjs/router';
 import { isServer } from 'solid-js/web';
 import { isTerminalStatus } from '@agent-harbor/sse-client';
+import { isLinkSpansEvent } from '@agent-harbor/rest-client';
+import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
+import { SPAN_TERMINAL, type LinkSpan } from '@agent-harbor/webui-shared/lib/hit-test';
+import { subscribeToSession } from '../../../lib/sse-manager.js';
 
 import { useBreadcrumbs } from '../../../contexts/BreadcrumbContext';
 import { usePlatform } from '../../../contexts/PlatformContext';
@@ -105,6 +109,8 @@ import { useSudoApprovals } from '../../../hooks/useSudoApprovals';
 import { SudoApprovalCard } from '../../../components/task-details/cards/SudoApprovalCard';
 import { useDomainApprovals } from '../../../hooks/useDomainApprovals';
 import { DomainApprovalCard } from '../../../components/task-details/cards/DomainApprovalCard';
+import { useLoginRequests } from '../../../hooks/useLoginRequests';
+import { LoginRequiredCard } from '../../../components/task-details/cards/LoginRequiredCard';
 import type { StatusFilter } from '../../../viewmodel/modified-files-vm';
 import { TaskDetailsLayoutVM } from '../../../viewmodel/task-details-layout-vm';
 import type { DiffSummaryStats } from '../../../viewmodel/task-diff-summary-vm';
@@ -678,6 +684,29 @@ export default function TaskDetailsPage() {
     if (!sessionId || !status || focusedSessionIsTerminal()) return undefined;
     return sessionId;
   });
+  // FM4: accumulate the executor-emitted `source=terminal` link spans for the
+  // focused session so the xterm.js TerminalPanel can overlay clickable file
+  // paths. We tap the SAME multiplexed `/events` subscription the activity
+  // timeline uses (`subscribeToSession`), filtering for terminal-source
+  // `link_spans` events — the panel does no path detection of its own. The
+  // subscription lives at the route (not inside TerminalPanel) so spans keep
+  // arriving while the user is on the Activity view and are ready when they
+  // switch to Terminal.
+  const [terminalLinkSpans, setTerminalLinkSpans] = createSignal<LinkSpan[]>([]);
+  createEffect(() => {
+    if (isServer) return;
+    const sessionId = liveFocusedSessionId();
+    setTerminalLinkSpans([]);
+    if (!sessionId) return;
+    const unsubscribe = subscribeToSession(sessionId, event => {
+      if (!isLinkSpansEvent(event) || event.source !== SPAN_TERMINAL) return;
+      const spans = normalizeLinkSpans(event.spans);
+      if (spans.length === 0) return;
+      setTerminalLinkSpans(prev => [...prev, ...spans]);
+    });
+    onCleanup(unsubscribe);
+  });
+
   const taskDetailsResolving = createMemo(() =>
     isTaskDetailsRouteResolving({
       hasResolvedTask: task() != null,
@@ -1497,6 +1526,13 @@ export default function TaskDetailsPage() {
   // resolved. The analog of the sudo auto-mount above.
   const domainApprovals = useDomainApprovals({ sessionId: liveFocusedSessionId });
 
+  // Interactive login request (M3 auto-mount): polls the durable login-request
+  // stream and surfaces the blocked-bucket `LoginRequiredCard` — sorted ahead of
+  // async feedback — whenever a `LoginRequest` for this task is pending, keeping
+  // a just-completed request visible long enough to render its ✓ success state
+  // in place. Cancelling withdraws the request (tearing down the surface).
+  const loginRequests = useLoginRequests({ taskId: taskScopedId });
+
   const sessionInfos = createMemo((): SessionInfo[] => {
     const resp = taskSessionGraph();
     if (!resp) return [];
@@ -2201,9 +2237,21 @@ export default function TaskDetailsPage() {
                       initialCols={terminalGrid().cols}
                       initialRows={terminalGrid().rows}
                       onGrid={grid => setTerminalGrid(grid)}
+                      spans={terminalLinkSpans()}
+                      onOpenFileLink={handleOpenFileLink}
                     />
                   </div>
                 </Show>
+              </Show>
+              <Show when={loginRequests.hasPending()}>
+                <div class="border-t border-bdr px-3 py-2" data-testid="login-required-host">
+                  <LoginRequiredCard
+                    vm={loginRequests.vm}
+                    revision={loginRequests.requests}
+                    onCancelled={() => loginRequests.sync()}
+                    onResolved={() => loginRequests.sync()}
+                  />
+                </div>
               </Show>
               <Show when={sudoApprovals.hasPending()}>
                 <div class="border-t border-bdr px-3 py-2" data-testid="sudo-approval-host">

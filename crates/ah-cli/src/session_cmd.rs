@@ -1588,6 +1588,7 @@ mod tests {
             },
             workspace: WorkspaceInfo {
                 snapshot_provider: "agentfs".to_string(),
+                snapshot_preference: Vec::new(),
                 mount_path: "/var/ah/workspaces/demo".to_string(),
                 host: Some("executor-7".to_string()),
                 devcontainer_details: None,

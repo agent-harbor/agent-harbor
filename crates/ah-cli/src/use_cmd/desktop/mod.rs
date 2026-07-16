@@ -13,11 +13,11 @@ pub mod elements;
 pub mod lifecycle;
 pub mod linux_substrate;
 pub mod login_session_cmd;
+pub mod login_surface_registry;
 pub mod mcp_server;
 pub mod mcp_tools;
 pub mod ocr;
 pub mod pointer;
-pub mod remote_view_cmd;
 pub mod rustdesk_provider;
 pub mod script_runner;
 pub mod session;
@@ -79,15 +79,10 @@ pub enum DesktopCommands {
     RecordStart(capture::RecordStartArgs),
     /// Stop an asynchronous desktop recording
     RecordStop(capture::RecordStopArgs),
-    /// Start a remote-view session (RustDesk host)
-    RemoteViewStart(remote_view_cmd::RemoteViewStartArgs),
-    /// Stop a running remote-view session
-    RemoteViewStop(remote_view_cmd::RemoteViewStopArgs),
-    /// Query remote-view session status
-    RemoteViewStatus(remote_view_cmd::RemoteViewStatusArgs),
-    /// Open an interactive login browser on Linux, surfacing it either as a
-    /// real top-level desktop window or through the WebUI remote viewer,
-    /// depending on whether a usable local desktop is available.
+    /// Open an interactive login browser on Linux for a login request,
+    /// surfacing it either as a real top-level desktop window or through the
+    /// request-scoped WebUI remote viewer, depending on whether a usable local
+    /// desktop is available.
     LoginSession(login_session_cmd::LoginSessionArgs),
     /// Run OCR on a screenshot of the desktop or a region
     Ocr(ocr::OcrArgs),

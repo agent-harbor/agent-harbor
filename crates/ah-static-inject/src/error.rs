@@ -129,11 +129,17 @@ impl StaticInjectError {
 /// version in its signature (nix is only a dependency on x86_64-linux). On
 /// other platforms `NixError` is `std::io::Error`.
 pub mod nix_errno_source {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     /// Underlying OS error source.
     pub type NixError = nix::errno::Errno;
 
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
     /// Underlying OS error source (non-supported platforms).
     pub type NixError = std::io::Error;
 }

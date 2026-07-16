@@ -30,7 +30,6 @@
     clippy::doc_overindented_list_items
 )]
 
-use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -101,10 +100,6 @@ async fn spawn_server(
     diff: SessionDiffPayload,
     activation_wait: Duration,
 ) -> (Harness, tempfile::TempDir) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-    let addr = listener.local_addr().expect("addr");
-    drop(listener);
-
     // Use a per-test temp SQLite path: the shared-cache in-memory
     // database is process-global, which causes a UNIQUE constraint
     // failure on `_sqlx_migrations.version` when two tests share the
@@ -112,7 +107,10 @@ async fn spawn_server(
     let tmp = tempfile::tempdir().expect("tempdir");
     let db_path = tmp.path().join("rest.sqlite");
     let config = ServerConfig {
-        bind_addr: addr,
+        // Let `Server::bind` retain the OS-assigned listener. Reserving an
+        // ephemeral port with a separate listener and then dropping it creates
+        // a TOCTOU window in which another full-suite test can claim the port.
+        bind_addr: "127.0.0.1:0".parse().expect("ephemeral bind address"),
         database_path: db_path.to_string_lossy().into_owned(),
         recordings_dir: Some(tmp.path().join("recordings")),
         enable_cors: true,
@@ -160,9 +158,11 @@ async fn spawn_server(
     .expect("seed session row");
 
     let server = Server::with_state(config, state).await.expect("server");
+    let bound = server.bind().await.expect("bind server");
+    let addr = bound.local_addr();
     let base_url = format!("http://{addr}");
     tokio::spawn(async move {
-        let _ = server.run().await;
+        bound.serve().await.expect("serve test requests");
         for abort in abort_handles.drain(..) {
             abort.abort();
         }

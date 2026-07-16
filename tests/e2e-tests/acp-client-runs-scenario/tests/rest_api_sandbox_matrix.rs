@@ -2282,6 +2282,7 @@ async fn test_real_agents_via_rest_api_inner() -> Result<()> {
         sandbox_profiles: vec![SandboxProfile::Disabled], // Focus on agent connectivity
         timeout: REAL_AGENT_REST_CELL_TIMEOUT,
         execution_modes: vec![ExecutionMode::RestApi],
+        snapshot_preference: Vec::new(),
         log_dir: None, // Enable if debugging: Some(PathBuf::from("/tmp/rest-api-real-agents"))
     };
 

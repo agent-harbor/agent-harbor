@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use ah_rest_api_contract::{CreateTaskRequest, WorkspaceConfig};
+use ah_rest_api_contract::{CreateTaskRequest, WorkspaceConfig, WorkspaceInfo};
 use serde_json::{Value, json};
 
 fn repo_root() -> PathBuf {
@@ -202,6 +202,21 @@ fn test_workspace_config_public_contract_omits_execution_host_id() {
         json!({ "snapshotPreference": ["zfs", "btrfs"] })
     );
     assert_no_legacy_host_pin_field(&workspace_json);
+
+    let workspace_info: WorkspaceInfo = serde_json::from_value(json!({
+        "snapshotProvider": "cow-overlay",
+        "snapshotPreference": ["zfs", "btrfs"],
+        "mountPath": "/workspace"
+    }))
+    .expect("deserialize workspace info with snapshot preferences");
+    assert_eq!(workspace_info.snapshot_preference, ["zfs", "btrfs"]);
+
+    let legacy_workspace_info: WorkspaceInfo = serde_json::from_value(json!({
+        "snapshotProvider": "in_place",
+        "mountPath": "/workspace"
+    }))
+    .expect("deserialize workspace info without snapshot preferences");
+    assert!(legacy_workspace_info.snapshot_preference.is_empty());
 
     let request_json = json!({
         "prompt": "legacy workspace host pin must be ignored",

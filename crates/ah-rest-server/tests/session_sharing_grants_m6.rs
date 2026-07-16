@@ -138,6 +138,7 @@ fn create_mock_session(mock_control: &MockControlState, prompt: &str) -> (String
             mount_path: "/tmp".to_string(),
             host: None,
             devcontainer_details: None,
+            snapshot_preference: vec![],
         },
         vcs: VcsInfo {
             repo_url: None,
