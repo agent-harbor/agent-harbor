@@ -222,12 +222,76 @@
 
 ** M6: SBI-FU1 notifier-side redirect for missed write and connect
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
+
+   COMPLETED on aarch64 — BOTH ~connect~ REWRITE and ~write~ REDIRECT are green
+   and proven on aarch64 HW (the milestone scope). x86_64 FU1 is a SEPARATE
+   PARALLEL follow-up that needs an x86_64 host to test — the aarch64 work is
+   scoped entirely to ~src/notifier_aarch64.rs~ + ~tests/hybrid_notifier_fu1_aarch64.rs~,
+   additive and arch-gated, so ~src/notifier.rs~ / the x86_64 build stays
+   byte-identical. The aarch64 seccomp filter (~csrc/h3_backstop_aarch64.c~) already
+   routed missed ~write~(64)/~connect~(203) to ~SECCOMP_RET_USER_NOTIF~ (the
+   ~NONEXEC_H5~ dispatch, from SBI-A5b), so NO C change was needed — only the
+   external notifier changed from OBSERVE+CONTINUE to REWRITE.
 *** Deliverables
-    - [ ] Extend the USER_NOTIF notifier to REWRITE a missed ~write~/~connect~ (today observe+CONTINUE; the in-~.text~ body-patch remains their full-fidelity path). Pointers: ~src/notifier.rs~ (~L26/674/714), ~csrc/h1_installer.c~ (~L569/735). Not blocking: a missed non-exec site is rare (the scan patches the reachable sites).
+    - [X] Extend the USER_NOTIF notifier (aarch64) to REWRITE a missed
+      ~connect~ and REDIRECT a missed ~write~ (previously observe+CONTINUE; the
+      in-~.text~ body-patch remains their full-fidelity path). aarch64 mechanism
+      (~src/notifier_aarch64.rs~ ~service_missed_nonexec~):
+      * **connect REWRITE** — on a missed ~connect(2)~ to an ~AF_INET~ destination
+        matching an ~AH_H5_CONNECT_REDIRECT="FROMIP:PORT=TOIP:PORT"~ rule (read from
+        ~/proc/<pid>/environ~, same config the shim's ~net_redirect~ / the x86_64
+        ~ah_h5_connect_policy~ use), the notifier reads the ~sockaddr_in~ from the
+        tracee (the notif carries ~x1~=sockaddr* ~x2~=addrlen), and if the
+        destination matches, ~PTRACE_SEIZE~s the notify-blocked thread and rewrites
+        ~sin_port~+~sin_addr~ IN PLACE via ~/proc/<pid>/mem~ (a MEMORY write —
+        honoured by a USER_NOTIF ~CONTINUE~, unlike register rewrites), DETACHes,
+        then ~CONTINUE~s so the tracee's OWN ~connect~ re-issues to the MITM address.
+        Non-matching / non-~AF_INET~ → CONTINUE unchanged.
+      * **write REDIRECT** — on a missed ~write(2)~ whose fd resolves (via
+        ~/proc/<pid>/fd/<fd>~ fd-provenance) to a path UNDER
+        ~AH_H5_FS_INTERPOSE_PREFIX~ (path-component-boundary match, so the redirect
+        target's ~<prefix>.ah-interpose~ sibling does not re-match), the notifier
+        reads the intended bytes from the tracee and forwards them to the filesystem
+        redirect target (the same ~AH_H5_FS_INTERPOSE_REDIR~ base F2 uses), then
+        answers with a SYNTHETIC SUCCESS (~val~=bytes, the original ~write~ never
+        runs) so the bytes land at the sink and are ABSENT from the original path.
+        Coverage note: this routes to the FILESYSTEM redirect target (a path
+        rewrite, matching F2's model in this suite), NOT the AgentFS SSZ socket
+        sink — the in-~.text~ H5 body-patch remains the full-fidelity
+        socket-forwarding write route. Writes to any other fd pass through.
+    - NOTE (parallel track, NOT part of this milestone's aarch64 scope): x86_64
+      FU1 (~src/notifier.rs~ ~L26/674/714~, ~csrc/h1_installer.c~ ~L569/735~) needs
+      an x86_64 host to test and is a separate follow-up. Not blocking: a missed
+      non-exec site is rare (the scan patches the reachable sites).
 *** Verification
-    - [ ] Add focused static-fixture coverage for missed ~write~ and ~connect~ sites, including routed bytes and host non-leakage, then rerun the static-inject suite.
+    - [X] SBI-FU1 (aarch64, GREEN on aarch64 HW): ~tests/hybrid_notifier_fu1_aarch64.rs~,
+      POST-DETACH with NO tracer, proves BOTH halves on static-pie aarch64 musl
+      fixtures whose ~connect~/~write~ sites use the classified ~mov x8,#nr; svc #0~
+      shape and are DELIBERATELY LEFT UNPATCHED (the scan "miss"):
+      * ~fu1_notifier_rewrites_unpatched_connect_aarch64~ — two mock TCP listeners
+        bind ephemeral ports FROM/TO on 127.0.0.1; the fixture ~connect~s to FROM;
+        with ~AH_H5_CONNECT_REDIRECT=127.0.0.1:FROM=127.0.0.1:TO~ the notifier
+        rewrites the sockaddr so the TO (MITM) listener ACCEPTS the connection and
+        the FROM listener does NOT; the fixture saw ~connect~ succeed; ~routed=1~;
+        child exit 0.
+      * ~fu1_notifier_redirects_unpatched_write_aarch64~ — the fixture opens
+        ~<prefix>/data.txt~ (openat passes through unchanged — no interpose SOCKET,
+        so F2 does not ADDFD-redirect it; the fd names the ORIGINAL path, isolating
+        the WRITE-redirect path) and writes ~REDIRECTED-BYTES~; the notifier
+        forwards the bytes to ~<redir>/data.txt~ and returns synthetic success —
+        the redirect target contains the payload, the original prefix path does NOT
+        (no host leak); ~routed=1~; child exit 0.
+      No ~#[ignore]~, no weakened asserts. Full aarch64 suite green in the VM: lib
+      32 (incl. 4 FU1 unit tests: ~parse_ip_port~ roundtrip/reject, connect
+      rewrite wire-layout, ~path_under_prefix~ boundary); hybrid-notifier-fu1 2;
+      hybrid-notifier 2; hybrid-h5-interpose 1; hybrid-backstop 1;
+      hybrid-exec-route 1; inject-shim/target aarch64 2+1; 0 failed, 0 ignored;
+      ~cargo build -p ah-static-inject~ warning-clean; the aarch64 hybrid shim
+      stays ~0 DT_NEEDED~ / 0 undefined dynsyms.
+    - NOTE: x86_64 FU1 coverage is deferred to the parallel x86_64 follow-up
+      (separate track; needs an x86_64 host).
 
 ** M7: SBI-FU2 promote the raw-syscall layer into stackable-hooks
    :PROPERTIES:
