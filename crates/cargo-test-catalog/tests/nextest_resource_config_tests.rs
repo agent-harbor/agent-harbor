@@ -1896,6 +1896,8 @@ fn linux_process_is_running(pid: u32) -> bool {
     !status.lines().any(|line| line.starts_with("State:") && line.contains('Z'))
 }
 
+// Only called from the `#[cfg(target_os = "linux")]` test above.
+#[cfg(target_os = "linux")]
 fn write_xvfb_cleanup_log(root: &Path, output: &io::Result<Output>) -> PathBuf {
     let dir = target_dir(root).join("test-logs").join("nextest-resource-config");
     fs::create_dir_all(&dir)

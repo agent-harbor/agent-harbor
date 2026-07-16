@@ -102,8 +102,9 @@ transfers directly — you just express it through `ah` commands. The mapping is
   when a subsystem looks locally-consistent but globally suspect, and always keep
   ≥2 INDEPENDENT reviewers so a clean round can count toward the gate.
 - `--deep-research` / `--deep-think` / `--instant`  ≈  the review modality for
-  this round. Default to deep-research for substantive lenses; use instant only
-  for cheap re-review sweeps.
+  this round. **Default to deep-think for substantive lenses** (the default when
+  no flag is passed); reach for `--deep-research` only when a lens genuinely needs
+  multi-step web browsing, and `--instant` only for cheap re-review sweeps.
 - `ah spec status --project-name ${project_name}`  ≈  reading the campaign state.
   Consult it after every round to see per-subsystem new-must-fix,
   contradictions-introduced, rounds-since-new-must-fix, and convergence state.

@@ -155,6 +155,11 @@ fn join_pipe_reader(
 }
 
 fn terminate_grok_process_group(child: &mut std::process::Child, pid: u32) {
+    // `pid` is the process-group id we would signal on Unix. On Windows there is
+    // no equivalent primitive, so we skip straight to `child.kill()` and the
+    // param is intentionally unread.
+    #[cfg(not(unix))]
+    let _ = pid;
     #[cfg(unix)]
     {
         unsafe {
@@ -174,6 +179,9 @@ fn terminate_grok_process_group(child: &mut std::process::Child, pid: u32) {
 }
 
 fn terminate_grok_descendants(pid: u32) {
+    // Same Windows caveat as `terminate_grok_process_group`.
+    #[cfg(not(unix))]
+    let _ = pid;
     #[cfg(unix)]
     {
         unsafe {

@@ -32,7 +32,10 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::Args;
 use tokio::sync::{Notify, RwLock};
-use tracing::{info, warn};
+use tracing::info;
+// `warn!` is only used from `#[cfg(unix)]` code paths in this file.
+#[cfg(unix)]
+use tracing::warn;
 
 use crate::enroll::control_protocol::{self, EnrollmentStatus, EnrollmentStatusState};
 use crate::enroll::daemon_config::{self, IdleShutdown};

@@ -567,9 +567,14 @@ fn is_missing_container_error(stderr: &str) -> bool {
 mod tests {
     use super::*;
     use ah_cloud_bootstrap::SCHEMA_VERSION;
+    // `fs` and `PathBuf` are only consumed from the `#[cfg(unix)]` tests below
+    // (fake-runtime script installation, argv capture files); gate the imports
+    // to match.
+    #[cfg(unix)]
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
+    #[cfg(unix)]
     use std::path::PathBuf;
 
     fn sample_spec() -> VmLaunchSpec {

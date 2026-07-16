@@ -4,14 +4,19 @@
 use std::{fs, io::Write, path::PathBuf, sync::Mutex};
 
 use ah_tier1::{
-    AutostartAction, AutostartPaths, AutostartPlatform, AutostartSpec, CommandRunner, CommandSpec,
-    RgbaColor, TRAY_ICON_SIZE, TRAY_MENU_QUIT_ID, TRAY_MENU_SHOW_ID, Tier1Config, Tier1Mode,
-    TrayAction, TrayAudioState, TrayInput, TrayMouseButton, TrayMouseButtonState,
-    action_for_tray_input, install_linux, install_macos, install_windows,
-    render_constellation_icon, render_macos_launchd_plist, render_tray_icon,
-    render_windows_run_value, uninstall_linux, uninstall_macos, uninstall_windows,
+    AutostartAction, AutostartPaths, AutostartSpec, CommandRunner, CommandSpec, RgbaColor,
+    TRAY_ICON_SIZE, TRAY_MENU_QUIT_ID, TRAY_MENU_SHOW_ID, Tier1Config, Tier1Mode, TrayAction,
+    TrayAudioState, TrayInput, TrayMouseButton, TrayMouseButtonState, action_for_tray_input,
+    install_macos, install_windows, render_constellation_icon, render_macos_launchd_plist,
+    render_tray_icon, render_windows_run_value, uninstall_macos, uninstall_windows,
     windows_install_command,
 };
+// The linux install/uninstall helpers plus `AutostartPlatform` are only used
+// from the `#[cfg(unix)]` `linux_install_writes_unit_and_enable_symlink_then_uninstalls`
+// test below, so gate the import to match — otherwise Windows clippy sees them
+// as dead.
+#[cfg(unix)]
+use ah_tier1::{AutostartPlatform, install_linux, uninstall_linux};
 
 struct TestLog {
     path: PathBuf,

@@ -39,6 +39,12 @@ pub mod start;
 pub mod static_hybrid;
 pub mod static_supervise;
 pub mod status;
+// The `sudo` module wires the unified sudo+egress broker into the launch path;
+// it depends on `crate::agent::network` (Unix-only) plus `std::os::fd` /
+// `std::os::unix::net`. The `request-sudo` CLI subcommand keeps working on
+// Windows via `ah-sudo-broker`'s `not_unix_stubs` (which returns
+// `Unsupported` at runtime). See `request_sudo` above.
+#[cfg(unix)]
 pub mod sudo;
 pub mod vm_provisioning;
 pub mod vm_session_launcher;

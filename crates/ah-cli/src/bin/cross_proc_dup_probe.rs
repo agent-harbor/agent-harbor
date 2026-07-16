@@ -1,6 +1,18 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// This is a Windows-only test-helper binary (see `[[bin]]` block in
+// `crates/ah-cli/Cargo.toml`). It is invoked as a child by the interpose
+// shim's end-to-end test (`e2e_windows_sandbox_interpose_cross_process_
+// duplicate_handle_defers_unlink`) and its stdout / stderr writes are the
+// wire signal the test asserts on ("READ_OK=<bytes>", diagnostic tracing
+// on error). It does not run inside a process that has a tracing
+// subscriber initialised — same category as the DLL-injection shim
+// binaries (`crates/agentfs-interpose-shim/clippy.toml` etc.) — so opt
+// out of the workspace-level ban on `println!` / `eprintln!` at the file
+// level rather than lifting the ban for all of ah-cli.
+#![allow(clippy::disallowed_methods)]
+
 //! `cross_proc_dup_probe` — exercises cross-process `DuplicateHandle`
 //! against a workspace file (M3.10).
 //!

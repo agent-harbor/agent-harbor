@@ -69,6 +69,9 @@ const SECURITY_SUITE_REVIEWERS: &[&str] = &[
 ];
 
 const FILE_LIST_PROMPT_LIMIT: usize = 20_000;
+// Only referenced by the `#[cfg(unix)]` process-group termination path
+// (SIGTERM → grace → SIGKILL); Windows relies on JobObject teardown.
+#[cfg(unix)]
 const REVIEWER_PROCESS_TERM_GRACE_SECONDS: u64 = 5;
 const REVIEW_RECORDING_DAEMON_PUBLICATION_GRACE: Duration = Duration::from_secs(2);
 const REVIEW_RECORDING_DAEMON_TERM_GRACE: Duration = Duration::from_secs(5);
@@ -7311,6 +7314,9 @@ mod tests {
         ));
     }
 
+    // Only consumed by the `#[cfg(unix)]` reviewer-cancellation/remote-stop
+    // integration tests below (SIGTERM/SIGINT/child-tree cleanup).
+    #[cfg(unix)]
     async fn spawn_review_session_status_server(sessions: Vec<Session>) -> (u16, JoinHandle<()>) {
         spawn_review_session_status_server_after_file(sessions, None).await
     }
@@ -7319,6 +7325,10 @@ mod tests {
     /// marker exists. Cancellation monitoring races the command it supervises,
     /// so process-tree tests use this gate to ensure they exercise cleanup of a
     /// child that was actually launched rather than cancelling during spawn.
+    /// Both callers (the sibling `spawn_review_session_status_server` helper
+    /// and `reviewer_process_cancelled_session_cleans_up_child_process_tree`)
+    /// are Unix-only, so gate this helper the same way.
+    #[cfg(unix)]
     async fn spawn_review_session_status_server_after_file(
         sessions: Vec<Session>,
         ready_file: Option<PathBuf>,

@@ -3359,9 +3359,12 @@ mod tests {
     // Only used by the unix-only `EnvVarGuard::original` field.
     #[cfg(unix)]
     use std::ffi::OsString;
-    // `Write` (for `writeln!(log, ...)` in the test-log helpers) is already in
-    // scope via the module-level `use std::io::Write;` inherited through
-    // `use super::*;` — a second import here is redundant (clippy: unused import).
+    // The module-level `use std::io::Write;` is gated to `#[cfg(unix)]`
+    // (only the Unix cloud-init writer + monitor socket writer use the
+    // trait), but the cross-platform `qemu_test_log_path` /
+    // `append_qemu_test_log` helpers below also need `writeln!` — so
+    // re-import `Write` explicitly here.
+    use std::io::Write;
     #[cfg(unix)]
     use std::sync::{Arc, Barrier};
 
