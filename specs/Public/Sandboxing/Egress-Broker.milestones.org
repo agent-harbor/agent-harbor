@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: EG0/EG1/EG2a are complete and green. The egress vertical rides the ONE per-session request socket (the sudo broker's `AH_SUDO_SOCKET`) as a tagged `RequestKind::Domain` — EG2a removed the wrongly-introduced separate `AH_NET_REQUEST_SOCKET` + parallel egress accept-loop. A `[network] allow-dynamic-domains` config knob (security-critical, under the monotonic policy floor) + the domain-knob marker `AH_NET_ALLOW_DYNAMIC_DOMAINS` + a "Network access:" prompt preamble arm the domain vertical on the unified `ah-sudo-broker` broker (armed when sudo OR the domain knob is on); `ah agent request-domain` sends over that socket. The broker REUSES the request-type-generic approval bus (`ApprovalDecider`/`PendingRegistry`/`ApprovalOutcome`) with a `DomainApprovalRequest` payload, and applies a grant via an `EgressGrantSink` over the resolver runtime control channel (a capability-authenticated fd the guest never holds, applying `AddHost` live). `ah-egress-broker` is now the thin sandbox-aware bridge (`ControlSocketGrantSink` + the `request-domain` client). The end-to-end `verify_agent_domain_request_grants_egress` proves deny→approve→grant→live-egress over the ONE socket.
   :last_updated: 2026-07-16
-  :current_milestone: EG3
+  :current_milestone: EG4
   :executive_summary: EG0 lands the core egress-broker vertical, mirroring the sudo broker section-for-section: config knob + monotonic-floor classification, session modification (env + prompt preamble, armed only when the knob is on), the `ah agent request-domain` CLI, the `ah-egress-broker` broker crate reusing the generic sudo approval bus, and the resolver runtime control channel + `AddHost` grant application (a mutable allowlist widened over a guest-unforgeable inherited-fd channel). The load-bearing proof is an end-to-end sandbox test that starts without host H, proves H is NXDOMAIN + egress-blocked, drives a real `request-domain` → `DomainApprovalRequest` on the reused `PendingRegistry` (blocks), approves it, and shows the broker's `AddHost{H}` grant open live egress while a still-non-allowlisted H2 stays blocked. Disarmed by default — no behavior change without the flag/config/env. EG1 (deferred) wires the concrete human-approval surfaces (TUI dialog, WebUI inbox, REST endpoints) to the broker's `PendingRegistry`, and threads the resolver control channel into every production sandbox launch path so grants open egress in the real CLI session (not only in the e2e proof).
   :END:
 
@@ -541,22 +541,26 @@
 
    Honest deviations (also documented in the test module):
    1. The E2E does NOT drive a real Codex/Claude via `ah <agent> --allow-dynamic-
-      domains` under the proxy, for the SAME two blockers EG2b documented — now
-      EMPIRICALLY CONFIRMED here. The `ah <agent>` launch forks the sandbox from a
-      multi-threaded tokio runtime, where `nft` fails to initialize its netlink
-      cache: `nft rejected egress allowlist ruleset ... netlink: Error: cache
-      initialization failed: Operation not permitted`; the session fail-closes
-      before the agent execs. This is orthogonal to the allowlist contents, so EG3
-      cannot fix it (the single-threaded `exec_as_pid1` path installs the firewall
-      cleanly, and this E2E reuses it). Additionally, the mock LLM API Proxy lives
-      on host loopback — a different netns and not a routable DNS host — so even
-      with EG3's allowlist fix a `127.0.0.1` proxy is unreachable from inside the
-      sandbox; production's LLM endpoint is a real routable DNS host, which EG3
-      allowlists and the in-netns resolver resolves. So the E2E proves the
-      load-bearing EG3 property the faithful way that RUNS: a real routable public
-      host stands in for the LLM endpoint on the base allowlist, and a `curl` from
-      inside the sandbox stands in for the agent's HTTP client (same layer EG2b
-      test 1 uses `curl`).
+      domains` under the proxy. The remaining blocker is the loopback proxy
+      address, NOT the firewall: the mock LLM API Proxy lives on host loopback — a
+      different netns and not a routable DNS host — so even with EG3's allowlist
+      fix a `127.0.0.1` proxy is unreachable from inside the sandbox; production's
+      LLM endpoint is a real routable DNS host, which EG3 allowlists and the
+      in-netns resolver resolves. So the E2E proves the load-bearing EG3 property
+      the faithful way that RUNS: a real routable public host stands in for the LLM
+      endpoint on the base allowlist, and a `curl` from inside the sandbox stands
+      in for the agent's HTTP client (same layer EG2b test 1 uses `curl`).
+
+      CORRECTED ROOT CAUSE (EG4): earlier revisions listed a SECOND blocker —
+      claiming the `ah <agent>` launch's "multi-threaded tokio runtime" made `nft`
+      fail to initialize its netlink cache (`Operation not permitted`), aborting
+      the session before the agent execs. That attribution was WRONG. The real
+      cause was the production non-root `uid_map` (`<uid> <uid> 1`): a non-root
+      euid execve of `nft`/`ip` (no file capabilities) ZEROES the
+      permitted+effective capability sets, dropping CAP_NET_ADMIN — nothing to do
+      with threading. It was masked because these tests use `uid_map: None`
+      (ns-root, where execve RETAINS caps). EG4 fixes it (ambient CAP_NET_ADMIN);
+      the firewall now installs under the production non-root uid_map too.
 
 *** Verification
     - test_name: eg3_llm_host_from_explicit_api_server / eg3_llm_host_from_base_url_env / eg3_llm_host_falls_back_to_agent_default_provider
@@ -581,3 +585,95 @@
     - crates/ah-cli/src/agent/extras_launch.rs — `egress_host_from_url` made `pub(crate)` for reuse by the EG3 assembly.
     - tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs — `e2e_domain_request_grants_egress_via_real_llm_agent`.
     - specs/Public/Sandboxing/Egress-Broker.md — the base-allowlist-includes-LLM documentation.
+
+** EG4: The egress firewall installs under the production non-root uid_map
+   :PROPERTIES:
+   :status: completed
+   :depends_on: EG3
+   :END:
+
+   A review DEFINITIVELY root-caused a gap that made the whole EX8/EX8b/EG egress
+   feature NON-FUNCTIONAL in a real launch: it fail-closed ABORTED every `ah
+   <agent> --sandbox --allow-dynamic-domains` session (and any third-party-Extra
+   egress clamp).
+
+   Root cause. Production `create_sandbox`
+   (`crates/ah-cli/src/sandbox.rs`) sets `uid_map = "<real_uid> <real_uid> 1"`,
+   so the sandbox grandchild runs NON-ROOT (e.g. euid 1003) inside the user
+   namespace. The network setup shells out to external `ip`/`nft` via `execve`.
+   Linux zeroes the permitted+effective capability sets when a NON-ROOT euid
+   execs a binary with NO file capabilities, so the exec'd `ip`/`nft` lose
+   CAP_NET_ADMIN — even though the grandchild (userns owner) holds CAP_NET_ADMIN
+   in-process (its direct `mount()` syscalls succeed). Observed exactly:
+   `ip link set lo up` → `RTNETLINK answers: Operation not permitted`; `nft -f -`
+   → `netlink: Error: cache initialization failed: Operation not permitted`. The
+   session then fail-closes (exit 1). This is fail-closed (no security leak) but
+   the egress feature simply never installed in production.
+
+   Why the tests never caught it. Every EG0/EG2b/EG3 e2e builds the sandbox with
+   `uid_map: None` → the default `"0 <uid> 1"` maps the grandchild to ns-root
+   (euid 0), where an execve'd `ip`/`nft` RETAINS caps. The tests exercised a
+   DIFFERENT uid mapping than production, so the bug hid behind the test harness.
+   (This also corrects the EG2b/EG3 "multi-threaded tokio runtime" attribution:
+   the failure had nothing to do with threading — it was the non-root uid_map
+   cap-drop-on-execve.)
+
+   The fix (ambient capabilities). Before each `execve` of `ip`/`nft`, raise
+   CAP_NET_ADMIN into the AMBIENT capability set of the forked child (via a
+   `Command::pre_exec` closure, `sandbox-core::process::raise_net_admin_ambient`):
+   read the inherited permitted set (capget), add CAP_NET_ADMIN to inheritable
+   (capset), then `prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, CAP_NET_ADMIN)`.
+   Ambient caps survive an execve that performs no uid transition and land in the
+   exec'd program's permitted+effective sets — restoring the capability the
+   direct-syscall path already had. Chosen over in-process nftables netlink
+   because it keeps the nft ruleset text BYTE-IDENTICAL (deny-by-default
+   semantics preserved exactly) and is surgical. Scope is tight: the raise runs
+   ONLY in the short-lived `ip`/`nft` children; the grandchild's own capability
+   state is untouched, and the guest command's exec path independently clears all
+   ambient caps (`PR_CAP_AMBIENT_CLEAR_ALL`), drops the bounding set, and locks
+   securebits — so NOTHING leaks to the sandboxed workload. Fail-closed is
+   preserved: if the ambient raise fails, `pre_exec` returns `Err`, the spawn
+   fails, and the session aborts rather than running with unrestricted network.
+
+   Call sites fixed (all four that execve `ip`/`nft` under the non-root grandchild
+   or the resolver forked from it): `setup_network_isolation` (loopback via `ip`),
+   `setup_egress_firewall` (static EX8 ruleset), `load_nft_ruleset` (dynamic EX8b
+   ruleset), and `dns_filter::add_elements` (the resolver's `nft add element`
+   dynamic-set population — the grant path that OPENS egress for an allowed/
+   approved host).
+
+*** Deliverables
+    - [X] `raise_net_admin_ambient` helper (capget/capset + PR_CAP_AMBIENT_RAISE)
+      in `sandbox-core/src/process/mod.rs`, wired via `Command::pre_exec` into all
+      four `ip`/`nft` execve call sites (mod.rs loopback + static + dynamic
+      ruleset loads; `dns_filter.rs` `add_elements`).
+    - [X] `verify_egress_firewall_installs_under_nonroot_uid_map` (the load-bearing
+      regression test): the EX8 two-directional deny-by-default proof (allowlisted
+      host REACHABLE, non-allowlisted host BLOCKED) but built with the PRODUCTION
+      `uid_map = "<uid> <uid> 1"` (non-root-in-userns), NOT `uid_map: None`.
+    - [X] `verify_dynamic_egress_firewall_installs_under_nonroot_uid_map`: the
+      EX8b DNS-informed allow+deny proof under the same production uid_map,
+      exercising `load_nft_ruleset` + the resolver's `nft add element` grant path.
+    - [X] Corrected the EG2b/EG3 e2e comments + this milestones file that
+      misattributed the nft failure to the "multi-threaded tokio runtime".
+
+*** Verification
+    - test_name: verify_egress_firewall_installs_under_nonroot_uid_map
+      file: crates/sandbox-core/tests/egress_allowlist_e2e.rs
+      description: The static EX8 deny-by-default two-directional egress proof, but under the PRODUCTION non-root `uid_map` (`<uid> <uid> 1`). The firewall installs (loopback via `ip` + ruleset via `nft`, both under ambient CAP_NET_ADMIN) and enforces: the allowlisted host is reachable, the non-allowlisted host blocked. RUNS and PASSES here; with the ambient fix disabled it fail-closes (session aborts) — proving it is load-bearing, not vacuous. Self-gates on userns/slirp4netns/nft/curl + ≥2 host IPs + non-root caller.
+      status: passing
+    - test_name: verify_dynamic_egress_firewall_installs_under_nonroot_uid_map
+      file: crates/sandbox-core/tests/egress_allowlist_e2e.rs
+      description: The EX8b DNS-informed dynamic egress allow+deny proof under the production non-root `uid_map`, exercising the in-netns resolver's `nft add element` grant path (`populate_nft_sets`). Allowlisted host resolves and its dynamically-admitted IP is reachable; a non-allowlisted host NXDOMAINs and a non-allowlisted IP is dropped. RUNS and PASSES.
+      status: passing
+    - test_name: EX8/EX8b/EG0 (uid_map:None) + EG2b trio + EG3 real-agent E2E (still green)
+      file: crates/sandbox-core/tests/egress_allowlist_e2e.rs, tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs
+      description: The pre-existing cells remain green — the ambient raise is a no-op-equivalent under ns-root (caps already retained on execve), so EG0-EG3 behavior is unchanged.
+      status: passing
+
+*** Key Source Files
+    - crates/sandbox-core/src/process/mod.rs — `raise_net_admin_ambient` + `Command::pre_exec` wiring on the `ip` (loopback), static `nft`, and dynamic `nft` (load_nft_ruleset) execve call sites.
+    - crates/sandbox-core/src/process/dns_filter.rs — `pre_exec` wiring on the resolver's `nft add element` (`add_elements`) dynamic-set population.
+    - crates/sandbox-core/tests/egress_allowlist_e2e.rs — `verify_egress_firewall_installs_under_nonroot_uid_map` + `verify_dynamic_egress_firewall_installs_under_nonroot_uid_map` + the `production_nonroot_uid_gid_map` / `read_self_real_id` helpers.
+    - tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs — corrected the misattributed-root-cause comments.
+    - specs/Public/Sandboxing/Egress-Broker.md, specs/Public/Extras.md — document the ambient-CAP_NET_ADMIN mechanism under the non-root uid_map.
