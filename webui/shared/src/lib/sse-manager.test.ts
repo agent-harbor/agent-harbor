@@ -434,7 +434,6 @@ describe('createSessionSubscriptionManager', () => {
     const healthyCallback = vi.fn();
     const callbackConstructionStates: boolean[] = [];
     let constructingSource = true;
-    let manager: ReturnType<typeof createSessionSubscriptionManager>;
     let unsubscribeHealthy: (() => void) | undefined;
     const throwingCallback = vi.fn((event: SessionEvent) => {
       callbackConstructionStates.push(constructingSource);
@@ -449,7 +448,7 @@ describe('createSessionSubscriptionManager', () => {
         return source as unknown as EventSource;
       },
     );
-    manager = createSessionSubscriptionManager(
+    const manager = createSessionSubscriptionManager(
       { subscribeToSessionEvents } as Pick<RestApiClient, 'subscribeToSessionEvents'>,
       undefined,
       { closeGraceMs: 0 },
@@ -490,13 +489,12 @@ describe('createSessionSubscriptionManager', () => {
     );
     const source = { close: vi.fn() };
     const callback = vi.fn();
-    let manager: ReturnType<typeof createSessionSubscriptionManager>;
     const subscribeToSessionEvents = vi.fn(() => {
       const removeOpeningCallback = manager.subscribeToSession('session-replay', callback);
       removeOpeningCallback();
       return source as unknown as EventSource;
     });
-    manager = createSessionSubscriptionManager(
+    const manager = createSessionSubscriptionManager(
       { subscribeToSessionEvents } as Pick<RestApiClient, 'subscribeToSessionEvents'>,
       undefined,
       { closeGraceMs: 0 },

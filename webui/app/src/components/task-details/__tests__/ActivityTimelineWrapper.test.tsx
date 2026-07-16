@@ -878,7 +878,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
       );
     });
 
-    const oldTimelineVM = addCardSpy.mock.instances[0] as ActivityTimelineVM;
+    const oldTimelineVM = addCardSpy.mock.contexts[0] as ActivityTimelineVM;
     oldTimelineVM.updateScrollPosition(100, 800);
     await waitFor(() => {
       expect(
@@ -923,7 +923,7 @@ describe('ActivityTimeline WebUI wrapper', () => {
       ).not.toBeNull();
     });
 
-    const newTimelineVM = addCardSpy.mock.instances.find(instance => instance !== oldTimelineVM) as
+    const newTimelineVM = addCardSpy.mock.contexts.find(instance => instance !== oldTimelineVM) as
       | ActivityTimelineVM
       | undefined;
     expect(newTimelineVM, `log: ${logPath}`).toBeDefined();
