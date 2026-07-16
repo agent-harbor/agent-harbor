@@ -39,13 +39,15 @@ fn fixture_path(agent: &str) -> PathBuf {
     dual_ui_fixture_dir().join(format!("{agent}.ahr"))
 }
 
-/// The canonical display name for a recorded agent, matching
-/// `AgentSoftware::display_name()` — this is what the Activity view's footer
-/// switch affordance names (" F4 Switch to <Agent> TUI ").
+/// The concise display name for a recorded agent, independently mirroring
+/// `AgentSoftware::short_display_name()` — this is what the Activity view's
+/// footer switch affordance names (" F4 Switch to <Agent> TUI "). Claude
+/// shortens to "Claude" (from "Claude Code") so the label plus the trailing
+/// footer status both fit; single-word agents are unchanged.
 fn agent_display_name(agent: &str) -> Option<String> {
     match agent {
         "codex" => Some("Codex".to_string()),
-        "claude" => Some("Claude Code".to_string()),
+        "claude" => Some("Claude".to_string()),
         _ => None,
     }
 }

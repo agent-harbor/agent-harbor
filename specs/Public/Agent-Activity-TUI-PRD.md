@@ -535,8 +535,9 @@ footer — without restarting the session. The footer affordance names its
 bound to `keys:toggle-agent-activity-ui`, honoring user overrides): the native
 SessionViewer shows "`<key> Switch to AH TUI`" (e.g. `F4 Switch to AH TUI`), and
 the Agent Activity TUI shows "`<key> Switch to <agent> TUI`" naming the recorded
-third-party agent (e.g. `F4 Switch to Codex TUI`, `F4 Switch to Claude Code
-TUI`), falling back to "`Switch to Native TUI`" when the agent identity is
+third-party agent (e.g. `F4 Switch to Codex TUI`, `F4 Switch to Claude TUI`;
+the agent name uses a concise form so the label and the trailing footer status
+both fit), falling back to "`Switch to Native TUI`" when the agent identity is
 unknown. Both views stay consistent while the
 other is hidden: the SessionViewer keeps ingesting PTY bytes into its vt100
 `TerminalState`, and the Agent Activity TUI keeps ingesting the structured
