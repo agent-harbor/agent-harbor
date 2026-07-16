@@ -491,11 +491,6 @@ impl Server {
             .route("/readyz", get(handlers::health::readiness_check))
             .route("/version", get(handlers::health::version))
             .route("/openapi.json", get(handlers::openapi::openapi_spec))
-            // Remote-view (wayvnc/noVNC) status for the WebUI desktop viewer.
-            .route(
-                "/desktop/remote-view",
-                get(handlers::remote_view::get_remote_view_status),
-            )
             // Voice transcription for editor integrations
             .route(
                 "/voice/transcriptions",
@@ -1997,14 +1992,16 @@ impl Server {
             app = app.merge(nr_router);
         }
 
-        // Same-origin noVNC reverse proxy. Sits at the bare `/novnc/...` path
-        // (NOT under `/api/v1`) so the WebUI `/remote-view` iframe and its VNC
-        // WebSocket are same-origin and pass the WebUI CSP. The router is
-        // stateless (`Router<()>`) and reads the live upstream noVNC bind from
-        // the remote-view state file at request time, so it is merged here —
+        // Request-scoped, same-origin noVNC reverse proxy. Sits at the bare
+        // `/novnc/{request_id}/...` path (NOT under `/api/v1`) so the WebUI login
+        // card iframe and its VNC WebSocket are same-origin and pass the WebUI
+        // CSP. The router is stateless (`Router<()>`) and resolves the live
+        // upstream noVNC bind from the request's own surface-registry entry at
+        // request time (enforcing the request `owner`), so it is merged here —
         // after `with_state(state)` and crucially BEFORE the WebUI SPA fallback
         // so `/novnc/*` is handled by the proxy rather than swallowed by the
-        // SPA's catch-all. See `crate::handlers::novnc_proxy`.
+        // SPA's catch-all. Since M6 there is no global remote-view fallthrough.
+        // See `crate::handlers::novnc_proxy`.
         let novnc =
             crate::handlers::novnc_proxy::router().layer(axum::middleware::from_fn_with_state(
                 create_tenant_layer(novnc_tenant_config),

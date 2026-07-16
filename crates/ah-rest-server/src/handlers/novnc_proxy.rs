@@ -1,37 +1,45 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Same-origin noVNC reverse proxy.
+//! Same-origin, request-scoped noVNC reverse proxy.
 //!
 //! The WebUI shell ships a strict CSP (`default-src 'self'`, with `frame-src`
 //! and `connect-src` effectively `'self'`). To embed the noVNC client in the
-//! `/remote-view` page without relaxing that policy, the iframe and its VNC
-//! WebSocket must both be same-origin. The noVNC server (`websockify` serving
-//! the static client at `/` plus a WebSocket VNC bridge at `/websockify`) is
-//! started out-of-band by `ah desktop login-session` and bound to loopback, so
-//! the browser cannot reach it directly anyway.
+//! request's Inbox login card without relaxing that policy, the iframe and its
+//! VNC WebSocket must both be same-origin. The noVNC server (`websockify`
+//! serving the static client at `/` plus a WebSocket VNC bridge at
+//! `/websockify`) is started out-of-band by `ah desktop login-session` and bound
+//! to loopback, so the browser cannot reach it directly anyway.
 //!
-//! This module bridges that gap: a single handler at `/novnc/{*path}` serves
-//! everything the noVNC client needs from the *same* origin as the WebUI:
+//! This module bridges that gap for a **specific login request**: a handler at
+//! `/novnc/{request_id}/{*path}` serves everything the noVNC client needs from
+//! the *same* origin as the WebUI, but only for the surface owned by that
+//! request:
 //!
-//! - **WebSocket upgrades** (the VNC stream, `/novnc/websockify`) are detected
-//!   via the optional [`WebSocketUpgrade`] extractor and proxied bidirectionally
-//!   to `ws://<upstream>/<path>`, translating between axum's WebSocket message
-//!   types and `tokio-tungstenite`'s (Text / Binary / Ping / Pong / Close). The
-//!   relay is modelled on the ACP transport bridge in [`crate::acp::transport`].
+//! - **WebSocket upgrades** (the VNC stream, `/novnc/{id}/websockify`) are
+//!   detected via the optional [`WebSocketUpgrade`] extractor and proxied
+//!   bidirectionally to `ws://<upstream>/<path>`, translating between axum's
+//!   WebSocket message types and `tokio-tungstenite`'s (Text / Binary / Ping /
+//!   Pong / Close). The relay is modelled on the ACP transport bridge in
+//!   [`crate::acp::transport`].
 //! - **Plain HTTP** (the `vnc.html` page, JS/CSS/asset chunks) is fetched from
 //!   `http://<upstream>/<path>` with `reqwest` and streamed back, preserving the
 //!   status code and `Content-Type`.
 //!
-//! The upstream `host:port` is read from the remote-view state file written by
-//! the CLI — the same file [`crate::handlers::remote_view`] reports on — so the
-//! proxy and the status endpoint always agree on the live session. When no
-//! session is active (no state file, a dead host PID, or a non-wayvnc provider),
-//! the proxy returns `503 Service Unavailable`.
+//! **Interactive-Login-Requests M6:** there is no globally reachable remote-view
+//! session anymore. The single global `ah-remote-view-state.json` and the legacy
+//! global `/novnc/` fallthrough were removed. The leading path segment must name
+//! a registered `LoginRequest` surface; the upstream `host:port` is resolved from
+//! that request's own registry entry and the request `owner` is enforced before
+//! forwarding. A bare `/novnc/` (or `/novnc`), or a first segment that does not
+//! name a live request surface, has no upstream to reach and returns
+//! `503 Service Unavailable` (or `403` for a caller who is not the owner). When
+//! no surface is live for the request (missing entry, dead host PID, or a
+//! non-wayvnc provider), the proxy returns `503 Service Unavailable`.
 //!
-//! The `/novnc/` prefix is stripped before forwarding, so `/novnc/vnc.html` maps
-//! to upstream `/vnc.html` and `/novnc/websockify` to upstream `/websockify`. A
-//! bare `/novnc/` (or `/novnc`) maps to the upstream root.
+//! The `/novnc/{request_id}/` prefix is stripped before forwarding, so
+//! `/novnc/42/vnc.html` maps to upstream `/vnc.html` and `/novnc/42/websockify`
+//! to upstream `/websockify`.
 
 use std::net::IpAddr;
 use std::time::Duration;
@@ -70,16 +78,18 @@ const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// **before** the WebUI SPA fallback (and outside the `/api/v1` nest).
 pub fn router() -> Router {
     Router::new()
-        // Root of the proxied client (`/novnc/` or `/novnc`).
-        .route("/novnc/", any(proxy_root))
-        .route("/novnc", any(proxy_root))
-        // Everything else under the prefix. A single catch-all avoids a
-        // matchit route conflict between the legacy global path and the
-        // request-scoped one; `proxy_path` dispatches on the first segment:
-        // if it names a registered `LoginRequest` surface, the request-scoped,
-        // owner-checked path is taken (Interactive-Login-Requests M2); otherwise
-        // it falls back to the legacy global remote-view session. This includes
-        // `vnc.html`, asset chunks, and the `websockify` WebSocket.
+        // A bare `/novnc/` (or `/novnc`) has no request id to scope to — since
+        // M6 there is no global remote-view session, so there is nothing to
+        // forward to. Reject it explicitly.
+        .route("/novnc/", any(no_global_surface))
+        .route("/novnc", any(no_global_surface))
+        // Everything else under the prefix. `proxy_path` requires the first
+        // segment to name a registered `LoginRequest` surface: only then is the
+        // request-scoped, owner-checked path taken (Interactive-Login-Requests
+        // M2/M6). A first segment that does not name a live surface is rejected
+        // (there is no global fallthrough). This includes `vnc.html`, asset
+        // chunks, and the `websockify` WebSocket, each scoped under
+        // `/novnc/{request_id}/…`.
         .route("/novnc/*path", any(proxy_path))
 }
 
@@ -177,18 +187,20 @@ fn resolve_scoped_upstream(request_id: &str, caller: Option<&str>) -> ScopedUpst
     ScopedUpstream::Ready(authority)
 }
 
-/// Handle a bare `/novnc/` (or `/novnc`) request — map it to the upstream root,
-/// which `websockify` serves as the noVNC index (`vnc.html`).
-async fn proxy_root(RawQuery(query): RawQuery, ws: Option<WebSocketUpgrade>) -> Response {
-    proxy(ws, String::new(), query).await
+/// Reject a bare `/novnc/` (or `/novnc`) request. Since M6 there is no global
+/// remote-view session, so a request that names no request id has no surface to
+/// reach.
+async fn no_global_surface() -> Response {
+    service_unavailable()
 }
 
-/// Handle `/novnc/{*path}` — strip the prefix and forward `path` upstream.
+/// Handle `/novnc/{*path}` — the first path segment must name a registered
+/// `LoginRequest` surface. When it does, the request-scoped, owner-checked path
+/// is taken (Interactive-Login-Requests M2/M6). When it does not, there is no
+/// global fallthrough — the request is unavailable.
 ///
-/// Dispatches on the first path segment: when it names a registered
-/// `LoginRequest` surface, the request-scoped, owner-checked path is taken
-/// (Interactive-Login-Requests M2); otherwise the request falls through to the
-/// legacy global remote-view session (retained until M6 removes it).
+/// `load_entry` refuses traversal ids, so a `..`/`/`-bearing head can never
+/// match and simply resolves to `503`.
 async fn proxy_path(
     Extension(tenant_ctx): Extension<TenantContext>,
     Path(path): Path<String>,
@@ -196,46 +208,12 @@ async fn proxy_path(
     ws: Option<WebSocketUpgrade>,
 ) -> Response {
     let (head, rest) = split_leading_segment(&path);
-    // A leading segment that names a live surface entry is a request-scoped
-    // path. `load_entry` refuses traversal ids, so a `..`/`/`-bearing head can
-    // never match — it falls through to the legacy path unchanged.
     if login_surface::load_entry(head).is_some() {
         return proxy_scoped(&tenant_ctx, head, ws, rest.to_string(), query).await;
     }
-    proxy(ws, path, query).await
-}
-
-/// Resolve the live upstream noVNC bind (`host:port`) from the persisted
-/// remote-view state.
-///
-/// Returns `None` (→ `503`) unless there is a state file describing a wayvnc
-/// session whose host PID is still alive and which carries a `web_client_url`
-/// noVNC bind. RustDesk sessions are not proxied here (RustDesk surfaces its own
-/// already-usable web client URL).
-fn upstream_authority() -> Option<String> {
-    let (_status, config, pids) = remote_view::load_state()?;
-    if !matches!(config.provider, RemoteViewProvider::Wayvnc) {
-        return None;
-    }
-    if !remote_view::any_pid_alive(&pids) {
-        return None;
-    }
-    let authority = config.web_client_url?;
-    // The upstream noVNC bind is started out-of-band by the CLI on the same
-    // host and reachable only via loopback. Refuse to forward to any other
-    // authority so a maliciously-planted or misconfigured state file cannot
-    // turn this same-origin proxy into an outbound SSRF gadget. The tenant
-    // middleware guards this route, but the state file is a filesystem-level
-    // trust boundary independent of REST auth, so the check has to happen
-    // here regardless of the caller's identity.
-    if !is_local_authority(&authority) {
-        warn!(
-            %authority,
-            "novnc proxy: refusing to forward to non-local upstream authority"
-        );
-        return None;
-    }
-    Some(authority)
+    // No request-scoped surface for this id, and no legacy global session to
+    // fall back to. Nothing to forward.
+    service_unavailable()
 }
 
 /// Whether `authority` (a `host:port` or bare `host` string) resolves to a
@@ -322,22 +300,6 @@ fn split_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
     match s.rsplit_once(':') {
         Some((host, port)) => Some((host, Some(port))),
         None => Some((s, None)),
-    }
-}
-
-/// Shared entry point: dispatch to the WebSocket relay or the HTTP proxy.
-///
-/// `path` is the already-prefix-stripped upstream path (no leading slash);
-/// `query` is the raw query string (without the leading `?`), forwarded
-/// verbatim so cache-busting / client params survive the hop.
-async fn proxy(ws: Option<WebSocketUpgrade>, path: String, query: Option<String>) -> Response {
-    let Some(authority) = upstream_authority() else {
-        return service_unavailable();
-    };
-
-    match ws {
-        Some(upgrade) => proxy_websocket(upgrade, authority, path, query),
-        None => proxy_http(authority, path, query).await,
     }
 }
 
