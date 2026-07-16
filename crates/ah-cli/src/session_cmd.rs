@@ -46,6 +46,8 @@ pub enum SessionCommands {
     Tail(SessionLogsArgs),
     /// Send a prompt to an existing REST session.
     Prompt(SessionPromptArgs),
+    /// List the live participant roster for a session.
+    Participants(SessionIdArgs),
     /// Pause a REST session.
     Pause(SessionControlArgs),
     /// Resume a REST session.
@@ -206,6 +208,16 @@ pub struct SessionPromptArgs {
     pub message: Option<String>,
     #[arg(long = "message-file", conflicts_with = "message")]
     pub message_file: Option<PathBuf>,
+    /// Attribute this delivery to a participant kind
+    /// (`owner | collaborator | manager | channel | agent`). Subject to
+    /// server-side authorization against the caller's credential
+    /// (Multi-Participant-Sessions).
+    #[arg(long = "as")]
+    pub as_kind: Option<String>,
+    /// Attribute this delivery on behalf of a specific AH user. Must match the
+    /// caller's own identity or a capability grant the caller holds.
+    #[arg(long = "on-behalf-of")]
+    pub on_behalf_of: Option<String>,
 }
 
 #[derive(Args)]
@@ -439,9 +451,10 @@ pub async fn handle_session_command(
         SessionCommands::Prompt(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let prompt = read_prompt(args.message, args.message_file.as_ref())?;
+            let from = prompt_from_args(args.as_kind.as_deref(), args.on_behalf_of.as_deref());
             let response = target
                 .rest_client()
-                .prompt_session(&args.session_id, &SessionPromptRequest { prompt })
+                .prompt_session(&args.session_id, &SessionPromptRequest { prompt, from })
                 .await?;
             if json {
                 print_json(&response)
@@ -451,6 +464,24 @@ pub async fn handle_session_command(
                 } else {
                     "rejected"
                 })
+            }
+        }
+        SessionCommands::Participants(args) => {
+            let target = args.rest.client_or_observe_local_daemon(config).await?;
+            let response = target.rest_client().session_participants(&args.session_id).await?;
+            if json {
+                print_json(&response)
+            } else {
+                for entry in &response.participants {
+                    write_stdout_line(format!(
+                        "{}\t{:?}\t{:?}\t{}",
+                        entry.participant.participant_id,
+                        entry.participant.kind,
+                        entry.state,
+                        entry.participant.display_name,
+                    ))?;
+                }
+                Ok(())
             }
         }
         SessionCommands::Pause(args) => post_session_control(config, json, args, "pause").await,
@@ -483,6 +514,7 @@ pub async fn handle_session_command(
                         &args.session_id,
                         &SessionPromptRequest {
                             prompt: message.clone(),
+                            from: None,
                         },
                     )
                     .await?;
@@ -877,7 +909,7 @@ async fn run_session_feature(
                     };
                     let response = target
                         .rest_client()
-                        .prompt_session(session_id, &SessionPromptRequest { prompt })
+                        .prompt_session(session_id, &SessionPromptRequest { prompt, from: None })
                         .await?;
                     if json {
                         print_json(&response)
@@ -1228,6 +1260,23 @@ async fn post_session_control(
     }
 }
 
+/// Build the additive `from` object for `ah session prompt --as/--on-behalf-of`
+/// (Multi-Participant-Sessions M0). Returns `None` when neither flag is set so
+/// the delivery is attributed to the caller unchanged (back-compatible).
+fn prompt_from_args(
+    as_kind: Option<&str>,
+    on_behalf_of: Option<&str>,
+) -> Option<ah_rest_api_contract::PromptFrom> {
+    if as_kind.is_none() && on_behalf_of.is_none() {
+        return None;
+    }
+    Some(ah_rest_api_contract::PromptFrom {
+        kind: as_kind.map(str::to_string),
+        on_behalf_of: on_behalf_of.map(str::to_string),
+        display_name: None,
+    })
+}
+
 fn read_prompt(message: Option<String>, message_file: Option<&PathBuf>) -> Result<String> {
     let prompt = if let Some(message) = message {
         message
@@ -1539,6 +1588,7 @@ mod tests {
             },
             workspace: WorkspaceInfo {
                 snapshot_provider: "agentfs".to_string(),
+                snapshot_preference: Vec::new(),
                 mount_path: "/var/ah/workspaces/demo".to_string(),
                 host: Some("executor-7".to_string()),
                 devcontainer_details: None,

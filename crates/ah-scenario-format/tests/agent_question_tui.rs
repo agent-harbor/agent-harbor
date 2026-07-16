@@ -263,10 +263,10 @@ fn cursor_run_command_approval() {
         other => panic!("expected a structured choice, got {other:?}"),
     }
 
-    // The DRIVER answers allow-once ("Run (once)"): it is already focused, so a
-    // bare Enter confirms (no navigation). This matches how the live dialog is
-    // answered (the affirmative row is also directly answerable via its `(y)`
-    // hotkey).
+    // The DRIVER answers allow-once ("Run (once)") through the dialog's `(y)`
+    // single-key shortcut. Cursor's Ink prompt does not submit the focused row
+    // when Enter is injected, so using the advertised shortcut is required for
+    // the live approval round-trip to execute the gated command.
     let question = parse_question(
         r#"  - agentQuestion:
       questions:
@@ -282,7 +282,7 @@ fn cursor_run_command_approval() {
             optionLabels: ["Run (once)"]"#,
     );
     let keystrokes = drive(&recognized, &question.questions[0]);
-    assert_eq!(keystrokes, vec![Keystroke::Enter]);
+    assert_eq!(keystrokes, vec![Keystroke::Type("y".into())]);
 
     // WRAPPED-LABEL variant (verbatim shape from the recorded `.ahr` at 120x40,
     // Data event #54): the long "Add Shell(<full command>) to allowlist?" label

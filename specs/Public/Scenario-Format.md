@@ -257,6 +257,7 @@ expect:
 - **tags**: Array of labels to filter/select scenarios in runners.
 - **terminalRef**: Optional path to a terminal configuration file describing size and rendering options. See [Terminal-Config.md](Terminal-Config.md). When omitted, runners use their defaults.
 - **effectiveInitialPrompt** (computed): Runners and the `ah-scenario-format` library derive the “initial prompt” as the first `userInputs` event after `sessionStart` (if present) or otherwise the first `userInputs` event in the timeline. This value is used for scenario selection/matching and auto-start behavior; it is not a stored YAML field.
+- **participants**: Optional array declaring the session's participants (owner, invited co-drivers/suggesters, Manager, peer/resource agents, human message recipients) so timeline events can attribute actions with `as:` / `to:`. See [Multi-Participant Session Events](#multi-participant-session-events). When omitted, the scenario has a single implicit owner (today's behavior).
 - **repo**:
   - `init`: Whether to initialize a temporary git repo.
   - `branch`: Optional branch to start on or create.
@@ -625,6 +626,7 @@ Simulated user interactions that drive the scenario forward.
 - `userInputs`: Array of inputs with `relativeTime` using the new object form:
   - `relativeTime`: Absolute time in milliseconds from scenario start (post-`baseTimeDelta` accumulation)
   - `input`: string or array of content blocks (required)
+  - `as`: optional participant id (see [Multi-Participant Session Events](#multi-participant-session-events)) identifying **who** sends the input — the owner, an invited co-driver, the Manager, etc. Omitted → the owner (today's behavior; back-compatible). The runner delivers through `Session::deliver(..., from: <participant>)`, so the agent receives it with that participant's attribution.
   - `_meta`: optional ACP meta to attach to the prompt request
   - `expectedResponse`: optional per-prompt assertion mirroring ACP `PromptResponse` (`sessionId`, `stopReason`, `usage`, optional `_meta`)
   - `target`: optional `tui|webui|cli` (defaults to all)
@@ -640,6 +642,130 @@ Simulated user interactions that drive the scenario forward.
   - `cwd`: Optional working directory relative to the scenario.
 - `userCancelSession`: Simulate user cancelling an ongoing agent operation.
   Maps to ACP `session/cancel` notification (see [cancellation](../../resources/acp-specs/docs/protocol/prompt-turn.mdx#cancellation)). No additional fields required.
+
+All of the above accept an optional `as: <participantId>` (see below) to attribute
+the action to a specific participant.
+
+#### Multi-Participant Session Events
+
+A session can receive actions from several **participants** — the owner, invited
+human co-drivers and suggesters, the Manager, people in a bound channel, and peer
+agents (see [Multi-Participant Sessions](Multi-Participant-Sessions.md),
+[Session Sharing](Session-Sharing.md), and
+[Cross-Agent and Human Messaging](Cross-Agent-Messaging.md)). Scenarios declare the
+roster once and attribute each action with `as:`, so a single timeline can exercise
+several humans (and agents) contributing to one session, including
+propose-edit-submit moderation flows.
+
+##### Declaring participants (top-level `participants`)
+
+```yaml
+participants:
+  - id: alice # referenced by `as:` / `to:` in events
+    kind: owner
+    display: 'Alice'
+  - id: bob
+    kind: collaborator # invited human
+    grant: drive # view | suggest | drive
+    orgRole: contributor # optional org-context role (governs authority)
+  - id: carol
+    kind: collaborator
+    grant: suggest
+  - id: manager
+    kind: manager
+  - id: windows-builder
+    kind: agent
+    responsibility: 'os=windows' # a resource/capability this agent owns
+  - id: dana
+    kind: human # a person reachable only via Notification Routing
+    orgRole: sre
+```
+
+`kind` ∈ `owner | collaborator | manager | channel | agent | human`. The owner is
+implicit when omitted (the session launcher). Any participant referenced by `as:` or
+`to:` in the timeline MUST be declared here.
+
+##### Participant actions and their events
+
+Each participant kind can carry out a specific set of actions; the table maps them to
+timeline events.
+
+| Participant                | Action it can carry out                         | Event                                   |
+| -------------------------- | ----------------------------------------------- | --------------------------------------- |
+| owner / driver             | send an instruction (drive)                     | `userInputs { as }`                     |
+| owner                      | share / stop sharing the session                | `shareCreate` / `shareRevoke`           |
+| owner or authorized driver | approve / edit-and-approve / dismiss a proposal | `suggestResolve`                        |
+| owner                      | remove or downgrade a participant               | `participantControl`                    |
+| collaborator (suggest)     | propose an instruction for approval             | `suggestPropose`                        |
+| any grantee                | open (join) / close (leave) a share link        | `participantJoin` / `participantLeave`  |
+| viewer (read-only)         | watch live / replay a completed run             | `viewerAttach` / `viewerDetach`         |
+| Manager                    | send a Manager-marked instruction               | `userInputs { as: manager }`            |
+| Manager                    | answer a parked question                        | `agentQuestion { answeredBy: manager }` |
+| channel user               | say something in a bound room                   | (existing channel webhook events)       |
+| agent under test           | message another agent or a person               | `agentMessageSend`                      |
+| peer / resource agent      | message this session                            | `agentMessageSend { as: <peer> }`       |
+| human recipient            | reply to an agent's message                     | `humanReply`                            |
+
+##### Sharing and roster events
+
+- `shareCreate`: mint a capability grant. Fields: `as` (minter; default owner), `mode`
+  (`view|suggest|drive`), `scope` (`anyone_with_link|signed_in|org_members`), `ttl`
+  (optional), `id` (optional handle other events reference). Maps to `POST
+/api/v1/sessions/{id}/shares`.
+- `shareRevoke`: revoke a grant. Fields: `as`, `grant` (a `shareCreate` `id`).
+- `viewerAttach` / `viewerDetach`: a viewer opens/closes a shared read-only view.
+  Fields: `as` (viewer), `mode` (`live|completed`), `via` (a `shareCreate` `id` or an
+  anonymous token). Used to assert presence, replay-from-cursor, and redaction.
+- `participantJoin`: a grantee opens a link and joins the roster. Fields: `as`, `via`
+  (a `shareCreate` `id`) or `grant`. Emits the join announcement the agent should see.
+- `participantLeave`: a participant's access ends. Fields: `as`.
+- `participantControl`: an owner acts on the roster. Fields: `as` (owner),
+  `participant`, `action` (`remove|downgrade`), `toMode` (for `downgrade`).
+
+##### Moderated driving — propose / edit / submit
+
+- `suggestPropose`: a suggester proposes a message. Fields: `as` (suggester), `input`
+  (content), `id` (optional handle), `expectAutoApprove` (optional bool). The proposal
+  enters the approval queue and is **not** delivered to the agent. Maps to `POST
+/api/v1/sessions/{id}/suggestions`.
+- `suggestResolve`: an approver resolves a pending proposal. Fields: `as` (approver),
+  `proposal` (a `suggestPropose` `id`), `decision` (`approve | edit_and_approve |
+dismiss`), `editedInput` (required for `edit_and_approve`), `reason` (optional, for
+  `dismiss`). `approve` / `edit_and_approve` deliver the message with nested
+  attribution `[from: <suggester> (suggested), approved by <approver>]`; `dismiss`
+  never delivers. Maps to `POST /api/v1/sessions/{id}/suggestions/{sid}/{approve|dismiss}`.
+- Auto-approval: when policy auto-approves (a role holding the grant, per the
+  answering policy), omit `suggestResolve` and assert delivery directly; set
+  `expectAutoApprove: true` on the `suggestPropose` for clarity.
+
+##### Cross-agent and human messaging
+
+- `agentMessageSend`: an agent sends a message to a recipient (the outbound `ah agent
+command message` path). Fields: `as` (sender agent; default the session's agent),
+  `to` (recipient descriptor — `capability` / `responsibility` / `role:` / id),
+  `input`, `await` (bool), `category` (optional org-context category), `advisory`
+  (bool), `id` (optional handle). When `as` names a peer/resource agent and `to` is
+  the session under test, this simulates an **inbound** cross-agent message, delivered
+  `[from: <sender> (agent)]` (or wrapped untrusted across a trust boundary).
+- `humanReply`: a human recipient replies to an agent's message. Fields: `as` (the
+  human), `replyTo` (an `agentMessageSend` `id`), `input`. The reply returns to the
+  requesting session as an attributed `ChannelParticipant`.
+
+##### Assertions for multi-participant flows
+
+The `assert` event (see below) gains:
+
+- `roster`: expected participants with `kind` / `grant` / state.
+- `delivered`: the agent received a message whose attribution matches `{ from, kind,
+trust, header?, envelope? }` — proving the prompt-engineering framing (M1).
+- `suggestions`: pending / resolved proposals with their state.
+- `audit`: expected audit records (`action`, `actor`, `grant`).
+- `redacted`: fields/paths a viewer's stream MUST NOT contain.
+
+These events follow the standard rule: **only the LLM and any external platform are
+mocked; AH's delivery path, roster, approval queue, and audit run for real**, so a
+propose-edit-submit scenario exercises the real `Session::deliver`, the real approval
+pipeline, and the real attribution rendering.
 
 #### Test and Control Events
 

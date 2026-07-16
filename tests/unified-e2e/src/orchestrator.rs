@@ -156,5 +156,15 @@ fn describe_event(event: &TimelineEvent) -> String {
         TimelineEvent::Screenshot { .. } => "screenshot".to_string(),
         TimelineEvent::Merge { .. } => "merge".to_string(),
         TimelineEvent::AgentQuestion { .. } => "agentQuestion".to_string(),
+        TimelineEvent::AgentMessageSend { .. } => "agentMessageSend".to_string(),
+        TimelineEvent::HumanReply { .. } => "humanReply".to_string(),
+        TimelineEvent::ViewerAttach { .. } => "viewerAttach".to_string(),
+        TimelineEvent::ViewerDetach { .. } => "viewerDetach".to_string(),
+        TimelineEvent::ShareCreate { .. } => "shareCreate".to_string(),
+        TimelineEvent::ShareRevoke { .. } => "shareRevoke".to_string(),
+        TimelineEvent::ParticipantJoin { .. } => "participantJoin".to_string(),
+        TimelineEvent::ParticipantControl { .. } => "participantControl".to_string(),
+        TimelineEvent::SuggestPropose { .. } => "suggestPropose".to_string(),
+        TimelineEvent::SuggestResolve { .. } => "suggestResolve".to_string(),
     }
 }

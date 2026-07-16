@@ -56,6 +56,17 @@ collect_test_pids() {
       continue
     fi
 
+    # Native-TUI tests launch `ah agent record` from this worktree and place
+    # recordings beneath the wrapper's worktree-hashed temp root. If nextest is
+    # interrupted, the recorder and its agent child can be reparented to the
+    # user service manager and survive indefinitely. Match both the worktree
+    # binary and temp hash so cleanup cannot touch a developer recording or a
+    # concurrently tested worktree.
+    if [[ "$args" == "$repo_root"/target/*"/ah agent record --out-file "*"/.aht-${repo_hash}/run-"* ]]; then
+      printf '%s\n' "$pid"
+      continue
+    fi
+
     if [[ "$args" == *"/.aht-${repo_hash}/run-"* &&
       "$args" == *"/external-installed-roots/"*"/bin/ah daemon serve --daemon-child --upgrade-from "* ]]; then
       printf '%s\n' "$pid"

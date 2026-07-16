@@ -25,7 +25,6 @@ use std::{
     ffi::CString,
     fs::{File, metadata},
     io::Write,
-    net::TcpListener,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     time::Duration,
@@ -100,16 +99,12 @@ impl Drop for RunningServer {
 }
 
 async fn spawn_server(recordings_dir: &Path) -> RunningServer {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-    let addr = listener.local_addr().expect("local addr");
-    drop(listener);
-
     let db_path = recordings_dir
         .parent()
         .expect("recordings dir has temp parent")
         .join("rest.sqlite");
     let config = ServerConfig {
-        bind_addr: addr,
+        bind_addr: "127.0.0.1:0".parse().expect("ephemeral bind address"),
         database_path: db_path.to_string_lossy().to_string(),
         recordings_dir: Some(recordings_dir.to_path_buf()),
         ..Default::default()
@@ -117,9 +112,11 @@ async fn spawn_server(recordings_dir: &Path) -> RunningServer {
     let deps = DefaultServerDependencies::new_read_only(config.clone()).await.expect("deps");
     let (state, mut abort_handles) = deps.into_state_with_abort_handles();
     let server = Server::with_state(config, state).await.expect("server");
+    let bound = server.bind().await.expect("bind server");
+    let addr = bound.local_addr();
     let base_url = format!("http://{addr}");
     let handle = tokio::spawn(async move {
-        server.run().await.expect("server run");
+        bound.serve().await.expect("server run");
         for abort in abort_handles.drain(..) {
             abort.abort();
         }

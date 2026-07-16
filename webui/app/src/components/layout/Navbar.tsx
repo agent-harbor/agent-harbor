@@ -103,24 +103,13 @@ export const Navbar = (props: NavbarProps) => {
           </button>
 
           <ExecutorSummary />
-          <A
-            href="/remote-view"
-            class={`
-              inline-flex items-center gap-1 rounded-lg px-2 py-2 font-mono text-sm font-medium
-              transition-all duration-200 sm:px-4
-              focus-visible:ring-2 focus-visible:ring-cyan-400
-              focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page
-            `}
-            classList={{
-              'bg-surface-hover text-heading': isActive('/remote-view'),
-              'text-secondary hover:text-heading hover:bg-surface-hover/50':
-                !isActive('/remote-view'),
-            }}
-            aria-current={location.pathname === '/remote-view' ? 'page' : undefined}
-          >
-            <span aria-hidden="true">🖥️</span>
-            <span class="hidden md:inline">Remote View</span>
-          </A>
+          {/*
+            The standalone /remote-view route was retired with the globally
+            reachable ad-hoc remote-view session (Interactive-Login-Requests M6).
+            The login surface is now the request-scoped card in the Inbox task,
+            reached through the LOGIN REQUIRED blocked-bucket card, not a global
+            nav destination.
+          */}
           <A
             href="/analytics"
             class={`

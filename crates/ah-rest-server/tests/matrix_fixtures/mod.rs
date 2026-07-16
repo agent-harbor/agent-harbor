@@ -691,17 +691,28 @@ mod readiness_budget_tests {
         let server_paths = seen_paths.clone();
 
         let server = tokio::spawn(async move {
-            for attempt in 0..2 {
-                let (stream, _) = listener.accept().await.expect("accept request");
-                let server_paths = server_paths.clone();
+            let mut valid_attempt = 0;
+            while valid_attempt < 2 {
+                let (mut stream, _) = listener.accept().await.expect("accept request");
+                let Some(path) = read_request_path(&mut stream).await.expect("read request path")
+                else {
+                    // Under full-suite CPU saturation reqwest can exhaust a very
+                    // short request deadline before it writes the HTTP head. That
+                    // transport-only connection is not a Matrix send attempt and
+                    // must not consume one of the two valid request slots.
+                    continue;
+                };
+                server_paths.lock().expect("seen paths lock").push(path);
+                let attempt = valid_attempt;
+                valid_attempt += 1;
                 tokio::spawn(async move {
-                    serve_retry_probe_request(stream, attempt, server_paths).await;
+                    serve_retry_probe_response(stream, attempt).await;
                 });
             }
         });
 
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_millis(50))
+            .timeout(Duration::from_millis(250))
             .build()
             .expect("build short-timeout client");
         let event_id = send_message_with_retry(
@@ -712,7 +723,7 @@ mod readiness_budget_tests {
             "/bind fixture",
             "stable-txn",
             SendMessageRetryPolicy {
-                max_attempts: 2,
+                max_attempts: 3,
                 retry_delay: Duration::from_millis(1),
             },
         )
@@ -735,15 +746,9 @@ mod readiness_budget_tests {
         );
     }
 
-    async fn serve_retry_probe_request(
-        mut stream: tokio::net::TcpStream,
-        attempt: usize,
-        seen_paths: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    ) {
-        let path = read_request_path(&mut stream).await.expect("read request path");
-        seen_paths.lock().expect("seen paths lock").push(path);
+    async fn serve_retry_probe_response(mut stream: tokio::net::TcpStream, attempt: usize) {
         if attempt == 0 {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
             return;
         }
 
@@ -761,7 +766,9 @@ mod readiness_budget_tests {
         stream.write_all(response.as_bytes()).await.expect("write response");
     }
 
-    async fn read_request_path(stream: &mut tokio::net::TcpStream) -> anyhow::Result<String> {
+    async fn read_request_path(
+        stream: &mut tokio::net::TcpStream,
+    ) -> anyhow::Result<Option<String>> {
         let mut buf = Vec::new();
         let mut chunk = [0_u8; 1024];
         loop {
@@ -775,13 +782,19 @@ mod readiness_budget_tests {
             }
         }
 
+        if buf.is_empty() {
+            return Ok(None);
+        }
+
         let request = String::from_utf8_lossy(&buf);
-        let first_line =
-            request.lines().next().ok_or_else(|| anyhow::anyhow!("empty HTTP request"))?;
+        let first_line = request
+            .lines()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("non-empty HTTP request has no request line"))?;
         let path = first_line
             .split_whitespace()
             .nth(1)
             .ok_or_else(|| anyhow::anyhow!("request line missing path: {first_line}"))?;
-        Ok(path.to_string())
+        Ok(Some(path.to_string()))
     }
 }

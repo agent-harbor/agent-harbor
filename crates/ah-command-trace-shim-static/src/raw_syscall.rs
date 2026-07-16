@@ -1,22 +1,33 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! x86_64 Linux raw-syscall layer.
+//! Linux raw-syscall layer (x86_64 + aarch64).
 //!
-//! These stubs issue the `syscall` instruction directly via `core::arch::asm!`
-//! and therefore have ZERO dependency on libc. They are the foundation the
-//! injected static shim uses for every side effect: it cannot call into the
-//! target's libc (there may not be one — static-pie / Go), so every I/O
-//! primitive bottoms out here.
+//! These stubs issue the syscall-trap instruction directly via
+//! `core::arch::asm!` and therefore have ZERO dependency on libc. They are the
+//! foundation the injected static shim uses for every side effect: it cannot
+//! call into the target's libc (there may not be one — static-pie / Go), so
+//! every I/O primitive bottoms out here.
 //!
-//! ## ABI (System V AMD64 syscall convention)
+//! ## ABI — x86_64 (System V AMD64 syscall convention)
 //!
 //! - Syscall number in `rax`.
 //! - Arguments in `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`
 //!   (note: `r10`, NOT `rcx`, for the 4th arg — the kernel clobbers `rcx`).
 //! - Return value in `rax`.
+//! - Trap instruction `syscall`.
 //! - The kernel clobbers `rcx` (return address) and `r11` (saved rflags), and
 //!   may write memory, so those are declared clobbered.
+//!
+//! ## ABI — aarch64 (Linux AArch64 syscall convention)
+//!
+//! - Syscall number in `x8`.
+//! - Arguments in `x0`, `x1`, `x2`, `x3`, `x4`, `x5`.
+//! - Return value in `x0`.
+//! - Trap instruction `svc #0`.
+//! - `svc #0` clobbers no general-purpose register other than the `x0` return
+//!   (unlike x86_64's `rcx`/`r11`); memory is clobbered (the asm! default) so
+//!   no extra clobbers are declared.
 //!
 //! Mirrors `stackable_linux_raw_syscall6` from the Nim reference port
 //! (`nim-stackable-hooks/.../linux_raw_syscalls.nim`).
@@ -31,6 +42,7 @@
 use core::arch::asm;
 
 /// x86_64 Linux syscall numbers used by the M1 substrate.
+#[cfg(target_arch = "x86_64")]
 pub mod nr {
     pub const READ: usize = 0;
     pub const WRITE: usize = 1;
@@ -43,6 +55,24 @@ pub mod nr {
     pub const FUTEX: usize = 202;
     pub const OPENAT: usize = 257;
     pub const EXIT_GROUP: usize = 231;
+}
+
+/// aarch64 Linux syscall numbers used by the M1 substrate.
+///
+/// Values verified against `<asm/unistd.h>` on aarch64-linux-gnu. Note that
+/// aarch64 has no `__NR_open` (only `openat`), so no `OPEN` constant exists.
+#[cfg(target_arch = "aarch64")]
+pub mod nr {
+    pub const READ: usize = 63;
+    pub const WRITE: usize = 64;
+    pub const CLOSE: usize = 57;
+    pub const MMAP: usize = 222;
+    pub const MUNMAP: usize = 215;
+    pub const GETPID: usize = 172;
+    pub const EXIT: usize = 93;
+    pub const FUTEX: usize = 98;
+    pub const OPENAT: usize = 56;
+    pub const EXIT_GROUP: usize = 94;
 }
 
 /// `openat` special dirfd meaning "resolve relative to CWD".
@@ -67,6 +97,7 @@ pub const FUTEX_WAIT: usize = 0;
 pub const FUTEX_WAKE: usize = 1;
 pub const FUTEX_PRIVATE_FLAG: usize = 128;
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 pub unsafe fn raw_syscall0(n: usize) -> isize {
     let ret: isize;
@@ -80,6 +111,7 @@ pub unsafe fn raw_syscall0(n: usize) -> isize {
     ret
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 pub unsafe fn raw_syscall1(n: usize, a1: usize) -> isize {
     let ret: isize;
@@ -94,6 +126,7 @@ pub unsafe fn raw_syscall1(n: usize, a1: usize) -> isize {
     ret
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 pub unsafe fn raw_syscall2(n: usize, a1: usize, a2: usize) -> isize {
     let ret: isize;
@@ -109,6 +142,7 @@ pub unsafe fn raw_syscall2(n: usize, a1: usize, a2: usize) -> isize {
     ret
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 pub unsafe fn raw_syscall3(n: usize, a1: usize, a2: usize, a3: usize) -> isize {
     let ret: isize;
@@ -125,6 +159,7 @@ pub unsafe fn raw_syscall3(n: usize, a1: usize, a2: usize, a3: usize) -> isize {
     ret
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 pub unsafe fn raw_syscall4(n: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
     let ret: isize;
@@ -143,6 +178,7 @@ pub unsafe fn raw_syscall4(n: usize, a1: usize, a2: usize, a3: usize, a4: usize)
     ret
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 pub unsafe fn raw_syscall5(
     n: usize,
@@ -168,6 +204,7 @@ pub unsafe fn raw_syscall5(
     ret
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 pub unsafe fn raw_syscall6(
     n: usize,
@@ -190,6 +227,133 @@ pub unsafe fn raw_syscall6(
         in("r9") a6,
         lateout("rcx") _,
         lateout("r11") _,
+        options(nostack),
+    );
+    ret
+}
+
+// --- aarch64 raw-syscall stubs ---
+//
+// nr in x8, args in x0..x5, return in x0, trap `svc #0`. `svc #0` clobbers no
+// GPR other than the x0 return, so (unlike x86_64) no scratch registers are
+// declared clobbered. Memory is clobbered by the asm! default.
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub unsafe fn raw_syscall0(n: usize) -> isize {
+    let ret: isize;
+    asm!(
+        "svc #0",
+        in("x8") n,
+        lateout("x0") ret,
+        options(nostack),
+    );
+    ret
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub unsafe fn raw_syscall1(n: usize, a1: usize) -> isize {
+    let ret: isize;
+    asm!(
+        "svc #0",
+        in("x8") n,
+        inlateout("x0") a1 => ret,
+        options(nostack),
+    );
+    ret
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub unsafe fn raw_syscall2(n: usize, a1: usize, a2: usize) -> isize {
+    let ret: isize;
+    asm!(
+        "svc #0",
+        in("x8") n,
+        inlateout("x0") a1 => ret,
+        in("x1") a2,
+        options(nostack),
+    );
+    ret
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub unsafe fn raw_syscall3(n: usize, a1: usize, a2: usize, a3: usize) -> isize {
+    let ret: isize;
+    asm!(
+        "svc #0",
+        in("x8") n,
+        inlateout("x0") a1 => ret,
+        in("x1") a2,
+        in("x2") a3,
+        options(nostack),
+    );
+    ret
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub unsafe fn raw_syscall4(n: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
+    let ret: isize;
+    asm!(
+        "svc #0",
+        in("x8") n,
+        inlateout("x0") a1 => ret,
+        in("x1") a2,
+        in("x2") a3,
+        in("x3") a4,
+        options(nostack),
+    );
+    ret
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub unsafe fn raw_syscall5(
+    n: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+) -> isize {
+    let ret: isize;
+    asm!(
+        "svc #0",
+        in("x8") n,
+        inlateout("x0") a1 => ret,
+        in("x1") a2,
+        in("x2") a3,
+        in("x3") a4,
+        in("x4") a5,
+        options(nostack),
+    );
+    ret
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub unsafe fn raw_syscall6(
+    n: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+) -> isize {
+    let ret: isize;
+    asm!(
+        "svc #0",
+        in("x8") n,
+        inlateout("x0") a1 => ret,
+        in("x1") a2,
+        in("x2") a3,
+        in("x3") a4,
+        in("x4") a5,
+        in("x5") a6,
         options(nostack),
     );
     ret

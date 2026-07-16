@@ -381,8 +381,14 @@ test.describe('M14: Visual Regression Tests', () => {
     );
     await waitForPageReady(page);
 
-    // Wait for any loading indicators to settle
-    await page.waitForTimeout(1000);
+    // Wait for the asynchronous file inspection and activity panels to reach
+    // the exact state represented by the baseline. A fixed delay can capture
+    // the route-wide inspection fallback under parallel suite pressure.
+    await expect(page.getByRole('heading', { name: 'Modified Files' })).toBeVisible({
+      timeout: 15000,
+    });
+    await expect(page.getByText('Inspecting session files...')).not.toBeVisible();
+    await expect(page.getByText('Waiting for agent activity...')).toBeVisible();
 
     // Take full page screenshot of session details
     // Allow small pixel differences for any remaining dynamic content

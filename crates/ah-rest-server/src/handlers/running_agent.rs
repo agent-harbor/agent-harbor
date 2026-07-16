@@ -28,10 +28,13 @@
 use crate::ServerResult;
 use crate::error::ServerError;
 use crate::handlers::sessions::require_tenant_session;
-use crate::session_delivery::deliver_to_session;
+use crate::session_delivery::deliver_to_session_as;
 use crate::state::AppState;
 use ah_local_db::TenantContext;
-use ah_rest_api_contract::{SessionEvent, SessionLogLevel};
+use ah_rest_api_contract::{
+    CallerAuthority, ParticipantAuthzError, PromptFrom, SessionEvent, SessionLogLevel,
+    authorize_prompt_from,
+};
 use ah_running_agent::{AgentInput, SessionDeliverer};
 use axum::{
     Extension, Json,
@@ -45,6 +48,42 @@ pub struct RunningAgentInputRequest {
     /// Typed input payload. Matches [`AgentInput`] on the wire.
     #[serde(flatten)]
     pub input: AgentInput,
+    /// Additive optional sender identity (Multi-Participant-Sessions M0).
+    /// Omitting it attributes the delivery to the authenticated caller
+    /// (back-compatible).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<PromptFrom>,
+}
+
+/// Map a participant-authorization failure onto the REST error surface: an
+/// unknown `kind` is a client error (bad request); an unauthorized identity or
+/// a kind the credential may not assert is forbidden.
+pub(crate) fn map_participant_authz_error(err: ParticipantAuthzError) -> ServerError {
+    match err {
+        ParticipantAuthzError::UnknownKind(_) => ServerError::BadRequest(err.to_string()),
+        ParticipantAuthzError::Unauthorized { .. } | ParticipantAuthzError::KindNotPermitted(_) => {
+            ServerError::Forbidden(err.to_string())
+        }
+    }
+}
+
+/// Build the caller's authority for attribution from the request's tenant
+/// context. In the OSS delivery path the authenticated principal is the tenant
+/// identity and it is non-privileged (may only speak as itself); privileged
+/// server-side surfaces (Manager SDK, channel bridges) attribute through their
+/// own dedicated handlers.
+pub(crate) fn caller_authority(tenant_ctx: &TenantContext) -> CallerAuthority {
+    CallerAuthority::user(tenant_ctx.tenant_id().to_string())
+}
+
+/// Authorize a `from` object for the given tenant caller, mapping any refusal
+/// onto the REST error surface. Shared by the `/prompt` and `/input` handlers.
+pub(crate) fn authorize_prompt_from_for_caller(
+    tenant_ctx: &TenantContext,
+    from: &PromptFrom,
+) -> ServerResult<ah_rest_api_contract::Participant> {
+    authorize_prompt_from(&caller_authority(tenant_ctx), Some(from))
+        .map_err(map_participant_authz_error)
 }
 
 /// Response body for `POST /sessions/{id}/input`.
@@ -69,7 +108,17 @@ pub async fn post_input(
     // the resumed process — and persisted to the durable inbox either way. The
     // caller does not need to know whether a process is alive.
     if let AgentInput::Prompt(text) = &payload.input {
-        deliver_to_session(
+        // Multi-Participant-Sessions M0: authorize the additive `from` object
+        // against the caller's credential. Omitting it preserves today's
+        // behavior (attribute to the caller, coarse `Human` deliverer).
+        let participant = match payload.from.as_ref() {
+            Some(from) => Some(
+                authorize_prompt_from(&caller_authority(&tenant_ctx), Some(from))
+                    .map_err(map_participant_authz_error)?,
+            ),
+            None => None,
+        };
+        deliver_to_session_as(
             state.session_store.clone(),
             state.task_controller.clone(),
             None,
@@ -77,6 +126,7 @@ pub async fn post_input(
             internal.session.status,
             text,
             SessionDeliverer::Human,
+            participant,
         )
         .await?;
         return Ok(Json(RunningAgentInputResponse {
@@ -250,5 +300,69 @@ mod tests {
             }
             other => panic!("unexpected: {:?}", other),
         }
+    }
+
+    /// Multi-Participant-Sessions M0 verification
+    /// (`test_prompt_from_field_authorized_and_back_compatible`): the REST-layer
+    /// authorization of the additive `from` object.
+    ///
+    /// - Omitting `from` attributes the delivery to the authenticated caller
+    ///   unchanged (back-compatible, `Owner`).
+    /// - A `from` identity the caller is not authorized for is rejected
+    ///   (Forbidden).
+    /// - An authorized `from` (the caller speaking as itself) is recorded as
+    ///   that participant.
+    ///
+    /// @tag session-sharing
+    /// @tag multi-participant
+    /// @spec specs/Public/Multi-Participant-Sessions.md
+    #[test]
+    fn test_prompt_from_field_authorized_and_back_compatible() {
+        use ah_rest_api_contract::{ParticipantKind, PromptFrom};
+
+        let tenant = TenantContext::default();
+        let principal = tenant.tenant_id().to_string();
+
+        // `from` omitted → attributed to the caller as Owner (unchanged).
+        let caller = caller_authority(&tenant);
+        let owner = ah_rest_api_contract::authorize_prompt_from(&caller, None)
+            .expect("omitting from is always allowed");
+        assert_eq!(owner.kind, ParticipantKind::Owner);
+        assert_eq!(owner.participant_id, principal);
+
+        // Authorized: the caller speaking on behalf of itself is recorded as
+        // that participant.
+        let ok = PromptFrom {
+            kind: None,
+            on_behalf_of: Some(principal.clone()),
+            display_name: None,
+        };
+        let resolved =
+            authorize_prompt_from_for_caller(&tenant, &ok).expect("self-attribution is authorized");
+        assert_eq!(resolved.participant_id, principal);
+
+        // Rejected: an identity the caller is not authorized for is Forbidden,
+        // and the session is untouched (the handler returns before delivery).
+        let unauthorized = PromptFrom {
+            kind: None,
+            on_behalf_of: Some(format!("{principal}-someone-else")),
+            display_name: None,
+        };
+        let err = authorize_prompt_from_for_caller(&tenant, &unauthorized)
+            .expect_err("impersonating another identity is rejected");
+        assert!(
+            matches!(err, ServerError::Forbidden(_)),
+            "expected Forbidden, got {err:?}"
+        );
+
+        // A non-owner kind asserted by a plain user credential is also rejected.
+        let privileged_kind = PromptFrom {
+            kind: Some("manager".to_string()),
+            on_behalf_of: None,
+            display_name: None,
+        };
+        let err = authorize_prompt_from_for_caller(&tenant, &privileged_kind)
+            .expect_err("a plain caller may not assert a Manager delivery");
+        assert!(matches!(err, ServerError::Forbidden(_)));
     }
 }

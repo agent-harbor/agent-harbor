@@ -2559,6 +2559,23 @@ def _is_config_available(config: BenchConfig) -> bool:
     return _provider_availability(config.fs_snapshots)[0]
 
 
+def _filter_configs(
+    configs: list[BenchConfig],
+    selected_names: str | None,
+) -> list[BenchConfig]:
+    """Apply the CLI's comma-separated config filter to any matrix.
+
+    Standard and custom-script benchmarks build their matrices separately,
+    but ``--configs`` has the same documented meaning for both. Keeping the
+    selection here prevents custom workloads from silently running every
+    expensive cell when a contributor requests a focused reproduction.
+    """
+    if selected_names is None:
+        return configs
+    selected = {name.strip() for name in selected_names.split(",")}
+    return [config for config in configs if config.name in selected]
+
+
 def _print_provider_availability() -> None:
     """Pretty-print the per-provider availability matrix for this host.
 
@@ -3307,10 +3324,10 @@ def main() -> None:
         projects = {n: p for n, p in projects.items() if p.tier in allowed_tiers}
 
     # Filter configs.
-    configs = [c for c in CONFIGS if _is_config_available(c)]
-    if args.configs:
-        selected_set = {n.strip() for n in args.configs.split(",")}
-        configs = [c for c in configs if c.name in selected_set]
+    configs = _filter_configs(
+        [c for c in CONFIGS if _is_config_available(c)],
+        args.configs,
+    )
 
     # Detect test filesystem roots.
     test_fs_roots = _detect_test_fs_roots() if not args.system_wide else {}
@@ -3415,6 +3432,7 @@ def main() -> None:
             sandbox=args.sandbox or "both",
             fs_arg=args.fs,
         )
+        script_configs = _filter_configs(script_configs, args.configs)
 
         # Build the warmup matrix.
         warmup_variants = _build_warmup_matrix(args)

@@ -16,6 +16,11 @@ pub struct Scenario {
     pub terminal_ref: Option<String>,
     /// Optional natural-language description used for fuzzy matching.
     pub initial_prompt: Option<String>,
+    /// Multi-Participant-Sessions M0: the top-level participant roster. Each
+    /// entry declares an actor a `userInputs` / `userEdits` / `userCommand`
+    /// event can be delivered `as:`. Empty in a solo-owner scenario.
+    #[serde(default)]
+    pub participants: Vec<ScenarioParticipant>,
     pub repo: Option<RepoConfig>,
     pub ah: Option<AhConfig>,
     pub server: Option<ServerConfig>,
@@ -508,6 +513,44 @@ pub fn validate_acp_config(acp: &AcpConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// A declared participant in a multi-participant scenario
+/// (Multi-Participant-Sessions M0). Referenced by the optional `as:` actor on
+/// `userInputs` / `userEdits` / `userCommand` events; the harness maps each to a
+/// `Participant` and drives delivery through `Session::deliver(from:)`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScenarioParticipant {
+    /// Stable roster id used by an event's `as:` actor.
+    pub id: String,
+    /// Participant kind: `owner | collaborator | manager | channel | agent |
+    /// human`. Defaults to `owner` when omitted.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// Display name shown to the agent / UI (defaults to `id`). Spec field is
+    /// `display`; `displayName` is accepted as an alias.
+    #[serde(default, rename = "display", alias = "displayName")]
+    pub display_name: Option<String>,
+    /// Trust posture: `trusted | untrusted` (defaults follow the kind).
+    #[serde(default)]
+    pub trust: Option<String>,
+    /// Session-Sharing M7: the share grant an invited collaborator/viewer holds
+    /// (`view | suggest | drive`), governing what they may do once they join.
+    #[serde(default)]
+    pub grant: Option<ShareGrantMode>,
+    /// The AH user id this participant maps to, when known.
+    #[serde(default)]
+    pub ah_user_id: Option<String>,
+    /// Cross-Agent-Messaging M3: a resource/capability or responsibility this
+    /// participant owns (e.g. `os=windows`, `staging-deploy`), used to resolve
+    /// it as a cross-agent recipient.
+    #[serde(default)]
+    pub responsibility: Option<String>,
+    /// Cross-Agent-Messaging M3: the org-context role this participant holds
+    /// (governs authority and `role:` resolution).
+    #[serde(default, rename = "orgRole")]
+    pub org_role: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoConfig {
@@ -838,9 +881,326 @@ pub enum TimelineEvent {
         #[serde(rename = "presenceChange")]
         presence_change: PresenceChangeData,
     },
+    /// Cross-Agent and Human Messaging (M3): an agent sends a message to a
+    /// recipient (the outbound `ah agent command message` path). When `as` names
+    /// a peer/resource agent and `to` is the session under test, this simulates
+    /// an inbound cross-agent message delivered `[from: <sender> (agent)]`.
+    AgentMessageSend {
+        #[serde(rename = "agentMessageSend")]
+        agent_message_send: AgentMessageSendData,
+    },
+    /// Cross-Agent and Human Messaging (M3): a human recipient replies to an
+    /// agent's message; the reply returns attributed as a `ChannelParticipant`.
+    HumanReply {
+        #[serde(rename = "humanReply")]
+        human_reply: HumanReplyData,
+    },
+    /// Read-Only Viewer (Session-Sharing M4): a viewer opens a shared read-only
+    /// view of the session — either `live` (SSE replay-from-cursor then tail) or
+    /// `completed` (AHR replay). Drives a real viewer connection in the harness;
+    /// used to assert presence, replay-from-cursor, and redaction.
+    ViewerAttach {
+        #[serde(rename = "viewerAttach")]
+        viewer_attach: ViewerAttachData,
+    },
+    /// Read-Only Viewer (Session-Sharing M4): a viewer closes its shared view.
+    ViewerDetach {
+        #[serde(rename = "viewerDetach")]
+        viewer_detach: ViewerDetachData,
+    },
+    /// Share Control (Session-Sharing M7): the owner mints a capability grant
+    /// (`POST /api/v1/sessions/{id}/shares`). Drives a real grant so later
+    /// `participantJoin` / `viewerAttach` events can reference it and
+    /// `assert.audit` can validate the mint record.
+    ShareCreate {
+        #[serde(rename = "shareCreate")]
+        share_create: ShareCreateData,
+    },
+    /// Share Control (Session-Sharing M7): the owner revokes a grant
+    /// (`DELETE /api/v1/sessions/{id}/shares/{grant_id}`), invalidating its
+    /// token without touching the session.
+    ShareRevoke {
+        #[serde(rename = "shareRevoke")]
+        share_revoke: ShareRevokeData,
+    },
+    /// Share Control (Session-Sharing M7): a grantee opens a link and joins the
+    /// session roster (emits the join announcement). The roster change is real
+    /// so `assert.roster` reflects it.
+    ParticipantJoin {
+        #[serde(rename = "participantJoin")]
+        participant_join: ParticipantJoinData,
+    },
+    /// Share Control (Session-Sharing M7): the owner acts on the roster —
+    /// removing a participant or downgrading their authority (the participant
+    /// DELETE/PATCH endpoint). Drives a real roster change validated by
+    /// `assert.roster`.
+    ParticipantControl {
+        #[serde(rename = "participantControl")]
+        participant_control: ParticipantControlData,
+    },
+    /// Moderated Driving (Session-Sharing M9): a suggester proposes a message
+    /// for approval. The proposal enters the approval queue and is **not**
+    /// delivered to the agent. Maps to `POST /api/v1/sessions/{id}/suggestions`.
+    SuggestPropose {
+        #[serde(rename = "suggestPropose")]
+        suggest_propose: SuggestProposeData,
+    },
+    /// Moderated Driving (Session-Sharing M9): an approver resolves a pending
+    /// proposal — approve / edit-and-approve (deliver with nested attribution)
+    /// or dismiss (never delivered). Maps to
+    /// `POST /api/v1/sessions/{id}/suggestions/{sid}/{approve|dismiss}`.
+    SuggestResolve {
+        #[serde(rename = "suggestResolve")]
+        suggest_resolve: SuggestResolveData,
+    },
     Complete {
         complete: bool,
     },
+}
+
+/// `suggestPropose` event data (Session-Sharing M9, Scenario-Format
+/// §"Moderated driving — propose / edit / submit").
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SuggestProposeData {
+    /// The suggester participant id.
+    #[serde(default, rename = "as")]
+    pub as_actor: Option<String>,
+    /// The proposed message content.
+    pub input: String,
+    /// Optional stable handle a later `suggestResolve.proposal` references.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// When `true`, the scenario expects the approval policy to auto-approve
+    /// this proposal on submit (delivered immediately without a
+    /// `suggestResolve`).
+    #[serde(default)]
+    pub expect_auto_approve: bool,
+}
+
+/// The decision an approver renders on a pending proposal (Session-Sharing M9).
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SuggestDecisionKind {
+    /// Deliver the proposal verbatim.
+    #[default]
+    Approve,
+    /// Deliver an edited version (`editedInput`).
+    EditAndApprove,
+    /// Reject the proposal; never delivered.
+    Dismiss,
+}
+
+/// `suggestResolve` event data (Session-Sharing M9). An approver resolves a
+/// pending proposal referenced by its `suggestPropose` handle.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SuggestResolveData {
+    /// The approver participant id.
+    #[serde(default, rename = "as")]
+    pub as_actor: Option<String>,
+    /// The `suggestPropose` handle whose proposal is resolved.
+    pub proposal: String,
+    /// Approve / edit-and-approve / dismiss.
+    #[serde(default)]
+    pub decision: SuggestDecisionKind,
+    /// The edited message to deliver (required for `edit_and_approve`).
+    #[serde(default)]
+    pub edited_input: Option<String>,
+    /// Optional dismiss reason returned to the suggester.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// The capability mode a `shareCreate` grant confers (Session-Sharing M7).
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ShareGrantMode {
+    /// Read-only projection of the session stream.
+    #[default]
+    View,
+    /// May propose messages into an approval queue (moderated driving).
+    Suggest,
+    /// May steer the agent directly (collaborative driving).
+    Drive,
+}
+
+/// The audience scope a `shareCreate` grant is gated to (Session-Sharing M7).
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareGrantScope {
+    /// People in the owning organization (never redacted).
+    #[default]
+    OrgMembers,
+    /// Any signed-in user with the link (external, redacted).
+    SignedIn,
+    /// Anyone with the link, including anonymous viewers (external, redacted).
+    AnyoneWithLink,
+}
+
+/// `shareCreate` event data (Session-Sharing M7, Scenario-Format §"Sharing and
+/// roster events"). Maps to `POST /api/v1/sessions/{id}/shares`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareCreateData {
+    /// The minter participant id. Defaults to the owner.
+    #[serde(default, rename = "as")]
+    pub as_actor: Option<String>,
+    /// The capability mode to grant (`view` | `suggest` | `drive`).
+    #[serde(default)]
+    pub mode: ShareGrantMode,
+    /// The audience scope to grant.
+    #[serde(default)]
+    pub scope: ShareGrantScope,
+    /// Optional time-to-live (e.g. `24h`, `7d`, `1h`); omitted = no expiry.
+    #[serde(default)]
+    pub ttl: Option<String>,
+    /// Optional stable handle later events (`shareRevoke.grant`,
+    /// `participantJoin.via`) reference.
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+/// `shareRevoke` event data (Session-Sharing M7). Maps to
+/// `DELETE /api/v1/sessions/{id}/shares/{grant_id}`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareRevokeData {
+    /// The revoking participant id. Defaults to the owner.
+    #[serde(default, rename = "as")]
+    pub as_actor: Option<String>,
+    /// The `shareCreate` handle whose grant is revoked.
+    pub grant: String,
+}
+
+/// `participantJoin` event data (Session-Sharing M7). A grantee opens a link
+/// and joins the roster; the runner emits the join announcement.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ParticipantJoinData {
+    /// The joining participant id.
+    #[serde(default, rename = "as")]
+    pub as_actor: Option<String>,
+    /// The `shareCreate` handle the join opens through.
+    #[serde(default)]
+    pub via: Option<String>,
+    /// An explicit grant id, when the join does not reference a `shareCreate`
+    /// handle (`via`).
+    #[serde(default)]
+    pub grant: Option<String>,
+}
+
+/// The action an owner takes on a roster participant (Session-Sharing M7).
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ParticipantControlAction {
+    /// Remove the participant from the session (roster transition → `left`).
+    #[default]
+    Remove,
+    /// Downgrade the participant's authority (e.g. drive → suggest/view).
+    Downgrade,
+}
+
+/// `participantControl` event data (Session-Sharing M7). An owner removes or
+/// downgrades a participant via the participant DELETE/PATCH endpoint.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ParticipantControlData {
+    /// The acting owner participant id. Defaults to the owner.
+    #[serde(default, rename = "as")]
+    pub as_actor: Option<String>,
+    /// The target participant id being controlled.
+    pub participant: String,
+    /// Remove or downgrade.
+    #[serde(default)]
+    pub action: ParticipantControlAction,
+    /// For `downgrade`: the mode the participant is downgraded to
+    /// (`suggest` | `view`).
+    #[serde(default)]
+    pub to_mode: Option<ShareGrantMode>,
+}
+
+/// `agentMessageSend` event data (Cross-Agent-Messaging M3, Scenario-Format
+/// §"Cross-agent and human messaging").
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentMessageSendData {
+    /// The sending agent participant id. Defaults to the session's agent.
+    #[serde(default, rename = "as")]
+    pub as_actor: Option<String>,
+    /// The recipient descriptor (`os=windows` / `staging-deploy` / `role:sre` /
+    /// `id:...`), or a declared participant id.
+    pub to: String,
+    /// The message body.
+    pub input: String,
+    /// `await`: park for a reply.
+    #[serde(default, rename = "await")]
+    pub await_reply: bool,
+    /// The org-context request category, if named.
+    #[serde(default)]
+    pub category: Option<String>,
+    /// `--advisory`: force the recipient-side approval gate.
+    #[serde(default)]
+    pub advisory: bool,
+    /// Optional stable handle other events (`humanReply.replyTo`) reference.
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+/// `humanReply` event data (Cross-Agent-Messaging M3).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HumanReplyData {
+    /// The replying human participant id.
+    #[serde(default, rename = "as")]
+    pub as_actor: Option<String>,
+    /// The `agentMessageSend` handle this reply answers.
+    pub reply_to: String,
+    /// The reply body.
+    pub input: String,
+}
+
+/// The mode a viewer attaches in (Read-Only Viewer, Session-Sharing M4).
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewerMode {
+    /// Live SSE view: replay from the durable cursor, then tail live.
+    #[default]
+    Live,
+    /// Completed replay: the AHR recording plus conversation/diff/snapshots.
+    Completed,
+}
+
+/// `viewerAttach` event data (Read-Only Viewer, Session-Sharing M4,
+/// Scenario-Format §"Sharing and roster events").
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewerAttachData {
+    /// The viewer participant id opening the shared view.
+    #[serde(default, rename = "as")]
+    pub as_actor: Option<String>,
+    /// Whether the viewer joins a `live` session or replays a `completed` one.
+    #[serde(default)]
+    pub mode: ViewerMode,
+    /// The `shareCreate` handle (or an anonymous token) the view is opened
+    /// through. Optional until the M6 permalink/token model lands.
+    #[serde(default)]
+    pub via: Option<String>,
+    /// Optional stable handle a later `viewerDetach` references.
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+/// `viewerDetach` event data (Read-Only Viewer, Session-Sharing M4).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewerDetachData {
+    /// The viewer participant id whose shared view is closing.
+    #[serde(default, rename = "as")]
+    pub as_actor: Option<String>,
+    /// The `viewerAttach` handle this detach closes, when the attach named one.
+    #[serde(default)]
+    pub viewer: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1106,6 +1466,104 @@ pub struct AssertionData {
     pub git: Option<GitAssertions>,
     pub acp: Option<AcpAssertions>,
     pub channel_outbound: Option<ChannelOutboundAssertion>,
+    /// Multi-Participant-Sessions M0: assert that a message was delivered to the
+    /// agent under a specific participant attribution.
+    pub delivered: Option<DeliveredAssertion>,
+    /// Read-Only Viewer (Session-Sharing M4): assert that a grantee/viewer's
+    /// stream omits secrets/fields it must not contain.
+    pub redacted: Option<RedactedAssertion>,
+    /// Share Control (Session-Sharing M7): assert the live participant roster
+    /// (the Manage panel surface) after share/roster events.
+    pub roster: Option<Vec<RosterAssertion>>,
+    /// Share Control (Session-Sharing M7): assert the audit trail contains the
+    /// expected share lifecycle records (mint / revoke / open).
+    pub audit: Option<Vec<AuditAssertion>>,
+    /// Moderated Driving (Session-Sharing M9): assert the approval-queue state —
+    /// each expected proposal's suggester and status.
+    pub suggestions: Option<Vec<SuggestionAssertion>>,
+}
+
+/// One expected proposal in the approval queue (Session-Sharing M9). Drives the
+/// `assert.suggestions` check against `GET /api/v1/sessions/{id}/suggestions`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SuggestionAssertion {
+    /// The suggester participant id the proposal is attributed to.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// The `suggestPropose` handle this assertion refers to, when checked.
+    #[serde(default)]
+    pub proposal: Option<String>,
+    /// The expected status (`pending` | `approved` | `dismissed` | `expired`).
+    #[serde(default)]
+    pub status: Option<String>,
+    /// A substring the proposal body must contain, when checked.
+    #[serde(default)]
+    pub contains: Option<String>,
+}
+
+/// One expected roster entry (Session-Sharing M7). Drives the `assert.roster`
+/// check against `GET /api/v1/sessions/{id}/participants` (the Manage panel).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RosterAssertion {
+    /// The participant id expected on the roster.
+    pub id: String,
+    /// The expected participant kind (`owner` | `collaborator` | ...), when checked.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// The expected roster state (`active` | `idle` | `left`), when checked.
+    #[serde(default)]
+    pub state: Option<String>,
+    /// The expected granted mode (`view` | `suggest` | `drive`), when checked.
+    #[serde(default)]
+    pub grant: Option<ShareGrantMode>,
+}
+
+/// One expected audit record (Session-Sharing M7). Drives the `assert.audit`
+/// check against the recorded share lifecycle audit trail.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditAssertion {
+    /// The expected audit action (`mint` | `revoke` | `open` | `view`).
+    pub action: String,
+    /// The expected actor, when checked.
+    #[serde(default)]
+    pub actor: Option<String>,
+    /// The `shareCreate` handle the audited record refers to, when checked.
+    #[serde(default)]
+    pub grant: Option<String>,
+}
+
+/// Assertion that a message was delivered into the session attributed to a
+/// specific participant (Multi-Participant-Sessions M0). Drives the
+/// `assert.delivered` scenario check.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveredAssertion {
+    /// The participant id the delivery must be attributed to.
+    pub from: String,
+    /// A substring the delivered message must contain (optional).
+    #[serde(default)]
+    pub contains: Option<String>,
+}
+
+/// Assertion that a viewer/grantee's stream is content-filtered
+/// (Read-Only Viewer, Session-Sharing M4). Drives the `assert.redacted` check:
+/// the named viewer's shared stream MUST NOT contain any of the listed
+/// substrings (secret values) or field paths.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RedactedAssertion {
+    /// The viewer participant whose stream is checked (a `viewerAttach` actor).
+    #[serde(default, rename = "as")]
+    pub as_actor: Option<String>,
+    /// Substrings (secret values) the viewer's stream MUST NOT contain.
+    #[serde(default)]
+    pub not_contains: Vec<String>,
+    /// Field names/paths that MUST be absent or scrubbed from the viewer's view.
+    #[serde(default)]
+    pub fields: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1180,6 +1638,11 @@ pub struct UserInputEntry {
     pub input: InputContent,
     #[serde(default)]
     pub target: Option<String>,
+    /// Multi-Participant-Sessions M0: the participant id this input is delivered
+    /// `as:`. Must match a `participants` roster entry. When omitted the input
+    /// is attributed to the session owner (back-compatible).
+    #[serde(default, rename = "as")]
+    pub as_actor: Option<String>,
     #[serde(rename = "_meta")]
     pub meta: Option<serde_yaml::Value>,
     #[serde(rename = "expectedResponse")]

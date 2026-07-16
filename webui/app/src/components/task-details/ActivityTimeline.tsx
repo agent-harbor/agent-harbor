@@ -32,6 +32,16 @@ import { SPAN_ACTIVITY } from '@agent-harbor/webui-shared/lib/hit-test';
 export { ActivityTimelineView };
 export type { ActivityTimelineProps, ActivityTimelineViewProps };
 
+/**
+ * Read-Only Viewer (Session-Sharing M4): the owner's timeline reused in a
+ * non-interactive shared view. When `readOnly` is set the connected wrapper
+ * suppresses every interactive affordance — branch insertion points (no
+ * `onBranch` reaches the view, whose `<Show when={... && props.onBranch}>`
+ * gate then hides them) and the hero "stop" control — while still streaming
+ * and rendering the exact same cards the owner sees.
+ */
+export type ReadOnlyActivityTimelineProps = ActivityTimelineProps & { readOnly?: boolean };
+
 function initialEventsFrom(props: ActivityTimelineProps): SessionEvent[] {
   const configured = props.initialEvents;
   return typeof configured === 'function' ? configured() : (configured ?? []);
@@ -41,7 +51,7 @@ function eventKey(event: SessionEvent): string {
   return JSON.stringify(event);
 }
 
-export function ActivityTimeline(props: ActivityTimelineProps) {
+export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
   const [isLoading, setIsLoading] = createSignal(true);
   const [error, setError] = createSignal<Error | null>(null);
   const [connectionState, setConnectionState] = createSignal<SSEConnectionState>('disconnected');
@@ -332,9 +342,14 @@ export function ActivityTimeline(props: ActivityTimelineProps) {
   };
 
   const handleBranch = (position: number, momentId?: string) => {
-    timelineVM.setForkPosition(Math.max(0, position - 1));
+    const forkPosition = Math.max(0, position - 1);
+    timelineVM.setForkPosition(forkPosition);
     triggerUpdate();
-    props.onBranch?.(position, momentId);
+
+    // BranchInsertionPoint only reports its position. Recover the durable
+    // timeline moment from the selected card so route-level branching never
+    // loses the snapshot identity when the shared view invokes this adapter.
+    props.onBranch?.(position, momentId ?? timelineVM.cards[forkPosition]?.id);
   };
 
   return (
@@ -350,13 +365,14 @@ export function ActivityTimeline(props: ActivityTimelineProps) {
       onEventSelect={handleEventSelect}
       onJumpToLatest={handleJumpToLatest}
       onScroll={handleScroll}
-      onBranch={handleBranch}
+      {...(props.readOnly ? {} : { onBranch: handleBranch })}
       {...(heroCardId() !== null
         ? {
             heroCardId: heroCardId(),
             heroElapsedMs: heroElapsedMs(),
             heroIsRunning: heroIsRunning(),
-            onHeroStop: handleHeroStop,
+            // Read-only viewers never get the hero "stop" affordance.
+            ...(props.readOnly ? {} : { onHeroStop: handleHeroStop }),
           }
         : {})}
       {...(props.onAnswerQuestion !== undefined

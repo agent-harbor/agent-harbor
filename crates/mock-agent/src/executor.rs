@@ -1549,7 +1549,29 @@ fn push_actions_for_event(
         | TimelineEvent::Assert { .. }
         | TimelineEvent::Screenshot { .. }
         | TimelineEvent::ChannelInbound { .. }
-        | TimelineEvent::PresenceChange { .. } => {}
+        | TimelineEvent::PresenceChange { .. }
+        // Cross-Agent and Human Messaging (M3): driven by the E2E cross-agent
+        // harness, not the ACP mock reference agent — no-op here.
+        | TimelineEvent::AgentMessageSend { .. }
+        | TimelineEvent::HumanReply { .. }
+        // Read-Only Viewer (Session-Sharing M4): viewer attach/detach drive
+        // read-only viewer connections in the viewer harness, not the ACP mock
+        // reference agent — no-op here.
+        | TimelineEvent::ViewerAttach { .. }
+        | TimelineEvent::ViewerDetach { .. }
+        // Share Control (Session-Sharing M7): share mint/revoke and roster
+        // control (join / remove / downgrade) drive real grant + roster changes
+        // through the REST share/participant endpoints in the share harness, not
+        // the ACP mock reference agent — no-op here.
+        | TimelineEvent::ShareCreate { .. }
+        | TimelineEvent::ShareRevoke { .. }
+        | TimelineEvent::ParticipantJoin { .. }
+        | TimelineEvent::ParticipantControl { .. }
+        // Moderated Driving (Session-Sharing M9): propose / resolve drive the
+        // real approval queue + delivery through the REST suggestion endpoints
+        // in the moderated-driving harness — no-op for the ACP mock agent.
+        | TimelineEvent::SuggestPropose { .. }
+        | TimelineEvent::SuggestResolve { .. } => {}
     }
 }
 

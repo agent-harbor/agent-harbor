@@ -47,7 +47,7 @@ use ah_manager_agent::decision::{DecisionOutcome, DecisionPoint};
 use ah_manager_agent::delivery::{
     DeliveredDecision, DeliveryError, FeedbackAnswerError, FeedbackAnswerSink, ManagerDelivery,
 };
-use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionStatus};
+use ah_rest_api_contract::{Participant, SessionEvent, SessionLogLevel, SessionStatus};
 use ah_running_agent::{
     AgentCapabilities, AgentInput, RunningAgent, RunningAgentError, RunningAgentResult, Session,
     SessionDeliverer, SessionDeliveryOutcome, SessionInbox, SessionLifecycleSink, SessionResumer,
@@ -397,6 +397,34 @@ pub async fn deliver_to_session(
     message: &str,
     deliverer: SessionDeliverer,
 ) -> ServerResult<SessionDeliveryOutcome> {
+    deliver_to_session_as(
+        session_store,
+        controller,
+        lifecycle,
+        session_id,
+        liveness_status,
+        message,
+        deliverer,
+        None,
+    )
+    .await
+}
+
+/// Attributed variant of [`deliver_to_session`] (Multi-Participant-Sessions M0):
+/// routes through [`Session::deliver_as`] when a [`Participant`] is supplied so
+/// the delivery records the sender's `participant_id` and roster transition;
+/// otherwise identical to the back-compatible [`deliver_to_session`].
+#[allow(clippy::too_many_arguments)]
+pub async fn deliver_to_session_as(
+    session_store: Arc<dyn SessionStore>,
+    controller: Option<Arc<dyn TaskController>>,
+    lifecycle: Option<Arc<dyn ah_running_agent::SessionLifecycleSink>>,
+    session_id: &str,
+    liveness_status: SessionStatus,
+    message: &str,
+    deliverer: SessionDeliverer,
+    from: Option<Participant>,
+) -> ServerResult<SessionDeliveryOutcome> {
     let controller = controller
         .ok_or_else(|| ServerError::NotImplemented("session delivery unavailable".into()))?;
     // Session-Lifecycle M2: attach the production resume machinery so a delivery
@@ -427,14 +455,47 @@ pub async fn deliver_to_session(
         RestSessionResumer::new(session_store.clone(), controller.clone(), inbox.clone())
             .with_machinery(Arc::new(machinery)),
     ));
-    if let Some(sink) = lifecycle {
+    // For an attributed delivery, capture the emitted lifecycle events
+    // (participant roster transitions + `SessionResumed{participant_id}`) so
+    // they can be flushed to the durable recorded history — that is what makes
+    // the roster reconstructable via `GET /participants`. Any externally-passed
+    // sink is chained alongside the internal recorder.
+    let recording = RecordingLifecycleSink::new();
+    let attributed = from.is_some();
+    if attributed {
+        match lifecycle {
+            Some(external) => {
+                session.set_lifecycle_sink(Arc::new(CompositeLifecycleSink::new(vec![
+                    external,
+                    Arc::new(recording.clone()),
+                ])))
+            }
+            None => session.set_lifecycle_sink(Arc::new(recording.clone())),
+        }
+    } else if let Some(sink) = lifecycle {
         session.set_lifecycle_sink(sink);
     }
 
-    let outcome = session
-        .deliver(message, deliverer)
-        .await
-        .map_err(|e| ServerError::Internal(format!("failed to deliver message: {e}")))?;
+    let outcome = match from {
+        Some(participant) => session
+            .deliver_as(message, participant)
+            .await
+            .map_err(|e| ServerError::Internal(format!("failed to deliver message: {e}")))?,
+        None => session
+            .deliver(message, deliverer)
+            .await
+            .map_err(|e| ServerError::Internal(format!("failed to deliver message: {e}")))?,
+    };
+
+    // Flush the captured roster / resume lifecycle events to the durable
+    // recorded history so `SessionRoster::from_events` reconstructs the roster.
+    if attributed {
+        for event in recording.captured() {
+            session_store.add_session_event(session_id, event).await.map_err(|e| {
+                ServerError::Internal(format!("failed to record participant event: {e}"))
+            })?;
+        }
+    }
 
     // On the Live / Resuming paths the inbox capture has not yet been flushed to
     // the durable history (the resume path flushes itself). Flush now so the
@@ -535,6 +596,34 @@ impl SessionLifecycleSink for RecordingLifecycleSink {
     fn persist_status(&self, _session_id: &str, _status: SessionStatus) {
         // The dispatch helper below owns status persistence via the resumer /
         // the session store; the recording sink only mirrors events.
+    }
+}
+
+/// A [`SessionLifecycleSink`] that fans every emitted event / status out to a
+/// list of inner sinks, so an attributed delivery can both capture roster
+/// events (for durable flush) and forward them to an externally-supplied sink.
+pub struct CompositeLifecycleSink {
+    sinks: Vec<Arc<dyn SessionLifecycleSink>>,
+}
+
+impl CompositeLifecycleSink {
+    /// Build a composite over the given inner sinks.
+    pub fn new(sinks: Vec<Arc<dyn SessionLifecycleSink>>) -> Self {
+        Self { sinks }
+    }
+}
+
+impl SessionLifecycleSink for CompositeLifecycleSink {
+    fn record_event(&self, session_id: &str, event: SessionEvent) {
+        for sink in &self.sinks {
+            sink.record_event(session_id, event.clone());
+        }
+    }
+
+    fn persist_status(&self, session_id: &str, status: SessionStatus) {
+        for sink in &self.sinks {
+            sink.persist_status(session_id, status.clone());
+        }
     }
 }
 

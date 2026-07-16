@@ -755,6 +755,7 @@ async fn test_grok_write_isolation_via_rest_api() {
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(180),
         execution_modes: vec![ExecutionMode::RestApi],
+        snapshot_preference: Vec::new(),
         log_dir: Some(repo_root().join("target/m13-grok-matrix-logs/fs-isolation")),
     };
 
@@ -1289,6 +1290,7 @@ async fn test_zfs_btrfs_cow_overlay_isolation_via_rest_api() {
         "Testing COW overlay mode with: ZFS={}, Btrfs={}",
         caps.zfs_ready, caps.btrfs_ready
     );
+    let snapshot_provider = if caps.zfs_ready { "zfs" } else { "btrfs" };
 
     let config = SandboxedMatrixConfig {
         agents: vec![AgentType::MockAgent],
@@ -1300,6 +1302,7 @@ async fn test_zfs_btrfs_cow_overlay_isolation_via_rest_api() {
         // Use RestApi mode for FS isolation tests (full server integration)
         // NativeTui tests are in dedicated test files (matrix_native_tui.rs)
         execution_modes: vec![ExecutionMode::RestApi],
+        snapshot_preference: vec![snapshot_provider.to_string()],
         ..Default::default()
     };
 

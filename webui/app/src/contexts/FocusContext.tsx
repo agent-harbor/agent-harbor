@@ -45,12 +45,40 @@ interface FocusContextValue {
 export const FocusContext = createContext<FocusContextValue>();
 
 export const FocusProvider: Component<{ children: JSX.Element }> = props => {
+  // Preserve focus changes made while the client-only LiveStore is still
+  // loading. SSR controls are interactive as soon as hydration completes, so
+  // dropping an early textarea focus would leave context-sensitive footer
+  // actions in their default state.
+  const [pendingFocusState, setPendingFocusState] = createSignal<FocusState>();
+
+  const applyFocusState = (target: LiveStore, state: FocusState) => {
+    switch (state.focusedElement) {
+      case 'draft-textarea':
+        target.setDraftFocus(state.focusedDraftId!, state.focusedDraftAgentCount);
+        break;
+      case 'session-card':
+        target.setSessionFocus(state.focusedSessionId!);
+        break;
+      case 'modal':
+        target.setModalFocus(state.focusedModalId!);
+        break;
+      case 'none':
+        target.clearFocus();
+        break;
+    }
+  };
+
   // Load LiveStore as the single source of truth for focus state (client-only - skip during SSR)
   const [store] = createResource<LiveStore | undefined>(async () => {
     if (isServer) {
       return undefined;
     }
-    return await getLiveStore();
+    const target = await getLiveStore();
+    const pending = pendingFocusState();
+    if (pending) {
+      applyFocusState(target, pending);
+    }
+    return target;
   });
 
   // Reactivity trigger to force recomputation when LiveStore focus changes
@@ -59,7 +87,7 @@ export const FocusProvider: Component<{ children: JSX.Element }> = props => {
   // Derive focus state from LiveStore (single source of truth)
   const focusState = createMemo(() => {
     focusTrigger(); // Subscribe to trigger
-    return store()?.getFocusState() ?? DEFAULT_FOCUS_STATE;
+    return store()?.getFocusState() ?? pendingFocusState() ?? DEFAULT_FOCUS_STATE;
   });
 
   // UI-specific state (keyboard navigation index)
@@ -75,25 +103,32 @@ export const FocusProvider: Component<{ children: JSX.Element }> = props => {
   const [sessionFocusCallback, setSessionFocusCallback] =
     createSignal<(sessionId?: string) => void>(noopSessionFocus);
 
-  const setDraftFocus = (draftId: string, agentCount?: number) => {
-    // Delegate to LiveStore as single source of truth
-    store()?.setDraftFocus(draftId, agentCount);
+  const updateFocusState = (next: FocusState) => {
+    const target = store();
+    if (target) {
+      applyFocusState(target, next);
+      setPendingFocusState(undefined);
+    } else {
+      setPendingFocusState(next);
+    }
     // Trigger reactivity to update derived focusState
     setFocusTrigger(prev => prev + 1);
+  };
+
+  const setDraftFocus = (draftId: string, agentCount?: number) => {
+    updateFocusState({
+      focusedElement: 'draft-textarea',
+      focusedDraftId: draftId,
+      ...(agentCount !== undefined ? { focusedDraftAgentCount: agentCount } : {}),
+    });
   };
 
   const setSessionFocus = (sessionId: string) => {
-    // Delegate to LiveStore as single source of truth
-    store()?.setSessionFocus(sessionId);
-    // Trigger reactivity to update derived focusState
-    setFocusTrigger(prev => prev + 1);
+    updateFocusState({ focusedElement: 'session-card', focusedSessionId: sessionId });
   };
 
   const clearFocus = () => {
-    // Delegate to LiveStore as single source of truth
-    store()?.clearFocus();
-    // Trigger reactivity to update derived focusState
-    setFocusTrigger(prev => prev + 1);
+    updateFocusState(DEFAULT_FOCUS_STATE);
   };
 
   const isDraftFocused = (draftId: string) => {
@@ -108,14 +143,12 @@ export const FocusProvider: Component<{ children: JSX.Element }> = props => {
 
   const updateDraftAgentCount = (draftId: string, agentCount: number) => {
     // Update agent count through LiveStore if draft is focused
-    const currentFocus = store()?.getFocusState();
+    const currentFocus = store()?.getFocusState() ?? pendingFocusState();
     if (
       currentFocus?.focusedElement === 'draft-textarea' &&
       currentFocus?.focusedDraftId === draftId
     ) {
-      store()?.setDraftFocus(draftId, agentCount);
-      // Trigger reactivity to update derived focusState
-      setFocusTrigger(prev => prev + 1);
+      setDraftFocus(draftId, agentCount);
     }
   };
 

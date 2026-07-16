@@ -29,6 +29,9 @@ const ACTIVATION_STORE_GROUP: &str = "activation-store-e2e";
 const DAEMON_SPAWN_HEAVY_GROUP: &str = "daemon-spawn-heavy";
 const REST_CHAT_NOTIFICATION_GROUP: &str = "rest-chat-notification-e2e";
 const VM_STARTING_POINT_GROUP: &str = "vm-starting-point-contract";
+const DEVCONTAINER_IMAGE_LAUNCH_LIVE_GROUP: &str = "devcontainer-image-launch-live";
+const DEVCONTAINER_IMAGE_LAUNCH_LIVE_SELECTOR: &str =
+    "package(ah-rest-server) & binary(devcontainer_image_task_launch_live)";
 const VM_STARTING_POINT_SELECTOR: &str = "package(ah-cli) & test(/^vm::recipe::tests::(e2e_dirty_starting_point_reuses_only_identical_materialization|e2e_image_backed_starting_points_qemu)$/)";
 const COMMAND_TRACE_PASSTHROUGH_SELECTOR: &str =
     "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)";
@@ -1550,6 +1553,52 @@ fn delegated_agent_lifecycle_group_caps_default_burst_and_has_timeout_budget() {
 }
 
 #[test]
+fn devcontainer_image_launch_live_serializes_container_runtime_with_timeout_budget() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+
+    let max_threads = config
+        .get("test-groups")
+        .and_then(toml::Value::as_table)
+        .and_then(|groups| groups.get(DEVCONTAINER_IMAGE_LAUNCH_LIVE_GROUP))
+        .and_then(toml::Value::as_table)
+        .and_then(|group| group.get("max-threads"))
+        .and_then(toml::Value::as_integer)
+        .expect("live devcontainer image-launch group must declare max-threads");
+    assert_eq!(
+        max_threads, 1,
+        "live devcontainer image launches must not contend on Docker/Podman"
+    );
+
+    let override_table =
+        overrides_for_group(&config, "default", DEVCONTAINER_IMAGE_LAUNCH_LIVE_GROUP)
+            .into_iter()
+            .find(|override_table| {
+                override_table.get("filter").and_then(toml::Value::as_str)
+                    == Some(DEVCONTAINER_IMAGE_LAUNCH_LIVE_SELECTOR)
+            })
+            .expect("default profile must classify the live devcontainer image-launch binary");
+
+    let slow_timeout = override_table
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .expect("live devcontainer image-launch override must set slow-timeout");
+    let period = slow_timeout
+        .get("period")
+        .and_then(toml::Value::as_str)
+        .and_then(|value| parse_timeout_duration(value).ok())
+        .expect("live devcontainer image-launch timeout period must parse");
+    let terminate_after = slow_timeout
+        .get("terminate-after")
+        .and_then(toml::Value::as_integer)
+        .expect("live devcontainer image-launch timeout terminate-after missing");
+    assert!(
+        period.as_secs().saturating_mul(terminate_after as u64) >= 180,
+        "live devcontainer image launches need at least 180 seconds under full-suite load"
+    );
+}
+
+#[test]
 fn complete_rest_orchestrators_have_serial_budget() {
     let root = workspace_root();
     let config = read_nextest_config(&root);
@@ -1698,6 +1747,191 @@ fn ide_saturation_matrix_has_explicit_serial_budget() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn xvfb_cleanup_only_stops_wezterm_mux_servers_on_its_private_socket() {
+    const FAKE_WEZTERM_MUX_SERVER: &str = r#"
+import ctypes
+import time
+
+libc = ctypes.CDLL(None)
+if libc.prctl(15, b"wezterm-mux-ser", 0, 0, 0) != 0:
+    raise OSError(ctypes.get_errno(), "prctl(PR_SET_NAME) failed")
+time.sleep(60)
+"#;
+
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create xvfb cleanup temp root");
+    let protected_runtime = temp.path().join("protected-runtime");
+    fs::create_dir(&protected_runtime).expect("create protected WezTerm runtime");
+    let protected_socket = protected_runtime.join("srv.sock");
+    let owned_pid_file = temp.path().join("owned-wezterm.pid");
+    let runtime_evidence_file = temp.path().join("wezterm-runtime.txt");
+
+    // This process represents a WezTerm server owned by a sibling test. Its
+    // process name deliberately matches Linux's 15-byte comm truncation for
+    // `wezterm-mux-server`, but its socket is outside the wrapper.
+    let mut protected = Command::new("python3")
+        .args(["-c", FAKE_WEZTERM_MUX_SERVER])
+        .env("WEZTERM_UNIX_SOCKET", &protected_socket)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn protected fake WezTerm mux server");
+    if !wait_for_linux_process_name(protected.id(), "wezterm-mux-ser") {
+        let _ = protected.kill();
+        let _ = protected.wait();
+        panic!("protected fake WezTerm mux server did not initialize");
+    }
+
+    // The wrapper command starts an identically named detached process. It
+    // waits for PR_SET_NAME before returning so the wrapper's EXIT trap cannot
+    // race the fake daemon initialization.
+    let wrapper_output = Command::new(root.join("scripts/xvfb-run-test.sh"))
+        .args([
+            "bash",
+            "-c",
+            r#"
+python3 -c "$AH_FAKE_WEZTERM_MUX_SERVER" >/dev/null 2>&1 &
+owned_pid=$!
+printf '%s\n' "$owned_pid" >"$1"
+printf '%s\n' "$WEZTERM_TEST_RUNTIME_ROOT" >"$2"
+printf 'wezterm-test-runtime-root=%s xdg-runtime=%s\n' "$WEZTERM_TEST_RUNTIME_ROOT" "${XDG_RUNTIME_DIR:-}"
+test -d "$WEZTERM_TEST_RUNTIME_ROOT"
+test "$WEZTERM_TEST_RUNTIME_ROOT" != "${XDG_RUNTIME_DIR:-}"
+for _ in {1..100}; do
+  if [[ "$(cat "/proc/$owned_pid/comm" 2>/dev/null)" == "wezterm-mux-ser" ]]; then
+    exit 0
+  fi
+  sleep 0.01
+done
+exit 1
+"#,
+            "bash",
+        ])
+        .arg(&owned_pid_file)
+        .arg(&runtime_evidence_file)
+        .env("AH_FAKE_WEZTERM_MUX_SERVER", FAKE_WEZTERM_MUX_SERVER)
+        .output();
+    let log = write_xvfb_cleanup_log(&root, &wrapper_output);
+
+    let owned_pid = fs::read_to_string(&owned_pid_file)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok());
+    let owned_process_stopped = owned_pid.map(wait_for_linux_process_exit).unwrap_or(false);
+    let protected_process_survived = matches!(protected.try_wait(), Ok(None));
+    let wezterm_runtime_root = fs::read_to_string(&runtime_evidence_file)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+
+    // Always clean up both fixtures before evaluating assertions. This keeps a
+    // failing regression test from leaving a fake daemon behind on the host.
+    if let Some(pid) = owned_pid.filter(|pid| linux_process_is_running(*pid)) {
+        let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+    }
+    let _ = protected.kill();
+    let _ = protected.wait();
+
+    let output = wrapper_output.unwrap_or_else(|err| {
+        panic_with_log(&format!("failed to execute xvfb-run-test.sh: {err}"), &log)
+    });
+    if !output.status.success() {
+        panic_with_log(
+            &format!("xvfb-run-test.sh failed with status {}", output.status),
+            &log,
+        );
+    }
+    assert!(
+        owned_process_stopped,
+        "wrapper-owned WezTerm mux server should be stopped; log={}",
+        log.display()
+    );
+    assert!(
+        protected_process_survived,
+        "WezTerm mux server on another socket must survive; log={}",
+        log.display()
+    );
+    assert!(
+        !wezterm_runtime_root.is_empty(),
+        "wrapper must export a child-only WezTerm runtime root; log={}",
+        log.display()
+    );
+    assert_ne!(
+        std::env::var("XDG_RUNTIME_DIR").unwrap_or_default(),
+        wezterm_runtime_root,
+        "wrapper must preserve the parent XDG runtime namespace; log={}",
+        log.display()
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_linux_process_name(pid: u32, expected: &str) -> bool {
+    for _ in 0..200 {
+        if fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|name| name.trim() == expected)
+        {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_linux_process_exit(pid: u32) -> bool {
+    for _ in 0..200 {
+        if !linux_process_is_running(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_is_running(pid: u32) -> bool {
+    let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return false;
+    };
+    !status.lines().any(|line| line.starts_with("State:") && line.contains('Z'))
+}
+
+fn write_xvfb_cleanup_log(root: &Path, output: &io::Result<Output>) -> PathBuf {
+    let dir = target_dir(root).join("test-logs").join("nextest-resource-config");
+    fs::create_dir_all(&dir)
+        .unwrap_or_else(|err| panic!("failed to create {}: {err}", dir.display()));
+    let log = dir.join(format!("xvfb-runtime-cleanup-{}.log", std::process::id()));
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&log)
+        .unwrap_or_else(|err| panic!("failed to create {}: {err}", log.display()));
+
+    writeln!(
+        file,
+        "command: scripts/xvfb-run-test.sh bash -c <spawn fake wezterm-mux-server>"
+    )
+    .unwrap_or_else(|err| panic!("failed to write {}: {err}", log.display()));
+    match output {
+        Ok(output) => {
+            writeln!(file, "status: {}", output.status)
+                .unwrap_or_else(|err| panic!("failed to write {}: {err}", log.display()));
+            file.write_all(b"\n--- stdout ---\n")
+                .and_then(|()| file.write_all(&output.stdout))
+                .and_then(|()| file.write_all(b"\n--- stderr ---\n"))
+                .and_then(|()| file.write_all(&output.stderr))
+                .unwrap_or_else(|err| panic!("failed to write {}: {err}", log.display()));
+        }
+        Err(err) => {
+            writeln!(file, "failed to execute command: {err}").unwrap_or_else(|write_err| {
+                panic!("failed to write {}: {write_err}", log.display())
+            });
+        }
+    }
+    log
+}
+
 // The cleanup script under test is a bash shell script
 // (`scripts/cleanup-agent-harbor-test-tempdirs.sh`).  Windows cannot
 // execute `.sh` files via `Command::new` directly — the OS responds
@@ -1757,7 +1991,7 @@ fn stale_temp_cleanup_removes_only_agent_harbor_owned_dirs() {
 
 #[cfg(unix)]
 #[test]
-fn cleanup_test_processes_matches_installed_version_daemons_in_worktree_tmp_roots() {
+fn cleanup_test_processes_matches_worktree_temp_processes() {
     let root = workspace_root();
     let temp = tempfile::tempdir().expect("create temp root");
     let hash = worktree_hash(&root);
@@ -1768,7 +2002,14 @@ fn cleanup_test_processes_matches_installed_version_daemons_in_worktree_tmp_root
 222 1 /home/test/.agent-harbor/agents/codex/.aht-{hash}/run-456/.tmpB/external-installed-roots/2026.05.27-real-acp-n-plus-1/bin/ah daemon serve --daemon-child --upgrade-from /home/test/.agent-harbor/agents/codex/.aht-{hash}/run-456/ah-home/server.pid
 333 1 /home/test/.aht-deadbeef/run-789/.tmpC/external-installed-roots/2026.05.27-real-acp-n/bin/ah daemon serve --daemon-child --upgrade-from /home/test/.aht-deadbeef/run-789/ah-home/server.pid
 444 1 /home/test/.aht-{hash}/run-999/bin/ah daemon serve --daemon-child --upgrade-from /home/test/.aht-{hash}/run-999/ah-home/server.pid
-"
+555 1 {}/target/debug/ah agent record --out-file /home/test/.aht-{hash}/run-123/.tmpD/native_tui_question.ahr --headless -- qwen --yolo
+666 1 {}/target/debug/ah agent record --out-file /home/test/.aht-deadbeef/run-123/.tmpE/native_tui_question.ahr --headless -- qwen --yolo
+777 1 /home/test/other-worktree/target/debug/ah agent record --out-file /home/test/.aht-{hash}/run-123/.tmpF/native_tui_question.ahr --headless -- qwen --yolo
+888 1 {}/target/debug/ah agent record --out-file /home/test/manual-recording.ahr --headless -- qwen --yolo
+",
+        root.display(),
+        root.display(),
+        root.display()
     );
     fs::write(&fixture, process_list).expect("write fake ps fixture");
 
@@ -1789,12 +2030,16 @@ fn cleanup_test_processes_matches_installed_version_daemons_in_worktree_tmp_root
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("Cleaning stale Agent Harbor test processes during unit-test: 111 222"),
-        "dry run should select only worktree-owned installed-version daemons; stderr={stderr}"
+        stderr.contains("Cleaning stale Agent Harbor test processes during unit-test: 111 222 555"),
+        "dry run should select only worktree-owned temp processes; stderr={stderr}"
     );
     assert!(
-        !stderr.contains("333") && !stderr.contains("444"),
-        "dry run must ignore other worktree hashes and non-installed-root daemons; stderr={stderr}"
+        !stderr.contains("333")
+            && !stderr.contains("444")
+            && !stderr.contains("666")
+            && !stderr.contains("777")
+            && !stderr.contains("888"),
+        "dry run must ignore other hashes, other worktrees, and non-test processes; stderr={stderr}"
     );
 }
 

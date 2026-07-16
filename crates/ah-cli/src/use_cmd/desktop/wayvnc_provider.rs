@@ -28,7 +28,8 @@ use ah_domain_types::remote_view::*;
 use std::process::{Child, Command, Stdio};
 
 /// Detach a child into its own session so it survives the CLI process exit
-/// (the remote-view host must keep running after `remote-view-start` returns).
+/// (the remote-view host must keep running for the login request's lifetime,
+/// after the `ah desktop login-session` call that spawned it returns).
 #[cfg(unix)]
 fn detach(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;

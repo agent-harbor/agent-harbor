@@ -15,10 +15,13 @@
 //!    user-data dir, and detach it so it survives independently.
 //! 3. Start a [`WayvncProvider`] attached to the same compositor and serve a
 //!    noVNC browser client.
-//! 4. Persist remote-view state to the file the REST endpoint
-//!    (`GET /api/v1/desktop/remote-view`) reads, so the WebUI can surface the
-//!    viewer.
-//! 5. Block until Ctrl-C, then stop the provider and clear the state file.
+//! 4. Register the surface in the request-id-keyed login surface registry
+//!    (Interactive-Login-Requests M2), keyed by the owning `LoginRequest` id (or
+//!    a stable per-invocation id for a standalone call). The WebUI Inbox login
+//!    card reaches it through the request-scoped, owner-authorized
+//!    `/novnc/{request_id}/…` proxy — there is no global remote-view session.
+//! 5. Block until login is detected (or Ctrl-C), then stop the provider and tear
+//!    down the request's surface entry.
 //!
 //! This is Linux-focused: the nested-compositor + wayvnc path only exists on
 //! Linux. On other platforms the command returns a clear error.
@@ -207,13 +210,30 @@ impl LoginSessionArgs {
                 self.profile
             );
         }
-        let surface = crate::display_session::LinuxLocalDesktopDetector::detect().login_surface();
-        let surface = match surface {
-            crate::display_session::LinuxLoginSurface::LocalDesktop => {
-                LoginSessionSurface::LocalDesktop
-            }
-            crate::display_session::LinuxLoginSurface::RemoteView => {
-                LoginSessionSurface::RemoteView
+        // Surface KIND selection (Interactive-Login-Requests M5, normative
+        // decision 5 — viewer-centric surface). When this login is driven by the
+        // durable `LoginRequest` model (a `request_id` is present), the surface
+        // transport must ALWAYS be the request-owned nested-Sway `DisplaySession`
+        // + `wayvnc`/`noVNC` bind (i.e. `RemoteView`), regardless of THIS
+        // process's environment: the requester may be a headless cloud executor
+        // with no display, yet the surface must be reachable so whoever opens the
+        // Inbox on their own device can drive it. Which handle the *viewer* is
+        // handed — a `RemoteView` `/novnc/` path or a `LocalDesktop` window
+        // handoff — is decided at surface-open time by the viewer's environment
+        // (the `/login-requests/{id}/surface` endpoint), not here by the
+        // requester's. The requester-side `LinuxLocalDesktopDetector` therefore
+        // only governs the legacy standalone invocation (no request id), where the
+        // launching TTY *is* the viewer.
+        let surface = if self.request_id.is_some() {
+            LoginSessionSurface::RemoteView
+        } else {
+            match crate::display_session::LinuxLocalDesktopDetector::detect().login_surface() {
+                crate::display_session::LinuxLoginSurface::LocalDesktop => {
+                    LoginSessionSurface::LocalDesktop
+                }
+                crate::display_session::LinuxLoginSurface::RemoteView => {
+                    LoginSessionSurface::RemoteView
+                }
             }
         };
         run_login_session_with_context(
@@ -386,7 +406,9 @@ pub(crate) async fn run_login_session_with_context(
                 novnc
             );
             println!();
-            println!("Open the WebUI → /remote-view to view and complete the login.");
+            println!(
+                "Open the WebUI Inbox → the LOGIN REQUIRED task card to view and complete the login."
+            );
             match browser {
                 LoginSessionBrowser::EmbeddedAutomation => {
                     println!(
@@ -829,6 +851,139 @@ mod tests {
     #[test]
     fn default_service_is_chatgpt() {
         assert_eq!(LoginService::default(), LoginService::Chatgpt);
+    }
+
+    /// Interactive-Login-Requests M6 acceptance
+    /// (`e2e_desktop_login_session_uses_login_request`): `ah desktop
+    /// login-session` drives a `LoginRequest` end to end through the
+    /// request-id-keyed surface registry — NOT the removed global
+    /// `ah-remote-view-state.json` — with no `AH_LOGIN_TIMEOUT_SECS` governing
+    /// the window and no global state file created.
+    ///
+    /// The nested-compositor + real-browser tail cannot run in a unit test, so
+    /// this exercises the request-scoped invariants the command now guarantees:
+    ///
+    /// 1. The CLI accepts `--request-id`/`--owner`, binding the surface to a
+    ///    durable `LoginRequest` and its owner.
+    /// 2. A request id produces a request-scoped registry key (the request id
+    ///    itself), never the single-global path.
+    /// 3. Registering the surface for that request writes ONLY a request-scoped
+    ///    registry entry (`login-surface-<id>.json`) under the registry dir —
+    ///    there is no single-global state file — even with a tiny
+    ///    `AH_LOGIN_TIMEOUT_SECS` set (the lifetime is the request's, not a
+    ///    clock).
+    /// 4. The terminal teardown removes the request's entry.
+    ///
+    /// The complementary structural guarantee — that no code path reads or
+    /// writes the removed global `ah-remote-view-state.json` at all — is pinned
+    /// by `verify_no_global_remote_view_state_remains` in
+    /// `tests/login_request_m6.rs`.
+    #[test]
+    #[serial_test::serial(login_surface_registry)]
+    fn e2e_desktop_login_session_uses_login_request() {
+        use ah_domain_types::login_surface::{self, LoginSurface, LoginSurfaceEntry};
+
+        // A per-test surface registry dir so the request-scoped entry is
+        // isolated from other test processes.
+        let registry_dir = tempfile::tempdir().expect("registry dir");
+
+        struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.1 {
+                        Some(v) => std::env::set_var(self.0, v),
+                        None => std::env::remove_var(self.0),
+                    }
+                }
+            }
+        }
+        let _reg_guard = EnvGuard(
+            "AH_LOGIN_SURFACE_REGISTRY_DIR",
+            std::env::var_os("AH_LOGIN_SURFACE_REGISTRY_DIR"),
+        );
+        // A tiny former timeout must have no effect: the surface lifetime is the
+        // request lifetime, not a clock.
+        let _timeout_guard = EnvGuard(
+            "AH_LOGIN_TIMEOUT_SECS",
+            std::env::var_os("AH_LOGIN_TIMEOUT_SECS"),
+        );
+        unsafe {
+            std::env::set_var("AH_LOGIN_SURFACE_REGISTRY_DIR", registry_dir.path());
+            std::env::set_var("AH_LOGIN_TIMEOUT_SECS", "1");
+        }
+
+        // (1) The CLI binds the surface to a durable LoginRequest + owner.
+        let request_id = "login-req-m6-e2e";
+        let owner = "123e4567-e89b-12d3-a456-426614174000";
+        let args = LoginSessionArgsCli::parse_from([
+            "login-session",
+            "--service",
+            "gemini",
+            "--request-id",
+            request_id,
+            "--owner",
+            owner,
+        ])
+        .args;
+        assert_eq!(args.request_id.as_deref(), Some(request_id));
+        assert_eq!(args.owner.as_deref(), Some(owner));
+
+        // (2) A request id keys the surface by the request id itself (never a
+        //     global/single-session path).
+        #[cfg(target_os = "linux")]
+        {
+            let ctx = LoginSurfaceContext {
+                request_id: Some(request_id.to_string()),
+                owner: Some(owner.to_string()),
+            };
+            assert_eq!(ctx.registry_key(), request_id);
+            // A standalone (task-less) invocation still gets its OWN isolated,
+            // request-scoped key — not the removed global session.
+            let standalone = LoginSurfaceContext::default();
+            assert!(standalone.registry_key().starts_with("cli-"));
+            assert_ne!(standalone.registry_key(), request_id);
+        }
+
+        // (3) Registering the request's surface writes a request-scoped entry
+        //     and NO global state file, regardless of AH_LOGIN_TIMEOUT_SECS.
+        let entry = LoginSurfaceEntry {
+            request_id: request_id.to_string(),
+            owner: Some(owner.to_string()),
+            surface: LoginSurface::remote_view(request_id, "gemini"),
+            config: None,
+            status: None,
+            pids: vec![],
+        };
+        super::super::login_surface_registry::register_surface(&entry)
+            .expect("register request-scoped surface");
+
+        let loaded = login_surface::load_entry(request_id).expect("request-scoped entry present");
+        assert_eq!(loaded.request_id, request_id);
+        assert_eq!(loaded.owner.as_deref(), Some(owner));
+        // The registry dir holds the request-id-keyed entry — a request-scoped
+        // file, not a single-global one.
+        let expected_entry = registry_dir.path().join(format!("login-surface-{request_id}.json"));
+        assert!(
+            expected_entry.exists(),
+            "surface must be persisted request-scoped at {}",
+            expected_entry.display()
+        );
+        // Exactly one surface entry exists for this request; nothing global.
+        let entry_count = std::fs::read_dir(registry_dir.path())
+            .expect("read registry dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("login-surface-"))
+            .count();
+        assert_eq!(entry_count, 1, "exactly one request-scoped surface entry");
+
+        // (4) Terminal teardown removes the request's entry.
+        super::super::login_surface_registry::teardown_surface(request_id)
+            .expect("teardown request-scoped surface");
+        assert!(
+            login_surface::load_entry(request_id).is_none(),
+            "surface must be torn down on the request's terminal transition"
+        );
     }
 
     #[test]

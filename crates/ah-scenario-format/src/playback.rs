@@ -301,6 +301,28 @@ impl TimelineBuilder {
                     data: presence_change.clone(),
                 });
             }
+            // Cross-Agent and Human Messaging (M3): these are not ACP
+            // agent-output events — they drive the real cross-agent delivery /
+            // Notification-Routing path in the E2E harness, not the mock-agent
+            // playback stream. No-op here.
+            TimelineEvent::AgentMessageSend { .. } | TimelineEvent::HumanReply { .. } => {}
+            // Read-Only Viewer (Session-Sharing M4): viewer attach/detach drive
+            // real read-only SSE/AHR-replay connections in the viewer harness,
+            // not the mock-agent playback stream. No-op here.
+            TimelineEvent::ViewerAttach { .. } | TimelineEvent::ViewerDetach { .. } => {}
+            // Share Control (Session-Sharing M7): share mint/revoke and roster
+            // control drive real grant + roster changes through the REST
+            // share/participant endpoints in the share harness, not the
+            // mock-agent playback stream. No-op here.
+            TimelineEvent::ShareCreate { .. }
+            | TimelineEvent::ShareRevoke { .. }
+            | TimelineEvent::ParticipantJoin { .. }
+            | TimelineEvent::ParticipantControl { .. } => {}
+            // Moderated Driving (Session-Sharing M9): propose / resolve drive the
+            // real approval queue + delivery through the REST suggestion
+            // endpoints in the moderated-driving harness, not the mock-agent
+            // playback stream. No-op here.
+            TimelineEvent::SuggestPropose { .. } | TimelineEvent::SuggestResolve { .. } => {}
         }
         Ok(())
     }

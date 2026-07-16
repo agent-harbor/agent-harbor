@@ -437,6 +437,7 @@ async fn main() -> Result<()> {
             },
             AgentCommands::Command { ref subcommand } => match subcommand {
                 ah_cli::agent::command::CommandCommands::SwitchOs(args) => args.clone().run().await,
+                ah_cli::agent::command::CommandCommands::Message(args) => args.clone().run().await,
             },
             AgentCommands::Status(ref args) => args.clone().run().await,
             AgentCommands::StaticSupervise(ref args) => args.clone().run(),
@@ -588,15 +589,6 @@ async fn main() -> Result<()> {
                 args.clone().run().await
             }
             ah_cli::use_cmd::desktop::DesktopCommands::RecordStop(ref args) => {
-                args.clone().run().await
-            }
-            ah_cli::use_cmd::desktop::DesktopCommands::RemoteViewStart(ref args) => {
-                args.clone().run().await
-            }
-            ah_cli::use_cmd::desktop::DesktopCommands::RemoteViewStop(ref args) => {
-                args.clone().run().await
-            }
-            ah_cli::use_cmd::desktop::DesktopCommands::RemoteViewStatus(ref args) => {
                 args.clone().run().await
             }
             ah_cli::use_cmd::desktop::DesktopCommands::LoginSession(ref args) => {

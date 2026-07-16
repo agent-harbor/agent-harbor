@@ -50,7 +50,8 @@ use ah_core::{
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
     AcpLaunchCommand, AgentChoice, CreateTaskRequest, OutputConfig, RepoConfig, RepoMode,
-    RuntimeConfig, RuntimeType, SessionEvent as ApiSessionEvent, SessionStatus, SessionToolStatus,
+    RuntimeConfig, RuntimeType, SessionEvent as ApiSessionEvent, SessionLogLevel, SessionStatus,
+    SessionToolStatus,
 };
 use ah_rest_client::RestClient;
 use ah_rest_client::auth::AuthConfig;
@@ -66,7 +67,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
@@ -189,17 +190,160 @@ async fn wait_for_child_output(
     })
 }
 
-// Versioned resume clients can spend substantial wall time starting and
-// draining while the proxy remains healthy and the full workspace competes
-// for CPU and I/O. Keep this below the matrix's 480-second nextest budget while
-// allowing the observed 45-second saturated wait to complete.
-const RESUME_AGENT_EXIT_TIMEOUT: Duration = Duration::from_secs(180);
+// Versioned resume clients can spend substantial wall time waiting for the
+// shared executor, starting, and draining while the proxy remains healthy and
+// the full workspace competes for CPU and I/O. Give capture, conversion, proxy
+// setup, and the resumed client one shared budget: a fast capture transfers its
+// unused allowance to a starved client, while nextest retains a fixed cleanup
+// and diagnostic reserve.
+const AHR_CAPTURE_EVENT_TIMEOUT: Duration = Duration::from_secs(180);
+const AHR_CAPTURE_TERMINAL_GRACE: Duration = Duration::from_secs(15);
+const AHR_CAPTURE_STREAM_DRAIN_GRACE: Duration = Duration::from_millis(500);
+const AHR_CAPTURE_MAX_ATTEMPTS: usize = 2;
+const RESUME_MATRIX_PHASE_BUDGET: Duration = Duration::from_secs(360);
 const RESUME_MATRIX_NEXTEST_TIMEOUT: Duration = Duration::from_secs(480);
+const RESUME_MATRIX_TIMEOUT_HEADROOM: Duration = Duration::from_secs(120);
 
 #[test]
-fn resume_agent_exit_timeout_preserves_nextest_headroom() {
-    assert!(RESUME_AGENT_EXIT_TIMEOUT >= Duration::from_secs(180));
-    assert!(RESUME_AGENT_EXIT_TIMEOUT < RESUME_MATRIX_NEXTEST_TIMEOUT);
+fn resume_phase_timeouts_preserve_nextest_headroom() {
+    assert_eq!(AHR_CAPTURE_EVENT_TIMEOUT, Duration::from_secs(180));
+    assert_eq!(AHR_CAPTURE_TERMINAL_GRACE, Duration::from_secs(15));
+    assert_eq!(RESUME_MATRIX_PHASE_BUDGET, Duration::from_secs(360));
+    assert!(AHR_CAPTURE_TERMINAL_GRACE < AHR_CAPTURE_EVENT_TIMEOUT);
+    assert!(AHR_CAPTURE_EVENT_TIMEOUT < RESUME_MATRIX_PHASE_BUDGET);
+    assert_eq!(
+        RESUME_MATRIX_PHASE_BUDGET + RESUME_MATRIX_TIMEOUT_HEADROOM,
+        RESUME_MATRIX_NEXTEST_TIMEOUT
+    );
+}
+
+fn remaining_resume_phase_budget(started_at: Instant, label: &str) -> Result<Duration> {
+    RESUME_MATRIX_PHASE_BUDGET
+        .checked_sub(started_at.elapsed())
+        .filter(|remaining| !remaining.is_zero())
+        .with_context(|| {
+            format!(
+                "{label} exhausted the shared {RESUME_MATRIX_PHASE_BUDGET:?} resume phase budget"
+            )
+        })
+}
+
+async fn record_ahr_session_within_phase_budget(
+    scenario_file: &str,
+    started_at: Instant,
+) -> Result<(Vec<ApiSessionEvent>, tempfile::TempDir)> {
+    for attempt in 1..=AHR_CAPTURE_MAX_ATTEMPTS {
+        let remaining = remaining_resume_phase_budget(started_at, "AHR capture")?;
+        let capture = tokio::time::timeout(remaining, record_ahr_session(scenario_file))
+            .await
+            .with_context(|| {
+            format!(
+                "AHR capture exceeded the shared {RESUME_MATRIX_PHASE_BUDGET:?} resume phase budget"
+            )
+        })??;
+
+        if let Some(deficit) = ahr_capture_deficit(&capture.0) {
+            if attempt == AHR_CAPTURE_MAX_ATTEMPTS {
+                anyhow::bail!(
+                    "AHR capture remained incomplete after {attempt} attempts: {deficit}"
+                );
+            }
+
+            tracing::warn!(
+                attempt,
+                max_attempts = AHR_CAPTURE_MAX_ATTEMPTS,
+                %deficit,
+                "Retrying incomplete AHR capture with a fresh server and workspace"
+            );
+            continue;
+        }
+
+        return Ok(capture);
+    }
+
+    unreachable!("AHR capture loop always returns or reports its final deficit")
+}
+
+fn ahr_capture_deficit(events: &[ApiSessionEvent]) -> Option<String> {
+    let completed = events.iter().any(
+        |event| matches!(event, ApiSessionEvent::Status(status) if status.status == SessionStatus::Completed),
+    );
+    let history = serde_json::to_string(events).expect("serialize reconstructed AHR events");
+    let missing_markers = REQUIRED_HISTORY_MARKERS
+        .iter()
+        .copied()
+        .filter(|marker| !history.contains(marker))
+        .collect::<Vec<_>>();
+
+    if completed && missing_markers.is_empty() {
+        return None;
+    }
+
+    Some(format!(
+        "completed_status={completed}, missing_history_markers={missing_markers:?}, event_count={}",
+        events.len()
+    ))
+}
+
+fn history_contains_required_markers<T: serde::Serialize>(events: &[T]) -> bool {
+    let history = serde_json::to_string(events).expect("serialize captured history events");
+    REQUIRED_HISTORY_MARKERS.iter().all(|marker| history.contains(marker))
+}
+
+fn next_ahr_event_timeout(
+    events: &[serde_json::Value],
+    terminal_seen: bool,
+    event_timeout: Duration,
+) -> Duration {
+    if terminal_seen {
+        AHR_CAPTURE_STREAM_DRAIN_GRACE
+    } else if history_contains_required_markers(events) {
+        // Once every required history marker has arrived, a missing terminal
+        // status is an incomplete capture rather than a reason to consume the
+        // full per-event allowance. Return promptly so the fresh-capture retry
+        // retains enough of the shared phase budget to run.
+        AHR_CAPTURE_TERMINAL_GRACE
+    } else {
+        event_timeout
+    }
+}
+
+#[test]
+fn incomplete_ahr_captures_require_retry() {
+    let queued_only = vec![ApiSessionEvent::status(SessionStatus::Queued, 1)];
+    assert!(ahr_capture_deficit(&queued_only).is_some());
+
+    let completed_without_history = vec![ApiSessionEvent::status(SessionStatus::Completed, 2)];
+    assert!(ahr_capture_deficit(&completed_without_history).is_some());
+
+    let mut complete_history = REQUIRED_HISTORY_MARKERS.join(" ");
+    complete_history.push_str(" captured");
+    let complete = vec![
+        ApiSessionEvent::log(SessionLogLevel::Info, complete_history, None, 3),
+        ApiSessionEvent::status(SessionStatus::Completed, 4),
+    ];
+    assert_eq!(ahr_capture_deficit(&complete), None);
+}
+
+#[test]
+fn complete_history_shortens_only_the_terminal_wait() {
+    let ordinary = vec![serde_json::json!({"message": "still collecting"})];
+    assert_eq!(
+        next_ahr_event_timeout(&ordinary, false, AHR_CAPTURE_EVENT_TIMEOUT),
+        AHR_CAPTURE_EVENT_TIMEOUT
+    );
+
+    let complete_history = vec![serde_json::json!({
+        "message": REQUIRED_HISTORY_MARKERS.join(" ")
+    })];
+    assert_eq!(
+        next_ahr_event_timeout(&complete_history, false, AHR_CAPTURE_EVENT_TIMEOUT),
+        AHR_CAPTURE_TERMINAL_GRACE
+    );
+    assert_eq!(
+        next_ahr_event_timeout(&complete_history, true, AHR_CAPTURE_EVENT_TIMEOUT),
+        AHR_CAPTURE_STREAM_DRAIN_GRACE
+    );
 }
 
 fn bounded_output_excerpt(output: &str) -> &str {
@@ -294,6 +438,26 @@ impl TestServerHandle {
     fn url(&self) -> String {
         format!("http://{}", self.addr)
     }
+
+    /// Abort the server and executor, then wait until both have released the
+    /// app state that owns their SQLite pools. A capture retry must not start a
+    /// replacement server while the prior attempt is still shutting down.
+    async fn shutdown(mut self) -> Result<()> {
+        for handle in &self.abort_handles {
+            handle.abort();
+        }
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while self.abort_handles.iter().any(|handle| !handle.is_finished()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("timed out waiting for AHR capture server tasks to stop")?;
+
+        self.abort_handles.clear();
+        Ok(())
+    }
 }
 
 impl Drop for TestServerHandle {
@@ -354,11 +518,10 @@ async fn collect_events_until_complete(
         .context("Failed to open SSE stream")?;
 
     let mut events: Vec<serde_json::Value> = Vec::new();
-    let grace = Duration::from_millis(500);
     let mut terminal_seen = false;
 
     loop {
-        let current_timeout = if terminal_seen { grace } else { timeout };
+        let current_timeout = next_ahr_event_timeout(&events, terminal_seen, timeout);
         match tokio::time::timeout(current_timeout, stream.next()).await {
             Ok(Some(Ok(api_event))) => {
                 let value = serde_json::to_value(&api_event)?;
@@ -387,7 +550,7 @@ async fn collect_events_until_complete(
             }
             Err(_) => {
                 if !terminal_seen {
-                    tracing::warn!("Timeout waiting for events ({:?})", timeout);
+                    tracing::warn!("Timeout waiting for events ({:?})", current_timeout);
                 }
                 break;
             }
@@ -499,7 +662,7 @@ async fn record_ahr_session(
     tracing::info!("Task created, session_id = {}", session_id);
 
     let _events =
-        collect_events_until_complete(&client, &session_id, Duration::from_secs(60)).await?;
+        collect_events_until_complete(&client, &session_id, AHR_CAPTURE_EVENT_TIMEOUT).await?;
 
     tracing::info!("SSE collection complete ({} events)", _events.len());
 
@@ -520,9 +683,55 @@ async fn record_ahr_session(
         "AHR should contain at least one event"
     );
 
-    drop(server);
+    // An incomplete recording can still have a live mock-agent behind it. Stop
+    // that process before releasing the server so a fresh retry never overlaps
+    // the previous attempt's executor or database pool.
+    if ahr_capture_deficit(&ahr_events).is_some() {
+        client
+            .cancel_session(&session_id)
+            .await
+            .context("cancel incomplete AHR capture before retry")?;
+    }
+    server.shutdown().await?;
 
     Ok((ahr_events, temp_dir))
+}
+
+#[tokio::test]
+async fn test_server_shutdown_waits_for_aborted_background_tasks() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct CompletionFlag(Arc<AtomicBool>);
+
+    impl Drop for CompletionFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    write_resume_test_log(
+        "test-server-shutdown",
+        "verifying capture server shutdown waits for background task release\n",
+    );
+    let completed = Arc::new(AtomicBool::new(false));
+    let completion_flag = CompletionFlag(Arc::clone(&completed));
+    let task = tokio::spawn(async move {
+        let _completion_flag = completion_flag;
+        std::future::pending::<()>().await;
+    });
+    let server = TestServerHandle {
+        addr: "127.0.0.1:1".parse().expect("test socket address"),
+        abort_handles: vec![task.abort_handle()],
+    };
+    drop(task);
+
+    server.shutdown().await.expect("shutdown test server");
+
+    assert!(
+        completed.load(Ordering::SeqCst),
+        "shutdown returned before the aborted background task released its state"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2073,6 +2282,7 @@ async fn run_resume_from_ahr_claude_code_impl(
     archive_dir: Option<PathBuf>,
 ) -> Result<()> {
     init();
+    let resume_phase_started = Instant::now();
     match (&version, &archive_dir) {
         (Some(ver), Some(dir)) => {
             tracing::info!(
@@ -2096,7 +2306,9 @@ async fn run_resume_from_ahr_claude_code_impl(
     // Phase 1: Record session via REST server + mock-agent
     // ------------------------------------------------------------------ //
 
-    let (ahr_events, _capture_dir) = record_ahr_session("claude_code_all_events.yaml").await?;
+    let (ahr_events, _capture_dir) =
+        record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
+            .await?;
 
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
 
@@ -2221,8 +2433,12 @@ async fn run_resume_from_ahr_claude_code_impl(
 
     match child {
         Ok(child) => {
-            let output =
-                wait_for_child_output(child, "Claude Code", RESUME_AGENT_EXIT_TIMEOUT).await?;
+            let exit_timeout = remaining_resume_phase_budget(resume_phase_started, "Claude Code")?;
+            tracing::info!(
+                ?exit_timeout,
+                "Waiting for Claude Code within the remaining shared resume phase budget"
+            );
+            let output = wait_for_child_output(child, "Claude Code", exit_timeout).await?;
             tracing::info!("Claude Code exited with status: {}", output.status);
 
             let stdout_text = String::from_utf8_lossy(&output.stdout);
@@ -2287,6 +2503,7 @@ async fn run_resume_from_ahr_codex_impl(
     archive_dir: Option<PathBuf>,
 ) -> Result<()> {
     init();
+    let resume_phase_started = Instant::now();
     match (&version, &archive_dir) {
         (Some(ver), Some(dir)) => {
             tracing::info!(
@@ -2310,7 +2527,9 @@ async fn run_resume_from_ahr_codex_impl(
     // Phase 1: Record session via REST server + mock-agent
     // ------------------------------------------------------------------ //
 
-    let (ahr_events, _capture_dir) = record_ahr_session("claude_code_all_events.yaml").await?;
+    let (ahr_events, _capture_dir) =
+        record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
+            .await?;
 
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
 
@@ -2465,7 +2684,12 @@ async fn run_resume_from_ahr_codex_impl(
 
     match child {
         Ok(child) => {
-            let output = wait_for_child_output(child, "Codex", RESUME_AGENT_EXIT_TIMEOUT).await?;
+            let exit_timeout = remaining_resume_phase_budget(resume_phase_started, "Codex")?;
+            tracing::info!(
+                ?exit_timeout,
+                "Waiting for Codex within the remaining shared resume phase budget"
+            );
+            let output = wait_for_child_output(child, "Codex", exit_timeout).await?;
             tracing::info!("Codex exited with status: {}", output.status);
 
             let stdout_text = String::from_utf8_lossy(&output.stdout);

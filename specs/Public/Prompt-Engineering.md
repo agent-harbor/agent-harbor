@@ -42,6 +42,24 @@ Document when and how Agent Harbor automatically injects instructions into agent
    - Goal: avoid destructive operations outside the workspace; favor idempotent scripts.
    - Content: "Do not edit files outside the workspace root. Do not alter global system settings."
 
+7. Multi‑Participant Session Context
+   - Trigger: When a session can receive input from more than one participant — an
+     invited human co‑driver (see [Session Sharing](Session-Sharing.md)), the
+     Manager, people in a bound chat/issue thread, or a peer agent. Injected lazily
+     the first time a second participant is about to appear, so solo sessions do not
+     pay for it.
+   - Goal: make a third‑party agent — which has no native multi‑party notion — read
+     the run as a labelled, multi‑party conversation.
+   - Content: a short preamble establishing the attribution convention; system‑authored
+     join/leave announcements; and a per‑message attribution header
+     (`[from: Name (role)]`) or, for untrusted senders, the
+     `<participant_message trust="untrusted">` envelope (a generalization of the
+     [Delegated‑Agent](Delegated-Agent-Layer.md#prompt-isolation-conventions)
+     `<untrusted_input>` wrapper). The full convention — the participant model, trust
+     framing, and agent‑to‑agent messaging — is specified in
+     [Multi‑Participant Sessions](Multi-Participant-Sessions.md). Headers are
+     host‑generated and sender‑immutable; envelope‑lookalike text in a body is escaped.
+
 ### Injection Mechanics
 
 - The runner composes a prompt preamble from active features and project config and prepends it to the user’s instruction.

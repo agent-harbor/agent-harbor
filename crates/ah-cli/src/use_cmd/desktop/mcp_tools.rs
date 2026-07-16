@@ -330,35 +330,10 @@ pub fn desktop_mcp_tools() -> Vec<McpToolDef> {
                 "required": ["duration"]
             }),
         },
-        McpToolDef {
-            name: "desktop_remote_view_start".into(),
-            description: "Start a remote-view session (RustDesk host).".into(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "server": { "type": "string", "description": "Relay server endpoint" },
-                    "host_id": { "type": "string", "description": "Host ID for the session" },
-                    "access_token": { "type": "string", "description": "Access token for viewers" },
-                    "web_client_url": { "type": "string", "description": "Web client URL" }
-                }
-            }),
-        },
-        McpToolDef {
-            name: "desktop_remote_view_stop".into(),
-            description: "Stop the running remote-view session.".into(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {}
-            }),
-        },
-        McpToolDef {
-            name: "desktop_remote_view_status".into(),
-            description: "Query remote-view session status.".into(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {}
-            }),
-        },
+        // Remote-view session MCP tools were removed with the globally reachable
+        // ad-hoc remote-view session (Interactive-Login-Requests M6). Login
+        // surfaces are now created, scoped, authorized, and torn down through a
+        // durable `LoginRequest`, not a global session an MCP tool could start.
         // -- Screen reader tools (M2.g1/g2/g3) --
         McpToolDef {
             name: "desktop_sr_start".into(),
@@ -698,9 +673,6 @@ mod tests {
             "desktop_list_apps",
             "desktop_wait",
             "desktop_record",
-            "desktop_remote_view_start",
-            "desktop_remote_view_stop",
-            "desktop_remote_view_status",
             "desktop_sr_start",
             "desktop_sr_stop",
             "desktop_sr_get_speech",
