@@ -10,36 +10,54 @@
 //! `specs/Public/Auto-Daemonization.md` §_What to measure before
 //! deciding_.
 
+// Only the `FootprintArgs::run` entry point compiles on non-unix (it just
+// returns an "unsupported" error). Everything else — including the helper
+// imports, sampling constants, `phase_timeout`, and the counter helpers — is
+// consumed strictly inside `#[cfg(unix)]` bodies. Gate them so Windows clippy
+// does not flag them as dead code.
+#[cfg(unix)]
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::{Result, anyhow};
 use clap::Args;
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use tokio::time::Instant;
 
+#[cfg(unix)]
 use ah_daemon::pidfile::{is_pid_alive, read_pid_file_opt};
 
 /// Default number of sessions for the post-load phase.
 const DEFAULT_LOAD_SESSIONS: u32 = 10;
 /// CPU sample window. sysinfo needs >= MINIMUM_CPU_UPDATE_INTERVAL between
 /// refreshes; 2 s is the spec-mandated window and well above the floor.
+#[cfg(unix)]
 const CPU_SAMPLE_WINDOW: Duration = Duration::from_secs(2);
 /// Polling interval while waiting for the daemon to come up / drain.
+#[cfg(unix)]
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Default bound on every per-phase wait to keep tests tractable.
+#[cfg(unix)]
 const PHASE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Env override (in seconds) for [`PHASE_TIMEOUT`]. Integration tests set
 /// this so the daemon cold-start readiness wait stays tolerant of full
 /// `just test-rust` parallelism, where sqlx migrations + socket binds can
 /// exceed the 20 s production default. Unset in normal `ah daemon
 /// footprint` use, so production behavior is unchanged.
+#[cfg(unix)]
 const PHASE_TIMEOUT_ENV: &str = "AH_FOOTPRINT_PHASE_TIMEOUT_SECS";
 
 /// Per-phase readiness bound, honoring [`PHASE_TIMEOUT_ENV`] when set.
+#[cfg(unix)]
 fn phase_timeout() -> Duration {
     std::env::var(PHASE_TIMEOUT_ENV)
         .ok()
@@ -554,12 +572,8 @@ fn count_threads(pid: u32) -> Result<u64> {
     let _ = pid;
     Ok(1)
 }
-
-#[cfg(not(unix))]
-fn count_threads(pid: u32) -> Result<u64> {
-    let _ = pid;
-    Ok(1)
-}
+// The non-unix fallback is intentionally omitted: `count_threads` is only
+// reached from `measure_phase`, which is `#[cfg(unix)]`.
 
 // Counting open FDs cross-platform is intentionally minimal: /proc/{pid}/fd
 // is the canonical Linux source; macOS would need libproc; Windows uses
@@ -573,7 +587,9 @@ fn count_fds(pid: u32) -> u64 {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+// Only `measure_phase` (unix-only) calls this, so no Windows fallback is
+// needed — restrict the non-linux path to unix hosts.
+#[cfg(all(unix, not(target_os = "linux")))]
 fn count_fds(pid: u32) -> u64 {
     let _ = pid;
     0

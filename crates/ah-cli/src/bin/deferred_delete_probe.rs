@@ -1,6 +1,14 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// Windows-only test-helper binary (see the `[[bin]]` block in
+// `crates/ah-cli/Cargo.toml`). Its stdout writes are the wire signal the
+// integration test asserts on. Runs inside a sandboxed child with no
+// tracing subscriber — same category as the DLL-injection shim binaries.
+// Opt out of the workspace-level ban on `println!` at the file level
+// rather than lifting it for all of ah-cli.
+#![allow(clippy::disallowed_methods)]
+
 //! `deferred_delete_probe` — a Win32 helper that exercises strict
 //! NT delete-on-close semantics across a `DuplicateHandle`d HANDLE.
 //!

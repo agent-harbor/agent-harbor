@@ -12,21 +12,38 @@ use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::io::Write as _;
 use std::net::IpAddr;
+#[cfg(unix)]
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::time::Duration;
 
 use anyhow::Context;
 use anyhow::Result;
 use clap::Args;
+#[cfg(unix)]
 use tracing::warn;
 
+// `default_webui_pid_shim_path` is consumed by the unix-only
+// `resolve_webui_shim_path` below; `is_pid_alive`, `DEFAULT_REST_PORT`,
+// `MAX_REST_PORT_ATTEMPTS`, `bind_rest_listener`, `handle_acp_connection`,
+// `resolve_active_threshold`, `resolve_webui_shim_path`, and
+// `load_daemon_rendezvous_url` are all reached only from the unix-gated
+// `run_unified_server` in `runtime.rs`. Gate them so the Windows build (which
+// bails from `run_unified_server` before touching any of this) does not flag
+// them as dead code.
+#[cfg(unix)]
 use super::default_webui_pid_shim_path;
+#[cfg(unix)]
 use super::is_pid_alive;
 
 /// Default REST port. Mirrors the convention webui used historically.
+#[cfg(unix)]
 const DEFAULT_REST_PORT: u16 = 3001;
 /// Maximum number of sequential ports to try before giving up.
+#[cfg(unix)]
 const MAX_REST_PORT_ATTEMPTS: u16 = 100;
 #[cfg(unix)]
 const DAEMON_SERVE_DEPRECATION_BANNER: &str = "`ah daemon serve` is deprecated; use `ah server start` instead. Auto-redispatching for backward compatibility - this alias will be removed in the next release.";
@@ -335,6 +352,7 @@ fn runtime_root_from_env(legacy_fallback: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+#[cfg(unix)]
 pub(super) fn load_daemon_rendezvous_url() -> Option<String> {
     let paths = config_core::paths::discover_paths(None);
     match config_core::load_all(&paths, None) {
@@ -350,6 +368,7 @@ pub(super) fn load_daemon_rendezvous_url() -> Option<String> {
     }
 }
 
+#[cfg(unix)]
 pub(super) async fn handle_acp_connection(
     stream: ah_ipc::BoxedIpcStream,
     upstream: Option<crate::acp::DaemonUpstream>,
@@ -374,6 +393,7 @@ pub(super) fn resolve_rest_host(default_from_clap: IpAddr) -> Result<IpAddr> {
     Ok(default_from_clap)
 }
 
+#[cfg(unix)]
 pub(super) fn resolve_active_threshold() -> Duration {
     if let Ok(s) = std::env::var("AH_TRAY_ACTIVE_THRESHOLD_MS") {
         if let Ok(ms) = s.parse::<u64>() {
@@ -404,6 +424,7 @@ pub(super) fn resolve_rest_port_pref(default_from_clap: Option<u16>) -> Option<u
     default_from_clap
 }
 
+#[cfg(unix)]
 pub(super) fn bind_rest_listener(
     host: IpAddr,
     port_pref: Option<u16>,
@@ -424,6 +445,7 @@ pub(super) fn bind_rest_listener(
     }))
 }
 
+#[cfg(unix)]
 pub(super) fn resolve_webui_shim_path(override_path: Option<&Path>) -> PathBuf {
     if let Some(p) = override_path {
         return p.to_path_buf();

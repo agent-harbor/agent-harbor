@@ -2857,6 +2857,9 @@ mod tests {
     use super::*;
     use ah_core::RepositoriesEnumerator;
     use ah_local_db::connection::Database;
+    // Only consumed by the `#[cfg(unix)]` `FakeTmuxSessionMultiplexer`
+    // `Multiplexer` impl below; gate to match.
+    #[cfg(unix)]
     use ah_mux_core::{CommandOptions, PaneId, WindowId};
     // Mutex/OnceLock back the tmux test env lock, which only the Unix-gated
     // tmux tests use (those tests drive a real `tmux` subprocess).

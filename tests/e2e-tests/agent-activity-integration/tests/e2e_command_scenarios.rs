@@ -1,6 +1,12 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// Every test in this file is gated to `#[cfg(any(target_os = "linux", target_os
+// = "macos"))]` because it drives the LD_PRELOAD / DYLD_INSERT_LIBRARIES shim,
+// which has no Windows equivalent. Mirror that at the module level so imports
+// and helper fns do not show up as dead code on Windows.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
 //! E2E command execution scenario tests with real command tracing.
 //!
 //! These tests use the `E2ETestHarness` to run REAL commands under the shim

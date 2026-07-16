@@ -8,6 +8,10 @@
 //! rolling back on failure.
 
 use std::collections::BTreeMap;
+// The only `fs::metadata` caller in this file is inside a `#[cfg(unix)]`
+// executable-bit preflight; gate the import to match so Windows clippy doesn't
+// flag it.
+#[cfg(unix)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};

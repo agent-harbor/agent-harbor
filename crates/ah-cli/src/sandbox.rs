@@ -5397,7 +5397,7 @@ fn normalize_agentfs_control_endpoint(workspace_path: &Path, endpoint: &Path) ->
                 return candidate;
             }
         }
-        return endpoint.to_path_buf();
+        endpoint.to_path_buf()
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]

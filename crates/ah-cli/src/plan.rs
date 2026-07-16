@@ -205,7 +205,15 @@ pub struct PlanArgs {
 }
 
 /// The `ah plan` lifecycle subcommands.
+///
+/// `PlanNewArgs` is intentionally kept unboxed even though it is significantly
+/// larger than the sibling variants. Clap's `Subcommand` derive requires the
+/// variant to own its args by value (a boxed `New(Box<PlanNewArgs>)` breaks
+/// `#[command(flatten)]` and `Args::augment_args` in the generated code). This
+/// enum is constructed at most once per process during argv parsing, so the
+/// size delta has no runtime impact.
 #[derive(Subcommand, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum PlanCommand {
     /// Generate a milestone plan from specs and features.
     New(PlanNewArgs),

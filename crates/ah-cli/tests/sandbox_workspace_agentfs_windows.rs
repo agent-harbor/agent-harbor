@@ -2,6 +2,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 #![cfg(target_os = "windows")]
+// This test file uses `eprintln!` for two purposes:
+//   1. `[skip]` messages when a Windows-side prerequisite (WinFsp mount,
+//      Detours harness) is not present — the test returns early so the
+//      developer sees why it was a no-op.
+//   2. `=== fork-probe ===` diagnostic dumps on failure so the CI log
+//      contains the child process's captured output next to the assertion.
+// The workspace-level ban on `println!` / `eprintln!` targets production
+// service code; these are integration-test skip/diagnostic writes, same
+// category as `#[test]`-only writes elsewhere in the tree. Suppress the
+// lint at file scope with rationale rather than case-by-case.
+#![allow(clippy::disallowed_methods)]
 
 //! Windows file-isolation integration tests for `ah agent sandbox` with
 //! the AgentFS provider.
@@ -223,7 +234,7 @@ fn resolve_test_bash() -> String {
         if out.status.success() {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
                 let cand = PathBuf::from(line.trim());
-                if cand.to_string_lossy().eq_ignore_ascii_case(&*wsl_bash.to_string_lossy()) {
+                if cand.to_string_lossy().eq_ignore_ascii_case(&wsl_bash.to_string_lossy()) {
                     continue;
                 }
                 if cand.exists() {

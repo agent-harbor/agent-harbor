@@ -548,6 +548,12 @@ fn sanitize_stash_component(component: &str) -> String {
 }
 
 #[cfg(test)]
+// The Windows symlink test skips (with an `eprintln!` explaining that
+// Developer Mode / SeCreateSymbolicLinkPrivilege is required) when the
+// process can't create a symlink. That skip write is test-scoped
+// diagnostic output; the workspace `disallowed_methods` ban targets
+// production service code, not per-test skip explanations.
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 

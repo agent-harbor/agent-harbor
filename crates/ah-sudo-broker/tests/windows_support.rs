@@ -109,6 +109,10 @@ fn e2e_windows_sudo_intercepted_and_approved() {
             srv.send_response(&ah_sudo_broker::BrokerResponse {
                 status: 0,
                 error: None,
+                // Sudo responses don't carry an egress-grant signal; `granted`
+                // stays `None` (see `BrokerResponse` docs). Field added when
+                // the domain-egress broker joined this transport shape.
+                granted: None,
             })
             .expect("send response");
         }
