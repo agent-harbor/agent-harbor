@@ -72,6 +72,10 @@ DEFAULT_ARCHIVES_DIR = REPO_ROOT / "agent-requests"
 TOOLS: Sequence[tuple[str, str, str]] = (
     ("DIY_CLAUDE_CODE_VERSIONS", "claude-code", "claude-code"),
     ("DIY_CODEX_VERSIONS", "codex", "codex"),
+    # opencode is a Nix-only agent: it has no Windows DIY sync, so the env-file
+    # key is absent (parse_env_versions returns []) and the version list comes
+    # solely from the `opencode` attr in nix/agent-versions.nix.
+    ("DIY_OPENCODE_VERSIONS", "opencode", "opencode"),
 )
 
 # Match a Nix list literal like `foo = [ "1.2.3" "4.5.6" ];`. The value
