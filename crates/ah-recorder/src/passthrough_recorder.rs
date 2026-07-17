@@ -411,10 +411,31 @@ pub fn default_mitm_proxy_env(listen_addr: SocketAddr) -> HashMap<String, String
 ///
 /// Stores already-length-prefixed `TaskManagerMessage` byte frames so they
 /// can be replayed verbatim to late-joining followers without re-encoding.
+///
+/// # Recording-byte offset accounting (Session-Sharing M14)
+///
+/// Alongside the wire-framed bytes, the backlog tracks each frame's *raw PTY
+/// output byte count* (`data.len()` for `PtyData`, `0` for control frames like
+/// resize/exit). Summing raw counts reproduces the recording's `global_byte_off`
+/// coordinate — the same coordinate a moment's `anchor_byte` lives in — because
+/// every `PtyData` frame carries exactly the bytes appended to the recording as
+/// a `RecData`. From this the backlog derives:
+///
+/// - [`Self::total_raw_bytes`]: cumulative raw PTY bytes ever pushed (monotonic).
+/// - [`Self::earliest_raw_offset`]: absolute recording-byte offset of the
+///   earliest surviving byte, advanced by each evicted frame's raw count. This
+///   is the value advertised to a freshly-attached follower as its
+///   `earliest_buffered_byte` seek floor.
 #[derive(Default)]
 pub struct SessionBacklog {
-    frames: VecDeque<(Vec<u8>, usize)>,
+    /// `(wire-framed bytes, framed len, raw PTY byte count)` per frame.
+    frames: VecDeque<(Vec<u8>, usize, usize)>,
     total_bytes: usize,
+    /// Cumulative raw PTY output bytes evicted from the front of the ring; this
+    /// equals the recording-byte offset of the earliest surviving byte.
+    earliest_raw_offset: u64,
+    /// Cumulative raw PTY output bytes ever appended (== recording `global_byte_off`).
+    total_raw_bytes: u64,
     max_frames: usize,
     max_bytes: usize,
 }
@@ -425,30 +446,53 @@ impl SessionBacklog {
         Self {
             frames: VecDeque::new(),
             total_bytes: 0,
+            earliest_raw_offset: 0,
+            total_raw_bytes: 0,
             max_frames,
             max_bytes,
         }
     }
 
-    /// Append a fully-framed (length-prefixed) byte sequence to the
-    /// backlog, evicting oldest entries to satisfy the retention limits.
-    pub fn push(&mut self, frame: Vec<u8>) {
+    /// Append a fully-framed (length-prefixed) byte sequence to the backlog,
+    /// evicting oldest entries to satisfy the retention limits.
+    ///
+    /// `raw_bytes` is the number of raw PTY output bytes this frame represents in
+    /// the recording's `Data` coordinate — `data.len()` for a `PtyData` frame,
+    /// `0` for control frames (resize/exit). Passing the wrong value would skew
+    /// the advertised [`Self::earliest_raw_offset`] floor.
+    pub fn push(&mut self, frame: Vec<u8>, raw_bytes: usize) {
         let len = frame.len();
-        self.frames.push_back((frame, len));
+        self.frames.push_back((frame, len, raw_bytes));
         self.total_bytes = self.total_bytes.saturating_add(len);
+        self.total_raw_bytes = self.total_raw_bytes.saturating_add(raw_bytes as u64);
         self.evict();
     }
 
     /// Return a clone of all currently retained frames, in arrival order.
     /// Used by `serve_follower` to replay the backlog to a new follower.
     pub fn snapshot(&self) -> Vec<Vec<u8>> {
-        self.frames.iter().map(|(f, _)| f.clone()).collect()
+        self.frames.iter().map(|(f, _, _)| f.clone()).collect()
+    }
+
+    /// The recording-byte offset of the earliest PTY output byte still present
+    /// in the backlog (Session-Sharing M14). Advertised to a freshly-attached
+    /// follower as its pre-backlog seek floor. `0` until eviction begins.
+    pub fn earliest_raw_offset(&self) -> u64 {
+        self.earliest_raw_offset
+    }
+
+    /// Cumulative raw PTY output bytes ever appended — equals the recording's
+    /// `global_byte_off` and the live tail's `anchor_byte` coordinate.
+    pub fn total_raw_bytes(&self) -> u64 {
+        self.total_raw_bytes
     }
 
     fn evict(&mut self) {
         while self.frames.len() > self.max_frames || self.total_bytes > self.max_bytes {
-            if let Some((_, len)) = self.frames.pop_front() {
+            if let Some((_, len, raw_bytes)) = self.frames.pop_front() {
                 self.total_bytes = self.total_bytes.saturating_sub(len);
+                self.earliest_raw_offset =
+                    self.earliest_raw_offset.saturating_add(raw_bytes as u64);
             } else {
                 break;
             }
@@ -565,6 +609,10 @@ impl SessionSocket {
 
     /// Broadcast PTY data to all connected followers
     fn broadcast_data(&self, data: Vec<u8>) {
+        // Raw PTY byte count for the backlog's recording-byte-offset accounting
+        // (Session-Sharing M14): this is exactly what the recording appends as a
+        // `RecData`, so it advances `global_byte_off` / `anchor_byte` in lockstep.
+        let raw_bytes = data.len();
         let msg = TaskManagerMessage::PtyData(data);
         let framed = msg.to_length_prefixed_bytes();
         // Hold the backlog lock across both the push and the tx.send. A
@@ -575,7 +623,7 @@ impl SessionSocket {
         // where a frame broadcast between a follower's snapshot and
         // subscribe is silently lost.
         if let Ok(mut bg) = self.backlog.lock() {
-            bg.push(framed.clone());
+            bg.push(framed.clone(), raw_bytes);
             match self.tx.send(framed) {
                 Ok(n) => {
                     trace!("Broadcast sent to {} receivers", n);
@@ -593,7 +641,8 @@ impl SessionSocket {
         let msg = TaskManagerMessage::PtyResize((cols, rows));
         let framed = msg.to_length_prefixed_bytes();
         if let Ok(mut bg) = self.backlog.lock() {
-            bg.push(framed.clone());
+            // Control frame — carries no raw PTY output bytes.
+            bg.push(framed.clone(), 0);
             let _ = self.tx.send(framed);
         }
     }
@@ -608,7 +657,8 @@ impl SessionSocket {
         let msg = TaskManagerMessage::PtyExit(code);
         let framed = msg.to_length_prefixed_bytes();
         if let Ok(mut bg) = self.backlog.lock() {
-            bg.push(framed.clone());
+            // Control frame — carries no raw PTY output bytes.
+            bg.push(framed.clone(), 0);
             let _ = self.tx.send(framed);
         }
     }
@@ -794,18 +844,38 @@ async fn serve_follower_inner<S>(
     // already-length-prefixed `TaskManagerMessage` bytes, which is exactly
     // the [`ServerToFollower`] wire encoding, so we can write them as-is
     // without re-encoding.
-    let (frames, mut rx) = match backlog.lock() {
+    let (backlog_floor, frames, mut rx) = match backlog.lock() {
         Ok(bg) => {
             let rx = tx.subscribe();
+            let floor = bg.earliest_raw_offset();
             let frames = bg.snapshot();
-            (frames, rx)
+            (floor, frames, rx)
         }
         Err(_) => {
             warn!("Session backlog mutex poisoned; dropping follower");
             return;
         }
     };
-    debug!("Sending {} backlog frames to new follower", frames.len());
+
+    // Session-Sharing M14: advertise the recording-byte offset of the earliest
+    // byte in the backlog snapshot BEFORE the backlog frames. The follower sets
+    // this as its `earliest_buffered_byte` pre-backlog seek floor. Sending it
+    // first keeps the invariant "floor describes the bytes that follow". Older
+    // followers surface it as `ServerToFollower::Other` and ignore it.
+    let floor_frame = ServerToFollower::BacklogFloor {
+        recording_byte_offset: backlog_floor,
+    }
+    .to_length_prefixed_bytes();
+    if writer.write_all(&floor_frame).await.is_err() {
+        warn!("Failed to send backlog floor to follower, disconnecting");
+        return;
+    }
+
+    debug!(
+        backlog_floor,
+        "Sending {} backlog frames to new follower",
+        frames.len()
+    );
     for frame in frames {
         if writer.write_all(&frame).await.is_err() {
             warn!("Failed to send backlog frame to follower, disconnecting");
@@ -871,7 +941,8 @@ async fn serve_follower_inner<S>(
                 // backlog lock across both push and `tx.send`.
                 let frame = ServerToFollower::Resize { cols, rows }.to_length_prefixed_bytes();
                 if let Ok(mut bg) = backlog.lock() {
-                    bg.push(frame.clone());
+                    // Control frame — carries no raw PTY output bytes.
+                    bg.push(frame.clone(), 0);
                     let _ = tx.send(frame);
                 }
                 let _ = resize_tx.send((cols, rows));
@@ -2052,13 +2123,16 @@ mod tests {
     async fn test_session_backlog() {
         let mut backlog = SessionBacklog::new(10, 1024);
 
-        // Add some frames
+        // Add some frames (raw byte count == framed len here for simplicity).
         for i in 0..5 {
-            backlog.push(vec![i; 10]);
+            backlog.push(vec![i; 10], 10);
         }
 
         assert_eq!(backlog.frames.len(), 5);
         assert_eq!(backlog.total_bytes, 50);
+        assert_eq!(backlog.total_raw_bytes(), 50);
+        // Nothing evicted yet ⇒ the floor is still 0 (fully buffered).
+        assert_eq!(backlog.earliest_raw_offset(), 0);
 
         // Snapshot should return all frames
         let snapshot = backlog.snapshot();
@@ -2072,11 +2146,42 @@ mod tests {
 
         // Add more frames than max_frames
         for i in 0..10 {
-            backlog.push(vec![i; 5]);
+            backlog.push(vec![i; 5], 5);
         }
 
         // Should be capped at max_frames
         assert!(backlog.frames.len() <= 3);
+    }
+
+    /// Session-Sharing M14: the backlog advertises the recording-byte offset of
+    /// the earliest surviving byte, advancing it as frames are evicted. Control
+    /// frames (raw = 0) do not move the floor; the floor equals the sum of raw
+    /// bytes evicted and matches `total_raw_bytes - surviving_raw`.
+    #[tokio::test]
+    async fn test_session_backlog_earliest_raw_offset_tracks_eviction() {
+        // A tight byte budget forces eviction of the earliest data frames.
+        let mut backlog = SessionBacklog::new(1024, 40);
+
+        // Two PtyData frames of raw 10 and 15, then a control frame (raw 0),
+        // then a large PtyData frame that forces the earlier ones out.
+        backlog.push(vec![0u8; 10], 10); // absolute [0, 10)
+        backlog.push(vec![1u8; 15], 15); // absolute [10, 25)
+        backlog.push(vec![2u8; 6], 0); // control frame, no raw bytes
+        assert_eq!(backlog.earliest_raw_offset(), 0, "no eviction yet");
+        assert_eq!(backlog.total_raw_bytes(), 25);
+
+        // Push a big frame so the ring exceeds 40 framed bytes and evicts the
+        // two earliest data frames (raw 10 + 15 = 25) and the control frame.
+        backlog.push(vec![3u8; 30], 30); // absolute [25, 55)
+
+        // The earliest surviving byte is now at recording-byte offset 25 — the
+        // sum of the evicted data frames' raw counts (the control frame added 0).
+        assert_eq!(
+            backlog.earliest_raw_offset(),
+            25,
+            "floor = sum of evicted raw PTY bytes"
+        );
+        assert_eq!(backlog.total_raw_bytes(), 55);
     }
 
     #[test]
