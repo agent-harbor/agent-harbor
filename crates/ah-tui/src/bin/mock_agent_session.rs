@@ -161,6 +161,7 @@ async fn main() -> anyhow::Result<()> {
         terminal_link_spans: Vec::new(),
         workspace_root: None,
         session_share_api: None,
+        session_id: None,
         agent_display_name: None,
     };
 

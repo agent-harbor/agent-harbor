@@ -512,6 +512,25 @@ Minting posts to `POST /api/v1/sessions/{id}/shares`; `list` reads
 `GET /api/v1/sessions/{id}/shares`; `revoke` calls
 `DELETE /api/v1/sessions/{id}/shares/{link}`.
 
+#### ah session view
+
+```text
+ah session view <SESSION_ID> [--remote-server <URL>] [--follow]
+```
+
+`ah session view` opens the **Agent Activity TUI viewer** against a remote REST
+session. It resolves an `ah_rest_client::RestClient` from `--remote-server` (or
+the configured remote) exactly like the other `ah session` verbs, fetches the
+session's recorded event history from `GET /api/v1/sessions/{id}/events/history`,
+and pre-populates the timeline from it. The REST client is threaded into the
+viewer as the live **Share popup** seam, so the in-TUI Share control
+(<kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd>) mints, lists, and revokes share
+links live against the server for this session — the TUI counterpart of
+`ah session share` (see [Session Sharing](Session-Sharing.md#sharing-from-the-cli-and-tui)).
+
+`--follow` is reserved for live-streaming new events into the timeline as they
+arrive; it is not yet implemented and currently shows recorded history only.
+
 #### ah session pause/resume/stop/cancel
 
 ```text

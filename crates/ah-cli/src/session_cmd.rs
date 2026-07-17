@@ -66,6 +66,9 @@ pub enum SessionCommands {
     Diff(SessionDiffArgs),
     /// Get the session timeline.
     Timeline(SessionIdArgs),
+    /// Open the Agent Activity TUI viewer for a remote REST session, with the
+    /// Share popup (Ctrl+Alt+S) wired live to the server.
+    View(SessionViewArgs),
     /// List session filesystem snapshots.
     Snapshots(SessionSnapshotsArgs),
     /// Create a manual session filesystem snapshot.
@@ -188,6 +191,19 @@ pub struct SessionIdArgs {
     #[command(flatten)]
     pub rest: RestTargetArgs,
     pub session_id: String,
+}
+
+/// Args for `ah session view <SESSION_ID> [--remote-server <URL>] [--follow]`.
+#[derive(Args, Clone)]
+pub struct SessionViewArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The remote session to open in the viewer.
+    pub session_id: String,
+    /// Live-stream new events into the timeline as they arrive (deferred —
+    /// currently a documented no-op; history-only for now).
+    #[arg(short = 'f', long)]
+    pub follow: bool,
 }
 
 /// `ah session share` — mint (default form), list, or revoke share links.
@@ -684,6 +700,7 @@ pub async fn handle_session_command(
                 write_stdout(format_session_timeline(&response))
             }
         }
+        SessionCommands::View(args) => handle_session_view(config, args).await,
         SessionCommands::Snapshots(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let response = target
@@ -996,6 +1013,72 @@ async fn handle_session_share(config: &Config, json: bool, args: SessionShareArg
         }
         None => session_share_mint(config, json, args.mint).await,
     }
+}
+
+/// `ah session view <SESSION_ID> [--remote-server <URL>] [--follow]` — open the
+/// Agent Activity TUI viewer against a remote REST session (Session-Sharing M12
+/// launch path). This is the production path that makes the TUI Share popup
+/// user-reachable: it threads the REST client in as the Share popup seam
+/// (`session_share_api`) and sets `session_id`, so Ctrl+Alt+S mints / lists /
+/// revokes LIVE against the server. The timeline is pre-populated from the
+/// session's recorded event history.
+async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<()> {
+    use std::sync::Arc;
+
+    let target = args.rest.client_or_observe_local_daemon(config).await?;
+    // A cloned owned client both fetches the history and backs the live Share
+    // popup seam (`RestClient` implements `SessionShareApi`).
+    let client = target.rest_client().clone();
+
+    if args.follow {
+        // Live SSE streaming into `live_activity_rx` is not wired yet; the viewer
+        // shows recorded history only. Deferred as a follow-up (see M12).
+        tracing::warn!(
+            "ah session view --follow is not yet implemented; showing recorded history only"
+        );
+    }
+
+    let history = fetch_session_activity_history(&client, &args.session_id).await?;
+
+    let deps = ah_tui::agent_session_loop::build_remote_session_view_deps(
+        Arc::new(client),
+        args.session_id.clone(),
+        &history,
+    );
+    ah_tui::agent_session_loop::run_session_viewer(deps).await
+}
+
+/// Fetch a remote session's recorded event history and lower it into the core
+/// [`ah_core::SessionEvent`] stream the Agent Activity timeline consumes.
+///
+/// The `/events/history` endpoint returns contract events newest-first; we
+/// reverse to chronological order and convert each through the single canonical
+/// contract→core boundary (`session_event_from_contract`). Events that fail to
+/// deserialize are skipped rather than aborting the whole view.
+pub async fn fetch_session_activity_history(
+    client: &ah_rest_client::RestClient,
+    session_id: &str,
+) -> Result<Vec<ah_core::SessionEvent>> {
+    let response = client
+        .get_session_events_history(session_id, Some(200))
+        .await
+        .with_context(|| format!("fetching recorded history for session {session_id}"))?;
+    let events = response.get("events").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let mut core_events = Vec::with_capacity(events.len());
+    // The server returns newest-first; the timeline wants oldest-first.
+    for value in events.into_iter().rev() {
+        match serde_json::from_value::<ah_rest_api_contract::SessionEvent>(value) {
+            Ok(contract) => {
+                core_events.push(ah_core::rest_task_manager::session_event_from_contract(
+                    contract,
+                ));
+            }
+            Err(err) => {
+                tracing::debug!(%err, "skipping unmappable session event in recorded history");
+            }
+        }
+    }
+    Ok(core_events)
 }
 
 /// `ah session share <ID> [--mode ...] [--scope ...] [--ttl ...] [--copy] [--yes]`

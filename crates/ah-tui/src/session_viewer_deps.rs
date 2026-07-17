@@ -61,6 +61,12 @@ pub struct AgentSessionDependencies {
     /// sessions with no REST server (graceful degradation — the popup still
     /// opens, only the network round-trip is absent).
     pub session_share_api: Option<Arc<dyn crate::view_model::share_modal::SessionShareApi>>,
+    /// REST session id this viewer is bound to (Session-Sharing M12). When
+    /// present, the agent-session view model's `session_id` is populated so the
+    /// Share popup (Ctrl+Alt+S) mints / lists / revokes against this session.
+    /// `None` for local / mock / ACP sessions where no server-side session id
+    /// exists — the popup then no-ops on open (graceful degradation).
+    pub session_id: Option<String>,
     /// Display name of the third-party agent this session is recording (e.g.
     /// "Codex", "Claude Code"), used to name the destination TUI in the Activity
     /// view's footer switch affordance. `None` when the agent identity is
@@ -86,6 +92,7 @@ impl Clone for AgentSessionDependencies {
             terminal_link_spans: self.terminal_link_spans.clone(),
             workspace_root: self.workspace_root.clone(),
             session_share_api: self.session_share_api.clone(),
+            session_id: self.session_id.clone(),
             agent_display_name: self.agent_display_name.clone(),
         }
     }
@@ -115,6 +122,7 @@ impl AgentSessionDependencies {
             terminal_link_spans: Vec::new(),
             workspace_root: None,
             session_share_api: None,
+            session_id: None,
             agent_display_name: None,
         }
     }
@@ -145,6 +153,7 @@ impl AgentSessionDependencies {
             terminal_link_spans: Vec::new(),
             workspace_root: None,
             session_share_api: None,
+            session_id: None,
             agent_display_name: None,
         }
     }
