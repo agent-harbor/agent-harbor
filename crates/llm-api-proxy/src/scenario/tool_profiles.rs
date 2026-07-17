@@ -179,6 +179,13 @@ impl ToolProfiles {
                 return Some(call);
             }
         }
+        if agent == AgentSoftware::AntiGravity {
+            if let Some(call) =
+                self.map_antigravity_tool_call(scenario_event_type, scenario_args, scenario_call_id)
+            {
+                return Some(call);
+            }
+        }
 
         let mapping = self.get_tool_mapping(agent, scenario_event_type)?;
 
@@ -1969,6 +1976,7 @@ if not path.exists():
         self.initialize_amp_tools();
         self.initialize_qwen_tools();
         self.initialize_opencode_tools();
+        self.initialize_antigravity_tools();
     }
 
     /// Initialize Grok Build CLI tool mappings.
@@ -2819,6 +2827,228 @@ if not path.exists():
         );
 
         self.tool_mappings.insert(AgentSoftware::Opencode, opencode_mappings);
+    }
+
+    fn map_antigravity_tool_call(
+        &self,
+        scenario_event_type: &str,
+        scenario_args: &HashMap<String, serde_yaml::Value>,
+        scenario_call_id: Option<&str>,
+    ) -> Option<super::ToolCall> {
+        let id = Self::tool_call_id(scenario_call_id);
+
+        match scenario_event_type {
+            "writeFile" | "write_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let content = Self::first_string_arg(scenario_args, &["content", "text"])?;
+                Some(super::ToolCall {
+                    id,
+                    name: "write_to_file".to_string(),
+                    args: HashMap::from([
+                        (
+                            "path".to_string(),
+                            serde_yaml::Value::String(path.to_string()),
+                        ),
+                        (
+                            "content".to_string(),
+                            serde_yaml::Value::String(content.to_string()),
+                        ),
+                    ]),
+                })
+            }
+            "readFile" | "read_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                Some(super::ToolCall {
+                    id,
+                    name: "read_file".to_string(),
+                    args: HashMap::from([(
+                        "path".to_string(),
+                        serde_yaml::Value::String(path.to_string()),
+                    )]),
+                })
+            }
+            "editFile" | "edit_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let old_string = Self::first_string_arg(scenario_args, &["old_string", "old_str"])?;
+                let new_string = Self::first_string_arg(scenario_args, &["new_string", "new_str"])?;
+                Some(super::ToolCall {
+                    id,
+                    name: "edit_file".to_string(),
+                    args: HashMap::from([
+                        (
+                            "path".to_string(),
+                            serde_yaml::Value::String(path.to_string()),
+                        ),
+                        (
+                            "old_string".to_string(),
+                            serde_yaml::Value::String(old_string.to_string()),
+                        ),
+                        (
+                            "new_string".to_string(),
+                            serde_yaml::Value::String(new_string.to_string()),
+                        ),
+                    ]),
+                })
+            }
+            "runCmd" | "run_command" => {
+                let command = Self::first_string_arg(scenario_args, &["command", "cmd"])?;
+                Some(super::ToolCall {
+                    id,
+                    name: "run_command".to_string(),
+                    args: HashMap::from([(
+                        "command".to_string(),
+                        serde_yaml::Value::String(command.to_string()),
+                    )]),
+                })
+            }
+            "webSearch" | "web_search" => {
+                let query = Self::first_string_arg(scenario_args, &["query"])?;
+                Some(super::ToolCall {
+                    id,
+                    name: "web_search".to_string(),
+                    args: HashMap::from([(
+                        "query".to_string(),
+                        serde_yaml::Value::String(query.to_string()),
+                    )]),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn initialize_antigravity_tools(&mut self) {
+        let mut agy_tools = std::collections::HashSet::new();
+        agy_tools.insert("read_file".to_string());
+        agy_tools.insert("write_to_file".to_string());
+        agy_tools.insert("edit_file".to_string());
+        agy_tools.insert("run_command".to_string());
+        agy_tools.insert("web_search".to_string());
+
+        self.valid_tools.insert(AgentSoftware::AntiGravity, agy_tools);
+
+        let mut agy_mappings = HashMap::new();
+
+        agy_mappings.insert(
+            "writeFile".to_string(),
+            ToolMapping {
+                name: "write_to_file".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("file_path".to_string(), "path".to_string()),
+                    ("text".to_string(), "content".to_string()),
+                    ("content".to_string(), "content".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        agy_mappings.insert(
+            "readFile".to_string(),
+            ToolMapping {
+                name: "read_file".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("file_path".to_string(), "path".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        agy_mappings.insert(
+            "runCmd".to_string(),
+            ToolMapping {
+                name: "run_command".to_string(),
+                direct: true,
+                args_map: [
+                    ("cmd".to_string(), "command".to_string()),
+                    ("command".to_string(), "command".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        agy_mappings.insert(
+            "editFile".to_string(),
+            ToolMapping {
+                name: "edit_file".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("file_path".to_string(), "path".to_string()),
+                    ("old_string".to_string(), "old_string".to_string()),
+                    ("new_string".to_string(), "new_string".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        agy_mappings.insert(
+            "webSearch".to_string(),
+            ToolMapping {
+                name: "web_search".to_string(),
+                direct: true,
+                args_map: [("query".to_string(), "query".to_string())].into_iter().collect(),
+                template_args: None,
+            },
+        );
+
+        // Backward compatibility mappings (snake_case)
+        agy_mappings.insert(
+            "write_file".to_string(),
+            ToolMapping {
+                name: "write_to_file".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("content".to_string(), "content".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        agy_mappings.insert(
+            "read_file".to_string(),
+            ToolMapping {
+                name: "read_file".to_string(),
+                direct: true,
+                args_map: [("path".to_string(), "path".to_string())].into_iter().collect(),
+                template_args: None,
+            },
+        );
+
+        agy_mappings.insert(
+            "run_command".to_string(),
+            ToolMapping {
+                name: "run_command".to_string(),
+                direct: true,
+                args_map: [("command".to_string(), "command".to_string())].into_iter().collect(),
+                template_args: None,
+            },
+        );
+
+        agy_mappings.insert(
+            "web_search".to_string(),
+            ToolMapping {
+                name: "web_search".to_string(),
+                direct: true,
+                args_map: [("query".to_string(), "query".to_string())].into_iter().collect(),
+                template_args: None,
+            },
+        );
+
+        self.tool_mappings.insert(AgentSoftware::AntiGravity, agy_mappings);
     }
 }
 

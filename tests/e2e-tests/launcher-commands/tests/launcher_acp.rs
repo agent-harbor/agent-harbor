@@ -15,6 +15,7 @@ fn test_acp_flag_in_all_launchers() {
     let ah_bin = resolve_ah_bin();
     let agents = [
         "codex", "claude", "copilot", "gemini", "goose", "amp", "cursor", "opencode", "qwen",
+        "agy", "grok",
     ];
 
     for agent in agents {

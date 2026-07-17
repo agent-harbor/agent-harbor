@@ -1072,7 +1072,6 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
     }
 }
 
-
 fn writer_for_agent(
     agent: SessionFileAgent,
     target_version: Option<&str>,
@@ -1618,7 +1617,9 @@ mod tests {
     #[tokio::test]
     async fn converts_antigravity_session_file_to_claude_with_existing_infrastructure() {
         let temp = TempDir::new().expect("temp dir");
-        let input = temp.path().join(".antigravity/sessions/-tmp-session-file-cli-test/transcript.jsonl");
+        let input = temp
+            .path()
+            .join(".antigravity/sessions/-tmp-session-file-cli-test/transcript.jsonl");
         std::fs::create_dir_all(input.parent().unwrap()).expect("input parent");
 
         let writer = AntiGravitySessionWriter::new();

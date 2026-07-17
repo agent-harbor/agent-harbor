@@ -5,4 +5,6 @@
 
 pub mod session_writer;
 
-pub use session_writer::{AntiGravitySessionWriter, AntiGravityTranscriptEntry, AntiGravityToolCall};
+pub use session_writer::{
+    AntiGravitySessionWriter, AntiGravityToolCall, AntiGravityTranscriptEntry,
+};

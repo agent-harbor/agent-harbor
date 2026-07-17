@@ -210,12 +210,8 @@ pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQues
                 kind: RecognizedKind::Confirmation,
             })
         }
-        // Grok's Build TUI DOES render its `ask_user_question` on-screen as a
-        // structured picker (captured FIRST-HAND from grok 0.2.82 under a PTY;
-        // the earlier `NoNativeTuiSurface` verdict was unverified and wrong). It
-        // is a genuine `<key> (○) label` radio choice list, recognized as a
-        // `Choice` (like qwen/gemini). See `recognize_grok`.
         QuestionAgent::Grok => recognize_grok(&lines),
+        QuestionAgent::AntiGravity => recognize_approval_prompt(agent, &lines),
     }
 }
 

@@ -72,6 +72,8 @@ pub enum QuestionAgent {
     /// Sourcegraph Amp — no captured structured question tool (permission
     /// "delegate" + TUI confirmations only).
     Amp,
+    /// Google AntiGravity — no captured structured question tool.
+    AntiGravity,
 }
 
 impl QuestionAgent {
@@ -87,6 +89,7 @@ impl QuestionAgent {
         QuestionAgent::Qwen,
         QuestionAgent::Cursor,
         QuestionAgent::Amp,
+        QuestionAgent::AntiGravity,
     ];
 
     /// The human-facing agent label used in diagnostics and reports.
@@ -102,6 +105,7 @@ impl QuestionAgent {
             QuestionAgent::Qwen => "Qwen Code",
             QuestionAgent::Cursor => "Cursor CLI",
             QuestionAgent::Amp => "Amp",
+            QuestionAgent::AntiGravity => "AntiGravity",
         }
     }
 
@@ -122,6 +126,7 @@ impl QuestionAgent {
             QuestionAgent::Qwen => "qwen",
             QuestionAgent::Cursor => "cursor",
             QuestionAgent::Amp => "amp",
+            QuestionAgent::AntiGravity => "agy",
         }
     }
 
@@ -147,6 +152,7 @@ impl QuestionAgent {
             "qwen" | "qwen-code" => QuestionAgent::Qwen,
             "cursor" | "cursor-cli" | "cursor-agent" | "cursorcli" => QuestionAgent::Cursor,
             "amp" | "amp-code" | "ampcode" => QuestionAgent::Amp,
+            "agy" | "antigravity" | "agy-cli" => QuestionAgent::AntiGravity,
             _ => return None,
         })
     }
@@ -166,6 +172,7 @@ impl QuestionAgent {
             QuestionAgent::Qwen => Some("qwen"),
             QuestionAgent::Cursor => Some("cursor"),
             QuestionAgent::Amp => Some("amp"),
+            QuestionAgent::AntiGravity => Some("agy"),
         }
     }
 }
@@ -668,6 +675,21 @@ pub const REGISTRY: &[AgentCapability] = &[
     // until a fixture proves a genuine question tool.
     AgentCapability {
         agent: QuestionAgent::Amp,
+        versions: VersionScope::Any,
+        question_tool: None,
+        mechanism: None,
+        supported_kinds: &[],
+        plan_mode_only: false,
+        max_questions: 0,
+        option_descriptions: false,
+        header_char_limit: None,
+        transport: None,
+        surfaced_over: &[],
+        request_permission_gate: true,
+    },
+    // --- AntiGravity: no captured structured question tool.
+    AgentCapability {
+        agent: QuestionAgent::AntiGravity,
         versions: VersionScope::Any,
         question_tool: None,
         mechanism: None,

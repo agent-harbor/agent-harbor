@@ -162,6 +162,7 @@ async fn matrix_tool_read_file() -> Result<()> {
         AgentType::Codex,
         AgentType::ClaudeCode,
         AgentType::Grok,
+        AgentType::AntiGravity,
     ];
 
     info!(
@@ -272,6 +273,7 @@ async fn matrix_tool_call_write() -> Result<()> {
         AgentType::Codex,
         AgentType::ClaudeCode,
         AgentType::Grok,
+        AgentType::AntiGravity,
     ];
 
     info!(
@@ -370,6 +372,7 @@ async fn matrix_tool_call_terminal() -> Result<()> {
         AgentType::Codex,
         AgentType::ClaudeCode,
         AgentType::Grok,
+        AgentType::AntiGravity,
     ];
 
     info!(
@@ -491,6 +494,7 @@ mod tests {
             AgentType::Codex,
             AgentType::ClaudeCode,
             AgentType::Grok,
+            AgentType::AntiGravity,
         ];
 
         // Verify we're testing the tool-call-compatible agent types
@@ -500,7 +504,8 @@ mod tests {
         assert!(agents.contains(&AgentType::Codex));
         assert!(agents.contains(&AgentType::ClaudeCode));
         assert!(agents.contains(&AgentType::Grok));
-        assert_eq!(agents.len(), 4, "Should test 4 agent types for tool calls");
+        assert!(agents.contains(&AgentType::AntiGravity));
+        assert_eq!(agents.len(), 5, "Should test 5 agent types for tool calls");
     }
 
     /// Documents coverage mapping: old individual tests to new matrix tests.

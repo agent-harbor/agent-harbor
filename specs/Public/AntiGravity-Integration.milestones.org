@@ -5,7 +5,7 @@
   :next_steps: M1 — PoC Experimentation with LLM API Proxy & session artifact capture
   :last_updated: 2026-06-29
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
-  :current_milestone: M1
+  :current_milestone: M14
   :executive_summary: Full AntiGravity CLI (`agy`) parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
   :END:
 
@@ -232,14 +232,15 @@
     - [X] Wire full ACP mode launch args and synthetic HOME proxy env variables in `prepare_launch()`.
 
 *** Verification
-    - test_name: test_antigravity_agent_name
+    - test_name: test_antigravity_executor_name
       description: Unit test verifies agent name and config directory
       status: done
       file: crates/ah-agents/src/antigravity.rs
 
 ** M6: CLI Integration and Direct Launcher (`ah agy`)
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-07-16
    :depends_on: M5
    :END:
 
@@ -261,7 +262,8 @@
 
 ** M7: ACP Mode Test Infrastructure
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-07-16
    :depends_on: M5 M6
    :END:
 
@@ -280,7 +282,8 @@
 
 ** M8: Session File Watcher
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-07-16
    :depends_on: M4 M5
    :END:
 
@@ -299,7 +302,8 @@
 
 ** M9: Output Matcher (Native TUI Mode)
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-07-16
    :depends_on: M1 M5
    :END:
 
@@ -317,7 +321,8 @@
 
 ** M10: Session Writer and Forking Support
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-07-16
    :depends_on: M4 M8
    :END:
 
@@ -335,7 +340,8 @@
 
 ** M11: ACP Matrix Test Extension
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-07-16
    :depends_on: M7
    :END:
 
@@ -353,7 +359,8 @@
 
 ** M12: Native TUI Harness Matrix Extension
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-07-16
    :depends_on: M8 M9 M10
    :END:
 
@@ -370,7 +377,8 @@
 
 ** M13: Launcher, Recording, and Sandbox Matrix Extension
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-07-17
    :depends_on: M6 M7
    :END:
 

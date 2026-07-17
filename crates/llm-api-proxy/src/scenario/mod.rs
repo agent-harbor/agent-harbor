@@ -2362,6 +2362,7 @@ fn question_agent_for(
         // agent. Copilot/Cursor/Amp/Goose have no captured genuine question tool
         // (approval gates only), so they resolve to None here.
         AgentSoftware::Qwen => QuestionAgent::Qwen,
+        AgentSoftware::AntiGravity => QuestionAgent::AntiGravity,
         _ => return None,
     })
 }

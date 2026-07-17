@@ -9,10 +9,10 @@
 
 use anyhow::{Context, Result};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
@@ -43,20 +43,14 @@ impl tokio::io::AsyncWrite for AgentStdin {
         }
     }
 
-    fn poll_flush(
-        self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<std::io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
         match Pin::get_mut(self) {
             AgentStdin::Child(inner) => Pin::new(inner).poll_flush(cx),
             AgentStdin::Pty(inner) => Pin::new(inner).poll_flush(cx),
         }
     }
 
-    fn poll_shutdown(
-        self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<std::io::Result<()>> {
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
         match Pin::get_mut(self) {
             AgentStdin::Child(inner) => Pin::new(inner).poll_shutdown(cx),
             AgentStdin::Pty(inner) => Pin::new(inner).poll_shutdown(cx),
@@ -188,7 +182,10 @@ impl AgentHandle {
     ///
     /// # Returns
     /// An `AgentHandle` that manages the PTY-spawned process lifecycle
-    pub async fn spawn_with_pty(cmd: portable_pty::CommandBuilder, config_path: PathBuf) -> Result<Self> {
+    pub async fn spawn_with_pty(
+        cmd: portable_pty::CommandBuilder,
+        config_path: PathBuf,
+    ) -> Result<Self> {
         debug!("Spawning agent process in PTY: {:?}", cmd);
 
         let pty_system = portable_pty::native_pty_system();
@@ -202,13 +199,13 @@ impl AgentHandle {
 
         #[cfg(unix)]
         {
-            use std::os::fd::BorrowedFd;
             use nix::sys::termios::{self, SetArg};
+            use std::os::fd::BorrowedFd;
             if let Some(fd) = pair.master.as_raw_fd() {
                 let fd_ref = unsafe { BorrowedFd::borrow_raw(fd) };
-                if let Ok(mut attrs) = termios::tcgetattr(&fd_ref) {
+                if let Ok(mut attrs) = termios::tcgetattr(fd_ref) {
                     termios::cfmakeraw(&mut attrs);
-                    if let Err(e) = termios::tcsetattr(&fd_ref, SetArg::TCSANOW, &attrs) {
+                    if let Err(e) = termios::tcsetattr(fd_ref, SetArg::TCSANOW, &attrs) {
                         warn!("Failed to set raw mode on PTY master: {}", e);
                     }
                 }
@@ -229,8 +226,8 @@ impl AgentHandle {
 
         // Stdin forwarder: reads from client's server_stdin, writes to PTY writer
         let stdin_forwarder = tokio::task::spawn_blocking(move || {
-            use tokio::io::AsyncReadExt;
             use std::io::Write;
+            use tokio::io::AsyncReadExt;
             let mut buf = [0u8; 4096];
             let rt = tokio::runtime::Handle::current();
             loop {
@@ -238,7 +235,8 @@ impl AgentHandle {
                 match read_res {
                     Ok(0) => break, // EOF
                     Ok(n) => {
-                        if pty_writer.write_all(&buf[..n]).and_then(|_| pty_writer.flush()).is_err() {
+                        if pty_writer.write_all(&buf[..n]).and_then(|_| pty_writer.flush()).is_err()
+                        {
                             break;
                         }
                     }
@@ -249,8 +247,8 @@ impl AgentHandle {
 
         // Stdout forwarder: reads from PTY reader, writes to server_stdout
         let stdout_forwarder = tokio::task::spawn_blocking(move || {
-            use tokio::io::AsyncWriteExt;
             use std::io::Read;
+            use tokio::io::AsyncWriteExt;
             let mut buf = [0u8; 4096];
             let rt = tokio::runtime::Handle::current();
             loop {
@@ -327,8 +325,12 @@ impl AgentHandle {
                 inner.stdin_taken = true;
                 if let Some(ref mut process) = inner.child {
                     match process {
-                        AgentProcess::Child(ref mut child) => child.stdin.take().map(AgentStdin::Child),
-                        AgentProcess::Pty { ref mut stdin, .. } => stdin.take().map(AgentStdin::Pty),
+                        AgentProcess::Child(ref mut child) => {
+                            child.stdin.take().map(AgentStdin::Child)
+                        }
+                        AgentProcess::Pty { ref mut stdin, .. } => {
+                            stdin.take().map(AgentStdin::Pty)
+                        }
                     }
                 } else {
                     None
@@ -388,8 +390,12 @@ impl AgentHandle {
                 inner.stdout_taken = true;
                 if let Some(ref mut process) = inner.child {
                     match process {
-                        AgentProcess::Child(ref mut child) => child.stdout.take().map(AgentStdout::Child),
-                        AgentProcess::Pty { ref mut stdout, .. } => stdout.take().map(AgentStdout::Pty),
+                        AgentProcess::Child(ref mut child) => {
+                            child.stdout.take().map(AgentStdout::Child)
+                        }
+                        AgentProcess::Pty { ref mut stdout, .. } => {
+                            stdout.take().map(AgentStdout::Pty)
+                        }
                     }
                 } else {
                     None
@@ -431,9 +437,7 @@ impl AgentHandle {
         let mut inner = self.inner.lock().await;
         if let Some(ref mut process) = inner.child {
             match process {
-                AgentProcess::Child(ref mut child) => {
-                    child.try_wait().ok().flatten().is_none()
-                }
+                AgentProcess::Child(ref mut child) => child.try_wait().ok().flatten().is_none(),
                 AgentProcess::Pty { ref mut child, .. } => {
                     child.try_wait().ok().flatten().is_none()
                 }
@@ -476,7 +480,14 @@ impl AgentHandle {
                         }
                     }
                 }
-                AgentProcess::Pty { mut child, stdin_forwarder, stdout_forwarder, master, stdin, stdout } => {
+                AgentProcess::Pty {
+                    mut child,
+                    stdin_forwarder,
+                    stdout_forwarder,
+                    master,
+                    stdin,
+                    stdout,
+                } => {
                     let start = std::time::Instant::now();
                     let mut status = None;
                     loop {
@@ -589,7 +600,12 @@ impl AgentHandle {
 
                     result
                 }
-                AgentProcess::Pty { mut child, stdin_forwarder, stdout_forwarder, .. } => {
+                AgentProcess::Pty {
+                    mut child,
+                    stdin_forwarder,
+                    stdout_forwarder,
+                    ..
+                } => {
                     debug!("Killing agent process PTY PID: {:?}", child.process_id());
                     stdin_forwarder.abort();
                     stdout_forwarder.abort();
@@ -598,9 +614,11 @@ impl AgentHandle {
                     let _ = killer.kill();
 
                     // Wait for process to exit (with timeout)
-                    let wait_result = timeout(Duration::from_secs(5), tokio::task::spawn_blocking(move || {
-                        child.wait()
-                    })).await;
+                    let wait_result = timeout(
+                        Duration::from_secs(5),
+                        tokio::task::spawn_blocking(move || child.wait()),
+                    )
+                    .await;
 
                     match wait_result {
                         Ok(Ok(Ok(status))) => {
@@ -655,7 +673,12 @@ impl Drop for AgentHandleInner {
                         }
                     }
                 }
-                AgentProcess::Pty { mut child, stdin_forwarder, stdout_forwarder, .. } => {
+                AgentProcess::Pty {
+                    mut child,
+                    stdin_forwarder,
+                    stdout_forwarder,
+                    ..
+                } => {
                     stdin_forwarder.abort();
                     stdout_forwarder.abort();
                     let mut killer = child.clone_killer();

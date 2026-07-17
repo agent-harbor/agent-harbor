@@ -147,6 +147,7 @@ async fn matrix_simple_text() -> Result<()> {
         AgentType::ClaudeCode,
         AgentType::Goose,
         AgentType::Grok,
+        AgentType::AntiGravity,
         AgentType::MockAgent,
     ];
 
@@ -250,13 +251,14 @@ mod tests {
     /// Verifies agent matrix includes all 5 agent types with correct properties.
     #[test]
     fn test_agent_matrix_complete() {
-        // Document the agent matrix - includes all 4 production agent types + MockAgent
+        // Document the agent matrix - includes all 5 production agent types + MockAgent
         let all_agents = [
             AgentType::OpenCode,
             AgentType::Codex,
             AgentType::ClaudeCode,
             AgentType::Goose,
             AgentType::Grok,
+            AgentType::AntiGravity,
             AgentType::MockAgent,
         ];
 
@@ -266,11 +268,12 @@ mod tests {
         assert!(all_agents.contains(&AgentType::ClaudeCode));
         assert!(all_agents.contains(&AgentType::Goose));
         assert!(all_agents.contains(&AgentType::Grok));
+        assert!(all_agents.contains(&AgentType::AntiGravity));
         assert!(all_agents.contains(&AgentType::MockAgent));
-        assert_eq!(all_agents.len(), 6, "Should define 6 agent types");
+        assert_eq!(all_agents.len(), 7, "Should define 7 agent types");
 
         let testable_agents: Vec<_> = all_agents.iter().filter(|a| a.is_testable()).collect();
-        assert_eq!(testable_agents.len(), 6, "All 6 agents should be testable");
+        assert_eq!(testable_agents.len(), 7, "All 7 agents should be testable");
 
         // Verify Goose is testable (uses goose-local wrapper with vendor v1.19.0)
         assert!(

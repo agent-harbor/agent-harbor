@@ -26,9 +26,7 @@ const FILE_EXTENSION: &str = "jsonl";
 #[serde(tag = "type")]
 pub enum AntiGravityTranscriptEntry {
     #[serde(rename = "user")]
-    User {
-        content: String,
-    },
+    User { content: String },
     #[serde(rename = "assistant")]
     Assistant {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -85,14 +83,19 @@ impl AntiGravitySessionWriter {
     }
 
     /// Serialize a transcript entry to JSONL bytes.
-    fn serialize_line(entry: &AntiGravityTranscriptEntry) -> std::result::Result<String, serde_json::Error> {
+    fn serialize_line(
+        entry: &AntiGravityTranscriptEntry,
+    ) -> std::result::Result<String, serde_json::Error> {
         let mut json = serde_json::to_string(entry)?;
         json.push('\n');
         Ok(json)
     }
 
     /// Parse a JSONL file into transcript entries.
-    fn parse_jsonl(&self, content: &[u8]) -> std::result::Result<Vec<AntiGravityTranscriptEntry>, anyhow::Error> {
+    fn parse_jsonl(
+        &self,
+        content: &[u8],
+    ) -> std::result::Result<Vec<AntiGravityTranscriptEntry>, anyhow::Error> {
         let reader = BufReader::new(content);
         let mut entries = Vec::new();
 
@@ -103,7 +106,11 @@ impl AntiGravitySessionWriter {
             }
 
             let entry: AntiGravityTranscriptEntry = serde_json::from_str(&line).map_err(|e| {
-                anyhow::anyhow!("Failed to parse transcript entry at line {}: {}", line_num + 1, e)
+                anyhow::anyhow!(
+                    "Failed to parse transcript entry at line {}: {}",
+                    line_num + 1,
+                    e
+                )
             })?;
             entries.push(entry);
         }
@@ -205,8 +212,9 @@ impl AgentSessionWriter for AntiGravitySessionWriter {
 
         let mut bytes = Vec::new();
         for entry in &entries {
-            let entry_json = Self::serialize_line(entry)
-                .map_err(|e| ah_core::Error::generic(format!("Failed to serialize entry: {}", e)))?;
+            let entry_json = Self::serialize_line(entry).map_err(|e| {
+                ah_core::Error::generic(format!("Failed to serialize entry: {}", e))
+            })?;
             bytes.extend_from_slice(entry_json.as_bytes());
         }
 
@@ -381,7 +389,11 @@ mod tests {
             }
         );
 
-        if let AntiGravityTranscriptEntry::Assistant { content, tool_calls } = &entries[2] {
+        if let AntiGravityTranscriptEntry::Assistant {
+            content,
+            tool_calls,
+        } = &entries[2]
+        {
             assert!(content.is_none());
             assert!(tool_calls.is_some());
             let calls = tool_calls.as_ref().unwrap();
@@ -392,7 +404,12 @@ mod tests {
             panic!("Expected assistant tool call entry");
         }
 
-        if let AntiGravityTranscriptEntry::ToolResult { tool_use_id, output, is_error } = &entries[3] {
+        if let AntiGravityTranscriptEntry::ToolResult {
+            tool_use_id,
+            output,
+            is_error,
+        } = &entries[3]
+        {
             assert!(!tool_use_id.is_empty());
             assert_eq!(output, "modified");
             assert!(!is_error);
@@ -415,9 +432,7 @@ mod tests {
         std::fs::write(&temp_file, &full_content.bytes).unwrap();
 
         // Trim up to event index 2 (UserMessage + AgentMessage, excluding ToolExecution)
-        let trimmed_content = writer
-            .trim_session_file(&temp_file, 2, &timeline)
-            .unwrap();
+        let trimmed_content = writer.trim_session_file(&temp_file, 2, &timeline).unwrap();
 
         let entries = writer.parse_jsonl(&trimmed_content.bytes).unwrap();
         assert_eq!(entries.len(), 2);

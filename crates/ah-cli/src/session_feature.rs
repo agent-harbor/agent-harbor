@@ -40,6 +40,7 @@ pub fn question_agent_of(software: AgentSoftware) -> Option<QuestionAgent> {
         AgentSoftware::Goose => QuestionAgent::Goose,
         AgentSoftware::Grok => QuestionAgent::Grok,
         AgentSoftware::Amp => QuestionAgent::Amp,
+        AgentSoftware::AntiGravity => QuestionAgent::AntiGravity,
         AgentSoftware::Acp
         | AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot

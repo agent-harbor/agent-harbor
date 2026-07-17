@@ -269,7 +269,7 @@ pub use grok_session::{
 pub use session_writer_registry::{production_session_forker, register_production_session_writers};
 
 // Re-export AntiGravity session writer
-pub use agy_session::{AntiGravityTranscriptEntry, AntiGravityToolCall, AntiGravitySessionWriter};
+pub use agy_session::{AntiGravitySessionWriter, AntiGravityToolCall, AntiGravityTranscriptEntry};
 pub use task_manager_sink::TaskManagerSink;
 pub use tui_session::{TuiAcpSession, TuiSessionConfig};
 

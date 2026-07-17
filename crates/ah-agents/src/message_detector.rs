@@ -71,8 +71,8 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::output_matchers::{
-    AgentOutputMatcher, AntiGravityOutputMatcher, ClaudeCodeOutputMatcher, CodexOutputMatcher, GooseOutputMatcher,
-    GrokOutputMatcher, MessageBuffer, strip_ansi_codes,
+    AgentOutputMatcher, AntiGravityOutputMatcher, ClaudeCodeOutputMatcher, CodexOutputMatcher,
+    GooseOutputMatcher, GrokOutputMatcher, MessageBuffer, strip_ansi_codes,
 };
 
 /// A detected agent message with metadata.

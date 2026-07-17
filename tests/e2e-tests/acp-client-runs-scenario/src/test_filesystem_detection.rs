@@ -1702,6 +1702,7 @@ mod tests {
             claude_code_available: false,
             goose_available: false,
             grok_available: false,
+            antigravity_available: false,
             llm_proxy_available: false,
             status_messages: Vec::new(),
         };
@@ -1746,6 +1747,7 @@ mod tests {
             claude_code_available: false,
             goose_available: false,
             grok_available: false,
+            antigravity_available: false,
             llm_proxy_available: false,
             status_messages: Vec::new(),
         };
@@ -1781,6 +1783,7 @@ mod tests {
             claude_code_available: false,
             goose_available: false,
             grok_available: false,
+            antigravity_available: false,
             llm_proxy_available: false,
             status_messages: Vec::new(),
         };

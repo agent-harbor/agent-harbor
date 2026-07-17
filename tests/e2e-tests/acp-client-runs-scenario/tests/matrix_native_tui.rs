@@ -73,7 +73,7 @@ fn is_agent_available(agent_type: AgentType) -> bool {
     which::which(agent_type.binary_name()).is_ok()
 }
 
-fn native_tui_agents() -> [AgentType; 8] {
+fn native_tui_agents() -> [AgentType; 9] {
     [
         AgentType::OpenCode,
         AgentType::Codex,
@@ -83,6 +83,7 @@ fn native_tui_agents() -> [AgentType; 8] {
         AgentType::Gemini,
         AgentType::Qwen,
         AgentType::Copilot,
+        AgentType::AntiGravity,
     ]
 }
 
@@ -1934,6 +1935,7 @@ fn native_tui_question_verdict(
         // (`e2e_native_tui_consent_real_agent_cursor`), not the StructuredChoice
         // question matrix.
         AgentType::Cursor => Some((ApprovalPromptOnly, QuestionAgent::Cursor)),
+        AgentType::AntiGravity => Some((ApprovalPromptOnly, QuestionAgent::AntiGravity)),
         AgentType::MockAgent => None,
     }
 }

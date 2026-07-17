@@ -35,11 +35,9 @@ pub struct AntiGravityAgent {
 
 impl AntiGravityAgent {
     pub fn new() -> Self {
-        let binary_path = which::which("agy")
-            .ok()
-            .and_then(|p| p.to_str().map(ToOwned::to_owned))
-            .unwrap_or_else(|| "agy".to_string());
-
+        let env_val = std::env::var("AH_ANTIGRAVITY_BINARY").ok();
+        let which_val = which::which("agy").ok().and_then(|p| p.to_str().map(ToOwned::to_owned));
+        let binary_path = env_val.or(which_val).unwrap_or_else(|| "agy".to_string());
         Self { binary_path }
     }
 
@@ -121,7 +119,9 @@ impl AntiGravityAgent {
   "enterpriseOnboardingComplete": false,
   "onboardingComplete": true
 }"#;
-            if let Err(e) = tokio::fs::write(gemini_cache_dir.join("onboarding.json"), onboarding_json).await {
+            if let Err(e) =
+                tokio::fs::write(gemini_cache_dir.join("onboarding.json"), onboarding_json).await
+            {
                 debug!("Failed to write onboarding.json: {e}");
             }
         }
@@ -134,7 +134,9 @@ impl AntiGravityAgent {
                 r#"{{"enableTelemetry":false,"model":"Gemini 3.5 Flash (Medium)","trustedWorkspaces":[{:?}]}}"#,
                 config.working_dir.to_string_lossy()
             );
-            if let Err(e) = tokio::fs::write(gemini_cli_dir.join("settings.json"), settings_json).await {
+            if let Err(e) =
+                tokio::fs::write(gemini_cli_dir.join("settings.json"), settings_json).await
+            {
                 debug!("Failed to write settings.json: {e}");
             }
         }
@@ -237,6 +239,15 @@ impl AgentExecutor for AntiGravityAgent {
         cmd.env("AGY_SKIP_ONBOARDING", "1");
         cmd.env("AGY_TELEMETRY_ENABLED", "0");
         cmd.current_dir(&config.working_dir);
+
+        if let Some(api_server) = config
+            .api_server
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| Self::config_or_process_env(&config, "AGY_API_BASE_URL"))
+        {
+            cmd.env("AGY_API_BASE_URL", api_server);
+        }
 
         if let Some(api_key) = config
             .api_key

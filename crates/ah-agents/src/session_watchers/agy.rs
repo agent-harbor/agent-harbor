@@ -104,7 +104,8 @@ impl AntiGravitySessionWatcher {
                             .and_then(|v| v.as_str())
                             .unwrap_or("unknown")
                             .to_string();
-                        let tool_id = tool_call.get("id").and_then(|v| v.as_str()).map(str::to_string);
+                        let tool_id =
+                            tool_call.get("id").and_then(|v| v.as_str()).map(str::to_string);
                         let args = tool_call
                             .get("args")
                             .cloned()
@@ -152,7 +153,8 @@ impl AntiGravitySessionWatcher {
         let mut file_events = Vec::with_capacity(events.len());
         for entry in events {
             let event_id = format!("agy-{}", Uuid::new_v4());
-            let mut event = SessionFileEvent::new(event_id, entry, line_offset, AgentType::AntiGravity);
+            let mut event =
+                SessionFileEvent::new(event_id, entry, line_offset, AgentType::AntiGravity);
             event.raw_json = Some(json_line.to_string());
             file_events.push(event);
         }
@@ -392,7 +394,10 @@ mod tests {
         assert_eq!(events.len(), 2);
 
         match &events[0].entry_type {
-            SessionEntryType::AgentMessage { content, is_thinking } => {
+            SessionEntryType::AgentMessage {
+                content,
+                is_thinking,
+            } => {
                 assert_eq!(content, "thinking...");
                 assert!(!is_thinking);
             }
@@ -400,7 +405,11 @@ mod tests {
         }
 
         match &events[1].entry_type {
-            SessionEntryType::ToolUse { tool_name, tool_id, args } => {
+            SessionEntryType::ToolUse {
+                tool_name,
+                tool_id,
+                args,
+            } => {
                 assert_eq!(tool_name, "edit_file");
                 assert_eq!(tool_id.as_deref(), Some("call_1"));
                 assert_eq!(args["path"], "main.rs");
@@ -418,7 +427,11 @@ mod tests {
         assert_eq!(events.len(), 1);
 
         match &events[0].entry_type {
-            SessionEntryType::ToolResult { tool_id, content, is_error } => {
+            SessionEntryType::ToolResult {
+                tool_id,
+                content,
+                is_error,
+            } => {
                 assert_eq!(tool_id, "call_1");
                 assert_eq!(content, "success");
                 assert!(!is_error);

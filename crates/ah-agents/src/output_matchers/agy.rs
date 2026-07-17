@@ -50,29 +50,29 @@ impl AntiGravityOutputMatcher {
         let clean = strip_ansi_codes(line);
         let trimmed = clean.trim();
 
-        if trimmed.starts_with("Executing tool:") {
-            let name = trimmed["Executing tool:".len()..].trim();
+        if let Some(rest) = trimmed.strip_prefix("Executing tool:") {
+            let name = rest.trim();
             if !name.is_empty() {
                 return Some(name.to_string());
             }
         }
 
-        if trimmed.starts_with("Calling tool:") {
-            let name = trimmed["Calling tool:".len()..].trim();
+        if let Some(rest) = trimmed.strip_prefix("Calling tool:") {
+            let name = rest.trim();
             if !name.is_empty() {
                 return Some(name.to_string());
             }
         }
 
-        if trimmed.starts_with("✦ Tool:") {
-            let name = trimmed["✦ Tool:".len()..].trim();
+        if let Some(rest) = trimmed.strip_prefix("✦ Tool:") {
+            let name = rest.trim();
             if !name.is_empty() {
                 return Some(name.to_string());
             }
         }
 
-        if trimmed.starts_with("✦") {
-            let name = trimmed["✦".len()..].trim();
+        if let Some(rest) = trimmed.strip_prefix("✦") {
+            let name = rest.trim();
             // Ensure the tool name is clean (alphanumeric/underscore)
             if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
                 return Some(name.to_string());
@@ -136,12 +136,12 @@ impl AntiGravityOutputMatcher {
         let trimmed = clean.trim();
 
         // Strip any leading bullet markers if present, but keep the text
-        let content = if trimmed.starts_with("⏺") {
-            trimmed["⏺".len()..].trim()
-        } else if trimmed.starts_with("●") {
-            trimmed["●".len()..].trim()
-        } else if trimmed.starts_with("-") {
-            trimmed["-".len()..].trim()
+        let content = if let Some(rest) = trimmed.strip_prefix("⏺") {
+            rest.trim()
+        } else if let Some(rest) = trimmed.strip_prefix("●") {
+            rest.trim()
+        } else if let Some(rest) = trimmed.strip_prefix("-") {
+            rest.trim()
         } else {
             trimmed
         };
@@ -168,8 +168,7 @@ impl AgentOutputMatcher for AntiGravityOutputMatcher {
         let trimmed = clean.trim();
 
         // In AntiGravity, a tool ends when we see an empty line or a new tool.
-        trimmed.is_empty()
-            || Self::extract_tool_name(&clean).is_some()
+        trimmed.is_empty() || Self::extract_tool_name(&clean).is_some()
     }
 
     fn find_indicator_line(

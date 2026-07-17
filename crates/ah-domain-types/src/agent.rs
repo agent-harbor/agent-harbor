@@ -419,7 +419,12 @@ impl AgentSoftware {
     pub fn has_session_writer(&self) -> bool {
         matches!(
             self,
-            Self::Claude | Self::Codex | Self::Opencode | Self::Goose | Self::Grok | Self::AntiGravity
+            Self::Claude
+                | Self::Codex
+                | Self::Opencode
+                | Self::Goose
+                | Self::Grok
+                | Self::AntiGravity
         )
     }
 
@@ -675,15 +680,19 @@ impl AgentSoftware {
             },
             // Native-launcher agents the Extras translator has not yet grown a
             // verified materializer for: honest-unknown, not a silent claim.
-            Self::Copilot | Self::Gemini | Self::Opencode | Self::Qwen | Self::Grok | Self::Amp => {
-                ExtraTranslationCapability {
-                    skills: ExtraPieceSupport::Unverified,
-                    mcp: ExtraPieceSupport::Unverified,
-                    plugins: ExtraPieceSupport::Unverified,
-                    verified_version: "unverified",
-                    last_verified: "2026-07-13",
-                }
-            }
+            Self::Copilot
+            | Self::Gemini
+            | Self::Opencode
+            | Self::Qwen
+            | Self::Grok
+            | Self::Amp
+            | Self::AntiGravity => ExtraTranslationCapability {
+                skills: ExtraPieceSupport::Unverified,
+                mcp: ExtraPieceSupport::Unverified,
+                plugins: ExtraPieceSupport::Unverified,
+                verified_version: "unverified",
+                last_verified: "2026-07-13",
+            },
             // The generic ACP bridge and cloud browser-automation adapters have
             // no local materialization surface: a piece cannot be hosted here.
             Self::Acp
@@ -793,7 +802,8 @@ impl AgentSoftware {
             ProviderHost::new("api.githubcopilot.com", TestOnly),
             ProviderHost::new("api.openai.com", TestOnly),
         ];
-        const ANTIGRAVITY: &[ProviderHost] = &[ProviderHost::new("antigravity.googleapis.com", Prod)];
+        const ANTIGRAVITY: &[ProviderHost] =
+            &[ProviderHost::new("antigravity.googleapis.com", Prod)];
 
         match self {
             AgentSoftware::Claude => ProviderModel::HostedSubscription { hosts: CLAUDE },

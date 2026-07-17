@@ -224,15 +224,11 @@ impl From<AgentSoftware> for AgentType {
             AgentSoftware::Claude => AgentType::ClaudeCode,
             AgentSoftware::Goose => AgentType::Goose,
             AgentSoftware::Grok => AgentType::Grok,
-<<<<<<< HEAD
             AgentSoftware::Gemini => AgentType::Gemini,
             AgentSoftware::Qwen => AgentType::Qwen,
             AgentSoftware::Copilot => AgentType::Copilot,
             AgentSoftware::Amp => AgentType::Amp,
-||||||| parent of 7bf3f2aab (feat(agy): integrate AntiGravity into ACP client runs scenario matrix)
-=======
             AgentSoftware::AntiGravity => AgentType::AntiGravity,
->>>>>>> 7bf3f2aab (feat(agy): integrate AntiGravity into ACP client runs scenario matrix)
             // Cloud agents map to their local equivalents for testing purposes
             AgentSoftware::CloudCodex => AgentType::Codex,
             AgentSoftware::CloudCopilot => AgentType::Copilot,
@@ -240,25 +236,7 @@ impl From<AgentSoftware> for AgentType {
             AgentSoftware::CloudJules => AgentType::OpenCode,
             AgentSoftware::CursorCli => AgentType::Cursor,
             // Agents without specific test implementations fallback to OpenCode
-<<<<<<< HEAD
-            AgentSoftware::Acp
-            | AgentSoftware::AntiGravity => AgentType::OpenCode,
-||||||| parent of 7bf3f2aab (feat(agy): integrate AntiGravity into ACP client runs scenario matrix)
-            AgentSoftware::Copilot
-            | AgentSoftware::Gemini
-            | AgentSoftware::Qwen
-            | AgentSoftware::CursorCli
-            | AgentSoftware::Acp
-            | AgentSoftware::Amp
-            | AgentSoftware::AntiGravity => AgentType::OpenCode,
-=======
-            AgentSoftware::Copilot
-            | AgentSoftware::Gemini
-            | AgentSoftware::Qwen
-            | AgentSoftware::CursorCli
-            | AgentSoftware::Acp
-            | AgentSoftware::Amp => AgentType::OpenCode,
->>>>>>> 7bf3f2aab (feat(agy): integrate AntiGravity into ACP client runs scenario matrix)
+            AgentSoftware::Acp => AgentType::OpenCode,
         }
     }
 }
@@ -277,16 +255,12 @@ impl TryFrom<AgentType> for AgentSoftware {
             AgentType::ClaudeCode => Ok(AgentSoftware::Claude),
             AgentType::Goose => Ok(AgentSoftware::Goose),
             AgentType::Grok => Ok(AgentSoftware::Grok),
-<<<<<<< HEAD
             AgentType::Gemini => Ok(AgentSoftware::Gemini),
             AgentType::Qwen => Ok(AgentSoftware::Qwen),
             AgentType::Copilot => Ok(AgentSoftware::Copilot),
             AgentType::Amp => Ok(AgentSoftware::Amp),
             AgentType::Cursor => Ok(AgentSoftware::CursorCli),
-||||||| parent of 7bf3f2aab (feat(agy): integrate AntiGravity into ACP client runs scenario matrix)
-=======
             AgentType::AntiGravity => Ok(AgentSoftware::AntiGravity),
->>>>>>> 7bf3f2aab (feat(agy): integrate AntiGravity into ACP client runs scenario matrix)
             AgentType::MockAgent => {
                 Err("MockAgent is test-only and has no AgentSoftware equivalent")
             }
@@ -340,6 +314,7 @@ impl AgentType {
             // that reliably completes the native-TUI approval round-trip; older
             // builds stall the render / drop the answer keystroke).
             AgentType::Cursor => Some((QuestionAgent::Cursor, "2026.06.19")),
+            AgentType::AntiGravity => Some((QuestionAgent::AntiGravity, "1.0.0")),
             AgentType::MockAgent => None,
         }
     }
@@ -432,6 +407,7 @@ impl AgentType {
             AgentType::Copilot => Some("copilot"),
             AgentType::Amp => Some("amp"),
             AgentType::Cursor => Some("cursor-agent"),
+            AgentType::AntiGravity => Some("agy"),
             AgentType::MockAgent => None,
         }
     }

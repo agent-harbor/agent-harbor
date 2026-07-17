@@ -1080,11 +1080,7 @@ impl AgentLauncher {
             base_url, api_key
         );
 
-        let mut cmd = portable_pty::CommandBuilder::new(
-            self.resolve_agent_binary(AgentType::AntiGravity)?
-                .to_string_lossy()
-                .into_owned(),
-        );
+        let mut cmd = Command::new(self.resolve_agent_binary(AgentType::AntiGravity)?);
 
         cmd.arg("--dangerously-skip-permissions");
 
@@ -1104,21 +1100,26 @@ impl AgentLauncher {
         )?;
 
         let gemini_cache_dir = self.working_dir.join(".gemini/antigravity-cli/cache");
-        std::fs::create_dir_all(&gemini_cache_dir)
-            .with_context(|| format!("creating gemini cache dir at {}", gemini_cache_dir.display()))?;
-        
+        std::fs::create_dir_all(&gemini_cache_dir).with_context(|| {
+            format!(
+                "creating gemini cache dir at {}",
+                gemini_cache_dir.display()
+            )
+        })?;
+
         let onboarding_json = r#"{
   "consumerOnboardingComplete": true,
   "enterpriseOnboardingComplete": false,
   "onboardingComplete": true
 }"#;
-        std::fs::write(gemini_cache_dir.join("onboarding.json"), onboarding_json)
-            .with_context(|| format!("writing onboarding.json at {}", gemini_cache_dir.display()))?;
+        std::fs::write(gemini_cache_dir.join("onboarding.json"), onboarding_json).with_context(
+            || format!("writing onboarding.json at {}", gemini_cache_dir.display()),
+        )?;
 
         let gemini_cli_dir = self.working_dir.join(".gemini/antigravity-cli");
         std::fs::create_dir_all(&gemini_cli_dir)
             .with_context(|| format!("creating gemini cli dir at {}", gemini_cli_dir.display()))?;
-        
+
         let settings_json = format!(
             r#"{{"enableTelemetry":false,"model":"Gemini 3.5 Flash (Medium)","trustedWorkspaces":[{:?}]}}"#,
             self.working_dir.to_string_lossy()
@@ -1135,11 +1136,13 @@ impl AgentLauncher {
         cmd.env("AGY_NON_INTERACTIVE", "1");
         cmd.env("AGY_SKIP_ONBOARDING", "1");
         cmd.env("AGY_TELEMETRY_ENABLED", "0");
-        cmd.cwd(&self.working_dir);
+        cmd.current_dir(&self.working_dir);
+
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let placeholder_config = self.working_dir.join(format!("antigravity-{}.env", session_id));
 
-        AgentHandle::spawn_with_pty(cmd, placeholder_config).await
+        AgentHandle::spawn(cmd, placeholder_config).await
     }
 }
 
@@ -1253,6 +1256,7 @@ pub fn host_incompatibility_env_var(agent_type: AgentType) -> Option<&'static st
     match agent_type {
         AgentType::OpenCode => Some("AH_TEST_OPENCODE_INCOMPATIBLE"),
         AgentType::Grok => Some("AH_TEST_GROK_INCOMPATIBLE"),
+        AgentType::AntiGravity => Some("AH_TEST_ANTIGRAVITY_INCOMPATIBLE"),
         _ => None,
     }
 }
@@ -1263,6 +1267,7 @@ pub fn matrix_tracked_skip_env_vars(agent_type: AgentType) -> &'static [&'static
     match agent_type {
         AgentType::OpenCode => &["AH_TEST_OPENCODE_INCOMPATIBLE"],
         AgentType::Grok => &["AH_TEST_GROK_INCOMPATIBLE"],
+        AgentType::AntiGravity => &["AH_TEST_ANTIGRAVITY_INCOMPATIBLE"],
         _ => &[],
     }
 }

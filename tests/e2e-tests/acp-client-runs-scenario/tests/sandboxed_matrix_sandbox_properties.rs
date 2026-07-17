@@ -49,6 +49,17 @@ fn require_grok_matrix_prerequisites() {
     );
 }
 
+fn require_antigravity_matrix_prerequisites() {
+    assert!(
+        which::which("agy").is_ok(),
+        "agy must be on PATH for AntiGravity sandbox-properties matrix coverage"
+    );
+    assert!(
+        which::which("llm-api-proxy").is_ok(),
+        "llm-api-proxy must be on PATH for AntiGravity sandbox-properties matrix coverage"
+    );
+}
+
 /// Test network isolation with sandboxed execution.
 ///
 /// This test verifies that network access is correctly blocked when
@@ -405,6 +416,67 @@ async fn test_grok_sandbox_profile_matrix_cell() {
     assert!(
         sandbox_result.errors.is_empty(),
         "Grok sandbox verification must have no errors: {:?}",
+        sandbox_result.errors
+    );
+}
+
+/// Covers the AntiGravity real-agent cell in the sandbox-properties REST API matrix.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_antigravity_sandbox_profile_matrix_cell() {
+    require_antigravity_matrix_prerequisites();
+
+    let caps = TestFilesystemCapabilities::detect();
+    caps.log_capabilities();
+    if !caps.sandbox_ready {
+        warn!(
+            "SKIP: Sandbox provider not available for AntiGravity sandbox-properties matrix coverage"
+        );
+        return;
+    }
+
+    let scenario_path = scenarios_dir().join("sandbox_verification/network_check_fast.yaml");
+    assert!(
+        scenario_path.exists(),
+        "Scenario file not found at {}",
+        scenario_path.display()
+    );
+
+    let config = SandboxedMatrixConfig {
+        agents: vec![AgentType::AntiGravity],
+        working_copy_modes: vec!["in_place".to_string()],
+        sandbox_profiles: vec![SandboxProfile::NetworkIsolated],
+        timeout: Duration::from_secs(180),
+        execution_modes: vec![ExecutionMode::RestApi],
+        log_dir: Some(repo_root().join("target/m13-antigravity-matrix-logs/sandbox-properties")),
+    };
+
+    let results = run_sandboxed_matrix_test(&scenario_path, &config)
+        .await
+        .expect("AntiGravity sandbox-properties REST matrix infrastructure should not fail");
+
+    info!("{}", results.detailed_report());
+
+    assert_eq!(results.cells.len(), 1);
+    assert_eq!(
+        results.skipped_count(),
+        0,
+        "AntiGravity cell must not be skipped"
+    );
+    assert_eq!(results.failed_count(), 0, "{}", results.detailed_report());
+    assert_eq!(results.passed_count(), 1, "{}", results.detailed_report());
+
+    let sandbox_result = results.cells[0]
+        .sandbox_verification
+        .as_ref()
+        .expect("NetworkIsolated AntiGravity cell must include sandbox verification");
+    assert!(
+        sandbox_result.network_isolation_ok,
+        "AntiGravity NetworkIsolated cell must observe blocked network access: {:?}",
+        sandbox_result
+    );
+    assert!(
+        sandbox_result.errors.is_empty(),
+        "AntiGravity sandbox verification must have no errors: {:?}",
         sandbox_result.errors
     );
 }
