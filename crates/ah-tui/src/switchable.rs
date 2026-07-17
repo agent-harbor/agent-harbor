@@ -522,7 +522,18 @@ impl SwitchableSession {
         // and push them onto both view models, so the render sites draw the copy
         // without re-resolving the keymap on every frame.
         session.refresh_switch_labels();
+        // Seed the native footer's `Context: N%` from the co-owned Agent Activity
+        // model so both views render the identical spine from the first frame.
+        session.sync_native_context_percent();
         session
+    }
+
+    /// Propagate the Agent Activity model's live context-window usage percentage
+    /// onto the native SessionViewer footer, so both views render the identical
+    /// `Context: N%` spine regardless of which is active. The Activity model is
+    /// the only one with a token source (it ingests every `SessionEvent`).
+    fn sync_native_context_percent(&mut self) {
+        self.native.set_footer_context_percent(self.activity.context_percent_opt());
     }
 
     /// Resolve the display string of the **primary** key currently bound to
@@ -963,7 +974,11 @@ impl SwitchableSession {
     /// model — regardless of which UI is active, so the hidden Activity model
     /// keeps catching up while the native viewer is shown.
     pub fn feed_session_event(&mut self, event: &ah_core::SessionEvent) -> bool {
-        self.activity.handle_session_event(event)
+        let changed = self.activity.handle_session_event(event);
+        // Keep the native footer's Context% in lockstep with the Activity model's
+        // live token usage (updated by `TurnComplete` events).
+        self.sync_native_context_percent();
+        changed
     }
 
     /// Feed raw PTY bytes into the native viewer's shared vt100 [`TerminalState`]

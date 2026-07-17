@@ -1550,20 +1550,99 @@ pub fn render_find_replace_modal(
     frame.render_widget(content, inner_area);
 }
 
-/// Render shortcut help modal
-pub fn render_shortcut_help_modal(
+/// Build the session-viewer keyboard-shortcut list for the `?` help modal.
+///
+/// These are the controls formerly rendered as inline chips in the Agent
+/// Activity footer, plus the runtime view-switch controls. Key labels for
+/// operations that have a keymap binding are sourced **live** from `settings`
+/// (`keymap().get_matchers(op)`) so user overrides show correctly; the
+/// card-selection / fork chords are handled by the host dashboard rather than a
+/// single keymap operation, so they use their canonical labels.
+pub fn build_session_viewer_shortcuts(
+    settings: &crate::settings::Settings,
+) -> Vec<ShortcutDisplay> {
+    use crate::settings::KeyboardOperation as Op;
+
+    let keymap = settings.keymap();
+    let key_of = |op: Op| -> String {
+        keymap.get_matchers(op).first().map(|m| m.to_string()).unwrap_or_default()
+    };
+
+    let mut entries: Vec<ShortcutDisplay> = Vec::new();
+    let mut push = |key: String, description: &str, category: &str| {
+        if !key.is_empty() {
+            entries.push(ShortcutDisplay {
+                key,
+                description: description.to_string(),
+                category: category.to_string(),
+            });
+        }
+    };
+
+    // Session-viewer navigation (moved out of the footer chips).
+    push(key_of(Op::FocusDashboard), "Dashboard", "Navigation");
+    push(
+        key_of(Op::ToggleContextSidebar),
+        "Toggle context files sidebar",
+        "Navigation",
+    );
+    push(
+        "Alt+\u{2191}\u{2193}".to_string(),
+        "Select activity card",
+        "Navigation",
+    );
+    push(
+        "Ctrl+\u{2191}\u{2193}".to_string(),
+        "Fork from selected card",
+        "Navigation",
+    );
+
+    // Runtime view-switch controls.
+    push(
+        key_of(Op::ToggleAgentActivityUi),
+        "Switch native \u{21c4} Agent Activity UI",
+        "View",
+    );
+    push(
+        key_of(Op::OpenViewSwitcher),
+        "Open the view switcher",
+        "View",
+    );
+    push(
+        key_of(Op::ShowExecutionFollower),
+        "Show sandbox execution follower pane",
+        "View",
+    );
+
+    entries
+}
+
+/// Render the `?` shortcut-help modal from a prebuilt entry list. The default
+/// `[Op] — description` rows are grouped by category; a footer line explains how
+/// to dismiss it.
+pub fn render_shortcut_help_entries(
     frame: &mut Frame,
-    _modal: &ShortcutHelpModal,
     area: Rect,
+    entries: &[ShortcutDisplay],
     theme: &Theme,
 ) {
-    // Calculate modal dimensions
-    let modal_width = 80.min(area.width - 4);
-    let modal_height = 20.min(area.height - 4);
+    let modal_width = 60.min(area.width.saturating_sub(4)).max(20);
+    // 2 chrome rows (top/bottom border) + a trailing hint line + one row per
+    // category header and entry.
+    let mut category: Option<&str> = None;
+    let mut body_rows = 0u16;
+    for e in entries {
+        if category != Some(e.category.as_str()) {
+            category = Some(e.category.as_str());
+            body_rows += 1;
+        }
+        body_rows += 1;
+    }
+    let modal_height = (body_rows + 4).min(area.height.saturating_sub(2)).max(6);
 
     let modal_area = Rect {
-        x: (area.width - modal_width) / 2,
-        y: (area.height - modal_height) / 2,
+        x: area.x + (area.width.saturating_sub(modal_width)) / 2,
+        y: area.y + (area.height.saturating_sub(modal_height)) / 2,
         width: modal_width,
         height: modal_height,
     };
@@ -1576,7 +1655,6 @@ pub fn render_shortcut_help_modal(
     frame.render_widget(Clear, shadow_area);
     frame.render_widget(shadow, shadow_area);
 
-    // Main modal
     let title_line = Line::from(vec![
         Span::raw("┤").fg(theme.primary),
         Span::raw(" Keyboard Shortcuts ")
@@ -1597,10 +1675,46 @@ pub fn render_shortcut_help_modal(
     let inner_area = modal_block.inner(modal_area);
     frame.render_widget(modal_block, modal_area);
 
-    // Content placeholder - would show keyboard shortcuts
-    let content = Paragraph::new("Keyboard shortcuts would be listed here...")
-        .style(Style::default().fg(theme.text));
+    // Build the content lines: category headers + `key — description` rows.
+    let key_col = entries.iter().map(|e| e.key.chars().count()).max().unwrap_or(0);
+    let mut lines: Vec<Line> = Vec::new();
+    let mut category: Option<&str> = None;
+    for e in entries {
+        if category != Some(e.category.as_str()) {
+            category = Some(e.category.as_str());
+            lines.push(Line::from(vec![Span::styled(
+                e.category.clone(),
+                Style::default().fg(theme.muted).add_modifier(Modifier::BOLD),
+            )]));
+        }
+        let pad = " ".repeat(key_col.saturating_sub(e.key.chars().count()));
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{}{}", e.key, pad),
+                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ", Style::default().fg(theme.text)),
+            Span::styled(e.description.clone(), Style::default().fg(theme.text)),
+        ]));
+    }
+    lines.push(Line::from(vec![Span::styled(
+        "Press ? or Esc to close",
+        Style::default().fg(theme.muted),
+    )]));
+
+    let content = Paragraph::new(lines).style(Style::default().fg(theme.text));
     frame.render_widget(content, inner_area);
+}
+
+/// Render shortcut help modal (legacy entry point; delegates to
+/// [`render_shortcut_help_entries`] using the modal's stored entries).
+pub fn render_shortcut_help_modal(
+    frame: &mut Frame,
+    modal: &ShortcutHelpModal,
+    area: Rect,
+    theme: &Theme,
+) {
+    render_shortcut_help_entries(frame, area, &modal.entries, theme);
 }
 
 /// Render modal input line helper.
