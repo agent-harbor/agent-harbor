@@ -1705,6 +1705,8 @@ impl PlanRefineArgs {
             instant: self.instant,
             until_converged: self.until_converged,
             rounds: self.rounds,
+            review_only: false,
+            apply_findings: None,
             auto_answer: self.auto_answer,
             domain: crate::spec::RefinementDomain::Plan,
         }

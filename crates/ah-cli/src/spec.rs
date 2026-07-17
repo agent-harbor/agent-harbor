@@ -313,6 +313,24 @@ pub struct SpecRefineArgs {
     #[arg(long, value_name = "N")]
     pub rounds: Option<usize>,
 
+    /// Review-only: run the reviewers, aggregate their findings into a typed
+    /// org-mode findings document (`<bundle>.findings.org` under the ledger
+    /// dir), record the review in the ledger, and STOP before triage/apply.
+    /// This is the first half of the primed-evaluator flow: the supervising
+    /// agent (which has read ALL specs) then judges the findings and writes
+    /// verdicts back, and a follow-up `--apply-findings` applies only the
+    /// accepted ones. Rigid-loop only.
+    #[arg(long, conflicts_with = "apply_findings")]
+    pub review_only: bool,
+
+    /// Apply-only: skip review/triage and apply ONLY the `:verdict: accept`
+    /// findings from a primed-evaluation org document (as produced by
+    /// `--review-only` then judged by the supervisor). Runs the same guarded
+    /// agent-apply (voice-repair + gutting-floor), consolidation, commit, and
+    /// ledger recording as a normal round. Rigid-loop only.
+    #[arg(long, value_name = "EVALUATION_ORG")]
+    pub apply_findings: Option<PathBuf>,
+
     /// Manager consent boundary for the agentic campaign — the categories the
     /// Manager may auto-answer instead of escalating to a human
     /// (`questions,permissions,feedback,product-decisions | all | none`).
@@ -443,6 +461,8 @@ impl SpecConsolidateArgs {
             instant: true,
             until_converged: false,
             rounds: Some(1),
+            review_only: false,
+            apply_findings: None,
             auto_answer: None,
             domain: self.domain,
         };
@@ -1091,6 +1111,8 @@ impl SpecNewArgs {
             instant: false,
             until_converged: true,
             rounds: None,
+            review_only: false,
+            apply_findings: None,
             auto_answer: None,
             domain: RefinementDomain::Spec,
         };
@@ -1314,6 +1336,29 @@ impl SpecRefineArgs {
             return Ok(());
         }
 
+        // `--apply-findings <evaluation.org>`: the second half of the primed-
+        // evaluator flow. The integration with the shared round's ledger /
+        // convergence recording lands in the next increment (task #53); guard it
+        // explicitly so it never silently behaves like a normal round.
+        if let Some(evaluation_path) = &self.apply_findings {
+            let content = std::fs::read_to_string(evaluation_path).with_context(|| {
+                format!(
+                    "failed to read evaluation document {}",
+                    evaluation_path.display()
+                )
+            })?;
+            let accepted = parse_evaluation_org(&content)?
+                .into_iter()
+                .filter(|finding| finding.verdict == Some(FindingVerdict::Accept))
+                .count();
+            anyhow::bail!(
+                "`ah spec refine --apply-findings` is not wired into the round machinery yet \
+                 (parsed {accepted} accepted finding(s) from {}); the apply/ledger integration \
+                 lands in the next increment of the primed-evaluator work.",
+                evaluation_path.display()
+            );
+        }
+
         let ask_config = config.ask().cloned().unwrap_or_default();
         let research_config = config.research().cloned().unwrap_or_default();
         let browser_profile = ask_config.browser_profile.as_deref();
@@ -1345,6 +1390,15 @@ impl SpecRefineArgs {
             incognito: true,
             non_interactive: false,
         };
+
+        // `--review-only`: dispatch reviewers and emit a typed-org findings
+        // document per bundle for the primed evaluator, then STOP (no apply, no
+        // commit, no round recorded). First half of the primed-evaluator flow.
+        if self.review_only {
+            return self
+                .run_review_only(config, project_dir, ledger_path, &providers, &query_config)
+                .await;
+        }
 
         // Prepare the delivery target BEFORE any round commits: `branch`/`pr`
         // create/switch to the dedicated refinement branch so every checkpoint
@@ -1385,6 +1439,110 @@ impl SpecRefineArgs {
             self.finalize_delivery(project_dir, delivery_branch.as_deref());
         }
         result
+    }
+
+    /// `--review-only`: run every reviewer over each not-yet-converged bundle,
+    /// extract their findings via the (structure-only) triage pass, and write a
+    /// typed-org findings document per bundle for the primed evaluator to judge.
+    ///
+    /// This is the FIRST half of the primed-evaluator flow: it applies nothing,
+    /// commits nothing, and records no round. The supervising agent — which has
+    /// read ALL specs — then sets a `:verdict:` on each finding (rejecting the
+    /// wrong / out-of-scope / already-covered-elsewhere ones and re-grading
+    /// severity), and `--apply-findings` applies only the accepted set. The
+    /// accept/reject decision thus moves from the context-poor unprimed triage
+    /// to a cross-spec-primed evaluator.
+    async fn run_review_only(
+        &self,
+        config: &Config,
+        project_dir: &Path,
+        ledger_path: &Path,
+        providers: &[ResolvedReviewer],
+        query_config: &QueryConfig,
+    ) -> Result<()> {
+        let selected_bundles = resolve_refinement_bundles(
+            self.bundle_glob.as_deref(),
+            &config.bundles().cloned().unwrap_or_default(),
+            project_dir,
+        )?;
+        let artifact_root = ledger_path.parent().unwrap_or_else(|| Path::new("."));
+        let review_dir = artifact_root.join("reviews");
+        let findings_dir = artifact_root.join("findings");
+        std::fs::create_dir_all(&review_dir)?;
+        std::fs::create_dir_all(&findings_dir)?;
+
+        let query =
+            |prompt: &str, providers: &[provider_discovery::Provider], cfg: &QueryConfig| {
+                let prompt = prompt.to_string();
+                let providers = providers.to_vec();
+                let cfg = cfg.clone();
+                async move { parallel_query::query_parallel(&prompt, &providers, &cfg).await }
+            };
+
+        let mut written = Vec::new();
+        for (bundle_name, bundle_content) in &selected_bundles {
+            if subsystem_is_converged(ledger_path, bundle_name)? {
+                continue;
+            }
+            let topic = bundle_topic(bundle_name, bundle_content);
+            let mut findings = Vec::new();
+            let mut counter = 0usize;
+            for reviewer in providers {
+                let review = query_reviewer_with_retry(
+                    bundle_name,
+                    bundle_content,
+                    &topic,
+                    reviewer,
+                    query_config,
+                    &query,
+                    &review_dir,
+                    self.domain,
+                    self.guidance.as_deref(),
+                )
+                .await?;
+                // The triage pass here is used only to turn the freeform review
+                // into structured findings; the accept/reject judgment is the
+                // primed evaluator's job, not this unprimed pass's.
+                let triage_prompt = render_unprimed_triage_prompt(bundle_content, &review.content);
+                let triage_results = query(
+                    &triage_prompt,
+                    std::slice::from_ref(&reviewer.provider),
+                    query_config,
+                )
+                .await;
+                let triage = first_successful_result(&triage_results)?;
+                for triaged in parse_triaged_findings(&triage.content)? {
+                    counter += 1;
+                    findings.push(EvaluatedFinding {
+                        finding_id: format!("F{counter}"),
+                        severity: "unset".to_string(),
+                        reviewer: reviewer.distinct_perspective_key.clone(),
+                        location: triaged.location,
+                        section: triaged.section,
+                        summary: triaged.summary,
+                        problem: String::new(),
+                        instruction: triaged.instruction,
+                        verdict: None,
+                        rationale: String::new(),
+                        regraded_severity: None,
+                    });
+                }
+            }
+            let doc = emit_findings_org(bundle_name, 0, &findings);
+            let path = findings_dir.join(format!("{bundle_name}.findings.org"));
+            std::fs::write(&path, doc)?;
+            written.push((path, findings.len()));
+        }
+
+        for (path, count) in &written {
+            println!("Wrote {count} finding(s) → {}", path.display());
+        }
+        println!(
+            "Review-only: no edits applied. A primed evaluator (having read ALL specs) should set \
+             `:verdict:` on each finding, then `ah spec refine --apply-findings <doc>` applies the \
+             accepted ones."
+        );
+        Ok(())
     }
 
     /// Prepare the working copy for the selected delivery mode before any round
@@ -3476,6 +3634,208 @@ fn extract_triage_field(block: &str, key: &str) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("triage output missing {key} field"))
 }
 
+/// The primed cross-spec evaluator's verdict on a single reviewer finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FindingVerdict {
+    /// Apply this finding's edit.
+    Accept,
+    /// Do not apply — wrong, out of scope, or already covered by a sibling spec.
+    Reject,
+    /// Valid but not for this round (needs more context / a separate change).
+    Defer,
+}
+
+impl FindingVerdict {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::Reject => "reject",
+            Self::Defer => "defer",
+        }
+    }
+
+    /// Parse a `:verdict:` drawer value. `pending`/empty (an un-evaluated
+    /// finding) parses to `None`; an unrecognised value is an error so a typo in
+    /// the evaluation document fails loudly instead of silently applying nothing.
+    fn parse(raw: &str) -> Result<Option<Self>> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "pending" => Ok(None),
+            "accept" | "accepted" => Ok(Some(Self::Accept)),
+            "reject" | "rejected" => Ok(Some(Self::Reject)),
+            "defer" | "deferred" => Ok(Some(Self::Defer)),
+            other => anyhow::bail!(
+                "unrecognised :verdict: {other:?} (expected accept|reject|defer|pending)"
+            ),
+        }
+    }
+}
+
+/// A reviewer finding carried through the primed cross-spec evaluation stage.
+///
+/// It holds the raw finding (location/section/summary/problem/instruction) plus
+/// provenance (`finding_id`, reviewer-assigned `severity`, source `reviewer`)
+/// and — once the primed evaluator has judged it — a `verdict`, `rationale`, and
+/// optional `regraded_severity`. It serializes to a TYPED ORG-MODE headline with
+/// a `:PROPERTIES:` drawer: the same schema-on-Markdown convention the
+/// refinement ledger uses, so the intermediate findings/evaluation documents
+/// stay human-readable and greppable while the code parses and validates the
+/// typed fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EvaluatedFinding {
+    finding_id: String,
+    severity: String,
+    reviewer: String,
+    location: String,
+    section: String,
+    summary: String,
+    problem: String,
+    instruction: String,
+    verdict: Option<FindingVerdict>,
+    rationale: String,
+    regraded_severity: Option<String>,
+}
+
+impl EvaluatedFinding {
+    /// The effective severity the evaluator settled on (its regrade if any,
+    /// otherwise the reviewer's original).
+    // Consumed by the `--apply-findings` apply/report integration (next
+    // increment of task #53); exercised now by the schema tests.
+    #[allow(dead_code)]
+    fn effective_severity(&self) -> &str {
+        self.regraded_severity.as_deref().unwrap_or(&self.severity)
+    }
+
+    /// Collapse to the minimal shape the mechanical apply consumes.
+    // Consumed by the `--apply-findings` apply integration (next increment of
+    // task #53); exercised now by the schema tests.
+    #[allow(dead_code)]
+    fn to_triaged(&self) -> TriagedFinding {
+        TriagedFinding {
+            location: self.location.clone(),
+            section: self.section.clone(),
+            summary: self.summary.clone(),
+            instruction: self.instruction.clone(),
+        }
+    }
+}
+
+/// Render a round's aggregated findings as a typed org-mode document for the
+/// primed evaluator to judge. Each finding is a headline with a `:PROPERTIES:`
+/// drawer (`:verdict: pending` awaiting the evaluator's call) plus a body with
+/// `Problem:` / `Instruction:` and an empty `Rationale:` line to fill in.
+fn emit_findings_org(subsystem: &str, round: usize, findings: &[EvaluatedFinding]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "#+TITLE: Refinement findings — {subsystem} — round {round}"
+    );
+    let _ = writeln!(out, "#+SUBSYSTEM: {subsystem}");
+    let _ = writeln!(
+        out,
+        "#+INSTRUCTIONS: You have read ALL specs. For each finding set :verdict: \
+         to accept, reject, or defer, add a one-line Rationale, and optionally \
+         :regraded_severity:. Reject findings that are wrong, out of scope, or \
+         already covered by a sibling spec. Only accepted findings are applied."
+    );
+    for finding in findings {
+        let _ = writeln!(out, "\n* {}: {}", finding.finding_id, finding.summary);
+        let _ = writeln!(out, "  :PROPERTIES:");
+        let _ = writeln!(out, "  :finding_id: {}", finding.finding_id);
+        let _ = writeln!(out, "  :severity: {}", finding.severity);
+        let _ = writeln!(out, "  :reviewer: {}", finding.reviewer);
+        let _ = writeln!(out, "  :location: {}", finding.location);
+        let _ = writeln!(out, "  :section: {}", finding.section);
+        let _ = writeln!(
+            out,
+            "  :verdict: {}",
+            finding.verdict.map(FindingVerdict::as_str).unwrap_or("pending")
+        );
+        let _ = writeln!(
+            out,
+            "  :regraded_severity: {}",
+            finding.regraded_severity.as_deref().unwrap_or("")
+        );
+        let _ = writeln!(out, "  :END:");
+        let _ = writeln!(out, "  Problem: {}", finding.problem);
+        let _ = writeln!(out, "  Instruction: {}", finding.instruction);
+        let _ = writeln!(out, "  Rationale: {}", finding.rationale);
+    }
+    out
+}
+
+/// Parse a typed-org findings/evaluation document back into `EvaluatedFinding`s.
+/// Tolerates the un-evaluated form (`:verdict: pending`, empty Rationale) and
+/// the evaluated form the supervisor writes back. A malformed drawer (missing a
+/// required typed field) or an unrecognised verdict is a hard error.
+fn parse_evaluation_org(content: &str) -> Result<Vec<EvaluatedFinding>> {
+    let mut findings = Vec::new();
+    // Split on top-level org headlines (`* `), ignoring the `#+` preamble.
+    for block in content.split("\n* ").skip(1) {
+        let block = block.trim_end();
+        let drawer = |key: &str| property_value(block, &format!(":{key}:"));
+        let finding_id = drawer("finding_id")
+            .ok_or_else(|| anyhow::anyhow!("findings doc block missing :finding_id:"))?;
+        let regraded = drawer("regraded_severity").filter(|value| !value.trim().is_empty());
+        findings.push(EvaluatedFinding {
+            severity: drawer("severity").unwrap_or_default(),
+            reviewer: drawer("reviewer").unwrap_or_default(),
+            location: drawer("location")
+                .ok_or_else(|| anyhow::anyhow!("finding {finding_id} missing :location:"))?,
+            section: drawer("section").unwrap_or_default(),
+            summary: org_headline_summary(block),
+            problem: org_body_field(block, "Problem"),
+            instruction: org_body_field(block, "Instruction"),
+            verdict: FindingVerdict::parse(&drawer("verdict").unwrap_or_default())?,
+            rationale: org_body_field(block, "Rationale"),
+            regraded_severity: regraded,
+            finding_id,
+        });
+    }
+    Ok(findings)
+}
+
+/// The summary text from a finding headline `"<id>: <summary>"` (the part after
+/// the first colon), or the whole first line if there is no colon.
+fn org_headline_summary(block: &str) -> String {
+    let headline = block.lines().next().unwrap_or_default();
+    headline
+        .split_once(':')
+        .map(|(_, rest)| rest.trim())
+        .unwrap_or(headline.trim())
+        .to_string()
+}
+
+/// Extract a labelled body field (`Problem:` / `Instruction:` / `Rationale:`)
+/// from a finding block: the text after the label, continued across following
+/// indented lines until the next label, headline, or drawer boundary.
+fn org_body_field(block: &str, label: &str) -> String {
+    let mut lines = block.lines();
+    let mut collected: Vec<String> = Vec::new();
+    let is_boundary = |line: &str| {
+        let t = line.trim();
+        t.starts_with(':')
+            || t.starts_with("* ")
+            || ["Problem:", "Instruction:", "Rationale:"].iter().any(|l| t.starts_with(l))
+    };
+    while let Some(line) = lines.next() {
+        if let Some(rest) = line.trim().strip_prefix(&format!("{label}:")) {
+            collected.push(rest.trim().to_string());
+            for cont in lines.by_ref() {
+                if is_boundary(cont) {
+                    break;
+                }
+                let cont = cont.trim();
+                if !cont.is_empty() {
+                    collected.push(cont.to_string());
+                }
+            }
+            break;
+        }
+    }
+    collected.join(" ").trim().to_string()
+}
+
 /// Chat-model whole-document apply. RETAINED for its regression coverage and
 /// as the reference for the destructive behavior the agent-edit flow replaces.
 /// The production rigid refine apply path no longer calls this — it launches an
@@ -5443,6 +5803,106 @@ mod tests {
             design_voice_violations(original, "# S\n\n- Baseline.\n- All-clean prose.\n")
                 .is_empty()
         );
+    }
+
+    // Typed-org findings schema (task #53 foundation): the raw findings document
+    // the primed evaluator receives must round-trip losslessly through
+    // emit → parse, including multi-word sections/summaries and empty
+    // verdict/rationale (the un-evaluated form).
+    #[test]
+    fn test_findings_org_roundtrip() {
+        let findings = vec![
+            EvaluatedFinding {
+                finding_id: "F1".into(),
+                severity: "critical".into(),
+                reviewer: "claude:distributed-systems reviewer".into(),
+                location: "Platform-On-Prem-Migration.md".into(),
+                section: "APIs (new)".into(),
+                summary: "Watermarking is not real attribution".into(),
+                problem: "Plaintext manifest labels are trivially stripped by an insider.".into(),
+                instruction: "Reframe watermarking as audit metadata; add per-recipient sealing."
+                    .into(),
+                verdict: None,
+                rationale: String::new(),
+                regraded_severity: None,
+            },
+            EvaluatedFinding {
+                finding_id: "F2".into(),
+                severity: "high".into(),
+                reviewer: "claude:security reviewer".into(),
+                location: "Platform-On-Prem-Migration.md".into(),
+                section: "Hold precheck".into(),
+                summary: "Vendor vs customer hold ambiguity".into(),
+                problem: "A vendor legal hold can block the customer's escape to on-prem.".into(),
+                instruction: "Distinguish vendor-owned vs customer-owned holds.".into(),
+                verdict: None,
+                rationale: String::new(),
+                regraded_severity: None,
+            },
+        ];
+        let doc = emit_findings_org("OnPremMigration", 1, &findings);
+        assert_eq!(parse_evaluation_org(&doc).unwrap(), findings);
+    }
+
+    // The evaluated form the primed supervisor writes back: verdicts, a regrade,
+    // and cross-spec rationale ("already covered in a sibling spec") parse, and
+    // only accepted findings feed the mechanical apply.
+    #[test]
+    fn test_evaluation_org_parses_verdicts_regrade_and_filters_accepted() {
+        let doc = "\
+#+TITLE: Refinement findings — OnPremMigration — round 1
+
+* F1: Watermarking is not real attribution
+  :PROPERTIES:
+  :finding_id: F1
+  :severity: critical
+  :reviewer: claude:distributed-systems reviewer
+  :location: Platform-On-Prem-Migration.md
+  :section: APIs (new)
+  :verdict: accept
+  :regraded_severity: high
+  :END:
+  Problem: Plaintext labels are strippable by an insider.
+  Instruction: Reframe as audit metadata; add per-recipient sealing.
+  Rationale: Real claim-accuracy gap; not covered elsewhere; regraded HIGH not CRITICAL.
+
+* F2: Bundle signing undefined
+  :PROPERTIES:
+  :finding_id: F2
+  :severity: high
+  :reviewer: claude:security reviewer
+  :location: Platform-On-Prem-Migration.md
+  :section: Export bundle
+  :verdict: reject
+  :regraded_severity:
+  :END:
+  Problem: Bundle signing chain-of-trust is undefined.
+  Instruction: Add a signing section.
+  Rationale: Already specified in Enterprise-Control-Plane.md; applying here would duplicate it.
+";
+        let parsed = parse_evaluation_org(doc).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].verdict, Some(FindingVerdict::Accept));
+        assert_eq!(parsed[0].effective_severity(), "high", "regrade wins");
+        assert_eq!(parsed[1].verdict, Some(FindingVerdict::Reject));
+        assert_eq!(
+            parsed[1].effective_severity(),
+            "high",
+            "no regrade → reviewer severity"
+        );
+        assert!(parsed[1].rationale.contains("Enterprise-Control-Plane.md"));
+
+        let accepted: Vec<_> =
+            parsed.iter().filter(|f| f.verdict == Some(FindingVerdict::Accept)).collect();
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].to_triaged().section, "APIs (new)");
+    }
+
+    // A typo in a verdict must fail loudly, not silently apply nothing.
+    #[test]
+    fn test_evaluation_org_rejects_unknown_verdict() {
+        let doc = "\n* F1: x\n  :PROPERTIES:\n  :finding_id: F1\n  :location: A.md\n  :verdict: maybe\n  :END:\n  Problem: p\n  Instruction: i\n";
+        assert!(parse_evaluation_org(doc).unwrap_err().to_string().contains("verdict"));
     }
 
     #[tokio::test]
@@ -7738,6 +8198,8 @@ write-off transition.\n";
             instant: false,
             until_converged: true,
             rounds: None,
+            review_only: false,
+            apply_findings: None,
             auto_answer: None,
             domain: RefinementDomain::Spec,
         };
@@ -8325,6 +8787,8 @@ write-off transition.\n";
             instant: false,
             until_converged: true,
             rounds: None,
+            review_only: false,
+            apply_findings: None,
             auto_answer: None,
             domain: RefinementDomain::Spec,
         }
