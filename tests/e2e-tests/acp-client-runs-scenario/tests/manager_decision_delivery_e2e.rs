@@ -351,9 +351,15 @@ async fn e2e_manager_decision_delivered_live_and_dormant() {
         1,
         "one continuation pushed to the live session"
     );
+    // The continuation is delivered as a `Manager` participant, so it MUST
+    // carry the `[from: Manager]` attribution header (Multi-Participant M2
+    // deliverable 1; see specs/Public/Multi-Participant-Sessions.md, the
+    // "Manager-marked messages" section and the sender→header table). This is
+    // what lets the receiving agent distinguish a Manager coordination
+    // instruction from a human request in its own context.
     assert_eq!(
         live_msgs[0].1,
-        "Great progress — please continue with the next step."
+        "[from: Manager]\nGreat progress — please continue with the next step."
     );
 
     // Give the proxies a beat to flush, then let the handles drop (kills them).
