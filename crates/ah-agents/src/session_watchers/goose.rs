@@ -35,12 +35,14 @@
 //! }
 //! ```
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ah_core::observed_events::AgentType;
 use async_trait::async_trait;
+use rusqlite::{Connection, OpenFlags};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::mpsc;
@@ -245,6 +247,216 @@ impl GooseSessionWatcher {
         }
     }
 
+    /// Convert a single Goose SQLite `messages.content_json` block into a
+    /// `SessionEntryType`.
+    ///
+    /// Current Goose persists sessions to a SQLite `sessions.db` (not the
+    /// reverse-engineered JSONL format the [`GooseHeader`]/[`GooseMessage`]
+    /// types model). Each `messages.content_json` is a JSON array of tagged
+    /// blocks:
+    ///
+    /// - text:         `{"type":"text","text":"..."}`
+    /// - toolRequest:  `{"type":"toolRequest","id":"call_1",
+    ///                    "toolCall":{"status":"success",
+    ///                                "value":{"name":"developer__shell",
+    ///                                         "arguments":{...}}}}`
+    /// - toolResponse: `{"type":"toolResponse","id":"call_1",
+    ///                    "toolResult":{"status":"success",
+    ///                                  "value":{"content":[...],"isError":false}}}`
+    ///
+    /// Tool-response messages carry the `user` role in the DB, but we classify
+    /// by block type first so they surface as `ToolResult`, not `UserMessage`.
+    fn sqlite_content_block_to_entry(
+        block: &serde_json::Value,
+        role: &str,
+    ) -> Option<SessionEntryType> {
+        match block.get("type").and_then(|t| t.as_str()).unwrap_or_default() {
+            "text" => {
+                let text =
+                    block.get("text").and_then(|t| t.as_str()).unwrap_or_default().to_string();
+                if role == "user" {
+                    Some(SessionEntryType::UserMessage { content: text })
+                } else {
+                    Some(SessionEntryType::AgentMessage {
+                        content: text,
+                        is_thinking: false,
+                    })
+                }
+            }
+            "toolRequest" => {
+                let id = block.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                let call = block.get("toolCall");
+                let value = call.and_then(|c| c.get("value")).or(call);
+                let tool_name = value
+                    .and_then(|v| v.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let args = value
+                    .and_then(|v| v.get("arguments"))
+                    .cloned()
+                    .unwrap_or(serde_json::json!({}));
+                Some(SessionEntryType::ToolUse {
+                    tool_name,
+                    tool_id: Some(id),
+                    args,
+                })
+            }
+            "toolResponse" => {
+                let id = block.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                let result = block.get("toolResult");
+                let status = result.and_then(|r| r.get("status")).and_then(|v| v.as_str());
+                let is_error_flag = result
+                    .and_then(|r| r.get("value"))
+                    .and_then(|v| v.get("isError"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let is_error = matches!(status, Some("error")) || is_error_flag;
+                let content =
+                    result.and_then(|r| r.get("value")).map(|v| v.to_string()).unwrap_or_default();
+                Some(SessionEntryType::ToolResult {
+                    tool_id: id,
+                    content,
+                    is_error,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Read the most recently updated session's messages from a Goose SQLite
+    /// `sessions.db`, emitting only blocks not seen in a previous poll.
+    fn read_latest_sqlite_events(
+        db_path: &Path,
+        seen_blocks: &mut HashSet<String>,
+        start_from_end: bool,
+        event_index: &mut u64,
+    ) -> SessionWatcherResult<Vec<SessionFileEvent>> {
+        let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+
+        let session_id = match conn.query_row(
+            "SELECT id FROM sessions ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 1",
+            [],
+            |row| row.get::<_, String>(0),
+        ) {
+            Ok(id) => id,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(Vec::new()),
+            Err(e) => return Err(SessionWatcherError::Io(std::io::Error::other(e))),
+        };
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, role, content_json FROM messages \
+                 WHERE session_id = ?1 \
+                 ORDER BY created_timestamp, id",
+            )
+            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+        let mut rows = stmt
+            .query([&session_id])
+            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+
+        let mut events = Vec::new();
+        while let Some(row) =
+            rows.next().map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?
+        {
+            let message_row_id: i64 =
+                row.get(0).map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+            let role: String =
+                row.get(1).map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+            let content_json: String =
+                row.get(2).map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+            let blocks: serde_json::Value = serde_json::from_str(&content_json).map_err(|e| {
+                SessionWatcherError::JsonParse {
+                    offset: *event_index,
+                    message: format!("Failed to parse Goose SQLite content_json: {e}"),
+                }
+            })?;
+            let Some(array) = blocks.as_array() else {
+                continue;
+            };
+            for (block_idx, block) in array.iter().enumerate() {
+                let block_key = format!("{message_row_id}:{block_idx}");
+                if !seen_blocks.insert(block_key) {
+                    continue;
+                }
+                if start_from_end {
+                    continue;
+                }
+                if let Some(entry_type) = Self::sqlite_content_block_to_entry(block, &role) {
+                    let mut event = SessionFileEvent::new(
+                        format!("goose-sqlite-{}", Uuid::new_v4()),
+                        entry_type,
+                        *event_index,
+                        AgentType::Goose,
+                    );
+                    event.raw_json = Some(block.to_string());
+                    events.push(event);
+                    *event_index += 1;
+                }
+            }
+        }
+
+        Ok(events)
+    }
+
+    /// Poll a Goose SQLite `sessions.db`, forwarding newly-appended message
+    /// blocks as [`SessionFileEvent`]s. Mirrors the OpenCode SQLite watch loop.
+    async fn watch_loop_sqlite(
+        db_path: PathBuf,
+        running: Arc<AtomicBool>,
+        events_seen: Arc<AtomicU64>,
+        event_tx: mpsc::Sender<SessionFileEvent>,
+        mut shutdown_rx: mpsc::Receiver<()>,
+        start_from_end: bool,
+    ) {
+        let mut seen_blocks: HashSet<String> = HashSet::new();
+        let mut event_index = events_seen.load(Ordering::Relaxed);
+        let mut first_read = true;
+
+        loop {
+            if !running.load(Ordering::Relaxed) {
+                return;
+            }
+            if shutdown_rx.try_recv().is_ok() {
+                running.store(false, Ordering::Relaxed);
+                return;
+            }
+            if !db_path.exists() {
+                tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                continue;
+            }
+
+            let skip_existing = start_from_end && first_read;
+            match Self::read_latest_sqlite_events(
+                &db_path,
+                &mut seen_blocks,
+                skip_existing,
+                &mut event_index,
+            ) {
+                Ok(events) => {
+                    first_read = false;
+                    for event in events {
+                        if event_tx.send(event).await.is_err() {
+                            running.store(false, Ordering::Relaxed);
+                            return;
+                        }
+                        events_seen.store(event_index, Ordering::Relaxed);
+                    }
+                }
+                Err(e) => {
+                    trace!(
+                        "GooseSessionWatcher: SQLite read failed for {}: {}",
+                        db_path.display(),
+                        e
+                    );
+                }
+            }
+
+            tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+        }
+    }
+
     /// Watch the file and emit events on the channel.
     async fn watch_loop(
         session_path: PathBuf,
@@ -422,16 +634,34 @@ impl SessionFileWatcher for GooseSessionWatcher {
         let running = self.running.clone();
         let offset = self.offset.clone();
 
+        // Current Goose persists a SQLite `sessions.db`; older releases used
+        // per-session JSONL files. Dispatch on the extension so both formats are
+        // supported (the JSONL path preserves backwards compatibility with
+        // existing fixtures and tests).
+        let is_sqlite = session_path.extension().is_some_and(|ext| ext == "db");
+
         tokio::spawn(async move {
-            Self::watch_loop(
-                session_path,
-                running,
-                offset,
-                event_tx,
-                shutdown_rx,
-                start_from_end,
-            )
-            .await;
+            if is_sqlite {
+                Self::watch_loop_sqlite(
+                    session_path,
+                    running,
+                    offset,
+                    event_tx,
+                    shutdown_rx,
+                    start_from_end,
+                )
+                .await;
+            } else {
+                Self::watch_loop(
+                    session_path,
+                    running,
+                    offset,
+                    event_tx,
+                    shutdown_rx,
+                    start_from_end,
+                )
+                .await;
+            }
         });
 
         debug!(

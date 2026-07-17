@@ -796,6 +796,7 @@ fn build_default_task_executor(
         config.config_file.clone(),
         config.execution.agent_env_overrides.clone(),
     )
+    .with_expected_events_bridge(config.execution.expected_events_socket_path.clone())
     .with_provider_native_image_launcher(default_provider_native_image_launcher(
         config.starting_point.as_ref(),
     ))

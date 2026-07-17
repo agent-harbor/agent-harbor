@@ -985,6 +985,35 @@ pub struct TaskExecutor {
     /// Native session-file watchers consult the same overrides so per-test
     /// agent homes can be resolved without reading process-global environment.
     agent_env_overrides: Vec<(String, String)>,
+    /// Whether the proxy -> AHR tool-event bridge is enabled
+    /// (Agent-Test-Matrix-Completion M4).
+    ///
+    /// When true (and [`Self::expected_events_socket_path`] is set), each
+    /// session connects to the LLM proxy's notification socket, buffers the
+    /// proxy-observed tool calls, and — at session end, only when no
+    /// authoritative source already wrote tool events — mirrors them into the
+    /// AHR as `ToolUse` events. This is the sole tool-boundary source for a
+    /// non-ACP agent with no native session-file watcher (gemini/qwen/copilot).
+    enable_proxy_ahr_tool_bridge: bool,
+    /// Proxy-observed tool calls buffered per session, keyed by session ID.
+    ///
+    /// Populated by the per-session expected-events client task and drained
+    /// once at session end by [`Self::flush_proxy_tool_events_to_ahr`].
+    proxy_tool_event_buffers: Arc<Mutex<HashMap<String, Vec<ProxyObservedTool>>>>,
+}
+
+/// A single tool call the LLM proxy observed in a model response, captured for
+/// the proxy -> AHR tool-event bridge (Agent-Test-Matrix-Completion M4).
+#[derive(Debug, Clone)]
+struct ProxyObservedTool {
+    /// Sequential index in the proxy's expected-event timeline. Used to emit
+    /// synthetic tool-use events in the order the proxy observed the calls.
+    event_index: u32,
+    /// Tool name as observed by the proxy (e.g. `write_file`, `run_command`).
+    tool_name: String,
+    /// Tool-use / call id from the LLM response, used as the AHR event's
+    /// `tool_execution_id` and to de-duplicate repeated notifications.
+    tool_use_id: String,
 }
 
 impl TaskExecutor {
@@ -1090,7 +1119,27 @@ impl TaskExecutor {
             filtered_snapshot_policies: Arc::new(Mutex::new(HashMap::new())),
             expected_events_socket_path,
             agent_env_overrides: Vec::new(),
+            enable_proxy_ahr_tool_bridge: false,
+            proxy_tool_event_buffers: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Enable the proxy -> AHR tool-event bridge for a non-ACP agent that has
+    /// no native session-file watcher (Agent-Test-Matrix-Completion M4).
+    ///
+    /// When `socket_path` is `Some`, the executor connects to the LLM proxy's
+    /// expected-events notification socket for every session and, at session
+    /// end, mirrors the proxy-observed tool calls into the AHR — but only when
+    /// no authoritative source (ACP bridge / native session-file watcher) has
+    /// already written tool events, so ACP and native-file agents are left
+    /// untouched (no double-emit). `None` leaves the bridge disabled (the
+    /// default), so production and unrelated tests are unaffected.
+    pub fn with_expected_events_bridge(mut self, socket_path: Option<PathBuf>) -> Self {
+        if socket_path.is_some() {
+            self.enable_proxy_ahr_tool_bridge = true;
+            self.expected_events_socket_path = socket_path;
+        }
+        self
     }
 
     /// Access the starting point provider for workspace snapshot management.
@@ -1204,6 +1253,8 @@ impl TaskExecutor {
             filtered_snapshot_policies: Arc::clone(&self.filtered_snapshot_policies),
             expected_events_socket_path: self.expected_events_socket_path.clone(),
             agent_env_overrides: self.agent_env_overrides.clone(),
+            enable_proxy_ahr_tool_bridge: self.enable_proxy_ahr_tool_bridge,
+            proxy_tool_event_buffers: Arc::clone(&self.proxy_tool_event_buffers),
         })
     }
 
@@ -2711,6 +2762,21 @@ impl TaskExecutor {
             );
         }
 
+        // Proxy -> AHR tool-event bridge (Agent-Test-Matrix-Completion M4).
+        // Connect to the LLM proxy's notification socket NOW — before the agent
+        // boots and issues its first LLM request — so the client is subscribed
+        // when the proxy broadcasts its expected tool-use events (the broadcast
+        // channel does not replay events sent before a subscriber exists).
+        if self.enable_proxy_ahr_tool_bridge && self.expected_events_socket_path.is_some() {
+            if let Err(e) = self.start_proxy_tool_event_client(session_id).await {
+                warn!(
+                    session_id = %session_id,
+                    error = %e,
+                    "Failed to start proxy tool-event client, continuing without it"
+                );
+            }
+        }
+
         Ok(())
     }
 
@@ -3928,6 +3994,13 @@ impl TaskExecutor {
                 ),
             };
             self.await_session_file_watcher(&session_id).await;
+
+            // Proxy -> AHR tool-event bridge (Agent-Test-Matrix-Completion M4):
+            // now that the native session-file watcher has drained, mirror any
+            // proxy-observed tool calls into the AHR — but only when no
+            // authoritative source already wrote tool events (no double-emit).
+            self.flush_proxy_tool_events_to_ahr(&session_id).await;
+
             self.cleanup_session_socket(&session_id).await;
 
             // Clean up command trace bridge if it exists
@@ -4399,6 +4472,230 @@ impl TaskExecutor {
         });
 
         Ok(())
+    }
+
+    /// Connect to the LLM proxy's notification socket and buffer the
+    /// proxy-observed tool calls for the proxy -> AHR tool-event bridge
+    /// (Agent-Test-Matrix-Completion M4).
+    ///
+    /// Unlike [`Self::start_expected_events_client`] (which feeds the filtered
+    /// snapshot policy), this client's sole job is to accumulate the ordered
+    /// tool-use notifications into [`Self::proxy_tool_event_buffers`] so that
+    /// [`Self::flush_proxy_tool_events_to_ahr`] can, at session end, mirror
+    /// them into the AHR for a non-ACP agent with no native session-file
+    /// watcher (gemini/qwen/copilot). The buffer is populated eagerly as
+    /// events arrive; the no-double-emit decision is made later at flush time.
+    async fn start_proxy_tool_event_client(&self, session_id: &str) -> Result<()> {
+        let socket_path = match &self.expected_events_socket_path {
+            Some(path) => path.clone(),
+            None => return Ok(()),
+        };
+
+        if !socket_path.exists() {
+            debug!(
+                session_id = %session_id,
+                socket_path = %socket_path.display(),
+                "Proxy notification socket does not exist yet, skipping tool-event client"
+            );
+            return Ok(());
+        }
+
+        // Pre-create the buffer so a session with zero proxy tool calls is still
+        // recognized as "bridge was active" at flush time.
+        {
+            let mut buffers = self.proxy_tool_event_buffers.lock().await;
+            buffers.entry(session_id.to_string()).or_default();
+        }
+
+        let session_id_clone = session_id.to_string();
+        let buffers = Arc::clone(&self.proxy_tool_event_buffers);
+
+        tokio::spawn(async move {
+            match ExpectedEventsClient::connect(&socket_path).await {
+                Ok(mut client) => {
+                    info!(
+                        session_id = %session_id_clone,
+                        "Connected to proxy notification socket for AHR tool-event bridge"
+                    );
+                    loop {
+                        match client.recv_request().await {
+                            Ok(ExpectedEventRequest::Event(event_data)) => {
+                                let tool_name = match event_data.tool_name_str() {
+                                    Ok(s) => s.to_string(),
+                                    Err(_) => continue,
+                                };
+                                let tool_use_id = match event_data.tool_use_id_str() {
+                                    Ok(s) if !s.is_empty() => s.to_string(),
+                                    _ => format!("proxy-tool-{}", event_data.event_index),
+                                };
+                                {
+                                    let mut buffers = buffers.lock().await;
+                                    let buf = buffers.entry(session_id_clone.clone()).or_default();
+                                    buf.push(ProxyObservedTool {
+                                        event_index: event_data.event_index,
+                                        tool_name,
+                                        tool_use_id,
+                                    });
+                                }
+                                let _ = client.send_ack(event_data.event_index).await;
+                            }
+                            Ok(ExpectedEventRequest::SessionEnd(_)) => break,
+                            Ok(_) => {
+                                // Non-tool notifications (LLM API calls, sub-agent
+                                // boundaries, tool results, questions, shielding) are
+                                // irrelevant to the tool-event bridge.
+                            }
+                            Err(e) => {
+                                debug!(
+                                    session_id = %session_id_clone,
+                                    error = %e,
+                                    "Proxy tool-event client stopped"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        session_id = %session_id_clone,
+                        error = %e,
+                        socket_path = %socket_path.display(),
+                        "Failed to connect to proxy notification socket for AHR tool-event bridge"
+                    );
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    /// Mirror proxy-observed tool calls into the AHR at session end, subject to
+    /// the no-double-emit guard (Agent-Test-Matrix-Completion M4).
+    ///
+    /// The LLM proxy is the only tool-boundary observer for a non-ACP agent
+    /// that has no native session-file watcher (gemini/qwen/copilot). For those
+    /// agents the AHR would otherwise carry only lifecycle events. This method
+    /// writes one `ToolUse` `SessionEvent` per proxy-observed tool call, in the
+    /// proxy's observed order, so the AHR reproduces the agent's tool sequence.
+    ///
+    /// No-double-emit guard: if the AHR already carries ANY `ToolUse` event, an
+    /// authoritative source (the ACP bridge or a native session-file watcher)
+    /// has already recorded the agent's tool activity, so the bridge stays
+    /// silent. This keeps ACP agents (claude/codex/opencode/goose) and
+    /// native-file agents (grok) untouched. Matching by `tool_use_id` is not
+    /// reliable across the proxy and a native session file (their ids differ),
+    /// so presence-of-any-authoritative-tool-event is the correct, safe guard
+    /// for the REST path.
+    async fn flush_proxy_tool_events_to_ahr(&self, session_id: &str) {
+        if !self.enable_proxy_ahr_tool_bridge {
+            return;
+        }
+
+        // Give the per-session client task a brief grace to drain any in-flight
+        // notifications before we read (and remove) the buffer once.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let observed = {
+            let mut buffers = self.proxy_tool_event_buffers.lock().await;
+            // The buffer is pre-created when the client starts, so its absence
+            // means the bridge never activated for this session.
+            match buffers.remove(session_id) {
+                Some(observed) => observed,
+                None => return,
+            }
+        };
+
+        // Read the AHR-backed session events once to drive both no-double-emit
+        // guards below.
+        let events = match self.session_store.get_session_events(session_id).await {
+            Ok(events) => events,
+            Err(e) => {
+                warn!(
+                    session_id = %session_id,
+                    error = %e,
+                    "Failed to read session events for proxy tool-event guard; skipping bridge"
+                );
+                return;
+            }
+        };
+        let has_tool_use = events.iter().any(|event| matches!(event, SessionEvent::ToolUse(_)));
+        let has_user_input = events.iter().any(|event| matches!(event, SessionEvent::UserInput(_)));
+
+        // No-double-emit guard: an AHR that already carries tool events was fed
+        // by an authoritative source (the ACP bridge, or a native session-file
+        // watcher). Such an agent (claude/codex/opencode/goose/grok) already
+        // records its own tools AND user turns, so the bridge stays silent for
+        // BOTH — leaving those agents completely untouched. Matching by
+        // tool_use_id is unreliable across the proxy and a native session file
+        // (their ids differ), so presence-of-any-authoritative-tool-event is the
+        // correct, safe guard for the REST path.
+        if has_tool_use {
+            debug!(
+                session_id = %session_id,
+                "AHR already carries tool events from an authoritative source; \
+                 proxy tool-event bridge staying silent (no double-emit)"
+            );
+            return;
+        }
+
+        // Reaching here means NO authoritative source wrote any tool event — a
+        // non-ACP agent with no native session-file watcher (gemini/qwen/
+        // copilot). Mirror the initial task prompt as a UserInput event (only
+        // ACP agents add it directly, and only a watcher forwards native user
+        // messages), so the AHR carries the user turn the ScenarioExpectation
+        // agreement asserts. Guarded by `!has_user_input` for idempotency.
+        if !has_user_input {
+            if let Ok(Some(internal_session)) = self.session_store.get_session(session_id).await {
+                let prompt = internal_session.session.task.prompt.clone();
+                if !prompt.is_empty() {
+                    let event = task_prompt_to_user_input_event(&prompt);
+                    if let Err(e) = self.session_store.add_session_event(session_id, event).await {
+                        warn!(
+                            session_id = %session_id,
+                            error = %e,
+                            "Failed to write proxy-bridge user-input event to AHR"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Emit in the proxy's observed order, de-duplicating repeated
+        // notifications for the same tool_use_id (keeping first occurrence).
+        let mut ordered = observed;
+        ordered.sort_by_key(|tool| tool.event_index);
+        let mut seen = HashSet::new();
+        let mut emitted = 0usize;
+        for tool in ordered {
+            if !seen.insert(tool.tool_use_id.clone()) {
+                continue;
+            }
+            let timestamp = chrono::Utc::now().timestamp_millis() as u64;
+            let event = SessionEvent::tool_use(
+                tool.tool_name.clone(),
+                "{}".to_string(),
+                tool.tool_use_id.clone(),
+                SessionToolStatus::Started,
+                timestamp,
+            );
+            if let Err(e) = self.session_store.add_session_event(session_id, event).await {
+                warn!(
+                    session_id = %session_id,
+                    error = %e,
+                    tool = %tool.tool_name,
+                    "Failed to write proxy-observed tool event to AHR"
+                );
+            } else {
+                emitted += 1;
+            }
+        }
+
+        info!(
+            session_id = %session_id,
+            emitted,
+            "Proxy -> AHR tool-event bridge wrote proxy-observed tool events"
+        );
     }
 
     /// Start a session file watcher for the given agent.
@@ -5938,8 +6235,12 @@ fn find_native_session_files(root: &Path, agent_software: AgentSoftware) -> Vec<
 fn is_native_session_file(path: &Path, agent_software: AgentSoftware) -> bool {
     let path_str = path.to_string_lossy();
     match agent_software {
-        AgentSoftware::Claude | AgentSoftware::Goose => {
-            path.extension().is_some_and(|ext| ext == "jsonl")
+        AgentSoftware::Claude => path.extension().is_some_and(|ext| ext == "jsonl"),
+        AgentSoftware::Goose => {
+            // Current Goose (1.2x+) persists sessions to a SQLite `sessions.db`;
+            // older releases used per-session JSONL files. Match both so the
+            // watcher works across the version window.
+            path.extension().is_some_and(|ext| ext == "db" || ext == "jsonl")
         }
         AgentSoftware::Codex => is_codex_native_session_file(path),
         AgentSoftware::Opencode => {
