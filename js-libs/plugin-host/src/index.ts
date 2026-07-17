@@ -1,0 +1,13 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+/**
+ * `@agent-harbor/plugin-host` — the experimental JavaScript Plugin Host and the
+ * producer side of the versioned Plugin Protocol. Everything here is inert
+ * unless `experimental.plugins` is enabled. See
+ * `specs/Public/Plugin-Framework.md`.
+ */
+
+export * from './protocol.js';
+export * from './plugin-api.js';
+export * from './host.js';

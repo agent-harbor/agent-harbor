@@ -154,6 +154,9 @@ members = [
   "crates/ah-output-guard",
   # Transport-agnostic session-socket protocol (M13e1)
   "crates/ah-passthrough-protocol",
+  # Experimental Plugin Framework: shared Plugin Protocol contract + core-side
+  # compositing/relay helpers (behind experimental.plugins).
+  "crates/ah-plugin-protocol",
   # Process containment for anti-halting system
   "crates/ah-proc-contain",
   # Process inspection for anti-halting system
@@ -401,6 +404,7 @@ ah-mux-core = { path = "./crates/ah-mux-core" }
 ah-notification-routing = { path = "./crates/ah-notification-routing" }
 ah-output-guard = { path = "./crates/ah-output-guard" }
 ah-passthrough-protocol = { path = "./crates/ah-passthrough-protocol" }
+ah-plugin-protocol = { path = "./crates/ah-plugin-protocol" }
 ah-proc-contain = { path = "./crates/ah-proc-contain" }
 ah-proc-inspect = { path = "./crates/ah-proc-inspect" }
 ah-recorder = { path = "./crates/ah-recorder" }

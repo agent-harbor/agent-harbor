@@ -17,6 +17,7 @@
       "js-libs/sdk",
       "js-libs/sse-client",
       "js-libs/milestones-file",
+      "js-libs/plugin-host",
       "ide-plugins/vscode",
       "platform"
     ]

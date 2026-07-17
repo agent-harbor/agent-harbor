@@ -2446,6 +2446,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-plugin-protocol"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "jsonschema 0.29.1",
+ "ratatui 0.29.0",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "vt100",
+]
+
+[[package]]
 name = "ah-proc-contain"
 version = "0.4.0"
 dependencies = [
@@ -2749,6 +2762,7 @@ dependencies = [
  "ah-manager-agent",
  "ah-notification-routing",
  "ah-platform-api",
+ "ah-plugin-protocol",
  "ah-recorder",
  "ah-repo",
  "ah-rest-api-contract",
@@ -3214,6 +3228,7 @@ dependencies = [
  "ah-mux",
  "ah-mux-ah",
  "ah-mux-core",
+ "ah-plugin-protocol",
  "ah-recorder",
  "ah-repo",
  "ah-rest-api-contract",

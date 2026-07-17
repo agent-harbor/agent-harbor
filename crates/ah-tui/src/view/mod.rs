@@ -96,6 +96,7 @@ pub mod header; // Header rendering components
 pub mod hit_test;
 pub mod launch_options_modal; // Launch options modal rendering components
 pub mod modals; // Modal rendering components
+pub mod plugin_panel; // Experimental Plugin Framework: composite plugin TUI frames into a Rect
 pub mod repository_selector; // Repository selector widget for multi-repo support
 pub mod session_viewer; // Session viewer rendering components
 pub mod share_view; // Share popup rendering (Session-Sharing M12)

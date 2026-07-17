@@ -58,6 +58,7 @@ pub mod mock_dependencies;
 pub mod models;
 pub mod notification_routes;
 pub mod oauth_token_crypto;
+pub mod plugin_frame_relay;
 pub mod quic_recording_ingest;
 pub mod resume_machinery;
 pub mod safety_fallback;

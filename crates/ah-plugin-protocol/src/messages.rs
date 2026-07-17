@@ -1,0 +1,163 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Typed Plugin Protocol messages.
+//!
+//! Every params struct carries a `#[serde(flatten)] extra` catch-all so that
+//! **unknown fields are preserved** rather than dropped or rejected. This is the
+//! AMPA manifest discipline: a plugin built against a newer minor version of the
+//! protocol can send fields an older host does not understand, and those fields
+//! survive a deserialize/serialize round-trip untouched.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+/// A JSON-RPC-style Plugin Protocol message envelope.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Message {
+    /// Optional request id for request/response methods; absent for notifications.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<Value>,
+    /// The method name (e.g. `hello`, `panel/web/frame`).
+    pub method: String,
+    /// Method-specific parameters.
+    pub params: Value,
+}
+
+impl Message {
+    /// Parse the params as a specific typed params struct.
+    pub fn params_as<T: for<'de> Deserialize<'de>>(&self) -> Result<T, serde_json::Error> {
+        serde_json::from_value(self.params.clone())
+    }
+}
+
+/// `hello` — host↔core handshake params.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HelloParams {
+    /// Protocol version the sender speaks (e.g. `"1"` or `"1.3"`).
+    pub protocol: String,
+    /// The plugins the host has loaded.
+    pub plugins: Vec<PluginManifest>,
+    /// Unknown, forward-compatible fields, preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// A single plugin's static manifest, as relayed in `hello`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PluginManifest {
+    pub id: String,
+    pub version: String,
+    /// Unknown, forward-compatible fields (e.g. a newer minor's manifest keys),
+    /// preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// A `panel` contribution declaration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PanelContribution {
+    pub id: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `panels/register` params.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelsRegisterParams {
+    pub plugin_id: String,
+    pub panel: PanelContribution,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `panel/web/frame` params — a WebUI HTML fragment for a contribution box.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelWebFrameParams {
+    pub contribution_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub viewer: Option<String>,
+    pub html: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub morph: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `panel/tui/frame` params — an ANSI terminal frame for a contribution box.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelTuiFrameParams {
+    pub contribution_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub viewer: Option<String>,
+    /// A raw ANSI terminal byte stream (mutually exclusive with `cells`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ansi: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// The protocol version this build of the contract implements.
+pub const PROTOCOL_MAJOR: u32 = 1;
+/// The highest minor of [`PROTOCOL_MAJOR`] this build understands.
+pub const PROTOCOL_MINOR: u32 = 0;
+
+/// Parse a `major[.minor]` protocol string into `(major, minor)`.
+fn parse_version(v: &str) -> Option<(u32, u32)> {
+    let mut it = v.split('.');
+    let major = it.next()?.trim().parse::<u32>().ok()?;
+    let minor = match it.next() {
+        Some(m) => m.trim().parse::<u32>().ok()?,
+        None => 0,
+    };
+    Some((major, minor))
+}
+
+/// Outcome of negotiating a protocol version with a peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Negotiation {
+    /// Agreed on this `major.minor` (the highest common minor of a shared major).
+    Agreed { major: u32, minor: u32 },
+    /// The peer's major version is incompatible with ours.
+    Incompatible { peer_major: u32, host_major: u32 },
+}
+
+impl Negotiation {
+    /// Render the agreed version as a `major.minor` string.
+    pub fn as_version_string(&self) -> Option<String> {
+        match self {
+            Negotiation::Agreed { major, minor } => Some(format!("{}.{}", major, minor)),
+            Negotiation::Incompatible { .. } => None,
+        }
+    }
+}
+
+/// Negotiate a protocol version against a peer's advertised version.
+///
+/// Same-major is required (breaking changes bump the major); the agreed minor is
+/// the lower of the two, so a newer-minor peer transparently negotiates **down**
+/// to the older host's minor. Unknown fields the peer sent alongside are handled
+/// separately by [`HelloParams::extra`] — they are preserved, never rejected.
+pub fn negotiate(peer: &str) -> Negotiation {
+    match parse_version(peer) {
+        // `min` is the correct general rule (agree on the lower of peer/host minor).
+        // Clippy flags it as a no-op only because `PROTOCOL_MINOR` is currently 0;
+        // the moment the host minor advances this must stay a `min`, not a constant.
+        #[allow(clippy::unnecessary_min_or_max)]
+        Some((major, minor)) if major == PROTOCOL_MAJOR => Negotiation::Agreed {
+            major,
+            minor: minor.min(PROTOCOL_MINOR),
+        },
+        Some((major, _)) => Negotiation::Incompatible {
+            peer_major: major,
+            host_major: PROTOCOL_MAJOR,
+        },
+        None => Negotiation::Incompatible {
+            peer_major: 0,
+            host_major: PROTOCOL_MAJOR,
+        },
+    }
+}

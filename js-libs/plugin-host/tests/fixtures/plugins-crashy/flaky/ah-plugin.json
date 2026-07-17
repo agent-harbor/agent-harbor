@@ -1,0 +1,9 @@
+{
+  "id": "flaky",
+  "version": "0.0.1",
+  "experimental": true,
+  "main": "index.mjs",
+  "surfaces": ["tui"],
+  "contributes": { "panels": [{ "id": "flaky" }] },
+  "capabilities": {}
+}

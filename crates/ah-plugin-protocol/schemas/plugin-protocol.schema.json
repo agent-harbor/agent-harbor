@@ -1,0 +1,137 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-harbor.dev/schemas/plugin-protocol.schema.json",
+  "title": "Agent Harbor Plugin Protocol",
+  "description": "Shared, versioned schema for the JSON-RPC-style Plugin Protocol spoken between the JavaScript Plugin Host and the Rust core. Producers (the host) and consumers (the core) both validate against this schema so a contract change fails loudly on both sides. Per AMPA manifest discipline, message params intentionally allow additional (unknown) properties so a plugin built against a newer minor keeps working: unknown fields are preserved, not rejected.",
+  "type": "object",
+  "required": ["method", "params"],
+  "properties": {
+    "id": {
+      "description": "Optional request id for request/response methods; absent for notifications.",
+      "type": ["string", "number", "null"]
+    },
+    "method": { "type": "string" },
+    "params": { "type": "object" }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "method": { "const": "hello" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/HelloParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "panels/register" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/PanelsRegisterParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "panel/web/frame" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/PanelWebFrameParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "panel/tui/frame" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/PanelTuiFrameParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "contribution/open" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/ContributionOpenParams" } } }
+    }
+  ],
+  "$defs": {
+    "HelloParams": {
+      "type": "object",
+      "description": "Host -> Core handshake. Negotiates the protocol version and announces the loaded plugins.",
+      "required": ["protocol", "plugins"],
+      "properties": {
+        "protocol": {
+          "description": "Protocol version the peer speaks, as a semver-ish string (e.g. \"1\" or \"1.3\"). The receiver negotiates down to the highest common minor.",
+          "type": "string"
+        },
+        "plugins": { "type": "array", "items": { "$ref": "#/$defs/PluginManifest" } }
+      }
+    },
+    "PluginManifest": {
+      "type": "object",
+      "description": "The static manifest for one loaded plugin. additionalProperties is true so newer-minor manifest fields survive round-trips unmodified.",
+      "required": ["id", "version"],
+      "properties": {
+        "id": { "type": "string" },
+        "version": { "type": "string" },
+        "experimental": { "type": "boolean" },
+        "surfaces": { "type": "array", "items": { "type": "string", "enum": ["web", "tui"] } },
+        "contributes": { "type": "object" },
+        "consumes": { "type": "array" },
+        "provides": { "type": "array" },
+        "capabilities": { "type": "object" }
+      },
+      "additionalProperties": true
+    },
+    "PanelContribution": {
+      "type": "object",
+      "required": ["id"],
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "minSize": { "$ref": "#/$defs/Size" }
+      },
+      "additionalProperties": true
+    },
+    "Size": {
+      "type": "object",
+      "required": ["w", "h"],
+      "properties": {
+        "w": { "type": "integer", "minimum": 0 },
+        "h": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "PanelsRegisterParams": {
+      "type": "object",
+      "description": "A loaded plugin registers one panel contribution.",
+      "required": ["pluginId", "panel"],
+      "properties": {
+        "pluginId": { "type": "string" },
+        "panel": { "$ref": "#/$defs/PanelContribution" }
+      },
+      "additionalProperties": true
+    },
+    "PanelWebFrameParams": {
+      "type": "object",
+      "description": "Host -> Core: a static or streamed HTML fragment for a contribution box on the WebUI.",
+      "required": ["contributionId", "html"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "viewer": { "type": "string" },
+        "html": { "type": "string" },
+        "morph": { "type": "string", "enum": ["outer", "inner"] }
+      },
+      "additionalProperties": true
+    },
+    "PanelTuiFrameParams": {
+      "type": "object",
+      "description": "Host -> Core: an ANSI terminal frame (or an equivalent structured cell buffer) for a contribution box on the TUI.",
+      "required": ["contributionId"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "viewer": { "type": "string" },
+        "ansi": { "type": "string" },
+        "cells": { "type": "array" },
+        "cursor": { "$ref": "#/$defs/Size" }
+      },
+      "additionalProperties": true
+    },
+    "ContributionOpenParams": {
+      "type": "object",
+      "description": "Core -> Host: open a contribution into a host-allocated box.",
+      "required": ["contributionId", "surface", "box"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "surface": { "type": "string", "enum": ["web", "tui"] },
+        "viewer": { "type": "string" },
+        "box": { "$ref": "#/$defs/Size" },
+        "scope": { "type": "string" },
+        "timeRange": { "type": "string" },
+        "theme": { "type": "string" }
+      },
+      "additionalProperties": true
+    }
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "method": "panels/register",
+  "params": {
+    "pluginId": "hello-panel",
+    "panel": { "id": "hello", "title": "Hello Panel", "minSize": { "w": 20, "h": 3 } }
+  }
+}

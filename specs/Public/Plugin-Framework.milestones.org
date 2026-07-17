@@ -37,35 +37,35 @@
 
 ** X0: Plugin Host & Protocol Skeleton
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
 *** Deliverables
-    - [ ] FOUNDATION: the =experimental.plugins= flag in [[file:../../crates/config-core][config-core]] — off by default; the framework is inert unless opted in
-    - [ ] FOUNDATION: the JavaScript Plugin Host process that discovers and loads plugin packages, runs each plugin in its own worker, and supervises them (crash → restart with backoff)
-    - [ ] FOUNDATION: the versioned Plugin Protocol (JSON-RPC over stdio/WS) with a =hello= handshake that negotiates protocol version and preserves unknown fields (AMPA manifest discipline)
-    - [ ] A =panels/register= path: a loaded plugin registers one =panel= contribution and pushes one static frame (=panel/web/frame= HTML and =panel/tui/frame= ANSI)
-    - [ ] Core-side plumbing: =ah-rest-server= relays web frames over the existing SSE/WS fan-out; =ah-tui= composites the plugin's ANSI terminal frame into a host-allocated =Rect= via a VT parser (the =tui-term= / zellij-pane technique)
-    - [ ] A trivial =hello-panel= reference plugin exercising the loop on both surfaces
-    - [ ] TEST FOUNDATION: shared schemas for the Plugin Protocol messages + a golden-packet harness (T0 conformance + T1 producer / T2 consumer goldens), with an injected fixed clock/seed so packets are deterministic and byte-exact
-    - [ ] TEST FOUNDATION: fixture management — text goldens in-repo (diffable); large binaries (visual-regression images, unavoidable corpora) via =git-annex= fetched on demand (not needed for the text tiers); a small seed+generator for large deterministic corpora (generate-don't-store)
+    - [X] FOUNDATION: the =experimental.plugins= flag in [[file:../../crates/config-core][config-core]] — off by default; the framework is inert unless opted in (=crates/ah-config-types/src/experimental.rs=, wired into =SchemaRoot=)
+    - [X] FOUNDATION: the JavaScript Plugin Host process that discovers and loads plugin packages, runs each plugin in its own worker, and supervises them (crash → restart with backoff) (=js-libs/plugin-host=)
+    - [X] FOUNDATION: the versioned Plugin Protocol (JSON-RPC over stdio/WS) with a =hello= handshake that negotiates protocol version and preserves unknown fields (AMPA manifest discipline) (shared schema =crates/ah-plugin-protocol/schemas/plugin-protocol.schema.json=; Rust + JS message types with flattened unknown-field catch-alls)
+    - [X] A =panels/register= path: a loaded plugin registers one =panel= contribution and pushes one static frame (=panel/web/frame= HTML and =panel/tui/frame= ANSI)
+    - [X] Core-side plumbing: =ah-rest-server= relays web frames over the existing SSE/WS fan-out (=crates/ah-rest-server/src/plugin_frame_relay.rs=); =ah-tui= composites the plugin's ANSI terminal frame into a host-allocated =Rect= via a VT parser (=crates/ah-tui/src/view/plugin_panel.rs= over =ah-plugin-protocol::compositor=, the =tui-term= / zellij-pane technique)
+    - [X] A trivial =hello-panel= reference plugin exercising the loop on both surfaces (=js-libs/plugin-host/plugins/hello-panel=)
+    - [X] TEST FOUNDATION: shared schemas for the Plugin Protocol messages + a golden-packet harness (T0 conformance + T1 producer / T2 consumer goldens), with an injected fixed clock/seed so packets are deterministic and byte-exact (=crates/ah-plugin-protocol/fixtures/goldens=, shared by Rust consumer + JS producer)
+    - [X] TEST FOUNDATION: fixture management — text goldens in-repo (diffable); a small seed+generator for large deterministic corpora (generate-don't-store, =fixtures/generate_corpus.mjs=); =git-annex= wiring for large binaries is DEFERRED to the browser/visual tier (X1+) and documented in =fixtures/README.md= (X0 is text-tier only and depends on no annexed content)
 
 *** Verification
     - test_name: test_protocol_golden_conforms_to_schema
       description: T0 — golden Plugin Protocol packets validate against the shared schema; a contract change fails on both producer and consumer sides
-      status: pending
+      status: passing
     - test_name: test_plugin_host_loads_and_registers_panel
       description: A loaded plugin registers a panel contribution and the host relays its manifest to core via the negotiated protocol
-      status: pending
+      status: passing
     - test_name: test_static_frame_renders_on_both_surfaces
       description: A static HTML frame morphs into the WebUI box and a static cell buffer composites into the TUI Rect
-      status: pending
+      status: passing
     - test_name: test_unknown_protocol_fields_preserved
       description: A plugin built against a newer minor protocol negotiates down and unknown fields are preserved, not rejected
-      status: pending
+      status: passing
     - test_name: test_plugin_disabled_without_flag
       description: With experimental.plugins off, no plugin is loaded and no plugin surface is exposed
-      status: pending
+      status: passing
 
 ** X1: Panel Extension Point — Live & Interactive
    :PROPERTIES:
