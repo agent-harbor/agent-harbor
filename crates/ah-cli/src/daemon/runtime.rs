@@ -1609,12 +1609,11 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         let server = ah_rest_server::Server::with_state(server_config, state)
             .await
             .context("constructing ah_rest_server::Server")?;
-        let bound_server = server
-            .bind_with_listener(rest_listener)
-            .await
-            .context("attaching retained REST listener to daemon-hosted server")?;
-
         let join = tokio::spawn(async move {
+            let bound_server = server
+                .bind_with_listener(rest_listener)
+                .await
+                .context("attaching retained REST listener to daemon-hosted server")?;
             bound_server.serve().await.context("daemon REST server exited with error")
         });
 
@@ -2214,6 +2213,8 @@ fn resolve_operations_worker_orchestrators_blocking()
 mod tests {
     use super::*;
 
+    fn assert_send<T: Send>(_: T) {}
+
     fn create_test_log(test_name: &str) -> PathBuf {
         let dir = std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
@@ -2241,6 +2242,37 @@ mod tests {
             resolve_configured_webui_shim_path(Some(&explicit), &pid_file),
             explicit
         );
+    }
+
+    #[test]
+    fn unified_server_future_remains_send() {
+        let log = create_test_log("unified-server-future-remains-send");
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let config = UnifiedServerConfig {
+            pid_file_path: dir.path().join("server.pid"),
+            control_sock_path: dir.path().join("daemon.sock"),
+            acp_sock_path: None,
+            task_manager_sock_path: None,
+            rest_host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            rest_port_pref: Some(0),
+            no_rest: false,
+            webui_pid_file: None,
+            recordings_dir: None,
+            remote_server: None,
+            target_tokens_per_sec: 0.0,
+            idle_timeout_secs: 30,
+            upgrade_from: None,
+            svid_issuer: None,
+            executor_presence: None,
+            executor_session_router: None,
+        };
+
+        assert_send(run_unified_server(config));
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, b"future_send=true\n"))
+            .expect("record Send assertion in daemon runtime test log");
     }
 
     fn different_pid(pid: u32) -> u32 {
