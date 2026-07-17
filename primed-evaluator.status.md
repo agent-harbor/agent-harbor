@@ -1,0 +1,134 @@
+# Status: Primed Cross-Spec Evaluator for `ah spec refine` (task #55)
+
+**Branch**: platform-spec-bump
+**Foundation commit**: 14b498721 (typed-org findings schema + `--review-only`)
+**Started**: 2026-07-17
+
+## Design (authoritative — do not deviate)
+
+The correct `ah spec refine` review protocol: a supervising agent reads ALL
+specs, dispatches INDEPENDENT/unprimed reviewers, then EVALUATES their findings
+UNDER FULL CROSS-SPEC UNDERSTANDING (accept/reject/defer + severity re-grade,
+rejecting wrong / out-of-scope / already-covered-in-a-sibling-spec findings) and
+applies only the survivors.
+
+**Default = the primed evaluator applies directly.** In the agentic (default)
+loop the supervisor already holds all specs + findings in context, so it JUDGES
+and EDITS the accepted findings DIRECTLY with its own file tools. It must NOT be
+told to call `--apply-findings` (that spawns a cold apply agent that wastes
+tokens rebuilding context). `--apply-findings` + the typed-org evaluation
+document are the OPT-IN SCALE path only.
+
+**Loop taxonomy (trust spectrum over WHO decides to stop):**
+- **Rigid** — N iterations UNCONDITIONALLY (deterministic, reproducible).
+- **Smart** — primed-evaluator judgments + the mechanical CONVERGENCE GATE
+  decides stop; `--review-only` records the review round so the gate is driven
+  by review rounds. (Currently the reserved-and-unimplemented
+  `SpecRefineLoopMode::Smart`, which is also the default for `SpecConsolidateArgs`.)
+- **Agentic** — the evaluator AGENT itself decides: it repeats
+  review→judge→apply and ENDS ITS TURN NATURALLY when critical findings are
+  exhausted. No forced gate; the ledger is a record/comms channel, not a stop.
+
+Current `run_agentic` is smart-in-disguise: its watchdog relaunches until
+`refinement_ledger_fully_converged`, and the workflow prompt says "Stop only
+when the ledger reports convergence" — that overrides the agent's natural
+turn-end and must move to Smart.
+
+## Key code anchors (verify before editing — lines drift)
+
+- `crates/ah-cli/src/spec.rs`
+  - `--apply-findings` guard: search `is not wired into the round machinery yet` (~1343).
+  - Typed-org schema: `EvaluatedFinding`, `FindingVerdict`, `emit_findings_org`,
+    `parse_evaluation_org`; `#[allow(dead_code)]` on `EvaluatedFinding::{effective_severity,to_triaged}`.
+  - `run_review_only` (writes `<bundle>.findings.org`; severity currently `"unset"`).
+  - `run_agentic` (~1139) + `is_complete = refinement_ledger_fully_converged` (~1223) + `launch_agentic_supervisor`.
+  - Smart bail: `SpecRefineLoopMode::Smart => anyhow::bail!("... reserved ...")` (~1148).
+  - Apply machinery: `apply_findings_with_agent`, `prepare_delivery`,
+    `delivery_commit_closure`, `finalize_delivery`.
+  - Triage: `render_unprimed_triage_prompt`, `parse_triaged_findings`, `extract_triage_field`, `TriagedFinding`.
+- `ah-lib/workflows/subagent-spec-refinement.md` — the agentic supervisor prompt (215 lines).
+
+## Process rules (per operator)
+
+- Sub-agents work SEQUENTIALLY on the shared working copy — never two at once.
+- IMPLEMENTATION agents DO NOT commit. VERIFY agents commit once a milestone is
+  confirmed correct with tests passing and no regressions.
+- Verify agents must reject weaker/ignored/removed tests and cheated assertions.
+- The IMPLEMENTATION agent updates this file's milestone Status → `IMPL DONE`;
+  the VERIFY agent flips it to `VERIFIED` (or back to `IN PROGRESS` with notes).
+- Every fix gets its own commit before the next milestone starts.
+- Tests follow repo policy: each test writes a unique log file; use
+  `scripts/run-test-suite.sh cargo test -p ah-cli ...`; scoped clippy is
+  `cargo clippy -p ah-cli --lib --all-features --no-deps -- -D warnings`.
+  Commit with `--no-verify` (pre-existing daemon `Send` debt blocks the
+  `--all-targets` gate); NEVER change the platform submodule gitlink.
+
+## Milestones
+
+### M1 — Wire `--apply-findings` (scale path) + remove scaffolding — Status: PENDING
+
+Goal: `ah spec refine --apply-findings <evaluation.org>` parses the typed-org
+evaluation document, applies ONLY `:verdict: accept` findings through the
+existing guarded `apply_findings_with_agent` (voice-repair + gutting-floor),
+commits per `--delivery`, and prints a concise summary (which reviewer, section,
+`effective_severity()`). Remove the temporary "not wired yet" guard and the two
+`#[allow(dead_code)]` on `EvaluatedFinding::{effective_severity,to_triaged}`.
+Rejected/deferred findings are skipped. An empty accepted set is a clean no-op
+with a clear message (not an error).
+
+Verification: an automated test builds a temp project + a crafted evaluation.org
+(mix of accept/reject/defer) and asserts only accepted findings are applied
+(reuse existing apply test doubles / `apply_findings_with_agent` seams — do NOT
+weaken them); scoped clippy clean; NO `#[allow(dead_code)]` left on those two
+methods; full `cargo test -p ah-cli` green.
+
+### M2 — Carry reviewer severity into `findings.org` — Status: PENDING
+
+Goal: `run_review_only` records each finding's real severity
+(`critical|high|medium|low`) instead of `"unset"`. Extend the triage output
+contract + `parse_triaged_findings`/`TriagedFinding` to carry `SEVERITY`, and
+thread it into the emitted `EvaluatedFinding`. Update `UNPRIMED_TRIAGE_PROMPT`
+to emit `SEVERITY:` per accepted finding.
+
+Verification: a test that a review carrying severities yields `findings.org`
+with the correct `:severity:` per finding; existing triage/apply tests updated
+consistently (not weakened); full `cargo test -p ah-cli` green.
+
+### M3 — Agentic loop: direct-apply + natural turn-end — Status: PENDING
+
+Goal: rewrite `ah-lib/workflows/subagent-spec-refinement.md` so the supervisor:
+reads ALL specs first → runs `ah spec refine --review-only` per subsystem →
+JUDGES each finding under full cross-spec understanding → APPLIES accepted ones
+DIRECTLY with its own edit tools (NOT `--apply-findings`) → decides whether
+another round is worth it → ENDS ITS TURN NATURALLY when critical findings are
+exhausted. Remove the "Stop only when the ledger reports convergence" forcing
+from the agentic prompt; keep the ledger as a record/comms channel. In code,
+the AGENTIC path must let the supervisor end naturally — it must NOT relaunch
+the supervisor until the gate converges (that behavior belongs to Smart, M4).
+Preserve the crash-relaunch (resume-after-crash) distinct from
+relaunch-until-converged.
+
+Verification: the workflow prompt no longer instructs `--apply-findings` in the
+default flow and no longer forces gate-convergence as the stop; a test asserts
+the agentic completion predicate is the supervisor's natural turn-end (not
+`refinement_ledger_fully_converged`) — e.g. the agentic launch no longer passes
+`is_campaign_complete = refinement_ledger_fully_converged`. Existing agentic
+tests updated to the new semantics (not deleted/ignored); full `cargo test -p
+ah-cli` green.
+
+### M4 — Implement `SpecRefineLoopMode::Smart` — Status: PENDING
+
+Goal: replace the `Smart => bail!("reserved")` with a real smart loop:
+review→judge→apply wrapped in the convergence gate + relaunch watchdog for a
+deterministic stop, driven by review rounds (`--review-only` records the review
+round metrics so the gate sees new-must-fix per round). This is where the
+gate + relaunch-until-converged semantics moved from M3 live. Fixes the
+`SpecConsolidateArgs` default (`Smart`) so it no longer bails.
+
+Verification: `--loop smart` no longer bails; a test drives a smart campaign to
+convergence via the gate (reusing the existing gate/ledger test doubles); the
+`SpecConsolidateArgs` default path works; full `cargo test -p ah-cli` green.
+
+## Log
+
+- 2026-07-17: Milestones defined; foundation (M0) already landed in 14b498721.
