@@ -30,7 +30,10 @@
 //!   * `permission_denied_surfaces_loud_error` — the loud classification
 //!     contract used for the ACP fallback.
 
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 // reason: host-gated integration test; eprintln! emits skip reasons and captured
 // child output so the SBI-M4a supervise proof is visible under --nocapture.
 #![allow(clippy::disallowed_methods)]
@@ -52,6 +55,7 @@ use ah_static_inject::{ExecDecision, ExecEvent, ExecSupervisor, StaticInjectErro
 
 /// Common freestanding preamble: raw syscall stubs + a naked `_start` that
 /// hands the entry stack pointer to `start_main` without clobbering %rsp.
+#[cfg(target_arch = "x86_64")]
 const PREAMBLE: &str = r#"
 static long sys_write(long fd, const char *buf, long n){
   long r;
@@ -82,6 +86,61 @@ static unsigned long slen(const char*s){unsigned long n=0;while(s[n])n++;return 
 __attribute__((used,noreturn)) static void start_main(unsigned long*sp);
 __asm__(".globl _start\n.type _start,@function\n_start:\n"
         "  xor %rbp,%rbp\n  mov %rsp,%rdi\n  and $-16,%rsp\n  call start_main\n");
+"#;
+
+/// aarch64 sibling of the freestanding preamble. Same symbols / `start_main`
+/// contract, but raw syscalls go through `svc #0` with the nr in `x8` and args
+/// in `x0..x5` (asm-generic numbers: write=64, execve=221, clone=220,
+/// wait4=260, exit=93), and `_start` hands the entry stack pointer to
+/// `start_main` in `x0` (AAPCS64 first arg) without clobbering `sp`.
+#[cfg(target_arch = "aarch64")]
+const PREAMBLE: &str = r#"
+static long sys_write(long fd, const char *buf, long n){
+  register long x8 __asm__("x8")=64;
+  register long x0 __asm__("x0")=fd;
+  register long x1 __asm__("x1")=(long)buf;
+  register long x2 __asm__("x2")=n;
+  __asm__ volatile("svc #0":"+r"(x0):"r"(x8),"r"(x1),"r"(x2):"memory");
+  return x0;
+}
+static long sys_execve(const char *p, char *const av[], char *const ev[]){
+  register long x8 __asm__("x8")=221;
+  register long x0 __asm__("x0")=(long)p;
+  register long x1 __asm__("x1")=(long)av;
+  register long x2 __asm__("x2")=(long)ev;
+  __asm__ volatile("svc #0":"+r"(x0):"r"(x8),"r"(x1),"r"(x2):"memory");
+  return x0;
+}
+static long sys_fork(void){
+  /* clone(SIGCHLD, 0, 0, 0, 0) == a plain fork. */
+  register long x8 __asm__("x8")=220;
+  register long x0 __asm__("x0")=17;
+  register long x1 __asm__("x1")=0;
+  register long x2 __asm__("x2")=0;
+  register long x3 __asm__("x3")=0;
+  register long x4 __asm__("x4")=0;
+  __asm__ volatile("svc #0":"+r"(x0):"r"(x8),"r"(x1),"r"(x2),"r"(x3),"r"(x4):"memory");
+  return x0;
+}
+static long sys_wait4(long pid,int*st,long opt){
+  register long x8 __asm__("x8")=260;
+  register long x0 __asm__("x0")=pid;
+  register long x1 __asm__("x1")=(long)st;
+  register long x2 __asm__("x2")=opt;
+  register long x3 __asm__("x3")=0;
+  __asm__ volatile("svc #0":"+r"(x0):"r"(x8),"r"(x1),"r"(x2),"r"(x3):"memory");
+  return x0;
+}
+static void sys_exit(int code){
+  register long x8 __asm__("x8")=93;
+  register long x0 __asm__("x0")=(long)code;
+  __asm__ volatile("svc #0"::"r"(x8),"r"(x0));
+  __builtin_unreachable();
+}
+static unsigned long slen(const char*s){unsigned long n=0;while(s[n])n++;return n;}
+__attribute__((used,noreturn)) static void start_main(unsigned long*sp);
+__asm__(".globl _start\n.type _start,%function\n_start:\n"
+        "  mov x0, sp\n  bl start_main\n");
 "#;
 
 /// `fake_agent`: stands in for grok. Raw-execs a shell tool (argv[1] is the

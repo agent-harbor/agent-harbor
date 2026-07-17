@@ -40,6 +40,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=AH_INSTALLED_CLAUDE_CODE_VERSIONS");
     println!("cargo:rerun-if-env-changed=AH_INSTALLED_CODEX_VERSIONS");
     println!("cargo:rerun-if-env-changed=AH_INSTALLED_OPENCODE_VERSIONS");
+    println!("cargo:rerun-if-env-changed=AH_INSTALLED_GOOSE_VERSIONS");
+    println!("cargo:rerun-if-env-changed=AH_INSTALLED_GEMINI_VERSIONS");
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set by cargo"));
 
@@ -48,6 +50,8 @@ fn main() {
     let claude_code_installs = parse_installs("AH_INSTALLED_CLAUDE_CODE_VERSIONS", "claude-code");
     let codex_installs = parse_installs("AH_INSTALLED_CODEX_VERSIONS", "codex");
     let opencode_installs = parse_installs("AH_INSTALLED_OPENCODE_VERSIONS", "opencode");
+    let goose_installs = parse_installs("AH_INSTALLED_GOOSE_VERSIONS", "goose");
+    let gemini_installs = parse_installs("AH_INSTALLED_GEMINI_VERSIONS", "gemini");
 
     // M4 record arm.
     write_matrix(
@@ -86,6 +90,32 @@ fn main() {
             fallback_fn: "run_opencode_agreement_via_which",
             top_level_test_prefix: "session_file_agreement_opencode",
             installs: &opencode_installs,
+        },
+    );
+
+    write_matrix(
+        &out_dir,
+        "goose_agreement_matrix.rs",
+        Matrix {
+            tool_ident: "goose",
+            env_var: "AH_INSTALLED_GOOSE_VERSIONS",
+            per_install_fn: "run_goose_agreement_for_install",
+            fallback_fn: "run_goose_agreement_via_which",
+            top_level_test_prefix: "session_file_agreement_goose",
+            installs: &goose_installs,
+        },
+    );
+
+    write_matrix(
+        &out_dir,
+        "gemini_agreement_matrix.rs",
+        Matrix {
+            tool_ident: "gemini",
+            env_var: "AH_INSTALLED_GEMINI_VERSIONS",
+            per_install_fn: "run_gemini_agreement_for_install",
+            fallback_fn: "run_gemini_agreement_via_which",
+            top_level_test_prefix: "session_file_agreement_gemini",
+            installs: &gemini_installs,
         },
     );
 

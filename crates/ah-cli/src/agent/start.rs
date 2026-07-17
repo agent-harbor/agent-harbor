@@ -5308,7 +5308,22 @@ impl AgentStartArgs {
         let home_dir = if home_isolation_enabled {
             self.build_home_dir(agent_software)?
         } else {
-            dirs::home_dir().ok_or_else(|| {
+            // `--home-isolation host` runs the agent against the caller's
+            // real home. Use `ah_core::resolve_real_user_home()` rather than
+            // `dirs::home_dir()` so:
+            //   1) The `_AH_TEST_HOME` test override redirects host-home
+            //      launches into a per-test tempdir. Tests were passing
+            //      `USERPROFILE`/`HOME` env vars expecting `dirs` to honour
+            //      them, but on Windows `dirs::home_dir()` consults
+            //      `SHGetKnownFolderPath(FOLDERID_Profile)` — a registry
+            //      read that is unaffected by env — and the launches were
+            //      silently overwriting the user's real `~/.codex/config.toml`
+            //      (see 2026-07-17 pollution incident).
+            //   2) Inside Claude Code's own sandbox (or any wrapper that
+            //      overrides `HOME`), `dirs::home_dir()` returned the
+            //      sandbox path; the real user home from passwd is what the
+            //      agent CLIs expect.
+            ah_core::resolve_real_user_home().ok_or_else(|| {
                 anyhow::anyhow!("Could not determine HOME for --home-isolation host")
             })?
         };

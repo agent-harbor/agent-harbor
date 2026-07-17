@@ -58,11 +58,22 @@ Per-agent capability is taken from the scenario header notes and from
 - **opencode** — OpenAI API; **no** thinking capture; **no** sub-agent dispatch;
   native tools `read`/`write`/`edit`/`bash`/`glob`/`grep` (single role).
 - **goose** — OpenAI-compatible provider; no reasoning capture; no sub-agent
-  dispatch; `developer` extension shell/`text_editor` write/edit + `read`/`glob`/
-  `grep`.
-- **gemini** — GenerateContent API; no recoverable thinking log; no sub-agent
-  dispatch; `read_file`/`write_file`/`replace`/`run_shell_command`/`glob`/
-  `grep_search`; genuine `ask_user` question tool.
+  dispatch. The builtin `developer` extension (Goose 1.28+) exposes
+  `developer__shell` (command), `developer__write` (path+content),
+  `developer__edit` (path+before+after), and `developer__tree` (path). There is
+  **no** native read or grep tool, so file reads and content search go through
+  `developer__shell` (`cat`/`grep`), like Codex (row note 2). Sessions persist to
+  a SQLite `sessions.db` (the reverse-engineered JSONL format is obsolete for
+  current releases).
+- **gemini** — native function calling; no recoverable thinking log; no
+  sub-agent dispatch. Native tool names verified from a live Gemini CLI request
+  (0.40.1 / 0.50.0): `read_file`/`write_file`/`replace`/`run_shell_command`/
+  `glob`/`grep_search`/`list_directory` (plus `google_web_search`/`web_fetch`
+  and a genuine `ask_user` question tool). Gemini persists NO recoverable
+  native session-event file: its `~/.gemini/tmp/**/logs.json` records only USER
+  messages (`MessageSenderType` defines only `USER`) and it otherwise only tars
+  its whole state dir — hence the ScenarioExpectation basis (see note 5 and the
+  M4 blocker note below).
 - **qwen** — Gemini-CLI fork (OpenAI API); no reasoning capture; no sub-agent
   dispatch; `read_file`/`write_file`/`edit`/`run_shell_command`/`glob`/
   `grep_search`; `ask_user_question`.
@@ -105,7 +116,10 @@ Legend: **Y** = applicable (must be exercised in that agent's scenario);
    is still present at the completion/summary boundary.
 2. codex: has no dedicated read/write/edit/glob/grep tools — every file and
    search operation is expressed through `shell_command`, so rows 6–8/12–13 are
-   satisfied via shell, not distinct native tool names.
+   satisfied via shell, not distinct native tool names. goose is a partial case:
+   it has dedicated `developer__write`/`developer__edit`/`developer__tree` tools
+   (rows 7/8/12 map to those), but no read or grep tool, so rows 6/13 are
+   satisfied through `developer__shell` (`cat`/`grep`).
 3. Shell streaming and output truncation are runtime behaviors of the _real_
    shell tool. In the agreement vehicle the real agent executes the command and
    the native session records the final tool result; the agreement compares tool
@@ -160,3 +174,49 @@ Mapping of every opencode-**applicable** row above to a concrete step in
 - **Row 18 — cancel / interrupt / abort:** with no sub-agent/child to cancel and
   no session-level abort primitive driven by the agreement harness, this is not
   producible for opencode through this vehicle.
+
+## Gemini: applicable event -> concrete scenario step
+
+Mapping of every gemini-**applicable** row above to a concrete step in
+`gemini_all_events.yaml` (single-role, native function calling, no thinking, no
+sub-agents). The `toolName` column is the scenario event type; the native tool
+name is what `tool_profiles.rs::map_gemini_tool_call` maps it to.
+
+| #   | Event                              | gemini scenario step                                                                                                                     |
+| --- | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | User turn                          | Step 1 `userInputs` (initial prompt)                                                                                                     |
+| 3   | Multi-turn assistant/tool exchange | Steps 2–10 (interleaved `llmResponse` + `agentToolUse`)                                                                                  |
+| 4   | Assistant text                     | Steps 2, 4-planning, … and the final summary (note 1)                                                                                    |
+| 6   | Tool: read                         | Step 4 `readFile` (Cargo.toml) + Step 5b `readFile` (lib.rs) -> native `read_file`                                                       |
+| 7   | Tool: write                        | Step 6 `writeFile` (src/strings.rs) -> native `write_file`                                                                               |
+| 8   | Tool: edit (-> diff)               | Step 7 `editFile` (strings.rs docs) + Step 7b `editFile` (lib.rs) -> native `replace`                                                    |
+| 9   | Tool: shell / terminal             | Step 8 `runCmd` (full suite) + Step 9 `runCmd` (focused) -> native `run_shell_command`                                                   |
+| 12  | Tool: glob / listDir               | Step 3 `listDir` -> native `glob`                                                                                                        |
+| 13  | Tool: grep / search                | Step 5 `grep` -> native `grep_search`                                                                                                    |
+| 14  | Tool success                       | Steps 3–7b, 9 (`status: ok`)                                                                                                             |
+| 15  | Tool error / failure               | **Step 8 `runCmd`** — full suite exits non-zero (`status: error`, `exitCode: 1`); the agent re-runs a focused suite (Step 9) that passes |
+| 19  | Completion / summary               | Step 10 `llmResponse` summary + `complete: true`                                                                                         |
+
+Native tool sequence (in order): `glob, read_file, grep_search, read_file,
+write_file, replace, replace, run_shell_command, run_shell_command`.
+
+### M4 blocker — AHR observability of ScenarioExpectation-basis agents
+
+The ScenarioExpectation basis presupposes the real agent's tool activity reaches
+the AHR stream (`events.ahr`) so the test can assert `AHR tools == scenario
+tools`. For gemini this is **not yet true**: AHR agent records (`ToolUse` /
+`UserInput`) are produced ONLY by (a) the ACP bridge (`CoreEvent::ToolUse`) or
+(b) a native session-file watcher (`register_session_event` ->
+`EventFusionBuffer` -> `RecAgentEvent`). Gemini is non-ACP
+(`AgentSoftware::supports_acp()==false`) and has no native session file to watch,
+so an empirical run (Gemini CLI 0.40.1, aarch64-darwin) reproduced the scenario's
+tools against the mock proxy and reached terminal `Completed`, yet the AHR held
+only `Status`/`Workspace` lifecycle events — zero tool-use, zero user-input.
+
+`session_file_ahr_agreement.rs` therefore records this as an explicit,
+forward-compatible gap (via `ci_skip_tracker`, M8 discipline) instead of faking a
+passing agreement: when a tool-event source for gemini lands (a Gemini session
+watcher over a parseable native file — which gemini does not currently emit — or
+a proxy-LLM-traffic -> AHR tool-event bridge), the AHR will carry tool events and
+the real assertion fires automatically. See the M4 Status log in
+`specs/Public/Agent-Test-Matrix-Completion.milestones.org`.

@@ -61,6 +61,59 @@ pub fn switch_label_to_activity(key: Option<&str>) -> String {
     }
 }
 
+/// Encode a crossterm [`KeyEvent`] into the terminal byte sequence a PTY-based
+/// agent expects on its stdin (Session-Sharing M12 interactive follower). Covers
+/// printable characters, Ctrl+<letter> control codes, Enter/Tab/Backspace/Esc,
+/// and the cursor/navigation keys via their ANSI escape sequences. Returns
+/// `None` for keys with no meaningful byte encoding (e.g. bare modifier presses,
+/// function keys we do not forward), so the caller can drop them.
+pub fn encode_key_to_bytes(key: &KeyEvent) -> Option<Vec<u8>> {
+    use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let mut out: Vec<u8> = Vec::new();
+    match key.code {
+        KeyCode::Char(c) => {
+            if ctrl {
+                // Map Ctrl+<letter> / Ctrl+<symbol> to its C0 control code.
+                let upper = c.to_ascii_uppercase();
+                let code = match upper {
+                    '@'..='_' => (upper as u8) & 0x1f,
+                    'a'..='z' => (upper as u8) & 0x1f,
+                    ' ' => 0x00,
+                    '?' => 0x7f,
+                    _ => return None,
+                };
+                if alt {
+                    out.push(0x1b);
+                }
+                out.push(code);
+            } else {
+                if alt {
+                    out.push(0x1b);
+                }
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        KeyCode::Enter => out.push(b'\r'),
+        KeyCode::Tab => out.push(b'\t'),
+        KeyCode::BackTab => out.extend_from_slice(b"\x1b[Z"),
+        KeyCode::Backspace => out.push(0x7f),
+        KeyCode::Esc => out.push(0x1b),
+        KeyCode::Up => out.extend_from_slice(b"\x1b[A"),
+        KeyCode::Down => out.extend_from_slice(b"\x1b[B"),
+        KeyCode::Right => out.extend_from_slice(b"\x1b[C"),
+        KeyCode::Left => out.extend_from_slice(b"\x1b[D"),
+        KeyCode::Home => out.extend_from_slice(b"\x1b[H"),
+        KeyCode::End => out.extend_from_slice(b"\x1b[F"),
+        KeyCode::Delete => out.extend_from_slice(b"\x1b[3~"),
+        KeyCode::Insert => out.extend_from_slice(b"\x1b[2~"),
+        _ => return None,
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
 /// Build the footer affordance label shown by the **Agent Activity** UI —
 /// clicking it (or pressing the bound key) flips to the native third-party agent
 /// TUI. The copy names the destination agent's TUI (e.g. `Codex`, `Claude Code`)
@@ -362,6 +415,16 @@ pub struct SwitchableSession {
     /// view switcher omits the empty native entry so the user can never land on it.
     has_native_view: bool,
 
+    /// Live-follower keystroke sink (Session-Sharing M12 / `ah session view`).
+    /// When `Some`, this session is attached to a live recorder session socket
+    /// through an in-process follower: while the native SessionViewer is active,
+    /// keys are encoded to terminal bytes and forwarded here (→ the follower's
+    /// `FollowerToServer::Keystrokes` writer → the remote agent's PTY). Local
+    /// history navigation (PageUp/PageDown) and the detach binding are kept out
+    /// of the forward path. `None` for pure replay / local sessions, where
+    /// `handle_native_key` keeps its scroll-only behaviour.
+    keystroke_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+
     /// Display name of the bridged ACP agent for structured-only sessions (e.g.
     /// "Codex", "Claude"). When set (and there is no native view), the Activity
     /// footer's right slot shows the passive ` <Agent> (ACP) ` label
@@ -516,6 +579,7 @@ impl SwitchableSession {
             pending_external_open: None,
             agent_display_name: None,
             has_native_view,
+            keystroke_tx: None,
             acp_agent_name: None,
         };
         // Compute the dynamic footer switch labels (resolved key + agent name)
@@ -555,6 +619,18 @@ impl SwitchableSession {
     pub fn set_agent_display_name(&mut self, name: Option<String>) {
         self.agent_display_name = name.filter(|n| !n.is_empty());
         self.refresh_switch_labels();
+    }
+
+    /// Attach a live-follower keystroke sink (Session-Sharing M12). When set,
+    /// `handle_native_key` forwards typed keys to the remote agent's PTY instead
+    /// of only scrolling; see the field docs on [`Self::keystroke_tx`].
+    pub fn set_keystroke_tx(&mut self, tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>) {
+        self.keystroke_tx = Some(tx);
+    }
+
+    /// Whether this session is attached to a live follower (interactive remote).
+    pub fn has_live_follower(&self) -> bool {
+        self.keystroke_tx.is_some()
     }
 
     /// Set the bridged ACP agent's display name for structured-only sessions and
@@ -1408,13 +1484,33 @@ impl SwitchableSession {
                 return Ok(SwitchKeyOutcome::Composited);
             }
         }
+        // Share popup (Session-Sharing M12) is reachable from EITHER primary
+        // view. The share binding lives in the Activity model's minor-mode table,
+        // so `resolve_key_operation` (which consults the *active* view's table)
+        // would miss it while the native SessionViewer is active — the initial
+        // state for `ah session view`. Resolve it against the Activity table
+        // directly, open the popup, and surface the Activity UI so it renders.
+        if ACTIVITY_NAV_MODE.resolve_key_to_operation(&key, &self.settings)
+            == Some(KeyboardOperation::ShareSession)
+        {
+            self.activity.open_share(false, None);
+            if !self.active.is_activity() {
+                self.set_active(ActiveUi::Activity, switch)?;
+            }
+            return Ok(SwitchKeyOutcome::Composited);
+        }
         match self.resolve_key_operation(key) {
             Some(KeyboardOperation::ToggleAgentActivityUi) => {
                 self.toggle(switch)?;
                 return Ok(SwitchKeyOutcome::Toggled);
             }
-            Some(KeyboardOperation::ActivateCurrentItem) if self.active.is_native() => {
+            Some(KeyboardOperation::ActivateCurrentItem)
+                if self.active.is_native() && self.keystroke_tx.is_none() =>
+            {
                 // Keyboard parity for click-to-open: open the current file link.
+                // Suppressed when a live follower is attached (Session-Sharing
+                // M12) — there Enter is essential input for the remote agent's
+                // prompt and must be forwarded, not consumed locally.
                 self.activate_current_link();
                 return Ok(SwitchKeyOutcome::Composited);
             }
@@ -1457,8 +1553,45 @@ impl SwitchableSession {
     /// instruction-overlay/search flows remain in `ViewerEventLoop` for the
     /// standalone replay path.)
     fn handle_native_key(&mut self, key: KeyEvent) -> NativeKeyOutcome {
-        use ratatui::crossterm::event::KeyCode;
+        use ratatui::crossterm::event::{KeyCode, KeyModifiers};
         let viewport = self.native.display_rows() as usize;
+
+        // Interactive live-follower path (Session-Sharing M12 / `ah session
+        // view`): when attached to a live recorder session socket, most keys are
+        // forwarded to the remote agent's PTY. History navigation (PageUp/
+        // PageDown) stays local so the viewer's scrollback is still reachable, and
+        // a dedicated detach chord (Ctrl+Alt+Q) leaves the viewer without being
+        // swallowed by the remote (the F4 toggle / Ctrl+Alt+S share chords are
+        // intercepted earlier in `handle_key`).
+        if let Some(tx) = self.keystroke_tx.clone() {
+            match key.code {
+                KeyCode::PageUp => {
+                    self.native.scroll_up(viewport);
+                    return NativeKeyOutcome::Redraw;
+                }
+                KeyCode::PageDown => {
+                    self.native.scroll_down(viewport, viewport);
+                    return NativeKeyOutcome::Redraw;
+                }
+                KeyCode::Char('q') | KeyCode::Char('Q')
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        && key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    return NativeKeyOutcome::Quit;
+                }
+                _ => {
+                    if let Some(bytes) = encode_key_to_bytes(&key) {
+                        // Best-effort: a closed channel means the follower exited;
+                        // the loop will observe EOF on the PTY side and quit.
+                        let _ = tx.send(bytes);
+                    }
+                    // The remote echoes back through the PTY stream; still request
+                    // a redraw so any local chrome updates promptly.
+                    return NativeKeyOutcome::Redraw;
+                }
+            }
+        }
+
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => NativeKeyOutcome::Quit,
             KeyCode::Up => {

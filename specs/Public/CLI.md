@@ -515,21 +515,46 @@ Minting posts to `POST /api/v1/sessions/{id}/shares`; `list` reads
 #### ah session view
 
 ```text
-ah session view <SESSION_ID> [--remote-server <URL>] [--follow]
+ah session view <SESSION_ID>
+                [--session-socket <PATH>] [--id <EXECUTION_ID>]
+                [--remote-via-daemon] [--daemon-socket <PATH>]
+                [--predict <auto|always|never>] [--predict-threshold-ms <MS>]
+                [--remote-server <URL>]
 ```
 
-`ah session view` opens the **Agent Activity TUI viewer** against a remote REST
-session. It resolves an `ah_rest_client::RestClient` from `--remote-server` (or
-the configured remote) exactly like the other `ah session` verbs, fetches the
-session's recorded event history from `GET /api/v1/sessions/{id}/events/history`,
-and pre-populates the timeline from it. The REST client is threaded into the
-viewer as the live **Share popup** seam, so the in-TUI Share control
+`ah session view` opens the **interactive native session viewer** over a live
+**in-process follower** attached to the target session's recorder session
+socket. Connecting to a session — shared or local — is the same operation as
+attaching a second follower to a local session: the native PTY-passthrough
+viewer's byte source is the follower
+(`show_execution::run_follower_with_options`), so live output is inherent (there
+is no `--follow` flag) and keys typed while the native view is active are
+encoded and forwarded to the remote agent's PTY. History navigation uses the
+viewer's scroll/scrollback path. Press <kbd>F4</kbd> to switch to the Agent
+Activity view and back; <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Q</kbd> detaches.
+
+Transport selection:
+
+- **Direct UDS (default).** The session socket is either given explicitly with
+  `--session-socket <PATH>` or discovered under
+  `$XDG_RUNTIME_DIR/ah-sess/<short-session-id>/` (the per-execution socket is
+  `<execution-id>.sock`; `--id` disambiguates when several executions are
+  present, otherwise the most-recently-modified socket is used).
+- **Daemon tunnel (`--remote-via-daemon`).** Opens a tunnel through the local
+  `ah daemon`'s control socket (requires `--id`; the daemon socket defaults to
+  `$AH_DAEMON_SOCKET` or `--daemon-socket`). The daemon resolves the
+  session-socket path and bridges bytes; the cross-machine executor leg (QUIC)
+  remains a documented stub.
+
+`--predict`/`--predict-threshold-ms` control predictive local echo, exactly as
+for `ah show-sandbox-execution`.
+
+Independently of the transport, the REST client resolved from `--remote-server`
+(or the configured remote) is threaded into the viewer as the live **Share
+popup** seam, so the in-TUI Share control
 (<kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd>) mints, lists, and revokes share
 links live against the server for this session — the TUI counterpart of
 `ah session share` (see [Session Sharing](Session-Sharing.md#sharing-from-the-cli-and-tui)).
-
-`--follow` is reserved for live-streaming new events into the timeline as they
-arrive; it is not yet implemented and currently shows recorded history only.
 
 #### ah session pause/resume/stop/cancel
 

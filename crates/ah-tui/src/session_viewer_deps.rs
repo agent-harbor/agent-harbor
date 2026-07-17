@@ -72,6 +72,17 @@ pub struct AgentSessionDependencies {
     /// view's footer switch affordance. `None` when the agent identity is
     /// unknown/generic — the affordance then falls back to "Switch to Native TUI".
     pub agent_display_name: Option<String>,
+    /// Live PTY-byte stream from an in-process follower (Session-Sharing M12 /
+    /// `ah session view`). When present, the agent-session loop feeds each chunk
+    /// into the native SessionViewer's vt100 grid (`SwitchableSession::feed_pty_bytes`)
+    /// so live remote output appears (and grows the scrollback) in real time.
+    /// `None` for pure replay / local sessions.
+    pub live_pty_rx: Option<crossbeam_channel::Receiver<Vec<u8>>>,
+    /// Keystroke sink toward the in-process follower (Session-Sharing M12). When
+    /// present, keys typed while the native viewer is active are encoded to
+    /// terminal bytes and forwarded to the remote agent's PTY. `None` for
+    /// read-only / local sessions.
+    pub keystroke_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
 }
 
 impl Clone for AgentSessionDependencies {
@@ -94,6 +105,8 @@ impl Clone for AgentSessionDependencies {
             session_share_api: self.session_share_api.clone(),
             session_id: self.session_id.clone(),
             agent_display_name: self.agent_display_name.clone(),
+            live_pty_rx: None, // Receivers cannot be cloned, so we set to None
+            keystroke_tx: self.keystroke_tx.clone(),
         }
     }
 }
@@ -124,6 +137,8 @@ impl AgentSessionDependencies {
             session_share_api: None,
             session_id: None,
             agent_display_name: None,
+            live_pty_rx: None,
+            keystroke_tx: None,
         }
     }
 
@@ -155,6 +170,8 @@ impl AgentSessionDependencies {
             session_share_api: None,
             session_id: None,
             agent_display_name: None,
+            live_pty_rx: None,
+            keystroke_tx: None,
         }
     }
 }

@@ -69,20 +69,29 @@ impl StaticHybridArgs {
     /// Run the hybrid launch to completion and exit with the agent's exit code.
     /// Never returns on success (calls `std::process::exit`).
     pub fn run(self) -> anyhow::Result<()> {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         {
             self.run_linux()
         }
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
         {
             anyhow::bail!(
-                "ah agent static-hybrid is only supported on linux/x86_64 \
+                "ah agent static-hybrid is only supported on linux/x86_64 and linux/aarch64 \
                  (the ptrace inject+patch hybrid engine is Linux-only)"
             )
         }
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     fn run_linux(self) -> anyhow::Result<()> {
         use std::ffi::CString;
         use std::path::PathBuf;
@@ -107,11 +116,26 @@ impl StaticHybridArgs {
         // build.rs, overridable via AH_HYBRID_SHIM_SO). Missing ⇒ LOUD fallback
         // to the shipped supervisor (which needs no injectable shim).
         let Some(shim) = ah_static_inject::hybrid_shim_path() else {
-            tracing::warn!(
-                "static-hybrid: injectable hybrid shim `.so` unavailable (no AH_HYBRID_SHIM_SO \
-                 and no build-time artifact) — falling back to the ptrace supervisor"
-            );
-            return self.fall_back_to_supervisor("hybrid shim `.so` unavailable");
+            // x86_64: LOUD fallback to the shipped ptrace supervisor (no shim
+            // needed). aarch64: the supervisor engine is NOT ported, so there is
+            // no fallback — FAIL LOUD so the caller falls back to ACP, never runs
+            // the static agent un-intercepted.
+            #[cfg(target_arch = "x86_64")]
+            {
+                tracing::warn!(
+                    "static-hybrid: injectable hybrid shim `.so` unavailable (no AH_HYBRID_SHIM_SO \
+                     and no build-time artifact) — falling back to the ptrace supervisor"
+                );
+                return self.fall_back_to_supervisor("hybrid shim `.so` unavailable");
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                anyhow::bail!(
+                    "static-hybrid: injectable hybrid shim `.so` unavailable (no AH_HYBRID_SHIM_SO \
+                     and no build-time artifact) — cannot inject into a static (LD_PRELOAD-immune) \
+                     agent on aarch64 (no ptrace-supervisor fallback ported); fall back to ACP"
+                );
+            }
         };
 
         let target = PathBuf::from(&self.agent_argv[0]);
@@ -162,12 +186,27 @@ impl StaticHybridArgs {
                     // `AH_STATIC_SYSCALL_INTERCEPTION_METHOD=hybrid`. NEVER run the agent
                     // un-intercepted.
                     let _ = std::fs::remove_file(&notify_sock);
-                    tracing::warn!(
-                        error = %e,
-                        "static-hybrid: hybrid arming failed — falling back to the ptrace \
-                         supervisor (which follows the agent's wrapper chain)"
-                    );
-                    return self.fall_back_to_supervisor(&format!("hybrid arming failed: {e}"));
+                    // x86_64: fall back to the ptrace supervisor (it follows the
+                    // agent's wrapper chain). aarch64: no supervisor engine is
+                    // ported, so FAIL LOUD — the caller falls back to ACP, never
+                    // runs the static agent un-intercepted.
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        tracing::warn!(
+                            error = %e,
+                            "static-hybrid: hybrid arming failed — falling back to the ptrace \
+                             supervisor (which follows the agent's wrapper chain)"
+                        );
+                        return self.fall_back_to_supervisor(&format!("hybrid arming failed: {e}"));
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        anyhow::bail!(
+                            "static-hybrid: hybrid arming failed on aarch64 (no ptrace-supervisor \
+                             fallback ported) — fail loud so the caller falls back to ACP, never \
+                             run the static agent un-intercepted. Detail: {e}"
+                        );
+                    }
                 }
             };
         let _ = std::fs::remove_file(&notify_sock);
@@ -224,7 +263,10 @@ impl StaticHybridArgs {
     /// inner static-hybrid process's tracing goes to the recorder PTY, not the
     /// parent test harness) so a test can assert the PURE INJECT path ran rather
     /// than the supervisor fallback. No-op when the env var is absent.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     fn mechanism_log(line: &str) {
         if let Ok(path) = std::env::var("AH_SBI_MECHANISM_LOG") {
             use std::io::Write as _;
