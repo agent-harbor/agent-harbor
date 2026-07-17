@@ -444,6 +444,7 @@ fn just_build_rust_test_binaries_includes_required_runtime_helpers() -> anyhow::
         "llm-api-proxy",
         "mock-tui-dashboard",
         "mock-session-viewer",
+        "agent-matrix-sandbox-modes",
     ] {
         let expected_flag = format!("-p {package}");
         if !includes_package_flag(&shared_flags, package) {
@@ -482,7 +483,12 @@ fn just_build_rust_test_binaries_includes_required_runtime_helpers() -> anyhow::
 
     // The remaining helpers are only consumed by Unix PTY-based tests.
     #[cfg(unix)]
-    for package in ["llm-api-proxy", "mock-tui-dashboard", "mock-session-viewer"] {
+    for package in [
+        "llm-api-proxy",
+        "mock-tui-dashboard",
+        "mock-session-viewer",
+        "agent-matrix-sandbox-modes",
+    ] {
         let expected_flag = format!("-p {package}");
         if !includes_package_flag(&platform_flags, package) {
             append_to_log(

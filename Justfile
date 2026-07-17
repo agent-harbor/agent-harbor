@@ -117,6 +117,10 @@ CARGO_BUILD_LLM_API_PROXY := "-p llm-api-proxy"
 # (e.g. crates/ah-cli/tests/acp_models_merge.rs and tests/e2e-tests/...).
 # It must therefore be present on disk before any test in the suite starts.
 CARGO_BUILD_MOCK_AGENT := "-p mock-agent"
+# The Claude sandbox matrix launches this package's UID-check shim from
+# `target/debug`; nextest builds the test harness under `target/debug/deps`
+# but does not materialize the standalone binary at the path the E2E cells use.
+CARGO_BUILD_AGENT_MATRIX_SANDBOX_MODES := "-p agent-matrix-sandbox-modes"
 # The Extras E2E tests spawn `extras_fixture_mcp` from the `ah-agents` package.
 # Build it before nextest starts so no test launches Cargo while the workspace
 # is already saturated by concurrent test processes.
@@ -161,6 +165,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_MOCK_TUI_DASHBOARD + " " + \
   CARGO_BUILD_MOCK_SESSION_VIEWER + " " + \
   CARGO_BUILD_MOCK_AGENT + " " + \
+  CARGO_BUILD_AGENT_MATRIX_SANDBOX_MODES + " " + \
   CARGO_BUILD_AH_AGENTS + " " + \
   CARGO_BUILD_LLM_API_PROXY + " " + \
   CARGO_BUILD_AH_REMOTE_SESSION_DAEMON
