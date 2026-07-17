@@ -365,7 +365,15 @@ that view would be permanently empty. Such sessions show **no switch affordance*
 on either view, their toggle (`keys:toggle-agent-activity-ui`) and footer-click
 switch are **inert**, and the status-bar view switcher (§6.0.4) **omits the
 native entry** — the user can never land on the empty native view; the Agent
-Activity UI is the entire experience.
+Activity UI is the entire experience. For a structured-only **ACP** session the
+footer's right-side slot instead shows a **passive, non-interactive** label
+naming the bridged ACP agent, formatted `<agent> (ACP)` (e.g. ` Codex (ACP) `,
+` Claude (ACP) `). It registers no hit zone (clicking it does nothing) and merely
+identifies the underlying agent. Since `ah acp client` models every agent
+generically, the name is derived from the launch-command **binary** file stem,
+mapped to the recognized agent when known (`codex-acp` → Codex, `claude-code-acp`
+→ Claude, `opencode-local` → OpenCode, …) and shown verbatim otherwise (e.g.
+`mock-agent`).
 
 ### 6.0.3 Click-to-Open-File and Multiplexer Views
 

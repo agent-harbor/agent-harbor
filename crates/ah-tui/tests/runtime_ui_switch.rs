@@ -599,6 +599,63 @@ fn test_no_native_view_hides_switch_affordance_and_toggle_is_inert() {
 }
 
 #[test]
+fn test_acp_session_shows_passive_agent_label_without_hit_zone() {
+    // A structured-only ACP session (no native view) with a bridged agent name
+    // set: the Activity footer's right slot shows the passive ` <Agent> (ACP) `
+    // label in place of the switch affordance, registers NO hit zone, and the
+    // toggle stays inert.
+    let mut session = make_session_with_native_view(ActiveUi::Activity, false);
+    session.set_acp_agent_name(Some("Codex".to_string()));
+    let mut sw = RecordingSwitch::default();
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+    assert!(!session.has_native_view());
+    assert!(session.active().is_activity());
+
+    // The passive label text is drawn, but no interactive "Switch to" affordance.
+    session.render(&mut terminal).unwrap();
+    let rendered = buffer_string(&terminal);
+    assert!(
+        rendered.contains("Codex (ACP)"),
+        "ACP session must draw the passive agent label: {rendered:?}"
+    );
+    assert!(
+        !rendered.contains("Switch to"),
+        "ACP session must not draw the switch affordance: {rendered:?}"
+    );
+    // No `SwitchUi` hit zone is registered for the passive label.
+    assert!(
+        session.switch_zone_cell().is_none(),
+        "the passive ACP label must not register a SwitchUi hit zone"
+    );
+
+    // A click anywhere over the label's row does nothing switch-related, and the
+    // F4 / direct-toggle paths remain inert: the view stays on Activity and no
+    // terminal reconfiguration happens.
+    let f4_outcome = session.handle_key(f4(), &mut sw).unwrap();
+    assert!(
+        session.active().is_activity(),
+        "F4 must stay on Activity in an ACP session (outcome {f4_outcome:?})"
+    );
+    session.toggle(&mut sw).unwrap();
+    assert!(session.active().is_activity());
+    assert!(
+        sw.ops.is_empty(),
+        "an inert toggle must not reconfigure the terminal: {:?}",
+        sw.ops
+    );
+
+    // A footer-row click on the far-right slot (where the passive label sits) is
+    // not routed to a switch action.
+    let outcome = session.handle_mouse_click(95, 29, &mut sw).unwrap();
+    assert!(
+        !matches!(outcome, SwitchMouseOutcome::Toggled),
+        "clicking the passive ACP label must not toggle the UI (outcome {outcome:?})"
+    );
+    assert!(session.active().is_activity());
+}
+
+#[test]
 fn test_with_native_view_shows_switch_affordance_and_toggles() {
     // Regression guard for the normal (record/replay) path: a session WITH a
     // native view still advertises the switch affordance and toggles both ways.

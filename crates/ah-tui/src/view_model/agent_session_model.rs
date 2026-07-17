@@ -242,6 +242,14 @@ pub struct AgentSessionViewModel {
     /// the switchable session loop; empty until that loop sets it. Only rendered
     /// when `show_switch_affordance` is enabled.
     switch_affordance_label: String,
+
+    /// Passive, non-interactive footer label naming the bridged ACP agent in
+    /// structured-only sessions (no native view), formatted ` <Agent> (ACP) `.
+    /// Computed by the switchable session loop; empty when this is not an ACP
+    /// session. Rendered in the footer's right slot **only** when
+    /// `show_switch_affordance` is off (the two are mutually exclusive), and it
+    /// registers no hit zone — clicking it does nothing.
+    acp_info_label: String,
 }
 
 /// Mouse actions produced by hit testing in the Agent Activity view.
@@ -346,6 +354,7 @@ impl AgentSessionViewModel {
             activity_retain_max: AGENT_ACTIVITY_RETAIN_MAX,
             show_switch_affordance: false,
             switch_affordance_label: String::new(),
+            acp_info_label: String::new(),
         }
     }
 
@@ -370,6 +379,19 @@ impl AgentSessionViewModel {
     /// The footer runtime UI-switch affordance label.
     pub fn switch_affordance_label(&self) -> &str {
         &self.switch_affordance_label
+    }
+
+    /// Set the passive ACP-agent footer label (` <Agent> (ACP) `) for
+    /// structured-only sessions. Set by the switchable session loop; empty for
+    /// non-ACP sessions.
+    pub fn set_acp_info_label(&mut self, label: impl Into<String>) {
+        self.acp_info_label = label.into();
+    }
+
+    /// The passive ACP-agent footer label. Empty when this is not a
+    /// structured-only ACP session.
+    pub fn acp_info_label(&self) -> &str {
+        &self.acp_info_label
     }
 
     /// Override the retained-timeline bound (Session-Viewer-UI-Extensions M1).

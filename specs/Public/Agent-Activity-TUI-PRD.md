@@ -584,7 +584,15 @@ affordance is **not drawn on either view**, the `keys:toggle-agent-activity-ui`
 toggle and the footer-click switch are **inert** (the user cannot land on the
 empty native view), and the status-bar view switcher **omits the native entry**
 so its cycle can never reach it. The Agent Activity UI is simply the whole UI in
-that case.
+that case. In a structured-only **ACP** session the footer's right-side slot —
+where the switch affordance would otherwise sit — instead shows a **passive,
+non-interactive** label naming the bridged ACP agent, formatted `<agent> (ACP)`
+(e.g. ` Codex (ACP) `, ` Claude (ACP) `). It is informational only (no hit zone;
+clicking it does nothing) and identifies which underlying agent the ACP client is
+bridging. Because `ah acp client` models every agent generically, the name is
+derived from the launch-command **binary** (its file stem, mapped to the known
+agent when recognized — e.g. `codex-acp` → Codex, `claude-code-acp` → Claude,
+`opencode-local` → OpenCode — else shown verbatim, e.g. `mock-agent`).
 
 When the Agent Activity view is opened for a session that
 has already been running (or for a recorded `.ahr`), it **catches up from the
