@@ -97,8 +97,16 @@ pub struct AgentSessionDependencies {
     /// Oldest PTY byte offset still held in the follower's local passthrough
     /// scrollback (Session-Sharing M14). Moments below this predate the buffered
     /// window and require a seek RPC to render. `0` (leader / everything
-    /// buffered) disables pre-backlog seeking.
+    /// buffered) disables pre-backlog seeking. This is the *initial* floor; the
+    /// live value is raised at runtime from [`Self::backlog_floor_rx`].
     pub earliest_buffered_byte: u64,
+    /// Live updates to the follower's pre-backlog seek floor (Session-Sharing
+    /// M14). The recorder advertises the recording-byte offset of the earliest
+    /// replayed backlog byte as a `ServerToFollower::BacklogFloor` frame on
+    /// attach; the follower forwards it here and the viewer loop calls
+    /// [`crate::view_model::session_viewer_model::SessionViewerViewModel::set_earliest_buffered_byte`].
+    /// `None` for the leader / mock / local sessions (no follower stream).
+    pub backlog_floor_rx: Option<crossbeam_channel::Receiver<u64>>,
 }
 
 impl Clone for AgentSessionDependencies {
@@ -126,6 +134,7 @@ impl Clone for AgentSessionDependencies {
             recording_moment_index: self.recording_moment_index.clone(),
             recording_seek_rpc: self.recording_seek_rpc.clone(),
             earliest_buffered_byte: self.earliest_buffered_byte,
+            backlog_floor_rx: None, // Receivers cannot be cloned, so we set to None
         }
     }
 }
@@ -161,6 +170,7 @@ impl AgentSessionDependencies {
             recording_moment_index: None,
             recording_seek_rpc: None,
             earliest_buffered_byte: 0,
+            backlog_floor_rx: None,
         }
     }
 
@@ -197,6 +207,7 @@ impl AgentSessionDependencies {
             recording_moment_index: None,
             recording_seek_rpc: None,
             earliest_buffered_byte: 0,
+            backlog_floor_rx: None,
         }
     }
 }

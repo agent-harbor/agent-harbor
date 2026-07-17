@@ -111,10 +111,12 @@ pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Resul
         // The record/replay path always has a native view and draws the switch
         // affordance, so no passive ACP-agent label is shown.
         None,
-        // Session-Sharing M14: follower moment index + seek RPC seam.
+        // Session-Sharing M14: follower moment index + seek RPC seam + live
+        // backlog-floor updates.
         deps.recording_moment_index,
         deps.recording_seek_rpc,
         deps.earliest_buffered_byte,
+        deps.backlog_floor_rx,
     )
     .await
 }
@@ -145,7 +147,11 @@ pub fn build_follower_session_view_deps(
     // moment index ⇒ the viewer keeps the local moment source (no RPC scrubbing).
     recording_moment_index: Option<ah_rest_api_contract::RecordingMomentIndexResponse>,
     recording_seek_rpc: Option<Arc<dyn crate::view_model::moment_source::RecordingRpc>>,
-    earliest_buffered_byte: u64,
+    // Session-Sharing M14: live updates to the follower's pre-backlog seek floor.
+    // The recorder advertises the earliest replayed backlog byte's recording-byte
+    // offset as a `ServerToFollower::BacklogFloor` frame; the follower forwards it
+    // here and the viewer loop raises `earliest_buffered_byte` to it.
+    backlog_floor_rx: crossbeam_channel::Receiver<u64>,
 ) -> AgentSessionDependencies {
     let viewer_config = ViewerConfig {
         terminal_cols: 120,
@@ -189,7 +195,11 @@ pub fn build_follower_session_view_deps(
         keystroke_tx: Some(keystroke_tx),
         recording_moment_index,
         recording_seek_rpc,
-        earliest_buffered_byte,
+        // The follower starts with everything treated as buffered (floor 0); the
+        // real floor arrives over `backlog_floor_rx` as soon as the recorder
+        // advertises it on attach.
+        earliest_buffered_byte: 0,
+        backlog_floor_rx: Some(backlog_floor_rx),
     }
 }
 
@@ -342,10 +352,12 @@ pub fn run_agent_activity_on_thread(params: AgentActivityParams) -> anyhow::Resu
         params.keystroke_tx,
         params.acp_agent_name,
         // Session-Sharing M14: the on-thread Agent Activity params path is the
-        // mock / non-follower launcher, which never sources moments from RPCs.
+        // mock / non-follower launcher, which never sources moments from RPCs and
+        // has no follower stream advertising a backlog floor.
         None,
         None,
         0,
+        None,
     )
 }
 
@@ -422,6 +434,11 @@ fn run_agent_activity_loop_sync(
     recording_moment_index: Option<ah_rest_api_contract::RecordingMomentIndexResponse>,
     recording_seek_rpc: Option<Arc<dyn crate::view_model::moment_source::RecordingRpc>>,
     earliest_buffered_byte: u64,
+    // Session-Sharing M14: live pre-backlog seek-floor updates from the follower.
+    // When the recorder advertises a `ServerToFollower::BacklogFloor` on attach,
+    // the follower forwards its value here and the loop raises the native model's
+    // `earliest_buffered_byte` so moments older than it seek instead of clamp.
+    backlog_floor_rx: Option<chan::Receiver<u64>>,
 ) -> anyhow::Result<()> {
     use crate::switchable::{
         ActiveUi, CrosstermModeSwitch, NativeKeyOutcome, SwitchKeyOutcome, SwitchMouseOutcome,
@@ -601,6 +618,9 @@ fn run_agent_activity_loop_sync(
     // absent, we still create a channel and keep its sender alive so the select
     // arm simply never fires (a disconnected receiver would busy-spin the loop).
     let mut rx_pty_bytes: chan::Receiver<Vec<u8>> = live_pty_rx.unwrap_or_else(chan::never);
+    // Session-Sharing M14: live follower backlog-floor updates. `never()` when
+    // there is no follower stream (leader / mock), so the arm never fires.
+    let mut rx_backlog_floor: chan::Receiver<u64> = backlog_floor_rx.unwrap_or_else(chan::never);
 
     // Input reader lives on a dedicated thread and sends to crossbeam channel.
     thread::spawn(move || {
@@ -994,6 +1014,29 @@ fn run_agent_activity_loop_sync(
                 }
             }
 
+            recv(rx_backlog_floor) -> msg => {
+                match msg {
+                    Ok(floor) => {
+                        // Session-Sharing M14: the recorder advertised the
+                        // recording-byte offset of the earliest byte still in the
+                        // replayed backlog. Raise the native model's pre-backlog
+                        // seek floor so moments older than it fetch history via the
+                        // seek RPC instead of clamping to the buffered window. Only
+                        // effective when the moment source is the follower RPC one.
+                        tracing::debug!(
+                            backlog_floor = floor,
+                            "session-viewer(M14): applying recorder-advertised backlog floor"
+                        );
+                        session.native_mut().set_earliest_buffered_byte(floor);
+                        needs_redraw = true;
+                    }
+                    Err(_) => {
+                        // Follower closed the floor channel; park the arm.
+                        rx_backlog_floor = chan::never();
+                    }
+                }
+            }
+
             recv(rx_sudo_tick) -> _ => {
                 // Poll the broker's pending-request registry and auto-raise the
                 // approval dialog when a request is pending and none is shown.
@@ -1038,8 +1081,8 @@ fn run_agent_activity_loop_sync(
 /// current-thread runtime and feeds the returned terminal state back into the
 /// viewer via [`SessionViewerViewModel::apply_seeked_state`]. Returns `true` when
 /// the caller should redraw. Kept out of the select loop body so it is a small,
-/// directly-testable seam.
-fn dispatch_recording_seek(
+/// directly-testable seam (Session-Sharing M14 production-path coverage).
+pub fn dispatch_recording_seek(
     native: &mut crate::view_model::session_viewer_model::SessionViewerViewModel,
     moment: &ah_recorder::Snapshot,
     rpc: &dyn crate::view_model::moment_source::RecordingRpc,
@@ -1211,6 +1254,7 @@ async fn run_agent_activity_loop(
     recording_moment_index: Option<ah_rest_api_contract::RecordingMomentIndexResponse>,
     recording_seek_rpc: Option<Arc<dyn crate::view_model::moment_source::RecordingRpc>>,
     earliest_buffered_byte: u64,
+    backlog_floor_rx: Option<chan::Receiver<u64>>,
 ) -> anyhow::Result<()> {
     // Convert tokio mpsc to crossbeam channel via a bridge thread if needed
     let crossbeam_rx = if let Some(rx_live) = live_activity_rx {
@@ -1263,6 +1307,7 @@ async fn run_agent_activity_loop(
             recording_moment_index,
             recording_seek_rpc,
             earliest_buffered_byte,
+            backlog_floor_rx,
         )
     })
     .await?

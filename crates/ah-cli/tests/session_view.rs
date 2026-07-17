@@ -83,6 +83,7 @@ async fn follower_streams_recorder_pty_to_viewer_channel() {
 
     let (pty_tx, pty_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
     let (_keystroke_tx, keystroke_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (backlog_floor_tx, _backlog_floor_rx) = crossbeam_channel::unbounded::<u64>();
 
     let follower = tokio::spawn(run_session_view_follower(
         "sess-1".to_string(),
@@ -94,6 +95,7 @@ async fn follower_streams_recorder_pty_to_viewer_channel() {
         Duration::from_millis(15),
         pty_tx,
         keystroke_rx,
+        backlog_floor_tx,
     ));
 
     let acc = tokio::task::spawn_blocking(move || drain_until(pty_rx, b"HELLO-FROM-RECORDER"))
@@ -127,6 +129,7 @@ async fn follower_forwards_keystrokes_to_recorder() {
 
     let (pty_tx, _pty_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
     let (keystroke_tx, keystroke_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (backlog_floor_tx, _backlog_floor_rx) = crossbeam_channel::unbounded::<u64>();
 
     let follower = tokio::spawn(run_session_view_follower(
         "sess-2".to_string(),
@@ -138,6 +141,7 @@ async fn follower_forwards_keystrokes_to_recorder() {
         Duration::from_millis(15),
         pty_tx,
         keystroke_rx,
+        backlog_floor_tx,
     ));
 
     // The TUI's native-key path would push these encoded bytes; simulate that.
@@ -164,6 +168,7 @@ async fn deps_builder_threads_share_client_and_session_id() {
     let (_pty_tx, pty_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
     let (keystroke_tx, _keystroke_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
 
+    let (_backlog_floor_tx, backlog_floor_rx) = crossbeam_channel::unbounded::<u64>();
     let deps = ah_tui::agent_session_loop::build_follower_session_view_deps(
         Arc::new(client),
         "sess-view-1",
@@ -173,7 +178,7 @@ async fn deps_builder_threads_share_client_and_session_id() {
         // in this Share-seam-focused test — the viewer keeps the local moments.
         None,
         None,
-        0,
+        backlog_floor_rx,
     );
 
     assert!(
@@ -249,6 +254,7 @@ async fn remote_via_daemon_resolves_via_runtime_resolver() {
 
     let (pty_tx, pty_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
     let (_keystroke_tx, keystroke_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (backlog_floor_tx, _backlog_floor_rx) = crossbeam_channel::unbounded::<u64>();
 
     let follower = tokio::spawn(run_session_view_follower(
         session_id.to_string(),
@@ -260,6 +266,7 @@ async fn remote_via_daemon_resolves_via_runtime_resolver() {
         Duration::from_millis(15),
         pty_tx,
         keystroke_rx,
+        backlog_floor_tx,
     ));
 
     let acc = tokio::task::spawn_blocking(move || drain_until(pty_rx, b"TUNNELED-PTY-OUTPUT"))
