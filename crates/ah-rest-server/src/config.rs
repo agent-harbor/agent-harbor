@@ -570,6 +570,19 @@ pub struct ExecutionConfig {
     /// watchers so tests and embedded servers can isolate agent state without
     /// mutating process-global environment variables.
     pub agent_env_overrides: Vec<(String, String)>,
+
+    /// LLM-proxy notification socket for the proxy -> AHR tool-event bridge
+    /// (Agent-Test-Matrix-Completion M4).
+    ///
+    /// When set, the executor connects to this socket to receive the proxy's
+    /// expected tool-use notifications and, at session end, mirrors them into
+    /// the AHR as `ToolUse` events for a non-ACP agent that has no native
+    /// session-file watcher (gemini/qwen/copilot) — the proxy is that agent's
+    /// only tool-boundary observer (see `specs/Public/AHR-Event-Fusion.md`).
+    /// A no-double-emit guard keeps ACP and native-file agents untouched: the
+    /// bridge stays silent whenever an authoritative source already wrote tool
+    /// events. `None` (the default) disables the bridge entirely.
+    pub expected_events_socket_path: Option<PathBuf>,
 }
 
 impl Default for ExecutionConfig {
@@ -584,6 +597,7 @@ impl Default for ExecutionConfig {
             fs_snapshots_enabled: true,
             default_llm_provider_url: None,
             agent_env_overrides: Vec::new(),
+            expected_events_socket_path: None,
         }
     }
 }

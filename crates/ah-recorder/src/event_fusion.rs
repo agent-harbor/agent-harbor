@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use tracing::{debug, warn};
 
-use crate::format::{RecAgentEvent, RecSnapshot, Record};
+use crate::format::{EVENT_TAG_TOOL_EXECUTION, RecAgentEvent, RecSnapshot, Record};
 use crate::writer::now_ns;
 
 /// Source of a snapshot trigger.
@@ -107,6 +107,15 @@ impl Default for FusionConfig {
 struct ExpectedEventInfo {
     tool_name: String,
     event_index: u32,
+    /// When the proxy registered this expected event. Used to apply the
+    /// correlation timeout before an unconsumed expected event is emitted as a
+    /// synthetic tool-use event.
+    received_at: Instant,
+    /// Whether a session watcher (or snapshot correlation) produced a
+    /// tool-execution record for this `tool_use_id`. When true, the AHR already
+    /// carries the tool call, so the proxy's expected event MUST NOT be emitted
+    /// again (no double-emit for session-file / ACP agents).
+    consumed: bool,
 }
 
 /// Output from a flush operation — records to write to AHR.
@@ -216,8 +225,85 @@ impl EventFusionBuffer {
             ExpectedEventInfo {
                 tool_name: tool_name.to_owned(),
                 event_index,
+                received_at: Instant::now(),
+                consumed: false,
             },
         );
+    }
+
+    /// Mark the expected event for `tool_use_id` as consumed, if one is
+    /// registered. Called whenever a session-watcher (or ACP) event for the same
+    /// `tool_use_id` is registered: the AHR already carries the tool call from
+    /// that authoritative source, so the proxy's expected event must not be
+    /// re-emitted as a synthetic tool-use event at flush time.
+    fn mark_expected_consumed(&mut self, tool_use_id: &str) {
+        if let Some(info) = self.expected_events.get_mut(tool_use_id) {
+            info.consumed = true;
+        }
+    }
+
+    /// Build the `RecAgentEvent` payload for a proxy-observed tool call.
+    ///
+    /// The payload is a JSON-serialized `SessionEvent::ToolUse` — byte-identical
+    /// in shape to the tool-execution events the session-file watcher feeds
+    /// through `register_session_event` — so the recorder's AHR reader
+    /// (`reconstruct_session_events`) decodes it as a `ToolUse` event and
+    /// `extract_ahr_tool_use_names` reads its `tool_name` the same way.
+    fn tool_use_payload(tool_name: &str, tool_use_id: &str) -> Vec<u8> {
+        let event = ah_rest_api_contract::SessionEvent::tool_use(
+            tool_name.to_owned(),
+            "{}".to_owned(),
+            tool_use_id.to_owned(),
+            ah_rest_api_contract::SessionToolStatus::Started,
+            now_ns() / 1_000_000,
+        );
+        serde_json::to_vec(&event).unwrap_or_else(|_| b"{}".to_vec())
+    }
+
+    /// Emit a tool-use `RecAgentEvent` for every expected event that was never
+    /// consumed by a session-watcher / ACP tool event.
+    ///
+    /// This is the proxy → AHR tool-boundary bridge required by
+    /// `specs/Public/AHR-Event-Fusion.md`: for a non-ACP agent with no native
+    /// session watcher (gemini/qwen/copilot), the LLM proxy is the only observer
+    /// of the tool call, and its expected event must become an AHR tool-boundary
+    /// event rather than being dropped. Entries are drained in `event_index`
+    /// order so the emitted tool sequence preserves the order the proxy observed
+    /// the calls. When `only_timed_out` is set, only expected events older than
+    /// the correlation timeout are emitted, so a session event that is merely
+    /// slow still gets the chance to consume its expected event first.
+    fn drain_unconsumed_expected_events(&mut self, only_timed_out: bool) -> Vec<Record> {
+        let now = Instant::now();
+        let timeout = self.config.correlation_timeout;
+
+        let mut ready: Vec<(String, u32)> = self
+            .expected_events
+            .iter()
+            .filter(|(_, info)| !info.consumed)
+            .filter(|(_, info)| !only_timed_out || now.duration_since(info.received_at) >= timeout)
+            .map(|(key, info)| (key.clone(), info.event_index))
+            .collect();
+        ready.sort_by_key(|(_, event_index)| *event_index);
+
+        let mut records = Vec::new();
+        for (key, _) in ready {
+            if let Some(info) = self.expected_events.remove(&key) {
+                debug!(
+                    tool_use_id = %key,
+                    tool_name = %info.tool_name,
+                    "Emitting synthetic tool-use event for unconsumed proxy expected event"
+                );
+                let observed_idx = self.allocate_event_idx();
+                let payload = Self::tool_use_payload(&info.tool_name, &key);
+                records.push(Record::AgentEvent(RecAgentEvent::new(
+                    now_ns(),
+                    observed_idx,
+                    EVENT_TAG_TOOL_EXECUTION,
+                    payload,
+                )));
+            }
+        }
+        records
     }
 
     /// Register a metadata-free snapshot trigger from a hook or command trace shim.
@@ -318,6 +404,14 @@ impl EventFusionBuffer {
         payload: Vec<u8>,
         expects_snapshot: bool,
     ) -> FusionOutput {
+        // An authoritative session-watcher / ACP event for this tool_use_id means
+        // the AHR already carries the tool call from that source. Mark the proxy's
+        // expected event consumed so it is NOT re-emitted as a synthetic tool-use
+        // event at flush time (no double-emit for session-file / ACP agents).
+        if let Some(id) = tool_use_id {
+            self.mark_expected_consumed(id);
+        }
+
         // Non-filesystem events are emitted immediately.
         if !expects_snapshot {
             let event_idx = self.allocate_event_idx();
@@ -459,6 +553,10 @@ impl EventFusionBuffer {
             }
         }
 
+        // Emit a tool-use event for every proxy expected event that has waited
+        // past the correlation timeout without a session watcher consuming it.
+        records.extend(self.drain_unconsumed_expected_events(true));
+
         FusionOutput { records }
     }
 
@@ -511,6 +609,13 @@ impl EventFusionBuffer {
                 )));
             }
         }
+
+        // Emit a tool-use event for every proxy expected event that no session
+        // watcher / ACP source ever consumed. For a non-ACP agent without a
+        // native session watcher (gemini/qwen/copilot) the proxy is the sole
+        // tool-boundary observer, so this is what carries its tool calls into
+        // the AHR at session end.
+        records.extend(self.drain_unconsumed_expected_events(false));
 
         FusionOutput { records }
     }
@@ -575,6 +680,29 @@ mod tests {
             correlation_timeout: Duration::from_millis(100),
             ..FusionConfig::default()
         }
+    }
+
+    /// Decode the tool names carried by tool-execution `RecAgentEvent` records
+    /// whose payload is a JSON `SessionEvent::ToolUse` (the shape emitted for
+    /// unconsumed proxy expected events). Reads them exactly the way the e2e
+    /// agreement test's `extract_ahr_tool_use_names` does after reconstructing
+    /// the AHR, so these unit tests assert against the same contract.
+    fn tool_use_names(records: &[Record]) -> Vec<String> {
+        records
+            .iter()
+            .filter_map(|record| match record {
+                Record::AgentEvent(ev) if ev.event_kind_tag == EVENT_TAG_TOOL_EXECUTION => {
+                    match serde_json::from_slice::<ah_rest_api_contract::SessionEvent>(&ev.payload)
+                    {
+                        Ok(ah_rest_api_contract::SessionEvent::ToolUse(tu)) => {
+                            String::from_utf8(tu.tool_name).ok()
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Non-snapshot events (thinking, messages) are emitted immediately.
@@ -846,7 +974,19 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
 
         let output = buf.flush_timed_out();
-        assert_eq!(output.records.len(), 3);
+        // 2 orphaned snapshots + 1 orphaned session event + 2 synthetic tool-use
+        // events for the two unconsumed, timed-out proxy expected events.
+        assert_eq!(output.records.len(), 5);
+
+        // The two unconsumed expected events are emitted as tool-use events,
+        // ordered by their proxy event_index (12 before 17).
+        assert_eq!(
+            tool_use_names(&output.records),
+            vec![
+                "derived-orphan".to_string(),
+                "derived-legacy-orphan".to_string()
+            ]
+        );
 
         // Both snapshots and the agent event are present; HashMap order is not stable.
         let snapshot = output.records.iter().find_map(|record| match record {
@@ -949,7 +1089,19 @@ mod tests {
         );
 
         let output = buf.flush_all();
-        assert_eq!(output.records.len(), 3);
+        // 2 orphaned snapshots + 1 leftover session event + 2 synthetic tool-use
+        // events for the two unconsumed proxy expected events.
+        assert_eq!(output.records.len(), 5);
+
+        // The two unconsumed expected events become tool-use events, ordered by
+        // their proxy event_index (14 before 19).
+        assert_eq!(
+            tool_use_names(&output.records),
+            vec![
+                "derived-session-end".to_string(),
+                "derived-session-end-legacy".to_string()
+            ]
+        );
 
         let snapshot = output.records.iter().find_map(|record| match record {
             Record::Snapshot(snapshot) if snapshot.snapshot_id == 1 => Some(snapshot),
@@ -1088,5 +1240,108 @@ mod tests {
             true,
         );
         assert_eq!(output.records.len(), 2);
+    }
+
+    /// Proxy → AHR bridge: an unmatched expected event alone (a non-ACP agent
+    /// with no native session watcher, e.g. gemini) becomes exactly one tool-use
+    /// `RecAgentEvent` at session end, carrying the proxy-observed tool name.
+    #[test]
+    fn test_unmatched_expected_event_emits_tool_use_on_flush() {
+        let mut buf = EventFusionBuffer::new(default_config());
+
+        // The proxy observed the tool call, but no session watcher / ACP source
+        // ever reported it (no register_session_event, no snapshot).
+        buf.register_expected_event("gemini-write-1", "write_file", 0);
+
+        let output = buf.flush_all();
+
+        assert_eq!(
+            output.records.len(),
+            1,
+            "an unconsumed expected event must produce one tool-use event"
+        );
+        match &output.records[0] {
+            Record::AgentEvent(ev) => {
+                assert_eq!(ev.event_kind_tag, EVENT_TAG_TOOL_EXECUTION);
+                let event =
+                    serde_json::from_slice::<ah_rest_api_contract::SessionEvent>(&ev.payload)
+                        .expect("payload is a JSON SessionEvent");
+                match event {
+                    ah_rest_api_contract::SessionEvent::ToolUse(tu) => {
+                        assert_eq!(String::from_utf8(tu.tool_name).unwrap(), "write_file");
+                        assert_eq!(
+                            String::from_utf8(tu.tool_execution_id).unwrap(),
+                            "gemini-write-1"
+                        );
+                    }
+                    other => panic!("expected ToolUse SessionEvent, got {other:?}"),
+                }
+            }
+            other => panic!("expected AgentEvent, got {other:?}"),
+        }
+
+        // Buffers are drained: a second flush emits nothing.
+        assert!(buf.flush_all().records.is_empty());
+    }
+
+    /// No double-emit guard: an expected event followed by a matching session
+    /// watcher event yields exactly ONE tool-use event (from the session
+    /// watcher), never a second synthetic one from the proxy expected event.
+    /// This is what keeps claude/codex/opencode/goose from double-counting tools.
+    #[test]
+    fn test_expected_event_consumed_by_session_event_is_not_double_emitted() {
+        let mut buf = EventFusionBuffer::new(default_config());
+
+        // Proxy signals the tool call first (earliest signal).
+        buf.register_expected_event("toolu_abc", "write_file", 0);
+
+        // The session watcher then reports the same tool call. With no snapshot
+        // it buffers (expects_snapshot=true) but marks the expected event
+        // consumed.
+        let immediate = buf.register_session_event(
+            Some("toolu_abc"),
+            EVENT_TAG_TOOL_EXECUTION,
+            br#"{"type":"tool_use","tool_name":"write_file","tool_args":"{}","tool_execution_id":"toolu_abc","status":"started","timestamp":0}"#.to_vec(),
+            true,
+        );
+        assert!(immediate.records.is_empty(), "buffered awaiting snapshot");
+
+        let output = buf.flush_all();
+
+        // Exactly one tool-execution event: the session watcher's. The proxy's
+        // expected event was consumed and MUST NOT be emitted a second time.
+        let tool_execution_events = output
+            .records
+            .iter()
+            .filter(|r| matches!(r, Record::AgentEvent(ev) if ev.event_kind_tag == EVENT_TAG_TOOL_EXECUTION))
+            .count();
+        assert_eq!(
+            tool_execution_events, 1,
+            "consumed expected event must not produce a second synthetic tool-use event"
+        );
+    }
+
+    /// Ordering: multiple unconsumed expected events are emitted in the proxy's
+    /// observed order (`event_index`), regardless of registration order.
+    #[test]
+    fn test_unconsumed_expected_events_preserve_event_index_order() {
+        let mut buf = EventFusionBuffer::new(default_config());
+
+        // Register out of order; event_index encodes the true observation order.
+        buf.register_expected_event("id-c", "run_command", 2);
+        buf.register_expected_event("id-a", "read_file", 0);
+        buf.register_expected_event("id-b", "write_file", 1);
+
+        let output = buf.flush_all();
+
+        assert_eq!(
+            tool_use_names(&output.records),
+            vec![
+                "read_file".to_string(),
+                "write_file".to_string(),
+                "run_command".to_string()
+            ],
+            "synthetic tool-use events must follow proxy event_index order"
+        );
     }
 }
