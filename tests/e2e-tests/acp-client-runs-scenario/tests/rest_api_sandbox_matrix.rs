@@ -1349,8 +1349,18 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
         }
     }
 
-    // Add overlay mode if AgentFS is available
-    if caps.agentfs_ready {
+    // Add overlay mode only when a launched process can actually cwd into an
+    // AgentFS FUSE branch directory. `agentfs_ready` is a weaker signal — it
+    // is true as soon as the AgentFS mount is discoverable — but the
+    // `overlay` working-copy mode requires more than mount discoverability: a
+    // subprocess must be spawnable with `<branch>/<repo>` as its cwd. On
+    // Windows the AgentFS mount root itself is owned by the WinFsp host and
+    // is not writable to arbitrary callers, so the probe workspace cannot be
+    // created and the overlay-cwd launch would fail with `os error 5 (Access
+    // is denied)`. `is_mode_available("overlay")` gates on the stronger
+    // `agentfs_overlay_cwd_ready` signal (`test_filesystem_detection.rs:972`),
+    // which is the same predicate the fs-detection unit tests use.
+    if caps.is_mode_available("overlay") {
         configs.push(TestConfig {
             name: "overlay_no_sandbox".to_string(),
             working_copy_mode: "overlay",
