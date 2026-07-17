@@ -1296,17 +1296,14 @@ fn render_agentic_driver_prompt(
     agent: &str,
     pin_agent: bool,
 ) -> anyhow::Result<String> {
-    let workflow_path = resolve_agentic_workflow_path(repo_root)?;
-    let raw = std::fs::read_to_string(&workflow_path).with_context(|| {
-        format!(
-            "failed to read agentic driver workflow at {}",
-            workflow_path.display()
-        )
-    })?;
+    let raw = load_workflow_content(
+        repo_root,
+        "ah-lib/workflows/subagent-milestone-execution.md",
+    )?;
     let body = extract_fenced_prompt(&raw).ok_or_else(|| {
         anyhow::anyhow!(
-            "agentic driver workflow {} has no fenced ``` prompt block under `## Prompt`",
-            workflow_path.display()
+            "agentic driver workflow subagent-milestone-execution.md has no fenced ``` prompt \
+             block under `## Prompt`"
         )
     })?;
 
@@ -1321,31 +1318,38 @@ fn render_agentic_driver_prompt(
     ))
 }
 
-/// Resolve the path to the agentic driver workflow markdown.
-fn resolve_agentic_workflow_path(repo_root: &Path) -> anyhow::Result<PathBuf> {
-    resolve_workflow_path(
-        repo_root,
-        "ah-lib/workflows/subagent-milestone-execution.md",
-    )
-}
-
-/// Resolve a workflow markdown file under the repo root (or CWD-relative).
+/// Load an agentic driver workflow's markdown content.
 ///
-/// Reused by other agentic campaigns (e.g. `ah spec refine --loop agentic`)
-/// that render their own driver prompt from a workflow file in the same
-/// `ah-lib/workflows/` directory.
-pub fn resolve_workflow_path(repo_root: &Path, rel: &str) -> anyhow::Result<PathBuf> {
-    let candidates = [repo_root.join(rel), PathBuf::from(rel)];
-    for c in &candidates {
-        if c.exists() {
-            return Ok(c.clone());
+/// Resolution order:
+/// 1. A filesystem copy under the target repo root, or CWD-relative — so a repo
+///    can vendor or patch its own driver prompt for local iteration.
+/// 2. The workflow EMBEDDED in the `ah` binary via `ah-lib-loader` (the
+///    canonical bundled asset, always present).
+///
+/// This lets `ah implement` and `ah spec refine --loop agentic` run in ANY
+/// repository: the driver workflow is a bundled part of `ah`, not something the
+/// target repo must vendor. (Previously this only looked under the target repo
+/// root + CWD, so running inside a submodule/sub-repo that has specs but no
+/// `ah-lib/` — e.g. the `platform` submodule — failed with "workflow not found".)
+///
+/// Reused by other agentic campaigns (e.g. `ah spec refine --loop agentic`).
+pub fn load_workflow_content(repo_root: &Path, rel: &str) -> anyhow::Result<String> {
+    for candidate in [repo_root.join(rel), PathBuf::from(rel)] {
+        if candidate.exists() {
+            return std::fs::read_to_string(&candidate).with_context(|| {
+                format!("failed to read driver workflow at {}", candidate.display())
+            });
         }
     }
-    anyhow::bail!(
-        "agentic driver workflow not found (looked for {} under repo root {} and CWD)",
-        rel,
-        repo_root.display()
-    )
+    // Fall back to the embedded ah-lib. Workflows are keyed by filename.
+    let name = Path::new(rel).file_name().and_then(|n| n.to_str()).unwrap_or(rel);
+    ah_lib_loader::AhLib::embedded().workflow(name).map_err(|e| {
+        anyhow::anyhow!(
+            "agentic driver workflow {rel:?} not found under repo root {} or CWD, and not in the \
+             embedded ah-lib: {e}",
+            repo_root.display()
+        )
+    })
 }
 
 /// Extract the fenced `## Prompt` block from a workflow markdown file. Public so
@@ -2966,6 +2970,38 @@ mod tests {
         );
         assert!(prompt.contains("ah implement"));
         assert!(prompt.contains("ah review"));
+    }
+
+    // Regression: `ah implement` must run in ANY repo, including one that does
+    // NOT vendor `ah-lib/` (e.g. the `platform` submodule). The driver workflow
+    // resolves from the embedded ah-lib when absent from the repo, and a
+    // filesystem copy under the repo root wins for local iteration.
+    #[test]
+    fn test_load_workflow_content_falls_back_to_embedded() {
+        let rel = "ah-lib/workflows/subagent-milestone-execution.md";
+
+        // A repo with no ah-lib/ still resolves the driver workflow (embedded).
+        let empty = tempfile::tempdir().unwrap();
+        let embedded = load_workflow_content(empty.path(), rel).unwrap();
+        assert!(
+            embedded.contains("## Prompt"),
+            "embedded driver workflow must carry the `## Prompt` block"
+        );
+        assert!(embedded.contains("ah implement") && embedded.contains("ah review"));
+
+        // A filesystem copy under the repo root takes precedence over embedded.
+        let repo = tempfile::tempdir().unwrap();
+        let wf = repo.path().join(rel);
+        std::fs::create_dir_all(wf.parent().unwrap()).unwrap();
+        std::fs::write(&wf, "## Prompt\n```\nLOCAL OVERRIDE MARKER\n```\n").unwrap();
+        let overridden = load_workflow_content(repo.path(), rel).unwrap();
+        assert!(
+            overridden.contains("LOCAL OVERRIDE MARKER"),
+            "a repo-vendored workflow copy must win over the embedded asset"
+        );
+
+        // An unknown workflow name is a clear error, not a silent empty prompt.
+        assert!(load_workflow_content(empty.path(), "ah-lib/workflows/does-not-exist.md").is_err());
     }
 
     #[test]

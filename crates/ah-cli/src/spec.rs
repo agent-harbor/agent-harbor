@@ -4386,18 +4386,11 @@ fn render_spec_refinement_driver_prompt(
     domain: RefinementDomain,
     guidance: Option<&str>,
 ) -> Result<String> {
-    let workflow_path =
-        crate::implement::resolve_workflow_path(repo_root, domain.driver_workflow())?;
-    let raw = std::fs::read_to_string(&workflow_path).with_context(|| {
-        format!(
-            "failed to read refinement driver workflow at {}",
-            workflow_path.display()
-        )
-    })?;
+    let raw = crate::implement::load_workflow_content(repo_root, domain.driver_workflow())?;
     let body = crate::implement::extract_workflow_prompt(&raw).ok_or_else(|| {
         anyhow::anyhow!(
             "refinement driver workflow {} has no fenced ``` prompt block under `## Prompt`",
-            workflow_path.display()
+            domain.driver_workflow()
         )
     })?;
 
