@@ -194,24 +194,62 @@ The Instructions Card allows the user to provide feedback, new instructions, or 
 ### Footer
 
 - **Position**: Fixed at the very bottom of the screen, spanning the full width.
+- **Unified across views**: The footer is now **identical** in the native
+  SessionViewer view and the Agent Activity view, so it stays stable across a
+  runtime UI switch. Both views render the same spine through a single shared
+  renderer:
+
+  ```text
+   ⛨ N halts prevented • ◳ N changes recorded · S MB          Context: N%   <switch>
+  ```
+
 - **Content**:
-  - **Left**: Displays context-sensitive shortcuts (e.g., `Alt+↑↓ Select Card`, `Ctrl+↑↓ Fork`).
-  - **Right**: Displays session status information: - **Halts Prevented**: The running count of prevented halts for the session
-    (e.g. `⛨ 3 halts prevented`) — every time Agent Harbor kept the session progressing via
-    anti-halting, the LLM proxy's silent recovery, a loop-driver restart, or a Manager
-    reply. Definition and counting in [`Prevented-Halts-Metric.md`](Prevented-Halts-Metric.md);
-    this indicator replaces the former raw snapshot count. Activating it opens the
-    [Session Analytics](Session-Analytics.md) session view. - **Changes Recorded**: The session's recorded-change count (filesystem snapshots, one per
-    top-level tool execution) and the disk space they consume (e.g. `◳ 5 changes recorded ·
-412 MB`), per [`Session-Analytics.md`](Session-Analytics.md) §Snapshots & disk footprint.
-    Activating it opens the [recorded-changes management modal](#snapshot-management-modal). - **Target Branch**: The branch where results will be delivered (e.g., `Target: feature/login`). - **Context Usage**: Percentage of the agent's context window consumed (e.g., `Context: 45%`).
+  - **Left (always visible)**: The session-health indicators.
+    - **Halts Prevented**: The running count of prevented halts for the session
+      (e.g. `⛨ 3 halts prevented`) — every time Agent Harbor kept the session
+      progressing via anti-halting, the LLM proxy's silent recovery, a
+      loop-driver restart, or a Manager reply. Definition and counting in
+      [`Prevented-Halts-Metric.md`](Prevented-Halts-Metric.md); this indicator
+      replaces the former raw snapshot count. Activating it opens the
+      [Session Analytics](Session-Analytics.md) session view.
+    - **Changes Recorded**: The session's recorded-change count (filesystem
+      snapshots, one per top-level tool execution) and the disk space they
+      consume (e.g. `◳ 5 changes recorded · 412 MB`), per
+      [`Session-Analytics.md`](Session-Analytics.md) §Snapshots & disk
+      footprint. Activating it opens the
+      [recorded-changes management modal](#snapshot-management-modal).
+  - **Right**: **Context Usage** — the percentage of the agent's context window
+    consumed (e.g. `Context: 45%`), followed by the runtime view-switch
+    affordance slot (the `Switch to <Agent> TUI` label, the passive
+    ` <Agent> (ACP) ` label, or nothing). Context Usage is sourced from **live
+    token usage**: it is `round(100 × tokens_used / context_window)` where
+    `tokens_used` accumulates the per-turn input/output token counts reported by
+    `SessionEvent::TurnComplete`, and `context_window` is the model's context
+    limit (default 200K). When no token source is attached, `Context: N%` is
+    hidden rather than showing a fabricated number.
+- **Removed from the bar**:
+  - The vi-style `EDITING`/`SEARCH`/`NORMAL` **mode indicator** — deleted.
+  - The **inline shortcut chips** (`F1 Dashboard  F2 Context  Alt+↑↓ Select
+    Ctrl+↑↓ Fork`) — moved into the `?` help modal (see
+    [Keyboard Shortcuts](#keyboard-shortcuts)).
+  - The `Target: main` branch label — no longer shown in the bar.
+- **Overlays that replace the base bar** (unchanged behavior): the native
+  exit-confirmation prompt, the incremental-search footer, and the fork tooltip.
 - **Style**:
-  - **Shortcuts**: Keys are highlighted in `color:keyboard-shortcut-key`, descriptions use `color:keyboard-shortcut-action`.
-  - **Status Info**: Uses `color:muted` for labels and `color:text` for values. High context usage (>80%) should be highlighted in `color:warning` or `color:error`.
-  - **Halts Prevented**: Count in `color:success` (it represents recoveries that kept the session alive); zero is rendered in `color:muted`.
-  - **Changes Recorded**: Uses `color:muted` for the label/icon and `color:text` for values.
-  - **Scroll indicator**: When the timeline shows a scroll-position indicator, it is docked to the opposite edge from these status indicators and is shown only while scrolling is possible, so it never shifts them.
-  - **Background**: Matches the app surface. Uses a configurable margin (default 4 chars) from the screen edge.
+  - **Status Info**: Uses `color:muted` for labels and `color:text` for values.
+    High context usage (≥80%) is highlighted in `color:warning`, ≥95% in
+    `color:error`.
+  - **Halts Prevented**: Count in `color:success` (it represents recoveries that
+    kept the session alive); zero is rendered in `color:muted`.
+  - **Changes Recorded**: Uses `color:muted` for the label/icon and `color:text`
+    for values.
+  - **Switch affordance**: The interactive `Switch to <Agent> TUI` label uses
+    `color:accent`; the passive ACP label uses `color:muted`.
+  - **Scroll indicator**: When the timeline shows a scroll-position indicator, it
+    is docked just left of `Context: N%` and is shown only while scrolling is
+    possible, so it never shifts the health indicators.
+  - **Background**: Matches the app surface. Uses a one-column gutter on each
+    edge.
 
 ### Real-Time Behavior
 
@@ -400,7 +438,15 @@ The Agent Activity TUI follows the standard keyboard operations defined in [`TUI
 
 ### Global Help
 
-Press `keys:show-help` (Default: `?` or `Ctrl+?`) to open the global help dialog, which lists all available shortcuts. `Ctrl+?` works even when a text area is focused.
+Press `?` to open the keyboard-shortcut help modal, which lists the
+session-viewer controls that were previously shown as inline footer chips —
+`F1 Dashboard`, `F2 Context`, `Alt+↑↓ Select`, `Ctrl+↑↓ Fork` — plus the
+runtime view-switch controls `F4` (switch native ⇄ Agent Activity UI), `F6`
+(view switcher), and `Ctrl+Shift+T` (sandbox execution follower). Key labels are
+sourced from the live keymap so user overrides are reflected. `?` opens the
+modal from the timeline/control focus (while the Instructions input is focused,
+`?` is a literal character); any key dismisses it. The same `?` help modal is
+available in both the native SessionViewer view and the Agent Activity view.
 
 ### Context-Specific Bindings
 
@@ -519,13 +565,21 @@ same conventions as `MODAL_NAVIGATION_MODE`.
 - `keys:dismiss-overlay`: Close the modal without deleting.
 - A confirmation prompt guards the destructive delete action; `keys:activate-current-item` confirms, `keys:dismiss-overlay` cancels.
 
-## Footer Shortcuts (Lazygit-style)
+## Footer Shortcuts (`?` help modal)
 
-Single-line footer without borders showing context-sensitive shortcuts:
+The shortcut hints are **not** shown inline in the footer bar (the bar carries
+the session-health metrics and `Context: N%` only — see [Footer](#footer)).
+Pressing `?` opens the keyboard-shortcut help modal, which lists the
+context-sensitive shortcuts with key labels sourced from the live keymap:
 
-- **Input Mode**: "keys:navigate-up/keys:navigate-down Select Card • keys:move-to-previous-snapshot/keys:move-to-next-snapshot Move Fork • keys:scroll-up-one-screen/keys:scroll-down-one-screen Scroll • keys:activate-current-item Send"
-- **Card Selection**: "keys:navigate-up/keys:navigate-down Move • keys:navigate-right Focus Buttons • keys:activate-current-item Expand • keys:dismiss-overlay Input"
-- **Search Mode**: "keys:incremental-search-forward Next • keys:incremental-search-backward Prev • keys:activate-current-item Select • keys:dismiss-overlay Cancel"
+- **Navigation**: `keys:navigate-up`/`keys:navigate-down` Select Card •
+  `keys:move-to-previous-snapshot`/`keys:move-to-next-snapshot` Fork •
+  `F1` Dashboard • `F2` Context sidebar
+- **View switching**: `F4` switch native ⇄ Agent Activity UI • `F6` view
+  switcher • `Ctrl+Shift+T` sandbox execution follower
+- **Search Mode** footer: `keys:incremental-search-forward` Next •
+  `keys:incremental-search-backward` Prev • `keys:activate-current-item` Select •
+  `keys:dismiss-overlay` Cancel
 
 ## Configuration
 

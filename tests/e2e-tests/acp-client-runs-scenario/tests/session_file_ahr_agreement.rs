@@ -426,6 +426,7 @@ async fn start_test_server(
     db_path: &Path,
     recordings_dir: &Path,
     agent_env_overrides: Vec<(String, String)>,
+    expected_events_socket_path: Option<PathBuf>,
 ) -> Result<TestServerHandle> {
     std::fs::create_dir_all(recordings_dir).ok();
 
@@ -437,6 +438,12 @@ async fn start_test_server(
         ..Default::default()
     };
     config.execution.agent_env_overrides = agent_env_overrides;
+    // Proxy -> AHR tool-event bridge (Agent-Test-Matrix-Completion M4): when the
+    // proxy was launched with a notification socket, wire it into the executor
+    // so proxy-observed tool calls are mirrored into the AHR for a non-ACP agent
+    // with no native session-file watcher. Harmless (no double-emit) for ACP and
+    // native-file agents, whose tool events come from their own source.
+    config.execution.expected_events_socket_path = expected_events_socket_path;
 
     let deps = DefaultServerDependencies::new(config.clone())
         .await
@@ -2279,7 +2286,13 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(&working_dir)
         .with_spawn_timeout(Duration::from_secs(60))
-        .with_health_check_timeout(Duration::from_secs(10));
+        .with_health_check_timeout(Duration::from_secs(10))
+        // Proxy -> AHR tool-event bridge (Agent-Test-Matrix-Completion M4):
+        // launch the proxy with a notification socket for every agent so the
+        // REST executor can mirror proxy-observed tool calls into the AHR for
+        // ScenarioExpectation-basis agents (gemini/qwen/copilot). The no-double-
+        // emit guard keeps ACP and native-file agents unaffected.
+        .with_notification_socket();
 
     let proxy = orchestrator
         .spawn_proxy_for_agent_with_options(
@@ -2307,7 +2320,14 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
 
     // --- Phase 2: Start REST server ---
 
-    let server = start_test_server(&db_path, &recordings_dir, agent_env_overrides).await?;
+    let expected_events_socket_path = proxy.notification_socket_path().map(Path::to_path_buf);
+    let server = start_test_server(
+        &db_path,
+        &recordings_dir,
+        agent_env_overrides,
+        expected_events_socket_path,
+    )
+    .await?;
     let api_url = server.url();
     tracing::info!("[{}] REST server started at {}", config.name, api_url);
 

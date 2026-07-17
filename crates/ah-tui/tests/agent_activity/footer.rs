@@ -3,10 +3,14 @@
 
 //! Footer rendering tests.
 //!
-//! This module verifies that the footer renders correctly according to the PRD specification:
-//! - Left side: context-sensitive shortcuts that change based on focus mode
-//! - Right side: target branch and context usage percentage
+//! This module verifies that the unified footer renders correctly:
+//! - Left side: the session-health metrics (⛨ halts prevented, ◳ changes recorded · disk)
+//! - Right side: `Context: N%` (live token usage) + the runtime switch-affordance slot
 //! - Context percentage uses color thresholds: <80% normal, 80-94% warning, >=95% error
+//!
+//! The vi-style mode indicator, the `Target: main` label, and the inline shortcut
+//! chips were removed from the bar in the footer redesign; the shortcuts now live
+//! in the `?` help modal.
 //!
 //! See M10 in `specs/Public/Agent-Activity-TUI-Tests.status.org`.
 //!
@@ -17,12 +21,11 @@
 //! 2. **Warning** (80-94%): Uses theme.warning color
 //! 3. **Critical/Error** (>=95%): Uses theme.error color
 //!
-//! ## Context-Sensitive Shortcuts
+//! ## Shortcuts moved to the `?` help modal
 //!
-//! The footer shortcuts change based on the current focus area:
-//! - **Timeline**: Navigation shortcuts (Alt+Up/Down Select Card, Ctrl+Up/Down Fork)
-//! - **Control**: Control-specific shortcuts
-//! - **Instructions**: Text editing shortcuts
+//! The card-selection / fork chords (Alt+↑↓ Select, Ctrl+↑↓ Fork), F1 Dashboard,
+//! F2 Context, and the view-switch controls (F4/F6/Ctrl+Shift+T) are listed in the
+//! `?` help modal rather than inline in the footer.
 
 use ah_tui::settings::Settings;
 use ah_tui::theme::Theme;
@@ -699,42 +702,51 @@ fn test_context_percentage_colors_high_contrast() {
 // Footer Content Tests
 // --------------------------------------------------------------------------
 
-/// Test 11: Verify footer displays target branch.
+/// Test 11: Verify the unified footer no longer shows the target-branch label.
 ///
-/// The footer should show the target branch (default: "main").
+/// The footer redesign dropped `Target: main` from the bar; the bar now carries
+/// only the session-health metrics (left) and `Context: N%` (right).
 #[test]
-fn test_footer_displays_target_branch() {
+fn test_footer_omits_target_branch() {
     let theme = Theme::default();
     let vm = vm_with_events("footer-target-branch", create_sample_events(), 4);
 
     let buffer = render_buffer(&vm, 80, 24, &theme);
 
-    // Look for the target branch text
-    let target_pos = find_text(&buffer, "Target: main");
     assert!(
-        target_pos.is_some(),
-        "Footer should display target branch ('Target: main')"
+        find_text(&buffer, "Target: main").is_none(),
+        "the unified footer must not display the target branch"
     );
+    // The health spine and Context% remain.
+    assert!(find_text(&buffer, "halts prevented").is_some());
+    assert!(find_text(&buffer, "changes recorded").is_some());
+    assert!(find_text(&buffer, "Context:").is_some());
 }
 
-/// Test 12: Verify footer displays keyboard shortcuts.
-///
-/// The footer should show context-sensitive keyboard shortcuts.
+/// Test 12: Verify the shortcut hints are no longer inline in the footer bar and
+/// now live in the `?` help modal.
 #[test]
-fn test_footer_displays_shortcuts() {
+fn test_footer_omits_inline_shortcuts_moved_to_help_modal() {
     let theme = Theme::default();
-    let vm = vm_with_events("footer-shortcuts", create_sample_events(), 4);
+    let mut vm = vm_with_events("footer-shortcuts", create_sample_events(), 4);
 
+    // The footer bar itself no longer carries the shortcut chips.
     let buffer = render_buffer(&vm, 80, 24, &theme);
+    assert!(
+        find_text(&buffer, "Select Card").is_none() && find_text(&buffer, "F1 Dashboard").is_none(),
+        "the footer bar must not display inline shortcut chips"
+    );
 
-    // Look for shortcut text (the specific shortcuts may vary)
-    // Check for the presence of common shortcut elements
-    let has_shortcuts = find_text(&buffer, "Select Card").is_some()
-        || find_text(&buffer, "Fork").is_some()
-        || find_text(&buffer, "Alt").is_some()
-        || find_text(&buffer, "Ctrl").is_some();
-
-    assert!(has_shortcuts, "Footer should display keyboard shortcuts");
+    // `?` (from the timeline focus) opens the help modal listing them.
+    vm.set_focus_area(FocusArea::Timeline);
+    vm.handle_key_with_minor_modes(key(KeyCode::Char('?')));
+    assert!(vm.show_shortcut_help());
+    let modal = render_buffer(&vm, 80, 24, &theme);
+    assert!(find_text(&modal, "Keyboard Shortcuts").is_some());
+    let has_shortcuts = find_text(&modal, "Alt+").is_some()
+        || find_text(&modal, "Ctrl+").is_some()
+        || find_text(&modal, "F1").is_some();
+    assert!(has_shortcuts, "help modal should list keyboard shortcuts");
 }
 
 /// Test 13: Verify footer shows on the last row of the viewport.
@@ -764,28 +776,26 @@ fn test_footer_position_at_bottom() {
 // Context-Sensitive Shortcuts Tests
 // --------------------------------------------------------------------------
 
-/// Test 14: Verify footer shortcuts when focus is on Timeline.
-///
-/// When the focus area is Timeline, the footer should show timeline-related shortcuts.
+/// Test 14: Verify the `?` help modal (opened from Timeline focus) lists the
+/// navigation shortcuts that used to be inline in the footer.
 #[test]
-fn test_footer_shortcuts_timeline_focus() {
+fn test_shortcut_help_lists_navigation_from_timeline() {
     let theme = Theme::default();
     let events = create_sample_events();
     let mut vm = vm_with_events("footer-timeline-focus", events, 4);
 
-    // Set focus to Timeline
+    // From the Timeline focus, `?` opens the help modal (not a literal char).
     vm.set_focus_area(FocusArea::Timeline);
+    vm.handle_key_with_minor_modes(key(KeyCode::Char('?')));
+    assert!(vm.show_shortcut_help());
 
-    let buffer = render_buffer(&vm, 80, 24, &theme);
-
-    // Timeline focus should show card selection shortcuts
-    // The footer currently shows "Alt+Up/Down Select Card   Ctrl+Up/Down Fork"
-    let has_select_card = find_text(&buffer, "Select Card").is_some();
+    let buffer = render_buffer(&vm, 90, 24, &theme);
+    // The card-selection / fork chords are listed in the modal.
+    let has_select_card = find_text(&buffer, "Select activity card").is_some();
     let has_fork = find_text(&buffer, "Fork").is_some();
-
     assert!(
-        has_select_card || has_fork,
-        "Timeline focus should show card selection or fork shortcuts"
+        has_select_card && has_fork,
+        "help modal should list card selection and fork shortcuts"
     );
 }
 

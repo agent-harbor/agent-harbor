@@ -485,6 +485,16 @@ pub struct SessionViewerViewModel {
 
     /// The cell the mouse currently hovers (for hover-underline), if any.
     pub hover_cell: Option<(u16, u16)>,
+
+    /// Context-window usage percentage for the unified footer, propagated from
+    /// the co-owned Agent Activity model by the switchable session loop (which is
+    /// the only component with a live token source). `None` when no token source
+    /// is attached (standalone native renders), which hides `Context: N%`.
+    pub footer_context_percent: Option<u8>,
+
+    /// Whether the `?` keyboard-shortcut help modal is open. Mirrors the Agent
+    /// Activity view so both views expose the same `?` help affordance.
+    pub show_shortcut_help: bool,
 }
 
 impl SessionViewerViewModel {
@@ -554,6 +564,8 @@ impl SessionViewerViewModel {
             last_terminal_area: ratatui::layout::Rect::default(),
             last_scroll_top: 0,
             hover_cell: None,
+            footer_context_percent: None,
+            show_shortcut_help: false,
         }
     }
 
@@ -761,6 +773,20 @@ impl SessionViewerViewModel {
         // The recorded-changes management modal captures all input while open.
         if self.changes_modal.is_some() {
             return self.handle_changes_modal_key(key);
+        }
+
+        // The `?` keyboard-shortcut help modal (shared with the Agent Activity
+        // view). While open, any key dismisses it. When closed, `?` opens it —
+        // unless the task entry is focused (where `?` is a literal character).
+        if self.show_shortcut_help {
+            self.show_shortcut_help = false;
+            return vec![];
+        }
+        if matches!(key.code, KeyCode::Char('?'))
+            && self.focus_element != SessionViewerFocusState::TaskEntry
+        {
+            self.show_shortcut_help = true;
+            return vec![];
         }
 
         // Ctrl+Shift+S opens the recorded-changes management modal. Handled as a
@@ -1361,6 +1387,23 @@ impl SessionViewerViewModel {
     /// Set the prevented-halts count surfaced by the status-bar indicator.
     pub fn set_halts_prevented(&mut self, count: usize) {
         self.halts_prevented = count;
+    }
+
+    /// Context-window usage percentage for the unified footer, or `None` to hide
+    /// `Context: N%` (no token source attached). Set by the switchable session
+    /// loop from the co-owned Agent Activity model's live token usage.
+    pub fn footer_context_percent(&self) -> Option<u8> {
+        self.footer_context_percent
+    }
+
+    /// Set (or clear) the unified footer's context percentage.
+    pub fn set_footer_context_percent(&mut self, pct: Option<u8>) {
+        self.footer_context_percent = pct;
+    }
+
+    /// Whether the `?` shortcut-help modal is open.
+    pub fn show_shortcut_help(&self) -> bool {
+        self.show_shortcut_help
     }
 
     /// Adopt an aggregated snapshot disk footprint (drives the changes-recorded

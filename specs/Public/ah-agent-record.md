@@ -311,7 +311,7 @@ snapshot, the viewer:
 │ │ test test_c ... ok                                                           │
 │ │ ...                                                                          │
 ├──────────────────────────────────────────────────────────────────────────────────┤
-│ ⛨ 3 halts prevented • ◳ 5 changes recorded · 412 MB • NORMAL          42/61 ↕ │
+│ ⛨ 3 halts prevented • ◳ 5 changes recorded · 412 MB      42/61 ↕  Context: 45% │
 ├──────────────────────────────────────────────────────────────────────────────────┤
 │ > Enter branching instructions here...                                         │
 │                                                                                │
@@ -446,8 +446,17 @@ to composite an overlay over an external multiplexer, and no overlay fallback.
 
 **Status Bar Indicators:**
 
+The status bar (footer) is **unified** across the native SessionViewer view and the
+Agent Activity view — both render the identical spine through one shared renderer, so
+the footer is stable across a runtime UI switch (§6.0.2).
+The session-health indicators are docked **left**; `Context: N%` and the switch-affordance
+slot are docked **right**. The vi-style `EDITING`/`SEARCH`/`NORMAL` **mode indicator has been
+removed** from the footer, and the shortcut hints now live in the `?` help modal (see
+[`Agent-Activity-TUI-PRD.md`](Agent-Activity-TUI-PRD.md) §Global Help) rather than as inline
+chips.
+
 The status bar shows two session-health indicators (replacing the former raw snapshot
-count), plus a conditional scroll indicator:
+count), a live context-usage figure, plus a conditional scroll indicator:
 
 - **⛨ N halts prevented** — the running count of prevented halts for the session: every
   time Agent Harbor's anti-halting machinery, the LLM proxy's silent recovery, the
@@ -461,10 +470,19 @@ count), plus a conditional scroll indicator:
   [`Agent-Activity-TUI-PRD.md`](Agent-Activity-TUI-PRD.md)), where recorded changes can be
   deleted to reclaim disk space; the footprint updates live after a reclaim.
   - `Ctrl+Shift+S`: Open the recorded-changes management modal.
+- **Context: N%** — the percentage of the agent's context window consumed, docked to the
+  **right** just before the switch-affordance slot. It is sourced from **live token usage**:
+  `round(100 × tokens_used / context_window)`, where `tokens_used` accumulates the per-turn
+  input/output token counts reported by `SessionEvent::TurnComplete` and `context_window` is
+  the model's context limit (default 200K). `≥80%` renders in `color:warning`, `≥95%` in
+  `color:error`. When no token source is attached (a standalone native render with no live
+  session), `Context: N%` is **hidden** rather than showing a fabricated number. In the
+  switchable session both views share the same value, so the native footer shows the
+  Agent Activity model's live usage.
 - **Scroll position** (e.g. `42/61 ↕`) — shown **only when the content is actually
-  scrollable / has been scrolled**. It is **docked to the opposite edge** of the status bar
-  from the health indicators, so appearing or disappearing **never shifts** the
-  halts-prevented / changes-recorded indicators.
+  scrollable / has been scrolled**. It is docked to the **right** (just left of
+  `Context: N%`), so appearing or disappearing **never shifts** the halts-prevented /
+  changes-recorded indicators.
 
 - **Task Entry UI:** The instruction entry UI (task_entry) is a fixed-position box at
   the bottom of the screen, following the **Task Entry TUI** specification (see
