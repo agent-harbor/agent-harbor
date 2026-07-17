@@ -5047,7 +5047,26 @@ fn build_winfsp_overlay_device_map(
     }
 
     let overlay_target = ah_sandbox_windows::nt_symbolic_link_target_for_win32_path(&branch_root);
-    let session_id = format!("winfsp-overlay-{cleanup_token}-{}", std::process::id());
+    // The AgentFS `cleanup_token` on Windows takes the form
+    // `agentfs:fuse:<branch-id>:<mount-root>` (see `ah_fs_snapshots::agentfs`),
+    // which embeds the drive letter `C:` and its `\` separators. Feeding it
+    // verbatim into `sandbox_device_map_directory` trips the
+    // "session_id must not contain path separators or NUL bytes" guard the
+    // per-process device-map validator raises. Sanitize the same way
+    // `build_interpose_safety_net` above does: keep only alnum / `_` / `-`,
+    // collapsing every other char to `_`. This yields a stable per-launch
+    // identifier that still round-trips through the validator.
+    let sanitized_token: String = cleanup_token
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let session_id = format!("winfsp-overlay-{sanitized_token}-{}", std::process::id());
 
     // Build the drive map.  The workspace drive is first
     // (conventionally — order is not semantic).  Every additional
