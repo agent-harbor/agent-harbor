@@ -641,7 +641,7 @@ so its cycle can never reach it. The Agent Activity UI is simply the whole UI in
 that case. In a structured-only **ACP** session the footer's right-side slot —
 where the switch affordance would otherwise sit — instead shows a **passive,
 non-interactive** label naming the bridged ACP agent, formatted `<agent> (ACP)`
-(e.g. ` Codex (ACP) `, ` Claude (ACP) `). It is informational only (no hit zone;
+(e.g. `Codex (ACP)`, `Claude (ACP)`). It is informational only (no hit zone;
 clicking it does nothing) and identifies which underlying agent the ACP client is
 bridging. Because `ah acp client` models every agent generically, the name is
 derived from the launch-command **binary** (its file stem, mapped to the known
