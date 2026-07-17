@@ -416,6 +416,13 @@ fn run_agent_activity_loop_sync(
         viewer_config.terminal_cols,
         viewer_config.scrollback.max(1000),
     )));
+    // "Has a native view" ⇔ the caller supplied a recorded terminal seed. The
+    // record/replay path always dumps the recorded terminal (`Some(..)`), so the
+    // native SessionViewer shows real content and the runtime switch is offered.
+    // The ACP interactive path passes `None` and never feeds the native view, so
+    // it would be permanently empty — for those sessions the switch affordance is
+    // suppressed and the toggle is inert (threaded into `SwitchableSession` below).
+    let has_native_view = native_terminal_seed.is_some();
     if let Some(seed) = native_terminal_seed {
         native_terminal_state.borrow_mut().process_data(&seed);
     }
@@ -456,6 +463,7 @@ fn run_agent_activity_loop_sync(
         activity_config,
         settings,
         theme.clone(),
+        has_native_view,
     );
     session.set_follower_split_mode(follower_split_mode);
     // Name the destination TUI in the Activity view's footer switch affordance

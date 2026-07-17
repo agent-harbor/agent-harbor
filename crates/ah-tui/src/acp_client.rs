@@ -2454,8 +2454,11 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
             // not arm a broker, so no registry is provided here (mirrors sudo).
             domain_registry: None,
             // The ACP interactive path is structured-only (no recorded PTY
-            // stream), so the co-owned native SessionViewer starts empty; it
-            // still remains reachable at runtime via the F4 toggle (M2).
+            // stream): nothing ever feeds the native SessionViewer, so it would be
+            // permanently empty. Passing `None` here therefore also suppresses the
+            // runtime switch affordance + toggle (derived as
+            // `native_terminal_seed.is_some()` in the loop), so the user can never
+            // land on that empty native view.
             native_terminal_seed: None,
             initial_active: crate::switchable::ActiveUi::Activity,
             // The ACP interactive path has no workspace-scanned link spans.
