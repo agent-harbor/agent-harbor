@@ -1791,6 +1791,37 @@ lint-milestone-files:
 check-agent-archive-coverage:
     python3 "{{root-dir}}/scripts/check-agent-archive-coverage.py"
 
+# Agent-Test-Matrix-Completion M2: emit the AH_INSTALLED_OPENCODE_VERSIONS
+# value CI exports before running the per-version session-file agreement
+# matrix. Realizes every in-window opencode version from the
+# `.#agentVersionMatrix` passthru (`opencodeVersions`) — equivalently the
+# individual `opencode-versions.<ver>` outputs — and prints the ;-joined
+# per-version Nix store paths. The interactive dev shell intentionally does
+# NOT export this (opencode binaries are tens of MB each, dozens of versions),
+# so CI runs `eval "$(just agent-matrix-env)"` to populate it on demand.
+#
+# Usage in CI:
+#   eval "$(just agent-matrix-env)"
+#   cargo nextest run -p acp-client-runs-scenario -E 'test(session_file_agreement_opencode)'
+agent-matrix-env:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    sys="$(nix eval --raw --impure --expr 'builtins.currentSystem')"
+    matrix=".#legacyPackages.${sys}.agentVersionMatrix"
+    # Version keys actually available on THIS platform come from the matrix's
+    # opencodeVersions passthru attrset.
+    mapfile -t vers < <(nix eval --json "${matrix}.opencodeVersions" \
+        --apply 'builtins.attrNames' \
+        | python3 -c 'import json,sys; [print(v) for v in json.load(sys.stdin)]')
+    paths=()
+    for v in "${vers[@]}"; do
+        p="$(nix build --no-link --print-out-paths \
+            ".#legacyPackages.${sys}.opencode-versions.\"${v}\"")"
+        paths+=("$p")
+    done
+    joined="$(IFS=';'; printf '%s' "${paths[*]}")"
+    printf 'AH_INSTALLED_OPENCODE_VERSIONS=%s\n' "${joined}"
+
 # Build cgroup enforcement test binaries (fork_bomb, memory_hog, cpu_burner, test_orchestrator)
 build-cgroup-test-binaries:
     cargo build {{CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS}}

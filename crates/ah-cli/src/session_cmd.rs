@@ -193,17 +193,44 @@ pub struct SessionIdArgs {
     pub session_id: String,
 }
 
-/// Args for `ah session view <SESSION_ID> [--remote-server <URL>] [--follow]`.
+/// Args for `ah session view <SESSION_ID>` — open the interactive native
+/// session viewer over a live in-process follower (Session-Sharing M12).
+///
+/// Connecting to a session — shared or local — is the same operation: the
+/// native PTY-passthrough viewer attaches to the target session's recorder
+/// **session socket** through an in-process follower, so live output is
+/// inherent (no `--follow` flag) and typed keys reach the remote agent's PTY.
+/// The REST endpoint (`--remote-server`) still backs the Share popup.
 #[derive(Args, Clone)]
 pub struct SessionViewArgs {
     #[command(flatten)]
     pub rest: RestTargetArgs,
-    /// The remote session to open in the viewer.
+    /// The session to open in the viewer.
     pub session_id: String,
-    /// Live-stream new events into the timeline as they arrive (deferred —
-    /// currently a documented no-op; history-only for now).
-    #[arg(short = 'f', long)]
-    pub follow: bool,
+    /// Path to the recorder's session socket (Unix domain). When omitted, it is
+    /// discovered under `$XDG_RUNTIME_DIR/ah-sess/<short-session-id>/`. Ignored
+    /// when `--remote-via-daemon` is set.
+    #[arg(long, value_name = "PATH")]
+    pub session_socket: Option<PathBuf>,
+    /// Execution id, used to disambiguate the per-execution socket
+    /// (`<execution-id>.sock`) when discovering, and to identify the execution
+    /// to tunnel to under `--remote-via-daemon`.
+    #[arg(long, value_name = "ID")]
+    pub id: Option<String>,
+    /// Instead of opening the session-socket UDS directly, open a tunnel through
+    /// the local `ah daemon`'s control socket (M13e2). Requires `--id`.
+    #[arg(long, default_value_t = false)]
+    pub remote_via_daemon: bool,
+    /// Path to the daemon control socket. Used only with `--remote-via-daemon`;
+    /// defaults to the `AH_DAEMON_SOCKET` env var.
+    #[arg(long, value_name = "PATH")]
+    pub daemon_socket: Option<PathBuf>,
+    /// Predict local printable keystrokes before the recorder echoes them.
+    #[arg(long, value_enum, default_value_t = crate::show_execution::PredictionMode::Auto)]
+    pub predict: crate::show_execution::PredictionMode,
+    /// RTT threshold for `--predict=auto`.
+    #[arg(long, default_value_t = 15)]
+    pub predict_threshold_ms: u64,
 }
 
 /// `ah session share` — mint (default form), list, or revoke share links.
@@ -1015,70 +1042,244 @@ async fn handle_session_share(config: &Config, json: bool, args: SessionShareArg
     }
 }
 
-/// `ah session view <SESSION_ID> [--remote-server <URL>] [--follow]` — open the
-/// Agent Activity TUI viewer against a remote REST session (Session-Sharing M12
-/// launch path). This is the production path that makes the TUI Share popup
-/// user-reachable: it threads the REST client in as the Share popup seam
-/// (`session_share_api`) and sets `session_id`, so Ctrl+Alt+S mints / lists /
-/// revokes LIVE against the server. The timeline is pre-populated from the
-/// session's recorded event history.
+/// `ah session view <SESSION_ID>` — open the interactive native session viewer
+/// over a live in-process follower (Session-Sharing M12 launch path).
+///
+/// Connecting to a session is the same as connecting to a local one: the native
+/// PTY-passthrough viewer's source is an in-process follower
+/// ([`run_follower_with_options`](crate::show_execution::run_follower_with_options))
+/// attached to the target session's recorder **session socket**. Live output is
+/// therefore inherent, and typed keys are forwarded to the remote agent's PTY.
+/// The REST client is still threaded in as the Share-popup seam
+/// (`session_share_api` / `session_id`) so Ctrl+Alt+S mints / lists / revokes
+/// LIVE against the server.
+///
+/// Transport selection: `--remote-via-daemon` opens a tunnel through the local
+/// `ah daemon`'s control socket; otherwise a direct session-socket UDS is used
+/// (explicit `--session-socket` or discovered under `ah-sess/<short-id>/`).
 async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<()> {
     use std::sync::Arc;
 
     let target = args.rest.client_or_observe_local_daemon(config).await?;
-    // A cloned owned client both fetches the history and backs the live Share
-    // popup seam (`RestClient` implements `SessionShareApi`).
+    // A cloned owned client backs the live Share popup seam (`RestClient`
+    // implements `SessionShareApi`).
     let client = target.rest_client().clone();
 
-    if args.follow {
-        // Live SSE streaming into `live_activity_rx` is not wired yet; the viewer
-        // shows recorded history only. Deferred as a follow-up (see M12).
-        tracing::warn!(
-            "ah session view --follow is not yet implemented; showing recorded history only"
+    // Follower → viewer: decoded `PtyData` bytes flow over this crossbeam
+    // channel into the TUI's blocking select loop (`feed_pty_bytes`).
+    let (pty_tx, pty_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
+    // Viewer → follower: locally-typed keys flow over this tokio channel into the
+    // follower's `FollowerToServer::Keystrokes` writer.
+    let (keystroke_tx, keystroke_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+
+    // Spawn the in-process follower on a dedicated OS thread with its own
+    // current-thread Tokio runtime (mirroring the recorder-thread / share-runtime
+    // pattern). It resolves the transport stream, wires two tokio `duplex` pipes
+    // as the follower's stdio, and drives `run_follower_with_options`.
+    let session_id = args.session_id.clone();
+    let session_socket = args.session_socket.clone();
+    let execution_id = args.id.clone();
+    let remote_via_daemon = args.remote_via_daemon;
+    let daemon_socket = args.daemon_socket.clone();
+    let prediction_mode = args.predict;
+    let prediction_threshold = std::time::Duration::from_millis(args.predict_threshold_ms);
+    let bridge = std::thread::Builder::new()
+        .name("ah-session-view-follower".to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    tracing::error!(error = %e, "session view: failed to build follower runtime");
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                if let Err(e) = run_session_view_follower(
+                    session_id,
+                    session_socket,
+                    execution_id,
+                    remote_via_daemon,
+                    daemon_socket,
+                    prediction_mode,
+                    prediction_threshold,
+                    pty_tx,
+                    keystroke_rx,
+                )
+                .await
+                {
+                    tracing::error!(error = %e, "session view: follower exited with error");
+                }
+            });
+        })
+        .context("spawning session-view follower thread")?;
+
+    let deps = ah_tui::agent_session_loop::build_follower_session_view_deps(
+        Arc::new(client),
+        args.session_id.clone(),
+        pty_rx,
+        keystroke_tx,
+    );
+    let result = ah_tui::agent_session_loop::run_session_viewer(deps).await;
+    // The follower thread exits when its stdio pipes close (viewer dropped) or the
+    // remote session ends; join best-effort so we don't leak it.
+    let _ = bridge.join();
+    result
+}
+
+/// Resolve the transport stream to the recorder session socket and drive the
+/// in-process follower, bridging its PTY output onto `pty_tx` and its keystroke
+/// input from `keystroke_rx` (Session-Sharing M12). Runs inside the follower
+/// thread's current-thread Tokio runtime.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_session_view_follower(
+    session_id: String,
+    session_socket: Option<PathBuf>,
+    execution_id: Option<String>,
+    remote_via_daemon: bool,
+    daemon_socket: Option<PathBuf>,
+    prediction_mode: crate::show_execution::PredictionMode,
+    prediction_threshold: std::time::Duration,
+    pty_tx: crossbeam_channel::Sender<Vec<u8>>,
+    mut keystroke_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+) -> Result<()> {
+    use crate::show_execution::{FollowerOptions, FollowerStdio, run_follower_with_options};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Resolve the byte stream. Both branches yield a `BoxedIpcStream`
+    // (`AsyncRead + AsyncWrite + Unpin + Send + 'static`) so the follower runs
+    // unchanged over either transport.
+    let (stream, transport) = if remote_via_daemon {
+        let execution = execution_id
+            .as_deref()
+            .context("--remote-via-daemon requires --id <EXECUTION_ID>")?;
+        let daemon_sock = if let Some(p) = daemon_socket {
+            p
+        } else if let Ok(env) = std::env::var("AH_DAEMON_SOCKET") {
+            PathBuf::from(env)
+        } else {
+            bail!(
+                "--remote-via-daemon: daemon socket path not provided and AH_DAEMON_SOCKET missing"
+            );
+        };
+        let stream = ah_daemon::rpc::client::open_session_socket_tunnel_via_daemon(
+            &daemon_sock,
+            &session_id,
+            execution,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("opening session-socket tunnel via daemon: {e}"))?;
+        (
+            stream,
+            crate::show_execution::PredictionTransport::RemoteViaDaemon,
+        )
+    } else {
+        let socket_path = match session_socket {
+            Some(p) => p,
+            None => discover_session_socket(&session_id, execution_id.as_deref())?,
+        };
+        let stream = ah_core::task_manager_ipc::connect(&socket_path)
+            .await
+            .with_context(|| format!("connecting to session socket {}", socket_path.display()))?;
+        (stream, crate::show_execution::PredictionTransport::Local)
+    };
+
+    // Two in-memory pipes stand in for process stdio: the follower reads its
+    // "stdin" from `follower_stdin` (fed by keystrokes) and writes its "stdout"
+    // to `follower_stdout` (drained onto `pty_tx`).
+    let (follower_stdin, mut stdin_writer) = tokio::io::duplex(8192);
+    let (follower_stdout, mut stdout_reader) = tokio::io::duplex(64 * 1024);
+
+    // Keystroke pump: crossbeam-free tokio mpsc → follower stdin.
+    let keystroke_pump = tokio::spawn(async move {
+        while let Some(bytes) = keystroke_rx.recv().await {
+            if stdin_writer.write_all(&bytes).await.is_err() {
+                break;
+            }
+            let _ = stdin_writer.flush().await;
+        }
+    });
+
+    // PTY pump: follower stdout → crossbeam channel the TUI selects on.
+    let pty_pump = tokio::spawn(async move {
+        let mut buf = vec![0u8; 8192];
+        loop {
+            match stdout_reader.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if pty_tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let stdio = FollowerStdio {
+        stdin: follower_stdin,
+        stdout: follower_stdout,
+    };
+    let result = run_follower_with_options(
+        stream,
+        stdio,
+        FollowerOptions {
+            prediction_mode,
+            prediction_transport: transport,
+            prediction_threshold,
+            ..FollowerOptions::default()
+        },
+    )
+    .await;
+    keystroke_pump.abort();
+    pty_pump.abort();
+    result
+}
+
+/// Discover the recorder session socket for `session_id` under the runtime
+/// directory `$XDG_RUNTIME_DIR/ah-sess/<short-session-id>/` (Session-Sharing
+/// M12). The per-execution socket is `<execution-id>.sock`; when `execution_id`
+/// is `None`, pick the single socket, or the most-recently-modified one if
+/// several executions are present.
+pub fn discover_session_socket(session_id: &str, execution_id: Option<&str>) -> Result<PathBuf> {
+    let short = &session_id[..8.min(session_id.len())];
+    let runtime_base = std::env::var("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp"));
+    let dir = runtime_base.join("ah-sess").join(short);
+
+    if let Some(exec) = execution_id {
+        let candidate = dir.join(format!("{exec}.sock"));
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+        bail!(
+            "no session socket for execution {exec} under {} (expected {})",
+            dir.display(),
+            candidate.display()
         );
     }
 
-    let history = fetch_session_activity_history(&client, &args.session_id).await?;
-
-    let deps = ah_tui::agent_session_loop::build_remote_session_view_deps(
-        Arc::new(client),
-        args.session_id.clone(),
-        &history,
-    );
-    ah_tui::agent_session_loop::run_session_viewer(deps).await
-}
-
-/// Fetch a remote session's recorded event history and lower it into the core
-/// [`ah_core::SessionEvent`] stream the Agent Activity timeline consumes.
-///
-/// The `/events/history` endpoint returns contract events newest-first; we
-/// reverse to chronological order and convert each through the single canonical
-/// contract→core boundary (`session_event_from_contract`). Events that fail to
-/// deserialize are skipped rather than aborting the whole view.
-pub async fn fetch_session_activity_history(
-    client: &ah_rest_client::RestClient,
-    session_id: &str,
-) -> Result<Vec<ah_core::SessionEvent>> {
-    let response = client
-        .get_session_events_history(session_id, Some(200))
-        .await
-        .with_context(|| format!("fetching recorded history for session {session_id}"))?;
-    let events = response.get("events").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    let mut core_events = Vec::with_capacity(events.len());
-    // The server returns newest-first; the timeline wants oldest-first.
-    for value in events.into_iter().rev() {
-        match serde_json::from_value::<ah_rest_api_contract::SessionEvent>(value) {
-            Ok(contract) => {
-                core_events.push(ah_core::rest_task_manager::session_event_from_contract(
-                    contract,
-                ));
-            }
-            Err(err) => {
-                tracing::debug!(%err, "skipping unmappable session event in recorded history");
-            }
+    let entries = std::fs::read_dir(&dir).with_context(|| {
+        format!(
+            "reading session-socket directory {} (is the session running on this host?)",
+            dir.display()
+        )
+    })?;
+    let mut socks: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("sock") {
+            let mtime =
+                entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            socks.push((mtime, path));
         }
     }
-    Ok(core_events)
+    if socks.is_empty() {
+        bail!("no session sockets found under {}", dir.display());
+    }
+    // Most-recently-modified wins when multiple executions are present.
+    socks.sort_by_key(|(mtime, _)| *mtime);
+    Ok(socks.pop().expect("non-empty socks").1)
 }
 
 /// `ah session share <ID> [--mode ...] [--scope ...] [--ttl ...] [--copy] [--yes]`

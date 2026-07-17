@@ -185,6 +185,20 @@ pub async fn serve_control_socket_with_tunnel<TM: TaskManager + ?Sized + 'static
     serve_control_socket_inner(task_manager, Box::new(stream), resolver, None).await
 }
 
+/// Same as [`serve_control_socket_with_remote`] but additionally injects an
+/// optional [`SessionSocketResolver`] so the production daemon serves BOTH the
+/// remote workspace-prep proxy AND the M13e2 `OpenSessionSocketTunnel` RPC on
+/// the same control socket (Session-Sharing M12 — `ah session view
+/// --remote-via-daemon`).
+pub async fn serve_control_socket_with_remote_and_tunnel<TM: TaskManager + ?Sized + 'static>(
+    task_manager: Arc<TM>,
+    stream: impl IpcStream + 'static,
+    remote_workspace: Option<RemoteWorkspaceProxy>,
+    resolver: Option<SessionSocketResolver>,
+) -> Result<()> {
+    serve_control_socket_inner(task_manager, Box::new(stream), resolver, remote_workspace).await
+}
+
 async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
     task_manager: Arc<TM>,
     stream: BoxedIpcStream,

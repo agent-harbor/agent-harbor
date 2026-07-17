@@ -120,6 +120,8 @@ async fn main() -> anyhow::Result<()> {
         session_share_api: None,
         session_id: None,
         agent_display_name: None,
+        live_pty_rx: None,
+        keystroke_tx: None,
     };
 
     ah_tui::agent_session_loop::run_session_viewer(deps).await

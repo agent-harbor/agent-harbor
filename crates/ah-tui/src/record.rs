@@ -7532,6 +7532,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 .as_deref()
                 .and_then(|value| value.parse::<AgentSoftware>().ok())
                 .map(|software| software.short_display_name().to_string()),
+            // Post-record playback is not attached to a live in-process follower.
+            live_pty_rx: None,
+            keystroke_tx: None,
         };
         // Best-effort playback; don't fail the recording if the viewer errors.
         if let Err(err) = run_session_viewer(deps).await {

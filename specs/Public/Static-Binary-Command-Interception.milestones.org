@@ -300,7 +300,64 @@
       lookback unit tests (frame-setup nr / basic-block boundary / non-~movz~ x8);
       the synthetic ~svc_off=4~ exec-route fixture unregressed; 0 failed, 0 ignored,
       no hang; ~cargo build~ warning-clean; shim stays ~0 DT_NEEDED~.
-    - [ ] Run the ~remote_agent_matrix~ static-hybrid cells on an ARM64 runner.
+    - [X] Run the ~remote_agent_matrix~ static-hybrid cells on an ARM64 runner.
+      SBI-A (REAL grok native-TUI end-to-end, GREEN on aarch64 HW): the real-grok
+      native-TUI static-hybrid cell ~remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs_hybrid~
+      now PASSES on aarch64 (~sbi-arm~ VM, ~ptrace_scope=1~) — real grok 0.2.101
+      driven UNDER ~ah agent static-hybrid~ (not a synthetic fixture), its
+      ~execve~ body-patched IN-PROCESS, the marker + daemon nonce landing on the
+      REAL remote FS, over a scripted LLM proxy (no credentials). The cell's own
+      integration assertions prove the mechanism breadcrumb shows INJECT (not
+      FALLBACK), ~patched>=1~, ~backstop_armed=true~. The wiring fix: the CLI
+      wrapper ~crates/ah-cli/src/agent/static_hybrid.rs~ bailed on aarch64 before
+      reaching the already-working ~ah_static_inject::run_hybrid_launch~ engine;
+      its ~cfg~ gates (dispatch + ~run_linux~ + ~mechanism_log~) were WIDENED from
+      ~target_arch = "x86_64"~ to ~any(x86_64, aarch64)~ (x86_64 codegen
+      byte-identical). On aarch64 the hybrid failure paths ~bail!~ LOUD with NO
+      supervisor fallback (~ExecSupervisor~ / ~static_supervise.rs~ is x86_64-only
+      and unported), so the caller falls back to ACP, never running the static
+      agent un-intercepted. HONEST scope: the DEFAULT-method (supervisor)
+      native-TUI grok cell remains x86_64-only (the ~ExecSupervisor~ is not
+      ported); the HYBRID path is the aarch64 one that is green.
+    - SBI-A (DEFAULT-method ExecSupervisor NOW PORTED, GREEN on aarch64 HW):
+      the ptrace exec-supervisor (~src/supervisor.rs~) — the SHIPPED DEFAULT
+      method — is now aarch64-live, closing the scope gap noted in the previous
+      bullet. The port is additive + arch-gated: every x86_64-active statement
+      is unchanged (only wrapped in ~cfg(target_arch="x86_64")~; a new
+      ~cont_syscall~ helper's x86_64 arm is byte-identical to the inline
+      ~ptrace::syscall(...).map_err(classify)~ it replaces), with aarch64
+      alternatives cfg-stripped on x86_64. aarch64 specifics: registers via
+      ~PTRACE_GETREGSET~/~SETREGSET~ over ~NT_PRSTATUS~ (no nix ~getregs~ on
+      ARM), execve=221/execveat=281, exec arg registers ~x0/x1/x2~, ~svc #0~
+      syscall injection (nr ~x8~, args ~x0..x5~), and — since aarch64 has NO
+      ~rax==-ENOSYS at entry~ heuristic — entry/exit disambiguation via
+      ~PTRACE_GET_SYSCALL_INFO~ (req ~0x420e~, ~op==ENTRY~). MULTI-THREAD FIX:
+      injecting a per-thread ~svc~ at a freshly-cloned thread's first SIGSTOP
+      raced glibc's concurrent per-thread rseq registration ("Fatal glibc
+      error: rseq registration failed", or, at real-grok's ~30-thread scale, a
+      whole-process deadlock); the aarch64 path therefore does NOT inject at new
+      threads/forks — clone-threads share the VM and forks COW-inherit it, so
+      the child inherits the root/parent's scratch base at the same vaddr
+      (propagated at both the SIGSTOP and the CLONE/FORK/VFORK event). Per-task
+      ptrace ops (~get_regs~/~syscall_is_entry~/the ~PTRACE_SYSCALL~ continues)
+      are ESRCH-tolerant: a task zapped by a sibling's ~execve~ de-threading /
+      group-exit is skipped (its death is reaped by the loop's ~waitpid~), never
+      aborting the run and never silently dropping a live execve rewrite (only
+      already-gone tasks are skipped). The CLI wrapper
+      ~crates/ah-cli/src/agent/static_supervise.rs~ cfg gates were WIDENED
+      x86_64 → ~any(x86_64, aarch64)~ (x86_64 codegen byte-identical). The
+      ~tests/exec_supervisor.rs~ suite was cfg-widened with an aarch64
+      freestanding ~svc~-based PREAMBLE making the SAME assertions as x86_64
+      (route substitutes the exec / ORIGINAL never runs; multi-exec re-caught;
+      forker; loud permission classification) — no ~#[ignore]~, no weakened
+      asserts; all 5 cells pass on aarch64. BOTH native-TUI grok cells now pass
+      on aarch64 with the REAL grok binary:
+      ~remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs~ (default
+      supervisor) AND ~..._hybrid~ (2 passed; 0 failed) — the execve is caught +
+      rewritten by the supervisor and the marker + daemon nonce land on the real
+      remote FS. Full ~cargo test -p ah-static-inject~ green in the ~sbi-arm~ VM
+      (incl. the aarch64 ~exec_supervisor~ route/local/multi-exec tests), 0
+      failed. This brings the DEFAULT method to full aarch64 parity with x86_64.
     - Hand-off: point an agent on an ARM64 Linux host at this milestone; sequence mirrors x86_64 (H1→H2→H3→H4; F1/F2/F3 are mostly arch-agnostic once GETREGSET lands). ARM64 infra exists (an aarch64-linux portable daemon is bundled).
 
 ** M6: SBI-FU1 notifier-side redirect for missed write and connect

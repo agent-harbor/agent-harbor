@@ -3,75 +3,365 @@
 
 # Scenario: goose_all_events
 #
-# Purpose: Scenario exercising Goose shell-backed filesystem changes for snapshot testing.
+# Purpose: Comprehensive scenario exercising EVERY Goose-applicable session
+# event type. Goose is a single-role agent — no sub-agent dispatch, no
+# reasoning/thinking capture.
+#
+# Coverage contract: see EVENT-COVERAGE.md in this directory. Every
+# goose-APPLICABLE row there maps to a concrete step below. Rows marked N/A for
+# goose (thinking/reasoning, sub-agent dispatch, concurrent/parallel tool calls,
+# cancel/interrupt/abort, multiple distinct user turns) are intentionally absent
+# because goose cannot produce them through the agreement vehicle.
 #
 # Goose-specific notes:
-#   - Uses OpenAI API format through Goose's OpenAI-compatible provider
-#   - Tools: shell/write/edit/tree from Goose's built-in developer extension
-#   - Goose has no stable native snapshot hook, so this E2E uses shell
-#     filesystem changes that the recorder's command-trace shim can observe.
-#     tool_profiles.rs separately covers write/edit/read mapping.
-#   - No sub-agent dispatch in this minimal scenario
-#   - Canonical tool names used here are mapped by tool_profiles.rs
+#   - Uses the OpenAI Chat Completions API through Goose's OpenAI-compatible
+#     provider.
+#   - No thinking blocks (Goose does not persist model reasoning).
+#   - No sub-agent dispatch (the builtin `developer` extension is single-role).
+#   - The builtin `developer` extension (Goose 1.28+) exposes these tools:
+#       * `developer__shell`  — shell command execution (command)
+#       * `developer__write`  — create/overwrite a file (path, content)
+#       * `developer__edit`   — string-replace edit a file (path, before, after)
+#       * `developer__tree`   — directory listing (path, depth)
+#     There is NO native read or grep tool, so file reads and content search are
+#     expressed through `developer__shell` (`cat <path>` / `grep ...`), exactly
+#     like Codex expresses read/search ops through its shell (EVENT-COVERAGE
+#     note 2).
+#   - Canonical tool names below are mapped by tool_profiles.rs:
+#       listDir   -> developer__tree
+#       runCmd    -> developer__shell
+#       readFile  -> developer__shell   (cat <path>)
+#       writeFile -> developer__write
+#       editFile  -> developer__edit
+#   - Native session store: SQLite `sessions.db` under
+#     $AH_HOME/agents/goose/.local/share/goose/sessions/ — parsed by
+#     parse_goose_session_files in session_file_ahr_agreement.rs.
+#
+# Coverage-row -> step map:
+#   1  user turn                         -> Step 1 userInputs
+#   3  multi-turn assistant/tool         -> Steps 2..17 (interleaved)
+#   4  assistant text                    -> Steps 2, 4, 6, 8, 10, 12, 15, 17
+#   5  thinking/reasoning                -> N/A (goose persists no reasoning)
+#   6  read                              -> Step 5 readFile (Cargo.toml), Step 9 readFile (lib.rs) [shell cat]
+#   7  write                             -> Step 11 writeFile (src/strings.rs) -> developer__write
+#   8  edit (-> diff)                    -> Step 13 editFile (strings.rs), Step 14 editFile (lib.rs) -> developer__edit
+#   9  shell / terminal                  -> Step 16 runCmd (test all), Step 18 runCmd (focused)
+#   12 glob / listDir                    -> Step 3 listDir (src) -> developer__tree
+#   13 grep / search                     -> Step 7 runCmd (`grep -rn String src`) [via shell]
+#   14 tool success                      -> Steps 3, 5, 7, 9, 11, 13, 14, 18 (status: ok)
+#   15 tool error / failure              -> Step 16 runCmd — full suite exits non-zero (status: error)
+#   16 concurrent / parallel tool calls  -> N/A (single role, ordered subsequence)
+#   17 sub-agent dispatch                -> N/A (no Task equivalent)
+#   18 cancel / interrupt / abort        -> N/A (no child to cancel)
+#   19 completion / summary              -> Step 19 llmResponse summary + complete: true
+#   20 session header / native metadata  -> emitted by Goose's `sessions` row (SQLite)
 
 name: goose_all_events
-description: 'Goose scenario exercising shell-backed file write, edit, and copy operations for snapshot testing'
-tags: [e2e, goose, snapshot-test]
+description: 'Exercises every Goose-applicable event type — single-role developer extension, no sub-agents, no thinking blocks'
+tags: [e2e, goose, all-events, single-role, session-format]
 
 server:
   mode: mock
   llmApiStyle: openai
 
 timeline:
+  # =============================================================
   # Step 1: User sends initial prompt
+  # =============================================================
 
   - userInputs:
       - relativeTime: 0
-        input: 'Create a file named test.txt with content hello'
+        input: >
+          Create a string helpers module for the project. List the source
+          files, read the config, search for related patterns, read the
+          library root, then create and refine the module. Run tests to
+          verify everything works.
 
-  # Step 2: Agent responds with plan
+  # =============================================================
+  # Step 2: Agent responds with planning text (no thinking blocks)
+  # =============================================================
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              I'll create a string helpers module. My plan:
+              1. List the source files to understand the layout
+              2. Read the project config for dependencies
+              3. Search for existing string utility patterns
+              4. Read the library root
+              5. Create the new module and refine its documentation
+              6. Register the module and run the tests
+
+  # =============================================================
+  # Step 3: List project files (listDir -> developer__tree) — glob/listDir
+  # =============================================================
+
+  - agentToolUse:
+      toolName: listDir
+      toolCallId: goose-tree-list-src
+      args:
+        path: 'src'
+      result: |
+        src
+        ├── config.rs
+        ├── lib.rs
+        ├── main.rs
+        └── parser.rs
+      status: ok
 
   - llmResponse:
       - assistant:
           - relativeTime: 50
-            content: "I'll create the file, update it, and copy the result."
+            content: 'Four source files. Let me read the project config for dependencies.'
 
-  # Step 3: Agent writes a file through Goose's shell tool
-
-  - agentToolUse:
-      toolName: runCmd
-      toolCallId: goose-shell-write-test
-      args:
-        cmd: 'printf "%s\n" "hello" > test.txt'
-      result: 'Created test.txt'
-      status: ok
-
-  # Step 4: Agent edits the file through Goose's shell tool
+  # =============================================================
+  # Step 5: Read the config (readFile -> developer__shell `cat`) — read
+  # =============================================================
 
   - agentToolUse:
-      toolName: runCmd
-      toolCallId: goose-shell-edit-test
+      toolName: readFile
+      toolCallId: goose-shell-read-config
       args:
-        cmd: 'printf "%s\n" "goose" >> test.txt'
-      result: 'Updated test.txt'
+        path: 'Cargo.toml'
+      result: |
+        [package]
+        name = "text-processor"
+        version = "0.3.0"
+        edition = "2021"
+
+        [dependencies]
+        regex = "1.10"
+        unicode-segmentation = "1.10"
+        thiserror = "1.0"
       status: ok
-
-  # Step 5: Agent copies the final file through Goose's shell tool
-
-  - agentToolUse:
-      toolName: runCmd
-      toolCallId: goose-shell-copy-test
-      args:
-        cmd: 'mkdir -p goose-output && cp test.txt goose-output/final.txt && :'
-      result: 'Copied test.txt to goose-output/final.txt'
-      status: ok
-
-  # Step 6: Agent responds with summary
 
   - llmResponse:
       - assistant:
           - relativeTime: 50
-            content: 'Done. Created test.txt, appended the Goose line, and copied the final file.'
+            content: 'The project uses regex and unicode-segmentation. Let me search for existing string helpers.'
+
+  # =============================================================
+  # Step 7: Search for patterns (runCmd -> developer__shell `grep`) — grep
+  # =============================================================
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: goose-shell-grep-strings
+      args:
+        cmd: 'grep -rn String src'
+      result: |
+        src/parser.rs:1:pub fn trim_and_lower(input: &str) -> String {
+        src/parser.rs:5:pub fn extract_first_word(input: &str) -> String {
+        src/config.rs:12:fn default_name() -> String {
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: 'Found existing string functions. Let me read lib.rs to see the module registrations.'
+
+  # =============================================================
+  # Step 9: Read the library root (readFile -> developer__shell `cat`) — read
+  # =============================================================
+
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: goose-shell-read-lib
+      args:
+        path: 'src/lib.rs'
+      result: |
+        //! Text processor library.
+
+        pub mod config;
+        pub mod parser;
+
+        pub use config::Config;
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: 'I will create src/strings.rs with truncate, slugify, and word_count helpers.'
+
+  # =============================================================
+  # Step 11: Create a new file (writeFile -> developer__write) — write
+  # =============================================================
+
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: goose-editor-write-strings
+      args:
+        path: 'src/strings.rs'
+        text: |
+          //! String helper utilities for the text processor.
+
+          use unicode_segmentation::UnicodeSegmentation;
+
+          /// Truncate a string to a maximum number of grapheme clusters.
+          pub fn truncate(input: &str, max_len: usize) -> String {
+              let graphemes: Vec<&str> = input.graphemes(true).collect();
+              if graphemes.len() <= max_len {
+                  input.to_string()
+              } else {
+                  let truncated: String = graphemes[..max_len].concat();
+                  format!("{}...", truncated)
+              }
+          }
+
+          /// Convert a string to a URL-safe slug.
+          pub fn slugify(input: &str) -> String {
+              input
+                  .to_lowercase()
+                  .split_whitespace()
+                  .collect::<Vec<&str>>()
+                  .join("-")
+          }
+
+          /// Count the number of words in a string.
+          pub fn word_count(input: &str) -> usize {
+              input.unicode_words().count()
+          }
+      result: 'File written: src/strings.rs'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: 'Created src/strings.rs. Let me add module-level documentation with examples.'
+
+  # =============================================================
+  # Step 13: Edit the file (editFile -> developer__edit) — edit
+  # =============================================================
+
+  - agentToolUse:
+      toolName: editFile
+      toolCallId: goose-editor-edit-strings
+      args:
+        path: 'src/strings.rs'
+        old_string: '//! String helper utilities for the text processor.'
+        new_string: |-
+          //! String helper utilities for the text processor.
+          //!
+          //! # Examples
+          //!
+          //! ```
+          //! use text_processor::strings::{truncate, slugify, word_count};
+          //!
+          //! assert_eq!(slugify("Hello World"), "hello-world");
+          //! assert_eq!(word_count("one two three"), 3);
+          //! ```
+      result: 'File edited: src/strings.rs — replaced 1 occurrence'
+      status: ok
+
+  # =============================================================
+  # Step 14: Edit lib.rs to register the module (editFile -> developer__edit) — edit
+  # =============================================================
+
+  - agentToolUse:
+      toolName: editFile
+      toolCallId: goose-editor-edit-lib
+      args:
+        path: 'src/lib.rs'
+        old_string: |-
+          pub mod config;
+          pub mod parser;
+        new_string: |-
+          pub mod config;
+          pub mod parser;
+          pub mod strings;
+      result: 'File edited: src/lib.rs — replaced 1 occurrence'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: 'Registered the strings module. Let me run the full test suite.'
+
+  # =============================================================
+  # Step 16: Run the full test suite (runCmd -> developer__shell) — shell + ERROR
+  #
+  # This command exits NON-ZERO — it exercises a tool ERROR result (status not
+  # ok, exitCode 1) because of a pre-existing unrelated failure in the parser
+  # module. The failing shell command is genuine (it exits 1), so a real Goose
+  # binary records a real errored shell tool result.
+  # =============================================================
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: goose-shell-test-all
+      args:
+        cmd: 'printf "running 3 tests\ntest strings::tests::truncate_basic ... ok\ntest strings::tests::slugify_basic ... ok\ntest parser::tests::extract_first_word_empty ... FAILED\n\ntest result: FAILED. 2 passed; 1 failed; 0 ignored\n"; exit 1'
+      toolExecution:
+        startTimeMs: 100
+        events:
+          - type: completion
+            timeMs: 5000
+            exitCode: 1
+      result: |
+        running 3 tests
+        test strings::tests::truncate_basic ... ok
+        test strings::tests::slugify_basic ... ok
+        test parser::tests::extract_first_word_empty ... FAILED
+
+        test result: FAILED. 2 passed; 1 failed; 0 ignored
+      status: error
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              The only failing test is parser::tests::extract_first_word_empty —
+              a pre-existing test unrelated to the string helpers I added. Both
+              new strings tests passed. Let me re-run a focused suite for the new
+              module to confirm it is green.
+
+  # =============================================================
+  # Step 18: Re-run the focused suite (runCmd -> developer__shell) — shell success
+  # =============================================================
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: goose-shell-test-strings
+      args:
+        cmd: 'printf "running 2 tests\ntest strings::tests::truncate_basic ... ok\ntest strings::tests::slugify_basic ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored\n"'
+      toolExecution:
+        startTimeMs: 100
+        events:
+          - type: completion
+            timeMs: 4000
+            exitCode: 0
+      result: |
+        running 2 tests
+        test strings::tests::truncate_basic ... ok
+        test strings::tests::slugify_basic ... ok
+
+        test result: ok. 2 passed; 0 failed; 0 ignored
+      status: ok
+
+  # =============================================================
+  # Step 19: Completion summary
+  # =============================================================
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              The string helpers module is complete. Summary:
+
+              1. Listed the source files (ls -R src)
+              2. Read Cargo.toml — confirmed regex + unicode-segmentation deps
+              3. Searched for existing string functions (grep)
+              4. Read src/lib.rs — understood the module structure
+              5. Created src/strings.rs with truncate, slugify, and word_count
+              6. Edited src/strings.rs to add documented examples
+              7. Registered the strings module in src/lib.rs
+              8. Ran the full test suite — it failed only on a pre-existing,
+                 unrelated parser test; the new strings tests passed
+              9. Re-ran a focused suite for the strings module — all green
+
+              Note: parser::tests::extract_first_word_empty was already failing
+              before my change and should be triaged separately.
 
   - complete: true
 

@@ -1002,8 +1002,7 @@ impl CodexAgent {
                 McpTransportType::Http | McpTransportType::Sse => {
                     // Streamable HTTP transport - identified by presence of 'url' field
                     if let Some(url) = &server.url {
-                        toml_content
-                            .push_str(&format!("url = \"{}\"\n", toml_escape_basic(url)));
+                        toml_content.push_str(&format!("url = \"{}\"\n", toml_escape_basic(url)));
                     }
 
                     // Handle bearer token from headers if present
@@ -1026,9 +1025,7 @@ impl CodexAgent {
                         if !other_headers.is_empty() {
                             let headers_pairs = other_headers
                                 .iter()
-                                .map(|(k, v)| {
-                                    format!("{} = \"{}\"", k, toml_escape_basic(v))
-                                })
+                                .map(|(k, v)| format!("{} = \"{}\"", k, toml_escape_basic(v)))
                                 .collect::<Vec<_>>()
                                 .join(", ");
                             toml_content

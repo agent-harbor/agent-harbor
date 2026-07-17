@@ -5931,8 +5931,12 @@ fn find_native_session_files(root: &Path, agent_software: AgentSoftware) -> Vec<
 fn is_native_session_file(path: &Path, agent_software: AgentSoftware) -> bool {
     let path_str = path.to_string_lossy();
     match agent_software {
-        AgentSoftware::Claude | AgentSoftware::Goose => {
-            path.extension().is_some_and(|ext| ext == "jsonl")
+        AgentSoftware::Claude => path.extension().is_some_and(|ext| ext == "jsonl"),
+        AgentSoftware::Goose => {
+            // Current Goose (1.2x+) persists sessions to a SQLite `sessions.db`;
+            // older releases used per-session JSONL files. Match both so the
+            // watcher works across the version window.
+            path.extension().is_some_and(|ext| ext == "db" || ext == "jsonl")
         }
         AgentSoftware::Codex => is_codex_native_session_file(path),
         AgentSoftware::Opencode => {
