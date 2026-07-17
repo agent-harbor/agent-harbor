@@ -57,6 +57,10 @@
 use acp_client_runs_scenario::RestTaskHarnessBuilder;
 use anyhow::{Context, Result};
 use ci_skip_tracker::{skip, skip_in_ci_result};
+use fs_snapshots_test_harness::{
+    TestZfsChildDataset, ensure_zfs_dataset_mounted, is_zfs_capability_diagnostic,
+    is_zfs_capability_unavailable,
+};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -152,9 +156,11 @@ fn available_rest_overlay_mode() -> Option<&'static str> {
     capabilities.preferred_rest_overlay_mode()
 }
 
-/// Check if ZFS is available and properly configured.
-fn is_zfs_available() -> bool {
-    // Check if zfs command exists
+/// Check whether the ZFS command-line tooling is present.
+///
+/// Operational probes stay in the test so permission, I/O, and configuration
+/// failures cannot be collapsed into an undifferentiated environment skip.
+fn is_zfs_tooling_available() -> bool {
     if !Command::new("which")
         .arg("zfs")
         .output()
@@ -163,13 +169,7 @@ fn is_zfs_available() -> bool {
     {
         return false;
     }
-
-    // Check if we can list ZFS datasets (implies ZFS is working)
-    Command::new("zfs")
-        .args(["list", "-H"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    true
 }
 
 /// Get the ZFS dataset path the test should use as its "pool" root.
@@ -792,8 +792,8 @@ async fn test_detect_available_sandbox_modes() {
     }
 
     // ZFS
-    if is_zfs_available() {
-        info!("[AVAILABLE] Snapshot mode (ZFS)");
+    if is_zfs_tooling_available() {
+        info!("[AVAILABLE] Snapshot mode tooling (ZFS)");
         let pool = zfs_test_pool();
         info!("  - Test pool: {}", pool);
     } else {
@@ -844,6 +844,63 @@ async fn test_detect_available_sandbox_modes() {
 // ZFS Snapshot Mode Tests
 // =============================================================================
 
+/// Own a sibling ZFS clone until it is explicitly destroyed. The source child
+/// dataset cannot recursively destroy a dependent sibling clone, so this guard
+/// must be declared after the source and cleaned first.
+struct ZfsCloneGuard {
+    dataset: String,
+    armed: bool,
+}
+
+impl ZfsCloneGuard {
+    fn new(dataset: String) -> Self {
+        Self {
+            dataset,
+            armed: true,
+        }
+    }
+
+    fn destroy(mut self) -> Result<()> {
+        let output = Command::new("zfs")
+            .args(["destroy", "-r", &self.dataset])
+            .output()
+            .with_context(|| format!("failed to destroy ZFS clone '{}'", self.dataset))?;
+        anyhow::ensure!(
+            output.status.success(),
+            "failed to destroy ZFS clone '{}': {}",
+            self.dataset,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        self.armed = false;
+        Ok(())
+    }
+}
+
+impl Drop for ZfsCloneGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = Command::new("zfs").args(["destroy", "-r", &self.dataset]).output();
+        }
+    }
+}
+
+/// Destroy dependent ZFS test datasets in the only valid order while retaining
+/// every cleanup failure. The source is attempted even if clone cleanup fails
+/// so a hard assertion path cannot silently leak both resources.
+fn destroy_zfs_clone_then_source(clone: ZfsCloneGuard, source: TestZfsChildDataset) -> Result<()> {
+    let clone_result = clone.destroy();
+    let source_result = source.destroy();
+    match (clone_result, source_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(clone_error), Ok(())) => Err(clone_error),
+        (Ok(()), Err(source_error)) => Err(source_error),
+        (Err(clone_error), Err(source_error)) => anyhow::bail!(
+            "failed to clean ZFS clone: {clone_error:#}; additionally failed to clean source: \
+             {source_error:#}"
+        ),
+    }
+}
+
 /// Test ZFS snapshot workspace mode isolation.
 ///
 /// ZFS clones provide instant, space-efficient workspace isolation with
@@ -860,9 +917,9 @@ async fn test_zfs_snapshot_isolation() -> Result<()> {
         ci_skip_tracker::skip!("Requires ZFS (Linux only)");
     }
 
-    if !is_zfs_available() {
+    if !is_zfs_tooling_available() {
         skip!(
-            "ZFS not available. Run `just create-test-filesystems` and \
+            "ZFS tooling is not available. Run `just create-test-filesystems` and \
              `just start-ah-fs-snapshots-daemon` to set up the test environment."
         );
     }
@@ -874,43 +931,49 @@ async fn test_zfs_snapshot_isolation() -> Result<()> {
     let pool_check = Command::new("zfs").args(["list", "-H", &pool]).output()?;
 
     if !pool_check.status.success() {
-        skip!(&format!(
-            "ZFS test pool '{}' not found. Run `just create-test-filesystems`.",
-            pool
-        ));
+        let diagnostic = String::from_utf8_lossy(&pool_check.stderr);
+        let lower = diagnostic.to_ascii_lowercase();
+        if lower.contains("dataset does not exist") || lower.contains("no such pool") {
+            skip!(&format!(
+                "ZFS test pool '{}' not found. Run `just create-test-filesystems`.",
+                pool
+            ));
+        }
+        if is_zfs_capability_diagnostic(&diagnostic) {
+            skip!(&format!(
+                "ZFS test pool '{}' cannot be inspected on this host: {}",
+                pool,
+                diagnostic.trim()
+            ));
+        }
+        anyhow::bail!(
+            "failed to inspect ZFS test pool '{}': {}",
+            pool,
+            diagnostic.trim()
+        );
     }
 
-    // Create test dataset
-    let test_name = format!("ah_sandbox_test_{}", std::process::id());
-    let source_dataset = ah_cli::test_config::zfs::dataset_path();
-    let dataset = format!("{}/{}", source_dataset, test_name);
+    // A successful `zfs create` does not prove the child is mounted: delegated
+    // create permission can coexist with a kernel-level mount denial. The
+    // shared guard validates both states and cleans the child on every exit.
+    let source = match TestZfsChildDataset::new("ah_sandbox_test") {
+        Ok(source) => source,
+        Err(error) if is_zfs_capability_unavailable(&error) => {
+            skip!(&format!(
+                "ZFS child datasets cannot be mounted on this host: {error:#}"
+            ));
+        }
+        Err(error) => return Err(error).context("failed to create isolated ZFS source dataset"),
+    };
+    let mountpoint = source.mount_point.clone();
 
-    // Cleanup any existing test dataset
-    let _ = Command::new("zfs").args(["destroy", "-r", &dataset]).output();
-
-    // Create test dataset
-    let create_result = Command::new("zfs").args(["create", &dataset]).output()?;
-
-    if !create_result.status.success() {
-        skip!(&format!(
-            "Could not create test dataset: {}",
-            String::from_utf8_lossy(&create_result.stderr)
-        ));
-    }
-
-    // Get mount point
-    let mountpoint_output = Command::new("zfs")
-        .args(["get", "-H", "-o", "value", "mountpoint", &dataset])
-        .output()?;
-    let mountpoint = PathBuf::from(String::from_utf8_lossy(&mountpoint_output.stdout).trim());
-
-    info!("Test dataset: {} at {:?}", dataset, mountpoint);
+    info!("Test dataset: {} at {:?}", source.dataset, mountpoint);
 
     // Create content in source dataset
     std::fs::write(mountpoint.join("source.txt"), "ZFS source content")?;
 
     // Create snapshot
-    let snapshot_name = format!("{}@workspace_test", dataset);
+    let snapshot_name = format!("{}@workspace_test", source.dataset);
     let snap_result = Command::new("zfs").args(["snapshot", &snapshot_name]).output()?;
 
     assert!(
@@ -920,7 +983,7 @@ async fn test_zfs_snapshot_isolation() -> Result<()> {
     );
 
     // Create clone from snapshot
-    let clone_name = format!("{}/{}_clone", source_dataset, test_name);
+    let clone_name = format!("{}_clone", source.dataset);
     let clone_result = Command::new("zfs").args(["clone", &snapshot_name, &clone_name]).output()?;
 
     assert!(
@@ -928,12 +991,30 @@ async fn test_zfs_snapshot_isolation() -> Result<()> {
         "Failed to create clone: {}",
         String::from_utf8_lossy(&clone_result.stderr)
     );
-
-    // Get clone mount point
-    let clone_mount_output = Command::new("zfs")
-        .args(["get", "-H", "-o", "value", "mountpoint", &clone_name])
-        .output()?;
-    let clone_mount = PathBuf::from(String::from_utf8_lossy(&clone_mount_output.stdout).trim());
+    let clone_guard = ZfsCloneGuard::new(clone_name.clone());
+    let clone_mount = match ensure_zfs_dataset_mounted(&clone_name) {
+        Ok(path) => path,
+        Err(error) if is_zfs_capability_unavailable(&error) => {
+            // A tracked skip is success from the test runner's perspective, so
+            // best-effort Drop cleanup is not sufficient here. Destroy the
+            // dependent sibling clone first, then its source, and let either
+            // cleanup error override the capability skip.
+            destroy_zfs_clone_then_source(clone_guard, source)
+                .context("failed to clean unmountable ZFS datasets before skip")?;
+            skip!(&format!(
+                "ZFS clones cannot be mounted on this host: {error:#}"
+            ));
+        }
+        Err(error) => {
+            let primary = error.context("failed to validate ZFS clone mount");
+            return match destroy_zfs_clone_then_source(clone_guard, source) {
+                Ok(()) => Err(primary),
+                Err(cleanup_error) => Err(anyhow::anyhow!(
+                    "{primary:#}; additionally failed to clean ZFS datasets: {cleanup_error:#}"
+                )),
+            };
+        }
+    };
 
     info!("Clone mounted at: {:?}", clone_mount);
 
@@ -958,8 +1039,10 @@ async fn test_zfs_snapshot_isolation() -> Result<()> {
         "Marker should not exist in source"
     );
 
-    // Cleanup
-    let _ = Command::new("zfs").args(["destroy", "-r", &dataset]).output();
+    // A clone is a sibling with a dependency on the source snapshot, so the
+    // cleanup order is observable and must be checked rather than left to a
+    // best-effort recursive destroy.
+    destroy_zfs_clone_then_source(clone_guard, source)?;
 
     info!("ZFS snapshot isolation test passed");
     Ok(())

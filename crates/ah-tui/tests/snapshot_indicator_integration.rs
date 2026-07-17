@@ -66,8 +66,8 @@ const CLAUDE_SNAPSHOT_TEST_PROMPT: &str = "Create a utils module for the project
 const CODEX_ALL_EVENTS_PROMPT: &str = "Create a data validation module for the project. Read the existing config, create the module with validation helpers, run the linter, then delegate test creation to a sub-agent.";
 const CURSOR_ALL_EVENTS_PROMPT: &str =
     "Create a file named test.txt with content hello, then update it to hello cursor";
-const OPENCODE_ALL_EVENTS_PROMPT: &str = "Create a string helpers module for the project. Read the existing config, search for related patterns, list the source files, then create and refine the module. Run tests to verify everything works.";
-const GROK_ALL_EVENTS_PROMPT: &str = "Create a string helpers module for the project. Read the existing config, search for related patterns, list the source files, then create and refine the module. Run tests to verify everything works.";
+const STRING_HELPERS_ALL_EVENTS_PROMPT: &str = "Create a string helpers module for the project. Read the existing config, search for related patterns, list the source files, then create and refine the module. Run tests to verify everything works.";
+const GOOSE_ALL_EVENTS_PROMPT: &str = "Create a string helpers module for the project. List the source files, read the config, search for related patterns, read the library root, then create and refine the module. Run tests to verify everything works.";
 // Keep this below the nextest snapshot-indicator-heavy slow-timeout budget
 // (10 × 60s = 600s) so headless validation failures return artifact paths and
 // cleanup instead of being killed by the test harness. Under full-workspace
@@ -1331,7 +1331,7 @@ pub struct Config {
         return Ok(());
     }
 
-    if agent_name != "opencode" && agent_name != "grok" {
+    if !matches!(agent_name, "gemini" | "goose" | "opencode" | "grok") {
         return Ok(());
     }
 
@@ -4805,7 +4805,7 @@ fn gemini_config() -> AgentTestConfig {
         agent_binary: "gemini",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/gemini_all_events.yaml",
-        test_prompt: SNAPSHOT_TEST_PROMPT,
+        test_prompt: STRING_HELPERS_ALL_EVENTS_PROMPT,
         mock_agent_type: "gemini",
         // Gemini CLI reads GOOGLE_GEMINI_BASE_URL to redirect API traffic
         api_base_env: "GOOGLE_GEMINI_BASE_URL",
@@ -4836,7 +4836,7 @@ fn gemini_tui_config() -> AgentTestConfig {
         agent_binary: "gemini",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/gemini_all_events.yaml",
-        test_prompt: SNAPSHOT_TEST_PROMPT,
+        test_prompt: STRING_HELPERS_ALL_EVENTS_PROMPT,
         mock_agent_type: "gemini",
         // Regular Gemini TUI uses the same native GenerateContent API as
         // headless `gemini --prompt`; `--prompt-interactive` executes the
@@ -4955,7 +4955,7 @@ fn goose_config() -> AgentTestConfig {
         agent_binary: "goose",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/goose_all_events.yaml",
-        test_prompt: SNAPSHOT_TEST_PROMPT,
+        test_prompt: GOOSE_ALL_EVENTS_PROMPT,
         mock_agent_type: "goose",
         // Goose 1.23.x OpenAI provider uses OPENAI_HOST plus OPENAI_BASE_PATH.
         api_base_env: "OPENAI_HOST",
@@ -4990,7 +4990,7 @@ fn goose_tui_config() -> AgentTestConfig {
         agent_binary: "goose",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/goose_all_events.yaml",
-        test_prompt: SNAPSHOT_TEST_PROMPT,
+        test_prompt: GOOSE_ALL_EVENTS_PROMPT,
         mock_agent_type: "goose",
         // Regular Goose TUI uses the same OpenAI-compatible Chat Completions
         // endpoint as `goose run --no-session`; the launcher switches to
@@ -5076,7 +5076,7 @@ fn opencode_config() -> AgentTestConfig {
         agent_binary: "opencode",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/opencode_all_events.yaml",
-        test_prompt: OPENCODE_ALL_EVENTS_PROMPT,
+        test_prompt: STRING_HELPERS_ALL_EVENTS_PROMPT,
         mock_agent_type: "opencode",
         // OpenCode sets both OPENAI_BASE_URL and ANTHROPIC_BASE_URL
         api_base_env: "OPENAI_BASE_URL",
@@ -5121,7 +5121,7 @@ fn opencode_tui_config() -> AgentTestConfig {
         agent_binary: "opencode",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/opencode_all_events.yaml",
-        test_prompt: OPENCODE_ALL_EVENTS_PROMPT,
+        test_prompt: STRING_HELPERS_ALL_EVENTS_PROMPT,
         mock_agent_type: "opencode",
         // Regular OpenCode TUI uses the same OpenAI Responses endpoint as
         // `opencode run`; the launcher switches away from the `run`
@@ -5177,7 +5177,7 @@ fn grok_config() -> AgentTestConfig {
         agent_binary: "grok",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/grok_all_events.yaml",
-        test_prompt: GROK_ALL_EVENTS_PROMPT,
+        test_prompt: STRING_HELPERS_ALL_EVENTS_PROMPT,
         mock_agent_type: "grok",
         // Grok's Rust-native launcher maps this env to the CLI chat proxy,
         // models endpoint, and xAI API base in its generated config.
@@ -5379,6 +5379,179 @@ fn unique_snapshot_test_log_path(test_name: &str) -> anyhow::Result<PathBuf> {
         .context("system clock before UNIX_EPOCH")?
         .as_nanos();
     Ok(log_dir.join(format!("{test_name}-{}-{unique}.log", std::process::id())))
+}
+
+/// Retains the complete regression-test transcript while keeping successful
+/// test output quiet. On panic, print only the artifact path and size so the
+/// caller can inspect the details without flooding the test runner.
+struct SnapshotRegressionLog {
+    path: PathBuf,
+}
+
+impl SnapshotRegressionLog {
+    fn new(test_name: &str) -> anyhow::Result<Self> {
+        let path = unique_snapshot_test_log_path(test_name)?;
+        std::fs::write(&path, "")?;
+        Ok(Self { path })
+    }
+
+    fn replace(&self, contents: &str) {
+        std::fs::write(&self.path, contents).unwrap_or_else(|error| {
+            panic!(
+                "write snapshot regression log {}: {error}",
+                self.path.display()
+            )
+        });
+    }
+
+    fn hint(&self) -> String {
+        format!(
+            "test log available at {} ({} bytes)",
+            self.path.display(),
+            trace_log_size(&self.path)
+        )
+    }
+}
+
+impl Drop for SnapshotRegressionLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "test log available at {} ({} bytes)",
+                self.path.display(),
+                trace_log_size(&self.path)
+            );
+        }
+    }
+}
+
+fn normalize_scenario_prompt(prompt: &str) -> String {
+    prompt.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn snapshot_agent_prompts_match_scenario_initial_inputs() -> anyhow::Result<()> {
+    let log = SnapshotRegressionLog::new("snapshot-agent-prompts-match-scenarios")?;
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("ah-tui crate must be nested below the workspace root");
+    let configs = [
+        gemini_config(),
+        gemini_tui_config(),
+        goose_config(),
+        goose_tui_config(),
+    ];
+    let mut transcript = String::new();
+    let mut mismatches = Vec::new();
+
+    for config in configs {
+        let scenario_path = workspace_root.join(config.scenario_file);
+        transcript.push_str(&format!(
+            "config={}\nscenario={}\n",
+            config.snapshot_name,
+            scenario_path.display()
+        ));
+        log.replace(&transcript);
+
+        let scenario = match ah_scenario_format::Scenario::from_file(&scenario_path) {
+            Ok(scenario) => scenario,
+            Err(error) => {
+                transcript.push_str(&format!("parse_error={error:#}\n"));
+                log.replace(&transcript);
+                panic!("failed to parse snapshot scenario; {}", log.hint());
+            }
+        };
+        let scenario_prompt = match scenario.effective_initial_prompt() {
+            Some(prompt) => prompt,
+            None => {
+                transcript.push_str("effective_initial_prompt=<missing>\n");
+                log.replace(&transcript);
+                panic!("snapshot scenario has no initial prompt; {}", log.hint());
+            }
+        };
+        let configured = normalize_scenario_prompt(config.test_prompt);
+        let expected = normalize_scenario_prompt(&scenario_prompt);
+        transcript.push_str(&format!(
+            "configured={configured}\nscenario_prompt={expected}\n\n"
+        ));
+        if configured != expected {
+            mismatches.push(config.snapshot_name);
+        }
+    }
+
+    log.replace(&transcript);
+    assert!(
+        mismatches.is_empty(),
+        "snapshot prompts diverged from their mock scenarios for {mismatches:?}; test log: {}",
+        log.path.display()
+    );
+    Ok(())
+}
+
+#[test]
+fn string_helper_scenarios_receive_complete_seed_workspaces() -> anyhow::Result<()> {
+    let log = SnapshotRegressionLog::new("string-helper-scenarios-receive-seed-workspaces")?;
+    let required_paths = [
+        "Cargo.toml",
+        "src/main.rs",
+        "src/lib.rs",
+        "src/config.rs",
+        "src/parser.rs",
+    ];
+    let mut transcript = String::new();
+    let mut missing = Vec::new();
+
+    for agent in ["gemini", "goose", "opencode", "grok"] {
+        let workspace = match tempfile::tempdir() {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                transcript.push_str(&format!("agent={agent}\nseed_workspace_error={error:#}\n"));
+                log.replace(&transcript);
+                panic!("failed to create seed workspace; {}", log.hint());
+            }
+        };
+        transcript.push_str(&format!(
+            "agent={agent}\nworkspace={}\n",
+            workspace.path().display()
+        ));
+        log.replace(&transcript);
+        if let Err(error) = seed_snapshot_workspace(agent, workspace.path()) {
+            transcript.push_str(&format!("seed_error={error:#}\n"));
+            log.replace(&transcript);
+            panic!("failed to seed snapshot workspace; {}", log.hint());
+        }
+
+        for relative in required_paths {
+            let path = workspace.path().join(relative);
+            let exists = path.is_file();
+            transcript.push_str(&format!("{relative}: file={exists}\n"));
+            if !exists {
+                missing.push(format!("{agent}:{relative}"));
+            }
+        }
+        let manifest = match std::fs::read_to_string(workspace.path().join("Cargo.toml")) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                transcript.push_str(&format!("manifest_read_error={error:#}\n"));
+                log.replace(&transcript);
+                panic!("failed to read seed manifest; {}", log.hint());
+            }
+        };
+        let correct_fixture = manifest.contains("name = \"text-processor\"");
+        transcript.push_str(&format!("text_processor_manifest={correct_fixture}\n\n"));
+        if !correct_fixture {
+            missing.push(format!("{agent}:text-processor-manifest"));
+        }
+    }
+
+    log.replace(&transcript);
+    assert!(
+        missing.is_empty(),
+        "string-helper snapshot fixtures were incomplete: {missing:?}; test log: {}",
+        log.path.display()
+    );
+    Ok(())
 }
 
 fn validate_shim_trace_log(

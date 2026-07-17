@@ -9,12 +9,11 @@ use ci_skip_tracker::skip_in_ci_result;
 use fs_snapshots_test_harness::assert_interpose_shim_exists;
 #[cfg(target_os = "linux")]
 use fs_snapshots_test_harness::paths;
-use fs_snapshots_test_harness::{assert_driver_exists, scenarios};
-// `run_subprocess_with_timeout` is used by the macOS Interpose / FSKit driver
-// invocations AND the Linux interpose readdir/DIR* segfault regression test
-// below, so it must not be macOS-gated (else Linux fails to resolve it).
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "macos")]
 use fs_snapshots_test_harness::run_subprocess_with_timeout;
+#[cfg(target_os = "linux")]
+use fs_snapshots_test_harness::run_subprocess_with_timeout_quiet;
+use fs_snapshots_test_harness::{assert_driver_exists, scenarios};
 #[cfg(feature = "btrfs")]
 use fs_snapshots_test_harness::{btrfs_available, btrfs_is_root};
 #[cfg(feature = "zfs")]
@@ -893,108 +892,154 @@ fn agentfs_fuse_provider_matrix_linux() -> anyhow::Result<()> {
 #[cfg(target_os = "linux")]
 #[test]
 fn agentfs_interpose_handles_git_init_without_segfault() -> anyhow::Result<()> {
-    use ah_fs_snapshots_daemon::client::DaemonClient;
     use std::time::Duration;
 
-    // Locate the `ah` binary the way every other test in this file
-    // locates its helpers — fail loudly if it isn't built so we don't
-    // mask the regression behind a graceful skip.
-    let ah_binary = {
-        let workspace_target = paths::workspace_target_dir().join("ah");
-        if !workspace_target.exists() {
+    let target_dir = paths::workspace_target_dir();
+    let log_dir = target_dir
+        .parent()
+        .context("workspace target profile directory has no parent")?
+        .join("test-logs/fs-snapshots-test-harness");
+    std::fs::create_dir_all(&log_dir).context("failed to create interpose test log directory")?;
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("system clock before UNIX_EPOCH")?
+        .as_nanos();
+    let test_log = log_dir.join(format!(
+        "agentfs-interpose-git-init-{}-{unique}.log",
+        std::process::id()
+    ));
+    let mut transcript = String::new();
+
+    let outcome = (|| -> anyhow::Result<()> {
+        // Fail loudly if build artifacts are missing; this regression must not
+        // disappear behind a graceful environment skip.
+        let ah_binary = target_dir.join("ah");
+        anyhow::ensure!(
+            ah_binary.exists(),
+            "ah binary not found at {} (run `just build-rust-test-binaries`)",
+            ah_binary.display()
+        );
+
+        // Interpose is entirely user mode. Own a unique daemon and socket so
+        // the test neither depends on nor mutates a developer's ambient daemon.
+        let harness = agentfs::FuseHarness::new_isolated()?;
+        let tmp = tempfile::Builder::new()
+            .prefix("ah-interpose-git-init-")
+            .tempdir()
+            .context("failed to create interpose workspace tempdir")?;
+        let workspace = tmp.path().to_path_buf();
+        transcript.push_str(&format!(
+            "ah={}\nsocket={}\nworkspace={}\n",
+            ah_binary.display(),
+            harness.socket_path().display(),
+            workspace.display()
+        ));
+        let mut daemon_guard = harness.ensure_interpose_daemon_running()?;
+        transcript.push_str(&format!(
+            "daemon_log={}\n",
+            daemon_guard.log_path().display()
+        ));
+
+        // Let `ah agent sandbox` auto-mount the workspace, matching bench-nim's
+        // first-use path. `git init` traverses the system template directory and
+        // therefore exercises the historical DIR*/readdir crash boundary.
+        let result = run_subprocess_with_timeout_quiet(
+            {
+                let mut cmd = StdCommand::new(&ah_binary);
+                cmd.current_dir(&workspace)
+                    .arg("agent")
+                    .arg("sandbox")
+                    .arg("--fs-snapshots")
+                    .arg("agentfs-interpose")
+                    .arg("--allow-network")
+                    .arg("yes")
+                    .arg("--")
+                    .arg("bash")
+                    .arg("-c")
+                    .arg("set -e; mkdir testrepo; cd testrepo; git init -q; ls .git >/dev/null")
+                    // The provider must discover only the test-owned control
+                    // socket and use the mount response it receives from it.
+                    // Clear every ambient transport/runtime hint that could
+                    // silently route this regression through a developer daemon.
+                    .env_remove("AGENTFS_INTERPOSE_SOCKET")
+                    .env_remove("AGENTFS_INTERPOSE_RUNTIME_DIR")
+                    .env_remove("AGENTFS_INTERPOSE_SOCKET_HINT")
+                    .env_remove("AGENTFS_INTERPOSE_RUNTIME_DIR_HINT")
+                    .env_remove("AGENTFS_INTERPOSE_EXE")
+                    .env_remove("AGENTFS_BRANCH_ID")
+                    .env_remove("AGENTFS_INTERPOSE_REPO_ROOT")
+                    .env_remove("AGENTFS_INTERPOSE_WORKSPACE_ROOT")
+                    .env_remove("AGENTFS_INTERPOSE_BACKSTORE_ROOT")
+                    .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", harness.socket_path());
+                cmd
+            },
+            Duration::from_secs(90),
+            "ah agent sandbox --fs-snapshots agentfs-interpose -- bash -c 'git init -q'",
+        );
+
+        match &result {
+            Ok(result) => transcript.push_str(&format!(
+                "status={:?}\nstdout:\n{}\nstderr:\n{}\n",
+                result.status, result.stdout, result.stderr
+            )),
+            Err(error) => transcript.push_str(&format!("subprocess_error={error:#}\n")),
+        }
+        let cleanup_error = match daemon_guard.shutdown() {
+            Ok(()) => {
+                transcript.push_str("daemon_shutdown=ok\n");
+                None
+            }
+            Err(error) => {
+                transcript.push_str(&format!("daemon_shutdown_error={error:#}\n"));
+                Some(error)
+            }
+        };
+        match std::fs::read_to_string(daemon_guard.log_path()) {
+            Ok(daemon_log) => {
+                transcript.push_str("daemon_output:\n");
+                transcript.push_str(&daemon_log);
+            }
+            Err(error) => transcript.push_str(&format!("daemon_log_error={error:#}\n")),
+        }
+        drop(daemon_guard);
+
+        // Workload behavior remains the primary failure if teardown also
+        // failed. The transcript retains both complete diagnostics.
+        let result = result?;
+        let exit_code = result.status.as_ref().and_then(|s| s.code()).unwrap_or(-1);
+        if !result.status.as_ref().is_some_and(|status| status.success()) {
+            let label = if exit_code == 139 {
+                "SIGSEGV"
+            } else {
+                "non-zero exit"
+            };
             anyhow::bail!(
-                "ah binary not found at {} (build with `just build-rust-test-binaries` \
-                 or `cargo build -p ah-cli` before running this test).",
-                workspace_target.display()
+                "git init under interpose failed with {label} (status {:?}, code {exit_code})",
+                result.status
             );
         }
-        workspace_target
-    };
+        if let Some(error) = cleanup_error {
+            return Err(error).context("failed to clean up isolated AgentFS daemon");
+        }
+        Ok(())
+    })();
 
-    // Need a daemon. Without one the interpose harness can't mount.
-    let client = DaemonClient::new();
-    if !client.socket_exists() {
-        anyhow::bail!(
-            "ah-fs-snapshots-daemon socket missing. Start it with \
-             `just start-ah-fs-snapshots-daemon` — the bench-nim matrix \
-             depends on the interpose codepath this test exercises."
-        );
+    if let Err(error) = &outcome {
+        transcript.push_str(&format!("outcome_error={error:#}\n"));
     }
-    let daemonctl_socket =
-        StdCommand::new(paths::workspace_target_dir().join("ah-fs-snapshots-daemonctl"))
-            .arg("print-socket-path")
-            .output()
-            .context("failed to query daemonctl print-socket-path")?;
-    if !daemonctl_socket.status.success() {
-        anyhow::bail!(
-            "daemonctl print-socket-path failed (status {:?}): {}",
-            daemonctl_socket.status.code(),
-            String::from_utf8_lossy(&daemonctl_socket.stderr),
-        );
-    }
-    let socket_path = String::from_utf8_lossy(&daemonctl_socket.stdout).trim().to_string();
-
-    // Set up a workspace dir. The bench harness uses
-    // `resources/bench-repos/<project>` which is normally on the host
-    // filesystem; mirror that — interpose mode never requires the
-    // source to live inside a FUSE mount.
-    //
-    // We deliberately do NOT call `daemonctl interpose mount` here.
-    // The bench's `warm_interpose_daemon` pre-spawn is a cold-start
-    // optimization, but a pre-mount with a *different* repo_root
-    // confuses the daemon (it returns the wrong session socket from
-    // `status_agentfs_interpose`). Letting `ah agent sandbox`
-    // auto-spawn its own interpose session is simpler and matches the
-    // CLI's first-use behaviour.
-    let tmp = tempfile::Builder::new()
-        .prefix("ah-interpose-git-init-")
-        .tempdir()
-        .context("failed to create interpose workspace tempdir")?;
-    let workspace = tmp.path().to_path_buf();
-
-    let result = run_subprocess_with_timeout(
+    std::fs::write(&test_log, &transcript)
+        .with_context(|| format!("failed to write test log {}", test_log.display()))?;
+    if let Err(error) = outcome {
+        let size = std::fs::metadata(&test_log).map(|meta| meta.len()).unwrap_or(0);
+        #[allow(clippy::disallowed_methods)]
         {
-            let mut cmd = StdCommand::new(&ah_binary);
-            cmd.current_dir(&workspace)
-                .arg("agent")
-                .arg("sandbox")
-                .arg("--fs-snapshots")
-                .arg("agentfs-interpose")
-                .arg("--allow-network")
-                .arg("yes")
-                .arg("--")
-                .arg("bash")
-                .arg("-c")
-                // Mirror what bench-nim's script does at csources-clone:
-                // `mkdir` + `cd` + `git init` walks
-                // `/usr/share/git-core/templates/` via opendir/readdir.
-                .arg("set -e; mkdir testrepo; cd testrepo; git init -q; ls .git >/dev/null")
-                .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &socket_path);
-            cmd
-        },
-        Duration::from_secs(90),
-        "ah agent sandbox --fs-snapshots agentfs-interpose -- bash -c 'git init -q'",
-    )?;
-
-    let exit_code = result.status.as_ref().and_then(|s| s.code()).unwrap_or(-1);
-    if !result.status.as_ref().map(|s| s.success()).unwrap_or(false) {
-        // Exit code 139 = 128 + SIGSEGV(11). Surface that specifically
-        // so a future regression of the readdir/DIR* shim bug is
-        // obvious from the failure message.
-        let label = if exit_code == 139 {
-            "SIGSEGV"
-        } else {
-            "non-zero exit"
-        };
-        anyhow::bail!(
-            "git init under interpose failed with {label} (status {:?}, code {}). \
-             This is the bench-nim sandbox-agentfs-interpose regression. \
-             stdout: {}\nstderr: {}",
-            result.status,
-            exit_code,
-            result.stdout,
-            result.stderr,
-        );
+            eprintln!(
+                "test log available at {} ({} bytes)",
+                test_log.display(),
+                size
+            );
+        }
+        return Err(error);
     }
 
     Ok(())
