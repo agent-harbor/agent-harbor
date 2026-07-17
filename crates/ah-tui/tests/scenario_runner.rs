@@ -1011,6 +1011,7 @@ impl DualScenarioRunner {
             dual_activity_config(),
             Settings::default(),
             Theme::default(),
+            true,
         );
         // Name the destination TUI in the Activity view's footer switch affordance
         // (e.g. " F4 Switch to Codex TUI ") so the paired goldens reflect the

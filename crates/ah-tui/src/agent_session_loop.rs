@@ -103,6 +103,7 @@ pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Resul
         initial_active,
         deps.terminal_link_spans,
         deps.workspace_root,
+        deps.session_share_api,
         deps.agent_display_name,
     )
     .await
@@ -200,6 +201,11 @@ pub struct AgentActivityParams {
     pub terminal_link_spans: Vec<ah_rest_api_contract::LinkSpan>,
     /// Workspace root, used to read files opened in-viewer via click-to-open.
     pub workspace_root: Option<std::path::PathBuf>,
+    /// REST-backed Share popup seam (Session-Sharing M12). `Some` for
+    /// remote/REST sessions — the ShareIntent arm then drives mint / list /
+    /// revoke against it live; `None` for local / mock / ACP sessions
+    /// (graceful degradation, the arm just logs the intent).
+    pub session_share_api: Option<Arc<dyn crate::view_model::share_modal::SessionShareApi>>,
     /// Display name of the third-party agent this session is recording (e.g.
     /// "Codex", "Claude Code"), used to name the destination TUI in the Activity
     /// view's footer switch affordance. `None` ⇒ "Switch to Native TUI".
@@ -228,6 +234,7 @@ pub fn run_agent_activity_on_thread(params: AgentActivityParams) -> anyhow::Resu
         params.initial_active,
         params.terminal_link_spans,
         params.workspace_root,
+        params.session_share_api,
         params.agent_display_name,
     )
 }
@@ -279,6 +286,10 @@ fn run_agent_activity_loop_sync(
     initial_active: crate::switchable::ActiveUi,
     terminal_link_spans: Vec<ah_rest_api_contract::LinkSpan>,
     workspace_root: Option<std::path::PathBuf>,
+    // Session-Sharing M12: REST-backed Share popup seam. `Some` only for
+    // remote/REST sessions; `None` for local / mock / ACP sessions (the
+    // ShareIntent arm then degrades to logging the intent).
+    session_share_api: Option<Arc<dyn crate::view_model::share_modal::SessionShareApi>>,
     agent_display_name: Option<String>,
 ) -> anyhow::Result<()> {
     use crate::switchable::{
@@ -318,6 +329,13 @@ fn run_agent_activity_loop_sync(
         viewer_config.terminal_cols,
         viewer_config.scrollback.max(1000),
     )));
+    // "Has a native view" ⇔ the caller supplied a recorded terminal seed. The
+    // record/replay path always dumps the recorded terminal (`Some(..)`), so the
+    // native SessionViewer shows real content and the runtime switch is offered.
+    // The ACP interactive path passes `None` and never feeds the native view, so
+    // it would be permanently empty — for those sessions the switch affordance is
+    // suppressed and the toggle is inert (threaded into `SwitchableSession` below).
+    let has_native_view = native_terminal_seed.is_some();
     if let Some(seed) = native_terminal_seed {
         native_terminal_state.borrow_mut().process_data(&seed);
     }
@@ -352,6 +370,7 @@ fn run_agent_activity_loop_sync(
         activity_config,
         settings,
         theme.clone(),
+        has_native_view,
     );
     session.set_follower_split_mode(follower_split_mode);
     // Name the destination TUI in the Activity view's footer switch affordance
@@ -500,6 +519,28 @@ fn run_agent_activity_loop_sync(
     }
     let _pty_tick_keepalive = tx_pty_tick;
 
+    // Share popup live wiring (Session-Sharing M12). When a REST-backed
+    // `SessionShareApi` was threaded in (remote/REST session), the ShareIntent
+    // arm drives the popup's mint / list / revoke against it on a dedicated
+    // current-thread runtime (block_on from this sync loop, mirroring the
+    // scheduler runtime the loop already builds) and yanks minted permalinks to
+    // the system clipboard via the existing shell-out copy path (the same
+    // mechanism the card Copy op uses — no new clipboard dependency). `None` for
+    // local / mock / ACP sessions: the arm then just logs the intent.
+    let share_api = session_share_api;
+    let share_rt = if share_api.is_some() {
+        Some(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| anyhow::anyhow!("failed to build share runtime: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let share_clipboard: Box<crate::view_model::share_modal::ClipboardWriter> =
+        Box::new(|s: &str| crate::view_model::agents_selector_model::copy_to_system_clipboard(s));
+
     // Handle an Agent Activity message surfaced while the Activity UI is active.
     // Returns `true` when the loop should quit. Kept as a closure-free helper via
     // a macro-like block so the same handling runs for keyboard- and mouse-driven
@@ -578,6 +619,35 @@ fn run_agent_activity_loop_sync(
                         tracing::warn!(id, "agent_session_loop: domain decision with no egress broker registry");
                     }
                     needs_redraw = true;
+                }
+                AgentSessionMsg::ShareIntent(intent) => {
+                    // Share popup (Session-Sharing M12) intent. When a REST-backed
+                    // `SessionShareApi` is present (remote/REST session) the mint /
+                    // list / revoke run LIVE here through `dispatch_share_intent`,
+                    // which calls the M6 endpoints via `view_model::share_copy_link`
+                    // / `share_refresh_links` / `share_revoke_link`, writes the
+                    // results back into the popup, and (on Copy) yanks the resolved
+                    // permalink to the system clipboard. Local / mock / ACP sessions
+                    // carry no REST client, so we degrade gracefully: log the intent
+                    // and no-op the network (the popup interaction is still real;
+                    // only the server round-trip is absent).
+                    if let (Some(api), Some(rt)) = (share_api.as_ref(), share_rt.as_ref()) {
+                        if dispatch_share_intent(
+                            session.activity_mut(),
+                            &intent,
+                            api.as_ref(),
+                            rt,
+                            share_clipboard.as_ref(),
+                        ) {
+                            needs_redraw = true;
+                        }
+                    } else {
+                        tracing::debug!(
+                            ?intent,
+                            "agent_session_loop: share popup intent (no REST client; local session — network no-op)"
+                        );
+                        needs_redraw = true;
+                    }
                 }
             }
             should_quit
@@ -726,6 +796,65 @@ fn run_agent_activity_loop_sync(
     Ok(())
 }
 
+/// Drive a Share popup [`ShareModalIntent`] against the live REST seam
+/// (Session-Sharing M12). The popup's key handling produced the intent
+/// synchronously (mirroring the sudo/domain request/apply split); here the loop
+/// performs the async mint / list / revoke through the
+/// [`SessionShareApi`](crate::view_model::share_modal::SessionShareApi) seam (a
+/// real `RestClient` in production, a fake in tests) on the caller-supplied
+/// current-thread runtime, writing the results back into the popup so its
+/// link list / permalink / footer badge update. `CopyRequested` additionally
+/// yanks the server-resolved permalink into the system clipboard via the
+/// injected writer. Returns `true` when the caller should redraw.
+///
+/// Factored out of the loop's `ShareIntent` arm so the live dispatch is
+/// unit-testable end to end with a fake API + capturing clipboard, not just at
+/// the view-model layer.
+pub fn dispatch_share_intent(
+    view_model: &mut AgentSessionViewModel,
+    intent: &crate::view_model::share_modal::ShareModalIntent,
+    api: &dyn crate::view_model::share_modal::SessionShareApi,
+    rt: &tokio::runtime::Runtime,
+    clipboard: &crate::view_model::share_modal::ClipboardWriter,
+) -> bool {
+    use crate::view_model::share_modal::{
+        ShareModalIntent, share_copy_link, share_refresh_links, share_revoke_link,
+    };
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    // The popup may have been dismissed (e.g. a `Closed` intent removed it in the
+    // view model) before we get here — nothing to update then.
+    let Some(modal) = view_model.share_modal_mut() else {
+        return false;
+    };
+    match intent {
+        ShareModalIntent::CopyRequested => {
+            match rt.block_on(share_copy_link(modal, api, clipboard, now_secs)) {
+                Ok(link) => {
+                    tracing::info!(%link, "agent_session_loop: minted + copied share link")
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "agent_session_loop: share mint/copy failed")
+                }
+            }
+        }
+        ShareModalIntent::RefreshRequested => {
+            if let Err(e) = rt.block_on(share_refresh_links(modal, api, now_secs)) {
+                tracing::warn!(error = %e, "agent_session_loop: share link refresh failed");
+            }
+        }
+        ShareModalIntent::RevokeRequested(grant_id) => {
+            if let Err(e) = rt.block_on(share_revoke_link(modal, api, grant_id)) {
+                tracing::warn!(error = %e, "agent_session_loop: share revoke failed");
+            }
+        }
+        ShareModalIntent::Closed => {}
+    }
+    true
+}
+
 /// Auto-raise the sudo approval dialog for the next pending broker request.
 ///
 /// Polls `registry.list_pending()` and, when at least one request is pending
@@ -802,6 +931,7 @@ async fn run_agent_activity_loop(
     initial_active: ActiveUi,
     terminal_link_spans: Vec<ah_rest_api_contract::LinkSpan>,
     workspace_root: Option<std::path::PathBuf>,
+    session_share_api: Option<Arc<dyn crate::view_model::share_modal::SessionShareApi>>,
     agent_display_name: Option<String>,
 ) -> anyhow::Result<()> {
     // Convert tokio mpsc to crossbeam channel via a bridge thread if needed
@@ -846,6 +976,7 @@ async fn run_agent_activity_loop(
             initial_active,
             terminal_link_spans,
             workspace_root,
+            session_share_api,
             agent_display_name,
         )
     })

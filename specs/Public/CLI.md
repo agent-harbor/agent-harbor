@@ -486,6 +486,32 @@ capability grant or the caller's own identity); it is the CLI form of the REST
 `ah session participants` lists the live roster (viewers, suggesters, drivers,
 agents) via `GET /api/v1/sessions/{id}/participants`.
 
+#### ah session share
+
+```text
+ah session share <SESSION_ID> [--mode view|suggest|drive] [--scope anyone-with-link|signed-in|org-members] [--ttl <DURATION>] [--copy] [--yes] [--remote-server <URL>]
+ah session share list <SESSION_ID> [--remote-server <URL>]
+ah session share revoke <SESSION_ID> (--link <LINK_ID> | --all) [--remote-server <URL>]
+```
+
+`ah session share` mints (or reuses) a share for a session and prints its
+**permalink** to stdout — the CLI form of the WebUI top-bar Share control (see
+[Session Sharing](Session-Sharing.md#sharing-from-the-cli-and-tui)). The default
+`--mode` is `view`; `suggest` grants moderated (suggest-and-approve) driving and
+`drive` grants collaborative driving. `--scope` (default from the server's
+`sharing.default-scope`) selects who may open the link and is gated by the tenant
+policy — a scope broader than `sharing.max-scope` is refused with an audited error.
+`--ttl` sets the expiry (e.g. `1h`, `24h`, `7d`, or `none`). `--copy` also places
+the permalink on the clipboard when one is available. Minting an `anyone-with-link`
+share requires `--yes` (or an interactive confirmation), matching the WebUI's
+first-time per-scope confirmation.
+
+The permalink origin is resolved from the server's `service-base-url` /
+`sharing.share-base-url`, so a self-hosted server prints links under its own domain.
+Minting posts to `POST /api/v1/sessions/{id}/shares`; `list` reads
+`GET /api/v1/sessions/{id}/shares`; `revoke` calls
+`DELETE /api/v1/sessions/{id}/shares/{link}`.
+
 #### ah session pause/resume/stop/cancel
 
 ```text

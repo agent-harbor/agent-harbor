@@ -353,6 +353,20 @@ events (the AHR `RecAgentEvent` stream, or the daemon's paginated events API per
 [`Auto-Daemonization.md`](Auto-Daemonization.md)), then follows live — the same
 catch-up path the WebUI uses.
 
+**Presence of the switch depends on there being a native view.** The switch
+affordance and toggle exist **only when the session has a native third-party
+TUI** to flip to — i.e. the record/replay path (`ah agent record`, `.ahr`
+replay), which seeds the vt100 `TerminalState` from the recorded terminal (this
+includes recordings of an unrecognized agent, which legitimately show the generic
+"`Switch to Native TUI`"). **Structured-only sessions have no native view** —
+most notably the ACP interactive path, which produces only a structured
+`SessionEvent` stream and never feeds a PTY into the native `TerminalState`, so
+that view would be permanently empty. Such sessions show **no switch affordance**
+on either view, their toggle (`keys:toggle-agent-activity-ui`) and footer-click
+switch are **inert**, and the status-bar view switcher (§6.0.4) **omits the
+native entry** — the user can never land on the empty native view; the Agent
+Activity UI is the entire experience.
+
 ### 6.0.3 Click-to-Open-File and Multiplexer Views
 
 The SessionViewer detects file paths in the terminal grid and makes them

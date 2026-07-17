@@ -176,6 +176,8 @@ pub enum KeyboardOperation {
     ActivateCurrentItem,
     DeleteCurrentTask,
     FocusDashboard,
+    /// Open the Share popup for the current session (Session-Sharing M12).
+    ShareSession,
 
     // Global Navigation
     /// Open the global repository switcher modal (Ctrl+R)
@@ -324,6 +326,7 @@ impl KeyboardOperation {
             KeyboardOperation::LaunchInVerticalSplit => "shortcut-launch-in-vertical-split",
             KeyboardOperation::ActivateCurrentItem => "shortcut-activate-current-item",
             KeyboardOperation::DeleteCurrentTask => "shortcut-delete-current-task",
+            KeyboardOperation::ShareSession => "shortcut-share-session",
             KeyboardOperation::FocusDashboard => "shortcut-focus-dashboard",
             KeyboardOperation::OpenRepositorySwitcher => "shortcut-open-repository-switcher",
             KeyboardOperation::OpenBranchSwitcher => "shortcut-open-branch-switcher",
@@ -441,6 +444,7 @@ impl KeyboardOperation {
             KeyboardOperation::LaunchInVerticalSplit => "Launch task in vertical split",
             KeyboardOperation::ActivateCurrentItem => "Launch task",
             KeyboardOperation::DeleteCurrentTask => "Delete current task",
+            KeyboardOperation::ShareSession => "Share session",
             KeyboardOperation::FocusDashboard => "Dashboard",
             KeyboardOperation::OpenRepositorySwitcher => "Open repository switcher",
             KeyboardOperation::OpenBranchSwitcher => "Open branch switcher",
@@ -915,6 +919,7 @@ pub struct KeymapConfig {
     pub launch_in_vertical_split: Option<Vec<KeyMatcher>>,
     pub activate_current_item: Option<Vec<KeyMatcher>>,
     pub delete_current_task: Option<Vec<KeyMatcher>>,
+    pub share_session: Option<Vec<KeyMatcher>>,
     pub focus_dashboard: Option<Vec<KeyMatcher>>,
     // Global Navigation
     /// Open the global repository switcher modal (Ctrl+R)
@@ -1337,6 +1342,10 @@ impl KeymapConfig {
                 ],
             ),
             KeyboardOperationDefinition::new(
+                KeyboardOperation::ShareSession,
+                vec!["Ctrl+Alt+S".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
                 KeyboardOperation::FocusDashboard,
                 vec!["F1".to_string()],
             ),
@@ -1488,6 +1497,7 @@ impl KeymapConfig {
             KeyboardOperation::LaunchInVerticalSplit => &self.launch_in_vertical_split,
             KeyboardOperation::ActivateCurrentItem => &self.activate_current_item,
             KeyboardOperation::DeleteCurrentTask => &self.delete_current_task,
+            KeyboardOperation::ShareSession => &self.share_session,
             KeyboardOperation::FocusDashboard => &self.focus_dashboard,
             KeyboardOperation::MoveToPreviousLine => &self.move_to_previous_line,
             KeyboardOperation::MoveForwardOneWord => &self.move_forward_one_word,
@@ -1643,6 +1653,7 @@ impl KeymapConfig {
             KeyboardOperation::DeleteCurrentTask => {
                 self.delete_current_task.clone().unwrap_or_default()
             }
+            KeyboardOperation::ShareSession => self.share_session.clone().unwrap_or_default(),
             KeyboardOperation::FocusDashboard => self.focus_dashboard.clone().unwrap_or_default(),
             KeyboardOperation::MoveToPreviousLine => {
                 self.move_to_previous_line.clone().unwrap_or_default()
@@ -1935,6 +1946,7 @@ impl Default for KeymapConfig {
             launch_in_vertical_split: None,
             activate_current_item: None,
             delete_current_task: None,
+            share_session: None,
             focus_dashboard: None,
             open_repository_switcher: None,
             open_branch_switcher: None,
@@ -2028,6 +2040,7 @@ impl Default for KeymapConfig {
                     KeyboardOperation::DeleteCurrentTask => {
                         config.delete_current_task = Some(matchers)
                     }
+                    KeyboardOperation::ShareSession => config.share_session = Some(matchers),
                     KeyboardOperation::FocusDashboard => config.focus_dashboard = Some(matchers),
                     KeyboardOperation::MoveToPreviousLine => {
                         config.move_to_previous_line = Some(matchers)

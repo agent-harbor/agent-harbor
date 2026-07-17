@@ -7518,6 +7518,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 Vec::new()
             },
             workspace_root: viewer_workspace_root.clone(),
+            // Post-record playback is a local session with no REST server, so the
+            // Share popup (M12) has no live mint/list/revoke seam here.
+            session_share_api: None,
             // Name the destination TUI in the Activity view's footer switch
             // affordance from the recorder's agent software (e.g. "Codex",
             // "Claude"); `None` ⇒ "Switch to Native TUI". Uses the concise

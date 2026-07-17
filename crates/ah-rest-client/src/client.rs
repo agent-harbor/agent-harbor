@@ -477,6 +477,42 @@ impl RestClient {
         self.delete(&url).await
     }
 
+    /// Mint (or reuse) a session-scoped capability grant behind a stable
+    /// permalink (`POST /api/v1/sessions/{id}/shares`, Session-Sharing **M6**).
+    /// The response carries the resolved permalink minted against the server's
+    /// configured `service-base-url` / `sharing.share-base-url` origin (M5).
+    pub async fn create_session_share(
+        &self,
+        session_id: &str,
+        request: &ah_rest_api_contract::sharing::MintShareRequest,
+    ) -> RestClientResult<ah_rest_api_contract::sharing::MintShareResponse> {
+        let url = format!("/api/v1/sessions/{}/shares", session_id);
+        self.post(&url, request).await
+    }
+
+    /// List the active share grants for a session
+    /// (`GET /api/v1/sessions/{id}/shares`, Session-Sharing **M6**).
+    pub async fn list_session_shares(
+        &self,
+        session_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::sharing::ShareListResponse> {
+        let url = format!("/api/v1/sessions/{}/shares", session_id);
+        self.get(&url).await
+    }
+
+    /// Revoke a session share grant by id
+    /// (`DELETE /api/v1/sessions/{id}/shares/{grant_id}`, Session-Sharing **M6**).
+    /// Revoking sets `revoked_at`, invalidating the grant's token without
+    /// touching the session or any other grant.
+    pub async fn revoke_session_share(
+        &self,
+        session_id: &str,
+        grant_id: &str,
+    ) -> RestClientResult<()> {
+        let url = format!("/api/v1/sessions/{}/shares/{}", session_id, grant_id);
+        self.delete(&url).await
+    }
+
     /// Diff a session through its AgentFS snapshot anchors.
     pub async fn diff_session(&self, session_id: &str) -> RestClientResult<SessionDiffResponse> {
         let url = format!("/api/v1/sessions/{}/diff", session_id);

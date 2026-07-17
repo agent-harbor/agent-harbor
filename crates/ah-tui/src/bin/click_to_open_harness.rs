@@ -117,6 +117,7 @@ async fn main() -> anyhow::Result<()> {
         show_task_entry: false,
         terminal_link_spans,
         workspace_root: Some(args.workspace),
+        session_share_api: None,
         agent_display_name: None,
     };
 
