@@ -1164,37 +1164,9 @@ fn live_codex_session_file_for_session(
 
 #[cfg(target_os = "linux")]
 fn session_has_live_agent_record_process_impl(session_id: &str) -> bool {
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return false;
-    };
-
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let Some(pid_text) = file_name.to_str() else {
-            continue;
-        };
-        if pid_text.parse::<u32>().is_err() {
-            continue;
-        }
-
-        let Ok(bytes) = fs::read(entry.path().join("cmdline")) else {
-            continue;
-        };
-        if bytes.is_empty() {
-            continue;
-        }
-
-        let cmdline = bytes
-            .split(|byte| *byte == 0)
-            .filter(|part| !part.is_empty())
-            .map(|part| String::from_utf8_lossy(part).into_owned())
-            .collect::<Vec<_>>();
-        if agent_record_cmdline_matches_session(&cmdline, session_id) {
-            return true;
-        }
-    }
-
-    false
+    linux_process_cmdlines()
+        .into_iter()
+        .any(|(_, cmdline)| agent_record_cmdline_matches_session(&cmdline, session_id))
 }
 
 #[cfg(target_os = "linux")]
@@ -1364,7 +1336,12 @@ fn live_codex_session_file_for_session_impl(
 
 #[cfg(target_os = "linux")]
 fn linux_process_cmdlines() -> Vec<(u32, Vec<String>)> {
-    let Ok(entries) = fs::read_dir("/proc") else {
+    linux_process_cmdlines_from(FsPath::new("/proc"))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_cmdlines_from(proc_root: &FsPath) -> Vec<(u32, Vec<String>)> {
+    let Ok(entries) = fs::read_dir(proc_root) else {
         return Vec::new();
     };
 
@@ -1372,6 +1349,15 @@ fn linux_process_cmdlines() -> Vec<(u32, Vec<String>)> {
         .flatten()
         .filter_map(|entry| {
             let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+            // Linux exposes the executable name independently of its argv.
+            // Narrow to Agent Harbor CLI candidates before touching cmdline:
+            // reading every process's argv can block on an unrelated task in
+            // uninterruptible kernel sleep. See proc_pid_comm(5):
+            // https://man7.org/linux/man-pages/man5/proc_pid_comm.5.html
+            let comm = fs::read_to_string(entry.path().join("comm")).ok()?;
+            if !linux_comm_may_be_ah_cli(comm.trim()) {
+                return None;
+            }
             let bytes = fs::read(entry.path().join("cmdline")).ok()?;
             if bytes.is_empty() {
                 return None;
@@ -1384,6 +1370,14 @@ fn linux_process_cmdlines() -> Vec<(u32, Vec<String>)> {
             Some((pid, cmdline))
         })
         .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_comm_may_be_ah_cli(comm: &str) -> bool {
+    comm == "ah"
+        || comm.starts_with("ah-")
+        || comm == "agent-harbor"
+        || comm.starts_with("agent-harbor-")
 }
 
 #[cfg(target_os = "linux")]
@@ -7219,6 +7213,56 @@ mod session_logs_tests {
             agent_record_session_id_arg(&equals_cmdline).as_deref(),
             Some("equals-session"),
             "equals-form --session-id must be parsed for live-recorder scans; {}",
+            log_failure_hint(&log_path)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_live_recorder_scan_ignores_non_ah_processes() {
+        let log_path = write_test_log(
+            "linux-live-recorder-scan-candidates",
+            "verifies procfs command-line reads are limited to Agent Harbor CLI candidates\n",
+        );
+        let proc_root = tempfile::tempdir().expect("fake proc root");
+
+        let write_process = |pid: u32, comm: &str, cmdline: &[u8]| {
+            let process_dir = proc_root.path().join(pid.to_string());
+            fs::create_dir_all(&process_dir).expect("create fake process directory");
+            fs::write(process_dir.join("comm"), format!("{comm}\n"))
+                .expect("write fake process comm");
+            fs::write(process_dir.join("cmdline"), cmdline).expect("write fake process cmdline");
+        };
+        write_process(
+            101,
+            "sh",
+            b"sh\0-c\0ah agent record --session-id unrelated-session\0",
+        );
+        write_process(
+            202,
+            "ah",
+            b"/repo/target/debug/ah\0agent\0record\0--session-id\0live-session\0--\0codex\0",
+        );
+        write_process(303, "sleep", b"sleep\x00600\0");
+
+        let processes = linux_process_cmdlines_from(proc_root.path());
+        fs::write(&log_path, format!("processes={processes:#?}\n"))
+            .expect("write proc scan diagnostic log");
+        let session_ids = processes
+            .iter()
+            .filter_map(|(_, cmdline)| agent_record_session_id_arg(cmdline))
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            processes.iter().map(|(pid, _)| *pid).collect::<Vec<_>>(),
+            vec![202],
+            "non-ah processes must be rejected by comm before their cmdline is considered; {}",
+            log_failure_hint(&log_path)
+        );
+        assert_eq!(
+            session_ids,
+            vec!["live-session"],
+            "only the actual ah recorder session may be reported; {}",
             log_failure_hint(&log_path)
         );
     }

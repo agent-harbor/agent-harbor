@@ -168,14 +168,28 @@ pub(crate) fn build_review_accepted_report_wrapper_script(
     report_file: &Path,
 ) -> String {
     format!(
-        r#"collect_review_process_tree() {{
+        r#"review_process_children() {{
+  parent_pid="$1"
+  if [ -d /proc/self ]; then
+    # Linux exposes direct children without a system-wide process scan. Avoid
+    # procps here: reading every process can block on an unrelated task stuck
+    # in an uninterruptible kernel operation. See proc_pid_task(5):
+    # https://man7.org/linux/man-pages/man5/proc_pid_task.5.html
+    if [ -r "/proc/$parent_pid/task/$parent_pid/children" ]; then
+      cat "/proc/$parent_pid/task/$parent_pid/children"
+    fi
+  else
+    pgrep -P "$parent_pid" 2>/dev/null || true
+  fi
+}}
+collect_review_process_tree() {{
   root_pid="$1"
   seen="$root_pid"
   frontier="$root_pid"
   while [ -n "$frontier" ]; do
     next_frontier=
     for parent_pid in $frontier; do
-      children=$(pgrep -P "$parent_pid" 2>/dev/null || true)
+      children=$(review_process_children "$parent_pid")
       for child_pid in $children; do
         case " $seen " in
           *" $child_pid "*) ;;
@@ -191,7 +205,15 @@ pub(crate) fn build_review_accepted_report_wrapper_script(
   printf '%s\n' $seen
 }}
 review_process_is_live() {{
-  state=$(ps -o stat= -p "$1" 2>/dev/null | tr -d '[:space:]' || true)
+  pid="$1"
+  if [ -d /proc/self ]; then
+    if [ ! -r "/proc/$pid/status" ]; then
+      return 1
+    fi
+    state=$(sed -n 's/^State:[[:space:]]*\([^[:space:]]\).*/\1/p' "/proc/$pid/status" 2>/dev/null || true)
+  else
+    state=$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)
+  fi
   case "$state" in
     ''|Z*) return 1 ;;
     *) return 0 ;;
