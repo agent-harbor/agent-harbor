@@ -372,6 +372,7 @@ fn agent_session_home(ah_home: &Path, software: AgentSoftware) -> Option<PathBuf
         AgentSoftware::Claude => "claude",
         AgentSoftware::Codex => "codex",
         AgentSoftware::Opencode => "opencode",
+        AgentSoftware::Goose => "goose",
         AgentSoftware::Grok => "grok",
         _ => return None,
     };
@@ -1447,6 +1448,145 @@ async fn wait_for_opencode_native_tool_evidence(
     }
 }
 
+/// Parse a Goose native session content block (an element of a `messages`
+/// row's `content_json` array) into a `SessionEntryType`.
+///
+/// Current Goose (1.2x/1.3x/1.4x) persists sessions to a SQLite `sessions.db`,
+/// not the reverse-engineered JSONL format modeled by
+/// `ah_agents::goose::{GooseHeader,GooseMessage,GooseContentBlock}`. Each
+/// `messages.content_json` is a JSON array of tagged blocks:
+///
+/// - text:         `{"type":"text","text":"..."}`
+/// - toolRequest:  `{"type":"toolRequest","id":"call_1",
+///                    "toolCall":{"status":"success",
+///                                "value":{"name":"developer__shell",
+///                                         "arguments":{...}}}}`
+/// - toolResponse: `{"type":"toolResponse","id":"call_1",
+///                    "toolResult":{"status":"success",
+///                                  "value":{"content":[...],"isError":false}}}`
+///
+/// Tool-response messages carry the `user` role in the DB, but we classify by
+/// block type first so they surface as `ToolResult`, not `UserMessage`.
+fn goose_content_block_entry(block: &serde_json::Value, role: &str) -> Option<SessionEntryType> {
+    match block.get("type").and_then(|t| t.as_str()).unwrap_or_default() {
+        "text" => {
+            let text = block.get("text").and_then(|t| t.as_str()).unwrap_or_default().to_string();
+            if role == "user" {
+                Some(SessionEntryType::UserMessage { content: text })
+            } else {
+                Some(SessionEntryType::AgentMessage {
+                    content: text,
+                    is_thinking: false,
+                })
+            }
+        }
+        "toolRequest" => {
+            let id = block.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            // Newer Goose nests the call under `toolCall.value`; be defensive
+            // about older shapes that put `name`/`arguments` directly on the
+            // `toolCall` object.
+            let call = block.get("toolCall");
+            let value = call.and_then(|c| c.get("value")).or(call);
+            let tool_name = value
+                .and_then(|v| v.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let args =
+                value.and_then(|v| v.get("arguments")).cloned().unwrap_or(serde_json::json!({}));
+            Some(SessionEntryType::ToolUse {
+                tool_name,
+                tool_id: Some(id),
+                args,
+            })
+        }
+        "toolResponse" => {
+            let id = block.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            let result = block.get("toolResult");
+            let status = result.and_then(|r| r.get("status")).and_then(|v| v.as_str());
+            let is_error_flag = result
+                .and_then(|r| r.get("value"))
+                .and_then(|v| v.get("isError"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let is_error = matches!(status, Some("error")) || is_error_flag;
+            let content =
+                result.and_then(|r| r.get("value")).map(|v| v.to_string()).unwrap_or_default();
+            Some(SessionEntryType::ToolResult {
+                tool_id: id,
+                content,
+                is_error,
+            })
+        }
+        // Reasoning / redacted / image blocks are not part of the agreement
+        // comparison; skip them rather than emitting Unknown events.
+        "thinking" | "redactedThinking" | "image" => None,
+        other if other.is_empty() => None,
+        other => Some(SessionEntryType::Unknown {
+            description: format!("Goose content block type: {other}"),
+        }),
+    }
+}
+
+/// Parse a single Goose SQLite `sessions.db`, reading the most recently updated
+/// session's messages in order. Mirrors `parse_opencode_sqlite_session_db`.
+fn parse_goose_sqlite_session_db(db_path: &Path) -> Result<Vec<SessionFileEvent>> {
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("Failed to open Goose SQLite DB {}", db_path.display()))?;
+
+    let session_id: String = conn
+        .query_row(
+            "SELECT id FROM sessions ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .with_context(|| format!("No Goose sessions found in {}", db_path.display()))?;
+
+    let mut message_stmt = conn.prepare(
+        "SELECT role, content_json FROM messages \
+         WHERE session_id = ?1 \
+         ORDER BY created_timestamp, id",
+    )?;
+    let mut message_rows = message_stmt.query([&session_id])?;
+
+    let mut events = Vec::new();
+    let mut msg_idx = 0usize;
+    while let Some(message_row) = message_rows.next()? {
+        let role: String = message_row.get(0)?;
+        let content_json: String = message_row.get(1)?;
+        let blocks: serde_json::Value = serde_json::from_str(&content_json).with_context(|| {
+            format!("Failed to parse Goose message content_json: {content_json}")
+        })?;
+        if let Some(array) = blocks.as_array() {
+            for (block_idx, block) in array.iter().enumerate() {
+                if let Some(entry_type) = goose_content_block_entry(block, &role) {
+                    let mut event = SessionFileEvent::new(
+                        format!("goose-sqlite-{msg_idx}-{block_idx}"),
+                        entry_type,
+                        (msg_idx * 1000 + block_idx) as u64,
+                        ah_core::observed_events::AgentType::Goose,
+                    );
+                    event.raw_json = Some(block.to_string());
+                    events.push(event);
+                }
+            }
+        }
+        msg_idx += 1;
+    }
+
+    Ok(events)
+}
+
+/// Parse the Goose native session store(s) discovered under the agent home.
+/// Named to mirror the other agents' `parse_<agent>_session_files` helpers.
+fn parse_goose_session_files(db_paths: &[PathBuf]) -> Result<Vec<SessionFileEvent>> {
+    let mut events = Vec::new();
+    for path in db_paths {
+        events.extend(parse_goose_sqlite_session_db(path)?);
+    }
+    Ok(events)
+}
+
 // ---------------------------------------------------------------------------
 // AHR event extraction helpers
 // ---------------------------------------------------------------------------
@@ -1900,6 +2040,7 @@ impl AgreementTestConfig {
             AgentSoftware::Claude
             | AgentSoftware::Codex
             | AgentSoftware::Opencode
+            | AgentSoftware::Goose
             | AgentSoftware::Grok => SLOW_AGREEMENT_TERMINAL_TIMEOUT,
             _ => Duration::from_secs(120),
         }
@@ -1949,6 +2090,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
                 AgentSoftware::Claude => "claude-code",
                 AgentSoftware::Codex => "codex",
                 AgentSoftware::Opencode => "opencode",
+                AgentSoftware::Goose => "goose",
                 other => anyhow::bail!(
                     "M4 archive check invoked for unsupported agent software {other:?}"
                 ),
@@ -2068,6 +2210,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             AgentSoftware::Claude => Some("AH_CLAUDE_BINARY"),
             AgentSoftware::Codex => Some("AH_CODEX_BINARY"),
             AgentSoftware::Opencode => Some("AH_OPENCODE_BINARY"),
+            AgentSoftware::Goose => Some("AH_GOOSE_BINARY"),
             _ => None,
         };
         if let Some(var) = override_var {
@@ -2386,6 +2529,38 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
                 }
                 Some(parsed) => (parsed, true),
                 None => (Vec::new(), false),
+            }
+        }
+        AgentSoftware::Goose => {
+            // Goose (1.2x+): $AH_HOME/agents/goose/.local/share/goose/sessions/sessions.db
+            // (a SQLite session store; the reverse-engineered JSONL format is
+            // obsolete for current releases). The agreement harness sets
+            // AH_PRESERVE_NATIVE_SESSION_FILES so `goose run` persists the store
+            // rather than passing `--no-session`.
+            let goose_sessions = native_home_dir.join(".local/share/goose/sessions");
+            let db_files = find_files_with_suffix(&goose_sessions, "sessions.db");
+            tracing::info!(
+                "[{}] Found {} Goose sessions.db file(s) under {}",
+                config.name,
+                db_files.len(),
+                goose_sessions.display()
+            );
+            if !db_files.is_empty() {
+                tracing::info!(
+                    "[{}] Parsing {} Goose sessions.db file(s): {:?}",
+                    config.name,
+                    db_files.len(),
+                    db_files
+                );
+                let parsed = parse_goose_session_files(&db_files)?;
+                (parsed, true)
+            } else {
+                tracing::warn!(
+                    "[{}] No Goose sessions.db files found under {}",
+                    config.name,
+                    goose_sessions.display()
+                );
+                (Vec::new(), false)
             }
         }
         AgentSoftware::Grok => {
@@ -4152,6 +4327,57 @@ async fn run_opencode_agreement_via_which(env_var: &str) -> Result<()> {
 
 mod session_file_agreement_opencode {
     include!(concat!(env!("OUT_DIR"), "/opencode_agreement_matrix.rs"));
+}
+
+/// Session file / AHR agreement for Goose — one sub-test per installed version
+/// (`AH_INSTALLED_GOOSE_VERSIONS`), pinning the build via `AH_GOOSE_BINARY`, or
+/// a single `fallback` sub-test resolving `goose` via PATH when the env var is
+/// unset. See `build.rs`.
+#[allow(dead_code)]
+async fn run_goose_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
+    let install_path = PathBuf::from(install_dir);
+    let binary = resolve_agent_binary_in_install(&install_path, "goose")?;
+    let archive_dir = agent_archive_dir_for("goose", version);
+    run_session_file_ahr_agreement(AgreementTestConfig {
+        name: "goose",
+        scenario: "goose_all_events.yaml",
+        software: AgentSoftware::Goose,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Goose,
+        agent_binary_path: Some(binary),
+        agent_archive_dir: Some(archive_dir),
+        agent_version: Some(version.to_string()),
+    })
+    .await
+}
+
+#[allow(dead_code)]
+async fn run_goose_agreement_via_which(env_var: &str) -> Result<()> {
+    let test_name = ci_skip_tracker::current_test_name();
+    let reason = format!(
+        "[skip] {env_var} not set — session_file_agreement_goose matrix \
+         degraded to a single `which::which(\"goose\")` fallback. Populate \
+         AH_INSTALLED_GOOSE_VERSIONS (build .#agentVersionMatrix and export \
+         it) to run the full per-version matrix."
+    );
+    tracing::warn!(test = %test_name, reason = %reason, "M3 fallback");
+    ci_skip_tracker::record_skipped_test(&test_name, &reason);
+    assert!(
+        which::which("goose").is_ok(),
+        "goose required; install via nix develop or comparable"
+    );
+    run_session_file_ahr_agreement(AgreementTestConfig::new_unversioned(
+        "goose",
+        "goose_all_events.yaml",
+        AgentSoftware::Goose,
+        LlmApiStyle::OpenAi,
+        AgentType::Goose,
+    ))
+    .await
+}
+
+mod session_file_agreement_goose {
+    include!(concat!(env!("OUT_DIR"), "/goose_agreement_matrix.rs"));
 }
 
 /// Session file / AHR agreement test for Grok Build.

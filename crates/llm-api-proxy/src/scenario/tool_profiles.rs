@@ -2076,6 +2076,16 @@ if not path.exists():
         // Goose 1.23.x developer-extension tools (prefixed).
         goose_tools.insert("developer__shell".to_string());
         goose_tools.insert("developer__text_editor".to_string());
+        // Goose 1.28+ developer-extension file tools: the builtin `developer`
+        // extension advertises `shell`, `write`, `edit`, `tree` (see the tool
+        // list a real `goose` binary sends), reached over the wire as
+        // `developer__<tool>`. `developer__text_editor` is only exposed by older
+        // 1.2x betas; current releases reject it with "Unknown tool:
+        // text_editor", so the mock must emit `developer__write` /
+        // `developer__edit` / `developer__tree` for these versions.
+        goose_tools.insert("developer__write".to_string());
+        goose_tools.insert("developer__edit".to_string());
+        goose_tools.insert("developer__tree".to_string());
         goose_tools.insert("developer__analyze".to_string());
         goose_tools.insert("developer__list_windows".to_string());
         goose_tools.insert("developer__screen_capture".to_string());
@@ -2091,32 +2101,42 @@ if not path.exists():
 
         let mut goose_mappings = HashMap::new();
 
-        // `developer__text_editor` uses a single tool with a `command`
-        // discriminator (`write`/`view`/`str_replace`/`insert`/`undo_edit`)
-        // and command-specific argument keys: `file_text` for write,
-        // `old_str`/`new_str` for str_replace. The `template_args` block
-        // seeds the discriminator on top of the directly-mapped args.
+        // Goose 1.28+ builtin `developer` extension exposes a dedicated
+        // `write` tool taking `path` + `content` (reached as
+        // `developer__write`). Older 1.2x betas overloaded a single
+        // `developer__text_editor` with a `command` discriminator, but current
+        // releases reject that name, so map to the dedicated tool.
         goose_mappings.insert(
             "writeFile".to_string(),
             ToolMapping {
-                name: "developer__text_editor".to_string(),
+                name: "developer__write".to_string(),
                 direct: true,
                 args_map: [
                     ("file_path".to_string(), "path".to_string()),
                     ("path".to_string(), "path".to_string()),
-                    ("content".to_string(), "file_text".to_string()),
-                    ("text".to_string(), "file_text".to_string()),
+                    ("content".to_string(), "content".to_string()),
+                    ("text".to_string(), "content".to_string()),
                 ]
                 .into_iter()
                 .collect(),
-                template_args: Some(
-                    [(
-                        "command".to_string(),
-                        serde_yaml::Value::String("write".to_string()),
-                    )]
-                    .into_iter()
-                    .collect(),
-                ),
+                template_args: None,
+            },
+        );
+
+        // Directory listing / glob maps to the developer `tree` tool
+        // (`developer__tree`), which takes a `path` (and optional `depth`).
+        goose_mappings.insert(
+            "listDir".to_string(),
+            ToolMapping {
+                name: "developer__tree".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("dir".to_string(), "path".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
             },
         );
 
@@ -2142,29 +2162,28 @@ if not path.exists():
             },
         );
 
+        // Goose 1.28+ builtin `developer` extension exposes a dedicated `edit`
+        // tool taking `path` + `before` + `after` (reached as
+        // `developer__edit`). The scenario's `old_string`/`new_string` (and
+        // their `old_str`/`new_str` aliases) map onto `before`/`after`.
         goose_mappings.insert(
             "editFile".to_string(),
             ToolMapping {
-                name: "developer__text_editor".to_string(),
+                name: "developer__edit".to_string(),
                 direct: true,
                 args_map: [
                     ("path".to_string(), "path".to_string()),
                     ("file_path".to_string(), "path".to_string()),
-                    ("old_string".to_string(), "old_str".to_string()),
-                    ("old_str".to_string(), "old_str".to_string()),
-                    ("new_string".to_string(), "new_str".to_string()),
-                    ("new_str".to_string(), "new_str".to_string()),
+                    ("old_string".to_string(), "before".to_string()),
+                    ("old_str".to_string(), "before".to_string()),
+                    ("before".to_string(), "before".to_string()),
+                    ("new_string".to_string(), "after".to_string()),
+                    ("new_str".to_string(), "after".to_string()),
+                    ("after".to_string(), "after".to_string()),
                 ]
                 .into_iter()
                 .collect(),
-                template_args: Some(
-                    [(
-                        "command".to_string(),
-                        serde_yaml::Value::String("str_replace".to_string()),
-                    )]
-                    .into_iter()
-                    .collect(),
-                ),
+                template_args: None,
             },
         );
 
@@ -3819,6 +3838,10 @@ mod tests {
         // DirectChildCommand shim snapshots.
         assert!(profiles.is_valid_tool(AgentSoftware::Goose, "developer__shell"));
         assert!(profiles.is_valid_tool(AgentSoftware::Goose, "developer__text_editor"));
+        // Goose 1.28+ dedicated developer file tools.
+        assert!(profiles.is_valid_tool(AgentSoftware::Goose, "developer__write"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Goose, "developer__edit"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Goose, "developer__tree"));
         assert!(profiles.is_valid_tool(AgentSoftware::Goose, "developer__analyze"));
         // Legacy bare names from older Goose releases are also still accepted
         // so harnesses targeting older binaries do not log validation warnings.
@@ -3834,18 +3857,13 @@ mod tests {
         let write = profiles
             .map_tool_call(AgentSoftware::Goose, "writeFile", &write_args)
             .expect("writeFile should map for Goose");
-        assert_eq!(write.name, "developer__text_editor");
-        // developer__text_editor uses a `command` discriminator + `file_text`
-        // payload for the `write` operation.
-        assert_eq!(write.args.get("command"), Some(&string_arg("write")));
+        // Goose 1.28+ dedicated `write` tool takes `path` + `content`.
+        assert_eq!(write.name, "developer__write");
         assert_eq!(
             write.args.get("path"),
             Some(&string_arg("/workspace/test.txt"))
         );
-        assert_eq!(
-            write.args.get("file_text"),
-            Some(&string_arg("hello goose"))
-        );
+        assert_eq!(write.args.get("content"), Some(&string_arg("hello goose")));
 
         let mut read_args = HashMap::new();
         read_args.insert("path".to_string(), string_arg("/workspace/test.txt"));
@@ -3858,6 +3876,14 @@ mod tests {
             Some(&string_arg("cat /workspace/test.txt"))
         );
 
+        let mut list_args = HashMap::new();
+        list_args.insert("path".to_string(), string_arg("src"));
+        let list = profiles
+            .map_tool_call(AgentSoftware::Goose, "listDir", &list_args)
+            .expect("listDir should map for Goose");
+        assert_eq!(list.name, "developer__tree");
+        assert_eq!(list.args.get("path"), Some(&string_arg("src")));
+
         let mut edit_args = HashMap::new();
         edit_args.insert("path".to_string(), string_arg("/workspace/test.txt"));
         edit_args.insert("old_string".to_string(), string_arg("hello"));
@@ -3865,13 +3891,11 @@ mod tests {
         let edit = profiles
             .map_tool_call(AgentSoftware::Goose, "editFile", &edit_args)
             .expect("editFile should map for Goose");
-        assert_eq!(edit.name, "developer__text_editor");
-        // developer__text_editor's `str_replace` operation uses `old_str` /
-        // `new_str` argument names — the scenario's `old_string` / `new_string`
-        // aliases are normalized via args_map.
-        assert_eq!(edit.args.get("command"), Some(&string_arg("str_replace")));
-        assert_eq!(edit.args.get("old_str"), Some(&string_arg("hello")));
-        assert_eq!(edit.args.get("new_str"), Some(&string_arg("hello goose")));
+        // Goose 1.28+ dedicated `edit` tool uses `before` / `after` argument
+        // names; the scenario's `old_string` / `new_string` map onto them.
+        assert_eq!(edit.name, "developer__edit");
+        assert_eq!(edit.args.get("before"), Some(&string_arg("hello")));
+        assert_eq!(edit.args.get("after"), Some(&string_arg("hello goose")));
 
         let mut shell_args = HashMap::new();
         shell_args.insert("cmd".to_string(), string_arg("printf hi > test.txt"));

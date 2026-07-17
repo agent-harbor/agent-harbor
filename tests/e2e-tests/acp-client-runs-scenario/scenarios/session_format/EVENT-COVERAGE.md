@@ -58,8 +58,13 @@ Per-agent capability is taken from the scenario header notes and from
 - **opencode** — OpenAI API; **no** thinking capture; **no** sub-agent dispatch;
   native tools `read`/`write`/`edit`/`bash`/`glob`/`grep` (single role).
 - **goose** — OpenAI-compatible provider; no reasoning capture; no sub-agent
-  dispatch; `developer` extension shell/`text_editor` write/edit + `read`/`glob`/
-  `grep`.
+  dispatch. The builtin `developer` extension (Goose 1.28+) exposes
+  `developer__shell` (command), `developer__write` (path+content),
+  `developer__edit` (path+before+after), and `developer__tree` (path). There is
+  **no** native read or grep tool, so file reads and content search go through
+  `developer__shell` (`cat`/`grep`), like Codex (row note 2). Sessions persist to
+  a SQLite `sessions.db` (the reverse-engineered JSONL format is obsolete for
+  current releases).
 - **gemini** — GenerateContent API; no recoverable thinking log; no sub-agent
   dispatch; `read_file`/`write_file`/`replace`/`run_shell_command`/`glob`/
   `grep_search`; genuine `ask_user` question tool.
@@ -105,7 +110,10 @@ Legend: **Y** = applicable (must be exercised in that agent's scenario);
    is still present at the completion/summary boundary.
 2. codex: has no dedicated read/write/edit/glob/grep tools — every file and
    search operation is expressed through `shell_command`, so rows 6–8/12–13 are
-   satisfied via shell, not distinct native tool names.
+   satisfied via shell, not distinct native tool names. goose is a partial case:
+   it has dedicated `developer__write`/`developer__edit`/`developer__tree` tools
+   (rows 7/8/12 map to those), but no read or grep tool, so rows 6/13 are
+   satisfied through `developer__shell` (`cat`/`grep`).
 3. Shell streaming and output truncation are runtime behaviors of the _real_
    shell tool. In the agreement vehicle the real agent executes the command and
    the native session records the final tool result; the agreement compares tool
