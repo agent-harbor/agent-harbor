@@ -62,12 +62,21 @@ pub fn to_pg_placeholders(sql: &str) -> String {
 /// through so the same SQL is portable across both backends the `Any` pool can
 /// be wired to. Detects the backend via [`backend_is_postgres`] (a live
 /// `backend_name()` probe), the same mechanism [`crate::db_time`] uses.
-pub async fn portable(pool: &AnyPool, sql: &str) -> Result<String, sqlx::Error> {
-    if backend_is_postgres(pool).await? {
-        Ok(to_pg_placeholders(sql))
-    } else {
-        Ok(sql.to_string())
-    }
+pub fn portable(
+    pool: &AnyPool,
+    sql: &str,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<String, sqlx::Error>> + Send + 'static>,
+> {
+    let pool = pool.clone();
+    let sql = sql.to_string();
+    Box::pin(async move {
+        if backend_is_postgres(&pool).await? {
+            Ok(to_pg_placeholders(&sql))
+        } else {
+            Ok(sql)
+        }
+    })
 }
 
 /// Like [`portable`] but for SQL issued **inside a caller's open transaction**,

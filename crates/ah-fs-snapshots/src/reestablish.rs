@@ -332,129 +332,151 @@ pub async fn spawn_local_reconciler(
     notif_store_url: Option<String>,
     branch_control: Option<std::sync::Arc<dyn crate::resource_provider::BranchControl>>,
 ) -> tokio::task::JoinHandle<()> {
-    let providers = local_resource_providers_with_branch_control(branch_control);
-    let reconciler = Reconciler::new(config);
-    let now = SystemTime::now();
-
-    // M10: the level-triggered cleanup notification loop. Build a REAL
-    // notification router (on-disk store + WebUiInbox sink) scoped to the
-    // local single-user daemon; each reconcile pass collects the current
-    // cleanup candidates and publishes/updates/retracts the inbox item, and
-    // consumes any pending "Clean up selected" response by executing the
-    // selected subset (children before parents) and republishing the
-    // remainder — WITHOUT terminally completing the level-triggered item.
-    //
-    // Best-effort, mirroring the reconciler's own discipline: if the
-    // notification store cannot be opened, log and continue reaping — the
-    // cleanup surface is a courtesy, never a gate on reconciliation.
-    let cleanup_scope = reconciler.config().deployment_id.clone();
-    let cleanup_cfg = crate::cleanup::CleanupConfig {
-        reconcile: reconciler.config().clone(),
-        abandonment_threshold: crate::cleanup::CleanupConfig::new("").abandonment_threshold,
-    };
-    let cleanup_router = match notif_store_url.as_deref() {
-        Some(url) => match crate::cleanup::open_local_notification_router(url).await {
-            Ok(router) => Some(router),
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "M10: could not open the notification store; cleanup-candidate inbox \
-                     publishing disabled (reconciliation continues)"
-                );
-                None
-            }
-        },
-        None => None,
-    };
-
-    // M4: startup re-establishment — re-mount/re-attach durable branches, reap
-    // intents whose on-disk data is gone. Runs BEFORE serving new work.
-    match reconciler.reestablish_once(&pool, &providers, now).await {
-        Ok(report) => {
-            let (reestablished, reaped): (usize, usize) =
-                report.providers.iter().fold((0, 0), |(re, rp), p| {
-                    (re + p.reestablished.len(), rp + p.reaped_missing_data.len())
-                });
-            tracing::info!(
-                providers = providers.len(),
-                reestablished,
-                reaped_missing_data = reaped,
-                "M4: startup re-establishment pass complete (before serving new work)"
-            );
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "M4: startup re-establishment pass failed; continuing");
-        }
-    }
-
-    // M3: startup reconcile — adopt/renew, reap past salvage, quarantine
-    // unknowns, degraded→recover. Runs BEFORE serving new work.
-    match reconciler.reconcile_once(&pool, &providers, SystemTime::now()).await {
-        Ok(_) => {
-            tracing::info!("M3: startup reconcile pass complete (before serving new work)");
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "M3: startup reconcile pass failed; continuing");
-        }
-    }
-
-    // M10: startup cleanup-candidate publish (before serving new work), so a
-    // fresh daemon surfaces the standing condition immediately rather than
-    // waiting a full interval.
-    if let Some(router) = cleanup_router.as_ref() {
-        match crate::cleanup::run_cleanup_reconcile_pass(
-            router,
-            crate::cleanup::local_cleanup_recipient(),
-            &cleanup_scope,
-            &pool,
-            &providers,
-            &cleanup_cfg,
-            SystemTime::now(),
-        )
+    spawn_local_reconciler_send(pool, config, interval, notif_store_url, branch_control)
         .await
-        {
-            Ok(action) => {
+        .0
+}
+
+// Keep the established public `async fn -> JoinHandle` API while erasing the
+// higher-ranked SQLx/provider lifetimes from the daemon's startup future. The
+// private wrapper deliberately is not itself awaitable, so the boxed future
+// does not expose a nested-awaitable contract.
+struct SpawnedLocalReconciler(tokio::task::JoinHandle<()>);
+
+fn spawn_local_reconciler_send(
+    pool: AnyPool,
+    config: ReconcileConfig,
+    interval: Duration,
+    notif_store_url: Option<String>,
+    branch_control: Option<std::sync::Arc<dyn crate::resource_provider::BranchControl>>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = SpawnedLocalReconciler> + Send + 'static>> {
+    Box::pin(async move {
+        let providers = local_resource_providers_with_branch_control(branch_control);
+        let reconciler = Reconciler::new(config);
+        let now = SystemTime::now();
+
+        // M10: the level-triggered cleanup notification loop. Build a REAL
+        // notification router (on-disk store + WebUiInbox sink) scoped to the
+        // local single-user daemon; each reconcile pass collects the current
+        // cleanup candidates and publishes/updates/retracts the inbox item, and
+        // consumes any pending "Clean up selected" response by executing the
+        // selected subset (children before parents) and republishing the
+        // remainder — WITHOUT terminally completing the level-triggered item.
+        //
+        // Best-effort, mirroring the reconciler's own discipline: if the
+        // notification store cannot be opened, log and continue reaping — the
+        // cleanup surface is a courtesy, never a gate on reconciliation.
+        let cleanup_scope = reconciler.config().deployment_id.clone();
+        let cleanup_cfg = crate::cleanup::CleanupConfig {
+            reconcile: reconciler.config().clone(),
+            abandonment_threshold: crate::cleanup::CleanupConfig::new("").abandonment_threshold,
+        };
+        let cleanup_router = match notif_store_url.as_deref() {
+            Some(url) => match crate::cleanup::open_local_notification_router(url).await {
+                Ok(router) => Some(router),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "M10: could not open the notification store; cleanup-candidate inbox \
+                         publishing disabled (reconciliation continues)"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+
+        // M4: startup re-establishment — re-mount/re-attach durable branches, reap
+        // intents whose on-disk data is gone. Runs BEFORE serving new work.
+        match reconciler.reestablish_once(&pool, &providers, now).await {
+            Ok(report) => {
+                let (reestablished, reaped): (usize, usize) =
+                    report.providers.iter().fold((0, 0), |(re, rp), p| {
+                        (re + p.reestablished.len(), rp + p.reaped_missing_data.len())
+                    });
                 tracing::info!(
-                    ?action,
-                    "M10: startup cleanup-candidate publish complete (before serving new work)"
+                    providers = providers.len(),
+                    reestablished,
+                    reaped_missing_data = reaped,
+                    "M4: startup re-establishment pass complete (before serving new work)"
                 );
             }
             Err(e) => {
-                tracing::warn!(error = %e, "M10: startup cleanup-candidate publish failed; continuing");
+                tracing::warn!(error = %e, "M4: startup re-establishment pass failed; continuing");
             }
         }
-    }
 
-    // M3: periodic reconcile on a timer.
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(interval);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // The first `interval` tick fires immediately; consume it so the first
-        // *periodic* pass runs one interval AFTER the startup pass above.
-        tick.tick().await;
-        loop {
-            tick.tick().await;
-            if let Err(e) = reconciler.reconcile_once(&pool, &providers, SystemTime::now()).await {
-                tracing::warn!(error = %e, "M3: periodic reconcile pass failed; continuing");
+        // M3: startup reconcile — adopt/renew, reap past salvage, quarantine
+        // unknowns, degraded→recover. Runs BEFORE serving new work.
+        match reconciler.reconcile_once(&pool, &providers, SystemTime::now()).await {
+            Ok(_) => {
+                tracing::info!("M3: startup reconcile pass complete (before serving new work)");
             }
-            // M10: each periodic pass, publish/update/retract the cleanup
-            // inbox item and consume any pending "Clean up selected" response.
-            if let Some(router) = cleanup_router.as_ref() {
-                if let Err(e) = crate::cleanup::run_cleanup_reconcile_pass(
-                    router,
-                    crate::cleanup::local_cleanup_recipient(),
-                    &cleanup_scope,
-                    &pool,
-                    &providers,
-                    &cleanup_cfg,
-                    SystemTime::now(),
-                )
-                .await
-                {
-                    tracing::warn!(error = %e, "M10: periodic cleanup pass failed; continuing");
+            Err(e) => {
+                tracing::warn!(error = %e, "M3: startup reconcile pass failed; continuing");
+            }
+        }
+
+        // M10: startup cleanup-candidate publish (before serving new work), so a
+        // fresh daemon surfaces the standing condition immediately rather than
+        // waiting a full interval.
+        if let Some(router) = cleanup_router.as_ref() {
+            match crate::cleanup::run_cleanup_reconcile_pass(
+                router,
+                crate::cleanup::local_cleanup_recipient(),
+                &cleanup_scope,
+                &pool,
+                &providers,
+                &cleanup_cfg,
+                SystemTime::now(),
+            )
+            .await
+            {
+                Ok(action) => {
+                    tracing::info!(
+                        ?action,
+                        "M10: startup cleanup-candidate publish complete (before serving new work)"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "M10: startup cleanup-candidate publish failed; continuing");
                 }
             }
         }
+
+        // M3: periodic reconcile on a timer.
+        SpawnedLocalReconciler(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(interval);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // The first `interval` tick fires immediately; consume it so the first
+            // *periodic* pass runs one interval AFTER the startup pass above.
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                if let Err(e) =
+                    reconciler.reconcile_once(&pool, &providers, SystemTime::now()).await
+                {
+                    tracing::warn!(error = %e, "M3: periodic reconcile pass failed; continuing");
+                }
+                // M10: each periodic pass, publish/update/retract the cleanup
+                // inbox item and consume any pending "Clean up selected" response.
+                if let Some(router) = cleanup_router.as_ref() {
+                    if let Err(e) = crate::cleanup::run_cleanup_reconcile_pass(
+                        router,
+                        crate::cleanup::local_cleanup_recipient(),
+                        &cleanup_scope,
+                        &pool,
+                        &providers,
+                        &cleanup_cfg,
+                        SystemTime::now(),
+                    )
+                    .await
+                    {
+                        tracing::warn!(error = %e, "M10: periodic cleanup pass failed; continuing");
+                    }
+                }
+            }
+        }))
     })
 }
 

@@ -273,6 +273,102 @@ fn image_gc_reconciliation_counters(
     }
 }
 
+#[cfg(unix)]
+fn reconcile_startup_image_artifacts(
+    db: &ah_local_db::Database,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+    Box::pin(async move {
+        let tenant = ah_local_db::TenantContext::default();
+        let starting_point_store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
+        let image_gc_reconciliation_store =
+            ah_local_db::ImageGcReconciliationStore::new(db.pool(), &tenant);
+        let image_gc_started_at = Utc::now();
+        match crate::gc::ProductionImageGcBackend::with_default_backends_async(db, &tenant).await {
+            Ok(backend) => {
+                match crate::gc::reconcile_image_artifacts(&starting_point_store, &backend, false)
+                    .await
+                {
+                    Ok(outcome) => {
+                        let image_gc_finished_at = Utc::now();
+                        if let Err(err) = image_gc_reconciliation_store
+                            .record_success(
+                                ah_local_db::ImageGcReconciliationSource::DaemonStartup,
+                                image_gc_started_at,
+                                image_gc_finished_at,
+                                false,
+                                image_gc_reconciliation_counters(&outcome),
+                            )
+                            .await
+                        {
+                            warn!(
+                                error = %err,
+                                "failed to persist image artifact startup reconciliation success"
+                            );
+                        }
+                        if outcome.stale_locks_removed > 0
+                            || outcome.partial_finalizations_removed > 0
+                            || outcome.stale_create_intents_removed > 0
+                        {
+                            info!(
+                                stale_locks_removed = outcome.stale_locks_removed,
+                                partial_finalizations_removed =
+                                    outcome.partial_finalizations_removed,
+                                stale_create_intents_removed = outcome.stale_create_intents_removed,
+                                "reconciled image artifacts before publishing daemon REST endpoint"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        let image_gc_finished_at = Utc::now();
+                        if let Err(record_err) = image_gc_reconciliation_store
+                            .record_failure(
+                                ah_local_db::ImageGcReconciliationSource::DaemonStartup,
+                                image_gc_started_at,
+                                image_gc_finished_at,
+                                false,
+                                ah_local_db::ImageGcReconciliationCounters::default(),
+                                err.to_string(),
+                            )
+                            .await
+                        {
+                            warn!(
+                                error = %record_err,
+                                "failed to persist image artifact startup reconciliation failure"
+                            );
+                        }
+                        warn!(
+                            error = %err,
+                            "image artifact startup reconciliation failed; continuing with fail-closed GC"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                let image_gc_finished_at = Utc::now();
+                if let Err(record_err) = image_gc_reconciliation_store
+                    .record_unavailable(
+                        ah_local_db::ImageGcReconciliationSource::DaemonStartup,
+                        image_gc_started_at,
+                        image_gc_finished_at,
+                        false,
+                        err.to_string(),
+                    )
+                    .await
+                {
+                    warn!(
+                        error = %record_err,
+                        "failed to persist image artifact startup reconciliation unavailable status"
+                    );
+                }
+                warn!(
+                    error = %err,
+                    "image artifact startup reconciliation failed; continuing with fail-closed GC"
+                );
+            }
+        }
+    })
+}
+
 // `run_unified_server` calls out to helpers (`remove_daemon_pid_file_if_owned`,
 // `daemon_join_result`, `rest_join_result`, `should_reconcile_stale_recordings_on_startup`)
 // that are gated `#[cfg(unix)]` because the activation store / signal /
@@ -627,103 +723,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                     .context("marking stale persisted running sessions stopped")?;
                 (failed_vm_sessions, stopped_sessions)
             };
-            {
-                let tenant = ah_local_db::TenantContext::default();
-                let starting_point_store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
-                let image_gc_reconciliation_store =
-                    ah_local_db::ImageGcReconciliationStore::new(db.pool(), &tenant);
-                let image_gc_started_at = Utc::now();
-                match crate::gc::ProductionImageGcBackend::with_default_backends_async(&db, &tenant)
-                    .await
-                {
-                    Ok(backend) => {
-                        match crate::gc::reconcile_image_artifacts(
-                            &starting_point_store,
-                            &backend,
-                            false,
-                        )
-                        .await
-                        {
-                            Ok(outcome) => {
-                                let image_gc_finished_at = Utc::now();
-                                if let Err(err) = image_gc_reconciliation_store
-                                    .record_success(
-                                        ah_local_db::ImageGcReconciliationSource::DaemonStartup,
-                                        image_gc_started_at,
-                                        image_gc_finished_at,
-                                        false,
-                                        image_gc_reconciliation_counters(&outcome),
-                                    )
-                                    .await
-                                {
-                                    warn!(
-                                        error = %err,
-                                        "failed to persist image artifact startup reconciliation success"
-                                    );
-                                }
-                                if outcome.stale_locks_removed > 0
-                                    || outcome.partial_finalizations_removed > 0
-                                    || outcome.stale_create_intents_removed > 0
-                                {
-                                    info!(
-                                        stale_locks_removed = outcome.stale_locks_removed,
-                                        partial_finalizations_removed =
-                                            outcome.partial_finalizations_removed,
-                                        stale_create_intents_removed =
-                                            outcome.stale_create_intents_removed,
-                                        "reconciled image artifacts before publishing daemon REST endpoint"
-                                    );
-                                }
-                            }
-                            Err(err) => {
-                                let image_gc_finished_at = Utc::now();
-                                if let Err(record_err) = image_gc_reconciliation_store
-                                    .record_failure(
-                                        ah_local_db::ImageGcReconciliationSource::DaemonStartup,
-                                        image_gc_started_at,
-                                        image_gc_finished_at,
-                                        false,
-                                        ah_local_db::ImageGcReconciliationCounters::default(),
-                                        err.to_string(),
-                                    )
-                                    .await
-                                {
-                                    warn!(
-                                        error = %record_err,
-                                        "failed to persist image artifact startup reconciliation failure"
-                                    );
-                                }
-                                warn!(
-                                    error = %err,
-                                    "image artifact startup reconciliation failed; continuing with fail-closed GC"
-                                );
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        let image_gc_finished_at = Utc::now();
-                        if let Err(record_err) = image_gc_reconciliation_store
-                            .record_unavailable(
-                                ah_local_db::ImageGcReconciliationSource::DaemonStartup,
-                                image_gc_started_at,
-                                image_gc_finished_at,
-                                false,
-                                err.to_string(),
-                            )
-                            .await
-                        {
-                            warn!(
-                                error = %record_err,
-                                "failed to persist image artifact startup reconciliation unavailable status"
-                            );
-                        }
-                        warn!(
-                            error = %err,
-                            "image artifact startup reconciliation failed; continuing with fail-closed GC"
-                        );
-                    }
-                }
-            }
+            reconcile_startup_image_artifacts(&db).await;
             db.close().await;
             if failed_vm_sessions > 0 {
                 info!(
