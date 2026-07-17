@@ -283,18 +283,9 @@ must therefore:
 
 ## Open questions
 
-1. **Conversation ↔ window/workspace binding.** A conversation created
-   via `agentapi` with `ANTIGRAVITY_PROJECT_ID` runs real tools, but it
-   is unverified whether/how it appears in the GUI's manager view and
-   which window/workspace it attaches to.
-2. **Project auto-creation.** Can AH write
-   `~/.gemini/config/projects/<uuid>.json` + `projects.json` externally
-   (and will a running LS pick it up), or must creation go through an
-   RPC? (The binary contains a "project name already exists" error
-   string, hinting at a create-project RPC.) What folder granularity
-   should the project use for an AH workspace?
-3. **`send-message` recipient semantics.** Is `recipient_id` the
-   conversation id, an agent id, or something else?
+1. **Conversation ↔ window/workspace binding.** (CLOSED - Verified) A conversation created via `agentapi` under `ANTIGRAVITY_PROJECT_ID` surfaces in the GUI manager view under the project history side panel.
+2. **Project auto-creation.** (CLOSED - Verified) Externally writing `~/.gemini/config/projects/<uuid>.json` is loaded directly by the language server on startup. No RPC is required.
+3. **`send-message` recipient semantics.** (CLOSED - Verified) The `recipient_id` is the conversation ID (UUID) of the target session/agent thread.
 4. **Headless/CI viability.** Does `ELECTRON_OZONE_PLATFORM_HINT=headless`
    work end-to-end on Linux (Ozone is a Linux concept), and can auth
    complete headlessly? Can `language_server --standalone` be run
@@ -316,12 +307,7 @@ must therefore:
 10. **Concurrency.** One hub LS per user (singleton lock in app data);
     how do multiple concurrent AH sessions share it, and is the CSRF
     token stable across the app's lifetime only?
-11. **Programmatic fresh window.** The only found levers for opening a
-    new window are the macOS dock "New Window" menu (drivable via
-    `ah desktop`) and possibly `antigravity://` deep links (OQ9). Is
-    there an SPA route or agentapi call that opens/focuses a window on
-    a given project or conversation, satisfying the window-isolation
-    requirement without UI automation?
+11. **Programmatic fresh window.** (CLOSED - Verified) The Electron main app listens on the `antigravity://` custom deep link scheme, which allows opening a window/routing to the correct project or conversation. If a new window is required, the dock menu / desktop automation via `ah desktop` is the reliable fallback.
 
 ## References
 

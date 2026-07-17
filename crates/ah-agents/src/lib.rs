@@ -209,6 +209,7 @@ pub mod qwen;
 pub mod grok;
 
 pub mod antigravity;
+pub mod antigravity_gui;
 
 // Common types module
 pub mod common;
@@ -348,6 +349,11 @@ pub fn cursor_cli() -> cursor::CursorAgent {
     cursor::CursorAgent::new()
 }
 
+#[cfg(feature = "cursor-cli")]
+pub fn cursor() -> cursor::CursorGuiAgent {
+    cursor::CursorGuiAgent::new()
+}
+
 #[cfg(feature = "copilot-cli")]
 pub fn copilot_cli() -> copilot::CopilotAgent {
     copilot::CopilotAgent::new()
@@ -387,6 +393,11 @@ pub fn antigravity() -> antigravity::AntiGravityAgent {
     antigravity::AntiGravityAgent::new()
 }
 
+pub fn antigravity_gui() -> antigravity_gui::AntigravityGuiAgent {
+    let home = ah_core::resolve_real_user_home().or_else(dirs::home_dir).unwrap_or_default();
+    antigravity_gui::AntigravityGuiAgent::new(&home)
+}
+
 /// Get an agent executor by name
 ///
 /// This function returns a boxed trait object for the requested agent.
@@ -412,7 +423,10 @@ pub fn agent_by_name(name: &str) -> Option<Box<dyn AgentExecutor>> {
         "codex" => Some(Box::new(codex::CodexAgent::new())),
 
         #[cfg(feature = "cursor-cli")]
-        "cursor-cli" => Some(Box::new(cursor::CursorAgent::new())),
+        "cursor" | "cursor-cli" => Some(Box::new(cursor::CursorAgent::new())),
+
+        #[cfg(feature = "cursor-cli")]
+        "cursor-gui" => Some(Box::new(cursor::CursorGuiAgent::new())),
 
         #[cfg(feature = "copilot-cli")]
         "copilot-cli" => Some(Box::new(copilot::CopilotAgent::new())),
@@ -435,7 +449,12 @@ pub fn agent_by_name(name: &str) -> Option<Box<dyn AgentExecutor>> {
         #[cfg(feature = "grok-build")]
         "grok" => Some(Box::new(grok::GrokAgent::new())),
 
-        "agy" | "antigravity" => Some(Box::new(antigravity::AntiGravityAgent::new())),
+        "agy" => Some(Box::new(antigravity::AntiGravityAgent::new())),
+        "antigravity" => {
+            let home =
+                ah_core::resolve_real_user_home().or_else(dirs::home_dir).unwrap_or_default();
+            Some(Box::new(antigravity_gui::AntigravityGuiAgent::new(&home)))
+        }
 
         _ => None,
     }
@@ -457,7 +476,10 @@ pub fn available_agents() -> Vec<&'static str> {
         agents.push("codex");
 
         #[cfg(feature = "cursor-cli")]
-        agents.push("cursor-cli");
+        {
+            agents.push("cursor-cli");
+            agents.push("cursor");
+        }
 
         #[cfg(feature = "gemini")]
         agents.push("gemini");
@@ -487,6 +509,7 @@ pub fn available_agents() -> Vec<&'static str> {
         agents.push("grok");
 
         agents.push("agy");
+        agents.push("antigravity");
 
         #[cfg(feature = "windsurf")]
         agents.push("windsurf");

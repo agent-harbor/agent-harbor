@@ -967,8 +967,83 @@ impl AgentExecutor for CursorAgent {
         let output = String::from_utf8_lossy(raw_output);
         let mut events = Vec::new();
 
-        // Basic line-by-line parsing for Cursor CLI output
         for line in output.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            // Try to parse line as JSON (stream-json format)
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                if let Some(event_type) = json.get("type").and_then(|t| t.as_str()) {
+                    match event_type {
+                        "thinking" => {
+                            if let Some(text) = json.get("text").and_then(|t| t.as_str()) {
+                                events.push(AgentEvent::Thinking {
+                                    content: text.to_string(),
+                                });
+                            }
+                        }
+                        "assistant" => {
+                            if let Some(message) = json.get("message") {
+                                if let Some(content) =
+                                    message.get("content").and_then(|c| c.as_array())
+                                {
+                                    for block in content {
+                                        if let Some(text) =
+                                            block.get("text").and_then(|t| t.as_str())
+                                        {
+                                            events.push(AgentEvent::Output {
+                                                content: text.to_string(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "tool_call" => {
+                            if let Some(subtype) = json.get("subtype").and_then(|s| s.as_str()) {
+                                if subtype == "started" {
+                                    if let Some(tool_call) = json.get("tool_call") {
+                                        let tool_name = tool_call
+                                            .get("name")
+                                            .and_then(|n| n.as_str())
+                                            .unwrap_or("unknown")
+                                            .to_string();
+
+                                        let arguments = if let Some(args_str) =
+                                            tool_call.get("arguments").and_then(|a| a.as_str())
+                                        {
+                                            serde_json::from_str(args_str)
+                                                .unwrap_or_else(|_| serde_json::json!({}))
+                                        } else if let Some(tool) = tool_call.get("tool") {
+                                            serde_json::json!(tool)
+                                        } else {
+                                            serde_json::json!({})
+                                        };
+
+                                        events.push(AgentEvent::ToolUse {
+                                            tool_name,
+                                            arguments,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        "error" => {
+                            if let Some(message) = json.get("message").and_then(|m| m.as_str()) {
+                                events.push(AgentEvent::Error {
+                                    message: message.to_string(),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+            }
+
+            // Fallback to text line-by-line parsing if not JSON
             if line.contains("Thinking") || line.contains("reasoning") {
                 events.push(AgentEvent::Thinking {
                     content: line.to_string(),
@@ -983,7 +1058,7 @@ impl AgentExecutor for CursorAgent {
                 events.push(AgentEvent::Error {
                     message: line.to_string(),
                 });
-            } else if !line.trim().is_empty() {
+            } else {
                 events.push(AgentEvent::Output {
                     content: line.to_string(),
                 });
@@ -1277,6 +1352,159 @@ impl CursorAgent {
 
         debug!("No suitable token found in cursorAuth data");
         Ok(None)
+    }
+}
+
+/// Cursor GUI agent executor
+pub struct CursorGuiAgent;
+
+impl Default for CursorGuiAgent {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CursorGuiAgent {
+    pub fn new() -> Self {
+        Self
+    }
+
+    fn locate_app(&self) -> Result<PathBuf, AgentError> {
+        if cfg!(target_os = "macos") {
+            let path = PathBuf::from("/Applications/Cursor.app");
+            if path.exists() {
+                Ok(path)
+            } else {
+                Err(AgentError::AgentNotFound(
+                    "Cursor.app not found on macOS".to_string(),
+                ))
+            }
+        } else if cfg!(target_os = "windows") {
+            let local_app_data = std::env::var("LOCALAPPDATA").unwrap_or_default();
+            let path = PathBuf::from(local_app_data).join("Programs\\cursor\\Cursor.exe");
+            if path.exists() {
+                Ok(path)
+            } else {
+                Err(AgentError::AgentNotFound(
+                    "Cursor.exe not found on Windows".to_string(),
+                ))
+            }
+        } else {
+            // Linux
+            let path = which::which("cursor")
+                .map_err(|_| AgentError::AgentNotFound("cursor not found in PATH".to_string()))?;
+            Ok(path)
+        }
+    }
+}
+
+#[async_trait]
+impl AgentExecutor for CursorGuiAgent {
+    fn name(&self) -> &'static str {
+        "cursor-gui"
+    }
+
+    fn supports_skills(&self) -> bool {
+        true
+    }
+
+    async fn detect_version(&self) -> AgentResult<AgentVersion> {
+        if cfg!(target_os = "macos") {
+            let plist_path = Path::new("/Applications/Cursor.app/Contents/Info.plist");
+            if plist_path.exists() {
+                if let Ok(output) = std::process::Command::new("defaults")
+                    .arg("read")
+                    .arg(plist_path)
+                    .arg("CFBundleShortVersionString")
+                    .output()
+                {
+                    if output.status.success() {
+                        let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                        if !version.is_empty() {
+                            return Ok(AgentVersion {
+                                version,
+                                commit: None,
+                                release_date: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback
+        Ok(AgentVersion {
+            version: "3.11.19".to_string(),
+            commit: None,
+            release_date: None,
+        })
+    }
+
+    async fn prepare_launch(
+        &self,
+        config: AgentLaunchConfig,
+    ) -> AgentResult<tokio::process::Command> {
+        info!("Preparing Cursor GUI session for: {:?}", config.working_dir);
+
+        if let Err(e) = self.locate_app() {
+            warn!("Cursor application not found: {:?}", e);
+            if !config.interactive {
+                return Err(e);
+            }
+        }
+
+        let script_path = ah_core::resolve_real_user_home()
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join("ah/dev/agent-harbor/scripts/cursor-gui-launcher.py");
+
+        let mut cmd = tokio::process::Command::new("python3");
+        cmd.arg(script_path);
+
+        cmd.env("CURSOR_WORKSPACE", config.working_dir);
+        if let Some(prompt) = config.prompt {
+            cmd.env("CURSOR_PROMPT", prompt);
+        } else {
+            cmd.env("CURSOR_PROMPT", "");
+        }
+
+        Ok(cmd)
+    }
+
+    fn credential_paths(&self) -> Vec<PathBuf> {
+        vec![]
+    }
+
+    async fn get_user_api_key(&self) -> AgentResult<Option<String>> {
+        Ok(None)
+    }
+
+    async fn export_session(&self, _home_dir: &Path) -> AgentResult<PathBuf> {
+        Err(AgentError::ConfigurationError(
+            "GUI session export not supported".to_string(),
+        ))
+    }
+
+    async fn import_session(&self, _session_archive: &Path, _home_dir: &Path) -> AgentResult<()> {
+        Err(AgentError::ConfigurationError(
+            "GUI session import not supported".to_string(),
+        ))
+    }
+
+    fn parse_output(&self, raw_output: &[u8]) -> AgentResult<Vec<AgentEvent>> {
+        let output = String::from_utf8_lossy(raw_output);
+        let mut events = Vec::new();
+        for line in output.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                events.push(AgentEvent::Output {
+                    content: trimmed.to_string(),
+                });
+            }
+        }
+        Ok(events)
+    }
+
+    fn config_dir(&self, home: &Path) -> PathBuf {
+        home.join(".cursor")
     }
 }
 
@@ -2006,5 +2234,130 @@ mod tests {
         assert!(status.auth_method.is_none());
         assert!(status.auth_source.is_none());
         assert!(status.error.is_none());
+    }
+
+    #[test]
+    fn test_parse_output_stream_json() {
+        let agent = CursorAgent::new();
+        let stream_data = r#"
+{"type":"system","subtype":"init","apiKeySource":"login","cwd":"/workspace","session_id":"test-session-id","model":"claude-3-5-sonnet-20241022","permissionMode":"default"}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hello world"}]},"session_id":"test-session-id"}
+{"type":"thinking","subtype":"delta","text":"Hmm, let me think.","session_id":"test-session-id","timestamp_ms":1710000000000}
+{"type":"thinking","subtype":"completed","session_id":"test-session-id","timestamp_ms":1710000001000}
+{"type":"tool_call","subtype":"started","call_id":"call-1","tool_call":{"name":"readToolCall","arguments":"{\"path\": \"src/lib.rs\"}"},"model_call_id":"model-call-1","session_id":"test-session-id","timestamp_ms":1710000002000}
+{"type":"tool_call","subtype":"completed","call_id":"call-1","tool_call":{"name":"readToolCall","arguments":"{\"path\": \"src/lib.rs\"}"},"model_call_id":"model-call-1","session_id":"test-session-id","timestamp_ms":1710000003000}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Here is the content of the file."}]},"session_id":"test-session-id","timestamp_ms":1710000004000}
+"#;
+        let events = agent.parse_output(stream_data.as_bytes()).unwrap();
+        assert_eq!(events.len(), 3); // 1 thinking delta, 1 tool use, 1 assistant output
+
+        match &events[0] {
+            AgentEvent::Thinking { content } => {
+                assert_eq!(content, "Hmm, let me think.");
+            }
+            _ => panic!("Expected thinking event"),
+        }
+
+        match &events[1] {
+            AgentEvent::ToolUse {
+                tool_name,
+                arguments,
+            } => {
+                assert_eq!(tool_name, "readToolCall");
+                assert_eq!(arguments["path"], "src/lib.rs");
+            }
+            _ => panic!("Expected tool_use event"),
+        }
+
+        match &events[2] {
+            AgentEvent::Output { content } => {
+                assert_eq!(content, "Here is the content of the file.");
+            }
+            _ => panic!("Expected output event"),
+        }
+    }
+
+    #[test]
+    fn test_parse_output_text_fallback() {
+        let agent = CursorAgent::new();
+        let raw_data = "Thinking about the task...\nRunning shell command: ls -la\nOutput text line.\nError occurred: permission denied\n";
+        let events = agent.parse_output(raw_data.as_bytes()).unwrap();
+        assert_eq!(events.len(), 4);
+
+        match &events[0] {
+            AgentEvent::Thinking { content } => {
+                assert!(content.contains("Thinking"));
+            }
+            _ => panic!("Expected thinking event"),
+        }
+
+        match &events[1] {
+            AgentEvent::ToolUse {
+                tool_name,
+                arguments,
+            } => {
+                assert_eq!(tool_name, "shell");
+                assert!(arguments["command"].as_str().unwrap().contains("Running"));
+            }
+            _ => panic!("Expected tool use event"),
+        }
+
+        match &events[2] {
+            AgentEvent::Output { content } => {
+                assert_eq!(content, "Output text line.");
+            }
+            _ => panic!("Expected output event"),
+        }
+
+        match &events[3] {
+            AgentEvent::Error { message } => {
+                assert!(message.contains("Error"));
+            }
+            _ => panic!("Expected error event"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cursor_gui_agent_metadata() {
+        let agent = CursorGuiAgent::new();
+        assert_eq!(agent.name(), "cursor-gui");
+        assert!(agent.supports_skills());
+
+        let version = agent.detect_version().await.unwrap();
+        assert_eq!(version.version, "3.11.19");
+    }
+
+    #[tokio::test]
+    async fn test_cursor_gui_agent_prepare_launch() {
+        let agent = CursorGuiAgent::new();
+        let home = PathBuf::from("/home/user");
+        let config = AgentLaunchConfig::new(&home)
+            .working_dir(&home)
+            .interactive(true)
+            .prompt("canary prompt");
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let std_cmd = cmd.as_std();
+
+        assert_eq!(std_cmd.get_program().to_string_lossy(), "python3");
+
+        let envs: std::collections::HashMap<_, _> = std_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            envs.get("CURSOR_WORKSPACE").unwrap().as_ref().unwrap(),
+            "/home/user"
+        );
+        assert_eq!(
+            envs.get("CURSOR_PROMPT").unwrap().as_ref().unwrap(),
+            "canary prompt"
+        );
     }
 }

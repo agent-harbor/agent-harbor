@@ -45,7 +45,9 @@ pub fn question_agent_of(software: AgentSoftware) -> Option<QuestionAgent> {
         | AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot
         | AgentSoftware::CloudCursor
-        | AgentSoftware::CloudJules => return None,
+        | AgentSoftware::CloudJules
+        | AgentSoftware::Antigravity
+        | AgentSoftware::Cursor => return None,
     })
 }
 

@@ -2359,7 +2359,8 @@ if not path.exists():
         cursor_tools.insert("shell".to_string());
         cursor_tools.insert("read_file".to_string());
 
-        self.valid_tools.insert(AgentSoftware::CursorCli, cursor_tools);
+        self.valid_tools.insert(AgentSoftware::CursorCli, cursor_tools.clone());
+        self.valid_tools.insert(AgentSoftware::Cursor, cursor_tools);
 
         let mut cursor_mappings = HashMap::new();
 
@@ -2427,7 +2428,8 @@ if not path.exists():
             },
         );
 
-        self.tool_mappings.insert(AgentSoftware::CursorCli, cursor_mappings);
+        self.tool_mappings.insert(AgentSoftware::CursorCli, cursor_mappings.clone());
+        self.tool_mappings.insert(AgentSoftware::Cursor, cursor_mappings);
     }
 
     /// Initialize Amp tool mappings.

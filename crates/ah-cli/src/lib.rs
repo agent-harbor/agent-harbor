@@ -403,6 +403,9 @@ pub enum Commands {
     /// with "unrecognized subcommand 'cursor-cli'" before cursor ever runs.
     #[command(name = "cursor", visible_alias = "cursor-cli")]
     Cursor(agent_launchers::CursorArgs),
+    /// Launch Cursor headless CLI agent
+    #[command(name = "cursor-agent")]
+    CursorAgent(agent_launchers::CursorAgentArgs),
     /// Launch OpenCode agent
     #[command(name = "opencode")]
     OpencodeAgent(agent_launchers::OpencodeArgs),
@@ -644,6 +647,7 @@ impl Cli {
             Some(Commands::GrokAgent(_)) => {}
             Some(Commands::AmpAgent(_)) => {}
             Some(Commands::Cursor(_)) => {}
+            Some(Commands::CursorAgent(_)) => {}
             Some(Commands::OpencodeAgent(_)) => {}
             Some(Commands::QwenAgent(_)) => {}
             Some(Commands::AgyAgent(_)) => {}

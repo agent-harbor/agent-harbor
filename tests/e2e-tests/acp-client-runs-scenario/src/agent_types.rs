@@ -234,9 +234,9 @@ impl From<AgentSoftware> for AgentType {
             AgentSoftware::CloudCopilot => AgentType::Copilot,
             AgentSoftware::CloudCursor => AgentType::OpenCode,
             AgentSoftware::CloudJules => AgentType::OpenCode,
-            AgentSoftware::CursorCli => AgentType::Cursor,
+            AgentSoftware::CursorCli | AgentSoftware::Cursor => AgentType::Cursor,
             // Agents without specific test implementations fallback to OpenCode
-            AgentSoftware::Acp => AgentType::OpenCode,
+            AgentSoftware::Acp | AgentSoftware::Antigravity => AgentType::OpenCode,
         }
     }
 }

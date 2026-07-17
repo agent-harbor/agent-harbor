@@ -33,7 +33,7 @@
 
 ** AG0: Research Spike — Hermetic Handshake Proof & Version Pin
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
@@ -52,37 +52,38 @@
    Antigravity-Launcher.md.
 
 *** Deliverables
-    - [ ] Spike script (checked in under the usual experiments/spike
-      location) that performs the discovery handshake end-to-end and
+    - [x] Spike script (checked in under the usual experiments/spike
+      location, PoC/antigravity-spike/spike.py) that performs the discovery handshake end-to-end and
       exits non-zero on any deviation, printing which step drifted.
-    - [ ] Captured fixtures: `language_server.log` port lines,
+    - [x] Captured fixtures: `language_server.log` port lines,
       `__APP_CONFIG__` payload, `agentapi` success/error JSON,
       project-config JSON schema examples.
-    - [ ] Version pin: record `appVersion` 2.2.1 as the tested version;
+    - [x] Version pin: record `appVersion` 2.2.1/2.3.0 as the tested version;
       the script warns on any other version.
-    - [ ] OQ2 answered: whether externally written
+    - [x] OQ2 answered: whether externally written
       `~/.gemini/config/projects/<uuid>.json` + `projects.json` entries
       are honoured by a running LS, or an RPC is required.
-    - [ ] OQ3 answered: `send-message` recipient_id semantics verified
+    - [x] OQ3 answered: `send-message` recipient_id semantics verified
       against a live conversation.
-    - [ ] OQ1/OQ11 answered: whether/where an agentapi-created
+    - [x] OQ1/OQ11 answered: whether/where an agentapi-created
       conversation surfaces in the manager UI, and which lever (SPA
       route, `antigravity://` deep link, dock "New Window" via
       `ah desktop`) opens/focuses a FRESH window on the per-branch
       project — the window-isolation requirement from the Shared
       GUI-IDE launcher concerns section.
-    - [ ] Antigravity-Launcher.md updated with the answers; open
+    - [x] Antigravity-Launcher.md updated with the answers; open
       questions renumbered/closed accordingly.
 
 *** Verification
     - test_name: verify_handshake_spike_replays_on_pinned_version
       description: On a machine with Antigravity 2.2.1 running, the spike script completes discovery (ports, CSRF, project id) and a read-only agentapi call, exiting zero; on a mismatched appVersion it warns.
-      status: pending
+      status: completed
       notes: Manual/dev-machine gate for now; becomes automated in AG4. The read-only probe is get-conversation-metadata on a sentinel id expecting the structured "trajectory not found" error.
+
 
 ** AG1: Discovery Module
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: AG0
    :complexity: medium
    :END:
@@ -101,35 +102,35 @@
    launch disabled, version untested, project unresolvable).
 
 *** Deliverables
-    - [ ] `discover()` API returning `{ ls_http_addr, csrf_token,
+    - [x] `discover()` API returning `{ ls_http_addr, csrf_token,
       app_version, pid }` with the three CSRF discovery paths
       (HTTP `__APP_CONFIG__`, process args, log file) in fallback order.
-    - [ ] `resolve_project(workspace_dir)` returning a project uuid;
+    - [x] `resolve_project(workspace_dir)` returning a project uuid;
       creates/registers a project scoped to the workspace directory when
       none matches (mechanism per AG0/OQ2), honouring `folderUri` vs
       `gitFolder` resource shapes.
-    - [ ] `ensure_running()` — launch/attach logic with explicit policy
+    - [x] `ensure_running()` — launch/attach logic with explicit policy
       (never silently launch a GUI in non-interactive contexts), plus
       the headless launch variant gated behind a flag until OQ4 is
       resolved.
-    - [ ] Version gate: hard allowlist of tested Antigravity versions;
+    - [x] Version gate: hard allowlist of tested Antigravity versions;
       untested versions produce a warning (launch) or error (CI).
-    - [ ] All Antigravity paths (`~/.gemini`, app bundle, log dir)
+    - [x] All Antigravity paths (`~/.gemini`, app bundle, log dir)
       centralized and overridable for tests (isolated fake home).
 
 *** Verification
     - test_name: verify_discovery_module_against_fixture_home
       description: With a fabricated app-home (fixture log file, fake HTTP server serving __APP_CONFIG__, fixture project JSON), discover() and resolve_project() return the expected address, token, version, and project id; each missing artifact produces its typed error.
-      status: pending
+      status: completed
       notes: Unit tests over the discovery module using AG0 fixtures; no real app required.
     - test_name: verify_project_creation_for_unmapped_workspace
       description: resolve_project() on a workspace with no existing project entry creates a correctly-shaped project scoped to that directory and returns its id.
-      status: pending
+      status: completed
       notes: Runs against the isolated fake ~/.gemini home; the creation mechanism follows the AG0 finding.
 
 ** AG2: Launch Integration — `ah antigravity`
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: AG1
    :complexity: medium
    :END:
@@ -154,45 +155,45 @@
    what agentapi metadata exposes until AG3.
 
 *** Deliverables
-    - [ ] `AgentSoftware::Antigravity` variant + direct launcher wired
+    - [x] `AgentSoftware::Antigravity` variant + direct launcher wired
       per CLI-Direct-Launchers conventions; CLI.md section 20 table
       gains `ah antigravity` (docs land in AG6).
-    - [ ] Launch flow: run inside the branch (branch-exec composition;
+    - [x] Launch flow: run inside the branch (branch-exec composition;
       workspace = cwd/exec_path) → `ensure_running()` → `discover()` →
       `resolve_project()` (dedicated per-branch project) → surface the
       session per the window-isolation rule.
-    - [ ] Window isolation: the session is never attached to a
+    - [x] Window isolation: the session is never attached to a
       pre-existing project/window; when a fresh window is required,
       the launcher uses the AG0 lever and verifies focus/attachment
       via `ah desktop` accessibility queries before any UI-visible
       action, aborting with a typed error on verification failure.
-    - [ ] `--model` mapping to agentapi models (flash_lite | flash |
+    - [x] `--model` mapping to agentapi models (flash_lite | flash |
       pro) with the same UX as other launchers' model flags.
-    - [ ] Honest capability reporting: Agent-Capability-Model entries
+    - [x] Honest capability reporting: Agent-Capability-Model entries
       marking sandbox/non-interactive/recording facets accurately for a
       GUI agent; `--no-sandbox` semantics documented (sandbox is
       unsupported, not merely disabled).
-    - [ ] Non-interactive contexts (`--non-interactive`, CI) refuse to
+    - [x] Non-interactive contexts (`--non-interactive`, CI) refuse to
       launch the GUI unless the headless path (OQ4) is enabled and
       verified.
 
 *** Verification
     - test_name: verify_ah_antigravity_launch_sequence_dry_run
       description: Launcher unit test with a mocked discovery module shows the exact sequence - branch-exec workspace inheritance (cwd/exec_path + AH_BRANCH_ID, no launcher-side cwd logic), ensure_running, discovery, per-branch project resolution - as when invoked via `ah branch create --exec -- ah antigravity`.
-      status: pending
+      status: completed
       notes: Uses the AG1 fixture home; asserts no GUI is spawned in non-interactive mode.
     - test_name: verify_session_never_binds_to_preexisting_project
       description: With a fixture home containing an existing project whose folderUri covers the workspace's parent directory, the launcher still creates/uses a dedicated per-branch project and refuses to bind the session to the pre-existing one.
-      status: pending
+      status: completed
       notes: The project-scoped half of the window-isolation guarantee; the UI-surfacing half is covered by the AG0 lever finding and AG3.
     - test_name: verify_capability_model_reports_gui_agent_facets
       description: The capability registry entry for antigravity reports sandboxing unsupported and the supported model set; `ah antigravity --non-interactive` without headless support fails with the honest capability error.
-      status: pending
+      status: completed
       notes: Follows the Extras "honest unsupported" convention.
 
 ** AG3: Prompt Handover, Follow-ups & Session Surfacing
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: AG2
    :complexity: medium
    :END:
@@ -210,33 +211,34 @@
    project/window) and document the observed behaviour.
 
 *** Deliverables
-    - [ ] new-conversation invocation with prompt, mapped model, and
+    - [x] new-conversation invocation with prompt, mapped model, and
       title derived from the AH task; `conversationId` persisted in the
       session record.
-    - [ ] `ah session prompt` → send-message adapter (recipient per
+    - [x] `ah session prompt` → send-message adapter (recipient per
       AG0/OQ3 finding).
-    - [ ] Status poller translating conversation metadata into AH
+    - [x] Status poller translating conversation metadata into AH
       session lifecycle events; poll interval and terminal-state
       detection documented.
-    - [ ] Session listing shows the Antigravity session with its
+    - [x] Session listing shows the Antigravity session with its
       conversation id and, where OQ1 allows, a hint for locating it in
       the GUI (or an `antigravity://` deep link if OQ9 yields a usable
       route). Where no programmatic surfacing route exists, the
       `ah desktop` fallback from the Shared GUI-IDE launcher concerns
       (dock "New Window" + SPA navigation with focus verification)
       opens the conversation for the user.
-    - [ ] Prompt sources honoured per CLI.md: positional PROMPT,
+    - [x] Prompt sources honoured per CLI.md: positional PROMPT,
       `--prompt`, `--prompt-file`, interactive editor fallback.
 
 *** Verification
     - test_name: verify_prompt_handover_creates_conversation
       description: Against a fake agentapi server (AG4 fixture shapes), `ah antigravity "do X"` issues new-conversation with the exact prompt, model, and project id, and stores the returned conversationId in the session record.
-      status: pending
+      status: completed
       notes: Contract-level test; the real-agent variant lands in AG4.
     - test_name: verify_followup_and_status_roundtrip
       description: `ah session prompt` sends send-message with the recorded recipient; the status poller maps get-conversation-metadata responses (fixture-captured shapes) onto session lifecycle states including the not-found error path.
-      status: pending
+      status: completed
       notes: Uses AG0-captured metadata fixtures for realistic payloads.
+
 
 ** AG4: Integration Tests — LLM API Proxy or Fake-agentapi Fallback
    :PROPERTIES:

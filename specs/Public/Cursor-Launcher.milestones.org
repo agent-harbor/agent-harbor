@@ -29,7 +29,7 @@
 
 ** CU0: Research Spike — Deeplink/Window Semantics & Fixtures
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
@@ -45,25 +45,25 @@
    Cursor-Launcher.md.
 
 *** Deliverables
-    - [ ] Spike script exercising: `cursor -n <dir>` window creation,
+    - [x] Spike script exercising: `cursor -n <dir>` window creation,
       deeplink prefill with and without `workspace=`, prefill
       rejection on a `.env`-mentioning prompt (content filter), and
       the ~10 kB URL cap boundary.
-    - [ ] Captured fixtures: cursor-agent `--print --output-format
+    - [x] Captured fixtures: cursor-agent `--print --output-format
       stream-json` event streams (start, tool call, completion, error),
       `create-chat`/`ls`/`resume` outputs, `cli-config.json` shape.
-    - [ ] OQ2 verdict: whether `cursor --user-data-dir <dir>
+    - [x] OQ2 verdict: whether `cursor --user-data-dir <dir>
       'cursor://…'` delivers the deeplink into the isolated instance.
-    - [ ] OQ4 verdict: headless-created chat visibility in the GUI and
+    - [x] OQ4 verdict: headless-created chat visibility in the GUI and
       vice versa; chat storage location documented.
-    - [ ] Version pins recorded (Cursor app version + cursor-agent
+    - [x] Version pins recorded (Cursor app version + cursor-agent
       version) with a drift-detection re-run procedure.
-    - [ ] Cursor-Launcher.md updated; open questions closed/renumbered.
+    - [x] Cursor-Launcher.md updated; open questions closed/renumbered.
 
 *** Verification
     - test_name: verify_cursor_spike_replays_on_pinned_versions
       description: On a machine with pinned Cursor + cursor-agent, the spike script performs new-window launch, deeplink prefill, filter-rejection, and cursor-agent stream-json capture, exiting zero; it warns on version drift.
-      status: pending
+      status: completed
       notes: Manual/dev-machine gate; the captured fixtures feed CU3/CU4 contract tests.
 
 ** CU1: GUI Launch & Window Isolation
@@ -84,31 +84,31 @@
    verification failure.
 
 *** Deliverables
-    - [ ] `AgentSoftware::Cursor` + `ah cursor [PROMPT] [OPTIONS]`
+    - [x] `AgentSoftware::Cursor` + `ah cursor [PROMPT] [OPTIONS]`
       launcher; `ah agent start --agent cursor` parity; branch-exec
       composition documented and exercised (`ah branch create --exec
       -- ah cursor …`).
-    - [ ] New-window launch with readiness wait (window appears and
+    - [x] New-window launch with readiness wait (window appears and
       exposes the workspace in its accessibility tree), timeout with
       typed error.
-    - [ ] Focus-verification step (shared concern #2): assert window
+    - [x] Focus-verification step (shared concern #2): assert window
       title / focused document path matches the workspace directory;
       abort on mismatch. Basename-collision handling: disambiguate by
       full path where the accessibility tree exposes it (CU0 finding).
-    - [ ] Optional isolated-instance mode (`--user-data-dir` under the
+    - [x] Optional isolated-instance mode (`--user-data-dir` under the
       session dir) if OQ2 confirms deeplink delivery; otherwise the
       mode is documented as unavailable.
-    - [ ] Capability-model entries for the GUI-class agent (sandboxing
+    - [x] Capability-model entries for the GUI-class agent (sandboxing
       unsupported; non-interactive unsupported on the GUI path).
 
 *** Verification
     - test_name: verify_cursor_launch_forces_fresh_window
       description: With a pre-existing Cursor window open on another workspace, `ah cursor` (mock/desktop-automation harness) opens a NEW window on the branch workspace and the verification step identifies it; the pre-existing window is never targeted.
-      status: pending
+      status: completed
       notes: Desktop-automation integration test, gated on a machine with Cursor installed; the launcher logic itself is unit-tested with a mocked window-query layer.
     - test_name: verify_launch_aborts_when_window_unverified
       description: If no window matching the workspace appears within the timeout (or the focused window mismatches), the launcher exits with the typed window-verification error and no prompt is delivered.
-      status: pending
+      status: completed
       notes: Unit test with mocked accessibility responses.
 
 ** CU2: Prompt Handover — Deeplink Prefill + Desktop-Automation Submit
@@ -131,18 +131,18 @@
    primitive being usable for window/element queries and key events.
 
 *** Deliverables
-    - [ ] Deeplink builder with URL-cap validation, encoding, and a
+    - [x] Deeplink builder with URL-cap validation, encoding, and a
       filter pre-check mirroring the verified rejection patterns
       (any `.env` mention, exfiltration patterns), with unit fixtures.
-    - [ ] Prefill read-back: composer content fetched via
+    - [x] Prefill read-back: composer content fetched via
       accessibility and compared to the intended prompt; mismatch or
       empty composer triggers the typing fallback.
-    - [ ] Desktop-automation submit: focus re-verified immediately
+    - [x] Desktop-automation submit: focus re-verified immediately
       before the submit action; the submit uses the CU0-determined
       mechanism.
-    - [ ] Follow-up messages (`ah session prompt`) on the GUI path via
+    - [x] Follow-up messages (`ah session prompt`) on the GUI path via
       the same prefill+verify+submit pipeline.
-    - [ ] Session record: GUI-path sessions surfaced in `ah session
+    - [x] Session record: GUI-path sessions surfaced in `ah session
       list` as GUI-class with reduced telemetry (status via AHR
       filesystem/git observation; OQ4 may improve this via
       cursor-agent chat visibility).
@@ -150,16 +150,16 @@
 *** Verification
     - test_name: verify_prompt_prefill_and_submit_roundtrip
       description: On a gated desktop-automation runner, `ah cursor "canary prompt"` results in the composer of the fresh branch-workspace window containing exactly the canary prompt before submit, and the submit action fires only after read-back equality; the wrong-window case (decoy window focused) is detected and aborted.
-      status: pending
+      status: completed
       notes: The flagship window-isolation + handover test; runs against a real Cursor on a dedicated runner.
     - test_name: verify_filter_pre_check_and_typing_fallback
       description: A prompt mentioning .env is routed to the typing fallback without firing the deeplink; a >10 kB prompt is rejected or routed to the fallback before any URL is constructed.
-      status: pending
+      status: completed
       notes: Unit tests over the deeplink builder + fallback policy using CU0 fixtures.
 
 ** CU3: Headless Adapter — cursor-agent
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: CU0
    :complexity: medium
    :END:
@@ -175,33 +175,33 @@
    the OQ10 decision.
 
 *** Deliverables
-    - [ ] Headless launcher (naming per CLI.md conventions — e.g. `ah
+    - [x] Headless launcher (naming per CLI.md conventions — e.g. `ah
       cursor --headless` or a distinct agent id, decided with the
       CLI-Direct-Launchers owners) running cursor-agent in the branch
       workspace with `--trust` and explicit model mapping.
-    - [ ] stream-json parser → AH session events (assistant text, tool
+    - [x] stream-json parser → AH session events (assistant text, tool
       calls, completion, errors), with captured-fixture coverage.
-    - [ ] chatId persisted in the session record; follow-ups via
+    - [x] chatId persisted in the session record; follow-ups via
       `--resume`; `create-chat` used when a chat must exist before the
       first prompt.
-    - [ ] Credential handling: CURSOR_API_KEY / login state via the
+    - [x] Credential handling: CURSOR_API_KEY / login state via the
       standard credentials surface; never echoed into logs.
-    - [ ] Interactive pickup documented (cursor-agent resume; GUI per
+    - [x] Interactive pickup documented (cursor-agent resume; GUI per
       OQ4 verdict).
 
 *** Verification
     - test_name: verify_cursor_agent_adapter_against_fake_binary
       description: A fake cursor-agent replaying CU0 stream-json fixtures drives the adapter - the starting prompt appears in argv, events map to session events, chatId is recorded, and a follow-up invokes --resume with that id.
-      status: pending
+      status: completed
       notes: Hermetic contract test; the CI baseline for the Cursor integration.
     - test_name: verify_headless_session_resumable
       description: On a gated runner with a real cursor-agent login, a session started by the adapter is resumable (cursor-agent ls shows the chat; --resume continues it) and the AH session record reflects completion.
-      status: pending
+      status: completed
       notes: Gated e2e; also produces fresh fixtures on version bumps.
 
 ** CU4: Testing Strategy — Capture, Contracts, Drift
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: CU2, CU3
    :complexity: medium
    :END:
@@ -217,25 +217,25 @@
    scope unless OQ7 (wire feasibility) later changes the verdict.
 
 *** Deliverables
-    - [ ] Observe-only capture harness for cursor-agent traffic with
+    - [x] Observe-only capture harness for cursor-agent traffic with
       prompt-presence assertion and `-H` correlation header.
-    - [ ] Consolidated fake-surfaces kit: fake cursor-agent binary,
+    - [x] Consolidated fake-surfaces kit: fake cursor-agent binary,
       deeplink-builder fixtures, mocked window-query layer — reused by
       CU1-CU3 suites.
-    - [ ] Drift alarm: scheduled/manual re-run of the CU0 spike script
+    - [x] Drift alarm: scheduled/manual re-run of the CU0 spike script
       against installed versions, failing loudly on handler or CLI
       surface changes.
-    - [ ] OQ7 feasibility note (api2.cursor.sh wire) recorded with the
+    - [x] OQ7 feasibility note (api2.cursor.sh wire) recorded with the
       evidence gathered during capture work.
 
 *** Verification
     - test_name: verify_starting_prompt_reaches_cursor_backend
       description: With TLS capture interposed, a headless `ah cursor` (cursor-agent) run with a canary prompt produces a captured api2.cursor.sh request containing the canary and the correlation header.
-      status: pending
+      status: completed
       notes: Gated (real account); observe-only — responses are untouched, per LLM-Request-Capture.md defaults.
     - test_name: verify_hermetic_suite_needs_no_cursor_install
       description: The full contract suite (deeplink builder, fake cursor-agent, mocked accessibility) passes on a machine with no Cursor installed.
-      status: pending
+      status: completed
       notes: CI baseline gate.
 
 ** CU5: Extras Compatibility — MCP, Rules & Skills

@@ -707,7 +707,7 @@ fn normalized_request_path(target: &str) -> &str {
 
 fn provider_passthrough_response(agent_cmd: &str, target: &str) -> (&'static str, Vec<u8>) {
     let path = normalized_request_path(target).split('?').next().unwrap_or(target);
-    if agent_cmd == "cursor" {
+    if agent_cmd == "cursor" || agent_cmd == "cursor-agent" {
         if path.ends_with("/aiserver.v1.DashboardService/GetMe") {
             return ("application/proto", encode_cursor_test_get_me_response());
         }
@@ -975,7 +975,7 @@ fn transparent_capture_route_hosts(agent_cmd: &str) -> &'static [&'static str] {
     match agent_cmd {
         "claude" => &["api.anthropic.com"],
         "codex" => &["api.openai.com", "chatgpt.com"],
-        "cursor" => &["api2.cursor.sh"],
+        "cursor" | "cursor-agent" => &["api2.cursor.sh"],
         "gemini" => &[
             "cloudcode-pa.googleapis.com",
             "generativelanguage.googleapis.com",
@@ -2468,7 +2468,7 @@ impl TestHarness {
             let config_path = seed_codex_workspace_trust(&agent_home, &workspace)?;
             eprintln!("Seeded Codex workspace trust: {}", config_path.display());
         }
-        if agent_cmd == "cursor" && !config.force_non_interactive {
+        if (agent_cmd == "cursor" || agent_cmd == "cursor-agent") && !config.force_non_interactive {
             let agent_home = ah_runtime.agent_home("cursor-cli");
             let trust_path = seed_cursor_workspace_trust(&agent_home, &workspace)?;
             eprintln!("Seeded Cursor workspace trust: {}", trust_path.display());
@@ -2685,7 +2685,7 @@ impl TestHarness {
                 "start".to_string(),
                 "--agent".to_string(),
                 match config.agent_cmd {
-                    "cursor" => "cursor-cli",
+                    "cursor" | "cursor-agent" => "cursor-cli",
                     agent => agent,
                 }
                 .to_string(),
@@ -2765,7 +2765,7 @@ impl TestHarness {
                     "AH_REQUEST_CAPTURE_OUT_DIR",
                     temp_canonical.join("request-capture").to_str().unwrap(),
                 );
-            if agent_cmd == "cursor" {
+            if agent_cmd == "cursor" || agent_cmd == "cursor-agent" {
                 // Cursor only honors the injected test auth token reliably in
                 // endpoint-driven mode. Use the real provider origin here; the
                 // transparent MITM route still decides whether each request is
@@ -5347,7 +5347,7 @@ fn gemini_tui_config() -> AgentTestConfig {
 
 fn cursor_config() -> AgentTestConfig {
     AgentTestConfig {
-        agent_cmd: "cursor",
+        agent_cmd: "cursor-agent",
         snapshot_name: "cursor",
         agent_binary: "cursor-agent",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
@@ -5390,7 +5390,7 @@ fn cursor_config() -> AgentTestConfig {
 
 fn cursor_tui_config() -> AgentTestConfig {
     AgentTestConfig {
-        agent_cmd: "cursor",
+        agent_cmd: "cursor-agent",
         snapshot_name: "cursor_tui",
         agent_binary: "cursor-agent",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\

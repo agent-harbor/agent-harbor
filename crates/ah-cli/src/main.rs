@@ -246,6 +246,7 @@ async fn run() -> Result<()> {
         | Some(Commands::GrokAgent(_))
         | Some(Commands::AmpAgent(_))
         | Some(Commands::Cursor(_))
+        | Some(Commands::CursorAgent(_))
         | Some(Commands::OpencodeAgent(_))
         | Some(Commands::QwenAgent(_))
         | Some(Commands::AgyAgent(_))
@@ -745,6 +746,7 @@ async fn run() -> Result<()> {
         Some(Commands::GrokAgent(args)) => args.run().await,
         Some(Commands::AmpAgent(args)) => args.run().await,
         Some(Commands::Cursor(args)) => args.run().await,
+        Some(Commands::CursorAgent(args)) => args.run().await,
         Some(Commands::OpencodeAgent(args)) => args.run().await,
         Some(Commands::QwenAgent(args)) => args.run().await,
         Some(Commands::AgyAgent(args)) => args.run().await,

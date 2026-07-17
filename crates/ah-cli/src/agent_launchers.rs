@@ -1571,10 +1571,12 @@ define_agent_launcher!(GooseArgs, AgentSoftware::Goose, "Launch Goose agent");
 
 define_agent_launcher!(AmpArgs, AgentSoftware::Amp, "Launch Sourcegraph Amp agent");
 
+define_agent_launcher!(CursorArgs, AgentSoftware::Cursor, "Launch Cursor GUI agent");
+
 define_agent_launcher!(
-    CursorArgs,
+    CursorAgentArgs,
     AgentSoftware::CursorCli,
-    "Launch Cursor CLI agent"
+    "Launch Cursor headless CLI agent"
 );
 
 define_agent_launcher!(

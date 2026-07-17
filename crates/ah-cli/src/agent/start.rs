@@ -705,7 +705,7 @@ impl ProxyProviderKind {
             AgentSoftware::Claude => Self::Anthropic,
             AgentSoftware::Gemini => Self::Google,
             AgentSoftware::Copilot => Self::GitHub,
-            AgentSoftware::CursorCli => Self::Cursor,
+            AgentSoftware::CursorCli | AgentSoftware::Cursor => Self::Cursor,
             _ => Self::OpenRouter,
         }
     }
@@ -2146,7 +2146,9 @@ impl AgentStartArgs {
             ],
             AgentSoftware::AntiGravity => &["AGY_API_KEY", "ANTIGRAVITY_API_KEY"],
             AgentSoftware::Copilot => &["GITHUB_TOKEN", "GITHUB_COPILOT_TOKEN"],
-            AgentSoftware::CursorCli => &["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"],
+            AgentSoftware::CursorCli | AgentSoftware::Cursor => {
+                &["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"]
+            }
             _ => &[],
         }
     }
@@ -2162,7 +2164,7 @@ impl AgentStartArgs {
             AgentSoftware::Grok => Some("XAI_API_KEY"),
             AgentSoftware::AntiGravity => Some("AGY_API_KEY"),
             AgentSoftware::Copilot => Some("GITHUB_TOKEN"),
-            AgentSoftware::CursorCli => Some("CURSOR_API_KEY"),
+            AgentSoftware::CursorCli | AgentSoftware::Cursor => Some("CURSOR_API_KEY"),
             _ => None,
         }
     }
@@ -2204,7 +2206,7 @@ impl AgentStartArgs {
                 "oauth_token",
                 "token",
             ],
-            AgentSoftware::CursorCli => &[
+            AgentSoftware::CursorCli | AgentSoftware::Cursor => &[
                 "CURSOR_API_KEY",
                 "CURSOR_AUTH_TOKEN",
                 "cursorApiKey",
@@ -2678,6 +2680,7 @@ impl AgentStartArgs {
                 | AgentSoftware::AntiGravity
                 | AgentSoftware::Copilot
                 | AgentSoftware::CursorCli
+                | AgentSoftware::Cursor
         );
         if !needs_scoped_auth
             || !credential_files.is_empty()
@@ -3100,6 +3103,7 @@ impl AgentStartArgs {
             AgentSoftware::Codex => Box::new(ah_agents::codex()),
             AgentSoftware::Copilot => Box::new(ah_agents::copilot_cli()),
             AgentSoftware::CursorCli => Box::new(ah_agents::cursor_cli()),
+            AgentSoftware::Cursor => Box::new(ah_agents::cursor()),
             AgentSoftware::Gemini => Box::new(ah_agents::gemini()),
             AgentSoftware::Acp => Box::new(ah_agents::acp()),
             AgentSoftware::Amp => Box::new(ah_agents::amp()),
@@ -3120,6 +3124,7 @@ impl AgentStartArgs {
             AgentSoftware::Goose => Box::new(ah_agents::goose()),
             AgentSoftware::Grok => Box::new(ah_agents::grok()),
             AgentSoftware::AntiGravity => Box::new(ah_agents::antigravity()),
+            AgentSoftware::Antigravity => Box::new(ah_agents::antigravity_gui()),
         };
 
         // Check if this ACP launch explicitly requested direct local socket
@@ -3617,7 +3622,7 @@ impl AgentStartArgs {
                 use ah_macos_launcher::{MmapExecPolicy, launch_in_sandbox};
 
                 // Prepare command to get env vars and args
-                let cmd = agent.prepare_launch(config.clone()).await?;
+                let cmd: tokio::process::Command = agent.prepare_launch(config.clone()).await?;
 
                 // Apply environment variables to current process so they propagate
                 for (key, val) in cmd.as_std().get_envs() {
@@ -3630,8 +3635,11 @@ impl AgentStartArgs {
 
                 // Extract program and args
                 let program = cmd.as_std().get_program().to_string_lossy().to_string();
-                let args: Vec<String> =
-                    cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
+                let args: Vec<String> = cmd
+                    .as_std()
+                    .get_args()
+                    .map(|s: &std::ffi::OsStr| s.to_string_lossy().to_string())
+                    .collect();
 
                 // Construct full command vector (program + args)
                 let mut full_cmd = vec![program];
@@ -4431,8 +4439,10 @@ impl AgentStartArgs {
             AgentSoftware::Grok => Self::grok_proxy_credential_info(credentials)
                 .map(|credential| (ProxyProviderKind::OpenAi, credential)),
             AgentSoftware::AntiGravity => None,
-            AgentSoftware::CursorCli => Self::cursor_proxy_credential_info(credentials)
-                .map(|credential| (ProxyProviderKind::Cursor, credential)),
+            AgentSoftware::CursorCli | AgentSoftware::Cursor => {
+                Self::cursor_proxy_credential_info(credentials)
+                    .map(|credential| (ProxyProviderKind::Cursor, credential))
+            }
             AgentSoftware::Copilot => Self::copilot_proxy_credential_info(credentials)
                 .map(|credential| (ProxyProviderKind::GitHub, credential)),
             _ => None,
@@ -6100,7 +6110,9 @@ impl AgentStartArgs {
         match agent {
             AgentSoftware::Claude => PathBuf::from(".claude/.credentials.json"),
             AgentSoftware::Codex => PathBuf::from(".codex/auth.json"),
-            AgentSoftware::CursorCli => PathBuf::from(".cursor/credentials.json"),
+            AgentSoftware::CursorCli | AgentSoftware::Cursor => {
+                PathBuf::from(".cursor/credentials.json")
+            }
             AgentSoftware::Copilot => PathBuf::from(".config/github-copilot/hosts.json"),
             AgentSoftware::Grok => PathBuf::from(".grok/auth.json"),
             _ => PathBuf::from(format!(".credentials/{}.json", agent.cli_arg())),
@@ -6260,7 +6272,7 @@ impl AgentStartArgs {
                 AgentSoftware::Codex => {
                     paths.push(real_home.join(".codex/auth.json"));
                 }
-                AgentSoftware::CursorCli => {
+                AgentSoftware::CursorCli | AgentSoftware::Cursor => {
                     paths.push(real_home.join(".config/cursor/auth.json"));
                     paths.push(real_home.join(".cursor/credentials.json"));
                 }
@@ -6350,7 +6362,7 @@ impl AgentStartArgs {
                 &["last_refresh"],
                 &["lastRefresh"],
             ],
-            AgentSoftware::CursorCli => &[
+            AgentSoftware::CursorCli | AgentSoftware::Cursor => &[
                 &["cursorAuth", "expiresAt"],
                 &["cursorAuth", "expires_at"],
                 &["cursorAuth/expiresAt"],
@@ -6524,7 +6536,7 @@ impl AgentStartArgs {
                     Self::insert_json_identity(&mut identities, credentials, path);
                 }
             }
-            AgentSoftware::CursorCli => {
+            AgentSoftware::CursorCli | AgentSoftware::Cursor => {
                 for path in [
                     &["cursorAuth", "accountId"][..],
                     &["cursorAuth", "userId"][..],
@@ -7309,6 +7321,7 @@ impl AgentStartArgs {
             AgentSoftware::Claude => "claude",
             AgentSoftware::Codex => "codex",
             AgentSoftware::CursorCli => "cursor-cli",
+            AgentSoftware::Cursor => "cursor",
             AgentSoftware::Copilot => "copilot",
             AgentSoftware::Gemini => "gemini",
             AgentSoftware::Goose => "goose",
