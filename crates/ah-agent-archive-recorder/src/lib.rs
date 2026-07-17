@@ -41,8 +41,8 @@ use serde_json::Value as JsonValue;
 /// The tool slugs the archive recorder covers. Values match the
 /// `agent-requests/<tool>/` directory names. Extended past the original M5
 /// claude-code/codex pair as agents are wired into the record-arm matrix
-/// (M4x); opencode is drivable end-to-end today.
-pub const SUPPORTED_TOOLS: &[&str] = &["claude-code", "codex", "opencode", "goose"];
+/// (M4x); opencode, goose, and gemini are drivable end-to-end today.
+pub const SUPPORTED_TOOLS: &[&str] = &["claude-code", "codex", "opencode", "goose", "gemini"];
 
 /// Options for [`record_archive`]. All paths that are `None` fall back to
 /// discovery / repo-relative defaults.
@@ -129,6 +129,7 @@ pub fn discover_install_dir(
         "codex" => "AH_INSTALLED_CODEX_VERSIONS",
         "opencode" => "AH_INSTALLED_OPENCODE_VERSIONS",
         "goose" => "AH_INSTALLED_GOOSE_VERSIONS",
+        "gemini" => "AH_INSTALLED_GEMINI_VERSIONS",
         other => bail!("no AH_INSTALLED_*_VERSIONS env var known for tool `{other}`"),
     };
 
@@ -312,6 +313,7 @@ pub fn record_archive(
                         "codex" => "CODEX",
                         "opencode" => "OPENCODE",
                         "goose" => "GOOSE",
+                        "gemini" => "GEMINI",
                         _ => unreachable!("validate_tool_slug rejected other tools"),
                     }
                 );

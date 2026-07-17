@@ -5,6 +5,7 @@ use crate::common::AgentStatus;
 use crate::credential_acquisition::{CredentialAcquirer, apply_login_env_overrides};
 use crate::session::{export_directory, import_directory};
 use crate::traits::*;
+use crate::{binary_resolver, binary_resolver::ResolvedBinarySource};
 use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
 use regex::Regex;
@@ -21,10 +22,18 @@ pub struct GeminiAgent {
 
 impl GeminiAgent {
     pub fn new() -> Self {
-        let binary_path = which::which("gemini")
-            .ok()
-            .and_then(|p| p.to_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| "gemini".to_string());
+        // Honor the AH_GEMINI_BINARY override first (the multi-version test
+        // matrix pins a specific installed build this way, exactly like
+        // claude/codex/opencode/goose/grok). Only when nothing is resolved do we
+        // fall back to a plain `gemini` PATH lookup.
+        let resolved = binary_resolver::resolve_preferred_binary("gemini", "AH_GEMINI_BINARY");
+        let binary_path = match resolved.source {
+            ResolvedBinarySource::Fallback => which::which("gemini")
+                .ok()
+                .and_then(|p| p.to_str().map(|s| s.to_string()))
+                .unwrap_or(resolved.path),
+            _ => resolved.path,
+        };
 
         Self { binary_path }
     }

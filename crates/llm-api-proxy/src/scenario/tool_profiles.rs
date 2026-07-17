@@ -701,6 +701,47 @@ impl ToolProfiles {
                     args,
                 })
             }
+            // Directory listing / glob. Gemini's dedicated `glob` tool takes a
+            // `pattern`; the scenario's `listDir` (with a `pattern` and/or
+            // `path`) maps to it (mirrors opencode's listDir -> glob).
+            "listDir" | "list_directory" | "glob" => {
+                let pattern =
+                    Self::first_string_arg(scenario_args, &["pattern", "path", "dir_path"])?;
+                Some(super::ToolCall {
+                    id,
+                    name: "glob".to_string(),
+                    args: HashMap::from([(
+                        "pattern".to_string(),
+                        serde_yaml::Value::String(pattern.to_string()),
+                    )]),
+                })
+            }
+            // Content search. Gemini's `grep_search` takes a `pattern` (+ optional
+            // `path` / `include`).
+            "grep" | "grep_search" | "search" => {
+                let pattern = Self::first_string_arg(scenario_args, &["pattern", "query"])?;
+                let mut args = HashMap::from([(
+                    "pattern".to_string(),
+                    serde_yaml::Value::String(pattern.to_string()),
+                )]);
+                if let Some(path) = Self::first_string_arg(scenario_args, &["path", "dir_path"]) {
+                    args.insert(
+                        "path".to_string(),
+                        serde_yaml::Value::String(path.to_string()),
+                    );
+                }
+                if let Some(include) = Self::first_string_arg(scenario_args, &["include", "glob"]) {
+                    args.insert(
+                        "include".to_string(),
+                        serde_yaml::Value::String(include.to_string()),
+                    );
+                }
+                Some(super::ToolCall {
+                    id,
+                    name: "grep_search".to_string(),
+                    args,
+                })
+            }
             // Genuine agent-initiated question tool: Gemini CLI's `ask_user`,
             // scripted as a pass-through tool call (the capability shaper already
             // shaped the tool-input `args`). Without this case the call falls to
