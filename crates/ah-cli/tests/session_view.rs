@@ -169,6 +169,11 @@ async fn deps_builder_threads_share_client_and_session_id() {
         "sess-view-1",
         pty_rx,
         keystroke_tx,
+        // Session-Sharing M14: no prefetched follower moment index / seek RPC
+        // in this Share-seam-focused test — the viewer keeps the local moments.
+        None,
+        None,
+        0,
     );
 
     assert!(

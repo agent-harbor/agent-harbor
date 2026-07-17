@@ -122,6 +122,9 @@ async fn main() -> anyhow::Result<()> {
         agent_display_name: None,
         live_pty_rx: None,
         keystroke_tx: None,
+        recording_moment_index: None,
+        recording_seek_rpc: None,
+        earliest_buffered_byte: 0,
     };
 
     ah_tui::agent_session_loop::run_session_viewer(deps).await

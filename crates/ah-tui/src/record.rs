@@ -7535,6 +7535,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             // Post-record playback is not attached to a live in-process follower.
             live_pty_rx: None,
             keystroke_tx: None,
+            // Local playback holds the full recording (leader path): scrubbing
+            // uses the local moment source, no follower recording RPCs (M14).
+            recording_moment_index: None,
+            recording_seek_rpc: None,
+            earliest_buffered_byte: 0,
         };
         // Best-effort playback; don't fail the recording if the viewer errors.
         if let Err(err) = run_session_viewer(deps).await {

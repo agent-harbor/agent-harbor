@@ -68,6 +68,7 @@ pub mod domain_approval_model;
 pub mod fleet_status;
 pub mod hydration;
 pub mod input;
+pub mod moment_source;
 pub mod plan_modal;
 pub mod repository_selector_model;
 pub mod session_indicators;

@@ -1062,8 +1062,36 @@ async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<(
 
     let target = args.rest.client_or_observe_local_daemon(config).await?;
     // A cloned owned client backs the live Share popup seam (`RestClient`
-    // implements `SessionShareApi`).
-    let client = target.rest_client().clone();
+    // implements `SessionShareApi`) and the M14 follower recording RPCs
+    // (`RestClient` implements `RecordingRpc`).
+    let client = Arc::new(target.rest_client().clone());
+
+    // Session-Sharing M14: source the follower viewer's snapshot-moment index
+    // from the M13 moment-index RPC so Ctrl+Shift+Up/Down scrubs between real
+    // recorded moments (the low-latency passthrough carries no `Snapshot`
+    // frames, so the local `all_snapshots()` is empty). Best-effort: a session
+    // whose recording is not held by the server (M15 delegation) 404s here and
+    // the viewer degrades to the (empty) local moment source without failing.
+    let recording_moment_index = match client.get_recording_moments(&args.session_id).await {
+        Ok(index) => {
+            tracing::debug!(
+                moments = index.moments.len(),
+                "session view(M14): sourced follower moment index from RPC"
+            );
+            Some(index)
+        }
+        Err(e) => {
+            tracing::debug!(error = %e, "session view(M14): no follower moment index (leader / not-held recording); scrubbing uses local moments");
+            None
+        }
+    };
+    // The seek RPC seam backs pre-backlog scrubbing. `earliest_buffered_byte`
+    // stays 0 (everything treated as buffered) until the follower reports how
+    // much backlog it replayed; the seek path is fully wired and only engages
+    // once that floor is raised above a moment's anchor.
+    let recording_seek_rpc: Option<Arc<dyn ah_tui::view_model::moment_source::RecordingRpc>> =
+        Some(client.clone() as Arc<dyn ah_tui::view_model::moment_source::RecordingRpc>);
+    let earliest_buffered_byte: u64 = 0;
 
     // Follower → viewer: decoded `PtyData` bytes flow over this crossbeam
     // channel into the TUI's blocking select loop (`feed_pty_bytes`).
@@ -1114,10 +1142,13 @@ async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<(
         .context("spawning session-view follower thread")?;
 
     let deps = ah_tui::agent_session_loop::build_follower_session_view_deps(
-        Arc::new(client),
+        client,
         args.session_id.clone(),
         pty_rx,
         keystroke_tx,
+        recording_moment_index,
+        recording_seek_rpc,
+        earliest_buffered_byte,
     );
     let result = ah_tui::agent_session_loop::run_session_viewer(deps).await;
     // The follower thread exits when its stdio pipes close (viewer dropped) or the

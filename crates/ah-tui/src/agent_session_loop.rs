@@ -111,6 +111,10 @@ pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Resul
         // The record/replay path always has a native view and draws the switch
         // affordance, so no passive ACP-agent label is shown.
         None,
+        // Session-Sharing M14: follower moment index + seek RPC seam.
+        deps.recording_moment_index,
+        deps.recording_seek_rpc,
+        deps.earliest_buffered_byte,
     )
     .await
 }
@@ -130,11 +134,18 @@ pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Resul
 /// `has_native_view = true` and the F4 toggle / footer switch to the Agent
 /// Activity view stays reachable. Because the deps are built here, the launch
 /// path's Share-seam wiring is directly testable without driving the terminal.
+#[allow(clippy::too_many_arguments)]
 pub fn build_follower_session_view_deps(
     share_api: Arc<dyn crate::view_model::share_modal::SessionShareApi>,
     session_id: impl Into<String>,
     live_pty_rx: crossbeam_channel::Receiver<Vec<u8>>,
     keystroke_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    // Session-Sharing M14: the follower's scrubbing moment index (M13
+    // moment-index RPC) + the seek RPC seam + the buffered-window floor. `None`
+    // moment index ⇒ the viewer keeps the local moment source (no RPC scrubbing).
+    recording_moment_index: Option<ah_rest_api_contract::RecordingMomentIndexResponse>,
+    recording_seek_rpc: Option<Arc<dyn crate::view_model::moment_source::RecordingRpc>>,
+    earliest_buffered_byte: u64,
 ) -> AgentSessionDependencies {
     let viewer_config = ViewerConfig {
         terminal_cols: 120,
@@ -176,6 +187,9 @@ pub fn build_follower_session_view_deps(
         agent_display_name: None,
         live_pty_rx: Some(live_pty_rx),
         keystroke_tx: Some(keystroke_tx),
+        recording_moment_index,
+        recording_seek_rpc,
+        earliest_buffered_byte,
     }
 }
 
@@ -327,6 +341,11 @@ pub fn run_agent_activity_on_thread(params: AgentActivityParams) -> anyhow::Resu
         params.live_pty_rx,
         params.keystroke_tx,
         params.acp_agent_name,
+        // Session-Sharing M14: the on-thread Agent Activity params path is the
+        // mock / non-follower launcher, which never sources moments from RPCs.
+        None,
+        None,
+        0,
     )
 }
 
@@ -396,6 +415,13 @@ fn run_agent_activity_loop_sync(
     // display name here; the Activity footer then shows a passive ` <Agent> (ACP) `
     // label in place of the switch affordance. `None` for record/replay sessions.
     acp_agent_name: Option<String>,
+    // Session-Sharing M14: the follower's snapshot-moment index (M13 RPC), the
+    // seek RPC seam, and the buffered-window floor. When the moment index is
+    // present the native viewer's scrubbing is backed by an `RpcMomentSource`
+    // (reconciled with live markers) and pre-backlog moments seek via the RPC.
+    recording_moment_index: Option<ah_rest_api_contract::RecordingMomentIndexResponse>,
+    recording_seek_rpc: Option<Arc<dyn crate::view_model::moment_source::RecordingRpc>>,
+    earliest_buffered_byte: u64,
 ) -> anyhow::Result<()> {
     use crate::switchable::{
         ActiveUi, CrosstermModeSwitch, NativeKeyOutcome, SwitchKeyOutcome, SwitchMouseOutcome,
@@ -444,6 +470,10 @@ fn run_agent_activity_loop_sync(
     if let Some(seed) = native_terminal_seed {
         native_terminal_state.borrow_mut().process_data(&seed);
     }
+    // Session-Sharing M14: keep a handle to the live passthrough grid so a
+    // follower's `RpcMomentSource` can reconcile live-observed markers with the
+    // RPC-sourced moment index below.
+    let native_terminal_state_for_moments = native_terminal_state.clone();
     let native_model = crate::viewer::build_session_viewer_view_model(
         native_terminal_state,
         &viewer_config,
@@ -497,6 +527,24 @@ fn run_agent_activity_loop_sync(
     // agent in the passive footer label (e.g. " Codex (ACP) "). A no-op for
     // record/replay sessions (`None`), which draw the switch affordance instead.
     session.set_acp_agent_name(acp_agent_name);
+
+    // Session-Sharing M14: over a follower, back the native viewer's
+    // snapshot-moment scrubbing with the M13 moment-index RPC (reconciled with
+    // any live-observed markers on the passthrough grid) instead of the empty
+    // local `all_snapshots()`. The leader (no moment index supplied) keeps the
+    // default local moment source — an explicit leader-vs-follower decision.
+    if let Some(index) = recording_moment_index.as_ref() {
+        use crate::view_model::moment_source::RpcMomentSource;
+        let source =
+            RpcMomentSource::from_response(index).with_live(native_terminal_state_for_moments);
+        session.native_mut().set_moment_source(Box::new(source));
+        session.native_mut().set_earliest_buffered_byte(earliest_buffered_byte);
+        tracing::debug!(
+            moments = index.moments.len(),
+            earliest_buffered_byte,
+            "session-viewer(M14): follower scrubbing backed by RPC moment index"
+        );
+    }
 
     // Outer/new-pane multiplexer backend selection (Session-Viewer-UI-Extensions
     // M3, ah-agent-record §6.0.4): prefer an already-active external multiplexer
@@ -669,6 +717,23 @@ fn run_agent_activity_loop_sync(
     let share_clipboard: Box<crate::view_model::share_modal::ClipboardWriter> =
         Box::new(|s: &str| crate::view_model::agents_selector_model::copy_to_system_clipboard(s));
 
+    // Session-Sharing M14: pre-backlog seek runtime. When scrubbing lands on a
+    // moment older than the follower's buffered passthrough window, the native
+    // model raises a `pending_seek`; we perform the M13 seek RPC here on a
+    // dedicated current-thread runtime (mirroring `share_rt`) and feed the
+    // returned terminal grid back into the viewer. Only wired for followers (an
+    // RPC seam present).
+    let seek_rt = if recording_seek_rpc.is_some() {
+        Some(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| anyhow::anyhow!("failed to build recording-seek runtime: {e}"))?,
+        )
+    } else {
+        None
+    };
+
     // Handle an Agent Activity message surfaced while the Activity UI is active.
     // Returns `true` when the loop should quit. Kept as a closure-free helper via
     // a macro-like block so the same handling runs for keyboard- and mouse-driven
@@ -831,6 +896,27 @@ fn run_agent_activity_loop_sync(
                             },
                             SwitchKeyOutcome::Ignored => {}
                         }
+
+                        // Session-Sharing M14: if the key scrubbed to a moment
+                        // older than the follower's buffered passthrough window,
+                        // the native model raised a pre-backlog seek. Perform the
+                        // M13 seek RPC and render the returned terminal state
+                        // rather than clamping to the buffer.
+                        if let (Some(rpc), Some(rt)) =
+                            (recording_seek_rpc.as_ref(), seek_rt.as_ref())
+                        {
+                            if let Some(moment) = session.native_mut().take_pending_seek() {
+                                if dispatch_recording_seek(
+                                    session.native_mut(),
+                                    &moment,
+                                    rpc.as_ref(),
+                                    rt,
+                                    session_id.as_deref(),
+                                ) {
+                                    needs_redraw = true;
+                                }
+                            }
+                        }
                     }
                     Event::Mouse(mouse) => {
                         use crossterm::event::{MouseButton, MouseEventKind};
@@ -943,6 +1029,42 @@ fn run_agent_activity_loop_sync(
 
     crate::terminal::cleanup_terminal();
     Ok(())
+}
+
+/// Perform a pre-backlog seek (Session-Sharing M14). Scrubbing to a moment older
+/// than the follower's buffered passthrough window raised a `pending_seek` on the
+/// native model; here the loop performs the M13 seek RPC (by the moment's
+/// `anchor_byte`, requesting the rendered grid) on the caller-supplied
+/// current-thread runtime and feeds the returned terminal state back into the
+/// viewer via [`SessionViewerViewModel::apply_seeked_state`]. Returns `true` when
+/// the caller should redraw. Kept out of the select loop body so it is a small,
+/// directly-testable seam.
+fn dispatch_recording_seek(
+    native: &mut crate::view_model::session_viewer_model::SessionViewerViewModel,
+    moment: &ah_recorder::Snapshot,
+    rpc: &dyn crate::view_model::moment_source::RecordingRpc,
+    rt: &tokio::runtime::Runtime,
+    session_id: Option<&str>,
+) -> bool {
+    let Some(session_id) = session_id else {
+        tracing::warn!("session-viewer(M14): pre-backlog seek with no session id; skipping");
+        return false;
+    };
+    let request = ah_rest_api_contract::RecordingSeekRequest {
+        anchor_byte: Some(moment.anchor_byte),
+        include_grid: Some(true),
+        ..Default::default()
+    };
+    match rt.block_on(rpc.recording_seek(session_id, &request)) {
+        Ok(response) => {
+            native.apply_seeked_state(&response);
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, anchor_byte = moment.anchor_byte, "session-viewer(M14): pre-backlog seek RPC failed");
+            false
+        }
+    }
 }
 
 /// Drive a Share popup [`ShareModalIntent`] against the live REST seam
@@ -1086,6 +1208,9 @@ async fn run_agent_activity_loop(
     live_pty_rx: Option<chan::Receiver<Vec<u8>>>,
     keystroke_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     acp_agent_name: Option<String>,
+    recording_moment_index: Option<ah_rest_api_contract::RecordingMomentIndexResponse>,
+    recording_seek_rpc: Option<Arc<dyn crate::view_model::moment_source::RecordingRpc>>,
+    earliest_buffered_byte: u64,
 ) -> anyhow::Result<()> {
     // Convert tokio mpsc to crossbeam channel via a bridge thread if needed
     let crossbeam_rx = if let Some(rx_live) = live_activity_rx {
@@ -1135,6 +1260,9 @@ async fn run_agent_activity_loop(
             live_pty_rx,
             keystroke_tx,
             acp_agent_name,
+            recording_moment_index,
+            recording_seek_rpc,
+            earliest_buffered_byte,
         )
     })
     .await?
