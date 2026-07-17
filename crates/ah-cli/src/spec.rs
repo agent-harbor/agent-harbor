@@ -2059,7 +2059,31 @@ impl SpecRefineArgs {
         }
 
         let reviewer_specs = if let Some(specs) = &self.reviewers {
-            specs.iter().map(|spec| parse_reviewer_spec(spec)).collect::<Result<Vec<_>>>()?
+            let mut reviewer_specs =
+                specs.iter().map(|spec| parse_reviewer_spec(spec)).collect::<Result<Vec<_>>>()?;
+            // `--with-agents` ADDS the discovered local coding agents to the
+            // explicit `--reviewers` list (previously they were only used when no
+            // `--reviewers` were given, so `--with-agents` silently had no effect
+            // alongside explicit reviewers). This lets a browser reviewer and
+            // local-agent reviewers combine — e.g. to reach the >=2 independent
+            // reviewers the convergence gate requires. Only Agent providers are
+            // appended here; browser services stay under explicit control.
+            if self.with_agents {
+                for name in &available_order {
+                    let is_agent = matches!(
+                        provider_by_name.get(name),
+                        Some(provider_discovery::Provider::Agent { .. })
+                    );
+                    let already = reviewer_specs.iter().any(|s| &s.provider_name == name);
+                    if is_agent && !already {
+                        reviewer_specs.push(ReviewerSpec {
+                            provider_name: name.clone(),
+                            persona: None,
+                        });
+                    }
+                }
+            }
+            reviewer_specs
         } else {
             available_order
                 .iter()
@@ -3405,17 +3429,40 @@ where
     Ok(touched)
 }
 
+/// Reject changelog/history narration in newly-added lines so refined specs
+/// read as a timeless design-as-planned document rather than a diff log.
+///
+/// The markers are PHRASE-scoped, not bare words. An earlier version banned the
+/// bare substrings `"fixed"` and `"updated"`, which false-positived on ordinary
+/// design prose — a real dogfood round aborted on the legitimate line "…the
+/// external anchor updated to the joined head" (runtime behavior, not edit
+/// history), and "a fixed-size window" / "the lease is removed" would trip it
+/// too. Scoping to phrases like "was updated" / "we fixed" catches the edit
+/// narration ("this section was updated to add X", "we fixed the issue") while
+/// leaving domain prose alone. A single fatal marker used to nuke an entire
+/// otherwise-successful apply round, so the bar must be a genuine changelog tell.
 fn lint_design_as_planned_voice(original: &str, updated: &str) -> Result<()> {
     for added_line in added_lines(original, updated) {
         let lowered = added_line.to_lowercase();
         for banned in [
             "previously",
             "changed from",
-            "fixed",
-            "updated",
             "addresses issue",
+            "addresses the issue",
             "review found",
+            "as noted in the review",
+            "per the review",
             "changelog",
+            "was updated",
+            "has been updated",
+            "now updated",
+            "we updated",
+            "updated to reflect",
+            "updated to address",
+            "was fixed",
+            "has been fixed",
+            "now fixed",
+            "we fixed",
         ] {
             if lowered.contains(banned) {
                 anyhow::bail!(
@@ -5228,6 +5275,41 @@ mod tests {
             "# Architecture\n\n- This was documented elsewhere.\n- Add retry budgets for remote dependencies.\n",
         )
         .unwrap();
+    }
+
+    // Regression (dogfooded rigid apply round aborted here): the bare words
+    // "updated"/"fixed" appear constantly in legitimate design prose describing
+    // runtime behavior. The lint must NOT fire on them — only on changelog
+    // narration of the edit itself.
+    #[test]
+    fn test_refine_apply_allows_design_prose_with_updated_and_fixed() {
+        let original = "# Migration\n\n## Live re-home\n\n- Drain anything unsalvageable.\n";
+        // The exact line that aborted the dogfood round, plus other common
+        // design-prose uses of the previously-banned bare words.
+        let updated = "# Migration\n\n## Live re-home\n\n- Drain anything unsalvageable.\n\
+            - The target replays the source's first event, with the external anchor updated to the joined head.\n\
+            - Recordings are chunked into a fixed-size window.\n\
+            - The stale lease is removed and the durable record is now authoritative.\n";
+        lint_design_as_planned_voice(original, updated).unwrap();
+    }
+
+    // The changelog-narration phrases must still be rejected.
+    #[test]
+    fn test_refine_apply_still_rejects_edit_narration() {
+        for bad in [
+            "- This section was updated to add split-brain fencing.\n",
+            "- We fixed the epoch comparison bug.\n",
+            "- Changed from a 30s to a 60s staleness limit.\n",
+            "- This addresses issue #4 from the review.\n",
+        ] {
+            let original = "# S\n\n- Baseline.\n";
+            let updated = format!("# S\n\n- Baseline.\n{bad}");
+            let err = lint_design_as_planned_voice(original, &updated).unwrap_err();
+            assert!(
+                err.to_string().contains("design-as-planned voice violation"),
+                "expected {bad:?} to trip the voice lint"
+            );
+        }
     }
 
     #[tokio::test]
@@ -7174,6 +7256,74 @@ write-off transition.\n";
             dt.resolve_review_modality(),
             RefineReviewModality::DeepThink
         );
+    }
+
+    // RA-4 regression: `--with-agents` must APPEND the discovered local coding
+    // agents to an explicit `--reviewers` roster. Before the fix, an explicit
+    // `--reviewers` list replaced the roster wholesale, so `--with-agents`
+    // silently had no effect alongside explicit reviewers — the discovered
+    // claude/copilot agents were dropped and the convergence gate could never
+    // reach its >=2-independent-reviewers requirement from a single browser
+    // reviewer. This test drives `resolve_review_providers` directly with a
+    // synthesised gemini browser service plus two local agents.
+    #[test]
+    fn test_with_agents_appends_local_agents_to_explicit_reviewers() {
+        use ah_config_types::research::ResearchService;
+        let root = std::path::Path::new("/tmp");
+        let service_pref = [ResearchService::Gemini];
+        let agent_pref = ["claude".to_string(), "copilot".to_string()];
+        let make_profile = || agent_browser_profiles::DiscoveredProfile {
+            name: "default".to_string(),
+            path: PathBuf::from("/tmp/profile"),
+            metadata: agent_browser_profiles::ProfileMetadata::default(),
+        };
+
+        // WITH `--with-agents`: gemini (explicit browser reviewer) plus the two
+        // discovered local agents → roster of 3.
+        let mut args = test_refine_args(root, vec!["gemini:security"]);
+        args.with_agents = true;
+        args.only_agents = false;
+        let resolved = args
+            .resolve_review_providers(
+                vec![(ChatService::Gemini, make_profile())],
+                vec!["claude".to_string(), "copilot".to_string()],
+                &service_pref,
+                &agent_pref,
+            )
+            .unwrap();
+        let names: Vec<&str> = resolved.iter().map(|r| r.provider.name()).collect();
+        assert_eq!(
+            resolved.len(),
+            3,
+            "roster should merge the explicit browser reviewer with both local agents: {names:?}"
+        );
+        assert!(
+            names.contains(&"gemini"),
+            "explicit browser reviewer kept: {names:?}"
+        );
+        assert!(names.contains(&"claude"), "local agent appended: {names:?}");
+        assert!(
+            names.contains(&"copilot"),
+            "local agent appended: {names:?}"
+        );
+
+        // WITHOUT `--with-agents`: explicit `--reviewers` stays authoritative and
+        // the discovered agents are NOT appended.
+        let no_agents = test_refine_args(root, vec!["gemini:security"]);
+        let resolved = no_agents
+            .resolve_review_providers(
+                vec![(ChatService::Gemini, make_profile())],
+                vec!["claude".to_string(), "copilot".to_string()],
+                &service_pref,
+                &agent_pref,
+            )
+            .unwrap();
+        assert_eq!(
+            resolved.len(),
+            1,
+            "without --with-agents, only the explicit reviewer resolves"
+        );
+        assert_eq!(resolved[0].provider.name(), "gemini");
     }
 
     // Change 1: the comprehensive `--dry-run` renderer prints the resolved

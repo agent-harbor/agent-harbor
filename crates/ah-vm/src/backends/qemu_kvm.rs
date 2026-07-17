@@ -1294,7 +1294,25 @@ impl VmOrchestrator for QemuKvmOrchestrator {
             };
             match FileExt::try_lock_exclusive(&lock) {
                 Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                // POSIX `fcntl(F_SETLK)` reports a contended lock as
+                // `EAGAIN`/`EWOULDBLOCK` (`ErrorKind::WouldBlock`).
+                // Windows `LockFileEx` reports the same condition as
+                // `ERROR_LOCK_VIOLATION` (raw OS error 33), which Rust's
+                // stdlib currently maps to `ErrorKind::PermissionDenied`
+                // (and not `WouldBlock`). Treat both platform variants as
+                // "held by another writer → skip this artifact" so the
+                // reconciler leaves a live finalizer's temp alone on either
+                // OS. Without the Windows arm, a healthy in-flight update
+                // is misreported as a hard reconciler failure, which the
+                // regression test `qemu_reconcile_removes_only_stale_
+                // unlocked_finalization_residue` proves via the
+                // `active_lock.lock_exclusive()` fixture.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.raw_os_error() == Some(33) =>
+                {
+                    continue;
+                }
                 Err(error) => {
                     report.failures.push(VmImageStoreReconcileFailure {
                         path,
