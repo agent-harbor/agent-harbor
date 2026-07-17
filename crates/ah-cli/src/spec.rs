@@ -1529,19 +1529,72 @@ impl SpecRefineArgs {
             // (e.g. emptied it instead of editing in place). This is a floor, not
             // the primary protection — the primary protection is that the agent
             // edits in place rather than regenerating the whole document.
-            let updated = std::fs::read_to_string(&doc_path)
+            let mut updated = std::fs::read_to_string(&doc_path)
                 .with_context(|| format!("Failed to read {}", doc_path.display()))?;
             let original_len = original.trim().len();
-            if original_len > 0 && updated.trim().len() * 4 < original_len {
-                anyhow::bail!(
-                    "refine apply agent collapsed {} from {} to {} bytes — refusing to \
-                     accept a gutted document (the agent must edit in place, not rewrite)",
-                    doc_path.display(),
-                    original.len(),
-                    updated.len()
-                );
+            let gutting_floor = |updated: &str| -> Result<()> {
+                if original_len > 0 && updated.trim().len() * 4 < original_len {
+                    anyhow::bail!(
+                        "refine apply agent collapsed {} from {} to {} bytes — refusing to \
+                         accept a gutted document (the agent must edit in place, not rewrite)",
+                        doc_path.display(),
+                        original.len(),
+                        updated.len()
+                    );
+                }
+                Ok(())
+            };
+            gutting_floor(&updated)?;
+
+            // Voice-repair loop. A single changelog-voice slip in an added line
+            // must not discard an otherwise-complete apply, so instead of a fatal
+            // lint we feed the flagged lines back to the agent to rephrase in
+            // timeless design voice and re-lint — bounded, then fatal if it still
+            // will not comply.
+            for pass in 0..=MAX_VOICE_REPAIR_PASSES {
+                let violations = design_voice_violations(&original, &updated);
+                if violations.is_empty() {
+                    break;
+                }
+                if pass == MAX_VOICE_REPAIR_PASSES {
+                    let (banned, line) = &violations[0];
+                    anyhow::bail!(
+                        "design-as-planned voice violation persisted after {MAX_VOICE_REPAIR_PASSES} \
+                         repair pass(es): banned history marker {banned:?} in added line {line:?}"
+                    );
+                }
+                let flagged = violations
+                    .iter()
+                    .map(|(banned, line)| format!("- {line:?}  (history wording: {banned:?})"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let repair_prompt = VOICE_REPAIR_AGENT_PROMPT
+                    .replace("{{DOCUMENT_PATH}}", &doc_path.display().to_string())
+                    .replace("{{FLAGGED_LINES}}", &flagged);
+
+                let agent = self.agent.clone();
+                let model = self.model.clone();
+                let working_copy = self.working_copy;
+                let pin_agent = self.pin_agent;
+                let project_dir_owned = project_dir.to_path_buf();
+                tokio::task::spawn_blocking(move || {
+                    launch_apply_agent(
+                        &agent,
+                        model.as_deref(),
+                        working_copy,
+                        pin_agent,
+                        &project_dir_owned,
+                        &repair_prompt,
+                    )
+                })
+                .await
+                .context("refine voice-repair agent task panicked")??;
+
+                updated = std::fs::read_to_string(&doc_path)
+                    .with_context(|| format!("Failed to read {}", doc_path.display()))?;
+                // A repair pass edits in place too, so hold it to the same floor.
+                gutting_floor(&updated)?;
             }
-            lint_design_as_planned_voice(&original, &updated)?;
             touched.push(doc_path);
         }
         Ok(touched)
@@ -2844,6 +2897,11 @@ as previously, now, changed from, fixed, updated, or changelog.
 /// target spec file IN PLACE with its own file-editing tools, so unrelated
 /// content is preserved verbatim — the whole-document regeneration data-loss
 /// hazard cannot occur because the agent never re-emits the document as text.
+/// How many times the apply path will ask the agent to rephrase history-voice
+/// lines before giving up and failing the round. Two passes is enough for a
+/// cooperative agent; more just burns tokens on a model that will not comply.
+const MAX_VOICE_REPAIR_PASSES: usize = 2;
+
 const APPLY_AGENT_PROMPT: &str = r#"# Apply Specification-Refinement Findings
 
 You are editing an existing specification file in this repository. Apply the
@@ -2869,6 +2927,33 @@ file-editing tools. This is an EDIT task, not a rewrite task.
 
 ## Findings To Apply
 {{ISSUES_LIST}}
+"#;
+
+/// Prompt for a bounded voice-repair pass: the apply agent already made the
+/// substantive edits, but a few added lines use history/changelog wording. Ask
+/// it to rephrase ONLY those lines in timeless design voice, changing nothing
+/// else — so one changelog slip does not discard an otherwise-complete round.
+const VOICE_REPAIR_AGENT_PROMPT: &str = r#"# Rephrase History-Voice Lines Into Design-as-Planned Voice
+
+The specification file below is almost complete, but a few lines you added use
+history/changelog wording. Rewrite ONLY those specific lines so they read as
+timeless design — describing what the system IS and DOES, not what changed.
+
+## Target File (edit this file in place)
+{{DOCUMENT_PATH}}
+
+## Absolute rules
+- Change ONLY the flagged lines below. Preserve every other line exactly.
+- Do NOT delete content or drop any requirement. Keep the same meaning; only
+  the framing changes from "this was changed/updated/previously X" to a plain
+  present-tense statement of the design.
+- Do NOT use history/changelog wording (previously, was updated, we fixed,
+  changed from, addresses issue, per the review, changelog, …). State each fact
+  as if it were always the plan.
+- Do NOT commit; leave the edited file in the working tree.
+
+## Flagged lines (rephrase each in place)
+{{FLAGGED_LINES}}
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3429,49 +3514,71 @@ where
     Ok(touched)
 }
 
-/// Reject changelog/history narration in newly-added lines so refined specs
-/// read as a timeless design-as-planned document rather than a diff log.
+/// Changelog/history-narration markers that must not appear in newly-added
+/// spec lines, so refined specs read as a timeless design-as-planned document
+/// rather than a diff log.
 ///
 /// The markers are PHRASE-scoped, not bare words. An earlier version banned the
-/// bare substrings `"fixed"` and `"updated"`, which false-positived on ordinary
-/// design prose — a real dogfood round aborted on the legitimate line "…the
-/// external anchor updated to the joined head" (runtime behavior, not edit
-/// history), and "a fixed-size window" / "the lease is removed" would trip it
-/// too. Scoping to phrases like "was updated" / "we fixed" catches the edit
-/// narration ("this section was updated to add X", "we fixed the issue") while
-/// leaving domain prose alone. A single fatal marker used to nuke an entire
-/// otherwise-successful apply round, so the bar must be a genuine changelog tell.
-fn lint_design_as_planned_voice(original: &str, updated: &str) -> Result<()> {
+/// bare substrings `"fixed"`, `"updated"`, and `"previously"`, which false-
+/// positived on ordinary design prose — real dogfood rounds aborted on the
+/// legitimate lines "…the external anchor updated to the joined head" (runtime
+/// behavior, not edit history) and "…previously seen for that lease" (a prior
+/// runtime observation). Scoping to phrases like "was updated" / "we fixed" /
+/// "previously documented" catches the edit narration ("this section was
+/// updated to add X", "we fixed the issue") while leaving domain prose alone.
+/// Because a single fatal marker discards an entire otherwise-complete apply,
+/// the production apply path repairs violations (see `apply_findings_with_agent`)
+/// rather than aborting on the first slip.
+const DESIGN_VOICE_BANNED_MARKERS: &[&str] = &[
+    "previously documented",
+    "previously said",
+    "previously specified",
+    "previously stated",
+    "previously required",
+    "changed from",
+    "addresses issue",
+    "addresses the issue",
+    "review found",
+    "as noted in the review",
+    "per the review",
+    "changelog",
+    "was updated",
+    "has been updated",
+    "now updated",
+    "we updated",
+    "updated to reflect",
+    "updated to address",
+    "was fixed",
+    "has been fixed",
+    "now fixed",
+    "we fixed",
+];
+
+/// Collect every design-as-planned voice violation in the lines added between
+/// `original` and `updated`, as `(banned marker, offending line)` pairs. Empty
+/// when the added prose is clean. Shared by the fatal lint and the apply-path
+/// repair loop.
+fn design_voice_violations(original: &str, updated: &str) -> Vec<(&'static str, String)> {
+    let mut violations = Vec::new();
     for added_line in added_lines(original, updated) {
         let lowered = added_line.to_lowercase();
-        for banned in [
-            "previously",
-            "changed from",
-            "addresses issue",
-            "addresses the issue",
-            "review found",
-            "as noted in the review",
-            "per the review",
-            "changelog",
-            "was updated",
-            "has been updated",
-            "now updated",
-            "we updated",
-            "updated to reflect",
-            "updated to address",
-            "was fixed",
-            "has been fixed",
-            "now fixed",
-            "we fixed",
-        ] {
-            if lowered.contains(banned) {
-                anyhow::bail!(
-                    "design-as-planned voice violation: found banned history marker {:?} in added line {:?}",
-                    banned,
-                    added_line.trim()
-                );
-            }
+        if let Some(banned) = DESIGN_VOICE_BANNED_MARKERS.iter().find(|b| lowered.contains(**b)) {
+            violations.push((*banned, added_line.trim().to_string()));
         }
+    }
+    violations
+}
+
+/// Fatal wrapper over [`design_voice_violations`]: bail on the first violation.
+/// Used by the consolidate path and the retained whole-document apply; the
+/// production rigid apply path repairs instead of bailing.
+fn lint_design_as_planned_voice(original: &str, updated: &str) -> Result<()> {
+    if let Some((banned, line)) = design_voice_violations(original, updated).into_iter().next() {
+        anyhow::bail!(
+            "design-as-planned voice violation: found banned history marker {:?} in added line {:?}",
+            banned,
+            line
+        );
     }
     Ok(())
 }
@@ -5262,7 +5369,7 @@ mod tests {
     fn test_refine_apply_rejects_history_voice() {
         let err = lint_design_as_planned_voice(
             "# Architecture\n\n- Keep the first release simple.\n",
-            "# Architecture\n\n- Keep the first release simple.\n- Previously this section said one thing and now says another.\n",
+            "# Architecture\n\n- Keep the first release simple.\n- This section was updated to say another thing.\n",
         )
         .unwrap_err();
         assert!(err.to_string().contains("design-as-planned voice violation"));
@@ -5310,6 +5417,32 @@ mod tests {
                 "expected {bad:?} to trip the voice lint"
             );
         }
+    }
+
+    // The repair loop consumes `design_voice_violations`: it must return EVERY
+    // offending added line paired with the marker it tripped (so the repair
+    // prompt can list them all), and nothing for clean prose.
+    #[test]
+    fn test_design_voice_violations_collects_all_flagged_lines() {
+        let original = "# S\n\n- Baseline.\n";
+        let updated = "# S\n\n- Baseline.\n\
+            - The anchor is updated to the joined head.\n\
+            - This section was updated to add fencing.\n\
+            - A fixed-size window bounds the buffer.\n\
+            - We fixed the ordering bug.\n";
+        let violations = design_voice_violations(original, updated);
+        let markers: Vec<&str> = violations.iter().map(|(m, _)| *m).collect();
+        // Only the two changelog-narration lines are flagged; the design-prose
+        // "updated to the joined head" and "fixed-size window" lines are clean.
+        assert_eq!(
+            markers,
+            vec!["was updated", "we fixed"],
+            "got {violations:?}"
+        );
+        assert!(
+            design_voice_violations(original, "# S\n\n- Baseline.\n- All-clean prose.\n")
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -7626,7 +7759,7 @@ write-off transition.\n";
                 "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n",
             ),
             String::from(
-                "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n- Previously the spec omitted retry limits, but now it uses bounded retries with exponential backoff.\n",
+                "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n- This section was updated to add bounded retries with exponential backoff.\n",
             ),
         ])));
 
