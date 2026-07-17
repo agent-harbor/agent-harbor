@@ -13,8 +13,6 @@ use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::net::IpAddr;
 #[cfg(unix)]
-use std::net::TcpListener;
-#[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(unix)]
@@ -23,6 +21,8 @@ use std::time::Duration;
 use anyhow::Context;
 use anyhow::Result;
 use clap::Args;
+#[cfg(unix)]
+use tokio::net::TcpListener;
 #[cfg(unix)]
 use tracing::warn;
 
@@ -425,17 +425,17 @@ pub(super) fn resolve_rest_port_pref(default_from_clap: Option<u16>) -> Option<u
 }
 
 #[cfg(unix)]
-pub(super) fn bind_rest_listener(
+pub(super) async fn bind_rest_listener(
     host: IpAddr,
     port_pref: Option<u16>,
 ) -> std::io::Result<TcpListener> {
     if let Some(port) = port_pref {
-        return TcpListener::bind((host, port));
+        return TcpListener::bind((host, port)).await;
     }
     let mut last_err: Option<std::io::Error> = None;
     for offset in 0..MAX_REST_PORT_ATTEMPTS {
         let port = DEFAULT_REST_PORT.saturating_add(offset);
-        match TcpListener::bind((host, port)) {
+        match TcpListener::bind((host, port)).await {
             Ok(l) => return Ok(l),
             Err(e) => last_err = Some(e),
         }

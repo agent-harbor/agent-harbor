@@ -573,9 +573,10 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         }
     }
 
-    // Probe a free REST port (drop the probe listener, then let the REST
-    // server re-bind it). The brief window between probe-drop and rebind
-    // is the same race the legacy `ah webui` had; not worse.
+    // Bind the REST listener once and retain it through server construction.
+    // In particular, port 0 must remain an atomic OS allocation: reading the
+    // assigned port and dropping the listener before `Server` re-binds would
+    // create a TOCTOU window where another process can claim the port.
     let (rest_endpoint, rest_join, rest_started_at) = if no_rest {
         (None, None, None)
     } else {
@@ -586,10 +587,10 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             );
         }
 
-        let probe = bind_rest_listener(rest_host, rest_port_pref)
+        let rest_listener = bind_rest_listener(rest_host, rest_port_pref)
+            .await
             .context("binding REST listener for daemon-hosted server")?;
-        let bound: SocketAddr = probe.local_addr().context("reading REST local_addr")?;
-        drop(probe);
+        let bound: SocketAddr = rest_listener.local_addr().context("reading REST local_addr")?;
         let started_at = Utc::now().to_rfc3339();
 
         // Persist the channels DB across daemon restarts.  ServerConfig's
@@ -807,6 +808,10 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 .await
                 .context("constructing REST server dependencies")?;
         let mut state = deps.into_state();
+        // ServerConfig already carries the concrete address assigned to the
+        // retained listener. Publish the same port through AppState so task
+        // callbacks and the scheduled-task dispatcher never fall back to 0.
+        state.server_port = Some(bound.port());
         recording_index_pool = Some(state.db.pool().clone());
         state.tray_metrics = Some(tray_metrics.clone());
 
@@ -1460,7 +1465,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 );
             } else {
                 let prewarm_db_path = lease_db_path.clone();
-                let server_url = format!("http://{}:{}", rest_host, bound.port());
+                let server_url = format!("http://{bound}");
                 tokio::spawn(async move {
                     let prewarm_cloud = std::env::var("AH_PREWARM_CLOUD")
                         .ok()
@@ -1604,19 +1609,23 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         let server = ah_rest_server::Server::with_state(server_config, state)
             .await
             .context("constructing ah_rest_server::Server")?;
+        let bound_server = server
+            .bind_with_listener(rest_listener)
+            .await
+            .context("attaching retained REST listener to daemon-hosted server")?;
 
         let join = tokio::spawn(async move {
-            server.run().await.context("daemon REST server exited with error")
+            bound_server.serve().await.context("daemon REST server exited with error")
         });
 
         info!(
-            host = %rest_host,
+            host = %bound.ip(),
             port = bound.port(),
             "daemon REST server listening"
         );
         (
             Some(RestEndpoint {
-                host: rest_host.to_string(),
+                host: bound.ip().to_string(),
                 port: bound.port(),
             }),
             Some(join),
