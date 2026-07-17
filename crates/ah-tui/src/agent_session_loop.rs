@@ -106,46 +106,32 @@ pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Resul
         deps.session_share_api,
         deps.session_id,
         deps.agent_display_name,
+        deps.live_pty_rx,
+        deps.keystroke_tx,
     )
     .await
 }
 
-/// Map a recorded session-event history into Agent Activity timeline rows
-/// (Session-Sharing M12). Reuses the single canonical
-/// [`task_event_to_activity_row`](crate::acp_client::task_event_to_activity_row)
-/// mapping — the same one the live ACP path uses — so a hydrated (replayed)
-/// timeline is identical to the one produced live. Events that do not map to a
-/// row (status/log/raw protocol details) are skipped. Entries are emitted at
-/// timestamp `0` so the whole recorded history is present the instant the
-/// viewer opens (order preserved by the stable sort in the playback scheduler).
-pub fn activity_entries_from_session_events(
-    events: &[ah_core::SessionEvent],
-) -> Vec<(u64, AgentActivityRow)> {
-    let mut tool_registry = std::collections::HashMap::new();
-    let mut entries = Vec::new();
-    for event in events {
-        if let Some(row) = crate::acp_client::task_event_to_activity_row(event, &mut tool_registry)
-        {
-            entries.push((0u64, row));
-        }
-    }
-    entries
-}
-
-/// Assemble [`AgentSessionDependencies`] for viewing a *remote REST session* in
-/// the Agent Activity TUI with a live Share popup (Session-Sharing M12).
+/// Assemble [`AgentSessionDependencies`] for viewing a session over a **live
+/// in-process follower** (Session-Sharing M12 — the `ah session view` launch
+/// path). "Connecting to a shared session is the same as connecting to a local
+/// session": the native PTY-passthrough SessionViewer is the primary view, its
+/// vt100 grid is fed live from `live_pty_rx` (bytes decoded from the recorder's
+/// `ServerToFollower::PtyData` frames), and keys typed while it is active are
+/// forwarded back through `keystroke_tx` to the remote agent's PTY. The REST
+/// client is still threaded in as the Share-popup seam (`session_share_api`)
+/// with `session_id` set, so Ctrl+Alt+S mints / lists / revokes LIVE.
 ///
-/// This is the production launch-path seam used by `ah session view`: it threads
-/// the REST client in as `session_share_api` (so the Share popup mints / lists /
-/// revokes LIVE against the server) and sets `session_id` (so `open_share` binds
-/// to the right session), while pre-populating the timeline from the session's
-/// recorded history via [`activity_entries_from_session_events`]. Because the
-/// deps are built here, this function is directly testable without driving the
-/// interactive terminal loop.
-pub fn build_remote_session_view_deps(
+/// `ui_mode: SessionViewer` makes the native view the initial active UI; the
+/// loop then seeds `native_terminal_seed = Some(<empty dump>)` so
+/// `has_native_view = true` and the F4 toggle / footer switch to the Agent
+/// Activity view stays reachable. Because the deps are built here, the launch
+/// path's Share-seam wiring is directly testable without driving the terminal.
+pub fn build_follower_session_view_deps(
     share_api: Arc<dyn crate::view_model::share_modal::SessionShareApi>,
     session_id: impl Into<String>,
-    history: &[ah_core::SessionEvent],
+    live_pty_rx: crossbeam_channel::Receiver<Vec<u8>>,
+    keystroke_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
 ) -> AgentSessionDependencies {
     let viewer_config = ViewerConfig {
         terminal_cols: 120,
@@ -172,11 +158,12 @@ pub fn build_remote_session_view_deps(
             bracketed_paste: true,
             ..crate::terminal::TerminalConfig::minimal()
         },
-        ui_mode: AgentSessionUiMode::AgentActivity,
-        activity_entries: activity_entries_from_session_events(history),
+        // Native PTY-passthrough viewer is the initial active UI (live output).
+        ui_mode: AgentSessionUiMode::SessionViewer,
+        activity_entries: Vec::new(),
         live_activity_rx: None,
         prompt_tx: None,
-        // Read-only remote viewer: no task-entry composer.
+        // Read-only structured composer is not used; keystrokes flow to the PTY.
         show_task_entry: false,
         terminal_link_spans: Vec::new(),
         workspace_root: None,
@@ -184,6 +171,8 @@ pub fn build_remote_session_view_deps(
         session_share_api: Some(share_api),
         session_id: Some(session_id.into()),
         agent_display_name: None,
+        live_pty_rx: Some(live_pty_rx),
+        keystroke_tx: Some(keystroke_tx),
     }
 }
 
@@ -292,6 +281,14 @@ pub struct AgentActivityParams {
     /// "Codex", "Claude Code"), used to name the destination TUI in the Activity
     /// view's footer switch affordance. `None` ⇒ "Switch to Native TUI".
     pub agent_display_name: Option<String>,
+    /// Live PTY-byte stream from an in-process follower (Session-Sharing M12).
+    /// Each chunk is fed into the native SessionViewer's vt100 grid via
+    /// `SwitchableSession::feed_pty_bytes`. `None` for pure replay / local.
+    pub live_pty_rx: Option<chan::Receiver<Vec<u8>>>,
+    /// Keystroke sink toward the in-process follower (Session-Sharing M12).
+    /// Wired into `SwitchableSession` so keys typed on the native view reach the
+    /// remote agent's PTY. `None` for read-only / local sessions.
+    pub keystroke_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
 }
 
 /// Run the Agent Activity loop. This function is designed to be called from a separate thread.
@@ -319,6 +316,8 @@ pub fn run_agent_activity_on_thread(params: AgentActivityParams) -> anyhow::Resu
         params.session_share_api,
         params.session_id,
         params.agent_display_name,
+        params.live_pty_rx,
+        params.keystroke_tx,
     )
 }
 
@@ -378,6 +377,12 @@ fn run_agent_activity_loop_sync(
     // lists / revokes against the right session; `None` for local sessions.
     session_id: Option<String>,
     agent_display_name: Option<String>,
+    // Session-Sharing M12: live in-process follower channels. `live_pty_rx`
+    // streams the remote recorder's PTY bytes into the native viewer's grid;
+    // `keystroke_tx` carries locally-typed keys back to the remote agent's PTY.
+    // Both `None` for pure replay / local sessions.
+    live_pty_rx: Option<chan::Receiver<Vec<u8>>>,
+    keystroke_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
 ) -> anyhow::Result<()> {
     use crate::switchable::{
         ActiveUi, CrosstermModeSwitch, NativeKeyOutcome, SwitchKeyOutcome, SwitchMouseOutcome,
@@ -466,6 +471,12 @@ fn run_agent_activity_loop_sync(
         has_native_view,
     );
     session.set_follower_split_mode(follower_split_mode);
+    // Session-Sharing M12: when attached to a live in-process follower, wire the
+    // keystroke sink so keys typed on the native PTY-passthrough view are encoded
+    // and forwarded to the remote agent's PTY (interactive shared session).
+    if let Some(tx) = keystroke_tx {
+        session.set_keystroke_tx(tx);
+    }
     // Name the destination TUI in the Activity view's footer switch affordance
     // (e.g. " F4 Switch to Codex TUI "); falls back to "Native" when unknown.
     session.set_agent_display_name(agent_display_name);
@@ -518,6 +529,13 @@ fn run_agent_activity_loop_sync(
 
     // Merge the live activity receiver with scenario playback receiver
     let rx_activity = live_activity_rx.unwrap_or(rx_activity);
+
+    // Live-PTY follower channel (Session-Sharing M12). When attached, the
+    // in-process follower (owned by the caller) sends decoded `PtyData` chunks
+    // here; the select loop feeds them into the native viewer's vt100 grid. When
+    // absent, we still create a channel and keep its sender alive so the select
+    // arm simply never fires (a disconnected receiver would busy-spin the loop).
+    let mut rx_pty_bytes: chan::Receiver<Vec<u8>> = live_pty_rx.unwrap_or_else(chan::never);
 
     // Input reader lives on a dedicated thread and sends to crossbeam channel.
     thread::spawn(move || {
@@ -852,6 +870,27 @@ fn run_agent_activity_loop_sync(
                 }
             }
 
+            recv(rx_pty_bytes) -> msg => {
+                match msg {
+                    Ok(bytes) => {
+                        // Session-Sharing M12: live remote PTY output. Feed it into
+                        // the native viewer's shared vt100 grid — this grows the
+                        // scrollback (so history navigation works) and is rendered
+                        // the moment the native view is active (M2 hidden-model
+                        // catch-up keeps it current even from the Activity view).
+                        session.feed_pty_bytes(&bytes);
+                        needs_redraw = true;
+                    }
+                    Err(_) => {
+                        // The follower exited (remote session ended / socket EOF).
+                        // Park this arm on a never-firing receiver so the
+                        // now-disconnected channel stops waking the select loop in
+                        // a busy spin.
+                        rx_pty_bytes = chan::never();
+                    }
+                }
+            }
+
             recv(rx_sudo_tick) -> _ => {
                 // Poll the broker's pending-request registry and auto-raise the
                 // approval dialog when a request is pending and none is shown.
@@ -1027,6 +1066,8 @@ async fn run_agent_activity_loop(
     session_share_api: Option<Arc<dyn crate::view_model::share_modal::SessionShareApi>>,
     session_id: Option<String>,
     agent_display_name: Option<String>,
+    live_pty_rx: Option<chan::Receiver<Vec<u8>>>,
+    keystroke_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
 ) -> anyhow::Result<()> {
     // Convert tokio mpsc to crossbeam channel via a bridge thread if needed
     let crossbeam_rx = if let Some(rx_live) = live_activity_rx {
@@ -1073,6 +1114,8 @@ async fn run_agent_activity_loop(
             session_share_api,
             session_id,
             agent_display_name,
+            live_pty_rx,
+            keystroke_tx,
         )
     })
     .await?
