@@ -994,7 +994,7 @@
 
 ** M14: Native Follower Viewer Scrubs via the Recording RPCs
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M13
    :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Following a Session: Leader Fast-Path vs Follower RPCs"]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]], [[file:CLI.md][CLI.md §"ah session view"]]
    :END:
@@ -1017,20 +1017,28 @@
       =navigate_to_previous/next_snapshot= reads. The =ah session view= launch
       path prefetches the index in =handle_session_view= and installs the source
       on the native model.
-    - [ ] Seeking to a moment that predates the follower's local scrollback issues the
+    - [X] Seeking to a moment that predates the follower's local scrollback issues the
       M13 seek-at-moment (or history-range) RPC and renders the returned state,
       instead of silently clamping to the buffered window. The seam is fully built
       and tested: scrubbing to a moment whose =anchor_byte < earliest_buffered_byte=
       raises =pending_seek= (mirroring the M12 Share intent/dispatch split); the
       event loop's =dispatch_recording_seek= performs the M13 seek RPC and
       =apply_seeked_state= renders the returned grid (=session_viewer.rs= draws
-      =scrub_grid()=). **Not yet functional in the shipping binary:** the
-      production =earliest_buffered_byte= floor is hardcoded to =0= in
-      =handle_session_view=, so every moment is treated as buffered and the seek
-      RPC never fires — a real long-running follower whose recording exceeds the
-      bounded (4 MiB / 1024-frame) passthrough backlog window will silently clamp
-      to the buffered window rather than seek. Wiring the real floor is an
-      Outstanding Task below.
+      =scrub_grid()=). **Now functional in the shipping binary:** the passthrough
+      recorder advertises the recording-byte offset of the earliest byte still in
+      its bounded (4 MiB / 1024-frame) session-socket backlog as a new, first-on-
+      attach =ServerToFollower::BacklogFloor { recording_byte_offset }= frame
+      (=crates/ah-passthrough-protocol/src/lib.rs=;
+      =crates/ah-recorder/src/passthrough_recorder.rs= tracks the absolute offset in
+      the same PTY-`Data` coordinate as a moment's =anchor_byte=, advancing it as
+      the ring evicts frames). The follower forwards it over a =backlog_floor_tx=
+      seam (=crates/ah-cli/src/show_execution.rs= =FollowerOptions=) and the viewer
+      loop raises =earliest_buffered_byte= to it
+      (=crates/ah-cli/src/session_cmd.rs= → =build_follower_session_view_deps= →
+      the =run_agent_activity_loop_sync= select arm), so a long-running follower
+      whose recording exceeds the backlog window now seeks to older moments instead
+      of clamping. When nothing has been evicted the floor is =0= (unchanged full
+      local scrollback).
     - [X] Leader detection: when the viewer *is* the leader (local recording present),
       it keeps the fast local-scroll path and does not issue RPCs. Followers use the
       RPC path. The choice is explicit and tested, not incidental. Selected at
@@ -1056,34 +1064,39 @@
       description: When the viewer is the session leader, snapshot scrubbing uses the local recording and issues no recording RPCs.
       status: passing
       file: crates/ah-tui/tests/session_follow_scrubbing.rs
+    - test_name: pre_backlog_seek_fires_in_production_path
+      description: Production path — a real passthrough hub whose backlog has evicted its earliest frames advertises a non-zero BacklogFloor; a real follower forwards it (earliest_buffered_byte > 0); scrubbing to a moment older than the floor raises pending_seek and the real dispatch_recording_seek issues the M13 seek RPC against a real rest-server and renders the historical grid.
+      status: passing
+      file: crates/ah-cli/tests/session_view_pre_backlog_seek.rs
+    - test_name: test_session_backlog_earliest_raw_offset_tracks_eviction
+      description: The passthrough backlog advertises the recording-byte offset of the earliest surviving byte, advancing it as frames evict (control frames add 0); the floor equals the sum of evicted raw PTY bytes.
+      status: passing
+      file: crates/ah-recorder/src/passthrough_recorder.rs
+    - test_name: server_to_follower_round_trip_all_variants
+      description: The new ServerToFollower::BacklogFloor frame round-trips over the wire; a companion assertion in typed_encoder_matches_task_manager_message_encoder + pre_refactor_bytes_decode_to_typed_frames proves it is byte-identical to the raw TaskManagerMessage::BacklogFloor(u64) encoding (backward-compatible SSZ union append).
+      status: passing
+      file: crates/ah-passthrough-protocol/src/lib.rs
 
 *** Outstanding Tasks
-    Three of the four deliverables — the RPC-sourced moment index, leader-vs-follower
-    detection, and live/RPC marker reconciliation — are fully implemented, wired into
-    the shipping =ah session view= launch path, and green. The pre-backlog seek is the
-    exception: its seam is complete and tested end-to-end (=pending_seek= →
-    =dispatch_recording_seek= → seek RPC → =apply_seeked_state= → =scrub_grid()=
-    render), but it does not yet engage in the production binary.
+    All four deliverables are met, wired into the shipping =ah session view= launch
+    path, and green — including the pre-backlog seek, which now fires in the
+    production binary (the passthrough advertises its backlog floor via the new
+    =ServerToFollower::BacklogFloor= frame and the follower raises
+    =earliest_buffered_byte= to it). No outstanding M14 tasks remain.
 
-    - **Wire =earliest_buffered_byte= to the follower's real backlog floor.**
-      =handle_session_view= hardcodes =earliest_buffered_byte = 0=, so the guard
-      =moment.anchor_byte < earliest_buffered_byte= is never true and the seek RPC
-      never fires in the shipping binary. Because the passthrough session-socket
-      backlog is a bounded ring (=session_socket_max_bytes= 4 MiB /
-      =session_socket_max_frames= 1024 — =crates/ah-recorder/src/passthrough_recorder.rs=),
-      a follower attaching to a session that has emitted more than that window
-      receives only recent output; scrubbing to older moments currently clamps to
-      the buffered window instead of seeking. This is **not a one-line change**: the
-      server→follower =ServerToFollower::PtyData(Vec<u8>)= frame
-      (=crates/ah-passthrough-protocol/src/lib.rs=) carries no PTY byte offset, so
-      the follower cannot locally derive the offset of the oldest byte it received.
-      Closing the gap needs either (a) the passthrough to tell the follower the
-      absolute byte offset of the first replayed backlog frame (a protocol
-      addition), or (b) the follower to compute the floor from the moment index's
-      =total_bytes= and a byte count it tracks from attach. Until then, deliverable
-      #2 ("seek before backlog") is functional only via the seam (exercised by
-      =test_follower_seek_before_backlog_fetches_and_renders=, which sets the floor
-      explicitly), not in a live session.
+    - (Resolved) **Wire =earliest_buffered_byte= to the follower's real backlog
+      floor.** Previously =handle_session_view= hardcoded =earliest_buffered_byte =
+      0=, so the =moment.anchor_byte < earliest_buffered_byte= guard never fired.
+      Closed by option (a) from the original note: the passthrough now tells the
+      follower the absolute recording-byte offset of the earliest byte in the
+      replayed backlog. =SessionBacklog= tracks that offset in the same PTY-`Data`
+      coordinate as a moment's =anchor_byte= (summing evicted =PtyData= raw byte
+      counts; control frames contribute 0), =serve_follower= emits it first on
+      attach as =ServerToFollower::BacklogFloor=, the follower forwards it over
+      =FollowerOptions::backlog_floor_tx=, and the viewer loop applies it via
+      =set_earliest_buffered_byte=. Existing followers (=ah show-sandbox-execution=)
+      tolerate the frame (ignored as a non-output control frame). Proven end-to-end
+      by =pre_backlog_seek_fires_in_production_path=.
 
 ** M15: Executor Delegation for Not-Locally-Held Recordings
    :PROPERTIES:
