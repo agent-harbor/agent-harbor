@@ -135,6 +135,19 @@ pub struct ResearchRefineArgs {
     #[arg(long, value_enum, default_value = "in-place")]
     pub working_copy: ah_fs_snapshots::WorkingCopyMode,
 
+    /// Delivery policy for the findings each round applies (orthogonal to
+    /// `--working-copy`). `commit` (default) commits each round to the current
+    /// branch; `no-commit` leaves edits uncommitted for review; `branch` commits
+    /// on a dedicated `spec-refine/<project>` branch; `pr` does `branch` then
+    /// prepares a pull request (best-effort `gh`).
+    #[arg(long, value_enum, default_value_t = crate::spec::DeliveryMode::Commit)]
+    pub delivery: crate::spec::DeliveryMode,
+
+    /// Optional suffix appended to the auto-generated `--delivery branch|pr`
+    /// branch name (`spec-refine/<project>-<suffix>`).
+    #[arg(long, value_name = "SUFFIX")]
+    pub delivery_branch_suffix: Option<String>,
+
     /// Remote/campaign REST server URL (skips auto-start of a local one).
     #[arg(long)]
     pub remote_server: Option<String>,
@@ -221,6 +234,8 @@ impl ResearchRefineArgs {
             pin_agent: self.pin_agent,
             model: self.model,
             working_copy: self.working_copy,
+            delivery: self.delivery,
+            delivery_branch_suffix: self.delivery_branch_suffix,
             remote_server: self.remote_server,
             dry_run: self.dry_run,
             output_dir: self.output_dir,
