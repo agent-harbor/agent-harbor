@@ -2504,6 +2504,10 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
             // name here; the Activity footer switch affordance falls back to
             // "Switch to Native TUI".
             agent_display_name: None,
+            // The ACP interactive path is not attached to an in-process follower
+            // (no live remote PTY stream, no keystroke forwarding).
+            live_pty_rx: None,
+            keystroke_tx: None,
             // Structured-only ACP session: no native view, so the footer's
             // right slot shows a passive ` <Agent> (ACP) ` label identifying the
             // bridged ACP agent (derived from the launch-command binary) instead

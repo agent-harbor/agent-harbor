@@ -1187,6 +1187,7 @@ dependencies = [
  "clap_complete",
  "colored",
  "config-core",
+ "crossbeam-channel",
  "crossterm 0.28.1",
  "dirs 5.0.1",
  "dunce",

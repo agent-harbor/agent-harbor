@@ -159,6 +159,43 @@ fn nonempty_env(name: &str) -> Option<String> {
         .and_then(|value| (!value.trim().is_empty()).then_some(value))
 }
 
+/// Resolve a local recorder session-socket path for the daemon's
+/// `OpenSessionSocketTunnel` resolver (Session-Sharing M12). Maps
+/// `(session_id, execution_id)` onto the on-disk topology written by
+/// `agent access-point` / `terminal_executor`:
+/// `$XDG_RUNTIME_DIR/ah-sess/<short-session-id>/<execution-id>.sock`. Returns a
+/// `String` error (the resolver's error channel) when the socket is absent.
+/// Build the daemon's `OpenSessionSocketTunnel` resolver (Session-Sharing M12).
+/// Exposed so the wiring is exercised by the same code the daemon runs (see the
+/// `session_view_remote_via_daemon` integration test), not a test-only copy.
+pub fn build_session_socket_resolver() -> ah_daemon::rpc::server::SessionSocketResolver {
+    Arc::new(|session_id: &str, execution_id: &str| {
+        let session_id = session_id.to_string();
+        let execution_id = execution_id.to_string();
+        Box::pin(async move { resolve_local_session_socket(&session_id, &execution_id) })
+    })
+}
+
+fn resolve_local_session_socket(
+    session_id: &str,
+    execution_id: &str,
+) -> std::result::Result<PathBuf, String> {
+    let short = &session_id[..8.min(session_id.len())];
+    let runtime_base = std::env::var("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp"));
+    let candidate = runtime_base.join("ah-sess").join(short).join(format!("{execution_id}.sock"));
+    if candidate.exists() {
+        Ok(candidate)
+    } else {
+        Err(format!(
+            "no session-socket registered for session={session_id} execution={execution_id} \
+             (expected {})",
+            candidate.display()
+        ))
+    }
+}
+
 #[cfg(unix)]
 fn resolve_presence_tick_interval() -> Duration {
     std::env::var("AH_PRESENCE_TICK_INTERVAL_MS")
@@ -1660,18 +1697,29 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     let control_pre = pre_iter.next().expect("control_sock pre-bound listener must be present");
     let task_manager_for_loop = task_manager.clone();
     let remote_workspace_for_loop = remote_workspace_proxy.clone();
+    // Session-Sharing M12: serve the M13e2 `OpenSessionSocketTunnel` RPC on the
+    // control socket so `ah session view --remote-via-daemon` can tunnel to a
+    // local recorder's session socket. The resolver maps
+    // `(session_id, execution_id)` → `$XDG_RUNTIME_DIR/ah-sess/<short>/<exec>.sock`
+    // (the topology `agent access-point` / `terminal_executor` write to). The
+    // cross-machine leg (executor CONNECT over QUIC, M13e2) stays the documented
+    // stub in `control_plane_wire`; this resolver only serves local sessions.
+    let session_socket_resolver = build_session_socket_resolver();
     handlers.push(ah_daemon::lifecycle::BoundListenerWithHandler::new(
         control_pre,
         move |stream| {
             let tm = task_manager_for_loop.clone();
             let remote_workspace = remote_workspace_for_loop.clone();
+            let resolver = session_socket_resolver.clone();
             async move {
-                if let Err(err) = ah_daemon::rpc::server::serve_control_socket_with_remote(
-                    tm,
-                    stream,
-                    remote_workspace,
-                )
-                .await
+                if let Err(err) =
+                    ah_daemon::rpc::server::serve_control_socket_with_remote_and_tunnel(
+                        tm,
+                        stream,
+                        remote_workspace,
+                        Some(resolver),
+                    )
+                    .await
                 {
                     warn!(?err, "control-socket session ended with error");
                 }
