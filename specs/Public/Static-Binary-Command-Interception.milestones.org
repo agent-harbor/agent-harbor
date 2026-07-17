@@ -300,7 +300,25 @@
       lookback unit tests (frame-setup nr / basic-block boundary / non-~movz~ x8);
       the synthetic ~svc_off=4~ exec-route fixture unregressed; 0 failed, 0 ignored,
       no hang; ~cargo build~ warning-clean; shim stays ~0 DT_NEEDED~.
-    - [ ] Run the ~remote_agent_matrix~ static-hybrid cells on an ARM64 runner.
+    - [X] Run the ~remote_agent_matrix~ static-hybrid cells on an ARM64 runner.
+      SBI-A (REAL grok native-TUI end-to-end, GREEN on aarch64 HW): the real-grok
+      native-TUI static-hybrid cell ~remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs_hybrid~
+      now PASSES on aarch64 (~sbi-arm~ VM, ~ptrace_scope=1~) — real grok 0.2.101
+      driven UNDER ~ah agent static-hybrid~ (not a synthetic fixture), its
+      ~execve~ body-patched IN-PROCESS, the marker + daemon nonce landing on the
+      REAL remote FS, over a scripted LLM proxy (no credentials). The cell's own
+      integration assertions prove the mechanism breadcrumb shows INJECT (not
+      FALLBACK), ~patched>=1~, ~backstop_armed=true~. The wiring fix: the CLI
+      wrapper ~crates/ah-cli/src/agent/static_hybrid.rs~ bailed on aarch64 before
+      reaching the already-working ~ah_static_inject::run_hybrid_launch~ engine;
+      its ~cfg~ gates (dispatch + ~run_linux~ + ~mechanism_log~) were WIDENED from
+      ~target_arch = "x86_64"~ to ~any(x86_64, aarch64)~ (x86_64 codegen
+      byte-identical). On aarch64 the hybrid failure paths ~bail!~ LOUD with NO
+      supervisor fallback (~ExecSupervisor~ / ~static_supervise.rs~ is x86_64-only
+      and unported), so the caller falls back to ACP, never running the static
+      agent un-intercepted. HONEST scope: the DEFAULT-method (supervisor)
+      native-TUI grok cell remains x86_64-only (the ~ExecSupervisor~ is not
+      ported); the HYBRID path is the aarch64 one that is green.
     - Hand-off: point an agent on an ARM64 Linux host at this milestone; sequence mirrors x86_64 (H1→H2→H3→H4; F1/F2/F3 are mostly arch-agnostic once GETREGSET lands). ARM64 infra exists (an aarch64-linux portable daemon is bundled).
 
 ** M6: SBI-FU1 notifier-side redirect for missed write and connect
