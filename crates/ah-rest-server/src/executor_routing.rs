@@ -45,7 +45,8 @@ use std::sync::Arc;
 use ah_executor_control_proto::{
     BranchDiffPayload, BranchFilePayload, BranchFileWrittenPayload, BranchStatusPayload,
     BranchesPayload, CodecError, PullRpcError, PullRpcRequest, PullRpcResponse,
-    SessionDiffPathPayload, SessionDiffPayload, SessionFilePayload, SessionLogsPayload,
+    RecordingRpcPayload, SessionDiffPathPayload, SessionDiffPayload, SessionFilePayload,
+    SessionLogsPayload,
 };
 use async_trait::async_trait;
 use thiserror::Error;
@@ -392,6 +393,67 @@ impl<'a> TypedPullClient<'a> {
             PullRpcResponse::Error(e) => Err(e.into()),
             _ => Err(PullClientError::UnexpectedVariant {
                 method: "write_branch_file",
+            }),
+        }
+    }
+
+    /// Session-Sharing M15: fetch the executor-rendered recording moment
+    /// index for `session_id`.
+    pub async fn recording_moments(
+        &self,
+        session_id: String,
+    ) -> Result<RecordingRpcPayload, PullClientError> {
+        match self.inner.call(PullRpcRequest::GetRecordingMoments { session_id }).await? {
+            PullRpcResponse::RecordingMoments(p) => Ok(p),
+            PullRpcResponse::Error(e) => Err(e.into()),
+            _ => Err(PullClientError::UnexpectedVariant {
+                method: "get_recording_moments",
+            }),
+        }
+    }
+
+    /// Session-Sharing M15: seek-at-moment against the executor's recording.
+    /// `request_json` is a serialized `RecordingSeekRequest`.
+    pub async fn recording_seek(
+        &self,
+        session_id: String,
+        request_json: String,
+    ) -> Result<RecordingRpcPayload, PullClientError> {
+        match self
+            .inner
+            .call(PullRpcRequest::RecordingSeek {
+                session_id,
+                request_json,
+            })
+            .await?
+        {
+            PullRpcResponse::RecordingSeek(p) => Ok(p),
+            PullRpcResponse::Error(e) => Err(e.into()),
+            _ => Err(PullClientError::UnexpectedVariant {
+                method: "recording_seek",
+            }),
+        }
+    }
+
+    /// Session-Sharing M15: bounded history range from the executor's
+    /// recording. `query_json` is a serialized `RecordingHistoryQuery`.
+    pub async fn recording_history(
+        &self,
+        session_id: String,
+        query_json: String,
+    ) -> Result<RecordingRpcPayload, PullClientError> {
+        match self
+            .inner
+            .call(PullRpcRequest::GetRecordingHistory {
+                session_id,
+                query_json,
+            })
+            .await?
+        {
+            PullRpcResponse::RecordingHistory(p) => Ok(p),
+            PullRpcResponse::Error(e) => Err(e.into()),
+            _ => Err(PullClientError::UnexpectedVariant {
+                method: "get_recording_history",
             }),
         }
     }

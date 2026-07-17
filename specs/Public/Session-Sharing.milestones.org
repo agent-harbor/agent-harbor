@@ -1100,7 +1100,7 @@
 
 ** M15: Executor Delegation for Not-Locally-Held Recordings
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M13
    :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Following a Session: Leader Fast-Path vs Follower RPCs"]], [[file:Executor-Enrollment.md][Executor-Enrollment.md]], [[file:Auto-Daemonization.md][Auto-Daemonization.md]]
    :END:
@@ -1114,24 +1114,74 @@
     machine B correctly scrubs a session whose leader is machine A.
 
 *** Deliverables
-    - [ ] The recording RPC handlers resolve the session's executor via the existing
+    - [X] The recording RPC handlers resolve the session's executor via the existing
       routing (Executor-Enrollment); when the local aggregated recording is absent or
       lags the live tail, forward the RPC to the executor's daemon and relay the
-      response, rather than answering from a stale/partial local copy.
-    - [ ] The executor (leader daemon) exposes the same moment-index / seek /
+      response, rather than answering from a stale/partial local copy. The
+      =LocalRecording::NotHeld= 404 seam is replaced with the exact
+      =get_session_diff= dispatch shape — =ExecutorSessionRouter::route_session= →
+      presence-gated =resolve_executor_dispatch= → typed pull-RPC client
+      (=TypedPullClient::recording_moments/recording_seek/recording_history= over
+      =ExecutorPullClient=) → =map_pull_error= / =executor_unreachable_response=. A
+      genuine 404 is returned only when there is no route AND no local recording.
+      (=crates/ah-rest-server/src/handlers/recording_rpc.rs= =try_delegate_recording=;
+      new =PullRpcRequest::{GetRecordingMoments,RecordingSeek,GetRecordingHistory}= +
+      =RecordingRpcPayload= in =crates/ah-executor-control-proto/src/lib.rs=; typed
+      client methods in =crates/ah-rest-server/src/executor_routing.rs=.)
+    - [-] The executor (leader daemon) exposes the same moment-index / seek /
       history handlers over its control surface so the delegated call reuses one
       implementation (the M13 handler runs on whichever node holds the recording).
-    - [ ] Freshness policy: define when the server answers from its own aggregate vs
+      The delegated pull-RPC re-enters the SAME M13 read+replay+render code via the
+      shared =render_moment_index_from_dir= / =render_seek_from_dir= /
+      =render_history_from_dir= entry points (called by the local fast path and by the
+      executor-side =LocalServices::{get_recording_moments,recording_seek,
+      get_recording_history}= dispatch arms in
+      =crates/ah-cli/src/server/pull_rpc_dispatcher.rs=) — no forked second renderer.
+      **Honest gap:** only the pull-RPC *plumbing* is complete end-to-end — the proto
+      variants, the typed client, the dispatch arms, the shared renderer, and the
+      =LocalServices= trait methods (which default to =not_implemented=). The real
+      production executor daemon impl (=InVmLocalServices=, which *does* implement
+      =get_session_diff= / =get_session_logs= / =read_session_file= for real) does
+      **not** yet override the three recording methods, so a delegated recording RPC
+      hits the =not_implemented= default in production. The M15 delegation is verified
+      only through a test stub that renders via the shared =render_*_from_dir= code;
+      wiring the production =InVmLocalServices= render (which must reconcile the
+      in-VM =events.ahr= layout with the renderer's =recording.ahr= convention and
+      confirm the PassthroughRecorder emits the =RecSnapshot= records the moment
+      index depends on) is an Outstanding Task.
+    - [X] Freshness policy: define when the server answers from its own aggregate vs
       delegates (e.g. finalized recording → local; live/unfinalized → delegate), and
-      make it observable/testable.
+      make it observable/testable. Explicit predicate =answer_from_local_aggregate= /
+      =recording_finalized_locally=: answer locally only when the recording is held
+      AND =recordings_index.finalized= is set; a not-held or still-live/unfinalized
+      recording defers to the executor's live tail. Directly asserted by
+      =test_moment_index_prefers_local_aggregate_when_finalized= (zero delegation).
 
 *** Verification
     - test_name: test_seek_delegates_to_executor_when_not_held_locally
       description: A follower's seek-at-moment for a session whose recording is not held by the front-door server is delegated to the session's executor and the executor-rendered state is relayed back.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_recording_delegation_m15.rs
     - test_name: test_moment_index_prefers_local_aggregate_when_finalized
       description: For a finalized session whose recording the server holds, the moment-index RPC is answered locally with no executor delegation.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_recording_delegation_m15.rs
+
+*** Outstanding Tasks
+    - Wire the production executor daemon impl =InVmLocalServices=
+      (=crates/ah-cli/src/server/in_vm_local_services.rs=) to override
+      =get_recording_moments= / =recording_seek= / =get_recording_history= by calling
+      the shared =render_*_from_dir= entry points against the executor's on-disk
+      recording, mirroring how it already implements =get_session_diff= /
+      =get_session_logs=. This is what makes the M15 delegation functional in
+      production; until then, a delegated recording RPC returns =not_implemented=.
+      The wiring must reconcile the in-VM recording layout (PassthroughRecorder writes
+      a single =events.ahr= under =pick_recordings_dir(session_id)=) with the shared
+      renderer's =<dir>/<session_id>/recording.ahr= convention — either by
+      parameterizing the recording filename or by confirming which on-disk artifact
+      carries the PTY =RecData= / =RecResize= / =RecSnapshot= records the moment index
+      and seek grid replay require — and validate it end-to-end against a real in-VM
+      recording (the current M15 tests only exercise the front-door relay via a stub).
 
 ** M16: Filesystem-Moment Integration and Seek Control (Optional)
    :PROPERTIES:

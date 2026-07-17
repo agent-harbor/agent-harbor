@@ -40,9 +40,12 @@
 use crate::ServerResult;
 use crate::ahr_events::is_safe_session_id_component;
 use crate::error::ServerError;
-use crate::handlers::sessions::require_tenant_session;
+use crate::executor_routing::{DispatchDecision, ExecutorRoute, resolve_executor_dispatch};
+use crate::handlers::sessions::{
+    executor_unreachable_response, map_pull_error, require_tenant_session,
+};
 use crate::state::AppState;
-use ah_local_db::TenantContext;
+use ah_local_db::{RecordingsIndexStore, TenantContext};
 use ah_recorder::{AhrEvent, AhrReader, InMemoryLineIndex, TerminalState};
 use ah_rest_api_contract::{
     RecordingHistoryEvent, RecordingHistoryQuery, RecordingHistoryResponse, RecordingMoment,
@@ -50,9 +53,11 @@ use ah_rest_api_contract::{
 };
 use axum::{
     Extension, Json,
-    extract::{Path, Query, State},
+    extract::{Path as AxumPath, Query, State},
+    response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use std::path::Path;
 
 /// Outcome of resolving a session's recording on this server.
 enum LocalRecording {
@@ -85,14 +90,14 @@ enum Stop {
     End,
 }
 
-/// Build the on-disk path to a session's `recording.ahr`.
+/// Build the on-disk path to a session's `recording.ahr` under `recordings_dir`.
 ///
 /// `session_id` is validated as a single safe path component (defense in depth
 /// against traversal); production ids are UUIDs or `mux:*` identifiers.
-fn recording_ahr_path(state: &AppState, session_id: &str) -> ServerResult<std::path::PathBuf> {
-    let recordings_dir = state.config.recordings_dir.as_ref().ok_or_else(|| {
-        ServerError::NotImplemented("recordings_dir not configured on this server".into())
-    })?;
+fn recording_ahr_path_in(
+    recordings_dir: &Path,
+    session_id: &str,
+) -> ServerResult<std::path::PathBuf> {
     if !is_safe_session_id_component(session_id) {
         return Err(ServerError::BadRequest(format!(
             "unsafe session id path component: {session_id}"
@@ -101,12 +106,20 @@ fn recording_ahr_path(state: &AppState, session_id: &str) -> ServerResult<std::p
     Ok(recordings_dir.join(session_id).join("recording.ahr"))
 }
 
-/// Resolve a session's recording, reading it from local storage when held.
+/// Resolve a session's recording from a given `recordings_dir`, reading it from
+/// local storage when held. Returns [`LocalRecording::NotHeld`] when no
+/// `recording.ahr` exists there.
 ///
-/// Returns [`LocalRecording::NotHeld`] when no `recording.ahr` exists for the
-/// session on this server — the seam where M15 will add executor delegation.
-fn load_local_recording(state: &AppState, session_id: &str) -> ServerResult<LocalRecording> {
-    let path = recording_ahr_path(state, session_id)?;
+/// This is the shared M13 read+replay implementation. It is the ONE renderer
+/// that runs on whichever node holds the recording: the front-door handler
+/// calls it for the local fast path, and the executor's daemon calls the
+/// `render_*_from_dir` wrappers below when the front door delegates (so a
+/// delegated call re-enters the same code, not a fork).
+fn load_recording_from_dir(
+    recordings_dir: &Path,
+    session_id: &str,
+) -> ServerResult<LocalRecording> {
+    let path = recording_ahr_path_in(recordings_dir, session_id)?;
     if !path.exists() {
         return Ok(LocalRecording::NotHeld);
     }
@@ -121,6 +134,14 @@ fn load_local_recording(state: &AppState, session_id: &str) -> ServerResult<Loca
         ))
     })?;
     Ok(LocalRecording::Held(replay_recording(events)))
+}
+
+/// Resolve a session's recording from the server's configured `recordings_dir`.
+fn load_local_recording(state: &AppState, session_id: &str) -> ServerResult<LocalRecording> {
+    let recordings_dir = state.config.recordings_dir.as_ref().ok_or_else(|| {
+        ServerError::NotImplemented("recordings_dir not configured on this server".into())
+    })?;
+    load_recording_from_dir(recordings_dir, session_id)
 }
 
 /// Replay AHR events through a [`TerminalState`], recording each terminal
@@ -271,43 +292,58 @@ fn history_event(event: &AhrEvent) -> Option<RecordingHistoryEvent> {
     }
 }
 
-/// `GET /api/v1/sessions/{id}/recording/moments` — the terminal
-/// snapshot-moment index for a session the server holds a recording for.
-pub async fn recording_moments(
-    Extension(tenant_ctx): Extension<TenantContext>,
-    State(state): State<AppState>,
-    Path(session_id): Path<String>,
-) -> ServerResult<Json<RecordingMomentIndexResponse>> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-    let rec = match load_local_recording(&state, &session_id)? {
-        LocalRecording::Held(rec) => rec,
-        // M15: delegate to the executor here. Until then, 404.
-        LocalRecording::NotHeld => return Err(recording_not_held(&session_id)),
-    };
-
-    Ok(Json(RecordingMomentIndexResponse {
+/// Build the moment-index response from a replayed recording.
+fn build_moment_index(session_id: String, rec: ReplayedRecording) -> RecordingMomentIndexResponse {
+    RecordingMomentIndexResponse {
         session_id,
         initial_cols: rec.initial_cols,
         initial_rows: rec.initial_rows,
         total_bytes: rec.total_bytes,
         moments: rec.moments.into_iter().map(|(_, moment)| moment).collect(),
-    }))
+    }
 }
 
-/// `POST /api/v1/sessions/{id}/recording/seek` — the terminal state (rendered
-/// grid) and/or minimal AHR event range at a given moment.
-pub async fn recording_seek(
+/// `GET /api/v1/sessions/{id}/recording/moments` — the terminal
+/// snapshot-moment index.
+///
+/// M15 freshness policy: when the recording is held locally **and** finalized,
+/// the local aggregate is authoritative — answer from it and never consult the
+/// executor. Otherwise (not held, or held but still live/unfinalized) the
+/// session's executor holds the source of truth for the live tail, so delegate
+/// the RPC to it via the [`crate::executor_routing::ExecutorSessionRouter`] and
+/// relay the executor-rendered response — mirroring
+/// [`crate::handlers::sessions::get_session_diff`]. A genuine `404` is returned
+/// only when there is no route AND no local recording.
+pub async fn recording_moments(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
-    Path(session_id): Path<String>,
-    Json(request): Json<RecordingSeekRequest>,
-) -> ServerResult<Json<RecordingSeekResponse>> {
+    AxumPath(session_id): AxumPath<String>,
+) -> ServerResult<Response> {
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-    let rec = match load_local_recording(&state, &session_id)? {
-        LocalRecording::Held(rec) => rec,
-        LocalRecording::NotHeld => return Err(recording_not_held(&session_id)),
-    };
+    let local = load_local_recording(&state, &session_id)?;
 
+    if !answer_from_local_aggregate(&state, &session_id, &local).await {
+        if let Some(route) = route_for_session(&state, &session_id).await {
+            if let Some(resp) =
+                try_delegate_recording(&state, &session_id, &route, RecordingRpc::Moments).await?
+            {
+                return Ok(resp);
+            }
+        }
+    }
+
+    match local {
+        LocalRecording::Held(rec) => Ok(Json(build_moment_index(session_id, rec)).into_response()),
+        LocalRecording::NotHeld => Err(recording_not_held(&session_id)),
+    }
+}
+
+/// Build the seek response from a replayed recording and the seek request.
+fn build_seek_response(
+    session_id: String,
+    rec: &ReplayedRecording,
+    request: &RecordingSeekRequest,
+) -> ServerResult<RecordingSeekResponse> {
     // Resolve the seek target and where to stop the replay.
     let (moment, stop): (Option<RecordingMoment>, Stop) =
         if let Some(moment_id) = request.moment_id.as_deref() {
@@ -333,7 +369,7 @@ pub async fn recording_seek(
             (None, Stop::End)
         };
 
-    let (terminal, byte_pos) = render_up_to(&rec, &stop);
+    let (terminal, byte_pos) = render_up_to(rec, &stop);
     let anchor_byte = match &moment {
         Some(m) => m.anchor_byte,
         None => byte_pos,
@@ -343,10 +379,10 @@ pub async fn recording_seek(
     let include_events = request.include_events.unwrap_or(false);
 
     let grid = include_grid.then(|| render_grid(&terminal));
-    let events = include_events.then(|| collect_seek_events(&rec, &stop));
+    let events = include_events.then(|| collect_seek_events(rec, &stop));
 
     let (cols, rows) = terminal_dims(&terminal);
-    Ok(Json(RecordingSeekResponse {
+    Ok(RecordingSeekResponse {
         session_id,
         moment,
         anchor_byte,
@@ -354,33 +390,312 @@ pub async fn recording_seek(
         rows,
         grid,
         events,
-    }))
+    })
 }
 
-/// `GET /api/v1/sessions/{id}/recording/history` — a bounded AHR event range
-/// so a follower can extend its scrollback on demand.
-pub async fn recording_history(
+/// `POST /api/v1/sessions/{id}/recording/seek` — the terminal state (rendered
+/// grid) and/or minimal AHR event range at a given moment. Delegates to the
+/// session's executor under the M15 freshness policy (see [`recording_moments`]).
+pub async fn recording_seek(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
-    Path(session_id): Path<String>,
-    Query(query): Query<RecordingHistoryQuery>,
-) -> ServerResult<Json<RecordingHistoryResponse>> {
+    AxumPath(session_id): AxumPath<String>,
+    Json(request): Json<RecordingSeekRequest>,
+) -> ServerResult<Response> {
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-    let rec = match load_local_recording(&state, &session_id)? {
-        LocalRecording::Held(rec) => rec,
-        LocalRecording::NotHeld => return Err(recording_not_held(&session_id)),
-    };
+    let local = load_local_recording(&state, &session_id)?;
 
+    if !answer_from_local_aggregate(&state, &session_id, &local).await {
+        if let Some(route) = route_for_session(&state, &session_id).await {
+            if let Some(resp) =
+                try_delegate_recording(&state, &session_id, &route, RecordingRpc::Seek(&request))
+                    .await?
+            {
+                return Ok(resp);
+            }
+        }
+    }
+
+    match local {
+        LocalRecording::Held(rec) => {
+            Ok(Json(build_seek_response(session_id, &rec, &request)?).into_response())
+        }
+        LocalRecording::NotHeld => Err(recording_not_held(&session_id)),
+    }
+}
+
+/// Build the history-range response from a replayed recording and query.
+fn build_history_response(
+    session_id: String,
+    rec: &ReplayedRecording,
+    query: &RecordingHistoryQuery,
+) -> RecordingHistoryResponse {
     let from_byte = query.from.unwrap_or(0);
     let to_byte = query.to.unwrap_or(rec.total_bytes);
-    let events = collect_history_events(&rec, &query);
+    let events = collect_history_events(rec, query);
 
-    Ok(Json(RecordingHistoryResponse {
+    RecordingHistoryResponse {
         session_id,
         from_byte,
         to_byte,
         events,
-    }))
+    }
+}
+
+/// `GET /api/v1/sessions/{id}/recording/history` — a bounded AHR event range
+/// so a follower can extend its scrollback on demand. Delegates to the
+/// session's executor under the M15 freshness policy (see [`recording_moments`]).
+pub async fn recording_history(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    AxumPath(session_id): AxumPath<String>,
+    Query(query): Query<RecordingHistoryQuery>,
+) -> ServerResult<Response> {
+    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let local = load_local_recording(&state, &session_id)?;
+
+    if !answer_from_local_aggregate(&state, &session_id, &local).await {
+        if let Some(route) = route_for_session(&state, &session_id).await {
+            if let Some(resp) =
+                try_delegate_recording(&state, &session_id, &route, RecordingRpc::History(&query))
+                    .await?
+            {
+                return Ok(resp);
+            }
+        }
+    }
+
+    match local {
+        LocalRecording::Held(rec) => {
+            Ok(Json(build_history_response(session_id, &rec, &query)).into_response())
+        }
+        LocalRecording::NotHeld => Err(recording_not_held(&session_id)),
+    }
+}
+
+// =============================================================================
+// M15 — shared render helpers + executor delegation
+// =============================================================================
+
+/// Session-Sharing M15 public render entry points. The executor's daemon calls
+/// these when the front-door server delegates a recording RPC (so the delegated
+/// call re-enters the SAME M13 read+replay+render code that the local fast path
+/// uses — one implementation, on whichever node holds the recording). `Ok(None)`
+/// means the recording is not held under `recordings_dir`.
+pub fn render_moment_index_from_dir(
+    recordings_dir: &Path,
+    session_id: &str,
+) -> ServerResult<Option<RecordingMomentIndexResponse>> {
+    match load_recording_from_dir(recordings_dir, session_id)? {
+        LocalRecording::Held(rec) => Ok(Some(build_moment_index(session_id.to_string(), rec))),
+        LocalRecording::NotHeld => Ok(None),
+    }
+}
+
+/// See [`render_moment_index_from_dir`]. Renders the seek-at-moment response.
+pub fn render_seek_from_dir(
+    recordings_dir: &Path,
+    session_id: &str,
+    request: &RecordingSeekRequest,
+) -> ServerResult<Option<RecordingSeekResponse>> {
+    match load_recording_from_dir(recordings_dir, session_id)? {
+        LocalRecording::Held(rec) => Ok(Some(build_seek_response(
+            session_id.to_string(),
+            &rec,
+            request,
+        )?)),
+        LocalRecording::NotHeld => Ok(None),
+    }
+}
+
+/// See [`render_moment_index_from_dir`]. Renders the bounded history range.
+pub fn render_history_from_dir(
+    recordings_dir: &Path,
+    session_id: &str,
+    query: &RecordingHistoryQuery,
+) -> ServerResult<Option<RecordingHistoryResponse>> {
+    match load_recording_from_dir(recordings_dir, session_id)? {
+        LocalRecording::Held(rec) => Ok(Some(build_history_response(
+            session_id.to_string(),
+            &rec,
+            query,
+        ))),
+        LocalRecording::NotHeld => Ok(None),
+    }
+}
+
+/// Which recording RPC to delegate. Seek/History borrow the decoded request so
+/// the front door forwards exactly what the follower asked for.
+enum RecordingRpc<'a> {
+    Moments,
+    Seek(&'a RecordingSeekRequest),
+    History(&'a RecordingHistoryQuery),
+}
+
+impl RecordingRpc<'_> {
+    fn method(&self) -> &'static str {
+        match self {
+            RecordingRpc::Moments => "get_recording_moments",
+            RecordingRpc::Seek(_) => "recording_seek",
+            RecordingRpc::History(_) => "get_recording_history",
+        }
+    }
+}
+
+/// M15 freshness policy predicate: answer from the local aggregate only when
+/// this server **holds** the recording AND it is **finalized** (the recorder
+/// has sealed it, so there is no newer live tail on the executor). A not-held
+/// or still-live/unfinalized recording must be answered by the executor —
+/// otherwise a follower could see a stale/partial view from a lagging local
+/// aggregate. The finalized flag is the authoritative
+/// `recordings_index.finalized` marker (Session-Sharing M4/M13).
+async fn answer_from_local_aggregate(
+    state: &AppState,
+    session_id: &str,
+    local: &LocalRecording,
+) -> bool {
+    if !matches!(local, LocalRecording::Held(_)) {
+        return false;
+    }
+    recording_finalized_locally(state, session_id).await
+}
+
+/// True when this server's `recordings_index` marks the session's recording
+/// finalized. A missing row (never registered / still streaming) is treated as
+/// not finalized, so the front door defers to the executor's live tail.
+async fn recording_finalized_locally(state: &AppState, session_id: &str) -> bool {
+    match RecordingsIndexStore::new(state.db.pool()).get(session_id).await {
+        Ok(Some(record)) => record.finalized,
+        Ok(None) => false,
+        Err(err) => {
+            tracing::warn!(
+                component = "recording-rpc",
+                session_id = %session_id,
+                error = %err,
+                "failed to read recordings_index finalized flag; treating as not finalized"
+            );
+            false
+        }
+    }
+}
+
+/// Resolve the session's executor route through the optional router.
+async fn route_for_session(state: &AppState, session_id: &str) -> Option<ExecutorRoute> {
+    let router = state.executor_session_router.as_ref()?;
+    router.route_session(session_id).await
+}
+
+/// Delegate a recording RPC to the session's executor and relay the rendered
+/// response — the exact dispatch shape used by
+/// [`crate::handlers::sessions::get_session_diff`]: presence-gated activation,
+/// [`resolve_executor_dispatch`], the typed pull-RPC client, and
+/// [`map_pull_error`] / [`executor_unreachable_response`] for the error paths.
+///
+/// Returns `Ok(None)` when the route resolves to `Local` (the router has no
+/// remote opinion) so the caller falls through to the local codepath.
+async fn try_delegate_recording(
+    state: &AppState,
+    session_id: &str,
+    route: &ExecutorRoute,
+    rpc: RecordingRpc<'_>,
+) -> ServerResult<Option<Response>> {
+    use crate::executor_routing::{current_presence, ensure_executor_available};
+
+    let executor_id_for_presence = match route {
+        ExecutorRoute::Executor { executor_id, .. } => Some(executor_id.clone()),
+        ExecutorRoute::Local => None,
+    };
+
+    // LR1: materialize a socket-activated executor and wait for presence before
+    // dispatching, exactly as the diff path does.
+    if let Some(id) = executor_id_for_presence.as_deref() {
+        let current = current_presence(state.executor_presence.as_ref(), id).await;
+        let needs_activation = !matches!(
+            current,
+            Some(
+                crate::executor_presence::ExecutorPresence::Available
+                    | crate::executor_presence::ExecutorPresence::Degraded
+            )
+        );
+        if needs_activation {
+            if let Err(tag) = ensure_executor_available(
+                state.executor_presence.as_ref(),
+                state.executor_activator.as_ref(),
+                id,
+                state.executor_activation_wait,
+            )
+            .await
+            {
+                return Ok(Some(executor_unreachable_response(id, tag)));
+            }
+        }
+    }
+
+    let presence = match executor_id_for_presence.as_deref() {
+        Some(id) => current_presence(state.executor_presence.as_ref(), id).await,
+        None => None,
+    };
+
+    let method = rpc.method();
+    match resolve_executor_dispatch(route, presence.as_ref()) {
+        DispatchDecision::LocalFallback => Ok(None),
+        DispatchDecision::Unreachable {
+            executor_id,
+            presence,
+        } => Ok(Some(executor_unreachable_response(&executor_id, presence))),
+        DispatchDecision::Dispatch {
+            executor_id,
+            executor_session_id,
+            client,
+        } => {
+            let payload = match rpc {
+                RecordingRpc::Moments => client.recording_moments(executor_session_id).await,
+                RecordingRpc::Seek(request) => {
+                    let request_json = serde_json::to_string(request).map_err(|e| {
+                        ServerError::Internal(format!("failed to encode seek request: {e}"))
+                    })?;
+                    client.recording_seek(executor_session_id, request_json).await
+                }
+                RecordingRpc::History(query) => {
+                    let query_json = serde_json::to_string(query).map_err(|e| {
+                        ServerError::Internal(format!("failed to encode history query: {e}"))
+                    })?;
+                    client.recording_history(executor_session_id, query_json).await
+                }
+            }
+            .map_err(|e| map_pull_error(method, &executor_id, e))?;
+
+            Ok(Some(relay_recording_body(
+                session_id,
+                method,
+                &executor_id,
+                payload,
+            )?))
+        }
+    }
+}
+
+/// Relay the executor-rendered recording body verbatim, rewriting only the
+/// top-level `session_id` to the REST-facing id (so parent-recording aliases
+/// stay keyed by the URL id, exactly like `get_session_diff`).
+fn relay_recording_body(
+    session_id: &str,
+    method: &'static str,
+    executor_id: &str,
+    payload: ah_executor_control_proto::RecordingRpcPayload,
+) -> ServerResult<Response> {
+    let mut body: serde_json::Value = serde_json::from_str(&payload.body_json).map_err(|e| {
+        ServerError::Internal(format!(
+            "executor {executor_id} returned an undecodable {method} body: {e}"
+        ))
+    })?;
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert(
+            "sessionId".to_string(),
+            serde_json::Value::String(session_id.to_string()),
+        );
+    }
+    Ok(Json(body).into_response())
 }
 
 /// Collect the minimal `Data`/`Resize` events needed to render the state at a
