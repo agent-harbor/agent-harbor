@@ -1577,7 +1577,7 @@ impl SpecRefineArgs {
                     counter += 1;
                     findings.push(EvaluatedFinding {
                         finding_id: format!("F{counter}"),
-                        severity: "unset".to_string(),
+                        severity: triaged.severity,
                         reviewer: reviewer.distinct_perspective_key.clone(),
                         location: triaged.location,
                         section: triaged.section,
@@ -3058,10 +3058,14 @@ Judge each finding against the current subsystem bundle without assuming it is a
 
 Return one item per finding in this exact format:
 - STATUS: ACCEPT|ALREADY_PRESENT
+  SEVERITY: critical|high|medium|low
   LOCATION: <document path>
   SECTION: <section heading or NEW SECTION>
   SUMMARY: <one-line summary>
   INSTRUCTION: <design-as-planned update instruction>
+
+SEVERITY carries the review's severity for that finding, lower-cased
+(one of critical, high, medium, low).
 
 ## Current subsystem bundle
 {{SUBSYSTEM_BUNDLE}}
@@ -3182,6 +3186,10 @@ struct TriagedFinding {
     section: String,
     summary: String,
     instruction: String,
+    /// The reviewer's severity for this finding (`critical|high|medium|low`,
+    /// lower-cased). Defaults to `"unset"` when a triage block omits SEVERITY
+    /// (older triage output) so the mechanical apply path stays back-compatible.
+    severity: String,
 }
 
 fn render_external_design_review_prompt(bundle_content: &str, persona: &str) -> String {
@@ -3679,11 +3687,18 @@ fn parse_triaged_findings(content: &str) -> Result<Vec<TriagedFinding>> {
         if !block.contains("STATUS: ACCEPT") {
             continue;
         }
+        // SEVERITY is optional for back-compat with older triage output; when a
+        // block omits it we default to "unset" rather than hard-erroring. When
+        // present, normalize to lower-case so `:severity:` values are consistent.
+        let severity = extract_triage_field(&block, "SEVERITY")
+            .map(|value| value.trim().to_ascii_lowercase())
+            .unwrap_or_else(|_| "unset".to_string());
         findings.push(TriagedFinding {
             location: extract_triage_field(&block, "LOCATION")?,
             section: extract_triage_field(&block, "SECTION")?,
             summary: extract_triage_field(&block, "SUMMARY")?,
             instruction: extract_triage_field(&block, "INSTRUCTION")?,
+            severity,
         });
     }
     Ok(findings)
@@ -3773,6 +3788,7 @@ impl EvaluatedFinding {
             section: self.section.clone(),
             summary: self.summary.clone(),
             instruction: self.instruction.clone(),
+            severity: self.severity.clone(),
         }
     }
 }
@@ -5915,6 +5931,99 @@ mod tests {
         assert_eq!(parse_evaluation_org(&doc).unwrap(), findings);
     }
 
+    // M2: the triage output contract carries the review's severity per finding.
+    // `run_review_only` runs the unprimed triage, parses it with
+    // `parse_triaged_findings`, and threads each finding's severity onto the
+    // emitted `EvaluatedFinding` (instead of the old hardcoded "unset"). Feed a
+    // crafted triage output (with SEVERITY: lines, mixed case) into the
+    // deterministic parse and assert the per-finding severities, then assert the
+    // emitted findings.org carries the matching `:severity:` drawer values.
+    #[test]
+    fn test_triage_severity_flows_into_findings_org() {
+        let triage = "\
+- STATUS: ACCEPT
+  SEVERITY: CRITICAL
+  LOCATION: Platform-On-Prem-Migration.md
+  SECTION: APIs (new)
+  SUMMARY: Watermarking is not real attribution
+  INSTRUCTION: Reframe watermarking as audit metadata.
+- STATUS: ACCEPT
+  SEVERITY: Medium
+  LOCATION: Platform-On-Prem-Migration.md
+  SECTION: Hold precheck
+  SUMMARY: Vendor vs customer hold ambiguity
+  INSTRUCTION: Distinguish vendor-owned vs customer-owned holds.
+";
+        let triaged = parse_triaged_findings(triage).unwrap();
+        assert_eq!(triaged.len(), 2);
+        // Severity is captured and normalized to lower-case.
+        assert_eq!(triaged[0].severity, "critical");
+        assert_eq!(triaged[1].severity, "medium");
+
+        // Mirror the run_review_only body: build EvaluatedFindings carrying the
+        // triaged severity, then emit findings.org and assert the :severity:
+        // drawer reflects each reviewer's real severity.
+        let findings: Vec<EvaluatedFinding> = triaged
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| EvaluatedFinding {
+                finding_id: format!("F{}", i + 1),
+                severity: t.severity,
+                reviewer: "claude:reviewer".into(),
+                location: t.location,
+                section: t.section,
+                summary: t.summary,
+                problem: String::new(),
+                instruction: t.instruction,
+                verdict: None,
+                rationale: String::new(),
+                regraded_severity: None,
+            })
+            .collect();
+        let doc = emit_findings_org("OnPremMigration", 0, &findings);
+        assert!(
+            doc.contains(":severity: critical"),
+            "critical carried: {doc}"
+        );
+        assert!(doc.contains(":severity: medium"), "medium carried: {doc}");
+        assert!(
+            !doc.contains(":severity: unset"),
+            "no finding falls back to unset when SEVERITY is present: {doc}"
+        );
+
+        // The emitted doc round-trips back with the severities intact.
+        let parsed = parse_evaluation_org(&doc).unwrap();
+        assert_eq!(parsed[0].severity, "critical");
+        assert_eq!(parsed[1].severity, "medium");
+    }
+
+    // M2 back-compat: a triage block WITHOUT a SEVERITY line (older triage
+    // output) still parses — the finding defaults to "unset" rather than
+    // hard-erroring — while a sibling block that DOES carry SEVERITY is captured.
+    #[test]
+    fn test_triage_without_severity_defaults_to_unset() {
+        let triage = "\
+- STATUS: ACCEPT
+  LOCATION: A.md
+  SECTION: Legacy
+  SUMMARY: No severity emitted
+  INSTRUCTION: Do the thing.
+- STATUS: ACCEPT
+  SEVERITY: low
+  LOCATION: B.md
+  SECTION: Modern
+  SUMMARY: Severity emitted
+  INSTRUCTION: Do the other thing.
+";
+        let triaged = parse_triaged_findings(triage).unwrap();
+        assert_eq!(triaged.len(), 2);
+        assert_eq!(
+            triaged[0].severity, "unset",
+            "missing SEVERITY defaults to unset"
+        );
+        assert_eq!(triaged[1].severity, "low");
+    }
+
     // The evaluated form the primed supervisor writes back: verdicts, a regrade,
     // and cross-spec rationale ("already covered in a sibling spec") parse, and
     // only accepted findings feed the mechanical apply.
@@ -6063,12 +6172,14 @@ mod tests {
                     section: "APIs (new)".into(),
                     summary: "summary for F1".into(),
                     instruction: "instruction for F1".into(),
+                    severity: "high".into(),
                 },
                 TriagedFinding {
                     location: "B.md".into(),
                     section: "Second accepted".into(),
                     summary: "summary for F5".into(),
                     instruction: "instruction for F5".into(),
+                    severity: "high".into(),
                 },
             ],
             "rejected/deferred/pending findings are excluded from the apply set"
@@ -6243,6 +6354,7 @@ mod tests {
             section: "Reliability".to_string(),
             summary: "Define retry budgets.".to_string(),
             instruction: "Specify bounded retries with exponential backoff.".to_string(),
+            severity: "high".to_string(),
         };
 
         // ---- FAIL-BEFORE: the old chat-regenerate-and-write flow guts the file.

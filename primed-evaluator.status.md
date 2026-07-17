@@ -82,7 +82,7 @@ Verification: an automated test builds a temp project + a crafted evaluation.org
 weaken them); scoped clippy clean; NO `#[allow(dead_code)]` left on those two
 methods; full `cargo test -p ah-cli` green.
 
-### M2 — Carry reviewer severity into `findings.org` — Status: PENDING
+### M2 — Carry reviewer severity into `findings.org` — Status: VERIFIED
 
 Goal: `run_review_only` records each finding's real severity
 (`critical|high|medium|low`) instead of `"unset"`. Extend the triage output
@@ -184,3 +184,61 @@ convergence via the gate (reusing the existing gate/ledger test doubles); the
   (`/tmp/m1_verify_libtest_j4.log`), all 3 in unrelated `vm::recipe` /
   `agent::start` heavyweight tests, ZERO `spec::tests` failures. No M1
   regression. Committed.
+- 2026-07-17 (M2): Carried reviewer severity into `findings.org` in
+  `crates/ah-cli/src/spec.rs`. (1) `UNPRIMED_TRIAGE_PROMPT` now requires a
+  `SEVERITY: critical|high|medium|low` line per accepted finding (lower-cased,
+  derived from the review's severity); STATUS/LOCATION/SECTION/SUMMARY/
+  INSTRUCTION contract unchanged. (2) Added `severity: String` to
+  `TriagedFinding`; `parse_triaged_findings` extracts SEVERITY via the existing
+  `extract_triage_field`, trims + lower-cases it, and defaults to `"unset"` when
+  the block omits SEVERITY (back-compat, no hard-error) — LOCATION/SECTION/
+  SUMMARY/INSTRUCTION still hard-error if missing. (3) `run_review_only` now sets
+  `EvaluatedFinding.severity = triaged.severity` (was hardcoded `"unset"`).
+  (4) `EvaluatedFinding::to_triaged` now copies `severity` onto the produced
+  `TriagedFinding`. Fixed all `TriagedFinding { .. }` construction sites: the two
+  in `test_apply_findings_selects_only_accepted` (added `severity: "high"` — the
+  source EvaluatedFindings all use `severity: "high"`, so `to_triaged` yields
+  high) and the one in the gutting-floor apply test (`severity: "high"`). No test
+  assertion weakened; no `#[ignore]` added. New tests in `spec::tests`:
+  `test_triage_severity_flows_into_findings_org` (feeds crafted triage output
+  with mixed-case SEVERITY lines through `parse_triaged_findings`, asserts
+  `critical`/`medium` normalized, builds EvaluatedFindings the run_review_only
+  way, and asserts `emit_findings_org` output contains `:severity: critical` +
+  `:severity: medium` and NOT `:severity: unset`, round-tripping via
+  `parse_evaluation_org`) and `test_triage_without_severity_defaults_to_unset`
+  (mixed block — one without SEVERITY defaults to `"unset"`, sibling with
+  `SEVERITY: low` captured). Results (logs): `cargo fmt -p ah-cli` applied;
+  build `/tmp/m2_build.log` EXIT=0; scoped clippy
+  `cargo clippy -p ah-cli --lib --all-features --no-deps -- -D warnings`
+  `/tmp/m2_clippy.log` EXIT=0 (no ah-cli warnings; only pre-existing
+  ah-static-inject FORTIFY + sqlx-postgres future-incompat noise);
+  `cargo test -p ah-cli --lib spec::tests` `/tmp/m2_test.log` ->
+  `test result: ok. 56 passed; 0 failed; 0 ignored` (54 prior + 2 new). No
+  commit (per process rules).
+- 2026-07-17 (M2 VERIFY): Independently verified and committed. Confirmed:
+  (1) `UNPRIMED_TRIAGE_PROMPT` adds a `SEVERITY: critical|high|medium|low`
+  line per finding with the STATUS/LOCATION/SECTION/SUMMARY/INSTRUCTION
+  contract fully preserved (SEVERITY ADDED, nothing weakened/removed).
+  (2) `TriagedFinding.severity` added; `parse_triaged_findings` extracts
+  SEVERITY via `extract_triage_field`, trims + lower-cases, and defaults to
+  `"unset"` ONLY on absence (extractor `Err` -> unwrap_or_else), while
+  LOCATION/SECTION/SUMMARY/INSTRUCTION still hard-error via `?`.
+  (3) `run_review_only` (spec.rs:1580) now sets `severity: triaged.severity`
+  — grep confirms ZERO remaining hardcoded `severity: "unset"`.
+  (4) `to_triaged` copies severity; all 5 `TriagedFinding {` sites accounted
+  for (parse + to_triaged + 3 tests), each updated by ADDING the field.
+  New tests are honest: `test_triage_severity_flows_into_findings_org`
+  asserts CRITICAL/Medium normalize to critical/medium, flow through the
+  run_review_only construction into `emit_findings_org` as `:severity:
+  critical`/`:severity: medium` and NOT `:severity: unset`, round-tripping
+  via `parse_evaluation_org`; `test_triage_without_severity_defaults_to_unset`
+  asserts absent-SEVERITY -> `unset` with a sibling `low` still captured.
+  No `#[ignore]`, no tautologies, no existing assertion weakened. Working
+  tree scope OK: only spec.rs + status file are M2 changes; the stray
+  `agent-requests/codex/0.128.0/tools.json` (runner-generated) and the
+  `agent-harbor-public` gitlink (dirty content, unchanged SHA) were NOT
+  staged. Results (logs): `cargo fmt -p ah-cli -- --check`
+  `/tmp/m2_verify_fmt.log` EXIT=0; scoped clippy `/tmp/m2_verify_clippy.log`
+  EXIT=0 (no ah-cli warnings; only pre-existing sqlx-postgres future-incompat);
+  `cargo test -p ah-cli --lib spec::tests` `/tmp/m2_verify_spec.log` ->
+  `56 passed; 0 failed; 0 ignored` (54 prior + 2 new). VERIFIED + committed.
