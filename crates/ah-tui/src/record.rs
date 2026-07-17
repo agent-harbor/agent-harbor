@@ -4793,6 +4793,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 | Ok(TaskManagerMessage::RegisterRunner(_))
                                 | Ok(TaskManagerMessage::PassthroughPing(_))
                                 | Ok(TaskManagerMessage::PassthroughPong(_))
+                                | Ok(TaskManagerMessage::BacklogFloor(_))
                                 | Ok(TaskManagerMessage::DeliverQuestionAnswer(_)) => {
                                     // PTY recorder doesn't handle SendPrompt — that's
                                     // for the ACP launcher's socket reader.
@@ -7540,6 +7541,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             recording_moment_index: None,
             recording_seek_rpc: None,
             earliest_buffered_byte: 0,
+            backlog_floor_rx: None,
         };
         // Best-effort playback; don't fail the recording if the viewer errors.
         if let Err(err) = run_session_viewer(deps).await {

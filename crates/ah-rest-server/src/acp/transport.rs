@@ -2576,7 +2576,8 @@ fn should_fanout_terminal_message(msg: &TaskManagerMessage) -> bool {
         | TaskManagerMessage::RegisterRunner(_)
         | TaskManagerMessage::SessionEventSeq(_)
         | TaskManagerMessage::SendPrompt(_)
-        | TaskManagerMessage::DeliverQuestionAnswer(_) => false,
+        | TaskManagerMessage::DeliverQuestionAnswer(_)
+        | TaskManagerMessage::BacklogFloor(_) => false,
     }
 }
 
@@ -2626,7 +2627,8 @@ fn terminal_to_params(session_id: &str, msg: &TaskManagerMessage) -> Value {
         | TaskManagerMessage::RegisterRunner(_)
         | TaskManagerMessage::SessionEventSeq(_)
         | TaskManagerMessage::SendPrompt(_)
-        | TaskManagerMessage::DeliverQuestionAnswer(_) => json!({}),
+        | TaskManagerMessage::DeliverQuestionAnswer(_)
+        | TaskManagerMessage::BacklogFloor(_) => json!({}),
     }
 }
 
