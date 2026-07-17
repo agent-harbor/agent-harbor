@@ -1154,10 +1154,16 @@ impl SpecRefineArgs {
 
     /// `--loop agentic` (default): reuse the `ah implement` agentic runtime to
     /// launch a supervising agent that drives the refinement campaign live via
-    /// `ah spec` sub-tools, calling the rigid round machinery for mechanical
-    /// steps. The runtime supplies a shared campaign REST server, per-round
-    /// checkpoint discipline (each rigid round commits before the next), and an
-    /// external relaunch watchdog that resumes from the ledger after a crash.
+    /// `ah spec` sub-tools. The supervisor reads all specs, dispatches independent
+    /// reviewers (`ah spec refine --review-only`), JUDGES the findings under full
+    /// cross-spec understanding, and applies the accepted ones DIRECTLY with its
+    /// own edit tools. Because the supervisor itself decides when the critical
+    /// findings are exhausted, it ENDS ITS TURN NATURALLY — a clean supervisor
+    /// exit ends the command; the campaign is NOT relaunched merely because the
+    /// mechanical convergence gate has not flipped (that gate-driven stop belongs
+    /// to `--loop smart`). The runtime still supplies a shared campaign REST
+    /// server and an external relaunch watchdog that RESUMES the supervisor after
+    /// a CRASH (an unclean exit), so a session killed mid-turn stays resumable.
     async fn run_agentic(
         &self,
         config: &Config,
@@ -1212,15 +1218,23 @@ impl SpecRefineArgs {
         }
 
         // Ensure a shared campaign REST server (reused from the implement runtime)
-        // and drive the supervisor under the relaunch watchdog + per-round
-        // checkpoint discipline. The watchdog consults the ledger for terminal
-        // state, so a crashed supervisor is only relaunched while the campaign has
-        // not yet converged.
+        // and drive the supervisor under the relaunch watchdog. A CLEAN supervisor
+        // exit ends the command immediately (the supervisor decided its turn was
+        // done), so the watchdog only acts on an UNCLEAN exit — i.e. a crash. For
+        // the AGENTIC loop we deliberately DO NOT wire the ledger-convergence gate
+        // as the completion probe: doing so would keep relaunching the supervisor
+        // after a crash until the mechanical gate flips, which is the SMART loop's
+        // relaunch-until-converged behavior, not agentic. Passing `None` keeps the
+        // watchdog as PURE crash-resume — a supervisor killed mid-turn is still
+        // restarted (up to `max_relaunches`) and resumes off the durable ledger —
+        // while a natural turn-end (clean exit) ends the command with no forced
+        // relaunch. See `agentic_completion_probe` for the per-mode decision.
         let (campaign_api_url, campaign_server) =
             crate::implement::ensure_campaign_server(self.remote_server.as_deref())?;
 
         let ledger_for_probe = ledger_abs.clone();
-        let is_complete = move || refinement_ledger_fully_converged(&ledger_for_probe);
+        let ledger_gate = move || refinement_ledger_fully_converged(&ledger_for_probe);
+        let is_complete = agentic_completion_probe(self.loop_mode, &ledger_gate);
 
         let result = crate::implement::launch_agentic_supervisor(
             &crate::implement::AgenticSupervisorLaunch {
@@ -1232,7 +1246,7 @@ impl SpecRefineArgs {
                 campaign_label: &format!("project={project_name}"),
                 campaign_api_url: &campaign_api_url,
                 prompt: &prompt,
-                is_campaign_complete: Some(&is_complete),
+                is_campaign_complete: is_complete,
                 max_relaunches: SPEC_REFINE_MAX_RELAUNCHES,
                 auto_answer: self.auto_answer.as_deref(),
             },
@@ -4213,6 +4227,37 @@ pub(crate) fn refinement_ledger_fully_converged(ledger_path: &Path) -> bool {
         return false;
     };
     !ledger.subsystems.is_empty() && ledger.subsystems.iter().all(subsystem_has_converged)
+}
+
+/// Decide the relaunch watchdog's completion probe for a supervised campaign,
+/// per loop mode. This is the seam that distinguishes the loop taxonomy at the
+/// launch boundary:
+///
+/// - **Agentic** — the supervisor AGENT itself decides when to stop and ENDS
+///   ITS TURN NATURALLY (a clean exit ends the command). The watchdog must be
+///   PURE crash-resume, so we return `None`: no ledger-gate probe is consulted,
+///   and a crashed supervisor is relaunched only to recover the crash — never to
+///   force the mechanical convergence gate to flip.
+/// - **Smart** (M4) / any gate-driven mode — the mechanical convergence gate
+///   decides the terminal state, so we hand the `ledger_gate` probe to the
+///   watchdog: after an unclean exit, a converged ledger is treated as a benign
+///   completion and relaunch-until-converged is in effect.
+/// - **Rigid** — never launches a supervisor, so it has no probe (`None`).
+///
+/// Kept as a pure function over the loop mode + a gate closure so the per-mode
+/// completion contract is unit-testable without launching a supervisor.
+fn agentic_completion_probe<'a>(
+    loop_mode: SpecRefineLoopMode,
+    ledger_gate: &'a (dyn Fn() -> bool + 'a),
+) -> Option<&'a (dyn Fn() -> bool + 'a)> {
+    match loop_mode {
+        // Trust the supervisor's natural turn-end; watchdog is crash-resume only.
+        SpecRefineLoopMode::Agentic => None,
+        // Gate-driven modes let the ledger convergence gate declare completion.
+        SpecRefineLoopMode::Smart => Some(ledger_gate),
+        // Rigid does not run a supervisor at all.
+        SpecRefineLoopMode::Rigid => None,
+    }
 }
 
 /// Render the `subagent-spec-refinement.md` driver prompt with campaign vars
@@ -7249,10 +7294,16 @@ mod tests {
         }
     }
 
-    /// M5 e2e: the agentic supervisor drives real bundle→review→triage→apply→
-    /// consolidate rounds via the shared runtime's mechanical round tool and STOPS
-    /// exactly when the ledger's four convergence-gate signals are all satisfied —
-    /// not merely when a reviewer returns fewer items.
+    /// The MECHANICAL convergence engine (the gate-driven core that the rigid loop
+    /// runs and that the reserved Smart loop, M4, will drive in production) runs
+    /// real bundle→review→triage→apply→consolidate rounds and STOPS exactly when
+    /// the ledger's four convergence-gate signals are all satisfied — not merely
+    /// when a reviewer returns fewer items. NOTE (M3): this is the mechanical
+    /// gate-driven stop, which is distinct from the AGENTIC loop's natural
+    /// turn-end (the agentic supervisor ends on its OWN judgment; see
+    /// `test_agentic_completion_probe_is_natural_turn_end_not_ledger_gate`). This
+    /// in-process helper models the gate + relaunch engine, not the agentic
+    /// supervisor's completion predicate.
     #[tokio::test]
     async fn e2e_agentic_refine_drives_rounds_to_convergence() {
         let tmp = tempfile::tempdir().unwrap();
@@ -7350,9 +7401,18 @@ mod tests {
         assert!(subsystem.rounds[1].checkpoint_commit.is_some());
     }
 
-    /// M5: kill the supervising campaign mid-flight after N committed rounds; the
-    /// external relaunch watchdog restarts it and it resumes from the durable
-    /// ledger with all N rounds' commits intact — no lost or duplicated rounds.
+    /// CRASH-RESUME: kill the supervising campaign mid-flight after N committed
+    /// rounds; the external relaunch watchdog restarts it and it resumes from the
+    /// durable ledger with all N rounds' commits intact — no lost or duplicated
+    /// rounds. This is the crash-recovery behavior M3 PRESERVES for the agentic
+    /// loop: an unclean exit (crash) is still resumable. It is orthogonal to the
+    /// change M3 makes — M3 removes only the relaunch-UNTIL-the-ledger-gate-flips
+    /// stop from the agentic path (that gate-driven relaunch is the Smart loop's
+    /// job, M4), while keeping exactly this resume-after-crash discipline. The
+    /// resume here is driven by the mechanical convergence engine, which the rigid
+    /// and (future) Smart loops use; the agentic supervisor's own turn-end is
+    /// asserted separately in
+    /// `test_agentic_completion_probe_is_natural_turn_end_not_ledger_gate`.
     #[tokio::test]
     async fn test_agentic_refine_checkpoints_and_relaunches() {
         let tmp = tempfile::tempdir().unwrap();
@@ -8486,6 +8546,108 @@ write-off transition.\n";
             out.contains("## Additional reviewer guidance"),
             "dry-run framing:\n{out}"
         );
+    }
+
+    /// M3: the agentic loop trusts the supervisor's NATURAL turn-end. Its
+    /// relaunch watchdog must be PURE crash-resume, so the completion probe the
+    /// launch wires for `--loop agentic` must be `None` — it must NOT be the
+    /// `refinement_ledger_fully_converged` gate (that relaunch-until-converged
+    /// behavior belongs to the gate-driven Smart loop, M4). This asserts the
+    /// per-mode decision at the smallest seam: `agentic_completion_probe`.
+    #[test]
+    fn test_agentic_completion_probe_is_natural_turn_end_not_ledger_gate() {
+        // A gate closure that would report "converged" if it were ever consulted.
+        // If the agentic path wired this, a crashed-but-unconverged supervisor
+        // would be relaunched until it flipped — exactly the behavior M3 removes.
+        let always_converged: &(dyn Fn() -> bool) = &|| true;
+
+        // Agentic: NO ledger-gate probe. `None` => the watchdog only relaunches to
+        // recover a crash (bounded by max_relaunches), never to chase the gate; a
+        // clean turn-end ends the command.
+        let agentic = agentic_completion_probe(SpecRefineLoopMode::Agentic, always_converged);
+        assert!(
+            agentic.is_none(),
+            "agentic must NOT wire the ledger-convergence gate as the completion probe"
+        );
+
+        // Rigid never launches a supervisor => no probe.
+        let rigid = agentic_completion_probe(SpecRefineLoopMode::Rigid, always_converged);
+        assert!(rigid.is_none(), "rigid runs no supervisor");
+
+        // Smart (M4) is the gate-driven mode: it DOES hand the ledger gate to the
+        // watchdog so a converged ledger declares completion after an unclean exit.
+        let smart = agentic_completion_probe(SpecRefineLoopMode::Smart, always_converged);
+        assert!(
+            smart.is_some_and(|probe| probe()),
+            "smart must wire the ledger-convergence gate as the completion probe"
+        );
+    }
+
+    /// M3: the rendered agentic driver prompt must tell the supervisor to APPLY
+    /// accepted findings DIRECTLY with its own edit tools and to END ITS TURN
+    /// NATURALLY — and must NOT instruct the default flow to call
+    /// `--apply-findings` or to "stop only when the ledger reports convergence".
+    #[test]
+    fn test_agentic_driver_prompt_is_direct_apply_and_natural_turn_end() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        // Skip cleanly if the canonical workflow file is not resolvable from the
+        // test's manifest-relative repo root (keeps the unit test hermetic).
+        if !repo_root.join("ah-lib/workflows/subagent-spec-refinement.md").exists() {
+            eprintln!("workflow file not present under repo root; skipping");
+            return;
+        }
+        let ledger = repo_root.join(".spec-refinement/demo.milestones.org");
+        let workspace = repo_root.clone();
+        let rendered = render_spec_refinement_driver_prompt(
+            &repo_root,
+            "demo",
+            &ledger,
+            &workspace,
+            "claude",
+            false,
+            RefinementDomain::Spec,
+            None,
+        )
+        .expect("render agentic driver prompt");
+
+        // Direct-apply instruction is present.
+        assert!(
+            rendered.contains("APPLY the accepted")
+                || rendered.contains("APPLY the accepted survivors DIRECTLY"),
+            "prompt must instruct DIRECT application of accepted findings:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("--review-only"),
+            "prompt must dispatch reviewers via --review-only:\n{rendered}"
+        );
+
+        // Natural turn-end, not a forced mechanical-gate stop.
+        assert!(
+            rendered.contains("END YOUR TURN NATURALLY"),
+            "prompt must let the supervisor end its turn naturally:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("Stop only when the ledger reports convergence"),
+            "prompt must NOT force stopping at ledger convergence:\n{rendered}"
+        );
+
+        // Default flow must NOT instruct `--apply-findings`. It may appear only in
+        // the clearly-scoped optional scale note; assert it is not presented as the
+        // apply mechanism of the default flow.
+        assert!(
+            rendered.contains("Do NOT call `ah spec refine --apply-findings` in this"),
+            "prompt must steer the default flow away from --apply-findings:\n{rendered}"
+        );
+
+        // Placeholder variables must be fully substituted (no leaks) so parsing +
+        // rendering still works.
+        assert!(
+            !rendered.contains("${milestone_file_path}"),
+            "no ${{}} leaks"
+        );
+        assert!(!rendered.contains("${workspace}"));
+        assert!(!rendered.contains("${project_name}"));
+        assert!(rendered.contains("demo"), "project name substituted");
     }
 
     #[tokio::test]

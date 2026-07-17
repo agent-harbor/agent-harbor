@@ -94,7 +94,7 @@ Verification: a test that a review carrying severities yields `findings.org`
 with the correct `:severity:` per finding; existing triage/apply tests updated
 consistently (not weakened); full `cargo test -p ah-cli` green.
 
-### M3 — Agentic loop: direct-apply + natural turn-end — Status: PENDING
+### M3 — Agentic loop: direct-apply + natural turn-end — Status: VERIFIED
 
 Goal: rewrite `ah-lib/workflows/subagent-spec-refinement.md` so the supervisor:
 reads ALL specs first → runs `ah spec refine --review-only` per subsystem →
@@ -242,3 +242,105 @@ convergence via the gate (reusing the existing gate/ledger test doubles); the
   EXIT=0 (no ah-cli warnings; only pre-existing sqlx-postgres future-incompat);
   `cargo test -p ah-cli --lib spec::tests` `/tmp/m2_verify_spec.log` ->
   `56 passed; 0 failed; 0 ignored` (54 prior + 2 new). VERIFIED + committed.
+- 2026-07-17 (M3): Agentic loop now trusts the supervisor's NATURAL turn-end and
+  the workflow prompt tells the primed supervisor to APPLY findings DIRECTLY.
+  SUPERVISOR-CONTRACT DECISION + WHY: read `launch_agentic_supervisor`
+  (`crates/ah-cli/src/implement.rs`) — a CLEAN supervisor exit (`status.success()`)
+  ALREADY returns `Ok(())` immediately (line ~880), so a natural turn-end already
+  ends the command. The `is_campaign_complete` probe is consulted ONLY after an
+  UNCLEAN exit (a crash): if it reports true the crash is treated as benign;
+  otherwise the watchdog relaunches up to `max_relaunches`. The OLD agentic wiring
+  passed `is_campaign_complete: Some(&refinement_ledger_fully_converged)`, which
+  made a crashed-but-unconverged supervisor relaunch UNTIL the mechanical ledger
+  gate flipped — that is the Smart loop's relaunch-until-converged behavior, not
+  agentic. FIX: extracted a pure, unit-testable seam
+  `agentic_completion_probe(loop_mode, &ledger_gate) -> Option<&dyn Fn()->bool>`
+  in `spec.rs`: Agentic => `None` (pure crash-resume, no gate probe), Smart =>
+  `Some(ledger_gate)` (gate-driven, reserved for M4), Rigid => `None` (no
+  supervisor). `run_agentic` now wires `is_campaign_complete: is_complete` where
+  `is_complete = agentic_completion_probe(self.loop_mode, &ledger_gate)`, so the
+  agentic path passes `None`. CRASH-RESUME PRESERVED: `max_relaunches`
+  (`SPEC_REFINE_MAX_RELAUNCHES = 8`) is unchanged, so an UNCLEAN exit still
+  relaunches the supervisor (which resumes from the durable ledger + committed
+  spec edits); only the "relaunch to chase the gate" is removed — with `None` the
+  watchdog relaunches purely to recover a crash, and a clean turn-end ends the
+  command with no forced relaunch. Updated the `run_agentic` doc comment to state
+  the natural-turn-end + direct-apply contract.
+  WORKFLOW PROMPT: rewrote `ah-lib/workflows/subagent-spec-refinement.md`. The
+  supervisor now (1) READS ALL SPECS first (full cross-spec understanding),
+  (2) dispatches INDEPENDENT reviewers per subsystem via
+  `ah spec refine --review-only --reviewers …` (which writes `<bundle>.findings.org`
+  and applies nothing), (3) JUDGES each finding accept/reject/defer + severity
+  re-grade, REJECTING wrong/out-of-scope/already-covered-in-a-sibling-spec items,
+  (4) APPLIES accepted survivors DIRECTLY by editing spec files in place in
+  design-as-planned voice (explicit "Do NOT call `ah spec refine --apply-findings`
+  in this default flow"), and (5) ENDS ITS TURN NATURALLY when critical findings
+  are exhausted. Removed the "Stop only when the ledger reports convergence"
+  forcing; the ledger is now framed as a RECORD/comms channel, not a stop signal.
+  Preserved the fenced ```prompt block + all placeholders (`${milestone_file_path}`,
+  `${workspace}`, `${project_name}`, `${guidance}`, `${agent}`, `${agent_policy}`),
+  the "when a round needs a human" + "infrastructure is yours to fix" sections,
+  and added `--apply-findings` ONLY as a clearly-scoped OPTIONAL SCALE NOTE inside
+  the fenced block. Also refreshed the header table, Loop-Mode/Ground-Rules/
+  When-to-Use/Relationship prose to the new taxonomy.
+  TESTS: added `test_agentic_completion_probe_is_natural_turn_end_not_ledger_gate`
+  (asserts Agentic=>None, Rigid=>None, Smart=>Some(gate) at the smallest seam) and
+  `test_agentic_driver_prompt_is_direct_apply_and_natural_turn_end` (renders via
+  `render_spec_refinement_driver_prompt`; asserts direct-apply + `--review-only` +
+  "END YOUR TURN NATURALLY" present, "Stop only when the ledger reports
+  convergence" ABSENT, the default-flow steer away from `--apply-findings`
+  present, and no `${}` leaks). Did NOT delete/ignore the two existing agentic
+  tests: `e2e_agentic_refine_drives_rounds_to_convergence` and
+  `test_agentic_refine_checkpoints_and_relaunches` exercise the MECHANICAL
+  convergence engine (`run_agentic_campaign_with_query`, a `#[cfg(test)]` helper
+  modelling the gate + relaunch that rigid/future-Smart use) — their assertions
+  are intact and still pass; I only corrected their doc comments that mislabelled
+  the mechanical gate-stop / crash-resume as the AGENTIC loop's completion
+  contract, and cross-referenced the new probe test.
+  RESULTS (logs): `cargo fmt -p ah-cli` applied; build
+  `scripts/run-test-suite.sh cargo build -p ah-cli` EXIT=0 (`/tmp/m3_build_tail.log`);
+  scoped clippy `cargo clippy -p ah-cli --lib --all-features --no-deps -- -D
+  warnings` clean for ah-cli (`/tmp/m3_clippy_tail.log`; only pre-existing
+  ah-static-inject FORTIFY + sqlx-postgres future-incompat noise);
+  `cargo test -p ah-cli --lib spec::tests` `/tmp/m3_spec_test_tail.log` ->
+  `58 passed; 0 failed; 0 ignored` (56 prior + 2 new); integration
+  `cargo test -p ah-cli --test agentic_loop` `/tmp/m3_agentic_integration.log` ->
+  `4 passed; 0 failed`. End-to-end `ah spec refine … --loop agentic --dry-run`
+  confirms the rendered prompt has the new phrases and ZERO `${}` leaks
+  (`/tmp/m3dry_out.log`). No commit (per process rules). Platform gitlink NOT
+  touched.
+- 2026-07-17 (M3 VERIFY): Independently verified and committed. SUPERVISOR-CONTRACT
+  CONFIRMED by reading `launch_agentic_supervisor` (`crates/ah-cli/src/implement.rs`
+  :880-895): a CLEAN exit (`status.success()`) returns `Ok(())` IMMEDIATELY without
+  consulting `is_campaign_complete`; the probe is consulted ONLY after an UNCLEAN
+  (crash) exit, and only to treat a converged ledger as a benign completion —
+  otherwise the watchdog relaunches up to `max_relaunches`. So the impl's reading is
+  CORRECT: passing `None` for Agentic does NOT gate/break normal completion — a
+  natural turn-end still ends the command, and a crash still relaunches (pure
+  crash-resume). Confirmed `agentic_completion_probe` returns `None` for
+  Agentic+Rigid, `Some(gate)` for Smart; `run_agentic` wires it into
+  `is_campaign_complete` (was hardcoded `Some(&refinement_ledger_fully_converged)`).
+  CRASH-RESUME PRESERVED: `SPEC_REFINE_MAX_RELAUNCHES = 8` unchanged; the launch
+  still passes `max_relaunches: SPEC_REFINE_MAX_RELAUNCHES`. Smart still
+  `bail!("reserved")` (spec.rs:1148) — no M4 scope creep. Workflow prompt reviewed
+  in full: reads ALL specs first → `--review-only` → judge accept/reject/defer
+  (rejects wrong/out-of-scope/already-in-sibling) + severity re-grade → APPLY
+  DIRECTLY in design-as-planned voice → END TURN NATURALLY; the "Stop only when the
+  ledger reports convergence" forcing is REMOVED; `--apply-findings` is steered
+  AGAINST in the default flow (only an optional scale note); all placeholders + the
+  fenced ```prompt block intact. TESTS HONEST: the 2 new tests are real (probe
+  per-mode assertions; rendered-prompt direct-apply/natural-turn-end/no-leak
+  assertions); the 2 existing agentic tests
+  (`e2e_agentic_refine_drives_rounds_to_convergence`,
+  `test_agentic_refine_checkpoints_and_relaunches`) were NOT gutted/ignored — only
+  doc comments corrected (git diff shows ZERO removed asserts/attrs). Scope: only
+  spec.rs + workflow md + status staged; `agent-harbor-public` gitlink shows only
+  `-dirty` content (SHA UNCHANGED 6b645d5) and `agent-requests/codex/.../tools.json`
+  (runner noise) were NOT staged. Results (logs): `cargo fmt -p ah-cli -- --check`
+  `/tmp/m3v_fmt.log` EXIT=0; scoped clippy `/tmp/m3v_clippy.log` EXIT=0 (no ah-cli
+  warnings; only pre-existing sqlx-postgres future-incompat); `cargo test -p ah-cli
+  --lib spec::tests` `/tmp/m3v_spec_test.log` -> `58 passed; 0 failed; 0 ignored`;
+  `cargo test -p ah-cli --test agentic_loop` `/tmp/m3v_agentic_int.log` -> `4
+  passed; 0 failed`; end-to-end `ah spec refine --loop agentic --dry-run`
+  `/tmp/m3v_dryrun.log` EXIT=0, ZERO `${}` leaks, all new phrases present + the
+  forced-convergence phrase absent. VERIFIED + committed.
