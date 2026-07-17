@@ -1694,6 +1694,8 @@ impl PlanRefineArgs {
             dry_run: self.dry_run,
             output_dir,
             project_name,
+            // Plan refine reviewers use the Electron default browser.
+            browser: None,
             guidance: self.guidance,
             reviewers: self.reviewers,
             with_agents: self.with_agents,

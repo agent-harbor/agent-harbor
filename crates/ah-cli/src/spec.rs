@@ -255,6 +255,16 @@ pub struct SpecRefineArgs {
     #[arg(long)]
     pub project_name: Option<String>,
 
+    /// Drive a REAL system Chromium (via Playwright) for browser reviewers instead
+    /// of the default Electron-hosted automated browser — mirrors `ah ask --browser`.
+    /// VALUE is a known browser name (`chromium`, `chrome`, `google-chrome`, `brave`,
+    /// `edge`) resolved on PATH, or an absolute path to a browser executable. Use this
+    /// when a reviewer service's automation is unreliable in the Electron browser
+    /// (e.g. Gemini's large-prompt file upload, or ChatGPT's Cloudflare challenge).
+    /// Set `AH_BROWSER_HEADED=1` to run it headed. Absent keeps the Electron default.
+    #[arg(long, value_name = "NAME_OR_PATH")]
+    pub browser: Option<String>,
+
     /// Optional operator steering guidance interpolated into the campaign.
     ///
     /// Agentic mode threads it into the driver prompt (as `${guidance}` or an
@@ -423,6 +433,7 @@ impl SpecConsolidateArgs {
             dry_run: false,
             output_dir: self.output_dir.clone(),
             project_name: Some(project_name.clone()),
+            browser: None,
             guidance: None,
             reviewers: self.reviewers.clone(),
             with_agents: self.with_agents,
@@ -1070,6 +1081,7 @@ impl SpecNewArgs {
             dry_run: false,
             output_dir: self.output_dir.clone(),
             project_name: Some(project_name.to_string()),
+            browser: None,
             guidance: None,
             reviewers: None,
             with_agents: false,
@@ -1329,7 +1341,7 @@ impl SpecRefineArgs {
             deep_research: modality.deep_research(),
             thinking_level: modality.thinking_level(),
             continuation: Default::default(),
-            browser_engine: Default::default(),
+            browser_engine: self.resolve_browser_engine()?,
             incognito: true,
             non_interactive: false,
         };
@@ -2010,6 +2022,13 @@ impl SpecRefineArgs {
         }
     }
 
+    /// Resolve the browser engine for browser reviewers from `--browser`
+    /// (mirrors `ah ask`): absent → the Electron-hosted default; a name/path →
+    /// a real system Chromium driven via Playwright. Ignored by local agents.
+    fn resolve_browser_engine(&self) -> Result<crate::browser_engine::BrowserEngine> {
+        crate::browser_engine::BrowserEngine::resolve(self.browser.as_deref())
+    }
+
     fn resolve_review_providers(
         &self,
         chat_services: Vec<(ChatService, agent_browser_profiles::DiscoveredProfile)>,
@@ -2196,6 +2215,15 @@ impl SpecRefineArgs {
         )
         .ok();
         writeln!(out, "Review timeout: {}s", query_config.timeout_secs).ok();
+        writeln!(
+            out,
+            "Browser engine: {}",
+            match &self.browser {
+                Some(b) => format!("real system Chromium via --browser {b}"),
+                None => "Electron-hosted automated browser (default)".to_string(),
+            }
+        )
+        .ok();
 
         if let Some(guidance) = self.guidance.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
             writeln!(out, "Operator steering guidance: {guidance}").ok();
@@ -7152,6 +7180,45 @@ write-off transition.\n";
     // roster, a per-reviewer conceptual `ah ask … --deep-think …` dispatch line
     // (browser services) and a real `<agent> --print …` line (local agents),
     // plus the full review-prompt instructions — and dispatches NOTHING (the
+    // `--browser` selects the engine for browser reviewers and the dry-run shows it.
+    #[test]
+    fn test_dry_run_shows_browser_engine() {
+        let root = std::path::Path::new("/tmp");
+        let bundle_body =
+            "# File: Architecture.md\n\n## Reliability\n\n- Keep the first release simple.\n";
+        let bundles = vec![("core".to_string(), bundle_body.to_string())];
+        let providers = vec![chat_reviewer(ChatService::Gemini, "security reviewer")];
+
+        // Default → Electron-hosted automated browser.
+        let mut args = test_refine_args(root, vec![]);
+        args.dry_run = true;
+        let ctx = DryRunDispatchContext {
+            providers: providers.clone(),
+            modality: args.resolve_review_modality(),
+            query_config: test_query_config(),
+            selected_bundles: bundles.clone(),
+            notes: Vec::new(),
+        };
+        assert!(
+            args.render_dispatch_dry_run(&ctx)
+                .contains("Browser engine: Electron-hosted automated browser (default)")
+        );
+
+        // `--browser chromium` → real system Chromium.
+        args.browser = Some("chromium".to_string());
+        let ctx2 = DryRunDispatchContext {
+            providers,
+            modality: args.resolve_review_modality(),
+            query_config: test_query_config(),
+            selected_bundles: bundles,
+            notes: Vec::new(),
+        };
+        assert!(
+            args.render_dispatch_dry_run(&ctx2)
+                .contains("Browser engine: real system Chromium via --browser chromium")
+        );
+    }
+
     // renderer is a pure string function; it never calls query/commit).
     #[test]
     fn test_dry_run_renders_dispatches_without_side_effects() {
@@ -7378,6 +7445,7 @@ write-off transition.\n";
             dry_run: false,
             output_dir: tmp.path().join("specs"),
             project_name: Some("demo".to_string()),
+            browser: None,
             guidance: None,
             reviewers: Some(vec!["mock:security".to_string(), "mock:sre".to_string()]),
             with_agents: false,
@@ -7964,6 +8032,7 @@ write-off transition.\n";
             dry_run: false,
             output_dir: root.join("specs"),
             project_name: Some("demo".to_string()),
+            browser: None,
             guidance: None,
             reviewers: Some(reviewers.into_iter().map(str::to_string).collect()),
             with_agents: false,
