@@ -3429,17 +3429,40 @@ where
     Ok(touched)
 }
 
+/// Reject changelog/history narration in newly-added lines so refined specs
+/// read as a timeless design-as-planned document rather than a diff log.
+///
+/// The markers are PHRASE-scoped, not bare words. An earlier version banned the
+/// bare substrings `"fixed"` and `"updated"`, which false-positived on ordinary
+/// design prose — a real dogfood round aborted on the legitimate line "…the
+/// external anchor updated to the joined head" (runtime behavior, not edit
+/// history), and "a fixed-size window" / "the lease is removed" would trip it
+/// too. Scoping to phrases like "was updated" / "we fixed" catches the edit
+/// narration ("this section was updated to add X", "we fixed the issue") while
+/// leaving domain prose alone. A single fatal marker used to nuke an entire
+/// otherwise-successful apply round, so the bar must be a genuine changelog tell.
 fn lint_design_as_planned_voice(original: &str, updated: &str) -> Result<()> {
     for added_line in added_lines(original, updated) {
         let lowered = added_line.to_lowercase();
         for banned in [
             "previously",
             "changed from",
-            "fixed",
-            "updated",
             "addresses issue",
+            "addresses the issue",
             "review found",
+            "as noted in the review",
+            "per the review",
             "changelog",
+            "was updated",
+            "has been updated",
+            "now updated",
+            "we updated",
+            "updated to reflect",
+            "updated to address",
+            "was fixed",
+            "has been fixed",
+            "now fixed",
+            "we fixed",
         ] {
             if lowered.contains(banned) {
                 anyhow::bail!(
@@ -5252,6 +5275,41 @@ mod tests {
             "# Architecture\n\n- This was documented elsewhere.\n- Add retry budgets for remote dependencies.\n",
         )
         .unwrap();
+    }
+
+    // Regression (dogfooded rigid apply round aborted here): the bare words
+    // "updated"/"fixed" appear constantly in legitimate design prose describing
+    // runtime behavior. The lint must NOT fire on them — only on changelog
+    // narration of the edit itself.
+    #[test]
+    fn test_refine_apply_allows_design_prose_with_updated_and_fixed() {
+        let original = "# Migration\n\n## Live re-home\n\n- Drain anything unsalvageable.\n";
+        // The exact line that aborted the dogfood round, plus other common
+        // design-prose uses of the previously-banned bare words.
+        let updated = "# Migration\n\n## Live re-home\n\n- Drain anything unsalvageable.\n\
+            - The target replays the source's first event, with the external anchor updated to the joined head.\n\
+            - Recordings are chunked into a fixed-size window.\n\
+            - The stale lease is removed and the durable record is now authoritative.\n";
+        lint_design_as_planned_voice(original, updated).unwrap();
+    }
+
+    // The changelog-narration phrases must still be rejected.
+    #[test]
+    fn test_refine_apply_still_rejects_edit_narration() {
+        for bad in [
+            "- This section was updated to add split-brain fencing.\n",
+            "- We fixed the epoch comparison bug.\n",
+            "- Changed from a 30s to a 60s staleness limit.\n",
+            "- This addresses issue #4 from the review.\n",
+        ] {
+            let original = "# S\n\n- Baseline.\n";
+            let updated = format!("# S\n\n- Baseline.\n{bad}");
+            let err = lint_design_as_planned_voice(original, &updated).unwrap_err();
+            assert!(
+                err.to_string().contains("design-as-planned voice violation"),
+                "expected {bad:?} to trip the voice lint"
+            );
+        }
     }
 
     #[tokio::test]
