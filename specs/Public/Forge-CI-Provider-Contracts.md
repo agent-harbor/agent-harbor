@@ -329,20 +329,19 @@ goldens (text, diffable) in-repo; annex only large raw captures.
 
 ## Open questions
 
-1. **Waiting-for-review computation** — _Proposed:_ the provider supplies
-   timestamps + events and the **consumer** computes the waiting series (keeps
-   providers thin and uniform). Alternative: providers expose a ready-made
-   "currently awaiting review" set.
-2. **Backfill vs incremental** — the initial historical backfill window and
-   whether providers expose a distinct backfill path or just a wide `TimeRange`
-   on the first poll. _Proposed:_ one `listX(range, cursor)` path; the first poll
-   uses a configured backfill window, subsequent polls resume from the cursor.
-3. **`project` identity** — free-form provider string vs a structured id.
-   _Proposed:_ free-form string in v1, revisit if cross-provider correlation
-   needs it.
-4. **Issue tracking** — `work-activity`'s `issue.created` needs issue data;
-   forges have issues but Linear/Jira are issue-only. _Proposed:_ a separate
-   future `tracker.provider@1` interface, out of scope here, so `forge.provider`
-   stays about code/review/CI.
-5. **Promotion** — keep these owned by `repo-stats` or promote to host-level
-   shared contracts now that `work-activity` is a second consumer.
+Decisions locked during design review:
+
+1. **Waiting-for-review computation** — _Resolved:_ the provider supplies
+   timestamps + events and the **consumer** (`repo-stats`) computes the waiting
+   series, keeping providers thin and uniform.
+2. **Backfill vs incremental** — _Resolved:_ one `listX(range, cursor)` path; the
+   first poll uses a configured backfill window, subsequent polls resume from the
+   cursor.
+3. **`project` identity** — _Resolved:_ a free-form provider string in v1; revisit
+   only if cross-provider correlation needs a structured id.
+4. **Issue tracking** — _Resolved:_ a separate future `tracker.provider@1`
+   interface, out of scope here, so `forge.provider` stays about code/review/CI;
+   `work-activity`'s `issue.created` will use it.
+5. **Promotion** — _Resolved:_ keep `forge.provider` / `ci.provider` owned by
+   `repo-stats` initially; promote to host-level shared contracts at the Plugin
+   Framework X6 stabilization milestone.

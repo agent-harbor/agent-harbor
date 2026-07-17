@@ -585,41 +585,39 @@ marketplace.)
 
 ## Open Questions
 
-Each carries a **proposed** resolution — comment to confirm or redirect.
+Decisions locked during design review are recorded here; the one remaining open
+item is called out at the end.
 
-1. **Plugin host topology.** _Proposed:_ a single shared JS Plugin Host with one
-   **worker thread/isolate per plugin** — lighter than process-per-plugin, still
-   contains a plugin's CPU and crashes; escalate a specific plugin to its own
-   process only if it proves necessary. (VS Code uses a shared extension host; we
-   add per-plugin workers for stronger isolation.)
-2. **TUI content model.** _Proposed:_ plugins render the box content as an
-   **ANSI terminal frame**; `ah-tui` composites it into the allocated `Rect` via
-   a VT parser (the tmux/zellij / `tui-term` technique), so a plugin can use any
-   terminal-rendering library and stays confined to its box. A structured **cell
-   buffer** is an equivalent wire alternative. Agent Harbor still owns all
-   layout — `Rect` allocation, tabs, the scope strip, focus — the plugin owns
+1. **Plugin host topology.** _Resolved:_ a single shared JS Plugin Host with one
+   **worker thread/isolate per plugin** — contains a plugin's CPU and crashes,
+   lighter than process-per-plugin; escalate a specific plugin to its own process
+   only if it proves necessary.
+2. **TUI content model.** _Resolved:_ plugins render the box content as an **ANSI
+   terminal frame**; `ah-tui` composites it into the allocated `Rect` via a VT
+   parser (the tmux/zellij / `tui-term` technique), confined to its box. A
+   structured **cell buffer** is an equivalent wire alternative. Agent Harbor owns
+   all layout — `Rect` allocation, tabs, the scope strip, focus — the plugin owns
    only its box's content.
-3. **Extra packaging / manifest location.** _Proposed:_ an AH-native extra
+3. **Extra packaging / manifest location.** _Resolved:_ an AH-native extra
    manifest (`ah-extra.json`) listing the extra's parts, with a per-plugin
-   `ah-plugin.json` — **not** a bare npm package field, because an extra bundles
-   more than a plugin (agent skills/plugin files, assets). Reuse Yarn tooling for
-   resolution where convenient, but the unit is an AH extra, not an npm package.
-4. **Time-series store ownership.** _Proposed:_ the **unified `ah-analytics`
+   `ah-plugin.json` — not a bare npm package, because an extra bundles more than a
+   plugin (agent skills/plugin files, assets).
+4. **Time-series store ownership.** _Resolved:_ the **unified `ah-analytics`
    substrate with plugin-namespaced series** — one retention policy, and panels
-   can correlate plugin metrics with core metrics — rather than a sibling
-   per-plugin store.
-5. **Feed & inbox targets.** _Resolved (per review):_ `activity-feed` targets the
-   **commercial per-user activity feed** (activities like "performed a code
-   review", "created an issue"), delivered by commercial-tier plugins; and
-   `inbox-item` targets the **OSS dashboard Input-Required inbox** as _actionable_
-   items alongside agent tasks. Open sub-point: the exact item schemas — chiefly
-   the `actions[]` vocabulary for inbox items and how plugin items visually
-   coexist with agent task cards.
-6. **Service-interface ownership.** _Proposed:_ `repo-stats` **defines**
-   `forge.provider` / `ci.provider` initially (consumer owns the contract;
-   drafted in [Forge & CI Provider Contracts](Forge-CI-Provider-Contracts.md));
-   **promote** them to host-level shared contracts at the X6 stabilization
-   milestone if a second consumer exists.
+   can correlate plugin metrics with core metrics.
+5. **Service-interface ownership.** _Resolved:_ `repo-stats` **defines**
+   `forge.provider` / `ci.provider` initially (drafted in [Forge & CI Provider
+   Contracts](Forge-CI-Provider-Contracts.md)); **promote** them to host-level
+   shared contracts at the X6 stabilization milestone.
+6. **Feed & inbox targets.** _Resolved:_ `activity-feed` targets the **commercial
+   per-user activity feed** (activities like "performed a code review", "created
+   an issue"), delivered by commercial-tier plugins; `inbox-item` targets the
+   **OSS dashboard Input-Required inbox** as _actionable_ items alongside agent
+   tasks.
 7. **Naming.** _Resolved:_ "Extras" is the marketplace; the old installer doc is
    now [Cloud Setup Mixins](Cloud-Setup-Mixins.md); this spec is the Plugin
    Framework. See [Naming](#naming-extras-plugins-and-cloud-setup-mixins).
+
+**Still open (deferred to X3 UX design):** the exact `inbox-item` `actions[]`
+vocabulary and how plugin items visually coexist with agent task cards in the
+Input-Required inbox.
