@@ -4043,7 +4043,7 @@ specs/Public/Agent-Browsers/Agent-Browser-Profiles.md
 specs/Public/Glossary.md
 specs/Public/Long-Horizon-Loop-Driver.milestones.org
 specs/Public/ACP.md
-specs/Public/Extras-Framework.md
+specs/Public/Cloud-Setup-Mixins.md
 specs/Public/Local-Mode.md
 """, "\n", ",")
 

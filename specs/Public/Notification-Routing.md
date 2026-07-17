@@ -320,7 +320,7 @@ impl SinkRegistry {
 | `PresenceAware`           | `PresenceAwareSink`                | Meta-sink: resolves the active channel via `PresenceTracker` at delivery time and delegates to the matching `CommunicationChannel` sink. See § Presence-Aware Resolution. |
 
 Third parties register custom sinks via the AH plugin loader (see
-[Extras-Framework.md](Extras-Framework.md)). The registry is shared with
+[Plugin-Framework.md](Plugin-Framework.md)). The registry is shared with
 the WebUI route configuration form so newly-registered sink kinds appear
 without code changes.
 
@@ -1127,5 +1127,5 @@ prove.
 - [Computer Use](Computer-Use/Computer-Use.md) — exposes the same.
 - [Executor Enrollment](Executor-Enrollment.md) — executor health events
   publish `ExecutorUnhealthy` notifications via this router.
-- [Extras Framework](Extras-Framework.md) — third-party sink
+- [Plugin Framework](Plugin-Framework.md) — third-party sink
   registration.

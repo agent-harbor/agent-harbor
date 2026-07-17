@@ -1,0 +1,348 @@
+---
+title: Forge & CI Provider Contracts
+status: Draft (Experimental)
+last_updated: 2026-07-17
+---
+
+# Forge & CI Provider Contracts
+
+> **Experimental.** These interfaces are versioned (`forge.provider@1`,
+> `ci.provider@1`) and unstable until the [Plugin
+> Framework](Plugin-Framework.md) v1 stabilization milestone. Minor versions are
+> additive and unknown fields are preserved; breaking changes are allowed while
+> experimental.
+
+## Summary
+
+`forge.provider` and `ci.provider` are the first two **service interfaces** of
+the [Plugin Framework](Plugin-Framework.md#services-and-composition). They let an
+abstract, platform-agnostic aggregator plugin (e.g. `repo-stats`) obtain a
+**normalized** view of a code forge and a CI system without containing any
+GitHub/GitLab/Jenkins-specific code. Platform plugins (`github`, `gitlab`,
+`ci-x`, …) each **provide** an implementation; the aggregator **consumes** them
+through a host-brokered registry handle (`forges.detect(repo) → ForgeProvider[]`).
+
+Per the framework's credential-ownership rule, the **provider plugin owns the
+token, the network egress, and the webhook**; the consumer receives only
+normalized data through the broker and never holds a secret. Adding a new forge
+(Gitea, Bitbucket) or CI system is a new provider package and **no aggregator
+change**.
+
+The interfaces are defined here (initially owned by `repo-stats`); they are
+candidates for promotion to host-level shared contracts once a second consumer
+depends on them (see [Plugin
+Framework](Plugin-Framework.md) open questions).
+
+## Design principles
+
+- **Common-denominator normalization.** Types capture what most forges/CI
+  systems agree on. Anything optional is gated by a **capability flag**, and the
+  consumer degrades gracefully when a capability is absent (no reviewer stats if
+  `!reviews`, no per-file metrics if `!customMetrics`).
+- **Pull queries + push events.** Historical/aggregate data is fetched with
+  paginated, cursor-based queries; live changes arrive as a subscription. A
+  provider that cannot push (`!events`) is polled through the same queries.
+- **Incremental, resumable sync.** Every list query is paginated by an **opaque,
+  durable `Cursor`** so repeated polls fetch only new data and survive a restart
+  (this is the framework's `poll` capability with durable cursors).
+- **Provider is per-repo; aggregation is the consumer's job.** A provider answers
+  about one repo at a time; multi-repo/cross-project rollups belong to the
+  aggregator.
+- **Stable primitives.** Timestamps are UTC ISO-8601; ids are opaque strings;
+  `UserRef.kind` distinguishes `human` from `bot` so reviewer stats can exclude
+  automation.
+
+### Wire mapping
+
+Methods are brokered request/response over the Plugin Protocol
+(`service/invoke` → `service/result`), executed in the **provider's** worker with
+its network/secret capabilities. `subscribe` opens a brokered event subscription:
+the provider emits events, the host routes them to the subscribed consumer. The
+interfaces below are expressed in TypeScript (providers and consumers are
+JS-hosted), but the contract is the serialized shape, not the language.
+
+## Common types
+
+```ts
+type Iso8601 = string; // UTC, e.g. "2026-07-17T10:03:00Z"
+type Cursor = string; // opaque, provider-defined, durable across restarts
+type Unsubscribe = () => void;
+
+interface Page<T> {
+  items: T[];
+  nextCursor?: Cursor;
+}
+interface TimeRange {
+  since: Iso8601;
+  until?: Iso8601;
+}
+
+interface RepoRef {
+  provider: string;
+  owner: string;
+  name: string;
+  id?: string;
+}
+interface UserRef {
+  login: string;
+  displayName?: string;
+  id?: string;
+  kind: 'human' | 'bot';
+}
+```
+
+## `forge.provider@1`
+
+A normalized view of a code forge: commits, pull/merge requests, reviews, and
+their live events.
+
+### Capabilities
+
+```ts
+interface ForgeCapabilities {
+  reviews: boolean; // can report reviews + reviewers
+  reviewRequests: boolean; // can report review-requested state + ack write-back
+  events: boolean; // supports live subscription (else poll-only)
+  mergedBy: boolean; // can attribute the merge actor
+  lineStats: boolean; // can report additions/deletions
+}
+```
+
+### Data types
+
+```ts
+type PrState = 'open' | 'merged' | 'closed';
+type ReviewDecision = 'pending' | 'approved' | 'changes_requested' | 'commented';
+
+interface Commit {
+  sha: string;
+  author: UserRef;
+  committedAt: Iso8601;
+  mergedAt?: Iso8601; // landed on the default branch, if known
+  prNumber?: number;
+  additions?: number; // present iff capabilities.lineStats
+  deletions?: number;
+}
+
+interface PullRequest {
+  number: number;
+  title: string;
+  url: string;
+  author: UserRef;
+  state: PrState;
+  createdAt: Iso8601;
+  updatedAt: Iso8601;
+  mergedAt?: Iso8601;
+  mergedBy?: UserRef; // present iff capabilities.mergedBy
+  closedAt?: Iso8601;
+  reviewDecision: ReviewDecision;
+  requestedReviewers: UserRef[];
+  reviewRequestedAt?: Iso8601; // first review request — anchors the "waiting for review" series
+  firstReviewAt?: Iso8601; // first human review — closes the waiting span
+}
+
+interface Review {
+  prNumber: number;
+  reviewer: UserRef;
+  decision: ReviewDecision;
+  submittedAt: Iso8601; // review latency = submittedAt − reviewRequestedAt
+}
+```
+
+### Events
+
+```ts
+type ForgeEvent =
+  | { kind: 'pr.opened'; pr: PullRequest }
+  | { kind: 'pr.review_requested'; prNumber: number; reviewer: UserRef; at: Iso8601 }
+  | { kind: 'pr.review_submitted'; review: Review }
+  | { kind: 'pr.merged'; prNumber: number; mergedBy?: UserRef; at: Iso8601 }
+  | { kind: 'pr.closed'; prNumber: number; at: Iso8601 }
+  | { kind: 'commit.pushed'; commit: Commit };
+```
+
+### Interface
+
+```ts
+interface ForgeProvider {
+  id(): string; // "github"
+  capabilities(): ForgeCapabilities;
+  supportsRepo(repo: RepoRef): boolean;
+
+  listRepositories(cursor?: Cursor): Promise<Page<RepoRef>>;
+
+  listCommits(repo: RepoRef, range: TimeRange, cursor?: Cursor): Promise<Page<Commit>>;
+  listPullRequests(
+    repo: RepoRef,
+    opts: TimeRange & { states?: PrState[] },
+    cursor?: Cursor,
+  ): Promise<Page<PullRequest>>;
+  listReviews(repo: RepoRef, range: TimeRange, cursor?: Cursor): Promise<Page<Review>>;
+
+  // Live events — present iff capabilities.events
+  subscribe?(repo: RepoRef, sink: (e: ForgeEvent) => void): Unsubscribe;
+
+  // Ack write-back — present iff capabilities.reviewRequests; backs an inbox-item action
+  markReviewRequestHandled?(repo: RepoRef, prNumber: number): Promise<void>;
+}
+```
+
+## `ci.provider@1`
+
+A normalized view of a CI system: current status, runs/jobs with timing, and the
+custom per-file metrics a run may export.
+
+### Capabilities
+
+```ts
+interface CiCapabilities {
+  jobTiming: boolean; // per-job durations
+  customMetrics: boolean; // .ah/metrics artifact ingestion
+  events: boolean; // supports live subscription
+  perProject: boolean; // reports a project/pipeline/workflow dimension
+}
+```
+
+### Data types
+
+```ts
+type CiConclusion = 'success' | 'failure' | 'cancelled' | 'timed_out' | 'running' | 'queued';
+
+interface CiStatus {
+  // current head status
+  repo: RepoRef;
+  ref: string; // branch/tag/sha
+  project?: string; // pipeline/workflow/project — present iff capabilities.perProject
+  conclusion: CiConclusion;
+  updatedAt: Iso8601;
+}
+
+interface CiRun {
+  id: string;
+  url: string;
+  repo: RepoRef;
+  ref: string;
+  project?: string;
+  commitSha?: string;
+  conclusion: CiConclusion;
+  startedAt: Iso8601;
+  completedAt?: Iso8601;
+  durationMs?: number;
+}
+
+interface CiJob {
+  runId: string;
+  name: string;
+  project?: string;
+  conclusion: CiConclusion;
+  startedAt: Iso8601;
+  completedAt?: Iso8601;
+  durationMs?: number; // present iff capabilities.jobTiming
+}
+
+// One line of a .ah/metrics/*.jsonl artifact (see Plugin-Framework.md § CI Custom Metrics Scheme)
+interface MetricRecord {
+  metric: string;
+  value: number;
+  unit?: string;
+  file?: string; // attributes the metric to a source path — enables per-file series
+  labels?: Record<string, string>;
+  ts?: Iso8601;
+}
+```
+
+### Events
+
+```ts
+type CiEvent =
+  | { kind: 'run.started'; run: CiRun }
+  | { kind: 'run.completed'; run: CiRun } // carries the final conclusion
+  | { kind: 'job.completed'; job: CiJob };
+```
+
+### Interface
+
+```ts
+interface CiProvider {
+  id(): string; // "github-actions"
+  capabilities(): CiCapabilities;
+  supportsRepo(repo: RepoRef): boolean;
+
+  currentStatus(repo: RepoRef, ref: string, project?: string): Promise<CiStatus[]>;
+  listRuns(
+    repo: RepoRef,
+    range: TimeRange,
+    opts?: { project?: string },
+    cursor?: Cursor,
+  ): Promise<Page<CiRun>>;
+  listJobs(runId: string): Promise<CiJob[]>;
+
+  // Custom metrics — present iff capabilities.customMetrics
+  fetchMetrics?(run: CiRun): Promise<MetricRecord[]>;
+
+  // Live events — present iff capabilities.events
+  subscribe?(repo: RepoRef, sink: (e: CiEvent) => void): Unsubscribe;
+}
+```
+
+## Sufficiency: repo-stats metrics ← contract
+
+Every `repo-stats` panel metric derives from the contract above, which is the
+test that the interfaces are complete:
+
+| repo-stats metric                  | Derived from                                                                                                               |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| Merged commits                     | `listCommits` (count `mergedAt` in range)                                                                                  |
+| Merged PRs                         | `listPullRequests({ states: ['merged'] })`                                                                                 |
+| PRs-waiting-for-review time series | `PullRequest.reviewRequestedAt` → `firstReviewAt` spans, kept live by `pr.review_requested` / `pr.review_submitted` events |
+| Human reviewer stats               | `listReviews` filtered to `reviewer.kind === 'human'`; latency = `submittedAt − reviewRequestedAt`                         |
+| Current CI status                  | `currentStatus`                                                                                                            |
+| CI-status time series              | `listRuns` conclusions bucketed over time                                                                                  |
+| Average CI job time per project    | `listRuns` / `listJobs` `durationMs` grouped by `project`                                                                  |
+| CI job-time time series            | `listRuns.durationMs` over time                                                                                            |
+| Custom per-file metric series      | `fetchMetrics` → `timeseries/append` keyed by `(project, file, metric)`                                                    |
+
+The `work-activity` (commercial) plugin reuses the _same_ `forge.provider` for
+its `activity-feed` items (`review.performed` ← `pr.review_submitted`), which is
+why these interfaces are candidates for host-level promotion.
+
+## Conformance & fixtures
+
+Following the [Plugin Framework testing
+strategy](Plugin-Framework.md#testing-strategy):
+
+- **T0** — the types here have a shared schema; provider outputs and consumer
+  inputs both validate against it.
+- **T1 (provider golden)** — recorded forge/CI **API responses** (fixtures, no
+  live network) → the provider's normalized `PullRequest` / `Commit` / `CiRun` /
+  `MetricRecord` golden. This pins each provider's normalization independently of
+  the live service.
+- **T1 (consumer golden)** — `repo-stats` given a golden normalized model → its
+  golden `AnalyticsRollup` / `panel` frame / `inbox/upsert` items. The golden
+  normalized model is the seam that decouples provider tests from aggregator
+  tests, so a new forge is validated by one fixture set, not a full re-test of
+  the aggregator.
+
+Recorded API-response fixtures follow the framework's data-management rules:
+prefer a small generator where the shape is regular; keep normalized-model
+goldens (text, diffable) in-repo; annex only large raw captures.
+
+## Open questions
+
+1. **Waiting-for-review computation** — _Proposed:_ the provider supplies
+   timestamps + events and the **consumer** computes the waiting series (keeps
+   providers thin and uniform). Alternative: providers expose a ready-made
+   "currently awaiting review" set.
+2. **Backfill vs incremental** — the initial historical backfill window and
+   whether providers expose a distinct backfill path or just a wide `TimeRange`
+   on the first poll. _Proposed:_ one `listX(range, cursor)` path; the first poll
+   uses a configured backfill window, subsequent polls resume from the cursor.
+3. **`project` identity** — free-form provider string vs a structured id.
+   _Proposed:_ free-form string in v1, revisit if cross-provider correlation
+   needs it.
+4. **Issue tracking** — `work-activity`'s `issue.created` needs issue data;
+   forges have issues but Linear/Jira are issue-only. _Proposed:_ a separate
+   future `tracker.provider@1` interface, out of scope here, so `forge.provider`
+   stays about code/review/CI.
+5. **Promotion** — keep these owned by `repo-stats` or promote to host-level
+   shared contracts now that `work-activity` is a second consumer.

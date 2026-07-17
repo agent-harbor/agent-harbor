@@ -1,0 +1,229 @@
+#+TITLE: Plugin Framework Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement X0 — the Plugin Host process + versioned Plugin Protocol skeleton behind the experimental.plugins flag: load a package, negotiate protocol version, register a panel contribution, and render one static frame on each surface. Everything else builds on this loop.
+  :last_updated: 2026-07-17
+  :current_milestone: X0
+  :executive_summary: Planned (EXPERIMENTAL): a marketplace plugin framework that lets packages contribute live UI to the Analytics screen (and later the activity feed, inbox, and inline slots) via one frame mechanism, compose through host-brokered service interfaces, and store per-plugin time series — validated end to end by an abstract repo-stats plugin over swappable forge/CI providers. All contracts are unstable until the final stabilization milestone.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Give third parties a small, elegant, isolated way to extend the Agent Harbor UI, starting with the Analytics screen. One rendering mechanism (surface-native frames), one data mechanism (scoped capabilities), one composition mechanism (host-brokered services), and a short catalog of extension points. Everything ships off by default behind an experimental flag until the v1 contracts are proven and frozen.
+  :related_specs: [[file:Plugin-Framework.md][Plugin Framework]], [[file:Session-Analytics.md][Session Analytics]], [[file:Session-Analytics.milestones.org][Session Analytics Milestones]], [[file:Notification-Routing.md][Notification Routing]], [[file:Agent-Messaging-and-Presence-Adapters.md][AMPA]], [[file:WebUI-PRD.md][WebUI PRD]], [[file:TUI-PRD.md][TUI PRD]], [[file:../../platform/specs/Platform-Analytics.md][Platform Analytics]], [[file:Forge-CI-Provider-Contracts.md][Forge & CI Provider Contracts]]
+  :END:
+
+  This initiative makes the Agent Harbor UI extensible. A plugin is an installable
+  package that declares typed contributions to host-defined extension points, renders
+  live content for host-allocated boxes that Agent Harbor places within its own surfaces and
+  composites (HTML fragments on the WebUI, ANSI terminal frames on the TUI), and may compose with other plugins through versioned service
+  interfaces. The model is deliberately borrowed from VS Code (static `contributes`
+  manifest, out-of-process extension host, extension-to-extension exports) and adapted to
+  Agent Harbor's dual WebUI/TUI surfaces and Rust core. The abstract `repo-stats` plugin —
+  an aggregator over swappable GitHub/GitLab/Linear/CI providers — is the worked example that
+  proves composition, all four extension points, the per-plugin time-series store, and the CI
+  custom-metrics scheme. The whole framework is EXPERIMENTAL: contracts churn freely until the
+  final milestone freezes v1.
+
+  Testing is layered to stay fast and combinatorially tractable (see Plugin-Framework.md §Testing
+  Strategy): contract-conformance (T0) and producer/consumer **golden-packet** tests (T1/T2, mostly
+  headless) are decoupled at each data seam, a thin seam-wiring layer (T3) and focused multi-tenant
+  isolation tests (T4) sit above them, and only a handful of canonical surfaces get browser tests.
+  Large test data is kept out of git (generate-don't-store; text goldens in-repo; binaries via
+  git-annex fetched on demand).
+
+* Milestones
+
+** X0: Plugin Host & Protocol Skeleton
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] FOUNDATION: the =experimental.plugins= flag in [[file:../../crates/config-core][config-core]] — off by default; the framework is inert unless opted in
+    - [ ] FOUNDATION: the JavaScript Plugin Host process that discovers and loads plugin packages, runs each plugin in its own worker, and supervises them (crash → restart with backoff)
+    - [ ] FOUNDATION: the versioned Plugin Protocol (JSON-RPC over stdio/WS) with a =hello= handshake that negotiates protocol version and preserves unknown fields (AMPA manifest discipline)
+    - [ ] A =panels/register= path: a loaded plugin registers one =panel= contribution and pushes one static frame (=panel/web/frame= HTML and =panel/tui/frame= ANSI)
+    - [ ] Core-side plumbing: =ah-rest-server= relays web frames over the existing SSE/WS fan-out; =ah-tui= composites the plugin's ANSI terminal frame into a host-allocated =Rect= via a VT parser (the =tui-term= / zellij-pane technique)
+    - [ ] A trivial =hello-panel= reference plugin exercising the loop on both surfaces
+    - [ ] TEST FOUNDATION: shared schemas for the Plugin Protocol messages + a golden-packet harness (T0 conformance + T1 producer / T2 consumer goldens), with an injected fixed clock/seed so packets are deterministic and byte-exact
+    - [ ] TEST FOUNDATION: fixture management — text goldens in-repo (diffable); large binaries (visual-regression images, unavoidable corpora) via =git-annex= fetched on demand (not needed for the text tiers); a small seed+generator for large deterministic corpora (generate-don't-store)
+
+*** Verification
+    - test_name: test_protocol_golden_conforms_to_schema
+      description: T0 — golden Plugin Protocol packets validate against the shared schema; a contract change fails on both producer and consumer sides
+      status: pending
+    - test_name: test_plugin_host_loads_and_registers_panel
+      description: A loaded plugin registers a panel contribution and the host relays its manifest to core via the negotiated protocol
+      status: pending
+    - test_name: test_static_frame_renders_on_both_surfaces
+      description: A static HTML frame morphs into the WebUI box and a static cell buffer composites into the TUI Rect
+      status: pending
+    - test_name: test_unknown_protocol_fields_preserved
+      description: A plugin built against a newer minor protocol negotiates down and unknown fields are preserved, not rejected
+      status: pending
+    - test_name: test_plugin_disabled_without_flag
+      description: With experimental.plugins off, no plugin is loaded and no plugin surface is exposed
+      status: pending
+
+** X1: Panel Extension Point — Live & Interactive
+   :PROPERTIES:
+   :status: planned
+   :external_prereqs: X0
+   :END:
+
+*** Deliverables
+    - [ ] Live WebUI frames: the AH mini-LiveView client runtime morphs streamed HTML fragments (idiomorph/morphdom) into each contribution box, multiplexed over one connection and demuxed by contribution id
+    - [ ] Event round-trip: declarative bindings (=data-ah-action=, =data-ah-model=) delegate to the runtime, forward as =contribution/event=, and drive a re-render — with NO plugin JavaScript in the browser
+    - [ ] Live TUI frames + focus: streamed ANSI updates re-composite each frame through the VT parser; =ah-tui= forwards key events to the focused contribution and =contribution/resize= on layout change
+    - [ ] The Analytics screen becomes a panel container: grid layout (web) / stacked-tabbed Rects (TUI), owning the scope tab strip (session/project/global) and time range, forwarding =contribution/open=, =scope=, =timeRange=, =theme= events
+    - [ ] Per-frame size and per-contribution frame-rate budgets; breaches kill+restart the worker
+
+*** Verification
+    - test_name: test_web_frame_morph_preserves_focus_and_scroll
+      description: A streamed HTML update morphs in place, preserving input focus, form state, and scroll position
+      status: pending
+    - test_name: test_event_roundtrip_rerenders_without_browser_js
+      description: A data-ah-action click forwards to the plugin and yields a new frame; no plugin script executes in the page
+      status: pending
+    - test_name: test_tui_panel_focus_and_resize
+      description: Key events route only to the focused panel; a layout change delivers contribution/resize with new box dims
+      status: pending
+    - test_name: test_scope_and_timerange_events_delivered
+      description: Switching scope/time range in the container delivers the corresponding events to open panels
+      status: pending
+    - test_name: test_frame_budget_breach_restarts_worker
+      description: A plugin exceeding its frame size/rate budget is killed and restarted with backoff without affecting other plugins
+      status: pending
+    - test_name: test_panel_golden_frame_renders_to_snapshot
+      description: T2 (headless) — a golden panel/web/frame morphs to the expected serialized DOM snapshot, and a golden ANSI frame VT-parses to the expected text cell-grid snapshot; no browser
+      status: pending
+
+** X2: Host Capabilities — Data, Time Series, Secrets, Ingestion
+   :PROPERTIES:
+   :status: planned
+   :external_prereqs: X1, Session-Analytics.milestones.org#M0
+   :END:
+
+*** Deliverables
+    - [ ] =data.read=: scoped, tenant-safe reads of the [[file:../../crates/ah-analytics][ah-analytics]] rollup + event stream via =data/subscribe= / =data/query=, honoring the container's current scope + time range
+    - [ ] =timeseries=: a plugin-namespaced append/query store over the ah-analytics substrate (=timeseries/append=, =timeseries/query=), with host-owned retention + rollup
+    - [ ] =secrets=: named secret access from the host secret store, granted at install
+    - [ ] =network= + =webhook= + =poll=: allow-listed egress, a signature-verified inbound route =POST /extras/{plugin}/webhook=, and a managed poll scheduler with durable cursors
+    - [ ] Capability grants enforced from the manifest at install and re-checked at call time
+    - [ ] TENANT ISOLATION (T4): a two-tenant integration harness proving a plugin enabled for tenant A is never loaded/fetched/rendered for tenant B, and that =data.read=/=timeseries= reads are denied across tenants with no cross-tenant bytes in any packet — asserted at the protocol/data layer (headless, fast)
+    - [ ] DATA-PROCESSING GOLDEN (T1): a fixed recorded-event corpus (generated from a small seed) → golden =AnalyticsRollup= + =data/sample= stream, proving analytics data is processed correctly independent of any UI
+
+*** Verification
+    - test_name: test_tenant_isolation_no_cross_tenant_load_or_data
+      description: T4 — a plugin enabled for tenant A produces no protocol traffic, data, or UI for tenant B; cross-tenant data.read/timeseries reads are denied and no packet carries another tenant's bytes
+      status: pending
+    - test_name: test_analytics_rollup_golden_from_recorded_events
+      description: T1 (headless) — a fixed recorded-event corpus produces the golden AnalyticsRollup and data/sample stream deterministically, proving correct analytics processing without a UI
+      status: pending
+    - test_name: test_data_read_scoped_to_viewer_tenant_and_scope
+      description: A plugin reads only rollup data within its granted scope and the viewer's tenant; out-of-scope reads are denied
+      status: pending
+    - test_name: test_timeseries_namespaced_append_and_query
+      description: Appended points are isolated to the plugin's namespace and query correctly with rollup across session/project/global
+      status: pending
+    - test_name: test_webhook_signature_verified_and_scheduler_cursor_resumes
+      description: Unsigned webhook payloads are rejected; a restarted poll resumes from its durable cursor without duplicate alerts
+      status: pending
+    - test_name: test_secret_access_denied_without_capability
+      description: A plugin without a secrets grant cannot read a named secret
+      status: pending
+
+** X3: Inbox-Item, Activity-Feed & Slot Extension Points
+   :PROPERTIES:
+   :status: planned
+   :external_prereqs: X2
+   :END:
+
+*** Deliverables
+    - [ ] =inbox-item= (OSS): plugins upsert *actionable* items (kind, title, body, urgency, =actions[]=, state, links) into the dashboard Input-Required inbox (=inbox/upsert= + =inbox/retract=), attributed to their source and visibly distinct from agent task cards; action clicks arrive as =contribution/event=. This is a UI-surface contribution, NOT a [[file:Notification-Routing.md][Notification Routing]] sink/source
+    - [ ] =activity-feed= (COMMERCIAL): commercial-tier plugins contribute informational per-user activity items into the per-user activity feed; the host owns ordering/virtualization and SANITIZES item text, extending [[file:../../crates/ah-tui/tests/activity_feed_sanitization.rs][activity_feed_sanitization]] to plugin content; optional size-limited per-item frame
+    - [ ] =slot=: tiny typed widget/frame contributions in host-managed inline locations (status bar, task-card badge, indicator)
+    - [ ] Tier gating: a contribution to a commercial-tier extension point is never loaded/fetched/rendered on an OSS deployment (mirrors =commercialAnalytics=/=promptFeed= gating); the marketplace surfaces each extra's targets and tier
+
+*** Verification
+    - test_name: test_inbox_item_actionable_and_attributed
+      description: A plugin inbox item appears in the dashboard inbox with its actions[] and source attribution, visibly distinct from agent task cards; an action click is delivered as contribution/event
+      status: pending
+    - test_name: test_activity_feed_item_gated_and_sanitized
+      description: An activity-feed item renders on the commercial platform (host-ordered, sanitized) and is absent — never fetched — on an OSS deployment
+      status: pending
+    - test_name: test_slot_contribution_renders_inline
+      description: A slot contribution renders in its host-managed location within size limits on both surfaces
+      status: pending
+
+** X4: Services & Composition
+   :PROPERTIES:
+   :status: planned
+   :external_prereqs: X1
+   :END:
+
+*** Deliverables
+    - [ ] =provides= / =consumes= in the manifest with versioned interfaces and cardinality; the host resolves consumers to providers at load and hands over a registry handle (=forges.detect(repo) → [provider…]=), mirroring the [[file:../../crates/cloud-providers][cloud-providers]] ProviderRegistry / [[file:../../crates/ah-agents][ah-agents]] AgentExecutor idiom
+    - [ ] Host-brokered cross-plugin calls (=service/invoke= / =service/result=) with capability + rate-limit enforcement at the boundary; NO peer-to-peer calls
+    - [ ] The credential-ownership property: a consumer reaches provider data only through the broker and never holds the provider's secrets
+    - [ ] Version negotiation + unknown-field preservation for service interfaces (same discipline as the host protocol)
+
+*** Verification
+    - test_name: test_consumer_bound_to_registered_providers
+      description: A consumer with cardinality "many" receives a registry handle enumerating all registered providers of the interface
+      status: pending
+    - test_name: test_cross_plugin_call_is_brokered_and_scoped
+      description: A service call routes through the host, is capability-checked and rate-limited, and never occurs peer-to-peer
+      status: pending
+    - test_name: test_consumer_cannot_access_provider_secret
+      description: The consumer obtains normalized data via the broker but has no access to the provider's credential
+      status: pending
+
+** X5: repo-stats Worked Example + Providers + CI Metrics
+   :PROPERTIES:
+   :status: planned
+   :external_prereqs: X3, X4
+   :END:
+
+*** Deliverables
+    - [ ] The =forge.provider= and =ci.provider= interfaces (defined by repo-stats initially; drafted in [[file:Forge-CI-Provider-Contracts.md][Forge & CI Provider Contracts]])
+    - [ ] =github= (and one more, e.g. =gitlab=) provider plugins: own the tokens/egress/webhooks, normalize commits/PRs/reviewers/PR-events into the common model
+    - [ ] A =ci-x= provider plugin: job status, durations, and ingestion of the CI custom-metrics artifacts
+    - [ ] The CI per-file custom-metrics scheme: =.ah/metrics/*.jsonl= records ({metric, value, unit?, file?, labels?, ts?}), OpenMetrics-compatible, ingested into the timeseries store keyed by (plugin, project, file, metric)
+    - [ ] The =repo-stats= aggregator: panel (merged commits/PRs, PRs-waiting-for-review series, reviewer stats, CI status + series, avg CI job time per project + series, custom-metric series), feed items (pr.merged, ci.failed), notification sources (review-waiting, ci-broken) — with zero platform-specific code
+
+*** Verification
+    - test_name: test_repo_stats_renders_over_swappable_providers
+      description: repo-stats produces its panel/feed/notification contributions using only the provider registry, unchanged when a second forge provider is added
+      status: pending
+    - test_name: test_ci_per_file_metrics_ingested_as_timeseries
+      description: A .ah/metrics JSONL artifact with per-file records is ingested and queryable as per-file time series
+      status: pending
+    - test_name: test_new_forge_added_without_aggregator_change
+      description: Installing an additional forge.provider plugin surfaces its repos in repo-stats with no change to the repo-stats package
+      status: pending
+
+** X6: Stabilize v1 Contracts
+   :PROPERTIES:
+   :status: planned
+   :external_prereqs: X5
+   :END:
+
+*** Deliverables
+    - [ ] Freeze v1 of the Plugin Protocol, the four extension-point contracts, and the promoted service interfaces; document the back-compat guarantee and the experimental → stable promotion of any remaining =experimental:true= contracts
+    - [ ] A conformance/mock harness plugin authors run against a contract version (host mock + plugin mock) — the graduation of the T0 schema + golden-packet tiers into a published, versioned contract test-kit — so future contract changes are cheap to re-validate
+    - [ ] Marketplace packaging: the decided manifest location + packaging format, install/enable/disable/capability-grant flows, and version-compatibility checks at install
+    - [ ] Finalize Extras marketplace packaging: the extra manifest (=ah-extra.json=) + per-plugin =ah-plugin.json=, install/enable/disable/capability-grant flows, and bundling of third-party-agent skills/plugin files (the legacy =Extras-Framework.md= installer doc is already renamed to =Cloud-Setup-Mixins.md= with references repointed)
+
+*** Verification
+    - test_name: test_v1_contracts_frozen_and_documented
+      description: The v1 protocol/extension-point/service contracts are versioned, frozen, and carry a documented back-compat guarantee
+      status: pending
+    - test_name: test_conformance_harness_flags_breaking_change
+      description: The conformance harness detects a breaking contract change between two protocol versions
+      status: pending
+    - test_name: test_marketplace_install_enforces_version_and_capabilities
+      description: Installing a plugin checks protocol/interface version compatibility and prompts for its requested capability grants
+      status: pending
