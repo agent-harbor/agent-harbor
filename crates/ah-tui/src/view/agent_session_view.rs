@@ -1832,28 +1832,40 @@ pub fn render_agent_session(
     if vm.search_active() {
         render_search_footer(frame, footer_area, vm, theme);
     } else {
-        // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a
-        // clickable "<key> Switch to <Agent> TUI" segment docked at the far-right
-        // edge of the footer. The label (with its dynamically-resolved key hint
-        // and the recorded agent's display name) is computed by the switchable
-        // session loop. Reserve its width so the target/context status never
-        // overlaps it, then draw + register the hit zone below.
-        let switch_label = vm.switch_affordance_label();
-        let switch_width = switch_label.chars().count() as u16;
-        let switch_rect = if vm.show_switch_affordance()
-            && footer_area.width > switch_width + CONTENT_MARGIN_X + 1
-        {
-            let rect = Rect {
-                x: footer_area.x + footer_area.width - switch_width - CONTENT_MARGIN_X,
-                y: footer_area.y,
-                width: switch_width,
-                height: 1,
-            };
-            footer_area.width -= switch_width;
-            Some(rect)
+        // Right-side footer slot docked at the far-right edge. Two
+        // mutually-exclusive occupants:
+        //  (a) the interactive runtime UI-switch affordance
+        //      (Session-Viewer-UI-Extensions M2) — a clickable
+        //      "<key> Switch to <Agent> TUI" segment, drawn WITH a `SwitchUi` hit
+        //      zone (record/replay sessions that have a native view); or
+        //  (b) a passive ` <Agent> (ACP) ` label naming the bridged ACP agent —
+        //      drawn WITHOUT any hit zone (structured-only ACP sessions with no
+        //      native view; informational only, clicking it does nothing).
+        // Both labels are computed by the switchable session loop. Either way we
+        // reserve the slot's width so the target/context status never overlaps it,
+        // then draw (and, only for the switch affordance, register the hit zone)
+        // below.
+        let (slot_label, slot_clickable): (&str, bool) = if vm.show_switch_affordance() {
+            (vm.switch_affordance_label(), true)
+        } else if !vm.acp_info_label().is_empty() {
+            (vm.acp_info_label(), false)
         } else {
-            None
+            ("", false)
         };
+        let slot_width = slot_label.chars().count() as u16;
+        let switch_rect =
+            if !slot_label.is_empty() && footer_area.width > slot_width + CONTENT_MARGIN_X + 1 {
+                let rect = Rect {
+                    x: footer_area.x + footer_area.width - slot_width - CONTENT_MARGIN_X,
+                    y: footer_area.y,
+                    width: slot_width,
+                    height: 1,
+                };
+                footer_area.width -= slot_width;
+                Some(rect)
+            } else {
+                None
+            };
         let footer_width = footer_area.width as usize;
         let full_left =
             "F1 Dashboard   F2 Context   Alt+\u{2191}\u{2193} Select   Ctrl+\u{2191}\u{2193} Fork";
@@ -1922,15 +1934,23 @@ pub fn render_agent_session(
         frame.render_widget(footer, footer_area);
 
         if let Some(rect) = switch_rect {
+            // The interactive switch affordance uses the accent color; the passive
+            // ACP label is muted so it reads as informational, not clickable.
+            let style = if slot_clickable {
+                Style::default().fg(theme.accent).bg(theme.bg)
+            } else {
+                Style::default().fg(theme.muted).bg(theme.bg)
+            };
             frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    switch_label,
-                    Style::default().fg(theme.accent).bg(theme.bg),
-                ))),
+                Paragraph::new(Line::from(Span::styled(slot_label, style))),
                 rect,
             );
-            if let Some(h) = hits.as_deref_mut() {
-                h.register(rect, AgentSessionMouseAction::SwitchUi);
+            // Only the interactive switch affordance registers a hit zone; the
+            // passive ACP label is never clickable.
+            if slot_clickable {
+                if let Some(h) = hits.as_deref_mut() {
+                    h.register(rect, AgentSessionMouseAction::SwitchUi);
+                }
             }
         }
     }

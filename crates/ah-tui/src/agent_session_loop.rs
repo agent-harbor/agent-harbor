@@ -105,6 +105,9 @@ pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Resul
         deps.workspace_root,
         deps.session_share_api,
         deps.agent_display_name,
+        // The record/replay path always has a native view and draws the switch
+        // affordance, so no passive ACP-agent label is shown.
+        None,
     )
     .await
 }
@@ -210,6 +213,11 @@ pub struct AgentActivityParams {
     /// "Codex", "Claude Code"), used to name the destination TUI in the Activity
     /// view's footer switch affordance. `None` ⇒ "Switch to Native TUI".
     pub agent_display_name: Option<String>,
+    /// Display name of the bridged ACP agent for structured-only sessions (no
+    /// native view). When set, the Activity footer's right slot shows a passive,
+    /// non-interactive ` <Agent> (ACP) ` label instead of a switch affordance.
+    /// `None` for record/replay sessions (which draw the switch affordance).
+    pub acp_agent_name: Option<String>,
 }
 
 /// Run the Agent Activity loop. This function is designed to be called from a separate thread.
@@ -236,6 +244,7 @@ pub fn run_agent_activity_on_thread(params: AgentActivityParams) -> anyhow::Resu
         params.workspace_root,
         params.session_share_api,
         params.agent_display_name,
+        params.acp_agent_name,
     )
 }
 
@@ -291,6 +300,10 @@ fn run_agent_activity_loop_sync(
     // ShareIntent arm then degrades to logging the intent).
     session_share_api: Option<Arc<dyn crate::view_model::share_modal::SessionShareApi>>,
     agent_display_name: Option<String>,
+    // Structured-only ACP sessions (no native view) pass the bridged ACP agent's
+    // display name here; the Activity footer then shows a passive ` <Agent> (ACP) `
+    // label in place of the switch affordance. `None` for record/replay sessions.
+    acp_agent_name: Option<String>,
 ) -> anyhow::Result<()> {
     use crate::switchable::{
         ActiveUi, CrosstermModeSwitch, NativeKeyOutcome, SwitchKeyOutcome, SwitchMouseOutcome,
@@ -376,6 +389,10 @@ fn run_agent_activity_loop_sync(
     // Name the destination TUI in the Activity view's footer switch affordance
     // (e.g. " F4 Switch to Codex TUI "); falls back to "Native" when unknown.
     session.set_agent_display_name(agent_display_name);
+    // For structured-only ACP sessions (no native view), name the bridged ACP
+    // agent in the passive footer label (e.g. " Codex (ACP) "). A no-op for
+    // record/replay sessions (`None`), which draw the switch affordance instead.
+    session.set_acp_agent_name(acp_agent_name);
 
     // Outer/new-pane multiplexer backend selection (Session-Viewer-UI-Extensions
     // M3, ah-agent-record §6.0.4): prefer an already-active external multiplexer
@@ -933,6 +950,7 @@ async fn run_agent_activity_loop(
     workspace_root: Option<std::path::PathBuf>,
     session_share_api: Option<Arc<dyn crate::view_model::share_modal::SessionShareApi>>,
     agent_display_name: Option<String>,
+    acp_agent_name: Option<String>,
 ) -> anyhow::Result<()> {
     // Convert tokio mpsc to crossbeam channel via a bridge thread if needed
     let crossbeam_rx = if let Some(rx_live) = live_activity_rx {
@@ -978,6 +996,7 @@ async fn run_agent_activity_loop(
             workspace_root,
             session_share_api,
             agent_display_name,
+            acp_agent_name,
         )
     })
     .await?
