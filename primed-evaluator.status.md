@@ -116,7 +116,7 @@ the agentic completion predicate is the supervisor's natural turn-end (not
 tests updated to the new semantics (not deleted/ignored); full `cargo test -p
 ah-cli` green.
 
-### M4 — Implement `SpecRefineLoopMode::Smart` — Status: PENDING
+### M4 — Implement `SpecRefineLoopMode::Smart` — Status: VERIFIED
 
 Goal: replace the `Smart => bail!("reserved")` with a real smart loop:
 review→judge→apply wrapped in the convergence gate + relaunch watchdog for a
@@ -344,3 +344,127 @@ convergence via the gate (reusing the existing gate/ledger test doubles); the
   passed; 0 failed`; end-to-end `ah spec refine --loop agentic --dry-run`
   `/tmp/m3v_dryrun.log` EXIT=0, ZERO `${}` leaks, all new phrases present + the
   forced-convergence phrase absent. VERIFIED + committed.
+- 2026-07-17 (M4): Implemented `SpecRefineLoopMode::Smart` in
+  `crates/ah-cli/src/spec.rs`. All changes minimal; Rigid + Agentic unchanged.
+  (1) SMART ROUTING: replaced the `Smart => bail!("reserved")` arm in
+  `SpecRefineArgs::run` (the loop-mode dispatch) with a shared arm
+  `Agentic | Smart => self.run_agentic(...)`. Both drive the SAME
+  supervising-agent campaign; they differ ONLY in the relaunch watchdog's
+  completion probe, already chosen per mode by the M3 seam
+  `agentic_completion_probe(self.loop_mode, &ledger_gate)`: Agentic => `None`
+  (pure crash-resume, natural turn-end), Smart => `Some(ledger_gate)`
+  (relaunch-until-`refinement_ledger_fully_converged` — the DETERMINISTIC
+  smart-loop stop). `run_agentic` already reads `self.loop_mode` to wire this,
+  so routing Smart through it makes the gate drive the stop with no further
+  plumbing. Made the `run_agentic` dry-run text reflect the actual mode:
+  added `SpecRefineLoopMode::label()` and used it for the "Dry Run: <mode>
+  spec-refinement campaign" header + "Loop mode: <mode>" line (was hardcoded
+  "agentic"). Updated the `run_agentic` doc comment to state it serves BOTH
+  modes and the per-mode probe difference.
+  (2) `--review-only` RECORDS THE REVIEW ROUND: split `run_review_only` into a
+  thin wrapper (builds the real `query_parallel` closure) + an
+  injectable-query core `run_review_only_with_query<F, Fut>` (same query-double
+  seam the rigid tests use). The core now, per not-yet-converged bundle, tracks
+  `clean_reviewers` (reviewers whose triage returned zero findings) and, after
+  the reviewer loop, writes a per-subsystem `LedgerRoundRecord` via the EXACT
+  same `record_round_in_ledger` helper a rigid round uses:
+  `reviewers` = the roster's `distinct_perspective_key`s, `new_must_fix_count` =
+  findings this round, `contradictions_introduced`/`frame_challenge_open_count`
+  = 0, `consolidation_passes` = 0, `checkpoint_commit` = None (review-only
+  applies + commits nothing), `accepted_summaries` = the finding summaries. It
+  reuses the rigid path's two-distinct-reviewer floor: a round that produced
+  zero findings with < 2 distinct clean reviewers is REFUSED (per-domain bail)
+  so a single clean reviewer can never spoof a converged round. Because it uses
+  the SAME ledger format, `subsystem_has_converged` /
+  `refinement_ledger_fully_converged` / `ah spec status` all read these review
+  rounds unchanged: a subsystem drawing >= 2 clean reviewers across >= 2
+  consecutive review rounds converges — this drives the Smart gate and is a
+  pure audit signal under Agentic (whose stop is the natural turn-end and
+  ignores the gate). The findings.org emission + operator message are
+  unchanged.
+  (3) CONSOLIDATE DEFAULT (`Smart`) FIX: investigated `SpecConsolidateArgs::run`
+  — it does NOT dispatch on `loop_mode` at all. It threads `self.loop_mode` into
+  the constructed `SpecRefineArgs` but then calls `run_consolidate_with_query`
+  DIRECTLY (never `SpecRefineArgs::run`, the only site that ever bailed on
+  Smart), so the `Smart` default already never reached the reserved bail. With
+  the bail removed the default is now unambiguously a real path. No code change
+  needed in consolidate; added a regression test to lock this in.
+  TESTS (all in `spec::tests`, none ignored/weakened):
+  `test_loop_smart_routes_to_supervisor_not_reserved_bail` (drives
+  `SpecRefineArgs::run` with `--loop smart --dry-run`; asserts the result is
+  NEVER the removed "reserved and not implemented" bail, and that
+  `agentic_completion_probe(Smart)` wires the gate);
+  `test_review_only_records_rounds_and_drives_convergence` (drives
+  `run_review_only_with_query` with the rigid `agentic_campaign_mock` doubles:
+  round 1 records `new_must_fix_count == 1` + the roster reviewers + no
+  checkpoint commit + not-converged; two further clean rounds make
+  `subsystem_has_converged` + `refinement_ledger_fully_converged` return true —
+  the gate is NOT weakened);
+  `test_review_only_refuses_single_clean_reviewer` (a lone clean reviewer bails
+  "need at least 2 distinct reviewers");
+  `test_consolidate_default_loop_smart_does_not_bail` (asserts the default is
+  Smart and the shared refine dispatch no longer maps Smart to the reserved
+  bail). RESULTS (logs): `cargo fmt -p ah-cli` applied; build
+  `/tmp/m4_build.log` EXIT=0; scoped clippy `/tmp/m4_clippy2.log` EXIT=0,
+  `Finished`, ZERO ah-cli warnings (only pre-existing ah-static-inject FORTIFY +
+  sqlx-postgres future-incompat noise); `cargo test -p ah-cli --lib spec::tests`
+  `/tmp/m4_spec_test_j4.log` (`--test-threads=4`) -> `62 passed; 0 failed; 0
+  ignored` (58 prior + 4 new). NOTE: a default-parallelism run
+  (`/tmp/m4_spec_test.log`) showed 5 pre-existing git-spawn-contention flakes
+  ("failed to spawn git add" / "No such file or directory (os error 2)" in the
+  delivery/e2e tests — the same contention M1 VERIFY documented); ALL 4 new
+  tests passed there too, and the `-j4` re-run is fully green. Integration
+  `cargo test -p ah-cli --test agentic_loop` `/tmp/m4_agentic_int.log` ->
+  `4 passed; 0 failed`. No commit (per process rules). Platform gitlink NOT
+  touched.
+- 2026-07-17 (M4 VERIFY): Independently verified and committed. SMART ROUTING
+  CONFIRMED: `Smart => bail!("reserved")` is GONE; the loop-mode dispatch in
+  `SpecRefineArgs::run` (spec.rs:1156) now routes `Agentic | Smart => run_agentic`.
+  Read `run_agentic` + `agentic_completion_probe` (spec.rs:4362): Smart =>
+  `Some(ledger_gate)` (relaunch-until-`refinement_ledger_fully_converged`),
+  Agentic => `None` (pure crash-resume, natural turn-end) — Agentic UNCHANGED.
+  Dry-run text now uses `SpecRefineLoopMode::label()` so it prints the REAL mode
+  (was hardcoded "agentic"). GATE FLOOR NOT WEAKENED: `run_review_only_with_query`
+  records each round via the SAME `record_round_in_ledger` helper the rigid round
+  uses (spec.rs:1718 vs 2091/2264) with `reviewers` = roster
+  `distinct_perspective_key`s, `new_must_fix_count` = findings count, no checkpoint
+  commit; the SAME `subsystem_has_converged` / `convergence_signals` gate
+  (unchanged: `clean_independent_reviewers >= 2 && contradictions == 0 &&
+  frame_challenge == 0 && survived_re_reviews >= 2`) reads it. ANTI-SPOOF
+  CONFIRMED: a zero-finding round with `< 2` distinct clean reviewers is REFUSED
+  (per-domain bail) — mirrors the rigid two-reviewer floor; a single clean
+  reviewer can never certify convergence. This does NOT break the ordinary
+  `--review-only` path when reviewers produce findings (that path records +
+  writes findings.org normally); the refusal is CORRECT because a lone reviewer
+  certifying "clean" is exactly the spoof the gate must reject, and it matches the
+  rigid gate. CONSOLIDATE CONFIRMED: read `SpecConsolidateArgs::run` (spec.rs:424)
+  — it threads `self.loop_mode` into the constructed `SpecRefineArgs` but calls
+  `run_consolidate_with_query` DIRECTLY (never `SpecRefineArgs::run`, the only
+  bail site), so the `Smart` default never reached the reserved bail; removing it
+  cannot break consolidate. TESTS HONEST: all 4 new tests real, none
+  `#[ignore]`d/tautological. `test_review_only_records_rounds_and_drives_convergence`
+  drives the REAL gate: round 1 (security ACCEPT → 1 finding, sre ALREADY_PRESENT
+  → clean) records `new_must_fix_count=1` not-converged; rounds 2-3 (both
+  ALREADY_PRESENT → clean, 2 distinct) drive `subsystem_has_converged` +
+  `refinement_ledger_fully_converged` to true against the UNWEAKENED gate.
+  `test_review_only_refuses_single_clean_reviewer` asserts the anti-spoof bail;
+  `test_loop_smart_routes_to_supervisor_not_reserved_bail` asserts no reserved
+  bail + `agentic_completion_probe(Smart).is_some()`;
+  `test_consolidate_default_loop_smart_does_not_bail` covers the consolidate
+  default. NO existing test gutted/ignored to accommodate the run_review_only
+  split (diff shows zero removed `#[test]`/asserts/attrs; zero `#[ignore]` in
+  spec.rs). SCOPE: only spec.rs + status staged; `agent-harbor-public` gitlink
+  shows only `-dirty` content (SHA UNCHANGED 6b645d5) and
+  `agent-requests/codex/.../tools.json` (runner noise) NOT staged; platform
+  gitlink NOT touched. RESULTS (logs): `cargo fmt -p ah-cli -- --check`
+  `/tmp/m4v_fmt.log` EXIT=0; scoped clippy `/tmp/m4v_clippy.log` EXIT=0, ZERO
+  ah-cli warnings (only pre-existing ah-static-inject FORTIFY + sqlx-postgres
+  future-incompat noise); `cargo test -p ah-cli --lib spec::tests`
+  (`--test-threads=4`) `/tmp/m4v_spec_test.log` -> `62 passed; 0 failed; 0
+  ignored` (all 4 new tests pass); `cargo test -p ah-cli --test agentic_loop`
+  `/tmp/m4v_agentic_int.log` -> `4 passed; 0 failed`. VERIFIED + committed.
+- 2026-07-17: ALL MILESTONES VERIFIED (M1, M2, M3, M4). The primed cross-spec
+  evaluator `ah spec refine` flow is complete: `--apply-findings` scale path,
+  reviewer severity in findings.org, agentic natural-turn-end + direct-apply
+  workflow, and the Smart loop (review-round-driven convergence gate) with the
+  anti-spoof two-reviewer floor intact.

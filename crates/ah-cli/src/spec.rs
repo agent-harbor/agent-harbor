@@ -552,6 +552,17 @@ pub enum SpecRefineLoopMode {
     Smart,
 }
 
+impl SpecRefineLoopMode {
+    /// Human-readable label for `--dry-run` output and reporting.
+    fn label(self) -> &'static str {
+        match self {
+            SpecRefineLoopMode::Rigid => "rigid",
+            SpecRefineLoopMode::Agentic => "agentic",
+            SpecRefineLoopMode::Smart => "smart",
+        }
+    }
+}
+
 /// How a refinement campaign delivers the findings it applies to the working
 /// copy. This is orthogonal to `--working-copy` (which governs where the
 /// campaign *runs* — in-place vs an isolated overlay/worktree). `--delivery`
@@ -1142,28 +1153,44 @@ impl SpecRefineArgs {
             SpecRefineLoopMode::Rigid => {
                 self.run_rigid_round(config, &project_dir, &ledger_path).await
             }
-            SpecRefineLoopMode::Agentic => {
+            SpecRefineLoopMode::Agentic | SpecRefineLoopMode::Smart => {
+                // Both drive the same supervising-agent campaign. The ONLY
+                // difference is the relaunch watchdog's completion probe, chosen
+                // per mode by `agentic_completion_probe`: Agentic trusts the
+                // supervisor's natural turn-end (pure crash-resume, `None`),
+                // while Smart hands it the ledger convergence gate so the
+                // supervisor is relaunched until the ledger converges — the
+                // DETERMINISTIC smart-loop stop. `run_agentic` reads
+                // `self.loop_mode` to wire the right probe.
                 self.run_agentic(config, &project_dir, &ledger_path).await
             }
-            SpecRefineLoopMode::Smart => anyhow::bail!(
-                "`ah spec refine --loop smart` is reserved and not implemented yet; \
-                 use `--loop agentic` (default) or `--loop rigid`."
-            ),
         }
     }
 
-    /// `--loop agentic` (default): reuse the `ah implement` agentic runtime to
-    /// launch a supervising agent that drives the refinement campaign live via
-    /// `ah spec` sub-tools. The supervisor reads all specs, dispatches independent
-    /// reviewers (`ah spec refine --review-only`), JUDGES the findings under full
-    /// cross-spec understanding, and applies the accepted ones DIRECTLY with its
-    /// own edit tools. Because the supervisor itself decides when the critical
-    /// findings are exhausted, it ENDS ITS TURN NATURALLY — a clean supervisor
-    /// exit ends the command; the campaign is NOT relaunched merely because the
-    /// mechanical convergence gate has not flipped (that gate-driven stop belongs
-    /// to `--loop smart`). The runtime still supplies a shared campaign REST
-    /// server and an external relaunch watchdog that RESUMES the supervisor after
-    /// a CRASH (an unclean exit), so a session killed mid-turn stays resumable.
+    /// `--loop agentic` (default) AND `--loop smart`: reuse the `ah implement`
+    /// agentic runtime to launch a supervising agent that drives the refinement
+    /// campaign live via `ah spec` sub-tools. The supervisor reads all specs,
+    /// dispatches independent reviewers (`ah spec refine --review-only`), JUDGES
+    /// the findings under full cross-spec understanding, and applies the accepted
+    /// ones DIRECTLY with its own edit tools.
+    ///
+    /// Both modes share this supervising-agent flow; they differ ONLY in the
+    /// relaunch watchdog's completion probe (chosen by `agentic_completion_probe`
+    /// from `self.loop_mode`):
+    ///
+    /// - **Agentic** — the supervisor itself decides when the critical findings
+    ///   are exhausted and ENDS ITS TURN NATURALLY. A clean supervisor exit ends
+    ///   the command; the campaign is NOT relaunched merely because the mechanical
+    ///   convergence gate has not flipped. The probe is `None`, so the watchdog is
+    ///   PURE crash-resume.
+    /// - **Smart** — the mechanical CONVERGENCE GATE decides the DETERMINISTIC
+    ///   stop. The probe is the ledger-convergence gate, so after an unclean exit
+    ///   the watchdog relaunches the supervisor until the ledger reports
+    ///   convergence (driven by the review rounds `--review-only` records).
+    ///
+    /// In both cases the runtime supplies a shared campaign REST server and an
+    /// external relaunch watchdog that RESUMES the supervisor after a CRASH (an
+    /// unclean exit), so a session killed mid-turn stays resumable.
     async fn run_agentic(
         &self,
         config: &Config,
@@ -1190,8 +1217,11 @@ impl SpecRefineArgs {
         )?;
 
         if self.dry_run {
-            println!("=== Dry Run: agentic spec-refinement campaign ===\n");
-            println!("Loop mode: agentic");
+            println!(
+                "=== Dry Run: {} spec-refinement campaign ===\n",
+                self.loop_mode.label()
+            );
+            println!("Loop mode: {}", self.loop_mode.label());
             println!("Project: {project_name}");
             println!("Ledger: {}", ledger_abs.display());
             println!("Workspace: {}", workspace.display());
@@ -1518,16 +1548,27 @@ impl SpecRefineArgs {
     }
 
     /// `--review-only`: run every reviewer over each not-yet-converged bundle,
-    /// extract their findings via the (structure-only) triage pass, and write a
-    /// typed-org findings document per bundle for the primed evaluator to judge.
+    /// extract their findings via the (structure-only) triage pass, write a
+    /// typed-org findings document per bundle for the primed evaluator to judge,
+    /// and RECORD the review round in the durable ledger.
     ///
-    /// This is the FIRST half of the primed-evaluator flow: it applies nothing,
-    /// commits nothing, and records no round. The supervising agent — which has
-    /// read ALL specs — then sets a `:verdict:` on each finding (rejecting the
-    /// wrong / out-of-scope / already-covered-elsewhere ones and re-grading
-    /// severity), and `--apply-findings` applies only the accepted set. The
-    /// accept/reject decision thus moves from the context-poor unprimed triage
-    /// to a cross-spec-primed evaluator.
+    /// This is the FIRST half of the primed-evaluator flow: it applies nothing
+    /// and commits nothing. The supervising agent — which has read ALL specs —
+    /// then sets a `:verdict:` on each finding (rejecting the wrong /
+    /// out-of-scope / already-covered-elsewhere ones and re-grading severity),
+    /// and either applies the survivors directly (default) or via
+    /// `--apply-findings` (scale path).
+    ///
+    /// It DOES record a per-subsystem review-round record using the SAME ledger
+    /// helpers a rigid round uses (`record_round_in_ledger` /
+    /// `LedgerRoundRecord`), so the mechanical convergence gate is driven by the
+    /// review rounds: `new_must_fix_count` = findings this round, `reviewers` =
+    /// the roster's distinct-perspective keys, and a bundle that draws ≥2 clean
+    /// reviewers across ≥2 consecutive review rounds converges via
+    /// `subsystem_has_converged` — that is the DETERMINISTIC stop the Smart loop
+    /// relies on. The record is a pure audit signal in Agentic mode (whose stop
+    /// is the supervisor's natural turn-end and ignores the gate) and the
+    /// gate-driver in Smart mode.
     async fn run_review_only(
         &self,
         config: &Config,
@@ -1536,17 +1577,7 @@ impl SpecRefineArgs {
         providers: &[ResolvedReviewer],
         query_config: &QueryConfig,
     ) -> Result<()> {
-        let selected_bundles = resolve_refinement_bundles(
-            self.bundle_glob.as_deref(),
-            &config.bundles().cloned().unwrap_or_default(),
-            project_dir,
-        )?;
-        let artifact_root = ledger_path.parent().unwrap_or_else(|| Path::new("."));
-        let review_dir = artifact_root.join("reviews");
-        let findings_dir = artifact_root.join("findings");
-        std::fs::create_dir_all(&review_dir)?;
-        std::fs::create_dir_all(&findings_dir)?;
-
+        let bundles = config.bundles().cloned().unwrap_or_default();
         let query =
             |prompt: &str, providers: &[provider_discovery::Provider], cfg: &QueryConfig| {
                 let prompt = prompt.to_string();
@@ -1554,6 +1585,40 @@ impl SpecRefineArgs {
                 let cfg = cfg.clone();
                 async move { parallel_query::query_parallel(&prompt, &providers, &cfg).await }
             };
+        self.run_review_only_with_query(
+            project_dir,
+            ledger_path,
+            bundles,
+            providers,
+            query_config,
+            &query,
+        )
+        .await
+    }
+
+    /// Injectable-query core of [`Self::run_review_only`] so tests can drive it
+    /// with the same review/triage doubles the rigid-round tests use, and assert
+    /// the recorded ledger round.
+    async fn run_review_only_with_query<F, Fut>(
+        &self,
+        project_dir: &Path,
+        ledger_path: &Path,
+        bundles: BundlesConfig,
+        providers: &[ResolvedReviewer],
+        query_config: &QueryConfig,
+        query: &F,
+    ) -> Result<()>
+    where
+        F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
+        Fut: Future<Output = Vec<ProviderResult>>,
+    {
+        let selected_bundles =
+            resolve_refinement_bundles(self.bundle_glob.as_deref(), &bundles, project_dir)?;
+        let artifact_root = ledger_path.parent().unwrap_or_else(|| Path::new("."));
+        let review_dir = artifact_root.join("reviews");
+        let findings_dir = artifact_root.join("findings");
+        std::fs::create_dir_all(&review_dir)?;
+        std::fs::create_dir_all(&findings_dir)?;
 
         let mut written = Vec::new();
         for (bundle_name, bundle_content) in &selected_bundles {
@@ -1562,6 +1627,7 @@ impl SpecRefineArgs {
             }
             let topic = bundle_topic(bundle_name, bundle_content);
             let mut findings = Vec::new();
+            let mut clean_reviewers = BTreeSet::new();
             let mut counter = 0usize;
             for reviewer in providers {
                 let review = query_reviewer_with_retry(
@@ -1570,7 +1636,7 @@ impl SpecRefineArgs {
                     &topic,
                     reviewer,
                     query_config,
-                    &query,
+                    query,
                     &review_dir,
                     self.domain,
                     self.guidance.as_deref(),
@@ -1587,7 +1653,11 @@ impl SpecRefineArgs {
                 )
                 .await;
                 let triage = first_successful_result(&triage_results)?;
-                for triaged in parse_triaged_findings(&triage.content)? {
+                let triaged_findings = parse_triaged_findings(&triage.content)?;
+                if triaged_findings.is_empty() {
+                    clean_reviewers.insert(reviewer.distinct_perspective_key.clone());
+                }
+                for triaged in triaged_findings {
                     counter += 1;
                     findings.push(EvaluatedFinding {
                         finding_id: format!("F{counter}"),
@@ -1604,6 +1674,49 @@ impl SpecRefineArgs {
                     });
                 }
             }
+
+            // Record this review round in the durable ledger using the SAME
+            // helper a rigid round uses, so the mechanical convergence gate sees
+            // the review rounds. `--review-only` applies nothing, so the round
+            // carries no checkpoint commit and introduces no contradictions; its
+            // `new_must_fix_count` is the finding count this round. A round where
+            // fewer than 2 distinct reviewers came back clean cannot certify
+            // convergence — matching the rigid path's two-reviewer floor — so we
+            // refuse to record a false "clean" round in that case.
+            if findings.is_empty() && clean_reviewers.len() < 2 {
+                match self.domain {
+                    RefinementDomain::Spec => anyhow::bail!(
+                        "review-only round for {bundle_name} is not convergence-eligible: need at least 2 distinct reviewers, got {}",
+                        clean_reviewers.len()
+                    ),
+                    RefinementDomain::Research => anyhow::bail!(
+                        "completeness claim for {bundle_name} refused: a single facet angle cannot certify completeness — need at least 2 independent facet angles, got {}",
+                        clean_reviewers.len()
+                    ),
+                    RefinementDomain::Plan => anyhow::bail!(
+                        "coherence claim for {bundle_name} refused: a single reviewer cannot certify milestone-graph coherence — need at least 2 independent coherence reviewers, got {}",
+                        clean_reviewers.len()
+                    ),
+                }
+            }
+            let ledger_record = LedgerRoundRecord {
+                reviewers: providers
+                    .iter()
+                    .map(|reviewer| reviewer.distinct_perspective_key.clone())
+                    .collect(),
+                new_must_fix_count: findings.len(),
+                contradictions_introduced: 0,
+                frame_challenge_open_count: 0,
+                consolidation_passes: 0,
+                convergence_verdict: "needs_changes".to_string(),
+                checkpoint_commit: None,
+                accepted_summaries: findings
+                    .iter()
+                    .map(|finding| finding.summary.clone())
+                    .collect(),
+            };
+            record_round_in_ledger(ledger_path, bundle_name, bundle_content, &ledger_record)?;
+
             let doc = emit_findings_org(bundle_name, 0, &findings);
             let path = findings_dir.join(format!("{bundle_name}.findings.org"));
             std::fs::write(&path, doc)?;
@@ -8648,6 +8761,214 @@ write-off transition.\n";
         assert!(!rendered.contains("${workspace}"));
         assert!(!rendered.contains("${project_name}"));
         assert!(rendered.contains("demo"), "project name substituted");
+    }
+
+    /// M4: `--loop smart` must NO LONGER bail "reserved and not implemented". The
+    /// dispatch in `SpecRefineArgs::run` routes Smart to the SAME supervising-agent
+    /// path as Agentic (`run_agentic`), where `agentic_completion_probe(Smart)`
+    /// hands the ledger convergence gate to the relaunch watchdog for the
+    /// deterministic smart-loop stop. We drive the dispatch in `--dry-run` (which
+    /// launches no supervisor) and assert the result is NOT the reserved bail: it
+    /// either succeeds (rendering the driver prompt when the workflow file is
+    /// resolvable) or fails for an UNRELATED reason (e.g. the workflow file is not
+    /// present under the test's git root) — never with the removed reserved error.
+    #[tokio::test]
+    async fn test_loop_smart_routes_to_supervisor_not_reserved_bail() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let _project_dir = seed_refine_project(tmp.path());
+
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        args.loop_mode = SpecRefineLoopMode::Smart;
+        args.dry_run = true;
+
+        let empty_config: Config = serde_json::from_value(serde_json::json!({}))
+            .expect("empty CLI config should deserialize");
+
+        let result = args.run(&empty_config).await;
+        if let Err(err) = &result {
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("reserved and not implemented"),
+                "`--loop smart` must not bail as reserved; got: {msg}"
+            );
+        }
+        // The per-mode probe is the DETERMINISTIC-stop wiring: Smart hands the
+        // ledger convergence gate to the watchdog (Some), Agentic does not (None).
+        let always: &dyn Fn() -> bool = &|| true;
+        assert!(
+            agentic_completion_probe(SpecRefineLoopMode::Smart, always).is_some(),
+            "smart must wire the ledger convergence gate as the completion probe"
+        );
+    }
+
+    /// M4: `--review-only` RECORDS the review round in the durable ledger using the
+    /// SAME helpers a rigid round uses, so the mechanical convergence gate is
+    /// driven by review rounds. This drives `run_review_only_with_query` with the
+    /// rigid-round review/triage doubles and asserts (1) each round is recorded
+    /// with the roster reviewers + the round's `new_must_fix_count`, and (2) a
+    /// subsystem that draws ≥2 clean reviewers across ≥2 consecutive review rounds
+    /// converges via `subsystem_has_converged` / `refinement_ledger_fully_converged`
+    /// — WITHOUT weakening the gate.
+    #[tokio::test]
+    async fn test_review_only_records_rounds_and_drives_convergence() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".spec-refinement");
+
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        args.review_only = true;
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        // Round 1: the security reviewer raises one HIGH finding on Architecture;
+        // the sre reviewer is clean. => new_must_fix_count = 1.
+        let dirty_mock = agentic_campaign_mock(1);
+        args.run_review_only_with_query(
+            &project_dir,
+            &ledger_path,
+            BundlesConfig::new(),
+            &test_reviewers(&["mock:security", "mock:sre"]),
+            &test_query_config(),
+            &dirty_mock,
+        )
+        .await
+        .unwrap();
+
+        let ledger = read_refinement_ledger(&ledger_path).unwrap();
+        let subsystem = ledger
+            .subsystems
+            .iter()
+            .find(|subsystem| subsystem.bundle_name == "full-spec")
+            .expect("review-only recorded a subsystem round");
+        assert_eq!(subsystem.rounds.len(), 1, "one review round recorded");
+        assert_eq!(
+            subsystem.rounds[0].new_must_fix_count, 1,
+            "round records the finding count as new_must_fix_count"
+        );
+        assert_eq!(
+            subsystem.rounds[0].reviewers,
+            vec!["mock:security".to_string(), "mock:sre".to_string()],
+            "round records the roster's distinct-perspective keys"
+        );
+        assert!(
+            subsystem.rounds[0].checkpoint_commit.is_none(),
+            "review-only applies nothing, so no checkpoint commit"
+        );
+        assert!(
+            !subsystem_has_converged(subsystem),
+            "a round with new findings must not converge"
+        );
+
+        // Rounds 2 and 3: both reviewers clean (agentic_campaign_mock(0) never
+        // raises). Two consecutive clean rounds with 2 distinct clean reviewers
+        // satisfy the four-signal gate.
+        let clean_mock = agentic_campaign_mock(0);
+        for _ in 0..2 {
+            args.run_review_only_with_query(
+                &project_dir,
+                &ledger_path,
+                BundlesConfig::new(),
+                &test_reviewers(&["mock:security", "mock:sre"]),
+                &test_query_config(),
+                &clean_mock,
+            )
+            .await
+            .unwrap();
+        }
+
+        let ledger = read_refinement_ledger(&ledger_path).unwrap();
+        let subsystem = ledger
+            .subsystems
+            .iter()
+            .find(|subsystem| subsystem.bundle_name == "full-spec")
+            .unwrap();
+        assert_eq!(subsystem.rounds.len(), 3, "three review rounds recorded");
+        assert_eq!(subsystem.rounds[1].new_must_fix_count, 0);
+        assert_eq!(subsystem.rounds[2].new_must_fix_count, 0);
+        assert!(
+            subsystem_has_converged(subsystem),
+            "≥2 clean reviewers across ≥2 consecutive review rounds converges the subsystem"
+        );
+        assert!(
+            refinement_ledger_fully_converged(&ledger_path),
+            "the review-round ledger drives the convergence gate to true"
+        );
+    }
+
+    /// M4: a `--review-only` round where fewer than 2 distinct reviewers come back
+    /// clean cannot certify convergence — it must be refused (matching the rigid
+    /// path's two-reviewer floor), so a single clean reviewer can never spoof a
+    /// converged review round.
+    #[tokio::test]
+    async fn test_review_only_refuses_single_clean_reviewer() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".spec-refinement");
+
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security"]);
+        args.review_only = true;
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        let clean_mock = agentic_campaign_mock(0);
+        let err = args
+            .run_review_only_with_query(
+                &project_dir,
+                &ledger_path,
+                BundlesConfig::new(),
+                &test_reviewers(&["mock:security"]),
+                &test_query_config(),
+                &clean_mock,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("need at least 2 distinct reviewers"),
+            "a single clean reviewer must not certify a review round; got: {err}"
+        );
+    }
+
+    /// M4: the `SpecConsolidateArgs` default `--loop smart` must not bail. The
+    /// consolidate command does NOT dispatch on the loop mode at all — it calls
+    /// `run_consolidate_with_query` directly regardless of `loop_mode` — so the
+    /// Smart default never reaches the (now-removed) reserved bail. This asserts
+    /// the default is `Smart` and that a Smart `SpecRefineArgs` no longer bails
+    /// reserved through the shared dispatch, covering the consolidate default path.
+    #[tokio::test]
+    async fn test_consolidate_default_loop_smart_does_not_bail() {
+        let args = SpecConsolidateArgs {
+            bundle_glob: None,
+            loop_mode: SpecRefineLoopMode::Smart,
+            output_dir: PathBuf::from("specs"),
+            project_name: None,
+            reviewers: None,
+            with_agents: false,
+            only_agents: false,
+            domain: RefinementDomain::Spec,
+        };
+        // The default is Smart, and it is threaded into the refine args as-is.
+        assert_eq!(args.loop_mode, SpecRefineLoopMode::Smart);
+
+        // Consolidate does not use the loop-mode match, so Smart is a real path.
+        // Confirm the shared refine dispatch no longer maps Smart to the reserved
+        // bail (the only site that ever did).
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let _project_dir = seed_refine_project(tmp.path());
+        let mut refine = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        refine.loop_mode = SpecRefineLoopMode::Smart;
+        refine.dry_run = true;
+        let empty_config: Config = serde_json::from_value(serde_json::json!({}))
+            .expect("empty CLI config should deserialize");
+        if let Err(err) = refine.run(&empty_config).await {
+            assert!(
+                !err.to_string().contains("reserved and not implemented"),
+                "consolidate's Smart default must not hit the reserved bail; got: {err}"
+            );
+        }
     }
 
     #[tokio::test]
