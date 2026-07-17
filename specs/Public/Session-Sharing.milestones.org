@@ -910,7 +910,7 @@
 
 ** M13: Follower Recording RPCs — Moment Index and Seek-at-Moment
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M12
    :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Following a Session: Leader Fast-Path vs Follower RPCs"]], [[file:Auto-Daemonization.md][Auto-Daemonization.md]], [[file:ah-agent-record.md][ah-agent-record.md]]
    :END:
@@ -925,35 +925,72 @@
     untouched.
 
 *** Deliverables
-    - [ ] A **moment-index** RPC: list the session's terminal snapshot-moments
+    - [X] A **moment-index** RPC: list the session's terminal snapshot-moments
       (=ah_recorder::Snapshot= — id, label, timestamp, byte-anchor / scrollback
-      line) for a session the server holds a recording for. Build on the existing
-      =get_session_timeline= surface rather than inventing a parallel one; extend it
-      (or add =GET /api/v1/sessions/{id}/recording/moments=) to carry the
-      terminal-moment anchors the viewer's =all_snapshots()= needs.
-    - [ ] A **seek-at-moment** RPC: return the terminal state (rendered grid) — or
+      line) for a session the server holds a recording for. Added
+      =GET /api/v1/sessions/{id}/recording/moments= (a dedicated recording-scoped
+      surface rather than overloading =get_session_timeline=, whose
+      =SessionMoment= models AgentFS filesystem snapshots, not terminal
+      byte-anchors / scrollback lines). The handler replays =recording.ahr=
+      through a =TerminalState= (calling =record_snapshot= exactly as =replay.rs=),
+      so each moment's =terminalLine=/=column= matches a local =all_snapshots()=.
+      Handler: =crates/ah-rest-server/src/handlers/recording_rpc.rs=
+      (=recording_moments=); contract: =RecordingMoment= /
+      =RecordingMomentIndexResponse=; client: =RestClient::get_recording_moments=.
+    - [X] A **seek-at-moment** RPC: return the terminal state (rendered grid) — or
       the minimal AHR =Data=/=Resize= event range required to render it — **at** a
-      given moment, so a follower without local history can display it. Reuse /
-      extend =seek_session= semantics; the server renders from =recording.ahr= via
-      the same =TerminalState= replay path as =replay.rs=.
-    - [ ] A **history-range** RPC for scroll-back beyond the passthrough backlog
+      given moment, so a follower without local history can display it. Added
+      =POST /api/v1/sessions/{id}/recording/seek= (=recording_seek=). Selects a
+      moment by =momentId=/=momentIndex=/=anchorByte=/=tsNs=, replays the AHR up
+      to that stop point via the same =TerminalState= path as =replay.rs=, and
+      returns the rendered plain-text =grid= and/or the =events= range.
+      Contract: =RecordingSeekRequest= / =RecordingSeekResponse=; client:
+      =RestClient::seek_recording=.
+    - [X] A **history-range** RPC for scroll-back beyond the passthrough backlog
       window: return an AHR event range =[from,to)= (by byte offset or timestamp) so
       the follower can extend its scrollback on demand instead of buffering the whole
-      recording.
-    - [ ] All three answer for **both** a locally-hosted recording (second connection
-      to a local session) and a server-aggregated recording (remote shared session);
-      the "recording not held here, delegate to the executor" branch is M15.
+      recording. Added =GET /api/v1/sessions/{id}/recording/history=
+      (=recording_history=), reading via =AhrReader::read_all_events=. Contract:
+      =RecordingHistoryQuery= / =RecordingHistoryEvent= / =RecordingHistoryResponse=;
+      client: =RestClient::get_recording_history=.
+    - [X] All three answer for **both** a locally-hosted recording (second connection
+      to a local session) and a server-aggregated recording (remote shared session):
+      both resolve to =recordings_dir/{session_id}/recording.ahr= from the handler's
+      perspective. The "recording not held here, delegate to the executor" branch is
+      M15 — structured as a =LocalRecording::NotHeld= seam that currently returns
+      =404= (mirroring =get_session_diff='s =executor_session_router= dispatch)
+      rather than lying with an empty answer.
 
 *** Verification
     - test_name: test_recording_moment_index_lists_terminal_snapshots
       description: The moment-index RPC returns the session's terminal snapshot-moments (id/label/anchor) read from the recording, matching what a local =all_snapshots()= would produce for the same AHR.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_recording_rpc_m13.rs
     - test_name: test_recording_seek_at_moment_renders_terminal_state
       description: Seeking to moment N returns the terminal grid (or event range) that renders identically to a local =TerminalState= replay up to that moment's anchor.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_recording_rpc_m13.rs
     - test_name: test_recording_history_range_returns_ahr_events
       description: A bounded history-range request returns exactly the AHR Data/Resize events in =[from,to)= in order.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_recording_rpc_m13.rs
+
+*** Outstanding Tasks
+    - The three RPCs are wired into the server and covered by the contract/client
+      types, but the new endpoints and their =RecordingMoment= /
+      =RecordingSeekRequest= / =RecordingSeekResponse= / =RecordingHistoryQuery= /
+      =RecordingHistoryEvent= / =RecordingMomentIndexResponse= /
+      =RecordingHistoryResponse= schemas are **not yet registered in
+      =ah_rest_api_contract::openapi_schema()=** and therefore are absent from the
+      published =public-repo/api/openapi.json= contract. The golden OpenAPI test
+      stays green (generated == published) because the types are unregistered, but
+      the follower recording surface is undocumented in the cross-repo published
+      contract; registering the schemas + regenerating/publishing the OpenAPI
+      document is an Outstanding Task.
+    - Server-aggregated (remote shared) recordings that this server does **not**
+      hold locally currently return =404= at the =LocalRecording::NotHeld= seam.
+      Executor delegation at that seam (so a follower can scrub a recording held on
+      the session's executor) is M15.
 
 ** M14: Native Follower Viewer Scrubs via the Recording RPCs
    :PROPERTIES:
