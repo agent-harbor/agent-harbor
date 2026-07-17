@@ -62,6 +62,8 @@
 
 use std::collections::HashMap;
 use std::ffi::CString;
+#[cfg(target_arch = "aarch64")]
+use std::ffi::c_void;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
@@ -75,9 +77,18 @@ use crate::error::StaticInjectError;
 use crate::{PROT_READ, PROT_WRITE, TraceeSession};
 
 /// `execve(2)` syscall number on x86_64-linux.
+#[cfg(target_arch = "x86_64")]
 const SYS_EXECVE: u64 = 59;
 /// `execveat(2)` syscall number on x86_64-linux.
+#[cfg(target_arch = "x86_64")]
 const SYS_EXECVEAT: u64 = 322;
+
+/// `execve(2)` syscall number on aarch64-linux (asm-generic).
+#[cfg(target_arch = "aarch64")]
+const SYS_EXECVE: u64 = 221;
+/// `execveat(2)` syscall number on aarch64-linux (asm-generic).
+#[cfg(target_arch = "aarch64")]
+const SYS_EXECVEAT: u64 = 281;
 
 /// One page. The pre-mmap'd scratch region is this size; if a routed argv does
 /// not fit, the supervisor grows it (see [`ExecSupervisor::ensure_scratch`]).
@@ -293,19 +304,55 @@ impl ExecSupervisor {
                     let needs_scratch =
                         self.tracees.get(&pid).map(|t| t.scratch.is_none()).unwrap_or(false);
                     if needs_scratch && sig == Signal::SIGSTOP {
-                        match self.inject_mmap(pid, PAGE, PROT_READ | PROT_WRITE) {
-                            Ok(base) => {
+                        // x86_64: pre-mmap a fresh scratch page by injecting an
+                        // `mmap` (poke `0f 05` at rip + single-step) at this clean
+                        // stop.
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            match self.inject_mmap(pid, PAGE, PROT_READ | PROT_WRITE) {
+                                Ok(base) => {
+                                    if let Some(t) = self.tracees.get_mut(&pid) {
+                                        t.scratch = Some(base);
+                                        t.scratch_len = PAGE;
+                                    }
+                                }
+                                Err(e @ StaticInjectError::PermissionDenied { .. }) => {
+                                    return Err(e);
+                                }
+                                // A transient failure (e.g. the child not fully
+                                // materialised) is tolerated; ensure_scratch will
+                                // retry lazily (which, if it lands at an execve
+                                // entry, still works for a single page in
+                                // practice).
+                                Err(_) => {}
+                            }
+                        }
+                        // aarch64: do NOT inject a syscall into a freshly-created
+                        // thread here. Poking an `svc` + single-stepping a thread
+                        // that is stopped at its very first instruction races with
+                        // glibc's concurrent per-thread startup (rseq registration)
+                        // across the sibling threads being spawned in parallel and
+                        // corrupts the tracee (observed: "Fatal glibc error: rseq
+                        // registration failed", or, at grok scale, a whole-process
+                        // deadlock). It is also unnecessary: every clone-thread
+                        // shares the root's address space and every fork child
+                        // COW-inherits it, so the root's scratch page is already
+                        // mapped at the same virtual address in the child. Inherit
+                        // it instead. (The exact parent scratch is also propagated
+                        // at the clone/fork event; this covers the case where the
+                        // child's SIGSTOP is observed before that event.)
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            let inherited = self
+                                .tracees
+                                .get(&self.root)
+                                .and_then(|t| t.scratch.map(|b| (b, t.scratch_len)));
+                            if let Some((base, len)) = inherited {
                                 if let Some(t) = self.tracees.get_mut(&pid) {
                                     t.scratch = Some(base);
-                                    t.scratch_len = PAGE;
+                                    t.scratch_len = len;
                                 }
                             }
-                            Err(e @ StaticInjectError::PermissionDenied { .. }) => return Err(e),
-                            // A transient failure (e.g. the child not fully
-                            // materialised) is tolerated; ensure_scratch will
-                            // retry lazily (which, if it lands at an execve
-                            // entry, still works for a single page in practice).
-                            Err(_) => {}
                         }
                     }
 
@@ -313,7 +360,7 @@ impl ExecSupervisor {
                         Signal::SIGTRAP | Signal::SIGSTOP => None,
                         other => Some(other),
                     };
-                    ptrace::syscall(pid, deliver).map_err(|e| classify("PTRACE_SYSCALL", e))?;
+                    self.cont_syscall(pid, deliver)?;
                 }
                 WaitStatus::Exited(pid, code) => {
                     self.tracees.remove(&pid);
@@ -348,6 +395,27 @@ impl ExecSupervisor {
         })
     }
 
+    /// `PTRACE_SYSCALL`-continue `pid`. On x86_64 this is exactly the inline
+    /// `ptrace::syscall(pid, sig).map_err(classify)` it replaces (byte-identical
+    /// behaviour). On aarch64 it additionally tolerates `ESRCH`: in the
+    /// multi-threaded tracee a task can be zapped by a sibling's `execve`
+    /// de-threading (or a group-exit) between its stop and this continue, and
+    /// that death is reaped by the loop's `waitpid` as an `Exited`/`Signaled`
+    /// status — it must not abort the whole supervise run.
+    #[cfg(target_arch = "x86_64")]
+    fn cont_syscall(&self, pid: Pid, sig: Option<Signal>) -> Result<(), StaticInjectError> {
+        ptrace::syscall(pid, sig).map_err(|e| classify("PTRACE_SYSCALL", e))
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn cont_syscall(&self, pid: Pid, sig: Option<Signal>) -> Result<(), StaticInjectError> {
+        match ptrace::syscall(pid, sig) {
+            Ok(()) => Ok(()),
+            Err(Errno::ESRCH) => Ok(()),
+            Err(e) => Err(classify("PTRACE_SYSCALL", e)),
+        }
+    }
+
     /// Handle a `PTRACE_SYSCALL` stop for `pid`: disambiguate entry vs exit,
     /// inspect execs at entry, then PTRACE_SYSCALL-continue.
     ///
@@ -366,21 +434,56 @@ impl ExecSupervisor {
     ) -> Result<(), StaticInjectError> {
         self.ensure_tracked(pid)?;
 
+        // On aarch64, tolerate the task having been zapped (ESRCH) between its
+        // syscall-stop being dequeued from `waitpid` and this register read — a
+        // sibling's `execve` de-threading / a group-exit can kill it while it is
+        // stopped. The death is reaped later by the loop's `waitpid`. On x86_64
+        // this is the byte-identical `self.get_regs(pid)?`.
+        #[cfg(target_arch = "aarch64")]
+        let regs = match self.get_regs(pid) {
+            Ok(r) => r,
+            Err(e) if is_task_gone(&e) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        #[cfg(target_arch = "x86_64")]
         let regs = self.get_regs(pid)?;
-        let nr = regs.orig_rax;
-        // -ENOSYS as an unsigned 64-bit register value: the kernel parks `rax`
-        // at this on every syscall-entry stop.
-        const MINUS_ENOSYS: u64 = (-(libc::ENOSYS as i64)) as u64;
-        let is_entry = regs.rax == MINUS_ENOSYS;
 
-        if is_entry && (nr == SYS_EXECVE || nr == SYS_EXECVEAT) {
-            self.handle_exec_entry(pid, &regs, nr == SYS_EXECVEAT, policy)?;
+        #[cfg(target_arch = "x86_64")]
+        {
+            let nr = regs.orig_rax;
+            // -ENOSYS as an unsigned 64-bit register value: the kernel parks `rax`
+            // at this on every syscall-entry stop.
+            const MINUS_ENOSYS: u64 = (-(libc::ENOSYS as i64)) as u64;
+            let is_entry = regs.rax == MINUS_ENOSYS;
+
+            if is_entry && (nr == SYS_EXECVE || nr == SYS_EXECVEAT) {
+                self.handle_exec_entry(pid, &regs, nr == SYS_EXECVEAT, policy)?;
+            }
+        }
+
+        // aarch64 has NO `rax == -ENOSYS at entry` register trick — the syscall
+        // nr lives in `x8` (`regs[8]`) at BOTH entry and exit, and `x0`
+        // (`regs[0]`) is the return value only at exit. Disambiguate robustly via
+        // `PTRACE_GET_SYSCALL_INFO` (the `op` byte marks ENTRY/EXIT/SECCOMP),
+        // which correctly rejects the phantom exit stop and the exec-produced
+        // `PTRACE_EVENT_EXEC` stop without any per-tracee toggle state.
+        #[cfg(target_arch = "aarch64")]
+        {
+            let nr = regs.regs[8];
+            let entry = match syscall_is_entry(pid) {
+                Ok(e) => e,
+                Err(e) if is_task_gone(&e) => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            if entry && (nr == SYS_EXECVE || nr == SYS_EXECVEAT) {
+                self.handle_exec_entry(pid, &regs, nr == SYS_EXECVEAT, policy)?;
+            }
         }
 
         // Continue to the next syscall stop. A rewritten execve that succeeds
         // surfaces as PTRACE_EVENT_EXEC (handled in on_ptrace_event) before its
         // phantom exit stop.
-        ptrace::syscall(pid, None).map_err(|e| classify("PTRACE_SYSCALL", e))?;
+        self.cont_syscall(pid, None)?;
         Ok(())
     }
 
@@ -396,10 +499,20 @@ impl ExecSupervisor {
     ) -> Result<(), StaticInjectError> {
         // x86_64: execve(rdi=path, rsi=argv, rdx=envp);
         //          execveat(rdi=dirfd, rsi=path, rdx=argv, r10=envp, r8=flags).
+        #[cfg(target_arch = "x86_64")]
         let (path_ptr, argv_ptr) = if is_execveat {
             (regs.rsi, regs.rdx)
         } else {
             (regs.rdi, regs.rsi)
+        };
+
+        // aarch64: execve(x0=path, x1=argv, x2=envp);
+        //          execveat(x0=dirfd, x1=path, x2=argv, x3=envp, x4=flags).
+        #[cfg(target_arch = "aarch64")]
+        let (path_ptr, argv_ptr) = if is_execveat {
+            (regs.regs[1], regs.regs[2])
+        } else {
+            (regs.regs[0], regs.regs[1])
         };
 
         let path = self.read_cstr(pid, path_ptr)?;
@@ -480,15 +593,29 @@ impl ExecSupervisor {
         self.write_mem_all(pid, base, &pa)?;
 
         // Repoint the argument registers; keep the same syscall nr. For
-        // execveat we leave dirfd (rdi) as-is because the substitute path is
+        // execveat we leave dirfd (rdi/x0) as-is because the substitute path is
         // absolute (AT_FDCWD is irrelevant for an absolute path).
         let mut new = *regs;
-        if is_execveat {
-            new.rsi = prog_path_addr; // path
-            new.rdx = base; // argv
-        } else {
-            new.rdi = prog_path_addr; // path
-            new.rsi = base; // argv
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_execveat {
+                new.rsi = prog_path_addr; // path
+                new.rdx = base; // argv
+            } else {
+                new.rdi = prog_path_addr; // path
+                new.rsi = base; // argv
+            }
+        }
+        // aarch64: execve path=x0/argv=x1; execveat path=x1/argv=x2.
+        #[cfg(target_arch = "aarch64")]
+        {
+            if is_execveat {
+                new.regs[1] = prog_path_addr; // path (x1)
+                new.regs[2] = base; // argv (x2)
+            } else {
+                new.regs[0] = prog_path_addr; // path (x0)
+                new.regs[1] = base; // argv (x1)
+            }
         }
         self.set_regs(pid, new)?;
         Ok(())
@@ -524,12 +651,28 @@ impl ExecSupervisor {
     // (clone/fork) get their own `/proc/<pid>/mem` fd in `Tracee`, and register
     // access goes through nix ptrace directly for any pid.
 
+    #[cfg(target_arch = "x86_64")]
     fn get_regs(&self, pid: Pid) -> Result<libc::user_regs_struct, StaticInjectError> {
         ptrace::getregs(pid).map_err(|e| classify("GETREGS", e))
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn set_regs(&self, pid: Pid, regs: libc::user_regs_struct) -> Result<(), StaticInjectError> {
         ptrace::setregs(pid, regs).map_err(|e| classify("SETREGS", e))
+    }
+
+    /// aarch64: nix `getregs`/`setregs` are x86-only, so registers go through
+    /// `PTRACE_GETREGSET`/`SETREGSET` over the `NT_PRSTATUS` regset (same as the
+    /// aarch64 driver / notifier). The `user_regs_struct` is
+    /// `{ regs:[u64;31], sp, pc, pstate }`.
+    #[cfg(target_arch = "aarch64")]
+    fn get_regs(&self, pid: Pid) -> Result<libc::user_regs_struct, StaticInjectError> {
+        getregset(pid)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn set_regs(&self, pid: Pid, regs: libc::user_regs_struct) -> Result<(), StaticInjectError> {
+        setregset(pid, &regs)
     }
 
     /// Inject `mmap(NULL, len, prot, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)` into a
@@ -672,7 +815,40 @@ impl ExecSupervisor {
                 t.mem = fresh;
                 t.scratch = None;
                 t.scratch_len = 0;
-                ptrace::syscall(pid, None).map_err(|e| classify("PTRACE_SYSCALL", e))?;
+
+                // aarch64: unlike x86_64, an `mmap` CANNOT be injected at the
+                // later execve syscall-ENTRY stop. On aarch64 the pending syscall
+                // number is latched at entry and is NOT changed by writing `x8`
+                // via `NT_PRSTATUS` (that needs the separate `NT_ARM_SYSTEM_CALL`
+                // regset), so single-stepping an injected `svc` there would run
+                // the ORIGINAL execve with mmap's args and DESTROY the exec.
+                // Therefore allocate the fresh scratch NOW, at this CLEAN
+                // post-exec entry-point stop (pc at `_start`, no pending syscall),
+                // exactly like the root's spawn-time pre-mmap — so the next routed
+                // execve finds scratch already present and `ensure_scratch` never
+                // injects at a syscall-entry stop. (x86_64 stays byte-identical:
+                // it re-mmaps lazily at the routed execve-entry, which is safe
+                // there because writing `orig_rax` at entry re-selects the
+                // syscall.)
+                #[cfg(target_arch = "aarch64")]
+                {
+                    match self.inject_mmap(pid, PAGE, PROT_READ | PROT_WRITE) {
+                        Ok(base) => {
+                            if let Some(t) = self.tracees.get_mut(&pid) {
+                                t.scratch = Some(base);
+                                t.scratch_len = PAGE;
+                            }
+                        }
+                        Err(e @ StaticInjectError::PermissionDenied { .. }) => return Err(e),
+                        // A transient failure is tolerated; ensure_scratch retries
+                        // lazily (a single page at an execve entry still cannot be
+                        // injected on aarch64, but the eager path above is the
+                        // common case and a routed argv fits one page).
+                        Err(_) => {}
+                    }
+                }
+
+                self.cont_syscall(pid, None)?;
             }
             libc::PTRACE_EVENT_CLONE | libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK => {
                 // The new child's pid is available via PTRACE_GETEVENTMSG. The
@@ -681,13 +857,34 @@ impl ExecSupervisor {
                 if let Ok(msg) = ptrace::getevent(pid) {
                     let child = Pid::from_raw(msg as i32);
                     let _ = self.ensure_tracked(child);
+                    // aarch64: propagate the PARENT's scratch page to the child.
+                    // A clone-thread shares the parent's VM and a fork child
+                    // COW-inherits it, so the parent's scratch vaddr is already
+                    // mapped in the child — no per-child syscall injection (which
+                    // races with glibc thread startup) is needed. See the
+                    // matching note in the `Stopped` arm.
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        let parent_scr = self
+                            .tracees
+                            .get(&pid)
+                            .and_then(|t| t.scratch.map(|b| (b, t.scratch_len)));
+                        if let Some((base, len)) = parent_scr {
+                            if let Some(t) = self.tracees.get_mut(&child) {
+                                if t.scratch.is_none() {
+                                    t.scratch = Some(base);
+                                    t.scratch_len = len;
+                                }
+                            }
+                        }
+                    }
                 }
-                ptrace::syscall(pid, None).map_err(|e| classify("PTRACE_SYSCALL", e))?;
+                self.cont_syscall(pid, None)?;
             }
             _ => {
                 // Any other event (e.g. VFORK_DONE if ever enabled): just
                 // continue.
-                ptrace::syscall(pid, None).map_err(|e| classify("PTRACE_SYSCALL", e))?;
+                self.cont_syscall(pid, None)?;
             }
         }
         Ok(())
@@ -745,6 +942,22 @@ impl Drop for ExecSupervisor {
 
 // --- free helpers ------------------------------------------------------------
 
+/// aarch64: `true` iff `e` is a ptrace error whose errno is `ESRCH` — i.e. the
+/// target task has vanished (zapped by a sibling's `execve` de-threading, a
+/// group-exit, or a `SIGKILL`) between its stop and the ptrace op. In the
+/// multi-threaded supervise loop this is expected and non-fatal: the death is
+/// reaped by `waitpid` as an `Exited`/`Signaled` status.
+#[cfg(target_arch = "aarch64")]
+fn is_task_gone(e: &StaticInjectError) -> bool {
+    matches!(
+        e,
+        StaticInjectError::Ptrace {
+            source: Errno::ESRCH,
+            ..
+        }
+    )
+}
+
 /// Classify an errno into the loud [`StaticInjectError::PermissionDenied`] when
 /// it is `EPERM`/`EACCES`, otherwise a generic ptrace error. Mirrors the M2
 /// driver's `classify_ptrace` (kept local so we don't widen the M2 module's
@@ -798,11 +1011,13 @@ fn proc_mem_error(op: &'static str, context: &str) -> StaticInjectError {
 }
 
 /// x86_64 `syscall` opcode, little-endian.
+#[cfg(target_arch = "x86_64")]
 const SYSCALL_OPCODE_LE: u16 = 0x050F;
 
 /// Inject an arbitrary syscall into a stopped tracee `pid` (any task, not just
 /// the M2 root session). Save regs + the word at RIP, poke a `0f 05`, single-
 /// step, read `rax`, restore. Returns the raw `rax` (may be a negative errno).
+#[cfg(target_arch = "x86_64")]
 fn inject_syscall_for(pid: Pid, nr: u64, args: [u64; 6]) -> Result<i64, StaticInjectError> {
     let orig_regs = ptrace::getregs(pid).map_err(|e| classify("GETREGS", e))?;
     let rip = orig_regs.rip;
@@ -869,4 +1084,179 @@ fn cbytes(s: &str) -> Vec<u8> {
     let mut v = s.as_bytes().to_vec();
     v.push(0);
     v
+}
+
+// ===========================================================================
+// aarch64 arch-specific primitives.
+//
+// The supervise loop is arch-agnostic; only the register file, syscall
+// numbers, and entry/exit disambiguation differ (see the arch-gated blocks in
+// `on_syscall_stop`/`handle_exec_entry`/`rewrite_exec` and `get_regs`/
+// `set_regs`). These free helpers mirror `crate::driver_aarch64` (private
+// there) so the supervisor stays self-contained without widening the driver's
+// surface.
+// ===========================================================================
+
+/// aarch64 `svc #0` instruction word (little-endian bytes `01 00 00 d4`).
+#[cfg(target_arch = "aarch64")]
+const SVC0_WORD: u32 = 0xD400_0001;
+
+/// `PTRACE_GET_SYSCALL_INFO` request (not exposed by every libc). Fills a
+/// `struct ptrace_syscall_info` whose leading `op` byte is
+/// `PTRACE_SYSCALL_INFO_ENTRY(1)` / `EXIT(2)` / `SECCOMP(3)` / `NONE(0)`.
+#[cfg(target_arch = "aarch64")]
+const PTRACE_GET_SYSCALL_INFO: libc::c_uint = 0x420e;
+
+/// `op` byte value marking a syscall-ENTRY stop.
+#[cfg(target_arch = "aarch64")]
+const PTRACE_SYSCALL_INFO_ENTRY: u8 = 1;
+
+/// `struct ptrace_syscall_info` (uapi). We only read the leading `op` byte, but
+/// the whole layout is declared so the kernel's `size` check passes and the
+/// pointed-at buffer is large enough for the widest (seccomp) union arm.
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+#[allow(dead_code)]
+struct PtraceSyscallInfo {
+    op: u8,
+    pad: [u8; 3],
+    arch: u32,
+    instruction_pointer: u64,
+    stack_pointer: u64,
+    nr: u64,
+    args: [u64; 6],
+    ret_data: u32,
+}
+
+/// aarch64 entry/exit disambiguation via `PTRACE_GET_SYSCALL_INFO`. Returns
+/// `true` iff the current syscall-stop is a syscall-ENTRY stop (`op == ENTRY`).
+/// Unlike x86_64, aarch64 has no `x0 == -ENOSYS at entry` register heuristic, so
+/// this ioctl is the robust way to tell an entry stop (where we inspect + rewrite
+/// execve) apart from an exit / phantom-exit / exec-event stop.
+#[cfg(target_arch = "aarch64")]
+fn syscall_is_entry(pid: Pid) -> Result<bool, StaticInjectError> {
+    let mut info: PtraceSyscallInfo = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::ptrace(
+            PTRACE_GET_SYSCALL_INFO,
+            pid.as_raw(),
+            std::mem::size_of::<PtraceSyscallInfo>() as *mut c_void,
+            (&mut info as *mut PtraceSyscallInfo).cast::<c_void>(),
+        )
+    };
+    if rc < 0 {
+        return Err(classify("GET_SYSCALL_INFO", Errno::last()));
+    }
+    Ok(info.op == PTRACE_SYSCALL_INFO_ENTRY)
+}
+
+/// `PTRACE_GETREGSET(NT_PRSTATUS)` — read the aarch64 GP register file.
+#[cfg(target_arch = "aarch64")]
+fn getregset(pid: Pid) -> Result<libc::user_regs_struct, StaticInjectError> {
+    let mut regs: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+    let mut iov = libc::iovec {
+        iov_base: (&mut regs as *mut libc::user_regs_struct).cast::<c_void>(),
+        iov_len: std::mem::size_of::<libc::user_regs_struct>(),
+    };
+    let rc = unsafe {
+        libc::ptrace(
+            libc::PTRACE_GETREGSET,
+            pid.as_raw(),
+            libc::NT_PRSTATUS as *mut c_void,
+            (&mut iov as *mut libc::iovec).cast::<c_void>(),
+        )
+    };
+    if rc < 0 {
+        return Err(classify("GETREGSET", Errno::last()));
+    }
+    Ok(regs)
+}
+
+/// `PTRACE_SETREGSET(NT_PRSTATUS)` — write the aarch64 GP register file.
+#[cfg(target_arch = "aarch64")]
+fn setregset(pid: Pid, regs: &libc::user_regs_struct) -> Result<(), StaticInjectError> {
+    let mut iov = libc::iovec {
+        iov_base: (regs as *const libc::user_regs_struct as *mut libc::user_regs_struct)
+            .cast::<c_void>(),
+        iov_len: std::mem::size_of::<libc::user_regs_struct>(),
+    };
+    let rc = unsafe {
+        libc::ptrace(
+            libc::PTRACE_SETREGSET,
+            pid.as_raw(),
+            libc::NT_PRSTATUS as *mut c_void,
+            (&mut iov as *mut libc::iovec).cast::<c_void>(),
+        )
+    };
+    if rc < 0 {
+        return Err(classify("SETREGSET", Errno::last()));
+    }
+    Ok(())
+}
+
+/// aarch64 sibling of the x86_64 [`inject_syscall_for`]. Save regs + the word at
+/// `pc`, poke an `svc #0` (`0xD4000001`) into the low 32 bits, set `x8 = nr` and
+/// `x0..x5 = args`, single-step (executes the `svc`), read `x0`, restore. Returns
+/// the raw `x0` (may be a negative errno). Works for ANY tracee and reads the
+/// CURRENT registers, so it is correct even after the root has execed.
+#[cfg(target_arch = "aarch64")]
+fn inject_syscall_for(pid: Pid, nr: u64, args: [u64; 6]) -> Result<i64, StaticInjectError> {
+    let orig_regs = getregset(pid)?;
+    let pc = orig_regs.pc;
+
+    let orig_word = ptrace::read(pid, pc as ptrace::AddressType)
+        .map(|v| v as u64)
+        .map_err(|e| classify("PEEKTEXT", e))?;
+    let patched = (orig_word & !0xFFFF_FFFF_u64) | u64::from(SVC0_WORD);
+
+    let restore = |_: ()| {
+        let _ = ptrace::write(pid, pc as ptrace::AddressType, orig_word as libc::c_long);
+        let _ = setregset(pid, &orig_regs);
+    };
+
+    ptrace::write(pid, pc as ptrace::AddressType, patched as libc::c_long)
+        .map_err(|e| classify("POKETEXT", e))?;
+
+    let mut inj = orig_regs;
+    inj.regs[8] = nr; // x8 = syscall number
+    inj.regs[0] = args[0];
+    inj.regs[1] = args[1];
+    inj.regs[2] = args[2];
+    inj.regs[3] = args[3];
+    inj.regs[4] = args[4];
+    inj.regs[5] = args[5];
+
+    if let Err(e) = setregset(pid, &inj) {
+        restore(());
+        return Err(e);
+    }
+
+    if let Err(e) = ptrace::step(pid, None) {
+        restore(());
+        return Err(classify("SINGLESTEP", e));
+    }
+
+    match waitpid(pid, None) {
+        Ok(WaitStatus::Stopped(_, Signal::SIGTRAP)) => {}
+        Ok(other) => {
+            restore(());
+            return Err(StaticInjectError::UnexpectedStop {
+                context: "single-stepping injected syscall in child".into(),
+                detail: format!("unexpected status {other:?}, expected SIGTRAP"),
+            });
+        }
+        Err(e) => {
+            restore(());
+            return Err(classify("waitpid", e));
+        }
+    }
+
+    let post = getregset(pid)?;
+    let rax = post.regs[0] as i64;
+
+    ptrace::write(pid, pc as ptrace::AddressType, orig_word as libc::c_long)
+        .map_err(|e| classify("POKETEXT", e))?;
+    setregset(pid, &orig_regs)?;
+
+    Ok(rax)
 }
