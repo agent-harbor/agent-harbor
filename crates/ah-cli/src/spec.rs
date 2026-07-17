@@ -1336,27 +1336,13 @@ impl SpecRefineArgs {
             return Ok(());
         }
 
-        // `--apply-findings <evaluation.org>`: the second half of the primed-
-        // evaluator flow. The integration with the shared round's ledger /
-        // convergence recording lands in the next increment (task #53); guard it
-        // explicitly so it never silently behaves like a normal round.
+        // `--apply-findings <evaluation.org>`: the SECOND half of the primed-
+        // evaluator flow (the OPT-IN SCALE path). Parse the typed-org evaluation
+        // document the cross-spec-primed supervisor wrote back, apply ONLY the
+        // `:verdict: accept` findings through the existing guarded apply agent
+        // (voice-repair + gutting-floor), and commit them per `--delivery`.
         if let Some(evaluation_path) = &self.apply_findings {
-            let content = std::fs::read_to_string(evaluation_path).with_context(|| {
-                format!(
-                    "failed to read evaluation document {}",
-                    evaluation_path.display()
-                )
-            })?;
-            let accepted = parse_evaluation_org(&content)?
-                .into_iter()
-                .filter(|finding| finding.verdict == Some(FindingVerdict::Accept))
-                .count();
-            anyhow::bail!(
-                "`ah spec refine --apply-findings` is not wired into the round machinery yet \
-                 (parsed {accepted} accepted finding(s) from {}); the apply/ledger integration \
-                 lands in the next increment of the primed-evaluator work.",
-                evaluation_path.display()
-            );
+            return self.run_apply_findings(project_dir, evaluation_path).await;
         }
 
         let ask_config = config.ask().cloned().unwrap_or_default();
@@ -1435,6 +1421,82 @@ impl SpecRefineArgs {
         // a pull request (best-effort); `no-commit` reminds the operator that the
         // edits are uncommitted. Only run these when the campaign itself
         // succeeded so we do not muddy an error path.
+        if result.is_ok() {
+            self.finalize_delivery(project_dir, delivery_branch.as_deref());
+        }
+        result
+    }
+
+    /// `--apply-findings <evaluation.org>`: apply ONLY the `:verdict: accept`
+    /// findings from a primed-evaluator evaluation document.
+    ///
+    /// This is the SCALE path: instead of the supervisor editing in-context, it
+    /// hands off a typed-org evaluation document (see `emit_findings_org` /
+    /// `parse_evaluation_org`) and this call replays its accepted verdicts
+    /// through the SAME guarded apply agent the normal rigid round uses
+    /// (`apply_findings_with_agent` — voice-repair loop + gutting floor) and
+    /// commits per `--delivery`. Rejected/deferred findings are skipped; an empty
+    /// accepted set is a clean no-op (not an error).
+    async fn run_apply_findings(&self, project_dir: &Path, evaluation_path: &Path) -> Result<()> {
+        let content = std::fs::read_to_string(evaluation_path).with_context(|| {
+            format!(
+                "failed to read evaluation document {}",
+                evaluation_path.display()
+            )
+        })?;
+        let accepted = select_accepted_findings(&content)?;
+
+        if accepted.is_empty() {
+            println!(
+                "No accepted findings in {}; nothing to apply.",
+                evaluation_path.display()
+            );
+            return Ok(());
+        }
+
+        // Concise per-finding summary: which reviewer raised it, the section it
+        // targets, and the evaluator's effective severity (its regrade, if any).
+        println!(
+            "Applying {} accepted finding(s) from {}:",
+            accepted.len(),
+            evaluation_path.display()
+        );
+        for finding in &accepted {
+            println!(
+                "  - [{}] {} — {} ({})",
+                finding.effective_severity(),
+                finding.reviewer,
+                finding.section,
+                finding.finding_id
+            );
+        }
+
+        let triaged: Vec<TriagedFinding> =
+            accepted.iter().map(EvaluatedFinding::to_triaged).collect();
+
+        // Honor the delivery target exactly like the normal round: `branch`/`pr`
+        // switch to the dedicated refinement branch before we commit.
+        let delivery_branch = self.prepare_delivery(project_dir)?;
+
+        let result: Result<()> = async {
+            let touched = self.apply_findings_with_agent(project_dir, &triaged).await?;
+            let touched_refs: Vec<&Path> = touched.iter().map(PathBuf::as_path).collect();
+            let commit = self.delivery_commit_closure(&default_git_commit);
+            let sha = commit(
+                project_dir,
+                &format!(
+                    "spec-refine(apply-findings): apply {} accepted finding(s)",
+                    accepted.len()
+                ),
+                &touched_refs,
+            )?;
+            if sha != NO_COMMIT_CHECKPOINT_SENTINEL {
+                println!("  Committed applied edits as {sha}.");
+            }
+            Ok(())
+        }
+        .await;
+
         if result.is_ok() {
             self.finalize_delivery(project_dir, delivery_branch.as_deref());
         }
@@ -3697,18 +3759,14 @@ struct EvaluatedFinding {
 
 impl EvaluatedFinding {
     /// The effective severity the evaluator settled on (its regrade if any,
-    /// otherwise the reviewer's original).
-    // Consumed by the `--apply-findings` apply/report integration (next
-    // increment of task #53); exercised now by the schema tests.
-    #[allow(dead_code)]
+    /// otherwise the reviewer's original). Reported per finding by the
+    /// `--apply-findings` summary (see `run_apply_findings`).
     fn effective_severity(&self) -> &str {
         self.regraded_severity.as_deref().unwrap_or(&self.severity)
     }
 
-    /// Collapse to the minimal shape the mechanical apply consumes.
-    // Consumed by the `--apply-findings` apply integration (next increment of
-    // task #53); exercised now by the schema tests.
-    #[allow(dead_code)]
+    /// Collapse to the minimal shape the mechanical apply consumes. Used by
+    /// `--apply-findings` to feed accepted findings into `apply_findings_with_agent`.
     fn to_triaged(&self) -> TriagedFinding {
         TriagedFinding {
             location: self.location.clone(),
@@ -3793,6 +3851,19 @@ fn parse_evaluation_org(content: &str) -> Result<Vec<EvaluatedFinding>> {
         });
     }
     Ok(findings)
+}
+
+/// Parse an evaluation document and return ONLY the findings the primed
+/// evaluator accepted (`:verdict: accept`), preserving document order. This is
+/// the core `--apply-findings` selection logic, extracted as a pure function so
+/// it is deterministically unit-testable without launching an apply agent:
+/// rejected/deferred/pending findings are dropped, and an unrecognised verdict
+/// still fails loudly (via `parse_evaluation_org`).
+fn select_accepted_findings(content: &str) -> Result<Vec<EvaluatedFinding>> {
+    Ok(parse_evaluation_org(content)?
+        .into_iter()
+        .filter(|finding| finding.verdict == Some(FindingVerdict::Accept))
+        .collect())
 }
 
 /// The summary text from a finding headline `"<id>: <summary>"` (the part after
@@ -5896,6 +5967,150 @@ mod tests {
             parsed.iter().filter(|f| f.verdict == Some(FindingVerdict::Accept)).collect();
         assert_eq!(accepted.len(), 1);
         assert_eq!(accepted[0].to_triaged().section, "APIs (new)");
+    }
+
+    // M1 selection logic: `--apply-findings` must apply ONLY the accepted
+    // findings from an evaluation document and skip reject/defer/pending. This
+    // tests the pure `select_accepted_findings` seam that `run_apply_findings`
+    // feeds into `apply_findings_with_agent`, asserting the EXACT set of
+    // TriagedFindings that would be applied (not merely a count).
+    #[test]
+    fn test_apply_findings_selects_only_accepted() {
+        // Build a crafted evaluation document with a mix of verdicts via the
+        // real emitter (round-trips through parse), so the selection is exercised
+        // against production emit/parse rather than a hand-rolled literal.
+        let make = |id: &str,
+                    reviewer: &str,
+                    location: &str,
+                    section: &str,
+                    verdict: Option<FindingVerdict>,
+                    regrade: Option<&str>| EvaluatedFinding {
+            finding_id: id.into(),
+            severity: "high".into(),
+            reviewer: reviewer.into(),
+            location: location.into(),
+            section: section.into(),
+            summary: format!("summary for {id}"),
+            problem: format!("problem for {id}"),
+            instruction: format!("instruction for {id}"),
+            verdict,
+            rationale: "rationale".into(),
+            regraded_severity: regrade.map(str::to_string),
+        };
+        let findings = vec![
+            make(
+                "F1",
+                "claude:security reviewer",
+                "A.md",
+                "APIs (new)",
+                Some(FindingVerdict::Accept),
+                Some("critical"),
+            ),
+            make(
+                "F2",
+                "claude:distributed reviewer",
+                "A.md",
+                "Rejected section",
+                Some(FindingVerdict::Reject),
+                None,
+            ),
+            make(
+                "F3",
+                "claude:api reviewer",
+                "B.md",
+                "Deferred section",
+                Some(FindingVerdict::Defer),
+                None,
+            ),
+            make(
+                "F4",
+                "claude:pending reviewer",
+                "B.md",
+                "Pending section",
+                None,
+                None,
+            ),
+            make(
+                "F5",
+                "claude:coherence reviewer",
+                "B.md",
+                "Second accepted",
+                Some(FindingVerdict::Accept),
+                None,
+            ),
+        ];
+        let doc = emit_findings_org("MixedVerdicts", 1, &findings);
+
+        let accepted = select_accepted_findings(&doc).unwrap();
+        // Only F1 and F5 (the two accepts) survive, in document order.
+        assert_eq!(
+            accepted.iter().map(|f| f.finding_id.as_str()).collect::<Vec<_>>(),
+            vec!["F1", "F5"],
+            "only accepted findings selected, in order"
+        );
+        // effective_severity honors the regrade for F1 and falls back for F5.
+        assert_eq!(accepted[0].effective_severity(), "critical");
+        assert_eq!(accepted[1].effective_severity(), "high");
+
+        // The exact TriagedFindings that would be handed to the apply agent.
+        let triaged: Vec<TriagedFinding> =
+            accepted.iter().map(EvaluatedFinding::to_triaged).collect();
+        assert_eq!(
+            triaged,
+            vec![
+                TriagedFinding {
+                    location: "A.md".into(),
+                    section: "APIs (new)".into(),
+                    summary: "summary for F1".into(),
+                    instruction: "instruction for F1".into(),
+                },
+                TriagedFinding {
+                    location: "B.md".into(),
+                    section: "Second accepted".into(),
+                    summary: "summary for F5".into(),
+                    instruction: "instruction for F5".into(),
+                },
+            ],
+            "rejected/deferred/pending findings are excluded from the apply set"
+        );
+    }
+
+    // An empty accepted set (nothing accepted) is a clean no-op selection.
+    #[test]
+    fn test_apply_findings_empty_when_none_accepted() {
+        let findings = vec![
+            EvaluatedFinding {
+                finding_id: "F1".into(),
+                severity: "high".into(),
+                reviewer: "claude:security reviewer".into(),
+                location: "A.md".into(),
+                section: "S".into(),
+                summary: "s".into(),
+                problem: "p".into(),
+                instruction: "i".into(),
+                verdict: Some(FindingVerdict::Reject),
+                rationale: "r".into(),
+                regraded_severity: None,
+            },
+            EvaluatedFinding {
+                finding_id: "F2".into(),
+                severity: "low".into(),
+                reviewer: "claude:api reviewer".into(),
+                location: "A.md".into(),
+                section: "S2".into(),
+                summary: "s2".into(),
+                problem: "p2".into(),
+                instruction: "i2".into(),
+                verdict: Some(FindingVerdict::Defer),
+                rationale: "r2".into(),
+                regraded_severity: None,
+            },
+        ];
+        let doc = emit_findings_org("NoneAccepted", 1, &findings);
+        assert!(
+            select_accepted_findings(&doc).unwrap().is_empty(),
+            "no accepted findings → empty selection (clean no-op)"
+        );
     }
 
     // A typo in a verdict must fail loudly, not silently apply nothing.

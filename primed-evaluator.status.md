@@ -65,7 +65,7 @@ turn-end and must move to Smart.
 
 ## Milestones
 
-### M1 — Wire `--apply-findings` (scale path) + remove scaffolding — Status: PENDING
+### M1 — Wire `--apply-findings` (scale path) + remove scaffolding — Status: VERIFIED
 
 Goal: `ah spec refine --apply-findings <evaluation.org>` parses the typed-org
 evaluation document, applies ONLY `:verdict: accept` findings through the
@@ -132,3 +132,55 @@ convergence via the gate (reusing the existing gate/ledger test doubles); the
 ## Log
 
 - 2026-07-17: Milestones defined; foundation (M0) already landed in 14b498721.
+- 2026-07-17 (M1): Wired `--apply-findings` in `crates/ah-cli/src/spec.rs`.
+  Replaced the temporary "not wired into the round machinery yet" bail in
+  `run_rigid_round` with a call to the new `SpecRefineArgs::run_apply_findings`,
+  which: reads + parses the evaluation doc, selects only `verdict==Accept`
+  findings, prints a per-finding summary (`effective_severity()`, reviewer,
+  section, finding_id), no-ops cleanly (prints "No accepted findings in <path>;
+  nothing to apply." + `Ok(())`) on an empty accepted set, else feeds the
+  accepted set (via `EvaluatedFinding::to_triaged`) into the EXISTING guarded
+  `apply_findings_with_agent` (voice-repair + gutting-floor untouched) and
+  commits per `--delivery` using `prepare_delivery` +
+  `delivery_commit_closure(&default_git_commit)` + `finalize_delivery`, with
+  message `spec-refine(apply-findings): apply N accepted finding(s)`
+  (`no-commit` yields the sentinel, no commit line printed). Extracted a pure,
+  unit-testable helper `select_accepted_findings(content) -> Result<Vec<EvaluatedFinding>>`
+  (delegates to `parse_evaluation_org`, so an unknown verdict still fails loudly).
+  Removed both `#[allow(dead_code)]` attributes on
+  `EvaluatedFinding::{effective_severity,to_triaged}` (now real callers).
+  Added two regression tests in `spec::tests`:
+  `test_apply_findings_selects_only_accepted` (mixed accept/reject/defer/pending
+  emitted via `emit_findings_org`; asserts the EXACT ordered set of accepted
+  ids + the exact `Vec<TriagedFinding>` that would be applied + effective
+  severities) and `test_apply_findings_empty_when_none_accepted`.
+  Results (logs): build `/tmp/m1_build.log` EXIT=0; scoped clippy
+  `/tmp/m1_clippy.log` EXIT=0 (no warnings/errors); `cargo test -p ah-cli --lib
+  spec::tests` `/tmp/m1_test.log` -> `test result: ok. 54 passed; 0 failed`.
+  `cargo fmt -p ah-cli` applied. No commit (per process rules).
+- 2026-07-17 (M1 VERIFY): Independently verified. Confirmed the "not wired yet"
+  bail is gone and replaced by `run_apply_findings` calling the EXISTING guarded
+  `apply_findings_with_agent` (voice-repair + gutting-floor untouched — those
+  guard tests still pass); accept-only selection via `select_accepted_findings`;
+  empty-accepted = clean `Ok(())` no-op; both `#[allow(dead_code)]` removed with
+  real callers (grep: zero `#[allow(dead_code)]` left in spec.rs). Reviewed the
+  two new tests: assertions are non-trivial (exact ordered accepted id set
+  `[F1,F5]` excluding reject/defer/pending, exact `Vec<TriagedFinding>` applied,
+  and `effective_severity()` regrade/fallback); no existing tests deleted,
+  weakened, or `#[ignore]`d; no scope creep; platform gitlink NOT touched.
+  Results: `cargo fmt -p ah-cli -- --check` clean (`/tmp/m1_verify_fmt.log`);
+  scoped clippy `cargo clippy -p ah-cli --lib --all-features --no-deps -- -D
+  warnings` EXIT=0, no ah-cli warnings (`/tmp/m1_verify_clippy.log`; the 8
+  `warning:` lines are pre-existing ah-static-inject FORTIFY C-warnings +
+  sqlx-postgres future-incompat, not ah-cli). Tests: `spec::tests` in isolation
+  54 passed / 0 failed (`/tmp/m1_verify_spec_only.log`), including the 2 new M1
+  tests + the gutting-floor/voice-repair guard tests. Full `cargo test -p
+  ah-cli` cannot compile the `daemon_metrics` integration test due to the
+  documented pre-existing daemon `Send` debt (reproduced on the base tree with
+  M1 stashed — NOT introduced by M1). Full `--lib` run under heavy parallel load
+  had 51 flaky failures (git-subprocess / "File corruption detected" contention
+  in unrelated vm/tui/desktop/credentials/agent tests); re-running `--lib` with
+  `--test-threads=4` dropped to 1911 passed / 3 failed
+  (`/tmp/m1_verify_libtest_j4.log`), all 3 in unrelated `vm::recipe` /
+  `agent::start` heavyweight tests, ZERO `spec::tests` failures. No M1
+  regression. Committed.
