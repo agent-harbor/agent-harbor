@@ -367,6 +367,33 @@ session viewer's `Ctrl+Shift+S`, see [`ah-agent-record.md`](ah-agent-record.md))
 > reachable from the dashboard — see [`TUI-PRD.md`](TUI-PRD.md) and
 > [`Session-Analytics.md`](Session-Analytics.md).
 
+### Share Popup
+
+The terminal counterpart of the WebUI top-bar Share control. Triggered by
+`keys:share-session` (Default: `Ctrl+Alt+S`) while viewing a session, it lets a
+terminal user share the running (or completed) session without leaving the TUI. The
+popup mirrors the [WebUI Share menu](Session-Sharing.md#the-share-control-webui-top-bar):
+
+- **Share mode**: a segmented choice — **View only**, **Can suggest**, or **Can
+  drive**. For a completed session only **View only** is offered.
+- **Who can open the link**: a scope choice gated by the tenant policy — _Anyone
+  with the link_, _Signed-in users_, or _People in {org}_. Scopes the caller may not
+  mint are disabled; picking _Anyone with the link_ requires an explicit confirm.
+- **Expiry**: a TTL selector — _1 hour / 24 hours / 7 days / no expiry_.
+- **Copy link**: mints the permalink via `POST /api/v1/sessions/{id}/shares` (if not
+  already minted for this mode+scope+TTL) and yanks it into the kill ring / system
+  clipboard. The origin is resolved from the server's `service-base-url` /
+  `sharing.share-base-url`, so self-hosted servers produce links under their own
+  domain.
+- **Manage**: a second page listing active links (mode/scope/expiry) with per-link
+  **Revoke**, and the live **participant roster** (viewing / suggesting / driving)
+  with per-participant **Remove** and **Downgrade to suggest / view**.
+
+While any share is active, the footer shows a small **shared** badge with the
+current external-viewer count, matching the WebUI badge. The popup drives the same
+[REST surface](Session-Sharing.md#rest-surface) and origin resolution as the
+[`ah session share`](CLI.md#ah-session-share) CLI command.
+
 ## Keyboard Shortcuts
 
 The Agent Activity TUI follows the standard keyboard operations defined in [`TUI-Keyboard-Shortcuts.md`](./TUI-Keyboard-Shortcuts.md).
@@ -431,6 +458,7 @@ Active when the activity timeline is focused (default state).
 - **System**:
   - `keys:copy`: Copy the content of the selected card.
   - `keys:stop`: Pause/Stop the agent execution.
+  - `keys:share-session`: Open the [Share Popup](#share-popup) for this session.
 
 ### 4.2 `DRAFT_TEXT_EDITING_MODE`
 
@@ -535,12 +563,38 @@ footer — without restarting the session. The footer affordance names its
 bound to `keys:toggle-agent-activity-ui`, honoring user overrides): the native
 SessionViewer shows "`<key> Switch to AH TUI`" (e.g. `F4 Switch to AH TUI`), and
 the Agent Activity TUI shows "`<key> Switch to <agent> TUI`" naming the recorded
-third-party agent (e.g. `F4 Switch to Codex TUI`, `F4 Switch to Claude Code
-TUI`), falling back to "`Switch to Native TUI`" when the agent identity is
+third-party agent (e.g. `F4 Switch to Codex TUI`, `F4 Switch to Claude TUI`;
+the agent name uses a concise form so the label and the trailing footer status
+both fit), falling back to "`Switch to Native TUI`" when the agent identity is
 unknown. Both views stay consistent while the
 other is hidden: the SessionViewer keeps ingesting PTY bytes into its vt100
 `TerminalState`, and the Agent Activity TUI keeps ingesting the structured
-`SessionEvent` stream. When the Agent Activity view is opened for a session that
+`SessionEvent` stream.
+
+**The switch is offered only when there is a native view to switch to.** A
+session has a native SessionViewer to flip to when it carries a recorded
+third-party-agent terminal — the record/replay path (`ah agent record`, `.ahr`
+replay), which seeds the vt100 `TerminalState` from the recorded terminal (this
+includes recordings of an unrecognized agent, whose Activity footer then shows
+the generic "`Switch to Native TUI`"). **Structured-only sessions have no native
+view** — most notably the ACP interactive path, which produces only a structured
+`SessionEvent` stream and never feeds a PTY into the native `TerminalState`, so
+that view would be permanently empty. For those sessions the footer switch
+affordance is **not drawn on either view**, the `keys:toggle-agent-activity-ui`
+toggle and the footer-click switch are **inert** (the user cannot land on the
+empty native view), and the status-bar view switcher **omits the native entry**
+so its cycle can never reach it. The Agent Activity UI is simply the whole UI in
+that case. In a structured-only **ACP** session the footer's right-side slot —
+where the switch affordance would otherwise sit — instead shows a **passive,
+non-interactive** label naming the bridged ACP agent, formatted `<agent> (ACP)`
+(e.g. ` Codex (ACP) `, ` Claude (ACP) `). It is informational only (no hit zone;
+clicking it does nothing) and identifies which underlying agent the ACP client is
+bridging. Because `ah acp client` models every agent generically, the name is
+derived from the launch-command **binary** (its file stem, mapped to the known
+agent when recognized — e.g. `codex-acp` → Codex, `claude-code-acp` → Claude,
+`opencode-local` → OpenCode — else shown verbatim, e.g. `mock-agent`).
+
+When the Agent Activity view is opened for a session that
 has already been running (or for a recorded `.ahr`), it **catches up from the
 recorded session events** — reconstructing the timeline from the AHR event stream
 (or the daemon's paginated events API, see

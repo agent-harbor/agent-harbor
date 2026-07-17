@@ -83,6 +83,12 @@ pub enum AgentSessionMsg {
         /// `yes`/`no`).
         answer: String,
     },
+    /// The Share popup (Session-Sharing M12) produced an intent the loop
+    /// performs against the M6 mint / list / revoke endpoints: `CopyRequested`
+    /// mints and yanks the permalink (via `share_copy_link`), `RefreshRequested`
+    /// (re)loads the active links, `RevokeRequested(id)` revokes a link, and
+    /// `Closed` dismisses the popup.
+    ShareIntent(crate::view_model::share_modal::ShareModalIntent),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +177,14 @@ pub struct AgentSessionViewModel {
     /// like `sudo_approval`; the two are surfaced one at a time (see
     /// `handle_key_with_minor_modes`).
     domain_approval: Option<crate::view_model::domain_approval_model::DomainApprovalViewModel>,
+    /// The session id this view is watching, when known. Required to open the
+    /// Share popup (Session-Sharing M12); the popup mints against this id.
+    session_id: Option<String>,
+    /// Active **Share popup** (Session-Sharing M12), opened by the
+    /// `share-session` operation (default `Ctrl+Alt+S`). Rendered as a centered
+    /// overlay like `sudo_approval`; takes priority over timeline input while
+    /// present.
+    share_modal: Option<crate::view_model::share_modal::ShareModalViewModel>,
     /// Index into `activity` of the inline **AGENT QUESTION** card currently
     /// being answered in place (Agent-Question-Automation M7). When `Some`, keys
     /// route into the question-answering minor mode (choice navigation /
@@ -228,6 +242,14 @@ pub struct AgentSessionViewModel {
     /// the switchable session loop; empty until that loop sets it. Only rendered
     /// when `show_switch_affordance` is enabled.
     switch_affordance_label: String,
+
+    /// Passive, non-interactive footer label naming the bridged ACP agent in
+    /// structured-only sessions (no native view), formatted ` <Agent> (ACP) `.
+    /// Computed by the switchable session loop; empty when this is not an ACP
+    /// session. Rendered in the footer's right slot **only** when
+    /// `show_switch_affordance` is off (the two are mutually exclusive), and it
+    /// registers no hit zone — clicking it does nothing.
+    acp_info_label: String,
 }
 
 /// Mouse actions produced by hit testing in the Agent Activity view.
@@ -275,6 +297,8 @@ pub static ACTIVITY_NAV_MODE: crate::view_model::input::InputMinorMode =
         // (Session-Viewer-UI-Extensions M3), resolved in the Agent Activity UI.
         KeyboardOperation::OpenViewSwitcher,
         KeyboardOperation::ShowExecutionFollower,
+        // Open the Share popup for this session (Session-Sharing M12).
+        KeyboardOperation::ShareSession,
     ]);
 
 impl AgentSessionViewModel {
@@ -314,6 +338,8 @@ impl AgentSessionViewModel {
             output_modal: None,
             sudo_approval: None,
             domain_approval: None,
+            session_id: None,
+            share_modal: None,
             answering: None,
             show_task_entry: true, // Default to showing task entry
             is_hero_docked: false, // Hero card starts undocked
@@ -328,6 +354,7 @@ impl AgentSessionViewModel {
             activity_retain_max: AGENT_ACTIVITY_RETAIN_MAX,
             show_switch_affordance: false,
             switch_affordance_label: String::new(),
+            acp_info_label: String::new(),
         }
     }
 
@@ -352,6 +379,19 @@ impl AgentSessionViewModel {
     /// The footer runtime UI-switch affordance label.
     pub fn switch_affordance_label(&self) -> &str {
         &self.switch_affordance_label
+    }
+
+    /// Set the passive ACP-agent footer label (` <Agent> (ACP) `) for
+    /// structured-only sessions. Set by the switchable session loop; empty for
+    /// non-ACP sessions.
+    pub fn set_acp_info_label(&mut self, label: impl Into<String>) {
+        self.acp_info_label = label.into();
+    }
+
+    /// The passive ACP-agent footer label. Empty when this is not a
+    /// structured-only ACP session.
+    pub fn acp_info_label(&self) -> &str {
+        &self.acp_info_label
     }
 
     /// Override the retained-timeline bound (Session-Viewer-UI-Extensions M1).
@@ -955,6 +995,68 @@ impl AgentSessionViewModel {
         self.sudo_approval.as_ref()
     }
 
+    /// Set the session id this view is watching (required to open the Share
+    /// popup — Session-Sharing M12).
+    pub fn set_session_id(&mut self, session_id: impl Into<String>) {
+        self.session_id = Some(session_id.into());
+    }
+
+    /// The session id this view is watching, if known.
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
+    /// The active Share popup, if open.
+    pub fn share_modal(&self) -> Option<&crate::view_model::share_modal::ShareModalViewModel> {
+        self.share_modal.as_ref()
+    }
+
+    /// Mutable access to the active Share popup (for the loop to apply mint /
+    /// list / revoke results).
+    pub fn share_modal_mut(
+        &mut self,
+    ) -> Option<&mut crate::view_model::share_modal::ShareModalViewModel> {
+        self.share_modal.as_mut()
+    }
+
+    /// Open the Share popup for the current session (the `share-session`
+    /// operation). No-op when the session id is unknown. `completed` collapses
+    /// the mode segment to View only; `max_scope` is the operator scope ceiling.
+    pub fn open_share(
+        &mut self,
+        completed: bool,
+        max_scope: Option<ah_rest_api_contract::sharing::ShareScope>,
+    ) {
+        if let Some(session_id) = self.session_id.clone() {
+            self.share_modal = Some(crate::view_model::share_modal::ShareModalViewModel::new(
+                session_id, completed, max_scope,
+            ));
+        }
+    }
+
+    /// Close the Share popup.
+    pub fn close_share(&mut self) {
+        self.share_modal = None;
+    }
+
+    /// Feed a key into the active Share popup, returning the popup's intent
+    /// (mint / revoke / refresh / close) for the loop to act on. A `Closed`
+    /// intent dismisses the popup here. Returns `None` when no popup is active
+    /// or the key produced only a local state change.
+    pub fn handle_share_key(
+        &mut self,
+        key: ratatui::crossterm::event::KeyEvent,
+    ) -> Option<crate::view_model::share_modal::ShareModalIntent> {
+        let modal = self.share_modal.as_mut()?;
+        match modal.handle_key(key) {
+            Some(crate::view_model::share_modal::ShareModalIntent::Closed) => {
+                self.share_modal = None;
+                Some(crate::view_model::share_modal::ShareModalIntent::Closed)
+            }
+            other => other,
+        }
+    }
+
     /// Raise the sudo approval dialog for an escalated [`SudoApprovalRequest`].
     ///
     /// The broker (running in-process via M3's `ArmedBroker`) blocks on its
@@ -1395,6 +1497,17 @@ impl AgentSessionViewModel {
             };
         }
 
+        // The Share popup (Session-Sharing M12) takes modal priority while open:
+        // route every key into it. Selecting Copy / Manage / Revoke emits a
+        // ShareIntent message the loop performs against the M6 endpoints; Close
+        // dismisses the popup. Other keys adjust local selection → redraw.
+        if self.share_modal.is_some() {
+            return match self.handle_share_key(key) {
+                Some(intent) => Some(AgentSessionMsg::ShareIntent(intent)),
+                None => Some(AgentSessionMsg::RedrawRequested),
+            };
+        }
+
         // While answering an inline AGENT QUESTION card (Agent-Question-
         // Automation M7), route every key into the question-answering minor
         // mode. On submit this returns an AnswerQuestion message the loop
@@ -1640,6 +1753,15 @@ impl AgentSessionViewModel {
             }
             KeyboardOperation::ToggleContextSidebar => {
                 self.toggle_context_sidebar();
+                Some(AgentSessionMsg::RedrawRequested)
+            }
+            KeyboardOperation::ShareSession => {
+                // Open the Share popup for this session (Session-Sharing M12).
+                // The completed flag / operator scope ceiling are not known to
+                // this model yet (no live REST capabilities read), so open with
+                // the conservative defaults; the popup gates scopes it is told
+                // about and always offers the narrowest first.
+                self.open_share(false, None);
                 Some(AgentSessionMsg::RedrawRequested)
             }
             KeyboardOperation::ToggleAgentActivityUi => {

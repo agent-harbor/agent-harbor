@@ -138,6 +138,7 @@ fn make_cto_session(
         activity_config(),
         Settings::default(),
         Theme::default(),
+        true,
     );
     session.set_click_to_open(true);
     session.set_outer_backend(backend);

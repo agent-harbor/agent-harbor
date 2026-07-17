@@ -536,6 +536,35 @@ pub struct AcpClientConfig {
     pub task_manager_socket: Option<PathBuf>,
 }
 
+/// Derive a concise display name for the ACP agent bridged by `cmd`, for the
+/// structured-only session-viewer footer's passive ` <Agent> (ACP) ` label.
+///
+/// `ah acp client` models every ACP agent generically as
+/// [`AgentSoftware::Acp`](ah_domain_types::AgentSoftware::Acp); the only concrete
+/// identity signal is the launch-command **binary**. We therefore take the binary
+/// file stem (dropping directory + extension), normalize it (lowercase, strip `-`
+/// and `_`), and map it through
+/// [`AgentSoftware::from_str_flexible`](ah_domain_types::AgentSoftware::from_str_flexible)
+/// — which already accepts the ACP binary stems (`codex-acp` → Codex,
+/// `claude-code-acp` → Claude, `opencode-local` → Opencode, `goose`, `gemini`,
+/// …). On a match we use the concise
+/// [`short_display_name`](ah_domain_types::AgentSoftware::short_display_name)
+/// (e.g. "Claude" rather than "Claude Code"); for an unknown binary (e.g.
+/// `mock-agent`) we fall back to the raw file stem so the label is still
+/// meaningful.
+pub fn acp_agent_label_name(cmd: &AcpLaunchCommand) -> String {
+    let stem = cmd
+        .binary
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| cmd.binary.to_string_lossy().to_string());
+    let normalized = stem.to_lowercase().replace(['-', '_'], "");
+    match ah_domain_types::AgentSoftware::from_str_flexible(&normalized) {
+        Some(agent) => agent.short_display_name().to_string(),
+        None => stem,
+    }
+}
+
 #[async_trait::async_trait]
 trait AcpSession {
     async fn start(&mut self) -> anyhow::Result<()>;
@@ -714,12 +743,12 @@ fn new_tui_acp_session_id() -> String {
 }
 
 /// Very small TaskManager stub to satisfy the Agent Activity loop.
-struct NullTaskManager {
+pub(crate) struct NullTaskManager {
     tx: tokio::sync::broadcast::Sender<CoreSessionEvent>,
 }
 
 impl NullTaskManager {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         let (tx, _rx) = tokio::sync::broadcast::channel(1);
         Arc::new(Self { tx })
     }
@@ -791,7 +820,7 @@ impl TaskManager for NullTaskManager {
 /// # Returns
 ///
 /// An optional AgentActivityRow. Returns None for events that don't map to activity rows.
-fn task_event_to_activity_row(
+pub(crate) fn task_event_to_activity_row(
     event: &CoreSessionEvent,
     tool_registry: &mut HashMap<String, AgentActivityRow>,
 ) -> Option<AgentActivityRow> {
@@ -2454,17 +2483,32 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
             // not arm a broker, so no registry is provided here (mirrors sudo).
             domain_registry: None,
             // The ACP interactive path is structured-only (no recorded PTY
-            // stream), so the co-owned native SessionViewer starts empty; it
-            // still remains reachable at runtime via the F4 toggle (M2).
+            // stream): nothing ever feeds the native SessionViewer, so it would be
+            // permanently empty. Passing `None` here therefore also suppresses the
+            // runtime switch affordance + toggle (derived as
+            // `native_terminal_seed.is_some()` in the loop), so the user can never
+            // land on that empty native view.
             native_terminal_seed: None,
             initial_active: crate::switchable::ActiveUi::Activity,
             // The ACP interactive path has no workspace-scanned link spans.
             terminal_link_spans: Vec::new(),
             workspace_root: None,
+            // The ACP interactive path is a local session with no REST server,
+            // so the Share popup degrades gracefully (M12): it opens and drives
+            // its view model, but there is no live mint/list/revoke seam here.
+            session_share_api: None,
+            // The ACP interactive path has no bound REST session id for the
+            // Share popup here (local session); the popup no-ops on open.
+            session_id: None,
             // The ACP interactive path does not thread a resolved agent display
             // name here; the Activity footer switch affordance falls back to
             // "Switch to Native TUI".
             agent_display_name: None,
+            // Structured-only ACP session: no native view, so the footer's
+            // right slot shows a passive ` <Agent> (ACP) ` label identifying the
+            // bridged ACP agent (derived from the launch-command binary) instead
+            // of a switch affordance.
+            acp_agent_name: Some(acp_agent_label_name(&config.acp_command)),
         })
     } else {
         None
@@ -2797,6 +2841,24 @@ mod tests {
     use ah_rest_server::ahr_events::{events_ahr_path, reconstruct_session_events};
     use chrono::Utc;
     use std::time::Duration;
+
+    #[test]
+    fn acp_agent_label_name_maps_known_binaries_and_falls_back() {
+        let label =
+            |cmd: &str| acp_agent_label_name(&AcpLaunchCommand::from_command_string(cmd).unwrap());
+        // Known ACP binary stems map through AgentSoftware::from_str_flexible and
+        // use the concise short_display_name.
+        assert_eq!(label("codex-acp"), "Codex");
+        assert_eq!(label("claude-code-acp"), "Claude");
+        // Args after the binary are ignored — only the binary stem identifies it.
+        assert_eq!(label("opencode-local acp"), "OpenCode");
+        assert_eq!(label("goose acp"), "Goose");
+        // A directory + extension is stripped before normalization.
+        assert_eq!(label("/usr/local/bin/codex-acp"), "Codex");
+        // Unknown binaries fall back to the raw file stem so the label is still
+        // meaningful.
+        assert_eq!(label("mock-agent --scenario foo.yaml"), "mock-agent");
+    }
 
     struct InProcDaemon {
         _tmp: tempfile::TempDir,

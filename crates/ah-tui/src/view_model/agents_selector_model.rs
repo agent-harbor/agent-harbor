@@ -13328,7 +13328,7 @@ fn home_dir() -> Option<std::path::PathBuf> {
 ///
 /// All failures are silent and do not affect TUI behavior; the
 /// clipboard copy is strictly a convenience feature.
-fn copy_to_system_clipboard(text: &str) {
+pub(crate) fn copy_to_system_clipboard(text: &str) {
     if text.is_empty() {
         return;
     }

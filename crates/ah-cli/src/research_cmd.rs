@@ -135,6 +135,19 @@ pub struct ResearchRefineArgs {
     #[arg(long, value_enum, default_value = "in-place")]
     pub working_copy: ah_fs_snapshots::WorkingCopyMode,
 
+    /// Delivery policy for the findings each round applies (orthogonal to
+    /// `--working-copy`). `commit` (default) commits each round to the current
+    /// branch; `no-commit` leaves edits uncommitted for review; `branch` commits
+    /// on a dedicated `spec-refine/<project>` branch; `pr` does `branch` then
+    /// prepares a pull request (best-effort `gh`).
+    #[arg(long, value_enum, default_value_t = crate::spec::DeliveryMode::Commit)]
+    pub delivery: crate::spec::DeliveryMode,
+
+    /// Optional suffix appended to the auto-generated `--delivery branch|pr`
+    /// branch name (`spec-refine/<project>-<suffix>`).
+    #[arg(long, value_name = "SUFFIX")]
+    pub delivery_branch_suffix: Option<String>,
+
     /// Remote/campaign REST server URL (skips auto-start of a local one).
     #[arg(long)]
     pub remote_server: Option<String>,
@@ -221,10 +234,15 @@ impl ResearchRefineArgs {
             pin_agent: self.pin_agent,
             model: self.model,
             working_copy: self.working_copy,
+            delivery: self.delivery,
+            delivery_branch_suffix: self.delivery_branch_suffix,
             remote_server: self.remote_server,
             dry_run: self.dry_run,
             output_dir: self.output_dir,
             project_name: self.project_name,
+            // Research refine reviewers use the Electron default browser; a real
+            // Chromium can be added to `ah research refine` later if needed.
+            browser: None,
             guidance: self.guidance,
             reviewers: self.facets,
             with_agents: self.with_agents,
@@ -415,7 +433,7 @@ pub struct DiscoverArgs {
     #[arg(long, value_name = "NAME")]
     pub browser_profile: Option<String>,
 
-    /// Per-service timeout in seconds (default: 600).
+    /// Per-service timeout in seconds (default: 3600 — 1 hour).
     #[arg(long, value_name = "SECONDS")]
     pub timeout: Option<u64>,
 
@@ -512,8 +530,9 @@ pub struct DiscoverArgs {
 }
 
 impl DiscoverArgs {
-    /// Default timeout for feature discovery (10 minutes).
-    const DISCOVERY_TIMEOUT: u64 = 600;
+    /// Default per-service timeout for feature discovery and review dispatches
+    /// (1 hour) — an upper bound, not a fixed wait. Override with `--timeout`.
+    const DISCOVERY_TIMEOUT: u64 = 3600;
 
     /// The execution engine this command runs on — always `agent-harbor`
     /// (the task-command default).

@@ -74,6 +74,15 @@ pub fn switch_label_to_native(key: Option<&str>, agent: Option<&str>) -> String 
     }
 }
 
+/// Build the **passive**, non-interactive footer label shown by the Agent
+/// Activity UI in structured-only ACP sessions (no native view, so no switch
+/// affordance). It identifies the bridged ACP agent — formatted ` <Agent> (ACP) `
+/// with one space of padding on each side, mirroring the switch labels — and is
+/// informational only: it registers no hit zone and clicking it does nothing.
+pub fn acp_info_label(name: &str) -> String {
+    format!(" {name} (ACP) ")
+}
+
 /// Which of the two co-owned UIs is currently rendered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveUi {
@@ -342,6 +351,23 @@ pub struct SwitchableSession {
     /// view's footer switch affordance. `None` when the agent identity is
     /// unknown/generic — the label then falls back to "Switch to Native TUI".
     agent_display_name: Option<String>,
+
+    /// Whether this session actually has a native third-party TUI to switch to.
+    /// The record/replay path seeds the native vt100 SessionViewer from a recorded
+    /// terminal dump (`native_terminal_seed.is_some()`) — for those sessions the
+    /// runtime switch affordance + toggle are offered. Structured-only sessions
+    /// (e.g. the ACP interactive path, which seeds nothing and never feeds the
+    /// native view) have `false` here: no switch affordance is drawn on either
+    /// view, the F4 toggle / footer-click `SwitchUi` is inert, and the status-bar
+    /// view switcher omits the empty native entry so the user can never land on it.
+    has_native_view: bool,
+
+    /// Display name of the bridged ACP agent for structured-only sessions (e.g.
+    /// "Codex", "Claude"). When set (and there is no native view), the Activity
+    /// footer's right slot shows the passive ` <Agent> (ACP) ` label
+    /// ([`acp_info_label`]) in place of the switch affordance. `None` for
+    /// record/replay sessions, which draw the switch affordance instead.
+    acp_agent_name: Option<String>,
 }
 
 /// State for an active click-to-open disambiguation popup.
@@ -433,16 +459,32 @@ impl SwitchableSession {
         activity_config: TerminalConfig,
         settings: Settings,
         theme: Theme,
+        // Whether this session has a native third-party TUI to switch to. The
+        // caller must decide: `true` for the record/replay path (the native
+        // SessionViewer is seeded from a recorded terminal dump), `false` for
+        // structured-only sessions (e.g. the ACP interactive path) that never feed
+        // the native view. When `false` the runtime switch affordance + toggle are
+        // suppressed so the user can never land on the permanently-empty native
+        // view (see the `has_native_view` field docs).
+        has_native_view: bool,
     ) -> Self {
-        // Both views advertise the runtime switch affordance in their footer —
-        // only enabled here, so standalone renders keep their original footer.
-        native.show_switch_affordance = true;
-        activity.set_show_switch_affordance(true);
+        // Both views advertise the runtime switch affordance in their footer — but
+        // only when there is a native view to switch to. Gating the flag here is
+        // sufficient: both render sites skip drawing the label, reserving its
+        // width, and registering the `SwitchUi` hit zone when the flag is off.
+        native.show_switch_affordance = has_native_view;
+        activity.set_show_switch_affordance(has_native_view);
         let modes = TerminalModes::from_config(match active {
             ActiveUi::Native => &native_config,
             ActiveUi::Activity => &activity_config,
         });
-        let switcher = ViewSwitcher::primary(active.is_activity());
+        // Structured-only sessions omit the native entry from the status-bar view
+        // switcher so the F6 cycle can never land on the empty native view.
+        let switcher = if has_native_view {
+            ViewSwitcher::primary(active.is_activity())
+        } else {
+            ViewSwitcher::activity_only()
+        };
         let mut session = Self {
             active,
             native,
@@ -473,6 +515,8 @@ impl SwitchableSession {
             last_open: None,
             pending_external_open: None,
             agent_display_name: None,
+            has_native_view,
+            acp_agent_name: None,
         };
         // Compute the dynamic footer switch labels (resolved key + agent name)
         // and push them onto both view models, so the render sites draw the copy
@@ -511,6 +555,18 @@ impl SwitchableSession {
     pub fn set_agent_display_name(&mut self, name: Option<String>) {
         self.agent_display_name = name.filter(|n| !n.is_empty());
         self.refresh_switch_labels();
+    }
+
+    /// Set the bridged ACP agent's display name for structured-only sessions and
+    /// push the derived passive footer label ` <Agent> (ACP) ` onto the Activity
+    /// view model (the native view is never shown in ACP mode). `None`/empty
+    /// clears the label. This label is informational: the render site draws it
+    /// without registering any hit zone, so clicking it does nothing and the
+    /// toggle stays inert.
+    pub fn set_acp_agent_name(&mut self, name: Option<String>) {
+        self.acp_agent_name = name.filter(|n| !n.is_empty());
+        let label = self.acp_agent_name.as_deref().map(acp_info_label).unwrap_or_default();
+        self.activity.set_acp_info_label(label);
     }
 
     // ── M5: click-to-open configuration ──────────────────────────────────
@@ -931,7 +987,25 @@ impl SwitchableSession {
     /// modes. Neither model is torn down; the previously-active one simply stops
     /// rendering while it keeps ingesting its source.
     pub fn toggle<S: TerminalModeSwitch>(&mut self, switch: &mut S) -> io::Result<()> {
+        // Structured-only sessions have no native view to switch to — the toggle
+        // is inert (the user stays on the Activity UI). Both the F4 key path and
+        // the footer-click `SwitchUi` mouse action funnel through here, so gating
+        // this one method makes the whole switch a no-op for those sessions. (In
+        // practice the affordance is not even drawn, so `SwitchUi` never fires;
+        // this is the defensive belt-and-braces guard for any other toggle path,
+        // e.g. a remapped binding surfaced through the Activity model's message.)
+        if !self.has_native_view {
+            return Ok(());
+        }
         self.set_active(self.active.toggled(), switch)
+    }
+
+    /// Whether this session has a native third-party TUI reachable via the runtime
+    /// switch (record/replay path). `false` for structured-only sessions (e.g. the
+    /// ACP interactive path) — for those the switch affordance is hidden and the
+    /// toggle is inert. Exposed for the outer loop and tests.
+    pub fn has_native_view(&self) -> bool {
+        self.has_native_view
     }
 
     /// Make `target` the active primary UI and reconfigure the terminal to its

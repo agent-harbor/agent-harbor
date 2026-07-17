@@ -275,6 +275,33 @@ impl AgentSoftware {
         }
     }
 
+    /// Get a concise display name for compact UI chrome, such as the
+    /// session-viewer footer switch affordance ("Switch to <name> TUI").
+    ///
+    /// This is a safe superset of [`Self::display_name`]: only the Claude
+    /// agent shortens ("Claude Code" -> "Claude") so the label plus the
+    /// trailing footer status both fit; every other variant delegates to
+    /// [`Self::display_name`] and stays identical.
+    pub fn short_display_name(&self) -> &'static str {
+        match self {
+            AgentSoftware::Claude => "Claude",
+            AgentSoftware::Codex
+            | AgentSoftware::Copilot
+            | AgentSoftware::Gemini
+            | AgentSoftware::Opencode
+            | AgentSoftware::Qwen
+            | AgentSoftware::CursorCli
+            | AgentSoftware::Goose
+            | AgentSoftware::Grok
+            | AgentSoftware::Amp
+            | AgentSoftware::Acp
+            | AgentSoftware::CloudCodex
+            | AgentSoftware::CloudCopilot
+            | AgentSoftware::CloudCursor
+            | AgentSoftware::CloudJules => self.display_name(),
+        }
+    }
+
     /// Parse an agent software from a string with flexible matching.
     ///
     /// Accepts various formats like "claude", "claude-code", "ClaudeCode", etc.
@@ -1599,6 +1626,26 @@ impl AgentCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_display_name_shortens_only_claude() {
+        // Claude shortens for compact UI chrome (session-viewer switch label).
+        assert_eq!(AgentSoftware::Claude.display_name(), "Claude Code");
+        assert_eq!(AgentSoftware::Claude.short_display_name(), "Claude");
+
+        // Every other variant's short name is identical to its display name
+        // (safe superset — only Claude differs today).
+        for agent in AgentSoftware::all() {
+            if *agent == AgentSoftware::Claude {
+                continue;
+            }
+            assert_eq!(
+                agent.short_display_name(),
+                agent.display_name(),
+                "short_display_name must equal display_name for {agent:?}"
+            );
+        }
+    }
 
     #[test]
     fn credential_switching_capabilities_are_versioned_and_agent_specific() {

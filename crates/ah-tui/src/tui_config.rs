@@ -149,6 +149,8 @@ pub struct TuiKeymapConfig {
     pub launch_in_vertical_split: Option<String>,
     pub activate_current_item: Option<String>,
     pub delete_current_task: Option<String>,
+    /// Open the Share popup for the current session (Session-Sharing M12).
+    pub share_session: Option<String>,
 
     /// Session viewer task entry operations
     pub move_to_next_snapshot: Option<String>,

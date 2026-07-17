@@ -103,9 +103,91 @@ pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Resul
         initial_active,
         deps.terminal_link_spans,
         deps.workspace_root,
+        deps.session_share_api,
+        deps.session_id,
         deps.agent_display_name,
+        // The record/replay path always has a native view and draws the switch
+        // affordance, so no passive ACP-agent label is shown.
+        None,
     )
     .await
+}
+
+/// Map a recorded session-event history into Agent Activity timeline rows
+/// (Session-Sharing M12). Reuses the single canonical
+/// [`task_event_to_activity_row`](crate::acp_client::task_event_to_activity_row)
+/// mapping — the same one the live ACP path uses — so a hydrated (replayed)
+/// timeline is identical to the one produced live. Events that do not map to a
+/// row (status/log/raw protocol details) are skipped. Entries are emitted at
+/// timestamp `0` so the whole recorded history is present the instant the
+/// viewer opens (order preserved by the stable sort in the playback scheduler).
+pub fn activity_entries_from_session_events(
+    events: &[ah_core::SessionEvent],
+) -> Vec<(u64, AgentActivityRow)> {
+    let mut tool_registry = std::collections::HashMap::new();
+    let mut entries = Vec::new();
+    for event in events {
+        if let Some(row) = crate::acp_client::task_event_to_activity_row(event, &mut tool_registry)
+        {
+            entries.push((0u64, row));
+        }
+    }
+    entries
+}
+
+/// Assemble [`AgentSessionDependencies`] for viewing a *remote REST session* in
+/// the Agent Activity TUI with a live Share popup (Session-Sharing M12).
+///
+/// This is the production launch-path seam used by `ah session view`: it threads
+/// the REST client in as `session_share_api` (so the Share popup mints / lists /
+/// revokes LIVE against the server) and sets `session_id` (so `open_share` binds
+/// to the right session), while pre-populating the timeline from the session's
+/// recorded history via [`activity_entries_from_session_events`]. Because the
+/// deps are built here, this function is directly testable without driving the
+/// interactive terminal loop.
+pub fn build_remote_session_view_deps(
+    share_api: Arc<dyn crate::view_model::share_modal::SessionShareApi>,
+    session_id: impl Into<String>,
+    history: &[ah_core::SessionEvent],
+) -> AgentSessionDependencies {
+    let viewer_config = ViewerConfig {
+        terminal_cols: 120,
+        terminal_rows: 40,
+        scrollback: 1_000_000,
+        gutter: crate::view_model::session_viewer_model::GutterConfig::default(),
+        is_replay_mode: true,
+    };
+    let recording_terminal_state = Rc::new(RefCell::new(TerminalState::new_with_scrollback(
+        viewer_config.terminal_rows,
+        viewer_config.terminal_cols,
+        viewer_config.scrollback.max(1000),
+    )));
+    AgentSessionDependencies {
+        recording_terminal_state,
+        viewer_config,
+        task_manager: crate::acp_client::NullTaskManager::new(),
+        autocomplete: None,
+        settings: crate::settings::Settings::default(),
+        theme: Theme::default(),
+        terminal_config: crate::terminal::TerminalConfig {
+            alternate_screen: false,
+            mouse_capture: false,
+            bracketed_paste: true,
+            ..crate::terminal::TerminalConfig::minimal()
+        },
+        ui_mode: AgentSessionUiMode::AgentActivity,
+        activity_entries: activity_entries_from_session_events(history),
+        live_activity_rx: None,
+        prompt_tx: None,
+        // Read-only remote viewer: no task-entry composer.
+        show_task_entry: false,
+        terminal_link_spans: Vec::new(),
+        workspace_root: None,
+        // The whole point of the launch path: drive the Share popup LIVE.
+        session_share_api: Some(share_api),
+        session_id: Some(session_id.into()),
+        agent_display_name: None,
+    }
 }
 
 /// Dispatch an external-multiplexer editor launch decided by a click-to-open
@@ -200,10 +282,24 @@ pub struct AgentActivityParams {
     pub terminal_link_spans: Vec<ah_rest_api_contract::LinkSpan>,
     /// Workspace root, used to read files opened in-viewer via click-to-open.
     pub workspace_root: Option<std::path::PathBuf>,
+    /// REST-backed Share popup seam (Session-Sharing M12). `Some` for
+    /// remote/REST sessions — the ShareIntent arm then drives mint / list /
+    /// revoke against it live; `None` for local / mock / ACP sessions
+    /// (graceful degradation, the arm just logs the intent).
+    pub session_share_api: Option<Arc<dyn crate::view_model::share_modal::SessionShareApi>>,
+    /// REST session id bound to this viewer (Session-Sharing M12). `Some` for
+    /// remote/REST sessions — the activity model's `session_id` is populated so
+    /// the Share popup mints / lists / revokes against it; `None` otherwise.
+    pub session_id: Option<String>,
     /// Display name of the third-party agent this session is recording (e.g.
     /// "Codex", "Claude Code"), used to name the destination TUI in the Activity
     /// view's footer switch affordance. `None` ⇒ "Switch to Native TUI".
     pub agent_display_name: Option<String>,
+    /// Display name of the bridged ACP agent for structured-only sessions (no
+    /// native view). When set, the Activity footer's right slot shows a passive,
+    /// non-interactive ` <Agent> (ACP) ` label instead of a switch affordance.
+    /// `None` for record/replay sessions (which draw the switch affordance).
+    pub acp_agent_name: Option<String>,
 }
 
 /// Run the Agent Activity loop. This function is designed to be called from a separate thread.
@@ -228,7 +324,10 @@ pub fn run_agent_activity_on_thread(params: AgentActivityParams) -> anyhow::Resu
         params.initial_active,
         params.terminal_link_spans,
         params.workspace_root,
+        params.session_share_api,
+        params.session_id,
         params.agent_display_name,
+        params.acp_agent_name,
     )
 }
 
@@ -279,7 +378,19 @@ fn run_agent_activity_loop_sync(
     initial_active: crate::switchable::ActiveUi,
     terminal_link_spans: Vec<ah_rest_api_contract::LinkSpan>,
     workspace_root: Option<std::path::PathBuf>,
+    // Session-Sharing M12: REST-backed Share popup seam. `Some` only for
+    // remote/REST sessions; `None` for local / mock / ACP sessions (the
+    // ShareIntent arm then degrades to logging the intent).
+    session_share_api: Option<Arc<dyn crate::view_model::share_modal::SessionShareApi>>,
+    // Session-Sharing M12: REST session id bound to the Share popup. When
+    // `Some`, it is set on the activity view model so `open_share` mints /
+    // lists / revokes against the right session; `None` for local sessions.
+    session_id: Option<String>,
     agent_display_name: Option<String>,
+    // Structured-only ACP sessions (no native view) pass the bridged ACP agent's
+    // display name here; the Activity footer then shows a passive ` <Agent> (ACP) `
+    // label in place of the switch affordance. `None` for record/replay sessions.
+    acp_agent_name: Option<String>,
 ) -> anyhow::Result<()> {
     use crate::switchable::{
         ActiveUi, CrosstermModeSwitch, NativeKeyOutcome, SwitchKeyOutcome, SwitchMouseOutcome,
@@ -318,6 +429,13 @@ fn run_agent_activity_loop_sync(
         viewer_config.terminal_cols,
         viewer_config.scrollback.max(1000),
     )));
+    // "Has a native view" ⇔ the caller supplied a recorded terminal seed. The
+    // record/replay path always dumps the recorded terminal (`Some(..)`), so the
+    // native SessionViewer shows real content and the runtime switch is offered.
+    // The ACP interactive path passes `None` and never feeds the native view, so
+    // it would be permanently empty — for those sessions the switch affordance is
+    // suppressed and the toggle is inert (threaded into `SwitchableSession` below).
+    let has_native_view = native_terminal_seed.is_some();
     if let Some(seed) = native_terminal_seed {
         native_terminal_state.borrow_mut().process_data(&seed);
     }
@@ -338,6 +456,12 @@ fn run_agent_activity_loop_sync(
     // Configure task entry visibility based on show_task_entry flag
     activity_model.set_show_task_entry(show_task_entry);
 
+    // Session-Sharing M12: bind the Share popup to this REST session id. Without
+    // it, `open_share` no-ops (the popup needs a session id to mint/list/revoke).
+    if let Some(session_id) = session_id.as_deref() {
+        activity_model.set_session_id(session_id);
+    }
+
     // Follower-pane split mode from config (Session-Viewer-UI-Extensions M3).
     let follower_split_mode = settings.default_split_mode();
     // Snapshot the settings for the M5 click-to-open configuration below, before
@@ -352,11 +476,16 @@ fn run_agent_activity_loop_sync(
         activity_config,
         settings,
         theme.clone(),
+        has_native_view,
     );
     session.set_follower_split_mode(follower_split_mode);
     // Name the destination TUI in the Activity view's footer switch affordance
     // (e.g. " F4 Switch to Codex TUI "); falls back to "Native" when unknown.
     session.set_agent_display_name(agent_display_name);
+    // For structured-only ACP sessions (no native view), name the bridged ACP
+    // agent in the passive footer label (e.g. " Codex (ACP) "). A no-op for
+    // record/replay sessions (`None`), which draw the switch affordance instead.
+    session.set_acp_agent_name(acp_agent_name);
 
     // Outer/new-pane multiplexer backend selection (Session-Viewer-UI-Extensions
     // M3, ah-agent-record §6.0.4): prefer an already-active external multiplexer
@@ -500,6 +629,28 @@ fn run_agent_activity_loop_sync(
     }
     let _pty_tick_keepalive = tx_pty_tick;
 
+    // Share popup live wiring (Session-Sharing M12). When a REST-backed
+    // `SessionShareApi` was threaded in (remote/REST session), the ShareIntent
+    // arm drives the popup's mint / list / revoke against it on a dedicated
+    // current-thread runtime (block_on from this sync loop, mirroring the
+    // scheduler runtime the loop already builds) and yanks minted permalinks to
+    // the system clipboard via the existing shell-out copy path (the same
+    // mechanism the card Copy op uses — no new clipboard dependency). `None` for
+    // local / mock / ACP sessions: the arm then just logs the intent.
+    let share_api = session_share_api;
+    let share_rt = if share_api.is_some() {
+        Some(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| anyhow::anyhow!("failed to build share runtime: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let share_clipboard: Box<crate::view_model::share_modal::ClipboardWriter> =
+        Box::new(|s: &str| crate::view_model::agents_selector_model::copy_to_system_clipboard(s));
+
     // Handle an Agent Activity message surfaced while the Activity UI is active.
     // Returns `true` when the loop should quit. Kept as a closure-free helper via
     // a macro-like block so the same handling runs for keyboard- and mouse-driven
@@ -578,6 +729,35 @@ fn run_agent_activity_loop_sync(
                         tracing::warn!(id, "agent_session_loop: domain decision with no egress broker registry");
                     }
                     needs_redraw = true;
+                }
+                AgentSessionMsg::ShareIntent(intent) => {
+                    // Share popup (Session-Sharing M12) intent. When a REST-backed
+                    // `SessionShareApi` is present (remote/REST session) the mint /
+                    // list / revoke run LIVE here through `dispatch_share_intent`,
+                    // which calls the M6 endpoints via `view_model::share_copy_link`
+                    // / `share_refresh_links` / `share_revoke_link`, writes the
+                    // results back into the popup, and (on Copy) yanks the resolved
+                    // permalink to the system clipboard. Local / mock / ACP sessions
+                    // carry no REST client, so we degrade gracefully: log the intent
+                    // and no-op the network (the popup interaction is still real;
+                    // only the server round-trip is absent).
+                    if let (Some(api), Some(rt)) = (share_api.as_ref(), share_rt.as_ref()) {
+                        if dispatch_share_intent(
+                            session.activity_mut(),
+                            &intent,
+                            api.as_ref(),
+                            rt,
+                            share_clipboard.as_ref(),
+                        ) {
+                            needs_redraw = true;
+                        }
+                    } else {
+                        tracing::debug!(
+                            ?intent,
+                            "agent_session_loop: share popup intent (no REST client; local session — network no-op)"
+                        );
+                        needs_redraw = true;
+                    }
                 }
             }
             should_quit
@@ -726,6 +906,65 @@ fn run_agent_activity_loop_sync(
     Ok(())
 }
 
+/// Drive a Share popup [`ShareModalIntent`] against the live REST seam
+/// (Session-Sharing M12). The popup's key handling produced the intent
+/// synchronously (mirroring the sudo/domain request/apply split); here the loop
+/// performs the async mint / list / revoke through the
+/// [`SessionShareApi`](crate::view_model::share_modal::SessionShareApi) seam (a
+/// real `RestClient` in production, a fake in tests) on the caller-supplied
+/// current-thread runtime, writing the results back into the popup so its
+/// link list / permalink / footer badge update. `CopyRequested` additionally
+/// yanks the server-resolved permalink into the system clipboard via the
+/// injected writer. Returns `true` when the caller should redraw.
+///
+/// Factored out of the loop's `ShareIntent` arm so the live dispatch is
+/// unit-testable end to end with a fake API + capturing clipboard, not just at
+/// the view-model layer.
+pub fn dispatch_share_intent(
+    view_model: &mut AgentSessionViewModel,
+    intent: &crate::view_model::share_modal::ShareModalIntent,
+    api: &dyn crate::view_model::share_modal::SessionShareApi,
+    rt: &tokio::runtime::Runtime,
+    clipboard: &crate::view_model::share_modal::ClipboardWriter,
+) -> bool {
+    use crate::view_model::share_modal::{
+        ShareModalIntent, share_copy_link, share_refresh_links, share_revoke_link,
+    };
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    // The popup may have been dismissed (e.g. a `Closed` intent removed it in the
+    // view model) before we get here — nothing to update then.
+    let Some(modal) = view_model.share_modal_mut() else {
+        return false;
+    };
+    match intent {
+        ShareModalIntent::CopyRequested => {
+            match rt.block_on(share_copy_link(modal, api, clipboard, now_secs)) {
+                Ok(link) => {
+                    tracing::info!(%link, "agent_session_loop: minted + copied share link")
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "agent_session_loop: share mint/copy failed")
+                }
+            }
+        }
+        ShareModalIntent::RefreshRequested => {
+            if let Err(e) = rt.block_on(share_refresh_links(modal, api, now_secs)) {
+                tracing::warn!(error = %e, "agent_session_loop: share link refresh failed");
+            }
+        }
+        ShareModalIntent::RevokeRequested(grant_id) => {
+            if let Err(e) = rt.block_on(share_revoke_link(modal, api, grant_id)) {
+                tracing::warn!(error = %e, "agent_session_loop: share revoke failed");
+            }
+        }
+        ShareModalIntent::Closed => {}
+    }
+    true
+}
+
 /// Auto-raise the sudo approval dialog for the next pending broker request.
 ///
 /// Polls `registry.list_pending()` and, when at least one request is pending
@@ -802,7 +1041,10 @@ async fn run_agent_activity_loop(
     initial_active: ActiveUi,
     terminal_link_spans: Vec<ah_rest_api_contract::LinkSpan>,
     workspace_root: Option<std::path::PathBuf>,
+    session_share_api: Option<Arc<dyn crate::view_model::share_modal::SessionShareApi>>,
+    session_id: Option<String>,
     agent_display_name: Option<String>,
+    acp_agent_name: Option<String>,
 ) -> anyhow::Result<()> {
     // Convert tokio mpsc to crossbeam channel via a bridge thread if needed
     let crossbeam_rx = if let Some(rx_live) = live_activity_rx {
@@ -846,7 +1088,10 @@ async fn run_agent_activity_loop(
             initial_active,
             terminal_link_spans,
             workspace_root,
+            session_share_api,
+            session_id,
             agent_display_name,
+            acp_agent_name,
         )
     })
     .await?

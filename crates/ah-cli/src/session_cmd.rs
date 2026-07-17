@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::BTreeSet;
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -48,6 +48,8 @@ pub enum SessionCommands {
     Prompt(SessionPromptArgs),
     /// List the live participant roster for a session.
     Participants(SessionIdArgs),
+    /// Mint, list, or revoke share links for a session.
+    Share(SessionShareArgs),
     /// Pause a REST session.
     Pause(SessionControlArgs),
     /// Resume a REST session.
@@ -64,6 +66,9 @@ pub enum SessionCommands {
     Diff(SessionDiffArgs),
     /// Get the session timeline.
     Timeline(SessionIdArgs),
+    /// Open the Agent Activity TUI viewer for a remote REST session, with the
+    /// Share popup (Ctrl+Alt+S) wired live to the server.
+    View(SessionViewArgs),
     /// List session filesystem snapshots.
     Snapshots(SessionSnapshotsArgs),
     /// Create a manual session filesystem snapshot.
@@ -186,6 +191,123 @@ pub struct SessionIdArgs {
     #[command(flatten)]
     pub rest: RestTargetArgs,
     pub session_id: String,
+}
+
+/// Args for `ah session view <SESSION_ID> [--remote-server <URL>] [--follow]`.
+#[derive(Args, Clone)]
+pub struct SessionViewArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The remote session to open in the viewer.
+    pub session_id: String,
+    /// Live-stream new events into the timeline as they arrive (deferred —
+    /// currently a documented no-op; history-only for now).
+    #[arg(short = 'f', long)]
+    pub follow: bool,
+}
+
+/// `ah session share` — mint (default form), list, or revoke share links.
+///
+/// The mint form (`ah session share <ID> [flags]`) is the default subcommand;
+/// `list` and `revoke` are explicit subcommands. `args_conflicts_with_subcommands`
+/// (with an optional mint `session_id`) lets clap treat a bare session id as the
+/// mint form while `list` / `revoke` route to their subcommands.
+#[derive(Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct SessionShareArgs {
+    #[command(subcommand)]
+    pub command: Option<SessionShareCommands>,
+    #[command(flatten)]
+    pub mint: SessionShareMintArgs,
+}
+
+#[derive(Subcommand)]
+pub enum SessionShareCommands {
+    /// List the active share links for a session.
+    List(SessionIdArgs),
+    /// Revoke a share link (or all links) for a session.
+    Revoke(SessionShareRevokeArgs),
+}
+
+/// The default (mint) form: `ah session share <ID> [--mode ...] [--scope ...]`.
+#[derive(Args)]
+pub struct SessionShareMintArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The session to share. Optional at the clap layer so the `list` / `revoke`
+    /// subcommands parse cleanly (the default mint form requires it — validated
+    /// at runtime).
+    pub session_id: Option<String>,
+    /// Capability mode the link grants (default: view).
+    #[arg(long, value_enum, default_value_t = ShareModeArg::View)]
+    pub mode: ShareModeArg,
+    /// Audience scope (who may open the link). Defaults to the narrowest scope
+    /// so "Anyone with the link" is never an implicit default.
+    #[arg(long, value_enum)]
+    pub scope: Option<ShareScopeArg>,
+    /// Expiry as a duration: `1h`, `24h`, `7d`, or `none` for no expiry.
+    #[arg(long)]
+    pub ttl: Option<String>,
+    /// Also place the permalink on the system clipboard when one is available.
+    #[arg(long)]
+    pub copy: bool,
+    /// Confirm minting a broad ("anyone-with-link") scope non-interactively.
+    #[arg(long)]
+    pub yes: bool,
+}
+
+/// Args for `ah session share revoke <ID> (--link <ID> | --all)`.
+#[derive(Args)]
+pub struct SessionShareRevokeArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The session whose links are revoked.
+    pub session_id: String,
+    /// Revoke a single link by its grant id.
+    #[arg(long, conflicts_with = "all")]
+    pub link: Option<String>,
+    /// Revoke every active link for the session.
+    #[arg(long)]
+    pub all: bool,
+}
+
+/// CLI spelling of the share capability mode (kebab-case value names).
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum ShareModeArg {
+    View,
+    Suggest,
+    Drive,
+}
+
+impl From<ShareModeArg> for ah_rest_api_contract::sharing::ShareMode {
+    fn from(m: ShareModeArg) -> Self {
+        match m {
+            ShareModeArg::View => ah_rest_api_contract::sharing::ShareMode::View,
+            ShareModeArg::Suggest => ah_rest_api_contract::sharing::ShareMode::Suggest,
+            ShareModeArg::Drive => ah_rest_api_contract::sharing::ShareMode::Drive,
+        }
+    }
+}
+
+/// CLI spelling of the share audience scope (`anyone-with-link` / `signed-in` /
+/// `org-members`).
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum ShareScopeArg {
+    AnyoneWithLink,
+    SignedIn,
+    OrgMembers,
+}
+
+impl From<ShareScopeArg> for ah_rest_api_contract::sharing::ShareScope {
+    fn from(s: ShareScopeArg) -> Self {
+        match s {
+            ShareScopeArg::AnyoneWithLink => {
+                ah_rest_api_contract::sharing::ShareScope::AnyoneWithLink
+            }
+            ShareScopeArg::SignedIn => ah_rest_api_contract::sharing::ShareScope::SignedIn,
+            ShareScopeArg::OrgMembers => ah_rest_api_contract::sharing::ShareScope::OrgMembers,
+        }
+    }
 }
 
 #[derive(Args, Clone)]
@@ -484,6 +606,7 @@ pub async fn handle_session_command(
                 Ok(())
             }
         }
+        SessionCommands::Share(args) => handle_session_share(config, json, args).await,
         SessionCommands::Pause(args) => post_session_control(config, json, args, "pause").await,
         SessionCommands::Stop(args) => post_session_control(config, json, args, "stop").await,
         SessionCommands::Cancel(args) => {
@@ -577,6 +700,7 @@ pub async fn handle_session_command(
                 write_stdout(format_session_timeline(&response))
             }
         }
+        SessionCommands::View(args) => handle_session_view(config, args).await,
         SessionCommands::Snapshots(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let response = target
@@ -873,6 +997,294 @@ pub async fn handle_session_command(
             .await
         }
     }
+}
+
+/// Dispatch `ah session share` (mint / list / revoke), the CLI form of the
+/// WebUI top-bar Share control (Session-Sharing M12). Reuses the existing M6
+/// mint / list / revoke endpoints and the M5 origin resolution — no new REST
+/// surface, token model, or access-control logic.
+async fn handle_session_share(config: &Config, json: bool, args: SessionShareArgs) -> Result<()> {
+    match args.command {
+        Some(SessionShareCommands::List(list_args)) => {
+            session_share_list(config, json, list_args).await
+        }
+        Some(SessionShareCommands::Revoke(revoke_args)) => {
+            session_share_revoke(config, json, revoke_args).await
+        }
+        None => session_share_mint(config, json, args.mint).await,
+    }
+}
+
+/// `ah session view <SESSION_ID> [--remote-server <URL>] [--follow]` — open the
+/// Agent Activity TUI viewer against a remote REST session (Session-Sharing M12
+/// launch path). This is the production path that makes the TUI Share popup
+/// user-reachable: it threads the REST client in as the Share popup seam
+/// (`session_share_api`) and sets `session_id`, so Ctrl+Alt+S mints / lists /
+/// revokes LIVE against the server. The timeline is pre-populated from the
+/// session's recorded event history.
+async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<()> {
+    use std::sync::Arc;
+
+    let target = args.rest.client_or_observe_local_daemon(config).await?;
+    // A cloned owned client both fetches the history and backs the live Share
+    // popup seam (`RestClient` implements `SessionShareApi`).
+    let client = target.rest_client().clone();
+
+    if args.follow {
+        // Live SSE streaming into `live_activity_rx` is not wired yet; the viewer
+        // shows recorded history only. Deferred as a follow-up (see M12).
+        tracing::warn!(
+            "ah session view --follow is not yet implemented; showing recorded history only"
+        );
+    }
+
+    let history = fetch_session_activity_history(&client, &args.session_id).await?;
+
+    let deps = ah_tui::agent_session_loop::build_remote_session_view_deps(
+        Arc::new(client),
+        args.session_id.clone(),
+        &history,
+    );
+    ah_tui::agent_session_loop::run_session_viewer(deps).await
+}
+
+/// Fetch a remote session's recorded event history and lower it into the core
+/// [`ah_core::SessionEvent`] stream the Agent Activity timeline consumes.
+///
+/// The `/events/history` endpoint returns contract events newest-first; we
+/// reverse to chronological order and convert each through the single canonical
+/// contract→core boundary (`session_event_from_contract`). Events that fail to
+/// deserialize are skipped rather than aborting the whole view.
+pub async fn fetch_session_activity_history(
+    client: &ah_rest_client::RestClient,
+    session_id: &str,
+) -> Result<Vec<ah_core::SessionEvent>> {
+    let response = client
+        .get_session_events_history(session_id, Some(200))
+        .await
+        .with_context(|| format!("fetching recorded history for session {session_id}"))?;
+    let events = response.get("events").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let mut core_events = Vec::with_capacity(events.len());
+    // The server returns newest-first; the timeline wants oldest-first.
+    for value in events.into_iter().rev() {
+        match serde_json::from_value::<ah_rest_api_contract::SessionEvent>(value) {
+            Ok(contract) => {
+                core_events.push(ah_core::rest_task_manager::session_event_from_contract(
+                    contract,
+                ));
+            }
+            Err(err) => {
+                tracing::debug!(%err, "skipping unmappable session event in recorded history");
+            }
+        }
+    }
+    Ok(core_events)
+}
+
+/// `ah session share <ID> [--mode ...] [--scope ...] [--ttl ...] [--copy] [--yes]`
+/// — mint (or reuse) a share and print its resolved permalink to stdout.
+async fn session_share_mint(config: &Config, json: bool, args: SessionShareMintArgs) -> Result<()> {
+    use ah_rest_api_contract::sharing::{MintShareRequest, ShareMode, ShareScope};
+
+    let session_id = args
+        .session_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .context("ah session share requires a <SESSION_ID>")?;
+
+    let mode: ShareMode = args.mode.into();
+    // Default to the narrowest scope so "Anyone with the link" is never implicit.
+    let scope: ShareScope = args.scope.map(Into::into).unwrap_or(ShareScope::OrgMembers);
+    let expires_at = parse_share_ttl(args.ttl.as_deref())?;
+
+    // Broad-scope confirmation gate, matching the WebUI first-time per-scope
+    // confirmation. Refuse an anyone-with-link mint without `--yes` unless an
+    // interactive TTY confirms it.
+    if scope == ShareScope::AnyoneWithLink && !args.yes {
+        if std::io::stdin().is_terminal() {
+            let confirmed = prompt_yes_no(
+                "Mint an \"anyone with the link\" share? Anyone holding the link can open \
+                 this session. [y/N] ",
+            )?;
+            if !confirmed {
+                bail!("aborted: minting an anyone-with-link share was not confirmed");
+            }
+        } else {
+            bail!(
+                "minting an \"anyone-with-link\" share requires --yes (or an interactive \
+                 confirmation)"
+            );
+        }
+    }
+
+    let request = MintShareRequest {
+        mode,
+        scope,
+        expires_at,
+        max_drivers: None,
+        approval_policy: None,
+    };
+
+    let target = args.rest.client_or_observe_local_daemon(config).await?;
+    let response = target.rest_client().create_session_share(session_id, &request).await?;
+
+    if json {
+        print_json(&response)?;
+    } else {
+        // Print the server-resolved permalink verbatim (origin resolution is the
+        // server's job — do not re-resolve it here).
+        write_stdout_line(&response.permalink)?;
+    }
+
+    if args.copy {
+        // No clipboard crate is a dependency of this build, so `--copy` degrades
+        // gracefully: keep the flag, note the limitation, and skip.
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "note: --copy is unavailable in this build (no clipboard support); copy the link \
+             above manually"
+        );
+    }
+
+    Ok(())
+}
+
+/// `ah session share list <ID>` — print the active links (mode, scope, expiry).
+async fn session_share_list(config: &Config, json: bool, args: SessionIdArgs) -> Result<()> {
+    let target = args.rest.client_or_observe_local_daemon(config).await?;
+    let response = target.rest_client().list_session_shares(&args.session_id).await?;
+    if json {
+        print_json(&response)
+    } else {
+        let now = Utc::now().timestamp();
+        for grant in &response.shares {
+            // The Manage panel's link list shows only the active links.
+            if grant.is_revoked() || grant.is_expired(now) {
+                continue;
+            }
+            write_stdout_line(format_share_grant_line(grant))?;
+        }
+        Ok(())
+    }
+}
+
+/// `ah session share revoke <ID> (--link <ID> | --all)` — revoke one or all links.
+async fn session_share_revoke(
+    config: &Config,
+    json: bool,
+    args: SessionShareRevokeArgs,
+) -> Result<()> {
+    let target = args.rest.client_or_observe_local_daemon(config).await?;
+    let mut revoked: Vec<String> = Vec::new();
+    match (&args.link, args.all) {
+        (Some(link), false) => {
+            target.rest_client().revoke_session_share(&args.session_id, link).await?;
+            revoked.push(link.clone());
+        }
+        (None, true) => {
+            let list = target.rest_client().list_session_shares(&args.session_id).await?;
+            let now = Utc::now().timestamp();
+            for grant in list.shares {
+                if grant.is_revoked() || grant.is_expired(now) {
+                    continue;
+                }
+                target.rest_client().revoke_session_share(&args.session_id, &grant.id).await?;
+                revoked.push(grant.id);
+            }
+        }
+        _ => bail!("ah session share revoke requires exactly one of --link <ID> or --all"),
+    }
+
+    if json {
+        print_json_value(serde_json::json!({ "revoked": revoked }))
+    } else if revoked.is_empty() {
+        write_stdout_line("no active links to revoke")
+    } else {
+        for id in &revoked {
+            write_stdout_line(format!("revoked {id}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Render one active share grant as `<id>\t<mode>\t<scope>\t<expiry>`.
+fn format_share_grant_line(grant: &ah_rest_api_contract::sharing::ShareGrant) -> String {
+    let expiry = match grant.expires_at {
+        Some(ts) => DateTime::from_timestamp(ts, 0)
+            .map(|d| d.to_rfc3339())
+            .unwrap_or_else(|| ts.to_string()),
+        None => "no-expiry".to_string(),
+    };
+    format!(
+        "{}\t{}\t{}\t{}",
+        grant.id,
+        grant.mode.as_str(),
+        share_scope_kebab(grant.scope),
+        expiry,
+    )
+}
+
+/// The kebab-case CLI spelling of a share scope (matches `--scope` values).
+fn share_scope_kebab(scope: ah_rest_api_contract::sharing::ShareScope) -> &'static str {
+    use ah_rest_api_contract::sharing::ShareScope;
+    match scope {
+        ShareScope::AnyoneWithLink => "anyone-with-link",
+        ShareScope::SignedIn => "signed-in",
+        ShareScope::OrgMembers => "org-members",
+    }
+}
+
+/// Parse a `--ttl` value into an absolute `expires_at` (unix epoch seconds).
+///
+/// Accepts `none` / `never` (→ no expiry) or `<n><unit>` with unit s/m/h/d/w
+/// (e.g. `1h`, `24h`, `7d`). A missing flag also means no expiry.
+fn parse_share_ttl(ttl: Option<&str>) -> Result<Option<i64>> {
+    let raw = match ttl {
+        None => return Ok(None),
+        Some(v) => v.trim(),
+    };
+    if raw.is_empty() || raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("never") {
+        return Ok(None);
+    }
+    let dur = parse_ttl_duration(raw)?;
+    Ok(Some((Utc::now() + dur).timestamp()))
+}
+
+fn parse_ttl_duration(value: &str) -> Result<chrono::Duration> {
+    let value = value.trim();
+    let split = value
+        .find(|c: char| c.is_ascii_alphabetic())
+        .context("--ttl must be a duration such as 1h, 24h, 7d, or none")?;
+    let (num, unit) = value.split_at(split);
+    let n: i64 = num
+        .trim()
+        .parse()
+        .context("--ttl must be a duration such as 1h, 24h, 7d, or none")?;
+    if n <= 0 {
+        bail!("--ttl must be a positive duration such as 1h, 24h, 7d, or none");
+    }
+    let dur = match unit.trim().to_ascii_lowercase().as_str() {
+        "s" | "sec" | "secs" | "second" | "seconds" => chrono::Duration::seconds(n),
+        "m" | "min" | "mins" | "minute" | "minutes" => chrono::Duration::minutes(n),
+        "h" | "hr" | "hrs" | "hour" | "hours" => chrono::Duration::hours(n),
+        "d" | "day" | "days" => chrono::Duration::days(n),
+        "w" | "week" | "weeks" => chrono::Duration::weeks(n),
+        other => bail!("--ttl has an unknown unit {other:?}; use s, m, h, d, or w (or none)"),
+    };
+    Ok(dur)
+}
+
+/// Prompt on stderr for a yes/no confirmation, reading a line from stdin.
+fn prompt_yes_no(message: &str) -> Result<bool> {
+    use std::io::Write;
+    let mut stderr = std::io::stderr();
+    let _ = write!(stderr, "{message}");
+    let _ = stderr.flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).context("failed to read confirmation")?;
+    let answer = line.trim().to_ascii_lowercase();
+    Ok(answer == "y" || answer == "yes")
 }
 
 /// Resolve and drive an `ah session <feature>` command against the capability

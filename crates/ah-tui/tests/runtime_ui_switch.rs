@@ -136,6 +136,14 @@ fn make_native(width: u16, height: u16) -> SessionViewerViewModel {
 }
 
 fn make_session(active: ActiveUi) -> SwitchableSession {
+    make_session_with_native_view(active, true)
+}
+
+/// Build a switchable session, choosing whether it advertises a native
+/// third-party TUI. `has_native_view == false` models a structured-only session
+/// (e.g. the ACP interactive path) that seeds no recorded PTY: the runtime switch
+/// affordance must be suppressed and the toggle inert.
+fn make_session_with_native_view(active: ActiveUi, has_native_view: bool) -> SwitchableSession {
     let native = make_native(100, 30);
     let activity = AgentSessionViewModel::new(
         "switch-session",
@@ -153,6 +161,7 @@ fn make_session(active: ActiveUi) -> SwitchableSession {
         activity_config(),
         Settings::default(),
         Theme::default(),
+        has_native_view,
     )
 }
 
@@ -511,4 +520,171 @@ fn e2e_runtime_switch_mid_session_keeps_views_correct() {
     let dump = native_dump(&session);
     assert!(dump.contains("native output ONE"));
     assert!(dump.contains("native output TWO"));
+}
+
+// ---------------------------------------------------------------------------
+// Structured-only session (no native view) — switch affordance suppressed and
+// toggle inert. Models the ACP interactive path (`native_terminal_seed: None`).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_no_native_view_hides_switch_affordance_and_toggle_is_inert() {
+    let mut session = make_session_with_native_view(ActiveUi::Activity, false);
+    let mut sw = RecordingSwitch::default();
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+    assert!(!session.has_native_view());
+    assert!(session.active().is_activity());
+
+    // Render the (active) Activity UI: no footer switch label is drawn and no
+    // `SwitchUi` hit zone is registered (so a click can never reach the toggle).
+    session.render(&mut terminal).unwrap();
+    let rendered = buffer_string(&terminal);
+    assert!(
+        !rendered.contains("Switch to"),
+        "structured-only session must not draw the footer switch affordance: {rendered:?}"
+    );
+    assert!(
+        session.switch_zone_cell().is_none(),
+        "no SwitchUi hit zone must be registered when there is no native view"
+    );
+
+    // The F4 toggle binding is inert: the active view stays Activity and NO
+    // terminal-mode reconfiguration happens (the switch double records nothing).
+    let outcome = session.handle_key(f4(), &mut sw).unwrap();
+    assert!(
+        session.active().is_activity(),
+        "F4 must not land on the empty native view (outcome was {outcome:?})"
+    );
+    assert!(
+        sw.ops.is_empty(),
+        "an inert toggle must not reconfigure the terminal: {:?}",
+        sw.ops
+    );
+
+    // Calling `toggle` directly is equally inert (the single gate point).
+    session.toggle(&mut sw).unwrap();
+    assert!(session.active().is_activity());
+    assert!(sw.ops.is_empty());
+
+    // The status-bar view switcher offers only the Activity view — the empty
+    // native view is not a selectable entry, so the F6 cycle can never reach it.
+    assert_eq!(
+        session.switcher().len(),
+        1,
+        "only the Activity entry is present"
+    );
+    assert_eq!(
+        session.switcher().current_view(),
+        Some(&ah_tui::compositor::ViewRef::PrimaryActivity)
+    );
+    assert!(
+        !session
+            .switcher()
+            .entries()
+            .iter()
+            .any(|e| e.view == ah_tui::compositor::ViewRef::PrimaryNative),
+        "the native entry must be absent from the switcher"
+    );
+
+    // Driving the F6 view-switcher cycle keeps us on Activity (single entry wraps
+    // to itself) — it can never land on the empty native view.
+    let f6 = KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE);
+    session.handle_key(f6, &mut sw).unwrap();
+    assert!(session.active().is_activity());
+    assert_eq!(
+        session.switcher().current_view(),
+        Some(&ah_tui::compositor::ViewRef::PrimaryActivity)
+    );
+}
+
+#[test]
+fn test_acp_session_shows_passive_agent_label_without_hit_zone() {
+    // A structured-only ACP session (no native view) with a bridged agent name
+    // set: the Activity footer's right slot shows the passive ` <Agent> (ACP) `
+    // label in place of the switch affordance, registers NO hit zone, and the
+    // toggle stays inert.
+    let mut session = make_session_with_native_view(ActiveUi::Activity, false);
+    session.set_acp_agent_name(Some("Codex".to_string()));
+    let mut sw = RecordingSwitch::default();
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+    assert!(!session.has_native_view());
+    assert!(session.active().is_activity());
+
+    // The passive label text is drawn, but no interactive "Switch to" affordance.
+    session.render(&mut terminal).unwrap();
+    let rendered = buffer_string(&terminal);
+    assert!(
+        rendered.contains("Codex (ACP)"),
+        "ACP session must draw the passive agent label: {rendered:?}"
+    );
+    assert!(
+        !rendered.contains("Switch to"),
+        "ACP session must not draw the switch affordance: {rendered:?}"
+    );
+    // No `SwitchUi` hit zone is registered for the passive label.
+    assert!(
+        session.switch_zone_cell().is_none(),
+        "the passive ACP label must not register a SwitchUi hit zone"
+    );
+
+    // A click anywhere over the label's row does nothing switch-related, and the
+    // F4 / direct-toggle paths remain inert: the view stays on Activity and no
+    // terminal reconfiguration happens.
+    let f4_outcome = session.handle_key(f4(), &mut sw).unwrap();
+    assert!(
+        session.active().is_activity(),
+        "F4 must stay on Activity in an ACP session (outcome {f4_outcome:?})"
+    );
+    session.toggle(&mut sw).unwrap();
+    assert!(session.active().is_activity());
+    assert!(
+        sw.ops.is_empty(),
+        "an inert toggle must not reconfigure the terminal: {:?}",
+        sw.ops
+    );
+
+    // A footer-row click on the far-right slot (where the passive label sits) is
+    // not routed to a switch action.
+    let outcome = session.handle_mouse_click(95, 29, &mut sw).unwrap();
+    assert!(
+        !matches!(outcome, SwitchMouseOutcome::Toggled),
+        "clicking the passive ACP label must not toggle the UI (outcome {outcome:?})"
+    );
+    assert!(session.active().is_activity());
+}
+
+#[test]
+fn test_with_native_view_shows_switch_affordance_and_toggles() {
+    // Regression guard for the normal (record/replay) path: a session WITH a
+    // native view still advertises the switch affordance and toggles both ways.
+    let mut session = make_session_with_native_view(ActiveUi::Native, true);
+    let mut sw = RecordingSwitch::default();
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+    assert!(session.has_native_view());
+
+    // The native footer draws the "Switch to AH TUI" affordance with a hit zone.
+    session.render(&mut terminal).unwrap();
+    assert!(
+        buffer_string(&terminal).contains("Switch to"),
+        "a session with a native view must draw the footer switch affordance"
+    );
+    let (col, row) = session.switch_zone_cell().expect("native footer switch hit-zone registered");
+
+    // Clicking the affordance toggles to Activity; F4 toggles back to Native.
+    assert!(matches!(
+        session.handle_mouse_click(col, row, &mut sw).unwrap(),
+        SwitchMouseOutcome::Toggled
+    ));
+    assert!(session.active().is_activity());
+    assert!(matches!(
+        session.handle_key(f4(), &mut sw).unwrap(),
+        SwitchKeyOutcome::Toggled
+    ));
+    assert!(session.active().is_native());
+
+    // The switcher still offers both primary views.
+    assert_eq!(session.switcher().len(), 2);
 }
