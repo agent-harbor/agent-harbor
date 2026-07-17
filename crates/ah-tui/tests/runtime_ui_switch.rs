@@ -599,6 +599,146 @@ fn test_no_native_view_hides_switch_affordance_and_toggle_is_inert() {
 }
 
 #[test]
+fn test_acp_session_shows_passive_agent_label_without_hit_zone() {
+    // A structured-only ACP session (no native view) with a bridged agent name
+    // set: the Activity footer's right slot shows the passive ` <Agent> (ACP) `
+    // label in place of the switch affordance, registers NO hit zone, and the
+    // toggle stays inert.
+    let mut session = make_session_with_native_view(ActiveUi::Activity, false);
+    session.set_acp_agent_name(Some("Codex".to_string()));
+    let mut sw = RecordingSwitch::default();
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+    assert!(!session.has_native_view());
+    assert!(session.active().is_activity());
+
+    // The passive label text is drawn, but no interactive "Switch to" affordance.
+    session.render(&mut terminal).unwrap();
+    let rendered = buffer_string(&terminal);
+    assert!(
+        rendered.contains("Codex (ACP)"),
+        "ACP session must draw the passive agent label: {rendered:?}"
+    );
+    assert!(
+        !rendered.contains("Switch to"),
+        "ACP session must not draw the switch affordance: {rendered:?}"
+    );
+    // No `SwitchUi` hit zone is registered for the passive label.
+    assert!(
+        session.switch_zone_cell().is_none(),
+        "the passive ACP label must not register a SwitchUi hit zone"
+    );
+
+    // A click anywhere over the label's row does nothing switch-related, and the
+    // F4 / direct-toggle paths remain inert: the view stays on Activity and no
+    // terminal reconfiguration happens.
+    let f4_outcome = session.handle_key(f4(), &mut sw).unwrap();
+    assert!(
+        session.active().is_activity(),
+        "F4 must stay on Activity in an ACP session (outcome {f4_outcome:?})"
+    );
+    session.toggle(&mut sw).unwrap();
+    assert!(session.active().is_activity());
+    assert!(
+        sw.ops.is_empty(),
+        "an inert toggle must not reconfigure the terminal: {:?}",
+        sw.ops
+    );
+
+    // A footer-row click on the far-right slot (where the passive label sits) is
+    // not routed to a switch action.
+    let outcome = session.handle_mouse_click(95, 29, &mut sw).unwrap();
+    assert!(
+        !matches!(outcome, SwitchMouseOutcome::Toggled),
+        "clicking the passive ACP label must not toggle the UI (outcome {outcome:?})"
+    );
+    assert!(session.active().is_activity());
+}
+
+// ---------------------------------------------------------------------------
+// footer_states_golden — a golden "screenshot" pinning the runtime UI-switch
+// footer affordance in ALL FOUR states so the four labels stay reviewable.
+// ---------------------------------------------------------------------------
+
+/// Render `session` into a fresh `width`x`height` `TestBackend` and return the
+/// verbatim text of the bottom status row (the footer), with trailing padding
+/// trimmed so the docked-right affordance is the visible tail.
+fn render_footer_row(session: &mut SwitchableSession, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    session.render(&mut terminal).unwrap();
+    let buffer = terminal.backend().buffer();
+    let y = height - 1;
+    let mut row = String::new();
+    for x in 0..width {
+        row.push(buffer.cell((x, y)).unwrap().symbol().chars().next().unwrap_or(' '));
+    }
+    row.trim_end().to_string()
+}
+
+/// Golden "screenshot" of the runtime UI-switch footer across its four states.
+///
+/// Each state builds a real [`SwitchableSession`], renders the active view into
+/// a `TestBackend`, and captures the bottom status row (footer). The four rows
+/// are concatenated into one labeled combined golden so the switch affordances
+/// are visually pinned and reviewable side by side:
+///
+/// 1. Native view (seeded session)  → interactive ` F4 Switch to AH TUI `.
+/// 2. Activity, known agent (Codex) → interactive ` F4 Switch to Codex TUI `.
+/// 3. Activity, unrecognized agent  → interactive ` F4 Switch to Native TUI `.
+/// 4. ACP session (no native view)  → passive ` Codex (ACP) ` label.
+///
+/// Generate/refresh with `UPDATE_GOLDENS=1`; a plain run compares byte-for-byte
+/// against the committed `__goldens__/footer_states/all_four.golden`.
+#[test]
+fn footer_states_golden() {
+    const WIDTH: u16 = 120;
+    const HEIGHT: u16 = 30;
+
+    // State 1 — native SessionViewer of a seeded (record/replay) session.
+    let mut s1 = make_session_with_native_view(ActiveUi::Native, true);
+    assert!(s1.active().is_native());
+    let footer1 = render_footer_row(&mut s1, WIDTH, HEIGHT);
+
+    // State 2 — Activity UI, known agent name ("Codex").
+    let mut s2 = make_session_with_native_view(ActiveUi::Activity, true);
+    s2.set_agent_display_name(Some("Codex".to_string()));
+    let footer2 = render_footer_row(&mut s2, WIDTH, HEIGHT);
+
+    // State 3 — Activity UI, native terminal exists but no known agent name
+    // (unrecognized agent) → the affordance falls back to "Switch to Native TUI".
+    let mut s3 = make_session_with_native_view(ActiveUi::Activity, true);
+    s3.set_agent_display_name(None);
+    let footer3 = render_footer_row(&mut s3, WIDTH, HEIGHT);
+
+    // State 4 — structured-only ACP session (no native view): the right slot
+    // shows the passive ` <Agent> (ACP) ` label, not an interactive affordance.
+    let mut s4 = make_session_with_native_view(ActiveUi::Activity, false);
+    s4.set_acp_agent_name(Some("Codex".to_string()));
+    let footer4 = render_footer_row(&mut s4, WIDTH, HEIGHT);
+
+    let combined = format!(
+        "# Runtime UI-switch footer — four states (width={WIDTH})\n\
+         #\n\
+         # State 1: native view (seeded session) -> Switch to AH TUI\n\
+         {footer1}\n\
+         #\n\
+         # State 2: activity view, known agent (Codex) -> Switch to Codex TUI\n\
+         {footer2}\n\
+         #\n\
+         # State 3: activity view, unrecognized agent -> Switch to Native TUI\n\
+         {footer3}\n\
+         #\n\
+         # State 4: ACP session (no native view) -> passive Codex (ACP) label\n\
+         {footer4}\n"
+    );
+
+    let goldens = ah_tui::golden::GoldenManager::new(std::env::var("UPDATE_GOLDENS").is_ok());
+    goldens
+        .compare_golden("footer_states", "all_four", &combined)
+        .expect("footer states screenshot must match committed golden");
+}
+
+#[test]
 fn test_with_native_view_shows_switch_affordance_and_toggles() {
     // Regression guard for the normal (record/replay) path: a session WITH a
     // native view still advertises the switch affordance and toggles both ways.

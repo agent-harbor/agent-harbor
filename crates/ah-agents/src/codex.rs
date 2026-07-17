@@ -921,6 +921,14 @@ impl CodexAgent {
     }
 
     fn configure_mcp_servers(config: &AgentLaunchConfig, codex_home: &Path, cmd: &mut Command) {
+        // Escape a value for use inside a TOML basic string (`"..."`).
+        // Backslashes and double-quotes must be escaped or the parser interprets
+        // `\a`, `\d`, `\t`, ... as escape sequences and rejects the config with
+        // `missing escaped value`. Mirrors the helper in `extras_translate.rs`.
+        fn toml_escape_basic(value: &str) -> String {
+            value.replace('\\', "\\\\").replace('"', "\\\"")
+        }
+
         // Write the MCP config into the SAME CODEX_HOME Codex actually reads at
         // launch. For host-home custom-API launches this is an isolated UUID
         // home under `~/.cache/agent-harbor/codex-custom-api-homes/<uuid>`, not
@@ -948,14 +956,22 @@ impl CodexAgent {
 
             match server.transport_type {
                 McpTransportType::Stdio | McpTransportType::Local => {
-                    // STDIO transport - identified by presence of 'command' field
+                    // STDIO transport - identified by presence of 'command' field.
+                    // Values are written as TOML basic strings (`"..."`), so every
+                    // backslash and double-quote must be escaped. On Windows this is
+                    // load-bearing: an unescaped path like
+                    // `D:\ah\dev\agent-harbor\target\debug\extras_fixture_mcp.exe`
+                    // trips TOML's escape parser at `\a` / `\d` / `\t`, and Codex
+                    // refuses to load the config with
+                    // `missing escaped value, expected 'b', 'e', 'f', 'n', 'r', '\\', '"', ...`.
                     if let Some(cmd) = &server.command {
-                        toml_content.push_str(&format!("command = \"{}\"\n", cmd));
+                        toml_content
+                            .push_str(&format!("command = \"{}\"\n", toml_escape_basic(cmd)));
                     }
                     if let Some(args) = &server.args {
                         let args_str = args
                             .iter()
-                            .map(|arg| format!("\"{}\"", arg.replace("\"", "\\\"")))
+                            .map(|arg| format!("\"{}\"", toml_escape_basic(arg)))
                             .collect::<Vec<_>>()
                             .join(", ");
                         toml_content.push_str(&format!("args = [{}]\n", args_str));
@@ -976,7 +992,7 @@ impl CodexAgent {
 
                             let env_vars_str = forwarded_vars
                                 .iter()
-                                .map(|var| format!("\"{}\"", var.replace("\"", "\\\"")))
+                                .map(|var| format!("\"{}\"", toml_escape_basic(var)))
                                 .collect::<Vec<_>>()
                                 .join(", ");
                             toml_content.push_str(&format!("env_vars = [{}]\n", env_vars_str));
@@ -986,7 +1002,7 @@ impl CodexAgent {
                 McpTransportType::Http | McpTransportType::Sse => {
                     // Streamable HTTP transport - identified by presence of 'url' field
                     if let Some(url) = &server.url {
-                        toml_content.push_str(&format!("url = \"{}\"\n", url));
+                        toml_content.push_str(&format!("url = \"{}\"\n", toml_escape_basic(url)));
                     }
 
                     // Handle bearer token from headers if present
@@ -996,7 +1012,7 @@ impl CodexAgent {
                                 if let Some(env_var) = token.strip_suffix("}") {
                                     toml_content.push_str(&format!(
                                         "bearer_token_env_var = \"{}\"\n",
-                                        env_var
+                                        toml_escape_basic(env_var)
                                     ));
                                 }
                             }
@@ -1009,7 +1025,7 @@ impl CodexAgent {
                         if !other_headers.is_empty() {
                             let headers_pairs = other_headers
                                 .iter()
-                                .map(|(k, v)| format!("{} = \"{}\"", k, v.replace("\"", "\\\"")))
+                                .map(|(k, v)| format!("{} = \"{}\"", k, toml_escape_basic(v)))
                                 .collect::<Vec<_>>()
                                 .join(", ");
                             toml_content
@@ -1030,7 +1046,7 @@ impl CodexAgent {
             if let Some(tools) = &server.tools {
                 let tools_str = tools
                     .iter()
-                    .map(|tool| format!("\"{}\"", tool.replace("\"", "\\\"")))
+                    .map(|tool| format!("\"{}\"", toml_escape_basic(tool)))
                     .collect::<Vec<_>>()
                     .join(", ");
                 toml_content.push_str(&format!("enabled_tools = [{}]\n", tools_str));

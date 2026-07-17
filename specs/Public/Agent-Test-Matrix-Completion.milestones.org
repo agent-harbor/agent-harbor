@@ -6,7 +6,7 @@
   :PROPERTIES:
   :status: in_progress
   :next_steps: Execute M1..M8 in order via the orchestrated sub-agent process (impl -> verify+commit -> self-review). M1 is active.
-  :current_milestone: M2 OpenCode per-version archives + coverage gate
+  :current_milestone: M3 Goose — session parser + matrix wiring + scenario + archives
   :last_updated: 2026-07-13
   :owner_process: orchestrated sub-agents (impl -> verify -> self-review), one milestone at a time
   :executive_summary: Close every remaining gap so the AHR session-file agreement test is the single multi-version vehicle that exercises EVERY session event type and interaction for EVERY auto-tracked agent (claude-code, codex, opencode, goose, gemini, qwen, copilot), across all in-window versions, on all platforms; and so the latest version of each agent is exercised by all the OTHER matrices too. Builds on Multi-Version-Agent-Compatibility (packaging + discovery already landed) and the opencode record-arm wiring already landed there.
@@ -92,7 +92,7 @@
 
 ** M2: OpenCode per-version archives + coverage gate + green matrix
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :END:
 
@@ -266,3 +266,17 @@
     verified passing under ~nix develop~ + ~AH_TEST_RESOURCE_GUARD=1~:
     "Summary [64.150s] 1 test run: 1 passed (1 slow), 1214 skipped". No other
     scenario/test touched; no tests weakened/ignored; no git commits made.
+  - 2026-07-17 M2 completed (impl): captured per-version agent-requests
+    archives for all 35 in-window opencode versions (request.json corpus +
+    canonical tools.json, 10 tools each) via a NEW build-once capture harness
+    (~scripts/capture-agent-archives.sh~ + ~scripts/extract-agent-request.py~)
+    that builds the test binary + recorder ONCE and loops versions changing
+    only ~AH_OPENCODE_BINARY~ (per the "build binaries in the justfile, not in
+    the test loop" rule). Added opencode to
+    ~scripts/check-agent-archive-coverage.py~ (gate exits 0 for all 35) and a
+    ~just agent-matrix-env~ recipe that exports ~AH_INSTALLED_OPENCODE_VERSIONS~
+    from ~nix build .#agentVersionMatrix~. NOTE: the earlier 1.16.0/1.16.2
+    ~rc=100~ failures were ENVIRONMENTAL (machine thrash + the ah-rest-server
+    webui-path rebuild churn, since fixed in mainline ~65fc7a088~); both
+    capture cleanly in a healthy run, so no versions are dropped from the
+    window. No tests weakened/ignored; no git commits made by impl.

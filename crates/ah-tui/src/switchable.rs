@@ -127,6 +127,15 @@ pub fn switch_label_to_native(key: Option<&str>, agent: Option<&str>) -> String 
     }
 }
 
+/// Build the **passive**, non-interactive footer label shown by the Agent
+/// Activity UI in structured-only ACP sessions (no native view, so no switch
+/// affordance). It identifies the bridged ACP agent — formatted ` <Agent> (ACP) `
+/// with one space of padding on each side, mirroring the switch labels — and is
+/// informational only: it registers no hit zone and clicking it does nothing.
+pub fn acp_info_label(name: &str) -> String {
+    format!(" {name} (ACP) ")
+}
+
 /// Which of the two co-owned UIs is currently rendered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveUi {
@@ -415,6 +424,13 @@ pub struct SwitchableSession {
     /// of the forward path. `None` for pure replay / local sessions, where
     /// `handle_native_key` keeps its scroll-only behaviour.
     keystroke_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+
+    /// Display name of the bridged ACP agent for structured-only sessions (e.g.
+    /// "Codex", "Claude"). When set (and there is no native view), the Activity
+    /// footer's right slot shows the passive ` <Agent> (ACP) ` label
+    /// ([`acp_info_label`]) in place of the switch affordance. `None` for
+    /// record/replay sessions, which draw the switch affordance instead.
+    acp_agent_name: Option<String>,
 }
 
 /// State for an active click-to-open disambiguation popup.
@@ -564,6 +580,7 @@ impl SwitchableSession {
             agent_display_name: None,
             has_native_view,
             keystroke_tx: None,
+            acp_agent_name: None,
         };
         // Compute the dynamic footer switch labels (resolved key + agent name)
         // and push them onto both view models, so the render sites draw the copy
@@ -614,6 +631,18 @@ impl SwitchableSession {
     /// Whether this session is attached to a live follower (interactive remote).
     pub fn has_live_follower(&self) -> bool {
         self.keystroke_tx.is_some()
+    }
+
+    /// Set the bridged ACP agent's display name for structured-only sessions and
+    /// push the derived passive footer label ` <Agent> (ACP) ` onto the Activity
+    /// view model (the native view is never shown in ACP mode). `None`/empty
+    /// clears the label. This label is informational: the render site draws it
+    /// without registering any hit zone, so clicking it does nothing and the
+    /// toggle stays inert.
+    pub fn set_acp_agent_name(&mut self, name: Option<String>) {
+        self.acp_agent_name = name.filter(|n| !n.is_empty());
+        let label = self.acp_agent_name.as_deref().map(acp_info_label).unwrap_or_default();
+        self.activity.set_acp_info_label(label);
     }
 
     // ── M5: click-to-open configuration ──────────────────────────────────

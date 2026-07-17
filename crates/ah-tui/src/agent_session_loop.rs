@@ -108,6 +108,9 @@ pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Resul
         deps.agent_display_name,
         deps.live_pty_rx,
         deps.keystroke_tx,
+        // The record/replay path always has a native view and draws the switch
+        // affordance, so no passive ACP-agent label is shown.
+        None,
     )
     .await
 }
@@ -289,6 +292,11 @@ pub struct AgentActivityParams {
     /// Wired into `SwitchableSession` so keys typed on the native view reach the
     /// remote agent's PTY. `None` for read-only / local sessions.
     pub keystroke_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    /// Display name of the bridged ACP agent for structured-only sessions (no
+    /// native view). When set, the Activity footer's right slot shows a passive,
+    /// non-interactive ` <Agent> (ACP) ` label instead of a switch affordance.
+    /// `None` for record/replay sessions (which draw the switch affordance).
+    pub acp_agent_name: Option<String>,
 }
 
 /// Run the Agent Activity loop. This function is designed to be called from a separate thread.
@@ -318,6 +326,7 @@ pub fn run_agent_activity_on_thread(params: AgentActivityParams) -> anyhow::Resu
         params.agent_display_name,
         params.live_pty_rx,
         params.keystroke_tx,
+        params.acp_agent_name,
     )
 }
 
@@ -383,6 +392,10 @@ fn run_agent_activity_loop_sync(
     // Both `None` for pure replay / local sessions.
     live_pty_rx: Option<chan::Receiver<Vec<u8>>>,
     keystroke_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    // Structured-only ACP sessions (no native view) pass the bridged ACP agent's
+    // display name here; the Activity footer then shows a passive ` <Agent> (ACP) `
+    // label in place of the switch affordance. `None` for record/replay sessions.
+    acp_agent_name: Option<String>,
 ) -> anyhow::Result<()> {
     use crate::switchable::{
         ActiveUi, CrosstermModeSwitch, NativeKeyOutcome, SwitchKeyOutcome, SwitchMouseOutcome,
@@ -480,6 +493,10 @@ fn run_agent_activity_loop_sync(
     // Name the destination TUI in the Activity view's footer switch affordance
     // (e.g. " F4 Switch to Codex TUI "); falls back to "Native" when unknown.
     session.set_agent_display_name(agent_display_name);
+    // For structured-only ACP sessions (no native view), name the bridged ACP
+    // agent in the passive footer label (e.g. " Codex (ACP) "). A no-op for
+    // record/replay sessions (`None`), which draw the switch affordance instead.
+    session.set_acp_agent_name(acp_agent_name);
 
     // Outer/new-pane multiplexer backend selection (Session-Viewer-UI-Extensions
     // M3, ah-agent-record §6.0.4): prefer an already-active external multiplexer
@@ -1068,6 +1085,7 @@ async fn run_agent_activity_loop(
     agent_display_name: Option<String>,
     live_pty_rx: Option<chan::Receiver<Vec<u8>>>,
     keystroke_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    acp_agent_name: Option<String>,
 ) -> anyhow::Result<()> {
     // Convert tokio mpsc to crossbeam channel via a bridge thread if needed
     let crossbeam_rx = if let Some(rx_live) = live_activity_rx {
@@ -1116,6 +1134,7 @@ async fn run_agent_activity_loop(
             agent_display_name,
             live_pty_rx,
             keystroke_tx,
+            acp_agent_name,
         )
     })
     .await?

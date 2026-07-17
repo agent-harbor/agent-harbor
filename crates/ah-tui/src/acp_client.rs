@@ -536,6 +536,35 @@ pub struct AcpClientConfig {
     pub task_manager_socket: Option<PathBuf>,
 }
 
+/// Derive a concise display name for the ACP agent bridged by `cmd`, for the
+/// structured-only session-viewer footer's passive ` <Agent> (ACP) ` label.
+///
+/// `ah acp client` models every ACP agent generically as
+/// [`AgentSoftware::Acp`](ah_domain_types::AgentSoftware::Acp); the only concrete
+/// identity signal is the launch-command **binary**. We therefore take the binary
+/// file stem (dropping directory + extension), normalize it (lowercase, strip `-`
+/// and `_`), and map it through
+/// [`AgentSoftware::from_str_flexible`](ah_domain_types::AgentSoftware::from_str_flexible)
+/// — which already accepts the ACP binary stems (`codex-acp` → Codex,
+/// `claude-code-acp` → Claude, `opencode-local` → Opencode, `goose`, `gemini`,
+/// …). On a match we use the concise
+/// [`short_display_name`](ah_domain_types::AgentSoftware::short_display_name)
+/// (e.g. "Claude" rather than "Claude Code"); for an unknown binary (e.g.
+/// `mock-agent`) we fall back to the raw file stem so the label is still
+/// meaningful.
+pub fn acp_agent_label_name(cmd: &AcpLaunchCommand) -> String {
+    let stem = cmd
+        .binary
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| cmd.binary.to_string_lossy().to_string());
+    let normalized = stem.to_lowercase().replace(['-', '_'], "");
+    match ah_domain_types::AgentSoftware::from_str_flexible(&normalized) {
+        Some(agent) => agent.short_display_name().to_string(),
+        None => stem,
+    }
+}
+
 #[async_trait::async_trait]
 trait AcpSession {
     async fn start(&mut self) -> anyhow::Result<()>;
@@ -2479,6 +2508,11 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
             // (no live remote PTY stream, no keystroke forwarding).
             live_pty_rx: None,
             keystroke_tx: None,
+            // Structured-only ACP session: no native view, so the footer's
+            // right slot shows a passive ` <Agent> (ACP) ` label identifying the
+            // bridged ACP agent (derived from the launch-command binary) instead
+            // of a switch affordance.
+            acp_agent_name: Some(acp_agent_label_name(&config.acp_command)),
         })
     } else {
         None
@@ -2811,6 +2845,24 @@ mod tests {
     use ah_rest_server::ahr_events::{events_ahr_path, reconstruct_session_events};
     use chrono::Utc;
     use std::time::Duration;
+
+    #[test]
+    fn acp_agent_label_name_maps_known_binaries_and_falls_back() {
+        let label =
+            |cmd: &str| acp_agent_label_name(&AcpLaunchCommand::from_command_string(cmd).unwrap());
+        // Known ACP binary stems map through AgentSoftware::from_str_flexible and
+        // use the concise short_display_name.
+        assert_eq!(label("codex-acp"), "Codex");
+        assert_eq!(label("claude-code-acp"), "Claude");
+        // Args after the binary are ignored — only the binary stem identifies it.
+        assert_eq!(label("opencode-local acp"), "OpenCode");
+        assert_eq!(label("goose acp"), "Goose");
+        // A directory + extension is stripped before normalization.
+        assert_eq!(label("/usr/local/bin/codex-acp"), "Codex");
+        // Unknown binaries fall back to the raw file stem so the label is still
+        // meaningful.
+        assert_eq!(label("mock-agent --scenario foo.yaml"), "mock-agent");
+    }
 
     struct InProcDaemon {
         _tmp: tempfile::TempDir,

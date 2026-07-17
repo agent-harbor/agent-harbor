@@ -178,23 +178,60 @@ async fn query_single(
     }
 }
 
+/// Map a local coding-agent name to its non-interactive, one-shot CLI
+/// invocation `(command, args)` for a review/query dispatch, or `None` for an
+/// unknown agent.
+///
+/// Kept as a pure function so the argv mapping is unit-testable WITHOUT
+/// spawning the real CLI — this is precisely where the copilot dispatch
+/// regressed to the removed `gh copilot explain` extension (the modern GitHub
+/// Copilot CLI is the standalone `copilot` binary discovered via
+/// `which::which("copilot")`; the `gh` extension no longer exists, so the old
+/// invocation failed with "too many arguments"). The copilot flags mirror the
+/// non-interactive one-shot the copilot adapter uses in
+/// `ah-agents/src/copilot.rs` (`--prompt <p>`, auto-approved tools, streaming
+/// off) so stdout is a clean, complete review rather than a TUI session.
+fn agent_cli_invocation(agent_name: &str, question: &str) -> Option<(&'static str, Vec<String>)> {
+    let q = question.to_string();
+    match agent_name {
+        "claude" => Some(("claude", vec!["--print".to_string(), q])),
+        // Codex non-interactive one-shot is `codex exec <prompt>` (alias `e`);
+        // the old top-level `codex --quiet <prompt>` was removed (codex 0.128
+        // rejects it with "unexpected argument '--quiet'"). `run_agent_command`
+        // nulls stdin, so `exec` gets EOF on its optional stdin and proceeds.
+        "codex" => Some(("codex", vec!["exec".to_string(), q])),
+        "copilot" => Some((
+            "copilot",
+            vec![
+                "--prompt".to_string(),
+                q,
+                "--allow-all-tools".to_string(),
+                "--stream".to_string(),
+                "off".to_string(),
+            ],
+        )),
+        "gemini" => Some(("gemini", vec!["--prompt".to_string(), q])),
+        "amp" => Some(("amp", vec!["--prompt".to_string(), q])),
+        _ => None,
+    }
+}
+
 /// Query a local agent CLI and return the result.
 async fn query_agent_cli(question: &str, agent_name: &str, timeout_secs: u64) -> ProviderResult {
     let start = std::time::Instant::now();
 
-    let result = match agent_name {
-        "claude" => run_agent_command("claude", &["--print", question], timeout_secs).await,
-        "codex" => run_agent_command("codex", &["--quiet", question], timeout_secs).await,
-        "copilot" => run_agent_command("gh", &["copilot", "explain", question], timeout_secs).await,
-        "gemini" => run_agent_command("gemini", &["--prompt", question], timeout_secs).await,
-        "amp" => run_agent_command("amp", &["--prompt", question], timeout_secs).await,
-        other => {
+    let result = match agent_cli_invocation(agent_name, question) {
+        Some((command, args)) => {
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_agent_command(command, &arg_refs, timeout_secs).await
+        }
+        None => {
             return ProviderResult {
-                provider: other.to_string(),
+                provider: agent_name.to_string(),
                 content: String::new(),
                 model: None,
                 duration_ms: Some(start.elapsed().as_millis() as u64),
-                error: Some(format!("Unknown agent: {}", other)),
+                error: Some(format!("Unknown agent: {}", agent_name)),
                 conversation_id: None,
             };
         }
@@ -268,4 +305,68 @@ pub(crate) fn render_filename_template(
         .replace("{model}", model.unwrap_or("default"))
         .replace("{date}", &now.format("%Y-%m-%d").to_string())
         .replace("{timestamp}", &now.format("%Y%m%d-%H%M%S").to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Regression (dogfooding a rigid `ah spec refine` round): the copilot
+    // reviewer aborted every round with
+    //   `gh exited with exit status 1: too many arguments. Expected 0 got 2`
+    // because the review dispatch invoked the removed `gh copilot explain`
+    // extension instead of the standalone `copilot` CLI. Guard the argv mapping.
+    #[test]
+    fn test_copilot_uses_standalone_cli_not_removed_gh_extension() {
+        let (command, args) =
+            agent_cli_invocation("copilot", "review this bundle").expect("copilot must map");
+        assert_eq!(
+            command, "copilot",
+            "must use the standalone copilot CLI, never `gh`"
+        );
+        assert_ne!(
+            command, "gh",
+            "the `gh copilot explain` extension was removed"
+        );
+        assert!(
+            !args.iter().any(|a| a == "explain"),
+            "the deprecated `gh copilot explain` subcommand must never return: {args:?}"
+        );
+        // Non-interactive one-shot: prompt is passed via --prompt and streaming
+        // is off so captured stdout is a clean, complete review.
+        assert!(
+            args.iter().any(|a| a == "--prompt"),
+            "prompt-mode flag expected: {args:?}"
+        );
+        assert!(
+            args.iter().any(|a| a == "review this bundle"),
+            "prompt passed: {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w[0] == "--stream" && w[1] == "off"),
+            "stream off: {args:?}"
+        );
+    }
+
+    #[test]
+    fn test_agent_cli_invocation_known_and_unknown() {
+        assert_eq!(agent_cli_invocation("claude", "q").unwrap().0, "claude");
+        assert_eq!(agent_cli_invocation("gemini", "q").unwrap().0, "gemini");
+        assert_eq!(agent_cli_invocation("amp", "q").unwrap().0, "amp");
+        // claude's one-shot is `--print <prompt>` (verified working in dogfooding).
+        let (claude_cmd, claude_args) = agent_cli_invocation("claude", "q").unwrap();
+        assert_eq!(claude_cmd, "claude");
+        assert_eq!(claude_args, vec!["--print".to_string(), "q".to_string()]);
+        // codex's one-shot is `codex exec <prompt>`; the removed `--quiet` must
+        // never return (codex 0.128 rejects it as "unexpected argument").
+        let (codex_cmd, codex_args) = agent_cli_invocation("codex", "q").unwrap();
+        assert_eq!(codex_cmd, "codex");
+        assert_eq!(codex_args, vec!["exec".to_string(), "q".to_string()]);
+        assert!(
+            !codex_args.iter().any(|a| a == "--quiet"),
+            "removed codex flag"
+        );
+        // Unknown agents map to None (surfaced as an "Unknown agent" error).
+        assert!(agent_cli_invocation("bogus-agent", "q").is_none());
+    }
 }

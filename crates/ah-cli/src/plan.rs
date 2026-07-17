@@ -1694,6 +1694,8 @@ impl PlanRefineArgs {
             dry_run: self.dry_run,
             output_dir,
             project_name,
+            // Plan refine reviewers use the Electron default browser.
+            browser: None,
             guidance: self.guidance,
             reviewers: self.reviewers,
             with_agents: self.with_agents,
@@ -1703,6 +1705,8 @@ impl PlanRefineArgs {
             instant: self.instant,
             until_converged: self.until_converged,
             rounds: self.rounds,
+            review_only: false,
+            apply_findings: None,
             auto_answer: self.auto_answer,
             domain: crate::spec::RefinementDomain::Plan,
         }

@@ -7373,13 +7373,24 @@ exit {}
         }
 
         fn git_worktree_root(&self) -> PathBuf {
+            // Build the path by joining each segment separately so Windows uses
+            // native `\` separators throughout. `Path::join("ah/git-worktrees")`
+            // embeds a literal `/` into the produced path, and the resulting
+            // mixed-separator string ("...\ah/git-worktrees") fails
+            // `GetFileAttributesW` with "The system cannot find the path
+            // specified" when Git tries to read the worktree root.
             #[cfg(target_os = "macos")]
             {
-                self._home.path().join("Library/Caches/ah/git-worktrees")
+                self._home
+                    .path()
+                    .join("Library")
+                    .join("Caches")
+                    .join("ah")
+                    .join("git-worktrees")
             }
             #[cfg(not(target_os = "macos"))]
             {
-                self.cache.path().join("ah/git-worktrees")
+                self.cache.path().join("ah").join("git-worktrees")
             }
         }
 
