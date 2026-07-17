@@ -272,6 +272,53 @@ specific tool outputs or file paths can be redacted from a shared view without
 affecting the owner's own view (redaction reuses the Delegated-Agent output-filter
 and the platform's secret-scrubbing machinery).
 
+## Following a Session: Leader Fast-Path vs Follower RPCs
+
+A session has exactly one **leader**: the machine where it was started. Everyone
+else who opens it — a **second connection on the leader's own machine**, or a
+**remote shared viewer** — is a **follower**. Leaders and followers reach the
+session's history and moments through two deliberately different paths, so that the
+common case stays fast and only the remote case pays for indirection. This is the
+[Auto-Daemonization](Auto-Daemonization.md) doctrine applied to the session viewer.
+
+**Leader (fast local path).** The agent runs in the user's **real terminal** (not
+spawned by a server), and the local daemon owns the authoritative recording
+(`recording.ahr` + `events.ahr`). The leader's viewer holds the full
+[`TerminalState`](ah-agent-record.md) — the `Data` / `Snapshot` / `Resize` event
+stream replayed as in
+[`crates/ah-tui/src/replay.rs`](../../crates/ah-tui/src/replay.rs) — so
+snapshot-moment scrubbing (`navigate_to_previous/next_snapshot` over
+`all_snapshots()`) is a local scroll with no round-trip. The leader only **reports**
+events to the server; it never asks the server to render its own history.
+
+**Follower (RPC-like path).** A follower does **not** hold the full session history,
+so its history- and moment-oriented operations are **RPCs to the server**, which
+either answers from **its own aggregated worldview** (the recording streamed
+upstream into `AhrEventWriterRegistry`) or **delegates to the session's executor**
+(the leader's daemon) over the session-routing / enrollment channel when the
+authoritative or still-live state lives there. Concretely, for the native
+[`ah session view`](CLI.md#ah-session-view) follower and the read-only viewer:
+
+- The **live terminal** rides the low-latency passthrough follower
+  ([`ah_passthrough_protocol`](../../crates/ah-passthrough-protocol/src/lib.rs)):
+  `PtyData` (live + a backlog window) + `Resize`, forwarded into the grid via
+  `feed_pty_bytes`. This is the fast, byte-accurate live view and the input path.
+- The **snapshot-moment index** and **scrubbing** are RPCs, because the passthrough
+  carries no `Snapshot` frames and a follower may not hold history back to a given
+  moment. The follower lists moments and seeks to one through the existing
+  `get_session_timeline` / `create_session_moment` / `seek_session` surface; the
+  server returns the moment list and the terminal state (or the event range needed
+  to render it) **at** a moment, answering from its recording or delegating to the
+  executor.
+
+The **same follower RPC surface serves a second connection to a local session and a
+remote shared session** — the only difference is whether the server answers from a
+locally-hosted recording or a remote one, and whether it delegates to a co-located
+or remote executor. This keeps "connect to a shared session" identical to "open a
+second view of my own session," while the leader's own terminal stays on the fast
+local path. The [milestones](Session-Sharing.milestones.org) M13–M16 build this
+follower RPC surface and wire the native viewer's scrubbing onto it.
+
 ## Collaborative Driving
 
 A **Drive** link makes each grantee a co-driving

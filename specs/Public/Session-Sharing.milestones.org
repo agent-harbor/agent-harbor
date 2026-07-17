@@ -3,9 +3,9 @@
 * Document
   :PROPERTIES:
   :next_steps: Milestones M0–M11 are implemented and committed; the OSS session-sharing product is functional end-to-end via the WebUI. M12 (CLI + TUI share surfaces) is completed — `ah session share` (mint/list/revoke) is fully wired and tested against the existing M5 origin resolution + M6 mint/list/revoke endpoints, and the TUI Share popup is reachable in the shipping binary via `ah session view <ID>`, which opens the interactive native session viewer over a live in-process follower attached to the session's recorder socket (live output + keystroke forwarding; direct-UDS or `--remote-via-daemon` tunnel) with the `RestClient` threaded in as the live Share-popup seam (remaining honest gaps: AHR snapshot-moment scrubbing over a live proxy, and the cross-machine QUIC executor leg of `--remote-via-daemon`; see M12 Outstanding Tasks). Tracked follow-ups (see each milestone's Outstanding Tasks): integrations with separate unbuilt subsystems — the .ah/org/ org-context grant parser + escalation and the answering-policy/autonomy engine (M3, M9 consume them as frameworks); M11 commercial-package backends (concurrent-viewer/driver metering, enforced-SSO enforcement, per-tenant share_policy overlay); and minor polish (M4 completed-view per-endpoint redaction + seek control; M7 scenario-harness driving of the share/roster events).
-  :last_updated: 2026-07-16
-  :current_milestone: M12
-  :executive_summary: Attributed multi-participant messaging plus read-only, moderated, and collaborative session sharing via permalinks — implemented across M0–M11; M12 adds CLI (`ah session share`) and TUI share surfaces at parity with the WebUI control. M3/M4/M7 carry tracked follow-ups to separate/commercial subsystems.
+  :last_updated: 2026-07-17
+  :current_milestone: M13
+  :executive_summary: Attributed multi-participant messaging plus read-only, moderated, and collaborative session sharing via permalinks — implemented across M0–M11; M12 adds CLI (`ah session share`) and TUI share surfaces at parity with the WebUI control. M13–M16 (planned) make session **following** correct under the Auto-Daemonization leader/follower doctrine: the leader keeps its fast local path, while followers scrub AHR snapshot-moments through server RPCs that the server answers from its worldview or delegates to the executor. M3/M4/M7 carry tracked follow-ups to separate/commercial subsystems.
   :status: partially_completed
   :END:
 
@@ -907,6 +907,156 @@
       =--remote-via-daemon= (the daemon CONNECTing to a remote executor's daemon over
       QUIC, M13e2) remains the documented stub in =control_plane_wire=; the local
       resolver serves same-host sessions today.
+
+** M13: Follower Recording RPCs — Moment Index and Seek-at-Moment
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M12
+   :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Following a Session: Leader Fast-Path vs Follower RPCs"]], [[file:Auto-Daemonization.md][Auto-Daemonization.md]], [[file:ah-agent-record.md][ah-agent-record.md]]
+   :END:
+
+*** Goal
+    Give a **follower** (a second connection to a local session, or a remote shared
+    viewer) the server-side RPCs it needs to scrub AHR snapshot-moments **without
+    holding the full session history**. The follower does not replay a local
+    recording; it asks the server, which answers from its aggregated recording
+    (=AhrEventWriterRegistry= / =recording.ahr= via =AhrReader=) — executor
+    delegation for the not-locally-held case is M15. The leader's fast local path is
+    untouched.
+
+*** Deliverables
+    - [ ] A **moment-index** RPC: list the session's terminal snapshot-moments
+      (=ah_recorder::Snapshot= — id, label, timestamp, byte-anchor / scrollback
+      line) for a session the server holds a recording for. Build on the existing
+      =get_session_timeline= surface rather than inventing a parallel one; extend it
+      (or add =GET /api/v1/sessions/{id}/recording/moments=) to carry the
+      terminal-moment anchors the viewer's =all_snapshots()= needs.
+    - [ ] A **seek-at-moment** RPC: return the terminal state (rendered grid) — or
+      the minimal AHR =Data=/=Resize= event range required to render it — **at** a
+      given moment, so a follower without local history can display it. Reuse /
+      extend =seek_session= semantics; the server renders from =recording.ahr= via
+      the same =TerminalState= replay path as =replay.rs=.
+    - [ ] A **history-range** RPC for scroll-back beyond the passthrough backlog
+      window: return an AHR event range =[from,to)= (by byte offset or timestamp) so
+      the follower can extend its scrollback on demand instead of buffering the whole
+      recording.
+    - [ ] All three answer for **both** a locally-hosted recording (second connection
+      to a local session) and a server-aggregated recording (remote shared session);
+      the "recording not held here, delegate to the executor" branch is M15.
+
+*** Verification
+    - test_name: test_recording_moment_index_lists_terminal_snapshots
+      description: The moment-index RPC returns the session's terminal snapshot-moments (id/label/anchor) read from the recording, matching what a local =all_snapshots()= would produce for the same AHR.
+      status: pending
+    - test_name: test_recording_seek_at_moment_renders_terminal_state
+      description: Seeking to moment N returns the terminal grid (or event range) that renders identically to a local =TerminalState= replay up to that moment's anchor.
+      status: pending
+    - test_name: test_recording_history_range_returns_ahr_events
+      description: A bounded history-range request returns exactly the AHR Data/Resize events in =[from,to)= in order.
+      status: pending
+
+** M14: Native Follower Viewer Scrubs via the Recording RPCs
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M13
+   :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Following a Session: Leader Fast-Path vs Follower RPCs"]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]], [[file:CLI.md][CLI.md §"ah session view"]]
+   :END:
+
+*** Goal
+    Wire the native =ah session view= follower so snapshot-moment scrubbing works —
+    closing the M12 deferred gap — by backing =navigate_to_previous/next_snapshot=
+    and the moment index with the M13 RPCs instead of the (empty over a passthrough)
+    local =all_snapshots()=. The live terminal keeps riding the low-latency
+    passthrough follower; only the moment index + seek go through RPCs.
+
+*** Deliverables
+    - [ ] The follower viewer populates its moment index from the M13 moment-index
+      RPC (aligned to the passthrough byte stream by anchor / timestamp), so the
+      Ctrl+Shift+Up/Down moment navigation is populated for a followed session.
+    - [ ] Seeking to a moment that predates the follower's local scrollback issues the
+      M13 seek-at-moment (or history-range) RPC and renders the returned state,
+      instead of silently clamping to the buffered window.
+    - [ ] Leader detection: when the viewer *is* the leader (local recording present),
+      it keeps the fast local-scroll path and does not issue RPCs. Followers use the
+      RPC path. The choice is explicit and tested, not incidental.
+    - [ ] Live tail continues over the passthrough; moment markers arriving live are
+      reconciled with the RPC-sourced index (no duplicate/oscillating markers).
+
+*** Verification
+    - test_name: test_follower_view_populates_moment_index_from_rpc
+      description: A followed session's viewer shows the moment index sourced from the M13 RPC; moment navigation moves between real recorded moments.
+      status: pending
+    - test_name: test_follower_seek_before_backlog_fetches_and_renders
+      description: Seeking to a moment older than the passthrough backlog window triggers a seek/history RPC and renders the correct terminal state rather than clamping.
+      status: pending
+    - test_name: test_leader_view_scrubs_locally_without_rpc
+      description: When the viewer is the session leader, snapshot scrubbing uses the local recording and issues no recording RPCs.
+      status: pending
+
+** M15: Executor Delegation for Not-Locally-Held Recordings
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M13
+   :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Following a Session: Leader Fast-Path vs Follower RPCs"]], [[file:Executor-Enrollment.md][Executor-Enrollment.md]], [[file:Auto-Daemonization.md][Auto-Daemonization.md]]
+   :END:
+
+*** Goal
+    Make the M13 RPCs correct when the server does **not** hold the authoritative or
+    still-live recording for a session — i.e. the session's executor (the leader's
+    daemon, possibly on another machine) is the source of truth. The server
+    **delegates** the moment-index / seek / history RPC to that executor over the
+    session-routing / enrollment channel and relays the answer, so a follower on
+    machine B correctly scrubs a session whose leader is machine A.
+
+*** Deliverables
+    - [ ] The recording RPC handlers resolve the session's executor via the existing
+      routing (Executor-Enrollment); when the local aggregated recording is absent or
+      lags the live tail, forward the RPC to the executor's daemon and relay the
+      response, rather than answering from a stale/partial local copy.
+    - [ ] The executor (leader daemon) exposes the same moment-index / seek /
+      history handlers over its control surface so the delegated call reuses one
+      implementation (the M13 handler runs on whichever node holds the recording).
+    - [ ] Freshness policy: define when the server answers from its own aggregate vs
+      delegates (e.g. finalized recording → local; live/unfinalized → delegate), and
+      make it observable/testable.
+
+*** Verification
+    - test_name: test_seek_delegates_to_executor_when_not_held_locally
+      description: A follower's seek-at-moment for a session whose recording is not held by the front-door server is delegated to the session's executor and the executor-rendered state is relayed back.
+      status: pending
+    - test_name: test_moment_index_prefers_local_aggregate_when_finalized
+      description: For a finalized session whose recording the server holds, the moment-index RPC is answered locally with no executor delegation.
+      status: pending
+
+** M16: Filesystem-Moment Integration and Seek Control (Optional)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M14
+   :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Read-Only Viewer" / §"Relationship to Branch/Snapshot Sharing"]], [[file:ah-agent-record.md][ah-agent-record.md]]
+   :END:
+
+*** Goal
+    Tie terminal snapshot-moment scrubbing to the AgentFS filesystem-snapshot
+    (=/snapshots=) surface so that seeking a moment can also preview/restore the
+    filesystem state at that moment, and expose a follower **seek control** — folding
+    in the M4 "completed-view seek control" follow-up. Optional / lower priority than
+    M13–M15.
+
+*** Deliverables
+    - [ ] Correlate a terminal moment (M13) with the nearest AgentFS filesystem
+      snapshot so a follower seeking a moment can also browse the tree / diff at that
+      moment via the existing =/sessions/{id}/snapshots= + =/diff= endpoints.
+    - [ ] A follower seek control (timeline scrubber) in the read-only viewer and the
+      native follower viewer, consuming the M13/M14 moment index — closing the M4
+      deferred "completed-view seek control".
+
+*** Verification
+    - test_name: test_moment_correlates_with_filesystem_snapshot
+      description: Seeking a terminal moment resolves the nearest AgentFS snapshot and the follower can diff/browse the tree at that moment.
+      status: pending
+    - test_name: test_follower_seek_control_scrubs_timeline
+      description: The follower seek control moves through the moment index and updates the rendered view accordingly.
+      status: pending
 
 * References
   - [[file:Multi-Participant-Sessions.md][Multi-Participant Sessions]]
