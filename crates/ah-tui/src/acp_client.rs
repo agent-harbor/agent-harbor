@@ -743,12 +743,12 @@ fn new_tui_acp_session_id() -> String {
 }
 
 /// Very small TaskManager stub to satisfy the Agent Activity loop.
-struct NullTaskManager {
+pub(crate) struct NullTaskManager {
     tx: tokio::sync::broadcast::Sender<CoreSessionEvent>,
 }
 
 impl NullTaskManager {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         let (tx, _rx) = tokio::sync::broadcast::channel(1);
         Arc::new(Self { tx })
     }
@@ -820,7 +820,7 @@ impl TaskManager for NullTaskManager {
 /// # Returns
 ///
 /// An optional AgentActivityRow. Returns None for events that don't map to activity rows.
-fn task_event_to_activity_row(
+pub(crate) fn task_event_to_activity_row(
     event: &CoreSessionEvent,
     tool_registry: &mut HashMap<String, AgentActivityRow>,
 ) -> Option<AgentActivityRow> {
@@ -2497,6 +2497,9 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
             // so the Share popup degrades gracefully (M12): it opens and drives
             // its view model, but there is no live mint/list/revoke seam here.
             session_share_api: None,
+            // The ACP interactive path has no bound REST session id for the
+            // Share popup here (local session); the popup no-ops on open.
+            session_id: None,
             // The ACP interactive path does not thread a resolved agent display
             // name here; the Activity footer switch affordance falls back to
             // "Switch to Native TUI".

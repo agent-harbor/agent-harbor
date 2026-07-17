@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Milestones M0–M11 are implemented and committed; the OSS session-sharing product is functional end-to-end via the WebUI. M12 (CLI + TUI share surfaces) is partially completed — `ah session share` (mint/list/revoke) is fully wired and tested against the existing M5 origin resolution + M6 mint/list/revoke endpoints, and the TUI Share popup + view-model + mint seam are built and tested; the one remaining follow-up is threading a `RestClient` into the crossbeam agent-session loop so the TUI Copy button drives the mint live (see M12 Outstanding Tasks). Tracked follow-ups (see each milestone's Outstanding Tasks): integrations with separate unbuilt subsystems — the .ah/org/ org-context grant parser + escalation and the answering-policy/autonomy engine (M3, M9 consume them as frameworks); M11 commercial-package backends (concurrent-viewer/driver metering, enforced-SSO enforcement, per-tenant share_policy overlay); and minor polish (M4 completed-view per-endpoint redaction + seek control; M7 scenario-harness driving of the share/roster events).
+  :next_steps: Milestones M0–M11 are implemented and committed; the OSS session-sharing product is functional end-to-end via the WebUI. M12 (CLI + TUI share surfaces) is completed — `ah session share` (mint/list/revoke) is fully wired and tested against the existing M5 origin resolution + M6 mint/list/revoke endpoints, and the TUI Share popup is reachable in the shipping binary via `ah session view <ID>`, which launches the agent-activity viewer against a remote REST session with the `RestClient` threaded in as the live Share-popup seam (the only deferred M12 item is live `--follow` event streaming into the timeline; see M12 Outstanding Tasks). Tracked follow-ups (see each milestone's Outstanding Tasks): integrations with separate unbuilt subsystems — the .ah/org/ org-context grant parser + escalation and the answering-policy/autonomy engine (M3, M9 consume them as frameworks); M11 commercial-package backends (concurrent-viewer/driver metering, enforced-SSO enforcement, per-tenant share_policy overlay); and minor polish (M4 completed-view per-endpoint redaction + seek control; M7 scenario-harness driving of the share/roster events).
   :last_updated: 2026-07-16
   :current_milestone: M12
   :executive_summary: Attributed multi-participant messaging plus read-only, moderated, and collaborative session sharing via permalinks — implemented across M0–M11; M12 adds CLI (`ah session share`) and TUI share surfaces at parity with the WebUI control. M3/M4/M7 carry tracked follow-ups to separate/commercial subsystems.
@@ -770,7 +770,7 @@
 
 ** M12: CLI and TUI Share Surfaces
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M5 M6 M7
    :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Sharing from the CLI and TUI"]], [[file:CLI.md][CLI.md §"ah session share"]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md §"Share Popup"]]
    :END:
@@ -801,7 +801,7 @@
       =service-base-url= / =sharing.share-base-url= (M5), so a self-hosted server
       prints links under its own domain — identical origin to the WebUI and the
       =GET /s/<id>?st== route.
-    - [ ] TUI Share affordance in the Agent Activity view (=crates/ah-tui=): a
+    - [X] TUI Share affordance in the Agent Activity view (=crates/ah-tui=): a
       =share-session= keyboard operation (default =Ctrl+Alt+S=, registered in
       =TUI-Keyboard-Shortcuts.md=) opens a **Share popup** mirroring the WebUI menu
       (mode segment / policy-gated scope / TTL / Copy link / Manage). Copy mints via
@@ -809,7 +809,13 @@
       system clipboard; Manage lists active links (per-link revoke) and the live
       roster (per-participant remove / downgrade). A completed session collapses to
       view-only. A footer **shared** badge shows the external-viewer count while any
-      share is active.
+      share is active. Reachable in the shipping binary via =ah session view <ID>
+      [--remote-server <URL>]= (=crates/ah-cli/src/session_cmd.rs=), which resolves a
+      =RestClient=, fetches the session's recorded event history, and launches the
+      activity viewer with the client threaded in as the live Share-popup seam
+      (=session_share_api=) and =session_id= set — so =Ctrl+Alt+S= mints / lists /
+      revokes live against the server. The deps-construction seam is
+      =ah_tui::agent_session_loop::build_remote_session_view_deps=.
 
 *** Verification
     - test_name: test_session_share_mints_and_prints_permalink
@@ -836,30 +842,32 @@
       description: The exact =dispatch_share_intent= function the agent-session loop's =ShareIntent= arm calls mints via an injected =SessionShareApi=, writes the resolved permalink to the clipboard, and updates the popup state — proving the live-loop wiring drives the M6 endpoints, not just the view model.
       status: passing
       file: crates/ah-tui/tests/share_popup.rs
+    - test_name: session_view_threads_share_client_and_populates_timeline
+      description: The =ah session view= launch path fetches a remote session's recorded history over =GET /events/history= (real in-process REST stub) and builds the activity-viewer deps via =build_remote_session_view_deps=, proving the RestClient is threaded in as =session_share_api= (Share popup reachable + live), the =session_id= is set, and the timeline is populated from history through the shared =task_event_to_activity_row= mapping.
+      status: passing
+      file: crates/ah-cli/tests/session_view.rs
 
 *** Outstanding Tasks
     - The command and TUI popup consume only the existing M5/M6 REST surface and the
       M7 access-control baseline; any commercial metering/enforced-SSO behavior is
       inherited from the M11 seams unchanged (no CLI/TUI-specific commercial work).
-    - TUI share is wired end-to-end but not yet reachable in the shipping binary
-      (follow-up). The =ah session share= CLI path is fully functional. In the TUI the
-      Share popup opens on =share-session= (Ctrl+Alt+S), its mode/scope/TTL selectors
-      and scope-ceiling gating work, and the crossbeam =agent_session_loop= now drives
-      the live mint / list / revoke: its =ShareIntent= arm calls =dispatch_share_intent=,
-      which =block_on=s the =SessionShareApi= seam (=share_copy_link= /
-      =share_refresh_links= / =share_revoke_link=, backed by the real =RestClient=
-      impl) and yanks the permalink to the system clipboard via the TUI's existing
-      copy path — exercised by =test_share_intent_dispatch_mints_and_copies_through_loop_arm=.
-      The real remaining gap is a **launch path**, not plumbing: the agent-activity
-      viewer that hosts the popup is today launched only for **local** record / ACP
-      sessions (=record.rs=, =acp_client.rs=), neither of which has a REST server URL
-      in scope, so no production caller threads =Some(client)= into the loop and the
-      viewer never runs against a remote session. Closing this needs a TUI
-      **remote-session viewer launch path** (e.g. an =ah session view <ID>
-      --remote-server= that opens the activity viewer against a REST session and
-      constructs the =RestClient= there); once such a caller exists, the completed
-      share seam activates automatically with no further wiring. Until then the CLI is
-      the functional terminal share surface.
+    - TUI share is now reachable in the shipping binary via =ah session view <ID>
+      [--remote-server <URL>]= (=crates/ah-cli/src/session_cmd.rs=). It resolves a
+      =RestClient= exactly like the other =ah session= verbs, fetches the session's
+      recorded event history (=GET /api/v1/sessions/{id}/events/history=, lowered into
+      the activity timeline through the shared =task_event_to_activity_row= mapping),
+      and launches the agent-activity viewer with the client threaded in as
+      =session_share_api: Some(...)= and =session_id= set — so =Ctrl+Alt+S= drives the
+      completed M12 share seam (=dispatch_share_intent= → =SessionShareApi= → the M6
+      endpoints) live against the server. The deps-construction seam
+      =build_remote_session_view_deps= is unit-tested end-to-end against an in-process
+      REST stub (=session_view_threads_share_client_and_populates_timeline=). The
+      =ah session share= CLI path remains the non-interactive terminal share surface.
+    - **Deferred:** live =--follow= streaming of new events into the viewer's
+      timeline. =ah session view --follow= is accepted but currently a documented
+      no-op (history-only): wiring the existing SSE session-event stream
+      (=RestClient::stream_session_events=) into the loop's =live_activity_rx= is a
+      self-contained follow-up that does not affect Share-popup reachability.
 
 * References
   - [[file:Multi-Participant-Sessions.md][Multi-Participant Sessions]]

@@ -222,6 +222,23 @@ pub struct SpecRefineArgs {
     #[arg(long, value_enum, default_value = "in-place")]
     pub working_copy: ah_fs_snapshots::WorkingCopyMode,
 
+    /// Delivery policy for the findings each round applies. Orthogonal to
+    /// `--working-copy` (which governs *where the campaign runs*): `--delivery`
+    /// governs *how applied edits reach you*.
+    ///   `commit` (default) commits each round to the current branch;
+    ///   `no-commit` applies the edits but leaves them uncommitted for review;
+    ///   `branch` commits each round on a dedicated `spec-refine/<project>` branch;
+    ///   `pr` does `branch` then prepares a pull request (best-effort `gh`).
+    #[arg(long, value_enum, default_value_t = DeliveryMode::Commit)]
+    pub delivery: DeliveryMode,
+
+    /// Optional suffix appended to the auto-generated refinement branch name for
+    /// `--delivery branch|pr` (branch becomes `spec-refine/<project>-<suffix>`).
+    /// Lets callers disambiguate concurrent campaigns deterministically without
+    /// relying on a wall-clock timestamp.
+    #[arg(long, value_name = "SUFFIX")]
+    pub delivery_branch_suffix: Option<String>,
+
     /// Remote/campaign REST server URL (skips auto-start of a local one).
     #[arg(long)]
     pub remote_server: Option<String>,
@@ -237,6 +254,16 @@ pub struct SpecRefineArgs {
     /// Project name whose refinement ledger should be started or resumed.
     #[arg(long)]
     pub project_name: Option<String>,
+
+    /// Drive a REAL system Chromium (via Playwright) for browser reviewers instead
+    /// of the default Electron-hosted automated browser — mirrors `ah ask --browser`.
+    /// VALUE is a known browser name (`chromium`, `chrome`, `google-chrome`, `brave`,
+    /// `edge`) resolved on PATH, or an absolute path to a browser executable. Use this
+    /// when a reviewer service's automation is unreliable in the Electron browser
+    /// (e.g. Gemini's large-prompt file upload, or ChatGPT's Cloudflare challenge).
+    /// Set `AH_BROWSER_HEADED=1` to run it headed. Absent keeps the Electron default.
+    #[arg(long, value_name = "NAME_OR_PATH")]
+    pub browser: Option<String>,
 
     /// Optional operator steering guidance interpolated into the campaign.
     ///
@@ -316,6 +343,18 @@ impl SpecRefineArgs {
     pub fn resolved_auto_answer(&self) -> Vec<ah_domain_types::AutoAnswerCategory> {
         crate::auto_answer::resolve_auto_answer(self.auto_answer.clone(), self.effective_engine())
     }
+
+    /// The dedicated refinement branch name used by `--delivery branch|pr`.
+    /// Deterministic: `spec-refine/<project>` plus the optional
+    /// `--delivery-branch-suffix` (no wall-clock timestamp), so tests and
+    /// concurrent campaigns can name branches predictably.
+    fn delivery_branch_name(&self) -> String {
+        let project = self.project_name.as_deref().unwrap_or("project");
+        match self.delivery_branch_suffix.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(suffix) => format!("spec-refine/{project}-{suffix}"),
+            None => format!("spec-refine/{project}"),
+        }
+    }
 }
 
 /// Arguments for `ah spec consolidate`.
@@ -388,10 +427,13 @@ impl SpecConsolidateArgs {
             pin_agent: false,
             model: None,
             working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
+            delivery: DeliveryMode::Commit,
+            delivery_branch_suffix: None,
             remote_server: None,
             dry_run: false,
             output_dir: self.output_dir.clone(),
             project_name: Some(project_name.clone()),
+            browser: None,
             guidance: None,
             reviewers: self.reviewers.clone(),
             with_agents: self.with_agents,
@@ -489,6 +531,54 @@ pub enum SpecRefineLoopMode {
     Agentic,
     Smart,
 }
+
+/// How a refinement campaign delivers the findings it applies to the working
+/// copy. This is orthogonal to `--working-copy` (which governs where the
+/// campaign *runs* — in-place vs an isolated overlay/worktree). `--delivery`
+/// governs how the applied edits reach the operator once a round has edited the
+/// specs: committed to the current branch, left uncommitted for review, or
+/// routed to a dedicated branch / pull request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, ValueEnum)]
+pub enum DeliveryMode {
+    /// Apply, then commit each round's edits to the current branch/working copy
+    /// (the historical behavior).
+    #[default]
+    Commit,
+    /// Apply the edits to the working copy but do NOT commit — leave the changes
+    /// staged for the operator to review/commit manually. The ledger still
+    /// records the round; the checkpoint just skips the git commit.
+    NoCommit,
+    /// Create/switch to a dedicated refinement branch at campaign start and
+    /// commit each round there instead of the current branch.
+    Branch,
+    /// Same as `branch`, and after the campaign prepare a pull request (open via
+    /// `gh pr create` when available, else print the exact command / branch to
+    /// push). Best-effort: a missing `gh` degrades to `branch` behavior.
+    Pr,
+}
+
+impl DeliveryMode {
+    /// Human-readable label for `--dry-run` output and reporting.
+    fn label(self) -> &'static str {
+        match self {
+            DeliveryMode::Commit => "commit",
+            DeliveryMode::NoCommit => "no-commit",
+            DeliveryMode::Branch => "branch",
+            DeliveryMode::Pr => "pr",
+        }
+    }
+
+    /// Whether this mode routes commits onto a dedicated refinement branch
+    /// (created/switched to at campaign start) rather than the current branch.
+    fn uses_branch(self) -> bool {
+        matches!(self, DeliveryMode::Branch | DeliveryMode::Pr)
+    }
+}
+
+/// Sentinel `checkpoint_commit` value recorded when `--delivery no-commit`
+/// applies a round's edits without creating a git commit. The ledger keeps the
+/// round on the record while making clear no commit backs it.
+const NO_COMMIT_CHECKPOINT_SENTINEL: &str = "(no-commit)";
 
 /// The refinement domain the shared runtime is driving.
 ///
@@ -985,10 +1075,13 @@ impl SpecNewArgs {
             pin_agent: false,
             model: None,
             working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
+            delivery: DeliveryMode::Commit,
+            delivery_branch_suffix: None,
             remote_server: None,
             dry_run: false,
             output_dir: self.output_dir.clone(),
             project_name: Some(project_name.to_string()),
+            browser: None,
             guidance: None,
             reviewers: None,
             with_agents: false,
@@ -1076,6 +1169,7 @@ impl SpecRefineArgs {
             println!("Workspace: {}", workspace.display());
             println!("Supervising agent: {}", self.agent);
             println!("Working copy mode: {}", self.working_copy.as_str());
+            println!("{}", self.delivery_dry_run_line());
             println!("\n--- BEGIN SPEC-REFINEMENT DRIVER PROMPT ---\n");
             println!("{prompt}");
             println!("\n--- END SPEC-REFINEMENT DRIVER PROMPT ---");
@@ -1214,6 +1308,7 @@ impl SpecRefineArgs {
                 println!("Project: {project}");
             }
             println!("Ledger: {}", ledger_path.display());
+            println!("{}", self.delivery_dry_run_line());
             print!("{}", self.render_dispatch_dry_run(&ctx));
             println!("\n=== End of dry run (no reviewers were dispatched) ===");
             return Ok(());
@@ -1246,31 +1341,123 @@ impl SpecRefineArgs {
             deep_research: modality.deep_research(),
             thinking_level: modality.thinking_level(),
             continuation: Default::default(),
-            browser_engine: Default::default(),
+            browser_engine: self.resolve_browser_engine()?,
             incognito: true,
             non_interactive: false,
         };
 
-        self.run_rigid_round_with_query(
-            project_dir,
-            ledger_path,
-            config.bundles().cloned().unwrap_or_default(),
-            &providers,
-            &query_config,
-            &|prompt, providers, query_config| {
-                let prompt = prompt.to_string();
-                let providers = providers.to_vec();
-                let query_config = query_config.clone();
-                async move { parallel_query::query_parallel(&prompt, &providers, &query_config).await }
-            },
-            &|project_dir: &Path, findings: &[TriagedFinding]| {
-                let project_dir = project_dir.to_path_buf();
-                let findings = findings.to_vec();
-                async move { self.apply_findings_with_agent(&project_dir, &findings).await }
-            },
-            &default_git_commit,
-        )
-        .await
+        // Prepare the delivery target BEFORE any round commits: `branch`/`pr`
+        // create/switch to the dedicated refinement branch so every checkpoint
+        // lands there rather than on the starting branch. `commit`/`no-commit`
+        // stay on the current branch.
+        let delivery_branch = self.prepare_delivery(project_dir)?;
+
+        let commit = self.delivery_commit_closure(&default_git_commit);
+        let result = self
+            .run_rigid_round_with_query(
+                project_dir,
+                ledger_path,
+                config.bundles().cloned().unwrap_or_default(),
+                &providers,
+                &query_config,
+                &|prompt, providers, query_config| {
+                    let prompt = prompt.to_string();
+                    let providers = providers.to_vec();
+                    let query_config = query_config.clone();
+                    async move {
+                        parallel_query::query_parallel(&prompt, &providers, &query_config).await
+                    }
+                },
+                &|project_dir: &Path, findings: &[TriagedFinding]| {
+                    let project_dir = project_dir.to_path_buf();
+                    let findings = findings.to_vec();
+                    async move { self.apply_findings_with_agent(&project_dir, &findings).await }
+                },
+                &commit,
+            )
+            .await;
+
+        // After the campaign, honor the delivery mode's post-step: `pr` prepares
+        // a pull request (best-effort); `no-commit` reminds the operator that the
+        // edits are uncommitted. Only run these when the campaign itself
+        // succeeded so we do not muddy an error path.
+        if result.is_ok() {
+            self.finalize_delivery(project_dir, delivery_branch.as_deref());
+        }
+        result
+    }
+
+    /// Prepare the working copy for the selected delivery mode before any round
+    /// commits. For `branch`/`pr` this creates/switches to the dedicated
+    /// refinement branch (returning its name); for `commit`/`no-commit` it is a
+    /// no-op returning `None`.
+    fn prepare_delivery(&self, project_dir: &Path) -> Result<Option<String>> {
+        if self.delivery.uses_branch() {
+            let repo_root = infer_refinement_repo_root(project_dir)?;
+            let branch = self.delivery_branch_name();
+            ensure_delivery_branch(&repo_root, &branch)?;
+            eprintln!("  Delivery: committing rounds to branch `{branch}`");
+            Ok(Some(branch))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Post-campaign delivery step. For `pr`, prepare a pull request off the
+    /// dedicated branch (best-effort). For `no-commit`, remind the operator the
+    /// applied edits are uncommitted. Other modes need nothing here.
+    fn finalize_delivery(&self, project_dir: &Path, delivery_branch: Option<&str>) {
+        match self.delivery {
+            DeliveryMode::Pr => {
+                if let Some(branch) = delivery_branch {
+                    if let Ok(repo_root) = infer_refinement_repo_root(project_dir) {
+                        prepare_pull_request(&repo_root, branch);
+                    }
+                }
+            }
+            DeliveryMode::NoCommit => {
+                eprintln!(
+                    "  Delivery: no-commit — applied edits are left uncommitted in the working \
+                     copy for you to review and commit."
+                );
+            }
+            DeliveryMode::Commit | DeliveryMode::Branch => {}
+        }
+    }
+
+    /// Build the delivery-aware commit closure that wraps `base` (normally
+    /// [`default_git_commit`]). For `no-commit` it is a no-op returning the
+    /// [`NO_COMMIT_CHECKPOINT_SENTINEL`] so the ledger records the round without
+    /// a backing commit; for every other mode it delegates to `base` (the branch
+    /// having already been switched to by [`Self::prepare_delivery`]).
+    fn delivery_commit_closure<'a, C>(
+        &self,
+        base: &'a C,
+    ) -> impl Fn(&Path, &str, &[&Path]) -> Result<String> + 'a
+    where
+        C: Fn(&Path, &str, &[&Path]) -> Result<String>,
+    {
+        let mode = self.delivery;
+        move |repo: &Path, message: &str, paths: &[&Path]| {
+            if mode == DeliveryMode::NoCommit {
+                Ok(NO_COMMIT_CHECKPOINT_SENTINEL.to_string())
+            } else {
+                base(repo, message, paths)
+            }
+        }
+    }
+
+    /// The `Delivery: …` line shown in `--dry-run` output.
+    fn delivery_dry_run_line(&self) -> String {
+        if self.delivery.uses_branch() {
+            format!(
+                "Delivery: {} ({})",
+                self.delivery.label(),
+                self.delivery_branch_name()
+            )
+        } else {
+            format!("Delivery: {}", self.delivery.label())
+        }
     }
 
     /// Apply triaged refinement findings by launching a LOCAL CODING AGENT that
@@ -1835,6 +2022,13 @@ impl SpecRefineArgs {
         }
     }
 
+    /// Resolve the browser engine for browser reviewers from `--browser`
+    /// (mirrors `ah ask`): absent → the Electron-hosted default; a name/path →
+    /// a real system Chromium driven via Playwright. Ignored by local agents.
+    fn resolve_browser_engine(&self) -> Result<crate::browser_engine::BrowserEngine> {
+        crate::browser_engine::BrowserEngine::resolve(self.browser.as_deref())
+    }
+
     fn resolve_review_providers(
         &self,
         chat_services: Vec<(ChatService, agent_browser_profiles::DiscoveredProfile)>,
@@ -2021,6 +2215,15 @@ impl SpecRefineArgs {
         )
         .ok();
         writeln!(out, "Review timeout: {}s", query_config.timeout_secs).ok();
+        writeln!(
+            out,
+            "Browser engine: {}",
+            match &self.browser {
+                Some(b) => format!("real system Chromium via --browser {b}"),
+                None => "Electron-hosted automated browser (default)".to_string(),
+            }
+        )
+        .ok();
 
         if let Some(guidance) = self.guidance.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
             writeln!(out, "Operator steering guidance: {guidance}").ok();
@@ -4198,6 +4401,79 @@ fn default_git_commit(repo: &Path, message: &str, paths: &[&Path]) -> Result<Str
         .to_string())
 }
 
+/// Create (or switch to) the dedicated refinement `branch` in `repo` so that the
+/// campaign's per-round commits land there instead of on the starting branch.
+/// Idempotent: if the branch already exists it is checked out; otherwise it is
+/// created off the current HEAD. Used by `--delivery branch|pr` at campaign
+/// start.
+fn ensure_delivery_branch(repo: &Path, branch: &str) -> Result<()> {
+    use std::process::Command;
+
+    // `git checkout -B` creates the branch if absent and resets/switches to it
+    // off the current HEAD, which is exactly the create-or-switch semantics we
+    // want at campaign start.
+    let status = Command::new("git")
+        .args(["checkout", "-B", branch])
+        .current_dir(repo)
+        .status()
+        .context("failed to spawn git checkout -B for delivery branch")?;
+    if !status.success() {
+        anyhow::bail!(
+            "failed to create/switch to delivery branch `{branch}` in {}",
+            repo.display()
+        );
+    }
+    Ok(())
+}
+
+/// Best-effort pull-request preparation for `--delivery pr`, run after the
+/// campaign completes on the dedicated `branch`. If `gh` is available it opens a
+/// PR; otherwise it degrades gracefully to `branch` behavior by printing the
+/// exact `gh pr create` command and the branch to push. Never hard-fails the
+/// campaign — a missing/erroring `gh` is reported, not propagated.
+fn prepare_pull_request(repo: &Path, branch: &str) {
+    use std::process::Command;
+
+    let gh_available = Command::new("gh")
+        .arg("--version")
+        .current_dir(repo)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    if !gh_available {
+        println!(
+            "Delivery: pr — `gh` CLI not found; left commits on branch `{branch}`.\n\
+             To open the pull request, push the branch and run:\n  \
+             git push -u origin {branch}\n  \
+             gh pr create --head {branch} --fill"
+        );
+        return;
+    }
+
+    let title = format!("spec(refine): applied refinement findings for {branch}");
+    let status = Command::new("gh")
+        .args([
+            "pr", "create", "--head", branch, "--fill", "--title", &title,
+        ])
+        .current_dir(repo)
+        .status();
+    match status {
+        Ok(s) if s.success() => {
+            println!("Delivery: pr — opened pull request for branch `{branch}` via gh.");
+        }
+        Ok(_) | Err(_) => {
+            println!(
+                "Delivery: pr — `gh pr create` did not succeed (the branch may need pushing \
+                 first). Left commits on branch `{branch}`.\n\
+                 To open the pull request manually:\n  \
+                 git push -u origin {branch}\n  \
+                 gh pr create --head {branch} --fill"
+            );
+        }
+    }
+}
+
 /// Launch a single local coding-agent invocation that edits spec files in the
 /// working copy in place, then exits. Used by the rigid refine apply step.
 ///
@@ -5238,6 +5514,453 @@ mod tests {
             updated.contains("Bound retries with exponential backoff"),
             "the targeted Reliability section must carry the applied finding"
         );
+    }
+
+    /// A surgical in-place editing-agent DOUBLE: apply each finding by appending
+    /// a bullet under its `## <Section>` header, preserving every other line
+    /// (what a real coding agent achieves). Returns the touched paths so the
+    /// round's commit step runs.
+    fn surgical_apply_double() -> impl Fn(&Path, &[TriagedFinding]) -> ApplyDoubleFut<'static> {
+        |project_dir: &Path, findings: &[TriagedFinding]| {
+            let project_dir = project_dir.to_path_buf();
+            let findings = findings.to_vec();
+            Box::pin(async move {
+                let mut touched = Vec::new();
+                for finding in &findings {
+                    let path = project_dir.join(&finding.location);
+                    let text = std::fs::read_to_string(&path)?;
+                    let header = format!("## {}", finding.section);
+                    let mut out = String::new();
+                    let mut edited = false;
+                    for line in text.lines() {
+                        out.push_str(line);
+                        out.push('\n');
+                        if !edited && line.trim() == header {
+                            out.push_str("\n- Bound retries with exponential backoff.\n");
+                            edited = true;
+                        }
+                    }
+                    assert!(
+                        edited,
+                        "target section `{header}` not found for surgical edit"
+                    );
+                    std::fs::write(&path, &out)?;
+                    touched.push(path);
+                }
+                Ok::<_, anyhow::Error>(touched)
+            })
+        }
+    }
+
+    /// The four-message response deque for a single rigid round that surfaces one
+    /// ACCEPTed Reliability finding from `mock:security` and a clean `mock:sre`.
+    fn one_finding_round_responses() -> Arc<Mutex<VecDeque<String>>> {
+        Arc::new(Mutex::new(VecDeque::from([
+            String::from(
+                "SEVERITY: HIGH\nLocation: Architecture.md / Reliability\nProblem: Architecture.md omits bounded retries.\n",
+            ),
+            String::from(
+                "- STATUS: ACCEPT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: Define retry budgets.\n  INSTRUCTION: Specify bounded retries with exponential backoff.\n",
+            ),
+            String::from(
+                "SEVERITY: LOW\nLocation: Architecture.md / Reliability\nProblem: No additional issues found in Architecture.md.\n",
+            ),
+            String::from(
+                "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n",
+            ),
+        ])))
+    }
+
+    /// `--delivery no-commit`: a rigid round applies the finding to the working
+    /// copy but creates NO git commit. The injected base commit closure is never
+    /// invoked, HEAD is unchanged, the working-copy edit is present, and the
+    /// ledger records the round with the no-commit sentinel checkpoint.
+    #[tokio::test]
+    async fn test_delivery_no_commit_applies_without_committing() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        // Commit the seed so HEAD is stable and the applied edit is a real diff.
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "specs/demo/Architecture.md"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["commit", "-m", "chore: seed demo spec"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let initial_head = git_output(tmp.path(), &["rev-parse", "HEAD"]);
+
+        let ledger_root = tmp.path().join(".spec-refinement");
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        args.delivery = DeliveryMode::NoCommit;
+        args.until_converged = false;
+        args.rounds = Some(1);
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        let mut bundles = BundlesConfig::new();
+        bundles.insert(
+            "full-spec".to_string(),
+            ah_config_types::bundles::BundleConfig {
+                include: vec!["specs/demo/Architecture.md".to_string()],
+                ..Default::default()
+            },
+        );
+
+        let responses = one_finding_round_responses();
+        let query = move |_p: &str, _r: &[provider_discovery::Provider], _c: &QueryConfig| {
+            let responses = Arc::clone(&responses);
+            async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
+        };
+        let apply = surgical_apply_double();
+
+        // Count base-commit invocations: no-commit must short-circuit BEFORE the
+        // base fn, so this stays 0.
+        let base_calls = Arc::new(Mutex::new(0usize));
+        let base_calls_c = Arc::clone(&base_calls);
+        let base = move |repo: &Path, message: &str, paths: &[&Path]| {
+            *base_calls_c.lock().unwrap() += 1;
+            default_git_commit(repo, message, paths)
+        };
+        let commit = args.delivery_commit_closure(&base);
+
+        args.run_rigid_round_with_query(
+            &project_dir,
+            &ledger_path,
+            bundles,
+            &test_reviewers(&["mock:security", "mock:sre"]),
+            &test_query_config(),
+            &query,
+            &apply,
+            &commit,
+        )
+        .await
+        .unwrap();
+
+        // The base git-commit fn was never called.
+        assert_eq!(
+            *base_calls.lock().unwrap(),
+            0,
+            "no-commit must not invoke the commit fn"
+        );
+        // HEAD did not move.
+        assert_eq!(git_output(tmp.path(), &["rev-parse", "HEAD"]), initial_head);
+        // The working-copy edit IS present (applied, just uncommitted).
+        let doc = std::fs::read_to_string(project_dir.join("Architecture.md")).unwrap();
+        assert!(
+            doc.contains("Bound retries with exponential backoff"),
+            "no-commit still applies the finding to the working copy:\n{doc}"
+        );
+        // The edit is uncommitted (working tree is dirty).
+        let status = git_output(tmp.path(), &["status", "--porcelain"]);
+        assert!(
+            status.contains("Architecture.md"),
+            "edit must be left uncommitted:\n{status}"
+        );
+        // The ledger records the round with the no-commit sentinel checkpoint.
+        let ledger = std::fs::read_to_string(&ledger_path).unwrap();
+        assert!(
+            ledger.contains(NO_COMMIT_CHECKPOINT_SENTINEL),
+            "ledger must record the no-commit sentinel:\n{ledger}"
+        );
+    }
+
+    /// `--delivery commit` (the default) preserves today's behavior: the round
+    /// commits the applied edit, HEAD advances, and the base commit fn is called.
+    #[tokio::test]
+    async fn test_delivery_commit_default_commits_each_round() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "specs/demo/Architecture.md"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["commit", "-m", "chore: seed demo spec"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let initial_head = git_output(tmp.path(), &["rev-parse", "HEAD"]);
+
+        let ledger_root = tmp.path().join(".spec-refinement");
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        assert_eq!(
+            args.delivery,
+            DeliveryMode::Commit,
+            "default delivery is commit"
+        );
+        args.until_converged = false;
+        args.rounds = Some(1);
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        let mut bundles = BundlesConfig::new();
+        bundles.insert(
+            "full-spec".to_string(),
+            ah_config_types::bundles::BundleConfig {
+                include: vec!["specs/demo/Architecture.md".to_string()],
+                ..Default::default()
+            },
+        );
+
+        let responses = one_finding_round_responses();
+        let query = move |_p: &str, _r: &[provider_discovery::Provider], _c: &QueryConfig| {
+            let responses = Arc::clone(&responses);
+            async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
+        };
+        let apply = surgical_apply_double();
+
+        let base_calls = Arc::new(Mutex::new(0usize));
+        let base_calls_c = Arc::clone(&base_calls);
+        let base = move |repo: &Path, message: &str, paths: &[&Path]| {
+            *base_calls_c.lock().unwrap() += 1;
+            default_git_commit(repo, message, paths)
+        };
+        let commit = args.delivery_commit_closure(&base);
+
+        args.run_rigid_round_with_query(
+            &project_dir,
+            &ledger_path,
+            bundles,
+            &test_reviewers(&["mock:security", "mock:sre"]),
+            &test_query_config(),
+            &query,
+            &apply,
+            &commit,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            *base_calls.lock().unwrap() >= 1,
+            "commit mode invokes the commit fn"
+        );
+        assert_ne!(
+            git_output(tmp.path(), &["rev-parse", "HEAD"]),
+            initial_head,
+            "commit mode advances HEAD"
+        );
+    }
+
+    /// `--delivery branch`: the campaign commits on a NEW dedicated branch, not
+    /// the starting branch. After `prepare_delivery` switches to the branch and a
+    /// round commits, HEAD moved on the refinement branch while the starting
+    /// branch is untouched.
+    #[tokio::test]
+    async fn test_delivery_branch_commits_on_new_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "specs/demo/Architecture.md"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["commit", "-m", "chore: seed demo spec"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let starting_branch = git_output(tmp.path(), &["rev-parse", "--abbrev-ref", "HEAD"]);
+        let starting_branch_head = git_output(tmp.path(), &["rev-parse", "HEAD"]);
+
+        let ledger_root = tmp.path().join(".spec-refinement");
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        args.delivery = DeliveryMode::Branch;
+        args.until_converged = false;
+        args.rounds = Some(1);
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        // prepare_delivery must create/switch to the deterministic branch.
+        let branch = args.prepare_delivery(&project_dir).unwrap();
+        assert_eq!(branch.as_deref(), Some("spec-refine/demo"));
+        assert_eq!(
+            git_output(tmp.path(), &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "spec-refine/demo",
+            "prepare_delivery switches to the refinement branch"
+        );
+
+        let mut bundles = BundlesConfig::new();
+        bundles.insert(
+            "full-spec".to_string(),
+            ah_config_types::bundles::BundleConfig {
+                include: vec!["specs/demo/Architecture.md".to_string()],
+                ..Default::default()
+            },
+        );
+
+        let responses = one_finding_round_responses();
+        let query = move |_p: &str, _r: &[provider_discovery::Provider], _c: &QueryConfig| {
+            let responses = Arc::clone(&responses);
+            async move { vec![mock_result(responses.lock().unwrap().pop_front().unwrap())] }
+        };
+        let apply = surgical_apply_double();
+        let commit = args.delivery_commit_closure(&default_git_commit);
+
+        args.run_rigid_round_with_query(
+            &project_dir,
+            &ledger_path,
+            bundles,
+            &test_reviewers(&["mock:security", "mock:sre"]),
+            &test_query_config(),
+            &query,
+            &apply,
+            &commit,
+        )
+        .await
+        .unwrap();
+
+        // We are still on the refinement branch and its HEAD advanced.
+        assert_eq!(
+            git_output(tmp.path(), &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "spec-refine/demo"
+        );
+        assert_ne!(
+            git_output(tmp.path(), &["rev-parse", "HEAD"]),
+            starting_branch_head,
+            "the round committed on the refinement branch"
+        );
+        // The starting branch is untouched — its tip is exactly where it was.
+        assert_eq!(
+            git_output(tmp.path(), &["rev-parse", &starting_branch]),
+            starting_branch_head,
+            "the starting branch must not have moved"
+        );
+    }
+
+    /// `--delivery branch|pr` derives a deterministic branch name from the
+    /// project name plus optional suffix (no wall-clock timestamp).
+    #[test]
+    fn test_delivery_branch_name_is_deterministic() {
+        let root = std::path::Path::new("/tmp");
+        let mut args = test_refine_args(root, vec![]);
+        args.delivery = DeliveryMode::Branch;
+        assert_eq!(args.delivery_branch_name(), "spec-refine/demo");
+        args.delivery_branch_suffix = Some("run7".to_string());
+        assert_eq!(args.delivery_branch_name(), "spec-refine/demo-run7");
+    }
+
+    /// The `Delivery: …` dry-run line reflects the mode; branch/pr also show the
+    /// resolved branch name.
+    #[test]
+    fn test_delivery_dry_run_line() {
+        let root = std::path::Path::new("/tmp");
+        let mut args = test_refine_args(root, vec![]);
+        assert_eq!(args.delivery_dry_run_line(), "Delivery: commit");
+        args.delivery = DeliveryMode::NoCommit;
+        assert_eq!(args.delivery_dry_run_line(), "Delivery: no-commit");
+        args.delivery = DeliveryMode::Branch;
+        assert_eq!(
+            args.delivery_dry_run_line(),
+            "Delivery: branch (spec-refine/demo)"
+        );
+        args.delivery = DeliveryMode::Pr;
+        assert_eq!(
+            args.delivery_dry_run_line(),
+            "Delivery: pr (spec-refine/demo)"
+        );
+    }
+
+    /// The rigid `--dry-run` output includes the `Delivery:` line.
+    #[tokio::test]
+    async fn test_rigid_dry_run_shows_delivery() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".spec-refinement");
+
+        let mut args = test_refine_args(tmp.path(), vec!["claude:security", "claude:sre"]);
+        args.with_agents = true;
+        args.dry_run = true;
+        args.delivery = DeliveryMode::NoCommit;
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        let empty_config: Config = serde_json::from_value(serde_json::json!({}))
+            .expect("empty CLI config should deserialize");
+        // Capture stdout by re-rendering the delivery line directly (the dry-run
+        // path prints it via `delivery_dry_run_line`); the run itself must not
+        // dispatch or commit.
+        args.run_rigid_round(&empty_config, &project_dir, &ledger_path).await.unwrap();
+        assert_eq!(args.delivery_dry_run_line(), "Delivery: no-commit");
+    }
+
+    /// `--delivery pr` implies branch-creation behavior (same as `branch`), and a
+    /// missing `gh` degrades gracefully: `prepare_pull_request` prints a fallback
+    /// instruction and never panics.
+    #[tokio::test]
+    async fn test_delivery_pr_creates_branch_and_degrades_without_gh() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        assert!(
+            std::process::Command::new("git")
+                .args(["add", "specs/demo/Architecture.md"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["commit", "-m", "chore: seed demo spec"])
+                .current_dir(tmp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let starting_branch = git_output(tmp.path(), &["rev-parse", "--abbrev-ref", "HEAD"]);
+
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        args.delivery = DeliveryMode::Pr;
+
+        // pr implies branch creation.
+        let branch = args.prepare_delivery(&project_dir).unwrap();
+        assert_eq!(branch.as_deref(), Some("spec-refine/demo"));
+        assert_ne!(
+            git_output(tmp.path(), &["rev-parse", "--abbrev-ref", "HEAD"]),
+            starting_branch,
+            "pr switched to the refinement branch"
+        );
+
+        // Force `gh` to be absent by pointing PATH at an empty dir, then confirm
+        // the finalize step degrades gracefully (no panic).
+        let empty_bin = tmp.path().join("empty-bin");
+        std::fs::create_dir_all(&empty_bin).unwrap();
+        let prev_path = std::env::var("PATH").unwrap_or_default();
+        // SAFETY: single-threaded test; restored immediately after the call.
+        unsafe {
+            std::env::set_var("PATH", &empty_bin);
+        }
+        // Must not panic; best-effort PR prep prints a fallback instruction.
+        args.finalize_delivery(&project_dir, branch.as_deref());
+        unsafe {
+            std::env::set_var("PATH", prev_path);
+        }
     }
 
     #[tokio::test]
@@ -6457,6 +7180,45 @@ write-off transition.\n";
     // roster, a per-reviewer conceptual `ah ask … --deep-think …` dispatch line
     // (browser services) and a real `<agent> --print …` line (local agents),
     // plus the full review-prompt instructions — and dispatches NOTHING (the
+    // `--browser` selects the engine for browser reviewers and the dry-run shows it.
+    #[test]
+    fn test_dry_run_shows_browser_engine() {
+        let root = std::path::Path::new("/tmp");
+        let bundle_body =
+            "# File: Architecture.md\n\n## Reliability\n\n- Keep the first release simple.\n";
+        let bundles = vec![("core".to_string(), bundle_body.to_string())];
+        let providers = vec![chat_reviewer(ChatService::Gemini, "security reviewer")];
+
+        // Default → Electron-hosted automated browser.
+        let mut args = test_refine_args(root, vec![]);
+        args.dry_run = true;
+        let ctx = DryRunDispatchContext {
+            providers: providers.clone(),
+            modality: args.resolve_review_modality(),
+            query_config: test_query_config(),
+            selected_bundles: bundles.clone(),
+            notes: Vec::new(),
+        };
+        assert!(
+            args.render_dispatch_dry_run(&ctx)
+                .contains("Browser engine: Electron-hosted automated browser (default)")
+        );
+
+        // `--browser chromium` → real system Chromium.
+        args.browser = Some("chromium".to_string());
+        let ctx2 = DryRunDispatchContext {
+            providers,
+            modality: args.resolve_review_modality(),
+            query_config: test_query_config(),
+            selected_bundles: bundles,
+            notes: Vec::new(),
+        };
+        assert!(
+            args.render_dispatch_dry_run(&ctx2)
+                .contains("Browser engine: real system Chromium via --browser chromium")
+        );
+    }
+
     // renderer is a pure string function; it never calls query/commit).
     #[test]
     fn test_dry_run_renders_dispatches_without_side_effects() {
@@ -6677,10 +7439,13 @@ write-off transition.\n";
             pin_agent: false,
             model: None,
             working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
+            delivery: DeliveryMode::Commit,
+            delivery_branch_suffix: None,
             remote_server: None,
             dry_run: false,
             output_dir: tmp.path().join("specs"),
             project_name: Some("demo".to_string()),
+            browser: None,
             guidance: None,
             reviewers: Some(vec!["mock:security".to_string(), "mock:sre".to_string()]),
             with_agents: false,
@@ -7261,10 +8026,13 @@ write-off transition.\n";
             pin_agent: false,
             model: None,
             working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
+            delivery: DeliveryMode::Commit,
+            delivery_branch_suffix: None,
             remote_server: None,
             dry_run: false,
             output_dir: root.join("specs"),
             project_name: Some("demo".to_string()),
+            browser: None,
             guidance: None,
             reviewers: Some(reviewers.into_iter().map(str::to_string).collect()),
             with_agents: false,

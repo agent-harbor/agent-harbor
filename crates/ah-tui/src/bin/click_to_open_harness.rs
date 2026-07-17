@@ -118,6 +118,7 @@ async fn main() -> anyhow::Result<()> {
         terminal_link_spans,
         workspace_root: Some(args.workspace),
         session_share_api: None,
+        session_id: None,
         agent_display_name: None,
     };
 
