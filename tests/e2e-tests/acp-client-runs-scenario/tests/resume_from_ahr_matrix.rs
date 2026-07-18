@@ -2761,6 +2761,106 @@ mod resume_from_ahr_codex {
 }
 
 // ---------------------------------------------------------------------------
+// Agent-Test-Matrix-Completion M8 — resume-arm gaps (EXPLICIT, never silent)
+// ---------------------------------------------------------------------------
+//
+// The resume arm resumes an agent from a NATIVE session file synthesized from an
+// AHR recording (see the file header). It therefore covers only agents whose
+// native session format the resume arm can WRITE:
+//
+//   * claude-code — JSONL   (per-version matrix `resume_from_ahr_claude_code`)
+//   * codex       — rollout JSONL (per-version matrix `resume_from_ahr_codex`)
+//   * grok        — chat_history.jsonl (`e2e_grok_resume_from_checkpoint`)
+//
+// Those three cover the LATEST installed version already (the claude/codex
+// per-version matrices generate a sub-test for every install incl. the newest;
+// pinning a single latest install yields exactly the `v<latest>` sub-test).
+//
+// The five M8 "other-matrix" agents have NO resume-capable native session writer:
+//
+//   * goose, opencode  — sessions live in a SQLite database the resume arm cannot
+//                        synthesize from AHR (see the file header's "Skip
+//                        Conditions"); a SQLite/native session migration is a
+//                        separate story.
+//   * gemini, qwen, copilot — persist no recoverable native session-event file at
+//                        all (they only tar their whole state dir).
+//
+// Building such writers is an explicit M8 NON-GOAL. Rather than silently drop
+// these agents, each records an EXPLICIT `ci_skip_tracker` gap below so the
+// coverage state is reviewable. If a native session-format writer later lands for
+// one of these agents, replace its gap test with a per-version resume matrix
+// (mirroring the claude/codex arms in `build.rs`).
+
+/// Record an explicit resume-arm coverage gap for `agent` with `reason`. Returns
+/// `Ok(())` so the sub-test passes as an acknowledged, tracked gap (never a
+/// silent skip, never a faked resume).
+fn record_resume_arm_gap(agent: &str, reason: &str) -> Result<()> {
+    let test_name = ci_skip_tracker::current_test_name();
+    let full = format!(
+        "resume_from_ahr {agent}: {reason} Building a native session-format writer for the \
+         resume arm is an explicit Agent-Test-Matrix-Completion M8 non-goal; logged as an \
+         EXPLICIT gap (never a silent skip)."
+    );
+    tracing::warn!(test = %test_name, reason = %full, "M8 resume-arm gap");
+    ci_skip_tracker::record_skipped_test(&test_name, &full);
+    Ok(())
+}
+
+/// M8 resume-arm GAP: goose stores sessions in a SQLite database the resume arm
+/// cannot synthesize from AHR.
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_from_ahr_goose_gap() -> Result<()> {
+    init();
+    record_resume_arm_gap(
+        "goose",
+        "resume arm needs a synthesizable native session file; goose stores sessions in a \
+         SQLite database the resume arm cannot synthesize from AHR — see M8 non-goals.",
+    )
+}
+
+/// M8 resume-arm GAP: opencode stores sessions in a SQLite database the resume
+/// arm cannot synthesize from AHR.
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_from_ahr_opencode_gap() -> Result<()> {
+    init();
+    record_resume_arm_gap(
+        "opencode",
+        "resume arm needs a synthesizable native session file; opencode stores sessions in a \
+         SQLite database the resume arm cannot synthesize from AHR — see M8 non-goals.",
+    )
+}
+
+/// M8 resume-arm GAP: gemini persists no recoverable native session-event file.
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_from_ahr_gemini_gap() -> Result<()> {
+    init();
+    record_resume_arm_gap(
+        "gemini",
+        "resume arm needs a native session file; gemini has none — see M8 non-goals.",
+    )
+}
+
+/// M8 resume-arm GAP: qwen persists no recoverable native session-event file.
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_from_ahr_qwen_gap() -> Result<()> {
+    init();
+    record_resume_arm_gap(
+        "qwen",
+        "resume arm needs a native session file; qwen has none — see M8 non-goals.",
+    )
+}
+
+/// M8 resume-arm GAP: copilot persists no recoverable native session-event file.
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_from_ahr_copilot_gap() -> Result<()> {
+    init();
+    record_resume_arm_gap(
+        "copilot",
+        "resume arm needs a native session file; copilot has none — see M8 non-goals.",
+    )
+}
+
+// ---------------------------------------------------------------------------
 // Test: Resume Grok from AHR
 // ---------------------------------------------------------------------------
 

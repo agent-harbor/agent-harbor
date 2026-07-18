@@ -1061,6 +1061,26 @@ impl portable_pty::ChildKiller for NoopChildKiller {
     }
 }
 
+/// Session-Sharing M16: a terminal snapshot-moment injected into the recorder
+/// from outside the PTY event loop (the in-VM `AgentFsSnapshotTrigger`).
+///
+/// When an AgentFS filesystem snapshot is captured, the trigger sends one of
+/// these so the recorder writes a correlated terminal `RecSnapshot` into the
+/// MAIN recording (`events.ahr`) at the current PTY byte anchor. The `label`
+/// carries the AgentFS snapshot id encoded via
+/// `ah_rest_api_contract::encode_fs_snapshot_moment_label`, so the M13
+/// moment-index renderer can decode the correlation back out. Keeping this type
+/// contract-agnostic (a plain label string) avoids a dependency edge from the
+/// recorder onto the label convention.
+#[derive(Debug, Clone)]
+pub struct RecorderSnapshotMoment {
+    /// The terminal moment label (carries the encoded AgentFS snapshot id).
+    pub label: String,
+    /// Snapshot timestamp in nanoseconds since the UNIX epoch. `None` lets the
+    /// recorder stamp it at write time.
+    pub ts_ns: Option<u64>,
+}
+
 /// Passthrough recorder for PTY command execution with session socket support
 pub struct PassthroughRecorder {
     #[allow(dead_code)]
@@ -1069,6 +1089,12 @@ pub struct PassthroughRecorder {
     pty_source: Option<PtySource>,
     inject_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     resize_rx: mpsc::UnboundedReceiver<(u16, u16)>,
+    /// Session-Sharing M16: externally-injected terminal snapshot-moments
+    /// (in-VM AgentFS-snapshot correlation). `None` until a caller installs a
+    /// receiver via [`PassthroughRecorder::set_snapshot_receiver`] before
+    /// [`PassthroughRecorder::run`]; the host/leader recorder leaves it unset so
+    /// its existing snapshot behavior is unchanged.
+    snapshot_rx: Option<mpsc::UnboundedReceiver<RecorderSnapshotMoment>>,
     running: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
 }
@@ -1193,9 +1219,21 @@ impl PassthroughRecorder {
             pty_source: Some(PtySource::Spawned(recording_session)),
             inject_rx,
             resize_rx,
+            snapshot_rx: None,
             running,
             shutdown_notify,
         })
+    }
+
+    /// Session-Sharing M16: install a receiver of externally-injected terminal
+    /// snapshot-moments (in-VM AgentFS-snapshot correlation). Call this after
+    /// [`PassthroughRecorder::start`] and before [`PassthroughRecorder::run`].
+    /// Each received [`RecorderSnapshotMoment`] causes the recorder to write a
+    /// correlated `RecSnapshot` into the main recording at the current PTY byte
+    /// anchor. Only the spawned-command event loop (`run_spawned`, the in-VM
+    /// path) consumes it.
+    pub fn set_snapshot_receiver(&mut self, rx: mpsc::UnboundedReceiver<RecorderSnapshotMoment>) {
+        self.snapshot_rx = Some(rx);
     }
 
     /// Return a sendable handle that can stop this recorder from another task
@@ -1434,6 +1472,7 @@ impl PassthroughRecorder {
             pty_source: Some(PtySource::External { reader, writer }),
             inject_rx,
             resize_rx,
+            snapshot_rx: None,
             running,
             shutdown_notify,
         })
@@ -1609,6 +1648,7 @@ impl PassthroughRecorder {
             }),
             inject_rx,
             resize_rx,
+            snapshot_rx: None,
             running,
             shutdown_notify,
         })
@@ -1668,6 +1708,13 @@ impl PassthroughRecorder {
         let mut stats = RecordingStats::new();
         let mut inject_rx_open = true;
         let mut resize_rx_open = true;
+        // Session-Sharing M16: externally-injected terminal snapshot-moments
+        // (in-VM AgentFS-snapshot correlation). Taken out of `self` so the
+        // select loop can borrow it mutably; `None` for the host/leader path.
+        let mut snapshot_rx = self.snapshot_rx.take();
+        // AHR-local monotonic snapshot id for the RecSnapshot records this loop
+        // writes; the AgentFS snapshot id it correlates with rides on the label.
+        let mut next_correlated_snapshot_id: u64 = 1;
 
         // Main event loop - process PTY events, injected input, and resize events
         loop {
@@ -1717,6 +1764,47 @@ impl PassthroughRecorder {
                         None => {
                             resize_rx_open = false;
                             debug!("Follower resize channel closed; disabling resize branch");
+                        }
+                    }
+                }
+
+                // Session-Sharing M16: externally-injected terminal
+                // snapshot-moments (in-VM AgentFS-snapshot correlation). Write a
+                // correlated `RecSnapshot` into the MAIN recording at the current
+                // PTY byte anchor so the M13 moment index is non-empty for in-VM
+                // sessions and each moment carries its AgentFS snapshot id.
+                maybe_moment = async {
+                    match snapshot_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending::<Option<RecorderSnapshotMoment>>().await,
+                    }
+                } => {
+                    match maybe_moment {
+                        Some(moment) => {
+                            let ts = moment.ts_ns.unwrap_or_else(crate::writer::now_ns);
+                            match session.process_snapshot_event_with_correlation(
+                                next_correlated_snapshot_id,
+                                Some(&moment.label),
+                                ts,
+                                None,
+                                0,
+                            ) {
+                                Ok(()) => {
+                                    debug!(
+                                        snapshot_id = next_correlated_snapshot_id,
+                                        label = %moment.label,
+                                        "Wrote correlated terminal snapshot-moment (M16)"
+                                    );
+                                    next_correlated_snapshot_id += 1;
+                                }
+                                Err(e) => {
+                                    error!(error = %e, "Failed to write correlated snapshot moment");
+                                }
+                            }
+                        }
+                        None => {
+                            debug!("Snapshot-moment channel closed; disabling snapshot branch");
+                            snapshot_rx = None;
                         }
                     }
                 }
@@ -2290,6 +2378,106 @@ mod tests {
             elapsed < Duration::from_secs(8),
             "recorder shutdown should beat the child command's natural 30s exit; elapsed={elapsed:?}"
         );
+    }
+
+    /// Session-Sharing M16 (part A): an externally-injected terminal
+    /// snapshot-moment (the in-VM `AgentFsSnapshotTrigger` path) is written into
+    /// the MAIN recording as a `RecSnapshot`, correlated with its AgentFS
+    /// snapshot id via the encoded label and anchored at the current PTY byte
+    /// offset. This is the recorder-side wiring that makes the in-VM (M15
+    /// delegated) moment index non-empty — proving the recorder emits the
+    /// snapshot, not just that a hand-written AHR can be re-read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn passthrough_recorder_writes_correlated_snapshot_moment() {
+        use crate::{AhrEvent, AhrReader};
+
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let ahr = tmp.path().join("events.ahr");
+        let fs_id = "agentfs-snap-abc-123";
+        let human = "shim-file-write:/workspace/out.txt:12";
+        let label = ah_rest_api_contract::encode_fs_snapshot_moment_label(fs_id, Some(human));
+
+        let config = PassthroughRecorderConfig {
+            command: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "printf 'line one\\r\\n'; sleep 30".to_string(),
+            ],
+            out_file: Some(ahr.clone()),
+            session_socket_grace_period_ms: 0,
+            pty_cols: 80,
+            pty_rows: 24,
+            ..Default::default()
+        };
+
+        let local = tokio::task::LocalSet::new();
+        let injected_label = label.clone();
+        local
+            .run_until(async move {
+                let mut recorder =
+                    PassthroughRecorder::start(config).await.expect("start recorder");
+                let (tx, rx) = mpsc::unbounded_channel();
+                recorder.set_snapshot_receiver(rx);
+                let shutdown = recorder.shutdown_handle();
+                let task = tokio::task::spawn_local(async move { recorder.run().await });
+
+                // Let the `printf` output flow through the pipeline so the moment
+                // anchors past byte 0 (deterministic: the command sleeps 30s).
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                tx.send(RecorderSnapshotMoment {
+                    label: injected_label,
+                    ts_ns: Some(123_456),
+                })
+                .expect("send snapshot moment");
+                // Give the select loop time to write the RecSnapshot, then end
+                // the recording via the shutdown handle (kills the sleeping child).
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                shutdown.shutdown();
+
+                tokio::time::timeout(Duration::from_secs(8), task)
+                    .await
+                    .expect("recorder finished before timeout")
+                    .expect("recorder task did not panic")
+                    .expect("recorder finalized");
+            })
+            .await;
+
+        // Read the recording back and assert a correlated snapshot moment exists.
+        let mut reader = AhrReader::new(&ahr).expect("open events.ahr");
+        let events = reader.read_all_events().expect("read events");
+        let snapshots: Vec<&crate::AhrSnapshot> = events
+            .iter()
+            .filter_map(|e| match e {
+                AhrEvent::Snapshot(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            snapshots.len(),
+            1,
+            "exactly one correlated terminal snapshot-moment was written to the MAIN recording"
+        );
+        let snap = snapshots[0];
+        assert_eq!(
+            snap.label.as_deref(),
+            Some(label.as_str()),
+            "the encoded AgentFS-correlation label survives into the AHR"
+        );
+        let (decoded_fs, decoded_human) =
+            ah_rest_api_contract::decode_fs_snapshot_moment_label(snap.label.as_deref().unwrap());
+        assert_eq!(
+            decoded_fs.as_deref(),
+            Some(fs_id),
+            "the AgentFS snapshot id decodes back out of the moment label"
+        );
+        assert_eq!(decoded_human.as_deref(), Some(human));
+        assert!(
+            snap.pty_byte_offset.unwrap_or(0) >= b"line one\r\n".len() as u64,
+            "the moment is anchored at/after the emitted PTY data: {:?}",
+            snap.pty_byte_offset
+        );
+        assert_eq!(snap.ts_ns, 123_456, "the supplied timestamp is preserved");
     }
 
     /// Verifies RecordingStats tracks output bytes and line counts correctly.
@@ -2889,6 +3077,7 @@ mod tests {
             pty_source: Some(PtySource::External { reader, writer }),
             inject_rx,
             resize_rx,
+            snapshot_rx: None,
             running,
             shutdown_notify: Arc::new(Notify::new()),
         };

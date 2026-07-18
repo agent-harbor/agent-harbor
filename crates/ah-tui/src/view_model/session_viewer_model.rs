@@ -525,6 +525,52 @@ pub struct SessionViewerViewModel {
     /// Whether the `?` keyboard-shortcut help modal is open. Mirrors the Agent
     /// Activity view so both views expose the same `?` help affordance.
     pub show_shortcut_help: bool,
+
+    /// Session-Sharing M16: per-moment AgentFS filesystem-snapshot correlation
+    /// sourced from the M13 moment-index RPC. A follower seeking a terminal
+    /// moment resolves the correlated (or nearest) AgentFS snapshot from here so
+    /// it can browse the tree / diff at that moment via the
+    /// `/sessions/{id}/snapshots` + `/diff` endpoints. Empty on the leader path
+    /// and for moments without an FS correlation.
+    moment_fs_correlation: Vec<MomentFsCorrelation>,
+}
+
+/// Session-Sharing M16: one terminal-moment ↔ AgentFS-snapshot correlation.
+#[derive(Debug, Clone)]
+pub struct MomentFsCorrelation {
+    /// PTY byte anchor of the terminal moment (aligns with `Snapshot::anchor_byte`).
+    pub anchor_byte: u64,
+    /// Snapshot timestamp in nanoseconds since the UNIX epoch.
+    pub ts_ns: u64,
+    /// The correlated AgentFS filesystem-snapshot id.
+    pub fs_snapshot_id: String,
+}
+
+/// Session-Sharing M16: the follower seek-control scrubber state for the
+/// timeline UI (position within the moment index + total).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeekScrubber {
+    /// The moment index the scrubber is currently landed on, `None` before the
+    /// first move (the scrubber renders at the live tail).
+    pub index: Option<usize>,
+    /// Total number of scrubbable moments.
+    pub total: usize,
+}
+
+impl SeekScrubber {
+    /// One-based human position (`total` when the scrubber has not moved yet, so
+    /// it reads as "at the latest moment").
+    pub fn position(&self) -> usize {
+        match self.index {
+            Some(i) => i + 1,
+            None => self.total,
+        }
+    }
+
+    /// A compact scrubber label for the status bar, e.g. `◀ 2/3 ▶`.
+    pub fn label(&self) -> String {
+        format!("◀ {}/{} ▶", self.position(), self.total)
+    }
 }
 
 impl SessionViewerViewModel {
@@ -606,6 +652,7 @@ impl SessionViewerViewModel {
             scrub_grid: None,
             footer_context_percent: None,
             show_shortcut_help: false,
+            moment_fs_correlation: Vec::new(),
         }
     }
 
@@ -658,6 +705,146 @@ impl SessionViewerViewModel {
     /// showing server-fetched history rather than the live buffer.
     pub fn scrub_grid(&self) -> Option<&[String]> {
         self.scrub_grid.as_deref()
+    }
+
+    // -- Session-Sharing M16: moment ↔ AgentFS-snapshot correlation + seek control
+
+    /// Install the per-moment AgentFS filesystem-snapshot correlation from an
+    /// M13 moment-index response (Session-Sharing M16). Only moments carrying a
+    /// correlated `fs_snapshot_id` are retained; scrubbing to (or near) one of
+    /// them then resolves the AgentFS snapshot a follower can browse/diff.
+    /// The follower launch path calls this alongside [`Self::set_moment_source`].
+    pub fn set_moment_fs_correlation(
+        &mut self,
+        response: &ah_rest_api_contract::RecordingMomentIndexResponse,
+    ) {
+        self.moment_fs_correlation = response
+            .moments
+            .iter()
+            .filter_map(|m| {
+                m.fs_snapshot_id.as_ref().map(|id| MomentFsCorrelation {
+                    anchor_byte: m.anchor_byte,
+                    ts_ns: m.ts_ns,
+                    fs_snapshot_id: id.clone(),
+                })
+            })
+            .collect();
+    }
+
+    /// Whether any moment carries an AgentFS filesystem-snapshot correlation.
+    pub fn has_fs_correlation(&self) -> bool {
+        !self.moment_fs_correlation.is_empty()
+    }
+
+    /// Resolve the AgentFS filesystem-snapshot a follower should browse/diff for
+    /// the terminal `moment` (Session-Sharing M16). Prefers an exact PTY-anchor
+    /// correlation; otherwise falls back to the nearest correlated snapshot by
+    /// byte anchor (then timestamp), so a moment without an exact FS correlation
+    /// still resolves the closest filesystem state. `None` when there is no
+    /// correlation at all (e.g. the leader path).
+    pub fn resolve_fs_snapshot_for_moment(&self, moment: &Snapshot) -> Option<String> {
+        if self.moment_fs_correlation.is_empty() {
+            return None;
+        }
+        // Exact anchor correlation wins.
+        if let Some(exact) =
+            self.moment_fs_correlation.iter().find(|c| c.anchor_byte == moment.anchor_byte)
+        {
+            return Some(exact.fs_snapshot_id.clone());
+        }
+        // Otherwise the nearest by |anchor diff|, breaking ties by |ts diff|.
+        self.moment_fs_correlation
+            .iter()
+            .min_by_key(|c| {
+                (
+                    c.anchor_byte.abs_diff(moment.anchor_byte),
+                    c.ts_ns.abs_diff(moment.ts_ns),
+                )
+            })
+            .map(|c| c.fs_snapshot_id.clone())
+    }
+
+    /// The AgentFS filesystem-snapshot correlated with the moment the seek
+    /// control is currently landed on (Session-Sharing M16), or `None` when no
+    /// moment is selected / no correlation exists. This is the id a follower's
+    /// tree-browse or `/diff` call targets for the current moment.
+    pub fn current_fs_snapshot_id(&self) -> Option<String> {
+        let index = self.current_snapshot_index?;
+        let moments = self.scrub_moments();
+        let moment = moments.get(index)?;
+        self.resolve_fs_snapshot_for_moment(moment)
+    }
+
+    /// Session-Sharing M16 seek control (folds in the M4 "completed-view seek
+    /// control"): move the timeline scrubber to moment `index` and land on it.
+    ///
+    /// This is the programmatic affordance behind the keyboard-driven follower
+    /// scrubber. It works in both live-recording and session-review modes and
+    /// updates the rendered view: over a follower it raises a pre-backlog seek
+    /// (drained via [`Self::take_pending_seek`]) or scrolls in-buffer; over the
+    /// leader it scrolls the local recording. Returns `true` when the scrubber
+    /// moved to a real moment.
+    pub fn seek_control_to_index(&mut self, index: usize) -> bool {
+        let moments = self.scrub_moments();
+        let Some(moment) = moments.get(index).cloned() else {
+            return false;
+        };
+        // Make the scrubber usable without first arming the task-entry overlay,
+        // so it is a real standalone seek control (the M4 completed-view case).
+        if matches!(self.session_mode, SessionViewerMode::LiveRecording) && !self.task_entry_visible
+        {
+            self.show_task_entry_at_latest_snapshot();
+        }
+        self.current_snapshot_index = Some(index);
+        self.update_task_entry_for_snapshot(&moment);
+        self.land_on_moment(&moment);
+        true
+    }
+
+    /// Session-Sharing M16 seek control: step the scrubber one moment towards
+    /// the start of the timeline. Returns `true` when it moved.
+    pub fn seek_control_backward(&mut self) -> bool {
+        let moments = self.scrub_moments();
+        if moments.is_empty() {
+            return false;
+        }
+        let current = self.current_snapshot_index.unwrap_or(moments.len());
+        let target = current.saturating_sub(1);
+        if Some(target) == self.current_snapshot_index {
+            return false;
+        }
+        self.seek_control_to_index(target)
+    }
+
+    /// Session-Sharing M16 seek control: step the scrubber one moment towards the
+    /// live tail / end of the timeline. Returns `true` when it moved.
+    pub fn seek_control_forward(&mut self) -> bool {
+        let moments = self.scrub_moments();
+        if moments.is_empty() {
+            return false;
+        }
+        let last = moments.len().saturating_sub(1);
+        let current = self.current_snapshot_index.unwrap_or(last);
+        let target = (current + 1).min(last);
+        if Some(target) == self.current_snapshot_index {
+            return false;
+        }
+        self.seek_control_to_index(target)
+    }
+
+    /// Session-Sharing M16: the follower seek-control scrubber state for the
+    /// timeline UI — the current position and total moment count, plus a compact
+    /// label. `None` when there are no moments to scrub. Consumed by the viewer
+    /// render to draw the timeline scrubber.
+    pub fn seek_scrubber(&self) -> Option<SeekScrubber> {
+        let total = self.scrub_moments().len();
+        if total == 0 {
+            return None;
+        }
+        Some(SeekScrubber {
+            index: self.current_snapshot_index,
+            total,
+        })
     }
 
     /// Replace the terminal file-link source map (M5). Only `SPAN_TERMINAL`

@@ -489,8 +489,21 @@ fn render_terminal_content(
     // history fetched via the M13 seek RPC rather than the live grid. Render the
     // server-provided plain-text grid directly.
     if let Some(grid) = view_model.scrub_grid() {
-        let lines: Vec<Line<'static>> =
-            grid.iter().map(|row| Line::from(Span::raw(row.clone()))).collect();
+        // Session-Sharing M16: render the follower seek-control timeline scrubber
+        // as a header line above the server-fetched historical grid, so the user
+        // can see where in the moment index the scrubber is landed.
+        let mut lines: Vec<Line<'static>> = Vec::with_capacity(grid.len() + 1);
+        if let Some(scrubber) = view_model.seek_scrubber() {
+            let mut header = format!("⟲ Seek {}", scrubber.label());
+            if let Some(fs_id) = view_model.current_fs_snapshot_id() {
+                header.push_str(&format!("  fs:{fs_id}"));
+            }
+            lines.push(Line::from(Span::styled(
+                header,
+                Style::default().fg(theme.muted).bg(theme.bg),
+            )));
+        }
+        lines.extend(grid.iter().map(|row| Line::from(Span::raw(row.clone()))));
         let paragraph = Paragraph::new(lines)
             .style(Style::default().bg(theme.bg))
             .wrap(Wrap { trim: false });

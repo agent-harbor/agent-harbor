@@ -1100,7 +1100,7 @@
 
 ** M15: Executor Delegation for Not-Locally-Held Recordings
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M13
    :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Following a Session: Leader Fast-Path vs Follower RPCs"]], [[file:Executor-Enrollment.md][Executor-Enrollment.md]], [[file:Auto-Daemonization.md][Auto-Daemonization.md]]
    :END:
@@ -1128,27 +1128,37 @@
       new =PullRpcRequest::{GetRecordingMoments,RecordingSeek,GetRecordingHistory}= +
       =RecordingRpcPayload= in =crates/ah-executor-control-proto/src/lib.rs=; typed
       client methods in =crates/ah-rest-server/src/executor_routing.rs=.)
-    - [-] The executor (leader daemon) exposes the same moment-index / seek /
+    - [X] The executor (leader daemon) exposes the same moment-index / seek /
       history handlers over its control surface so the delegated call reuses one
       implementation (the M13 handler runs on whichever node holds the recording).
       The delegated pull-RPC re-enters the SAME M13 read+replay+render code via the
-      shared =render_moment_index_from_dir= / =render_seek_from_dir= /
-      =render_history_from_dir= entry points (called by the local fast path and by the
+      shared render entry points (called by the local fast path and by the
       executor-side =LocalServices::{get_recording_moments,recording_seek,
       get_recording_history}= dispatch arms in
       =crates/ah-cli/src/server/pull_rpc_dispatcher.rs=) — no forked second renderer.
-      **Honest gap:** only the pull-RPC *plumbing* is complete end-to-end — the proto
-      variants, the typed client, the dispatch arms, the shared renderer, and the
-      =LocalServices= trait methods (which default to =not_implemented=). The real
-      production executor daemon impl (=InVmLocalServices=, which *does* implement
-      =get_session_diff= / =get_session_logs= / =read_session_file= for real) does
-      **not** yet override the three recording methods, so a delegated recording RPC
-      hits the =not_implemented= default in production. The M15 delegation is verified
-      only through a test stub that renders via the shared =render_*_from_dir= code;
-      wiring the production =InVmLocalServices= render (which must reconcile the
-      in-VM =events.ahr= layout with the renderer's =recording.ahr= convention and
-      confirm the PassthroughRecorder emits the =RecSnapshot= records the moment
-      index depends on) is an Outstanding Task.
+      **Production render wiring is now complete.** The renderer was made
+      path-agnostic — new =render_moment_index_from_file= / =render_seek_from_file= /
+      =render_history_from_file= entry points take the recording file path directly
+      (=crates/ah-rest-server/src/handlers/recording_rpc.rs=), keeping the front-door
+      =render_*_from_dir= convention (=<dir>/<session_id>/recording.ahr=) unchanged.
+      The real production executor daemon impl =InVmLocalServices= (which already
+      implements =get_session_diff= / =get_session_logs= / =read_session_file= for
+      real) now overrides all three recording methods, running the shared renderer
+      against the executor's on-disk recording at
+      =pick_recordings_dir(session_id)/events.ahr= — the file the in-VM
+      =PassthroughRecorder= actually writes — and returns a real =RecordingRpcPayload=
+      (the =not_implemented= default is gone in production). **Seek and history render
+      real content end-to-end in production** (they need only PTY =RecData= /
+      =RecResize= records, which the in-VM =events.ahr= contains). **The
+      recorder-side gap is now closed by M16 part A:** the in-VM
+      =PassthroughRecorder= emits terminal =RecSnapshot= records into =events.ahr=
+      — its =run_spawned= select loop now consumes a snapshot-moment channel fed by
+      the in-VM =AgentFsSnapshotTrigger= (one correlated terminal moment per AgentFS
+      filesystem snapshot, anchored at the current PTY byte offset, fs id encoded in
+      the label). So a delegated moment-index RPC for an in-VM session returns a
+      NON-empty, FS-correlated index and seek-by-moment resolves. (See M16 part A;
+      proven by =m15_dispatch_renders_recording_rpcs_from_in_vm_events_ahr=, which now
+      asserts a non-empty correlated moment.)
     - [X] Freshness policy: define when the server answers from its own aggregate vs
       delegates (e.g. finalized recording → local; live/unfinalized → delegate), and
       make it observable/testable. Explicit predicate =answer_from_local_aggregate= /
@@ -1166,26 +1176,27 @@
       description: For a finalized session whose recording the server holds, the moment-index RPC is answered locally with no executor delegation.
       status: passing
       file: crates/ah-rest-server/tests/session_sharing_recording_delegation_m15.rs
+    - test_name: m15_dispatch_renders_recording_rpcs_from_in_vm_events_ahr
+      description: Drives the real pull_rpc_dispatcher::dispatch entry against the real InVmLocalServices with a real on-disk in-VM-layout recording (events.ahr, PTY Data + Resize records plus a correlated RecSnapshot under pick_recordings_dir). Asserts the executor renders REAL content — history returns the recording's real Data bytes at real offsets, seek renders a real terminal grid matching a local TerminalState replay oracle (not a stub echo, not empty), and (M16 part A) the moment index is NON-empty with the correlated AgentFS fs_snapshot_id. Also asserts a missing recording maps to not_found.
+      status: passing
+      file: crates/ah-cli/src/server/in_vm_local_services.rs
 
 *** Outstanding Tasks
-    - Wire the production executor daemon impl =InVmLocalServices=
-      (=crates/ah-cli/src/server/in_vm_local_services.rs=) to override
-      =get_recording_moments= / =recording_seek= / =get_recording_history= by calling
-      the shared =render_*_from_dir= entry points against the executor's on-disk
-      recording, mirroring how it already implements =get_session_diff= /
-      =get_session_logs=. This is what makes the M15 delegation functional in
-      production; until then, a delegated recording RPC returns =not_implemented=.
-      The wiring must reconcile the in-VM recording layout (PassthroughRecorder writes
-      a single =events.ahr= under =pick_recordings_dir(session_id)=) with the shared
-      renderer's =<dir>/<session_id>/recording.ahr= convention — either by
-      parameterizing the recording filename or by confirming which on-disk artifact
-      carries the PTY =RecData= / =RecResize= / =RecSnapshot= records the moment index
-      and seek grid replay require — and validate it end-to-end against a real in-VM
-      recording (the current M15 tests only exercise the front-door relay via a stub).
+    - The executor-side render is wired and functional in production for seek +
+      history + moment index
+      (=InVmLocalServices::{get_recording_moments,recording_seek,get_recording_history}=
+      in =crates/ah-cli/src/server/in_vm_local_services.rs= call the shared
+      =render_*_from_file= entry points against
+      =pick_recordings_dir(session_id)/events.ahr=). The previously-tracked
+      recorder-side gap — the in-VM =PassthroughRecorder= not emitting terminal
+      =RecSnapshot= records — is **closed by M16 part A**: the recorder now writes a
+      correlated =RecSnapshot= per AgentFS filesystem snapshot, so a delegated
+      moment-index RPC returns a NON-empty, FS-correlated index and seek-by-moment
+      resolves. No remaining recorder-side gap for M15.
 
 ** M16: Filesystem-Moment Integration and Seek Control (Optional)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M14
    :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Read-Only Viewer" / §"Relationship to Branch/Snapshot Sharing"]], [[file:ah-agent-record.md][ah-agent-record.md]]
    :END:
@@ -1198,20 +1209,69 @@
     M13–M15.
 
 *** Deliverables
-    - [ ] Correlate a terminal moment (M13) with the nearest AgentFS filesystem
-      snapshot so a follower seeking a moment can also browse the tree / diff at that
-      moment via the existing =/sessions/{id}/snapshots= + =/diff= endpoints.
-    - [ ] A follower seek control (timeline scrubber) in the read-only viewer and the
-      native follower viewer, consuming the M13/M14 moment index — closing the M4
-      deferred "completed-view seek control".
+    - [X] In-VM terminal-moment emission correlated to AgentFS snapshots (part A —
+      also closes the M15 recorder-side gap). When the in-VM
+      =AgentFsSnapshotTrigger::on_file_written= captures an AgentFS filesystem
+      snapshot (=snapshot_now= succeeds), it now emits one correlated terminal
+      =RecSnapshot= into the MAIN =events.ahr= at the current PTY byte anchor, with
+      the AgentFS snapshot id encoded in the moment label. Wiring: a
+      =tokio::mpsc= channel from the trigger to the in-VM =PassthroughRecorder=
+      (=RecorderSnapshotMoment= sink on =AgentFsSnapshotTrigger=; new
+      =PassthroughRecorder::set_snapshot_receiver= + a =run_spawned= select arm that
+      calls =process_snapshot_event_with_correlation=). Granularity: one terminal
+      moment per AgentFS snapshot (same gating as the existing SC31 snapshot cadence).
+      The host/leader recorder is unchanged (sink stays =None=). Label convention:
+      =encode_fs_snapshot_moment_label= / =decode_fs_snapshot_moment_label= in
+      =crates/ah-rest-api-contract/src/types.rs=.
+    - [X] Correlate a terminal moment (M13) with the AgentFS filesystem snapshot so a
+      follower seeking a moment can also browse the tree / diff at that moment via the
+      existing =/sessions/{id}/snapshots= + =/diff= endpoints. The M13 moment-index
+      renderer decodes the label into a new optional
+      =RecordingMoment.fs_snapshot_id= (backward-compatible), carried on the moment
+      index and the seek response's =moment=. The native follower viewer surfaces the
+      correlation (=SessionViewerViewModel::set_moment_fs_correlation= /
+      =resolve_fs_snapshot_for_moment= / =current_fs_snapshot_id=), resolving the
+      exact-anchor correlation or the nearest by anchor/timestamp so the follower's
+      browse/diff targets that AgentFS snapshot id.
+    - [X] A follower seek control (timeline scrubber) in the native follower viewer,
+      consuming the M13/M14 moment index — closing the M4 deferred "completed-view
+      seek control". =SessionViewerViewModel::seek_control_to_index/backward/forward=
+      drive the timeline over the existing M14 =navigate_*= + =pending_seek= /
+      =scrub_grid= machinery (keyboard-driven, works in live and review modes without
+      first arming the task entry); =seek_scrubber()= exposes the position/label the
+      viewer renders as a scrubber header above the seeked grid. (The read-only WebUI
+      viewer is not part of this native-TUI change; see Outstanding Tasks.)
 
 *** Verification
     - test_name: test_moment_correlates_with_filesystem_snapshot
-      description: Seeking a terminal moment resolves the nearest AgentFS snapshot and the follower can diff/browse the tree at that moment.
-      status: pending
+      description: A real AgentFS snapshot is created for a session; the recording's terminal moment is labeled with that id exactly as the in-VM recorder now writes it; the M13 moment-index and seek RPCs surface the correlated fs_snapshot_id, and the follower browses (GET /snapshots/{id}) and diffs (/snapshots/{id}/diff) targeting the resolved id.
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_recording_rpc_m13.rs
     - test_name: test_follower_seek_control_scrubs_timeline
-      description: The follower seek control moves through the moment index and updates the rendered view accordingly.
-      status: pending
+      description: The follower seek control scrubs through the real M13 moment index over an in-process rest-server; landing on successive older moments raises real pre-backlog seek RPCs and the rendered grids change (earlier moment shows strictly less content); the scrubber label advances 3/3 → 2/3 → 1/3.
+      status: passing
+      file: crates/ah-tui/tests/session_follow_scrubbing.rs
+    - test_name: passthrough_recorder_writes_correlated_snapshot_moment
+      description: Part A recorder proof — an externally-injected snapshot-moment is written by the in-VM PassthroughRecorder into the MAIN events.ahr as a RecSnapshot correlated (via the encoded label) with its AgentFS snapshot id, anchored at the current PTY byte offset.
+      status: passing
+      file: crates/ah-recorder/src/passthrough_recorder.rs
+    - test_name: agentfs_snapshot_trigger_emits_correlated_terminal_moment
+      description: Part A trigger proof — AgentFsSnapshotTrigger::on_file_written emits a correlated terminal snapshot-moment to the recorder channel with the AgentFS snapshot id encoded in the label.
+      status: passing
+      file: crates/ah-cli/src/server/in_vm_local_services.rs
+
+*** Outstanding Tasks
+    - The seek control and the moment↔FS correlation are delivered for the
+      **native follower viewer** (=SessionViewerViewModel=). The read-only WebUI
+      viewer does not yet expose the same timeline scrubber / FS-moment browse;
+      the model-side seam (=fs_snapshot_id= on the M13 contract + the viewer
+      resolution helpers) is in place for it, so the WebUI affordance is a
+      front-end follow-up.
+    - The correlated terminal moment carries the AgentFS snapshot id via the
+      moment **label** (the =RecSnapshot= binary record has no dedicated string
+      slot); =encode/decode_fs_snapshot_moment_label= own that convention. If a
+      future AHR format revision adds a first-class correlation field, the
+      encode/decode helpers are the single place to migrate.
 
 ** M17: Terminal Join
    :PROPERTIES:

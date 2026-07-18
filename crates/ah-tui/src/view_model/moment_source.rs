@@ -229,6 +229,7 @@ mod tests {
             anchor_byte: 10,
             terminal_line: 4,
             column: 2,
+            fs_snapshot_id: None,
         };
         let s = snapshot_from_moment(&moment);
         assert_eq!(s.anchor_byte, 10);
