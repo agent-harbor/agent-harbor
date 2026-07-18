@@ -7,7 +7,7 @@
   :status: in_progress
   :last_updated: 2026-07-18
   :next_steps: Execute SW1..SW4 (native session read+write writers for goose, opencode, gemini, qwen) via the orchestrated impl -> verify+commit -> self-review process, one milestone at a time. SW5 (copilot/cursor/amp) is blocked on credentialed runs / server-side session state and is documented, not built. A separate release-depth decision (all-time vs rolling window, and amp/cursor/grok forward-tracking) is pending the user and tracked in Agent-Test-Matrix-Completion follow-ups, not here.
-  :current_milestone: SW2 OpenCode version-gated session writer
+  :current_milestone: SW3 Gemini session read (watcher) + write (named checkpoint)
   :owner_process: orchestrated sub-agents (impl -> verify -> self-review), one milestone at a time
   :executive_summary: Support the native session scheme of every AH-driven agent for BOTH reading (native session -> observed events, powering the record-arm AHR agreement) and writing (synthesize a native session from an AHR so the agent RESUMES from it, powering the resume arm). claude-code/codex/grok are already complete. This initiative adds real writers for goose (SQLite), opencode (version-gated JSON/SQLite), gemini (checkpoint), and qwen (gemini fork) — converting the Agent-Test-Matrix-Completion M8 resume-arm GAPS into real per-version resume coverage. copilot/cursor/amp are documented blockers (closed-source + credentialed runs / server-authoritative threads).
   :END:
@@ -81,18 +81,40 @@
 
 ** SW2: OpenCode version-gated session writer
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :END:
 *** Deliverables
-    - Version-gated writer: 1.1.x multi-file JSON first, then 1.2.x SQLite;
-      select by the installed opencode version. Replace the M8
-      ~resume_from_ahr_opencode_gap~ with real per-version resume coverage.
+    - EMPIRICAL correction to the earlier "1.1.x multi-file JSON / 1.2.x SQLite"
+      hypothesis: EVERY in-window opencode release (1.14.x .. 1.17.x) persists
+      sessions to a single SQLite ~opencode.db~ (~<XDG_DATA_HOME>/opencode/
+      opencode.db~, tables ~session~/~message~/~part~ with JSON ~data~ columns).
+      The multi-file JSON layout is migrated into ~opencode.db~ on first launch
+      and is NOT produced by any in-window release, so the writer targets only
+      the SQLite format. There is therefore no JSON/SQLite format split to gate
+      within the window; the version-relevant difference is the SCHEMA +
+      migration bookkeeping (1.14.x records applied migrations in
+      ~__drizzle_migrations~; 1.17.x uses a ~migration~ table plus new
+      ~session_input~/~session_context_epoch~/~project_directory~ tables).
+    - Replace the stale 1.0.x single-JSON ~OpenCodeSessionWriter~ with a SQLite
+      ~opencode.db~ writer. To stay version-exact across the schema drift without
+      hand-maintaining per-version DDL, the resume harness supplies a *schema
+      template*: it boots the exact installed opencode binary to migrate an empty
+      db, and the writer clones that template, cascade-cleans stale session rows,
+      and re-inserts the synthesized ~session~/~message~/~part~ rows. Registry
+      now targets the SQLite writer (~file_extension~ = ~db~, storage
+      ~.local/share/opencode~); read watcher left unchanged.
+    - Replaced the M8 ~resume_from_ahr_opencode_gap~ with a real per-version
+      resume matrix (~build.rs~ ~opencode_resume_matrix.rs~ +
+      ~run_resume_from_ahr_opencode_{via_which,for_install,impl}~ +
+      ~mod resume_from_ahr_opencode~ in ~resume_from_ahr_matrix.rs~).
 *** Verification
-    - Real opencode resumes from the AH-synthesized session for a 1.1.x and a
-      1.2.x version; record-arm agreement unaffected; no regression.
+    - Real opencode resumes from the AH-synthesized ~opencode.db~ for BOTH ends
+      of the in-window range (oldest 1.14.51 and newest 1.17.18), which use the
+      two different schema/migration generations — proving the version-exact
+      template approach. Record-arm agreement unaffected; no regression.
 *** Definition of Done
-    - OpenCode resume arm real across the version-format split; no regressions.
+    - OpenCode resume arm real across the in-window range; no regressions.
 
 ** SW3: Gemini session read (watcher) + write (named checkpoint)
    :PROPERTIES:
@@ -172,3 +194,39 @@
     tool history + user/assistant conversation). Record-arm non-regression:
     ~session_file_agreement_goose::v1_41_0~ PASS (54.5s). ah-agents goose lib
     tests 56/56 pass. current_milestone -> SW2.
+  - 2026-07-18 SW2 completed. EMPIRICAL STEP-0 finding (corrects the earlier
+    "1.1.x multi-file JSON / 1.2.x SQLite" hypothesis): built and ran the oldest
+    (1.14.51) and newest (1.17.18) in-window opencode releases; BOTH persist
+    sessions to a single SQLite ~<XDG_DATA_HOME>/opencode/opencode.db~ (tables
+    ~session~/~message~/~part~, JSON ~data~ columns; opencode migrates any old
+    multi-file JSON into the db on first launch and prints "Performing one time
+    database migration"). opencode's openai provider drives the OpenAI Responses
+    API (~/v1/responses~). There is NO JSON/SQLite format split inside the
+    in-window range — both ends are SQLite — so the writer targets SQLite only.
+    The version-relevant difference is the schema + migration bookkeeping:
+    1.14.51 records applied migrations in ~__drizzle_migrations~ (hash column
+    empty; keyed by name/id), while 1.17.18 uses a ~migration~ table and adds
+    ~session_input~/~session_context_epoch~/~project_directory~ tables. Replaced
+    the stale 1.0.x single-JSON ~OpenCodeSessionWriter~ with a SQLite writer that
+    stays version-exact via a *schema template*: the resume harness boots the
+    exact installed opencode binary to migrate an empty db, then the writer
+    (~OpenCodeSessionWriter::with_schema_template~) clones it, cascade-cleans
+    stale ~session~/~message~/~part~ rows, and re-inserts the synthesized session
+    (user text parts, assistant text parts, and completed/error ~tool~ parts in
+    opencode's ~{type:"tool",tool,callID,state:{status,input,output,time,…}}~
+    shape). A minimal ~session~/~message~/~part~ fallback schema covers the
+    binary-free unit tests + production forking. Registry now targets the SQLite
+    writer (~file_extension~ = ~db~, storage ~.local/share/opencode~); read
+    watcher unchanged. Added a write→read round-trip unit test (AH-synthesized
+    ~opencode.db~ replays through the production ~OpenCodeSessionWatcher~ SQLite
+    path to UserMessage/AgentMessage/ToolResult events). Converted the M8
+    ~resume_from_ahr_opencode_gap~ into a real per-version resume matrix
+    (~build.rs~ ~opencode_resume_matrix.rs~ +
+    ~run_resume_from_ahr_opencode_*~ + ~mod resume_from_ahr_opencode~).
+    VERIFIED real resume for BOTH ends of the version range (different schema
+    generations): ~resume_from_ahr_opencode::v1_14_51~ PASS (33.3s) and
+    ~resume_from_ahr_opencode::v1_17_18~ PASS (24.6s) — a resumed opencode LLM
+    request carries the full AHR history (all required markers + tool history +
+    user/assistant conversation). Record-arm non-regression:
+    ~session_file_agreement_opencode::v1_14_51~ PASS (75s). ah-agents opencode
+    lib tests 16/16 pass. current_milestone -> SW3.

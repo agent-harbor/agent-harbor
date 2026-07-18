@@ -44,6 +44,7 @@ use acp_client_runs_scenario::port_allocator::allocate_port;
 use ah_agents::claude_code::{ClaudeContent, ClaudeContentBlock, ClaudeSessionEntry};
 use ah_agents::goose::GooseSessionWriter;
 use ah_agents::grok_session::{GrokSessionWriter, validate_grok_session_structure};
+use ah_agents::opencode_session::OpenCodeSessionWriter;
 use ah_core::{
     AgentSessionWriter, AgentType as CoreAgentType, ObservedEvent, ObservedEventKind,
     ObservedEventTimeline, SessionMetadata, ToolResult as AhToolResult,
@@ -3093,6 +3094,507 @@ async fn run_resume_from_ahr_goose_impl(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// AHR -> OpenCode SQLite `opencode.db` conversion + resume (SW2)
+// ---------------------------------------------------------------------------
+
+/// Convert AHR `SessionEvent`s into an [`ObservedEventTimeline`] the
+/// [`OpenCodeSessionWriter`] serializes into a native `opencode.db`. Mirrors
+/// [`ahr_events_to_goose_timeline`]: results are pre-indexed by execution id and
+/// each `ToolUse` folds into a single `ToolExecution`.
+fn ahr_events_to_opencode_timeline(
+    events: &[ApiSessionEvent],
+    session_id: &str,
+    cwd: &str,
+) -> ObservedEventTimeline {
+    let metadata = SessionMetadata::new(session_id.to_string(), PathBuf::from(cwd))
+        .with_model("gpt-4")
+        .with_provider("openai");
+    let mut timeline = ObservedEventTimeline::new(CoreAgentType::OpenCode, metadata);
+
+    let mut results: HashMap<String, (String, bool)> = HashMap::new();
+    for event in events {
+        if let ApiSessionEvent::ToolResult(tr) = event {
+            let exec_id = String::from_utf8_lossy(&tr.tool_execution_id).to_string();
+            let content = String::from_utf8_lossy(&tr.tool_output).to_string();
+            let is_error = matches!(tr.status, SessionToolStatus::Failed);
+            results.insert(exec_id, (content, is_error));
+        }
+    }
+
+    let mut seq = 0u64;
+    let mut next_seq = || {
+        let s = seq;
+        seq += 1;
+        s
+    };
+
+    for event in events {
+        match event {
+            ApiSessionEvent::UserInput(ui) => {
+                let content = String::from_utf8_lossy(&ui.content).to_string();
+                if content.is_empty() {
+                    continue;
+                }
+                timeline.push_event(ObservedEvent::new(
+                    format!("opencode-ahr-{}", next_seq()),
+                    ObservedEventKind::UserMessage { content },
+                    next_seq(),
+                ));
+            }
+            ApiSessionEvent::Thought(t) => {
+                let content = String::from_utf8_lossy(&t.thought).to_string();
+                if content.is_empty() {
+                    continue;
+                }
+                timeline.push_event(ObservedEvent::new(
+                    format!("opencode-ahr-{}", next_seq()),
+                    ObservedEventKind::AgentMessage {
+                        content,
+                        is_thinking: false,
+                    },
+                    next_seq(),
+                ));
+            }
+            ApiSessionEvent::ToolUse(tu) => {
+                let tool_name = String::from_utf8_lossy(&tu.tool_name).to_string();
+                let tool_args_str = String::from_utf8_lossy(&tu.tool_args).to_string();
+                let args: serde_json::Value =
+                    serde_json::from_str(&tool_args_str).unwrap_or(serde_json::json!({}));
+                let exec_id = String::from_utf8_lossy(&tu.tool_execution_id).to_string();
+                let (content, is_error) = results
+                    .get(&exec_id)
+                    .cloned()
+                    .unwrap_or_else(|| ("Tool execution was interrupted".to_string(), false));
+                let result = if is_error {
+                    AhToolResult::error(content)
+                } else {
+                    AhToolResult::success(content)
+                };
+                timeline.push_event(ObservedEvent::new(
+                    format!("opencode-ahr-{}", next_seq()),
+                    ObservedEventKind::ToolExecution {
+                        tool_name,
+                        args,
+                        result,
+                        duration_ms: 0,
+                    },
+                    next_seq(),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    timeline
+}
+
+/// Assert the synthesized opencode `opencode.db` embeds every required AHR
+/// history marker across its `message`/`part` `data` columns so the resumed
+/// request cannot pass by chance.
+fn assert_opencode_db_contains_required_history(db_path: &Path) {
+    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("open synthesized opencode.db");
+    let mut all = String::new();
+    for table in ["message", "part"] {
+        let mut stmt =
+            conn.prepare(&format!("SELECT data FROM {table}")).expect("prepare data read");
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0)).expect("query data");
+        for row in rows {
+            all.push_str(&row.expect("data row"));
+            all.push('\n');
+        }
+    }
+    let missing = REQUIRED_HISTORY_MARKERS
+        .iter()
+        .copied()
+        .filter(|marker| !all.contains(marker))
+        .collect::<Vec<_>>();
+    assert!(
+        missing.is_empty(),
+        "Synthesized opencode.db is missing required AHR history markers: {missing:?}"
+    );
+}
+
+/// Build a version-exact schema template by letting the real opencode binary
+/// migrate a throwaway empty `opencode.db`. Every in-window release (1.14.x ..
+/// 1.17.x) persists to SQLite but with version-specific migration bookkeeping
+/// (`__drizzle_migrations` vs a `migration` table) and auxiliary tables, so the
+/// only robust way to obtain a resumable schema is to let the binary create it.
+async fn build_opencode_schema_template(binary: &Path) -> Result<Vec<u8>> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().join("home");
+    let data = home.join(".local/share");
+    let config = home.join(".config");
+    let proj = dir.path().join("proj");
+    for d in [&home, &data, &config, &proj] {
+        std::fs::create_dir_all(d)?;
+    }
+    init_git_repo(&proj)?;
+
+    // Point the LLM at a closed port so opencode migrates its database on start
+    // without ever completing a request. opencode does NOT exit promptly on a
+    // failed connection (it retries), so we poll for the migrated database and
+    // then terminate the process rather than waiting for it to exit.
+    let mut cmd = tokio::process::Command::new(binary);
+    cmd.arg("run")
+        .arg("-m")
+        .arg("openai/gpt-4")
+        .arg("warm up the database")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &data)
+        .env("XDG_CONFIG_HOME", &config)
+        .env("OPENAI_API_KEY", "template-key")
+        .env("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")
+        .current_dir(&proj)
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    let mut child = cmd.spawn().context("spawn opencode for schema template")?;
+    let db_path = data.join("opencode").join("opencode.db");
+
+    // Wait until the database has been created and fully migrated (the tables the
+    // writer inserts into all exist) AND opencode has inserted its own `project`
+    // row — the writer reuses that row (with its version-specific NOT NULL
+    // columns) for the session's FK, so it must be present in the template.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let migrated = loop {
+        if db_path.exists() {
+            if let Ok(conn) = Connection::open(&db_path) {
+                let tables_ready = ["session", "message", "part"].iter().all(|t| {
+                    conn.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .is_ok()
+                });
+                let has_project = conn
+                    .query_row("SELECT count(*) FROM project", [], |r| r.get::<_, i64>(0))
+                    .map(|n| n > 0)
+                    .unwrap_or(false);
+                if tables_ready && has_project {
+                    break true;
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+
+    if !migrated {
+        anyhow::bail!(
+            "opencode did not migrate a database at {} within 60s while building the schema template",
+            db_path.display()
+        );
+    }
+
+    // Fold the WAL into the main file, then read a single self-contained db.
+    {
+        let conn = Connection::open(&db_path).context("open opencode template db")?;
+        let _ = conn.pragma_update(None, "wal_checkpoint", "TRUNCATE");
+    }
+    std::fs::read(&db_path).context("read opencode schema template bytes")
+}
+
+/// SW2 fallback entry point: resolve `opencode` via `which::which` when
+/// `AH_INSTALLED_OPENCODE_VERSIONS` is unset at build time (tracked as a soft
+/// skip).
+#[allow(dead_code)]
+async fn run_resume_from_ahr_opencode_via_which(env_var: &str) -> Result<()> {
+    let test_name = ci_skip_tracker::current_test_name();
+    let reason = format!(
+        "{env_var} not set — resume_from_ahr_opencode matrix degraded to a \
+         single `which::which(\"opencode\")` fallback. Populate \
+         AH_INSTALLED_OPENCODE_VERSIONS via the DIY / Nix dev shell to run the \
+         full per-version matrix."
+    );
+    tracing::warn!(test = %test_name, reason = %reason, "SW2 fallback");
+    ci_skip_tracker::record_skipped_test(&test_name, &reason);
+
+    assert_agent_binary("opencode");
+    let binary = which::which("opencode").context("opencode binary not on PATH")?;
+    run_resume_from_ahr_opencode_impl(binary, None, None).await
+}
+
+/// SW2 per-install entry point for OpenCode. Resolves the versioned binary and
+/// drives the same resume assertion as the fallback path.
+#[allow(dead_code)]
+async fn run_resume_from_ahr_opencode_for_install(version: &str, install_dir: &str) -> Result<()> {
+    let install_path = PathBuf::from(install_dir);
+    let binary = acp_client_runs_scenario::version_matrix::resolve_agent_binary_in_install(
+        &install_path,
+        "opencode",
+    )?;
+    let archive_dir =
+        acp_client_runs_scenario::version_matrix::require_agent_archive_dir("opencode", version)?;
+    run_resume_from_ahr_opencode_impl(binary, Some(version.to_string()), Some(archive_dir)).await
+}
+
+/// Level 3 test body (SW2): record a session via AHR, synthesize a native
+/// opencode SQLite `opencode.db` via [`OpenCodeSessionWriter`] (schema-templated
+/// off the exact installed binary), resume the real opencode binary from it, and
+/// verify the first LLM request contains the original conversation history.
+async fn run_resume_from_ahr_opencode_impl(
+    binary: PathBuf,
+    version: Option<String>,
+    archive_dir: Option<PathBuf>,
+) -> Result<()> {
+    init();
+    let resume_phase_started = Instant::now();
+    match (&version, &archive_dir) {
+        (Some(ver), Some(dir)) => tracing::info!(
+            "Test: resume_from_ahr_opencode (version {}, binary {}, archive {})",
+            ver,
+            binary.display(),
+            dir.display(),
+        ),
+        _ => tracing::info!(
+            "Test: resume_from_ahr_opencode (fallback — no per-version binary pinned; binary {})",
+            binary.display(),
+        ),
+    }
+
+    let _ = assert_mock_agent_binary();
+
+    // Phase 1: record a session via REST server + mock-agent.
+    let (ahr_events, _capture_dir) =
+        record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
+            .await?;
+    tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
+
+    // Phase 2a: obtain a version-exact schema template from the real binary.
+    let template_bytes = build_opencode_schema_template(&binary).await?;
+    tracing::info!(
+        "Built opencode schema template ({} bytes) from the pinned binary",
+        template_bytes.len()
+    );
+
+    // Phase 2b: synthesize an opencode.db from the AHR via the real writer.
+    let resume_dir = tempfile::tempdir()?;
+    let resume_home = resume_dir.path().join("home");
+    std::fs::create_dir_all(&resume_home)?;
+    let project_dir = resume_dir.path().join("project");
+    std::fs::create_dir_all(&project_dir)?;
+    init_git_repo(&project_dir)?;
+
+    let resume_session_id = format!("ses_{}", Uuid::new_v4().as_simple());
+    let project_cwd = project_dir.to_string_lossy().to_string();
+    let timeline = ahr_events_to_opencode_timeline(&ahr_events, &resume_session_id, &project_cwd);
+    assert!(
+        !timeline.events.is_empty(),
+        "AHR should yield at least one opencode timeline event"
+    );
+
+    let writer = OpenCodeSessionWriter::with_schema_template(template_bytes);
+    let session_content =
+        writer.generate_session_file(&timeline, timeline.len(), &timeline.session)?;
+
+    // OpenCode keeps a single SQLite store at
+    // <XDG_DATA_HOME>/opencode/opencode.db.
+    let opencode_data = resume_home.join(".local").join("share").join("opencode");
+    std::fs::create_dir_all(&opencode_data)?;
+    let db_path = opencode_data.join("opencode.db");
+    std::fs::write(&db_path, &session_content.bytes)?;
+    assert_opencode_db_contains_required_history(&db_path);
+
+    tracing::info!(
+        "Wrote opencode.db: {} ({} bytes, session id {})",
+        db_path.display(),
+        std::fs::metadata(&db_path)?.len(),
+        resume_session_id,
+    );
+
+    // Phase 3: start the LLM mock proxy and resume opencode.
+    let resume_scenario_path = resume_scenarios_dir().join("opencode_resume.yaml");
+    if !resume_scenario_path.exists() {
+        anyhow::bail!(
+            "Resume scenario not found: {}",
+            resume_scenario_path.display()
+        );
+    }
+
+    let port = allocate_port().await?;
+    let request_log = resume_dir.path().join("captured-requests.jsonl");
+
+    let mut orchestrator = TestOrchestrator::new()
+        .with_working_dir(resume_dir.path())
+        .with_spawn_timeout(Duration::from_secs(30))
+        .with_health_check_timeout(Duration::from_secs(10));
+
+    let proxy = orchestrator
+        .spawn_proxy_for_agent_with_options(
+            &resume_scenario_path,
+            port,
+            AgentType::OpenCode,
+            None,
+            Some(request_log.as_path()),
+        )
+        .await?;
+
+    tracing::info!(
+        "Proxy started on port {} (PID: {})",
+        proxy.port(),
+        proxy.pid()
+    );
+
+    let base_host = format!("http://127.0.0.1:{}", proxy.port());
+    let base_url = format!("{base_host}/v1");
+    let xdg_data = resume_home.join(".local").join("share");
+    let xdg_config = resume_home.join(".config");
+    let xdg_state = resume_home.join(".local").join("state");
+    std::fs::create_dir_all(&xdg_config)?;
+    std::fs::create_dir_all(&xdg_state)?;
+
+    let mut cmd = tokio::process::Command::new(&binary);
+    cmd.arg("run")
+        .arg("--session")
+        .arg(&resume_session_id)
+        .arg("-m")
+        .arg("openai/gpt-4")
+        .arg("Continue from where you left off")
+        .env("HOME", &resume_home)
+        .env("USERPROFILE", &resume_home)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("OPENAI_API_KEY", "test-ahr-resume-key")
+        .env("OPENAI_BASE_URL", &base_url)
+        .current_dir(&project_dir)
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    tracing::info!(
+        "Launching: {} run --session {} ...",
+        binary.display(),
+        resume_session_id
+    );
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            if let Err(e) = proxy.kill().await {
+                tracing::warn!("Failed to kill proxy: {}", e);
+            }
+            orchestrator.cleanup().await?;
+            anyhow::bail!("Failed to spawn OpenCode: {e}");
+        }
+    };
+
+    // Phase 4: opencode resumes and streams the whole `opencode_resume.yaml`
+    // conversation, so `run` does not terminate on its own. We only need proof
+    // that a RESUMED LLM request carried the migrated history, so poll the
+    // request log until some request contains the full AHR history (opencode may
+    // emit a small-model title request first that does not), then stop opencode.
+    let poll_budget = remaining_resume_phase_budget(resume_phase_started, "OpenCode")?
+        .min(Duration::from_secs(150));
+    let deadline = Instant::now() + poll_budget;
+    let (verification_passed, detail) = loop {
+        let (passed, detail) = verify_any_request_has_history(&request_log);
+        if passed {
+            break (true, detail);
+        }
+        if child.try_wait().ok().flatten().is_some() {
+            // opencode exited; do a final read of whatever it logged.
+            break verify_any_request_has_history(&request_log);
+        }
+        if Instant::now() >= deadline {
+            break (false, detail);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    tracing::info!("OpenCode resume verification: {}", detail);
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    if let Err(e) = proxy.kill().await {
+        tracing::warn!("Failed to kill proxy: {}", e);
+    }
+    orchestrator.cleanup().await?;
+
+    assert!(
+        verification_passed,
+        "No OpenCode resumed request contained the exact AHR-derived history: {detail}"
+    );
+
+    Ok(())
+}
+
+/// Scan EVERY request payload in `log_path` and return `(true, …)` if any of
+/// them carries the full AHR history (all [`REQUIRED_HISTORY_MARKERS`] plus tool
+/// history and a user+assistant conversation). Unlike
+/// [`verify_request_log_has_history`], which inspects only the first request,
+/// this tolerates opencode's leading small-model "title" request that does not
+/// replay the migrated conversation.
+fn verify_any_request_has_history(log_path: &Path) -> (bool, String) {
+    let Ok(log_content) = std::fs::read_to_string(log_path) else {
+        return (false, "Request log file does not exist".to_string());
+    };
+    if log_content.is_empty() {
+        return (false, "Request log is empty".to_string());
+    }
+
+    let mut request_count = 0usize;
+    let mut best_detail = String::from("no request carried the full history");
+    let stream = serde_json::Deserializer::from_str(&log_content).into_iter::<serde_json::Value>();
+    for value in stream.flatten() {
+        if value.get("type").and_then(serde_json::Value::as_str) != Some("request") {
+            continue;
+        }
+        let Some(payload) = value
+            .get("request")
+            .or_else(|| value.get("payload"))
+            .or_else(|| value.get("body"))
+        else {
+            continue;
+        };
+        request_count += 1;
+        let request_text = match serde_json::to_string(payload) {
+            Ok(text) => text,
+            Err(_) => continue,
+        };
+
+        let missing_markers = REQUIRED_HISTORY_MARKERS
+            .iter()
+            .copied()
+            .filter(|marker| !request_text.contains(marker))
+            .collect::<Vec<_>>();
+        let has_tool_history = request_text.contains("tool_use")
+            || request_text.contains("tool_result")
+            || request_text.contains("function_call")
+            || request_text.contains("local_shell_call")
+            || request_text.contains("Bash")
+            || request_text.contains("Read")
+            || request_text.contains("Write")
+            || request_text.contains("bash")
+            || request_text.contains("read");
+        let has_user_role = request_text.contains("\"role\":\"user\"")
+            || request_text.contains("\"role\": \"user\"");
+        let has_assistant_role = request_text.contains("\"role\":\"assistant\"")
+            || request_text.contains("\"role\": \"assistant\"");
+
+        if missing_markers.is_empty() && has_tool_history && has_user_role && has_assistant_role {
+            return (
+                true,
+                format!("request #{request_count} carried the full AHR history"),
+            );
+        }
+        best_detail = format!(
+            "request #{request_count}: missing_markers={missing_markers:?}, tool_history={has_tool_history}, user={has_user_role}, assistant={has_assistant_role}"
+        );
+    }
+
+    (
+        false,
+        format!("{request_count} request(s) logged; {best_detail}"),
+    )
+}
+
 /// M7 resume matrix for Claude Code — one sub-test per version listed in
 /// `AH_INSTALLED_CLAUDE_CODE_VERSIONS`, or a single `fallback` sub-test when
 /// the env var is unset. See `build.rs`. The generated tests reach back
@@ -3116,6 +3618,14 @@ mod resume_from_ahr_goose {
     include!(concat!(env!("OUT_DIR"), "/goose_resume_matrix.rs"));
 }
 
+/// SW2 resume matrix for OpenCode — one sub-test per version listed in
+/// `AH_INSTALLED_OPENCODE_VERSIONS`, or a single `fallback` sub-test when the
+/// env var is unset. See `build.rs`. Replaces the M8 `resume_from_ahr_opencode_gap`
+/// with real per-version resume coverage.
+mod resume_from_ahr_opencode {
+    include!(concat!(env!("OUT_DIR"), "/opencode_resume_matrix.rs"));
+}
+
 // ---------------------------------------------------------------------------
 // Agent-Test-Matrix-Completion M8 — resume-arm gaps (EXPLICIT, never silent)
 // ---------------------------------------------------------------------------
@@ -3132,12 +3642,11 @@ mod resume_from_ahr_goose {
 // per-version matrices generate a sub-test for every install incl. the newest;
 // pinning a single latest install yields exactly the `v<latest>` sub-test).
 //
-// The five M8 "other-matrix" agents have NO resume-capable native session writer:
+// goose (SW1) and opencode (SW2) now HAVE resume-capable SQLite session writers,
+// each covered by a per-version `resume_from_ahr_{goose,opencode}` matrix above.
+// The remaining M8 "other-matrix" agents still have NO resume-capable native
+// session writer:
 //
-//   * goose, opencode  — sessions live in a SQLite database the resume arm cannot
-//                        synthesize from AHR (see the file header's "Skip
-//                        Conditions"); a SQLite/native session migration is a
-//                        separate story.
 //   * gemini, qwen, copilot — persist no recoverable native session-event file at
 //                        all (they only tar their whole state dir).
 //
@@ -3167,17 +3676,10 @@ fn record_resume_arm_gap(agent: &str, reason: &str) -> Result<()> {
 // goose binary resumes from it. See the per-version `resume_from_ahr_goose`
 // matrix above (mirrors the claude/codex resume arms).
 
-/// M8 resume-arm GAP: opencode stores sessions in a SQLite database the resume
-/// arm cannot synthesize from AHR.
-#[tokio::test(flavor = "multi_thread")]
-async fn resume_from_ahr_opencode_gap() -> Result<()> {
-    init();
-    record_resume_arm_gap(
-        "opencode",
-        "resume arm needs a synthesizable native session file; opencode stores sessions in a \
-         SQLite database the resume arm cannot synthesize from AHR — see M8 non-goals.",
-    )
-}
+// Agent-Session-Scheme-Support SW2 removed the opencode resume-arm gap: opencode
+// now synthesizes a native SQLite `opencode.db` via `OpenCodeSessionWriter`
+// (schema-templated off the exact installed binary) and a real opencode binary
+// resumes from it. See the per-version `resume_from_ahr_opencode` matrix above.
 
 /// M8 resume-arm GAP: gemini persists no recoverable native session-event file.
 #[tokio::test(flavor = "multi_thread")]

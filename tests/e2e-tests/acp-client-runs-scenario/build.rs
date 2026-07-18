@@ -193,6 +193,24 @@ fn main() {
         },
     );
 
+    // Agent-Session-Scheme-Support SW2 — opencode resume arm. OpenCode
+    // synthesizes a native SQLite `opencode.db` from an AHR via
+    // `OpenCodeSessionWriter` (schema-templated off the exact installed binary)
+    // and a real opencode binary resumes from it (one sub-test per installed
+    // version, mirroring the goose/claude/codex resume arms).
+    write_matrix(
+        &out_dir,
+        "opencode_resume_matrix.rs",
+        Matrix {
+            tool_ident: "opencode",
+            env_var: "AH_INSTALLED_OPENCODE_VERSIONS",
+            per_install_fn: "run_resume_from_ahr_opencode_for_install",
+            fallback_fn: "run_resume_from_ahr_opencode_via_which",
+            top_level_test_prefix: "resume_from_ahr_opencode",
+            installs: &opencode_installs,
+        },
+    );
+
     // Agent-Test-Matrix-Completion M8 — native-TUI question matrix, LATEST
     // installed version only. Unlike the record/resume arms (one sub-test per
     // version), the native-TUI arm is expensive (real agent under a PTY), so it
