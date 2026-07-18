@@ -4,9 +4,9 @@
 
 * Document
   :PROPERTIES:
-  :status: in_progress
-  :next_steps: Execute M8 via the orchestrated sub-agent process (impl -> verify+commit -> self-review). M4 + M5 + M6 + M7 are COMPLETE: the proxy -> AHR tool-event bridge routes non-ACP / no-native-file agents' tool activity into the REST server's events.ahr, so the gemini, qwen AND copilot ScenarioExpectation assertions fire for real; and M7 now wires the per-version agreement matrices for ALL SEVEN agents into CI (.github/workflows/agent-version-matrix.yml) with the archive-coverage gate as a merge gate.
-  :current_milestone: M8 Latest version of every agent in the OTHER matrices (M7 CI wiring + AH_INSTALLED_* export are COMPLETE — the per-version matrix now runs automatically in CI, coverage gate is a merge gate).
+  :status: completed
+  :next_steps: ALL milestones (M1-M8) are COMPLETE pending the verification sub-agent's independent confirmation + commit. M8 (final) wired the LATEST installed version of every agent into the OTHER matrices: the resume arm covers claude-code/codex (per-version, latest included) + grok, and logs EXPLICIT ci_skip_tracker gaps for the five agents with no resume-capable native session writer (goose/opencode SQLite; gemini/qwen/copilot none); the native-TUI question matrix gained a build.rs-generated latest-version matrix that pins the newest install per agent (real round-trip for gemini/qwen; explicit applicability gap for goose/opencode/copilot). No new native session-format writers (M8 non-goal).
+  :current_milestone: M8 COMPLETE — Latest version of every agent in the OTHER matrices (resume + native-TUI). All eight milestones done.
   :last_updated: 2026-07-18
   :owner_process: orchestrated sub-agents (impl -> verify -> self-review), one milestone at a time
   :executive_summary: Close every remaining gap so the AHR session-file agreement test is the single multi-version vehicle that exercises EVERY session event type and interaction for EVERY auto-tracked agent (claude-code, codex, opencode, goose, gemini, qwen, copilot), across all in-window versions, on all platforms; and so the latest version of each agent is exercised by all the OTHER matrices too. Builds on Multi-Version-Agent-Compatibility (packaging + discovery already landed) and the opencode record-arm wiring already landed there.
@@ -231,9 +231,30 @@
 
 ** M8: Latest version of every agent in the OTHER matrices
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3, M4, M5, M6
    :END:
+
+   *Coverage summary (honest).* RESUME arm — the resume arm resumes an agent from
+   a NATIVE session file synthesized from an AHR recording, so it only covers
+   agents whose native session format the resume arm can WRITE:
+   claude-code (JSONL) + codex (rollout JSONL) are per-version matrices that
+   already cover the LATEST installed version (a single-install pin yields exactly
+   the ~v<latest>~ sub-test — verified: ~resume_from_ahr_codex::v0_144_1~ PASSES);
+   grok (chat_history.jsonl) is covered by ~e2e_grok_resume_from_checkpoint~. The
+   five M8 "other-matrix" agents are EXPLICIT resume-arm GAPS (logged via
+   ~ci_skip_tracker~, never silent): goose + opencode store sessions in a SQLite
+   database the resume arm cannot synthesize from AHR; gemini + qwen + copilot
+   persist no recoverable native session-event file at all. Building such writers
+   is an M8 NON-GOAL. NATIVE-TUI QUESTION matrix — a ~build.rs~-generated
+   latest-version matrix (~matrix_native_tui_latest_<agent>~) pins the NEWEST
+   installed version (by semver, reusing ~version_from_install_dir~) for gemini,
+   qwen, goose, opencode, copilot: StructuredChoice agents (gemini, qwen) drive a
+   real round-trip pinned to that binary; ApprovalPromptOnly agents (goose,
+   opencode, copilot) record an EXPLICIT applicability gap (their consent surface
+   is exercised by the dedicated RA-<agent> consent round-trips). Env-unset falls
+   back to ~which::which~ with a recorded soft-skip note (mirrors the record/resume
+   arms).
 
 *** Deliverables
     - Ensure the resume arm (~resume_from_ahr_matrix.rs~) and the native-TUI
@@ -645,3 +666,52 @@
     ~archive-coverage~ status check) cannot be exercised from a workstation — the
     workflow must run in CI to confirm those. No git commits by impl; no tests
     weakened/ignored; platform submodule untouched.
+  - 2026-07-18 M8 COMPLETED (impl): wired the LATEST installed version of every
+    agent into the OTHER matrices (resume arm + native-TUI question matrix),
+    reusing the existing install-dir resolution (~version_from_install_dir~ +
+    the M4/M5 npm-stem fix), with EXPLICIT ci_skip_tracker gaps (never silent)
+    where a resume-capable native session writer does not exist. RESUME ARM
+    (~tests/.../resume_from_ahr_matrix.rs~): the resume arm resumes an agent from
+    a NATIVE session file synthesized from AHR, so it only covers agents whose
+    native format it can WRITE — claude-code (JSONL) + codex (rollout JSONL) are
+    already per-version matrices whose LATEST install is covered (pinning a single
+    install yields exactly the ~v<latest>~ sub-test), and grok
+    (~chat_history.jsonl~) is covered by ~e2e_grok_resume_from_checkpoint~. Added
+    FIVE explicit gap sub-tests (~resume_from_ahr_{goose,opencode,gemini,qwen,
+    copilot}_gap~) via a shared ~record_resume_arm_gap~ helper. Exact recorded
+    reason strings: goose/opencode -> "resume arm needs a synthesizable native
+    session file; <agent> stores sessions in a SQLite database the resume arm
+    cannot synthesize from AHR — see M8 non-goals."; gemini/qwen/copilot ->
+    "resume arm needs a native session file; <agent> has none — see M8
+    non-goals." (each suffixed with "Building a native session-format writer for
+    the resume arm is an explicit Agent-Test-Matrix-Completion M8 non-goal;
+    logged as an EXPLICIT gap (never a silent skip).").  NATIVE-TUI QUESTION
+    MATRIX (~tests/.../matrix_native_tui.rs~ + ~build.rs~ +
+    ~src/native_tui_harness.rs~): ~build.rs~ now emits a LATEST-only matrix
+    (~matrix_native_tui_latest_<agent>~) for gemini, qwen, goose, opencode,
+    copilot — one ~v<latest>~ sub-test pinned to the newest install (new
+    ~latest_install~/~version_sort_key~ semver selectors) or a ~fallback~
+    (~which::which~ + soft ci_skip note) when the env var is unset. New harness
+    ~agent_binary_override~ pins the exact version by prepending the resolved
+    binary's dir to PATH for the recorder-launched agent (recorder execs via
+    ~sh -c~, so PATH resolves ~binary_name()~ to the pin). StructuredChoice
+    agents (gemini, qwen) drive the real pinned round-trip with honest
+    pass/tracked-skip; ApprovalPromptOnly agents (goose, opencode, copilot)
+    record an EXPLICIT applicability gap ("<agent> has no structured native-TUI
+    question surface ... the native-TUI QUESTION matrix does not apply. Its
+    native consent surface is exercised by the dedicated RA-<agent> consent
+    round-trip. Latest-version coverage note: <pinned binary> ...") — the latest
+    binary is still RESOLVED (proving install-dir resolution) before the gap is
+    logged. NO new native session-format writers (M8 non-goal); claude/codex NOT
+    reduced from all-versions (no weakening). VERIFICATION (nix develop,
+    ~AH_TEST_RESOURCE_GUARD=1~, sequential): ~cargo build --tests -p
+    acp-client-runs-scenario~ compiles; latest-version generation proven — with a
+    2-install ~AH_INSTALLED_GEMINI_VERSIONS~ (0.43.0;0.50.0) ~cargo nextest list~
+    shows ~matrix_native_tui_latest_gemini::v0_50_0~ (newest selected), others
+    ~::fallback~; REAL resume pass — ~resume_from_ahr_codex::v0_144_1~ (latest
+    codex pinned) "1 test run: 1 passed"; LOGGED gaps —
+    ~resume_from_ahr_{gemini,opencode}_gap~ "2 passed" with the exact reasons
+    above written to ~.ci-skipped-tests/~; NON-REGRESSION —
+    ~session_file_agreement_opencode::fallback~ (record arm) "1 passed".
+    ~ah lint~ = 0 errors. No git commits by impl; no tests weakened/ignored; no
+    new session-format writers; platform submodule untouched.
