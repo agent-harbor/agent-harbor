@@ -220,6 +220,14 @@ impl AgentLaunchConfig {
                         args.push("--resume".to_string());
                         args.push(session_path.to_string_lossy().to_string());
                     }
+                    AgentType::Gemini => {
+                        // Gemini CLI loads a synthesized auto-session
+                        // (`ConversationRecord` JSONL) non-interactively via
+                        // `--session-file <path>`; see
+                        // `ah_agents::gemini_session::GeminiSessionWriter`.
+                        args.push("--session-file".to_string());
+                        args.push(session_path.to_string_lossy().to_string());
+                    }
                     AgentType::Grok => {
                         if let Some(target) = resume_target {
                             args.push("--resume".to_string());
@@ -705,6 +713,16 @@ impl SessionForker {
             AgentType::Grok => {
                 let session_id = fork_session_id.unwrap_or(session_metadata.session_id.as_str());
                 grok_session_dir_for_workspace(workspace, session_id).join(GROK_CHAT_HISTORY_FILE)
+            }
+            AgentType::Gemini => {
+                // Gemini CLI keeps its auto-session under
+                // `~/.gemini/tmp/<projId>/chats/session-*.jsonl`; the per-project
+                // id is computed at runtime. For forked sessions we use a
+                // dedicated file loaded via `--session-file` (see the launch-arg
+                // match above), so the exact `<projId>` directory is not required.
+                // Keep in sync with `ah_agents::gemini_session::GeminiSessionWriter`
+                // (`file_extension()` == "jsonl").
+                base.join(".gemini").join("tmp").join("chats").join("forked-session.jsonl")
             }
             AgentType::MockAgent => {
                 // Mock agent for testing

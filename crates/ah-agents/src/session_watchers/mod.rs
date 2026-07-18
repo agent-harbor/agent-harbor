@@ -74,6 +74,7 @@
 
 pub mod claude_code;
 pub mod codex;
+pub mod gemini;
 pub mod goose;
 pub mod grok;
 pub mod opencode;
@@ -93,6 +94,7 @@ use tokio::sync::mpsc;
 // Re-exports for convenience
 pub use claude_code::ClaudeCodeSessionWatcher;
 pub use codex::CodexSessionWatcher;
+pub use gemini::GeminiSessionWatcher;
 pub use goose::GooseSessionWatcher;
 pub use grok::GrokSessionWatcher;
 pub use opencode::OpenCodeSessionWatcher;
@@ -492,6 +494,17 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         return AgentType::Grok;
     }
 
+    // Gemini CLI auto-session: ~/.gemini/tmp/<projId>/chats/session-<ts>-<id>.jsonl
+    if path_str.contains(".gemini/tmp/")
+        && path_str.contains("/chats/")
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("session-") && name.ends_with(".jsonl"))
+    {
+        return AgentType::Gemini;
+    }
+
     AgentType::Unknown("unknown".to_string())
 }
 
@@ -519,6 +532,7 @@ pub async fn create_watcher_for_path(
         AgentType::Goose => Box::new(GooseSessionWatcher::new(path.to_path_buf())),
         AgentType::OpenCode => Box::new(OpenCodeSessionWatcher::new(path.to_path_buf())),
         AgentType::Grok => Box::new(GrokSessionWatcher::new(path.to_path_buf())),
+        AgentType::Gemini => Box::new(GeminiSessionWatcher::new(path.to_path_buf())),
         AgentType::Unknown(name) => {
             return Err(SessionWatcherError::UnsupportedAgent(name.clone()));
         }

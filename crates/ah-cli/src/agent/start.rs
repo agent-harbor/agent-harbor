@@ -6824,6 +6824,14 @@ impl AgentStartArgs {
                 PathBuf::from(".local/share/opencode/storage/part"),
             ],
             AgentSoftware::Grok => vec![PathBuf::from(".grok/sessions")],
+            AgentSoftware::Gemini => vec![
+                // Gemini CLI persists per-project auto-sessions (and named
+                // checkpoints, logs, chats) under .gemini/tmp/<projId>/. Prune the
+                // whole temp root so supervised sessions do not leak across runs.
+                // See crates/ah-agents/src/gemini_session/session_writer.rs
+                // (auto-session `chats/session-*.jsonl`).
+                PathBuf::from(".gemini/tmp"),
+            ],
             _ => Vec::new(),
         }
     }

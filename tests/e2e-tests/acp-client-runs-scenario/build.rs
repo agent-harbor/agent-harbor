@@ -211,6 +211,25 @@ fn main() {
         },
     );
 
+    // Agent-Session-Scheme-Support SW3 — gemini resume arm. Gemini synthesizes a
+    // native auto-session (`ConversationRecord` JSONL) from an AHR via
+    // `GeminiSessionWriter` and a real gemini binary resumes from it
+    // non-interactively via `--session-file` (one sub-test per installed version,
+    // mirroring the goose/opencode resume arms). Replaces the M8
+    // `resume_from_ahr_gemini_gap`.
+    write_matrix(
+        &out_dir,
+        "gemini_resume_matrix.rs",
+        Matrix {
+            tool_ident: "gemini",
+            env_var: "AH_INSTALLED_GEMINI_VERSIONS",
+            per_install_fn: "run_resume_from_ahr_gemini_for_install",
+            fallback_fn: "run_resume_from_ahr_gemini_via_which",
+            top_level_test_prefix: "resume_from_ahr_gemini",
+            installs: &gemini_installs,
+        },
+    );
+
     // Agent-Test-Matrix-Completion M8 — native-TUI question matrix, LATEST
     // installed version only. Unlike the record/resume arms (one sub-test per
     // version), the native-TUI arm is expensive (real agent under a PTY), so it

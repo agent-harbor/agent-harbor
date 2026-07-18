@@ -7,7 +7,7 @@
   :status: in_progress
   :last_updated: 2026-07-18
   :next_steps: Execute SW1..SW4 (native session read+write writers for goose, opencode, gemini, qwen) via the orchestrated impl -> verify+commit -> self-review process, one milestone at a time. SW5 (copilot/cursor/amp) is blocked on credentialed runs / server-side session state and is documented, not built. A separate release-depth decision (all-time vs rolling window, and amp/cursor/grok forward-tracking) is pending the user and tracked in Agent-Test-Matrix-Completion follow-ups, not here.
-  :current_milestone: SW3 Gemini session read (watcher) + write (named checkpoint)
+  :current_milestone: SW4 Qwen session read + write (gemini fork)
   :owner_process: orchestrated sub-agents (impl -> verify -> self-review), one milestone at a time
   :executive_summary: Support the native session scheme of every AH-driven agent for BOTH reading (native session -> observed events, powering the record-arm AHR agreement) and writing (synthesize a native session from an AHR so the agent RESUMES from it, powering the resume arm). claude-code/codex/grok are already complete. This initiative adds real writers for goose (SQLite), opencode (version-gated JSON/SQLite), gemini (checkpoint), and qwen (gemini fork) — converting the Agent-Test-Matrix-Completion M8 resume-arm GAPS into real per-version resume coverage. copilot/cursor/amp are documented blockers (closed-source + credentialed runs / server-authoritative threads).
   :END:
@@ -118,7 +118,7 @@
 
 ** SW3: Gemini session read (watcher) + write (named checkpoint)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :END:
 *** Deliverables
@@ -230,6 +230,69 @@
     user/assistant conversation). Record-arm non-regression:
     ~session_file_agreement_opencode::v1_14_51~ PASS (75s). ah-agents opencode
     lib tests 16/16 pass. current_milestone -> SW3.
+  - 2026-07-18 SW3 completed. EMPIRICAL STEP-0 finding (corrects the stale
+    "checkpoint-only" hypothesis in this milestone's spec + Evidence base):
+    gemini's AUTO-SESSION ~~/.gemini/tmp/<projId>/chats/session-*.jsonl~ (a
+    ~ConversationRecord~ JSONL, first line metadata + one ~MessageRecord~ per
+    line; a ~gemini~ record carries ~content~ text AND ~toolCalls[]~ with
+    ~args~+~result~) IS a fully resumable native session WITH tool calls — the
+    earlier claim that ~--resume~/~--session-file~ "drops assistant functionCall
+    parts" is FIXED in the in-window releases. Verified against
+    ~third-party/gemini-cli~ at v0.43.0 AND v0.50.0: ~convertSessionToClientHistory~
+    (~packages/core/src/utils/sessionUtils.ts~) rebuilds BOTH the ~functionCall~
+    model parts and the matching ~functionResponse~ user parts from ~toolCalls[]~,
+    and ~gemini.tsx~ ~resolveSessionId~ loads it non-interactively via
+    ~--session-file <path>~ (or ~--resume~). Also confirmed empirically by
+    launching real gemini 0.47.0 with a synthesized ~--session-file~ and
+    capturing the outgoing native ~generateContent~ request — it contained the
+    full ~functionCall~/~functionResponse~ history. The NAMED CHECKPOINT
+    (~checkpoint-<tag>.json~ = ~{history: Content[]}~) is loadable ONLY via the
+    interactive ~/chat resume <tag>~ slash command (it is NOT a
+    ~ConversationRecord~, so ~--session-file~ rejects it), so it is untestable
+    non-interactively; the writer therefore targets the auto-session — the SAME
+    format the new read watcher parses (clean write→read round-trip) — rather than
+    the checkpoint. READ: added ~GeminiSessionWatcher~
+    (~crates/ah-agents/src/session_watchers/gemini.rs~) parsing
+    ~session-*.jsonl~ into user/assistant/tool-use/tool-result events (metadata
+    header, ~PartListUnion~ text flattening, ~toolCalls[]~ → ToolUse+ToolResult),
+    registered in ~session_watchers/mod.rs~ (module, re-export,
+    ~infer_agent_type_from_path~ for ~.gemini/tmp/**/chats/session-*.jsonl~,
+    ~create_watcher_for_path~). WRITE: added ~GeminiSessionWriter~
+    (~crates/ah-agents/src/gemini_session/~) synthesizing the ~ConversationRecord~
+    JSONL (~file_extension~ = ~jsonl~; grouped ~gemini~ turns with
+    ~content~+~toolCalls[]~ in gemini's ~{id,name,args,result,status}~ shape;
+    AH→gemini tool-name mapping ~Bash~→~run_shell_command~ etc.), registered in
+    ~session_writer_registry.rs~. Added the ~AgentType::Gemini~ variant to
+    ~ah_core::observed_events::AgentType~ and its exhaustive matches
+    (~session_forker.rs~ launch-args ~--session-file~ + fork path;
+    ~ah-cli/session_file_cmd.rs~ ~SessionFileAgent::Gemini~ full support;
+    ~ah-cli/agent/start.rs~ prune list ~.gemini/tmp~). Added a write→read
+    round-trip unit test (AH-synthesized ~session-*.jsonl~ replays through
+    ~GeminiSessionWatcher~ to identical events). Converted the M8
+    ~resume_from_ahr_gemini_gap~ into a real per-version resume matrix
+    (~build.rs~ ~gemini_resume_matrix.rs~ +
+    ~run_resume_from_ahr_gemini_{via_which,for_install,impl}~ +
+    ~mod resume_from_ahr_gemini~ + ~tests/scenarios/session/gemini_resume.yaml~);
+    the impl synthesizes the session from an AHR, launches real pinned gemini
+    with ~--session-file <path> -y --skip-trust -p~ against the mock proxy, and
+    asserts a resumed native ~generateContent~ request carries the full AHR
+    history. VERIFIED real resume for BOTH ends of the target range:
+    ~resume_from_ahr_gemini::v0_43_0~ PASS (19.9s) and
+    ~resume_from_ahr_gemini::v0_50_0~ PASS (7.3s) — "request #1 carried the full
+    AHR history" (all required markers + tool history + user/assistant
+    conversation). RECORD-ARM basis decision: KEPT ~ScenarioExpectation~ as the
+    gemini record-arm basis (non-regressing) — ~session_file_agreement_gemini::v0_50_0~
+    PASS (25.2s). The new watcher is the "native session-file watcher over a
+    parseable file" the M4 record-arm blocker named as the prerequisite for a
+    real AHR agreement; wiring gemini's non-ACP native-TUI record run to feed the
+    watcher into the AHR (~register_session_event~) so ScenarioExpectation asserts
+    (or NativeFile can be selected) is a bounded follow-up left for a later
+    change to avoid regressing the proven M4 coverage without running the full
+    native-TUI matrix. ah-agents gemini test surface 63/63 pass
+    (~cargo nextest run -p ah-agents -E 'test(gemini)'~); no stale gemini format
+    assertions exist in session_format_roundtrip / agent_resume_integration
+    (gemini was not previously covered there). ~cargo build -p ah-agents~ and
+    ~cargo build --tests -p acp-client-runs-scenario~ clean. current_milestone -> SW4.
   - 2026-07-18 Production session-forking fix. ~SessionForker::compute_session_path_for_metadata~
     (~crates/ah-core/src/session_forker.rs~) still targeted the stale
     per-session layouts for goose (~.local/share/goose/sessions/forked.jsonl~)

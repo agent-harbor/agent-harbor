@@ -42,6 +42,7 @@ use acp_client_runs_scenario::native_tui_harness::write_claude_onboarding_skip;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::port_allocator::allocate_port;
 use ah_agents::claude_code::{ClaudeContent, ClaudeContentBlock, ClaudeSessionEntry};
+use ah_agents::gemini_session::GeminiSessionWriter;
 use ah_agents::goose::GooseSessionWriter;
 use ah_agents::grok_session::{GrokSessionWriter, validate_grok_session_structure};
 use ah_agents::opencode_session::OpenCodeSessionWriter;
@@ -3642,13 +3643,21 @@ mod resume_from_ahr_opencode {
 // per-version matrices generate a sub-test for every install incl. the newest;
 // pinning a single latest install yields exactly the `v<latest>` sub-test).
 //
-// goose (SW1) and opencode (SW2) now HAVE resume-capable SQLite session writers,
-// each covered by a per-version `resume_from_ahr_{goose,opencode}` matrix above.
+// goose (SW1), opencode (SW2), and gemini (SW3) now HAVE resume-capable native
+// session writers, each covered by a per-version
+// `resume_from_ahr_{goose,opencode,gemini}` matrix above. (SW3 empirically
+// corrected the earlier "gemini has no native session" claim: gemini's
+// auto-session `~/.gemini/tmp/<projId>/chats/session-*.jsonl` — a
+// `ConversationRecord` JSONL with `toolCalls[]` — is resumable WITH tool calls
+// via `gemini --session-file`/`--resume`, because `convertSessionToClientHistory`
+// rebuilds the `functionCall`/`functionResponse` parts from `toolCalls[]`.)
 // The remaining M8 "other-matrix" agents still have NO resume-capable native
 // session writer:
 //
-//   * gemini, qwen, copilot — persist no recoverable native session-event file at
-//                        all (they only tar their whole state dir).
+//   * qwen — a gemini-cli fork with the same architecture; SW4 will reuse the
+//            gemini writer at `~/.qwen` paths.
+//   * copilot — persists no recoverable native session-event file at all
+//               (closed-source; only assessable via a credentialed run).
 //
 // Building such writers is an explicit M8 NON-GOAL. Rather than silently drop
 // these agents, each records an EXPLICIT `ci_skip_tracker` gap below so the
@@ -3681,14 +3690,359 @@ fn record_resume_arm_gap(agent: &str, reason: &str) -> Result<()> {
 // (schema-templated off the exact installed binary) and a real opencode binary
 // resumes from it. See the per-version `resume_from_ahr_opencode` matrix above.
 
-/// M8 resume-arm GAP: gemini persists no recoverable native session-event file.
-#[tokio::test(flavor = "multi_thread")]
-async fn resume_from_ahr_gemini_gap() -> Result<()> {
-    init();
-    record_resume_arm_gap(
-        "gemini",
-        "resume arm needs a native session file; gemini has none — see M8 non-goals.",
+// ---------------------------------------------------------------------------
+// AHR -> Gemini auto-session (`ConversationRecord` JSONL) conversion + resume (SW3)
+// ---------------------------------------------------------------------------
+
+/// Convert AHR `SessionEvent`s into an [`ObservedEventTimeline`] the
+/// [`GeminiSessionWriter`] serializes into a native gemini auto-session
+/// (`ConversationRecord` JSONL). Mirrors [`ahr_events_to_goose_timeline`].
+fn ahr_events_to_gemini_timeline(
+    events: &[ApiSessionEvent],
+    session_id: &str,
+    cwd: &str,
+) -> ObservedEventTimeline {
+    let metadata = SessionMetadata::new(session_id.to_string(), PathBuf::from(cwd))
+        .with_model("gemini-2.5-pro")
+        .with_provider("google");
+    let mut timeline = ObservedEventTimeline::new(CoreAgentType::Gemini, metadata);
+
+    let mut results: HashMap<String, (String, bool)> = HashMap::new();
+    for event in events {
+        if let ApiSessionEvent::ToolResult(tr) = event {
+            let exec_id = String::from_utf8_lossy(&tr.tool_execution_id).to_string();
+            let content = String::from_utf8_lossy(&tr.tool_output).to_string();
+            let is_error = matches!(tr.status, SessionToolStatus::Failed);
+            results.insert(exec_id, (content, is_error));
+        }
+    }
+
+    let mut seq = 0u64;
+    let mut next_seq = || {
+        let s = seq;
+        seq += 1;
+        s
+    };
+
+    for event in events {
+        match event {
+            ApiSessionEvent::UserInput(ui) => {
+                let content = String::from_utf8_lossy(&ui.content).to_string();
+                if content.is_empty() {
+                    continue;
+                }
+                timeline.push_event(ObservedEvent::new(
+                    format!("gemini-ahr-{}", next_seq()),
+                    ObservedEventKind::UserMessage { content },
+                    next_seq(),
+                ));
+            }
+            ApiSessionEvent::Thought(t) => {
+                let content = String::from_utf8_lossy(&t.thought).to_string();
+                if content.is_empty() {
+                    continue;
+                }
+                timeline.push_event(ObservedEvent::new(
+                    format!("gemini-ahr-{}", next_seq()),
+                    ObservedEventKind::AgentMessage {
+                        content,
+                        is_thinking: false,
+                    },
+                    next_seq(),
+                ));
+            }
+            ApiSessionEvent::ToolUse(tu) => {
+                let tool_name = String::from_utf8_lossy(&tu.tool_name).to_string();
+                let tool_args_str = String::from_utf8_lossy(&tu.tool_args).to_string();
+                let args: serde_json::Value =
+                    serde_json::from_str(&tool_args_str).unwrap_or(serde_json::json!({}));
+                let exec_id = String::from_utf8_lossy(&tu.tool_execution_id).to_string();
+                let (content, is_error) = results
+                    .get(&exec_id)
+                    .cloned()
+                    .unwrap_or_else(|| ("Tool execution was interrupted".to_string(), false));
+                let result = if is_error {
+                    AhToolResult::error(content)
+                } else {
+                    AhToolResult::success(content)
+                };
+                timeline.push_event(ObservedEvent::new(
+                    format!("gemini-ahr-{}", next_seq()),
+                    ObservedEventKind::ToolExecution {
+                        tool_name,
+                        args,
+                        result,
+                        duration_ms: 0,
+                    },
+                    next_seq(),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    timeline
+}
+
+/// Assert the synthesized gemini `session-*.jsonl` embeds every required AHR
+/// history marker so the resumed request cannot pass by chance.
+fn assert_gemini_session_contains_required_history(path: &Path) {
+    let content = std::fs::read_to_string(path).expect("read synthesized gemini session file");
+    let missing = REQUIRED_HISTORY_MARKERS
+        .iter()
+        .copied()
+        .filter(|marker| !content.contains(marker))
+        .collect::<Vec<_>>();
+    assert!(
+        missing.is_empty(),
+        "Synthesized gemini session file is missing required AHR history markers: {missing:?}"
+    );
+}
+
+/// Seed `<home>/.gemini/settings.json` so real gemini starts non-interactively
+/// (auth preselected, onboarding/update nags off, folder-trust disabled).
+fn write_gemini_resume_settings(home: &Path) -> Result<()> {
+    let gemini_dir = home.join(".gemini");
+    std::fs::create_dir_all(&gemini_dir).context("create resume .gemini dir")?;
+    let settings = serde_json::json!({
+        "general": {"disableAutoUpdate": true, "disableUpdateNag": true},
+        "ide": {"enabled": false, "hasSeenNudge": true},
+        "ui": {"hideTips": true},
+        "security": {
+            "auth": {"selectedType": "gemini-api-key"},
+            "folderTrust": {"enabled": false}
+        }
+    });
+    std::fs::write(
+        gemini_dir.join("settings.json"),
+        serde_json::to_string_pretty(&settings)?,
     )
+    .context("write resume .gemini/settings.json")?;
+    Ok(())
+}
+
+/// SW3 fallback entry point: resolve `gemini` via `which::which` when
+/// `AH_INSTALLED_GEMINI_VERSIONS` is unset at build time (tracked as a soft skip).
+#[allow(dead_code)]
+async fn run_resume_from_ahr_gemini_via_which(env_var: &str) -> Result<()> {
+    let test_name = ci_skip_tracker::current_test_name();
+    let reason = format!(
+        "{env_var} not set — resume_from_ahr_gemini matrix degraded to a \
+         single `which::which(\"gemini\")` fallback. Populate \
+         AH_INSTALLED_GEMINI_VERSIONS via the DIY / Nix dev shell to run the \
+         full per-version matrix."
+    );
+    tracing::warn!(test = %test_name, reason = %reason, "SW3 fallback");
+    ci_skip_tracker::record_skipped_test(&test_name, &reason);
+
+    assert_agent_binary("gemini");
+    let binary = which::which("gemini").context("gemini binary not on PATH")?;
+    run_resume_from_ahr_gemini_impl(binary, None, None).await
+}
+
+/// SW3 per-install entry point for Gemini. Resolves the versioned binary and
+/// drives the same resume assertion as the fallback path.
+#[allow(dead_code)]
+async fn run_resume_from_ahr_gemini_for_install(version: &str, install_dir: &str) -> Result<()> {
+    let install_path = PathBuf::from(install_dir);
+    let binary = acp_client_runs_scenario::version_matrix::resolve_agent_binary_in_install(
+        &install_path,
+        "gemini",
+    )?;
+    let archive_dir =
+        acp_client_runs_scenario::version_matrix::require_agent_archive_dir("gemini", version)?;
+    run_resume_from_ahr_gemini_impl(binary, Some(version.to_string()), Some(archive_dir)).await
+}
+
+/// Level 3 test body (SW3): record a session via AHR, synthesize a native gemini
+/// auto-session (`ConversationRecord` JSONL) via [`GeminiSessionWriter`], resume
+/// the real gemini binary from it non-interactively via `--session-file`, and
+/// verify a resumed LLM request contains the original conversation history.
+///
+/// STEP-0 empirical finding (see the SW3 status log): gemini reconstructs the
+/// `functionCall`/`functionResponse` history from the auto-session `toolCalls[]`
+/// (`convertSessionToClientHistory`), so `--session-file` resumes WITH tool
+/// calls — the interactive-only named checkpoint is not needed.
+async fn run_resume_from_ahr_gemini_impl(
+    binary: PathBuf,
+    version: Option<String>,
+    archive_dir: Option<PathBuf>,
+) -> Result<()> {
+    init();
+    let resume_phase_started = Instant::now();
+    match (&version, &archive_dir) {
+        (Some(ver), Some(dir)) => tracing::info!(
+            "Test: resume_from_ahr_gemini (version {}, binary {}, archive {})",
+            ver,
+            binary.display(),
+            dir.display(),
+        ),
+        _ => tracing::info!(
+            "Test: resume_from_ahr_gemini (fallback — no per-version binary pinned; binary {})",
+            binary.display(),
+        ),
+    }
+
+    let _ = assert_mock_agent_binary();
+
+    // Phase 1: record a session via REST server + mock-agent.
+    let (ahr_events, _capture_dir) =
+        record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
+            .await?;
+    tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
+
+    // Phase 2: synthesize a gemini auto-session JSONL from the AHR via the writer.
+    let resume_dir = tempfile::tempdir()?;
+    let resume_home = resume_dir.path().join("home");
+    std::fs::create_dir_all(&resume_home)?;
+    let project_dir = resume_dir.path().join("project");
+    std::fs::create_dir_all(&project_dir)?;
+    init_git_repo(&project_dir)?;
+    write_gemini_resume_settings(&resume_home)?;
+
+    let resume_session_id = Uuid::new_v4().to_string();
+    let project_cwd = project_dir.to_string_lossy().to_string();
+    let timeline = ahr_events_to_gemini_timeline(&ahr_events, &resume_session_id, &project_cwd);
+    assert!(
+        !timeline.events.is_empty(),
+        "AHR should yield at least one gemini timeline event"
+    );
+
+    let writer = GeminiSessionWriter::new();
+    let session_content =
+        writer.generate_session_file(&timeline, timeline.len(), &timeline.session)?;
+
+    // The session file is loaded by `gemini --session-file <abs path>`, which
+    // reads from any path (no per-project id discovery needed).
+    let session_path = resume_dir.path().join("ahr-session.jsonl");
+    std::fs::write(&session_path, &session_content.bytes)?;
+    assert_gemini_session_contains_required_history(&session_path);
+
+    tracing::info!(
+        "Wrote gemini session file: {} ({} bytes, session id {})",
+        session_path.display(),
+        std::fs::metadata(&session_path)?.len(),
+        resume_session_id,
+    );
+
+    // Phase 3: start the LLM mock proxy and resume gemini.
+    let resume_scenario_path = resume_scenarios_dir().join("gemini_resume.yaml");
+    if !resume_scenario_path.exists() {
+        anyhow::bail!(
+            "Resume scenario not found: {}",
+            resume_scenario_path.display()
+        );
+    }
+
+    let port = allocate_port().await?;
+    let request_log = resume_dir.path().join("captured-requests.jsonl");
+
+    let mut orchestrator = TestOrchestrator::new()
+        .with_working_dir(resume_dir.path())
+        .with_spawn_timeout(Duration::from_secs(30))
+        .with_health_check_timeout(Duration::from_secs(10));
+
+    let proxy = orchestrator
+        .spawn_proxy_for_agent_with_options(
+            &resume_scenario_path,
+            port,
+            AgentType::Gemini,
+            None,
+            Some(request_log.as_path()),
+        )
+        .await?;
+
+    tracing::info!(
+        "Proxy started on port {} (PID: {})",
+        proxy.port(),
+        proxy.pid()
+    );
+
+    // Gemini speaks its native `generateContent` protocol; GOOGLE_GEMINI_BASE_URL
+    // overrides the base host (no `/v1` suffix). See the record-arm native-TUI
+    // harness wiring.
+    let base_url = format!("http://127.0.0.1:{}", proxy.port());
+
+    let mut cmd = tokio::process::Command::new(&binary);
+    cmd.arg("--session-file")
+        .arg(&session_path)
+        .arg("--skip-trust")
+        .arg("-y")
+        .arg("-o")
+        .arg("text")
+        .arg("-p")
+        .arg("Continue from where you left off")
+        .env("HOME", &resume_home)
+        .env("USERPROFILE", &resume_home)
+        .env("GEMINI_API_KEY", "test-ahr-resume-key")
+        .env("GOOGLE_GEMINI_BASE_URL", &base_url)
+        .current_dir(&project_dir)
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    tracing::info!(
+        "Launching: {} --session-file {} -p ...",
+        binary.display(),
+        session_path.display()
+    );
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            if let Err(e) = proxy.kill().await {
+                tracing::warn!("Failed to kill proxy: {}", e);
+            }
+            orchestrator.cleanup().await?;
+            anyhow::bail!("Failed to spawn Gemini: {e}");
+        }
+    };
+
+    // Phase 4: gemini resumes and issues its first LLM request carrying the
+    // migrated history. Poll the request log until some request contains the full
+    // AHR history, then stop gemini (it may keep the process alive after the
+    // turn).
+    let poll_budget = remaining_resume_phase_budget(resume_phase_started, "Gemini")?
+        .min(Duration::from_secs(150));
+    let deadline = Instant::now() + poll_budget;
+    let (verification_passed, detail) = loop {
+        let (passed, detail) = verify_any_request_has_history(&request_log);
+        if passed {
+            break (true, detail);
+        }
+        if child.try_wait().ok().flatten().is_some() {
+            break verify_any_request_has_history(&request_log);
+        }
+        if Instant::now() >= deadline {
+            break (false, detail);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    tracing::info!("Gemini resume verification: {}", detail);
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    if let Err(e) = proxy.kill().await {
+        tracing::warn!("Failed to kill proxy: {}", e);
+    }
+    orchestrator.cleanup().await?;
+
+    assert!(
+        verification_passed,
+        "No Gemini resumed request contained the exact AHR-derived history: {detail}"
+    );
+
+    Ok(())
+}
+
+/// SW3 resume matrix for Gemini — one sub-test per version listed in
+/// `AH_INSTALLED_GEMINI_VERSIONS`, or a single `fallback` sub-test when the env
+/// var is unset. See `build.rs`. Replaces the M8 `resume_from_ahr_gemini_gap`
+/// with real per-version resume coverage: gemini synthesizes a native
+/// auto-session (`ConversationRecord` JSONL) via `GeminiSessionWriter` and a real
+/// gemini binary resumes from it non-interactively via `--session-file`.
+mod resume_from_ahr_gemini {
+    include!(concat!(env!("OUT_DIR"), "/gemini_resume_matrix.rs"));
 }
 
 /// M8 resume-arm GAP: qwen persists no recoverable native session-event file.
