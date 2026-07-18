@@ -27,7 +27,9 @@ use std::sync::Arc;
 use ah_core::{SessionEvent, ToolStatus};
 use ah_recorder::TerminalState;
 use ah_rest_api_contract::sharing::{ShareMode, ShareScope, SharedViewDescriptor};
-use ah_tui::agent_session_loop::{build_shared_view_session_deps, shared_view_banner_label};
+use ah_tui::agent_session_loop::{
+    build_shared_view_session_deps, shared_input_banner_label, shared_view_banner_label,
+};
 use ah_tui::session_viewer_deps::AgentSessionUiMode;
 use ah_tui::settings::Settings;
 use ah_tui::switchable::{ActiveUi, SwitchableSession};
@@ -179,15 +181,24 @@ fn tool_use(name: &str, exec_id: &str) -> SessionEvent {
 fn shared_view_deps_are_read_only_no_native_with_banner() {
     let descriptor = view_descriptor(ShareMode::View, false);
     let (_tx, rx) = crossbeam_channel::unbounded::<SessionEvent>();
-    let deps =
-        build_shared_view_session_deps(&descriptor, rx, Settings::default(), Theme::default());
+    // A `view` join supplies no input sink (`None`) → read-only.
+    let deps = build_shared_view_session_deps(
+        &descriptor,
+        rx,
+        Settings::default(),
+        Theme::default(),
+        None,
+    );
 
     // Starts in the Agent Activity timeline (there is no native view to switch to).
     assert_eq!(deps.ui_mode, AgentSessionUiMode::AgentActivity);
     // Read-only: no prompt sink, no task-entry composer, no keystroke sink, no
     // native PTY stream (S4 re-enables input for suggest/drive).
-    assert!(deps.prompt_tx.is_none(), "shared view is read-only in S3");
-    assert!(!deps.show_task_entry, "task-entry composer is hidden in S3");
+    assert!(deps.prompt_tx.is_none(), "a view join is read-only");
+    assert!(
+        !deps.show_task_entry,
+        "task-entry composer is hidden for view"
+    );
     assert!(deps.keystroke_tx.is_none());
     assert!(deps.live_pty_rx.is_none());
     // The joined event stream is the sole data source.
@@ -199,6 +210,116 @@ fn shared_view_deps_are_read_only_no_native_with_banner() {
     assert_eq!(
         deps.shared_view_banner.as_deref(),
         Some(" viewing shared session · view · live ")
+    );
+}
+
+/// S4 — a `suggest`/`drive` join re-enables the composer: the deps builder, given
+/// an input sink, sets `show_task_entry = true`, wires `prompt_tx` to that sink
+/// (so a composed submit reaches the network), and shows the interactive banner.
+/// A composed submit (what the loop's TaskEntry handler does — `prompt_tx.send`)
+/// arrives on the CLI's input channel.
+#[test]
+fn shared_suggest_and_drive_deps_enable_composer_and_route_input() {
+    for mode in [ShareMode::Suggest, ShareMode::Drive] {
+        let descriptor = view_descriptor(mode, false);
+        let (_evt_tx, evt_rx) = crossbeam_channel::unbounded::<SessionEvent>();
+        // The CLI's composer-submit sink (drained by the input-dispatch thread).
+        let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let deps = build_shared_view_session_deps(
+            &descriptor,
+            evt_rx,
+            Settings::default(),
+            Theme::default(),
+            Some(input_tx),
+        );
+
+        // Composer enabled and its submit sink wired.
+        assert!(
+            deps.show_task_entry,
+            "{mode:?}: the composer is shown for an interactive join"
+        );
+        let prompt_tx = deps
+            .prompt_tx
+            .as_ref()
+            .unwrap_or_else(|| panic!("{mode:?}: prompt_tx must be wired for an interactive join"));
+
+        // A composed submit (exactly `prompt_tx.send(text)` as the loop does) lands
+        // on the CLI's input channel for network dispatch.
+        prompt_tx.send("REMOTE_INPUT_TOKEN".to_string()).expect("send composed prompt");
+        assert_eq!(
+            input_rx.try_recv().ok(),
+            Some("REMOTE_INPUT_TOKEN".to_string()),
+            "{mode:?}: the composed submit must arrive on the shared-input channel"
+        );
+
+        // The interactive banner names the action (driving / suggesting).
+        let banner = deps.shared_view_banner.as_deref().unwrap_or("");
+        assert!(
+            banner.contains(mode.as_str()),
+            "{mode:?}: banner names the mode: {banner}"
+        );
+        let expected_verb = match mode {
+            ShareMode::Drive => "driving",
+            ShareMode::Suggest => "suggesting",
+            ShareMode::View => unreachable!(),
+        };
+        assert!(
+            banner.contains(expected_verb),
+            "{mode:?}: interactive banner names the action ({expected_verb}): {banner}"
+        );
+        // Still no native view / keystroke passthrough — the composer is the input.
+        assert!(deps.keystroke_tx.is_none());
+        assert!(deps.live_pty_rx.is_none());
+    }
+}
+
+/// Regression guard: a `drive` descriptor rendered read-only (the CLI's
+/// `--read-only` downgrade path supplies no input sink) stays read-only — the
+/// composer is hidden and `prompt_tx` is `None` even though the grant is drive.
+#[test]
+fn read_only_downgrade_keeps_drive_composer_disabled() {
+    let descriptor = view_descriptor(ShareMode::Drive, false);
+    let (_evt_tx, evt_rx) = crossbeam_channel::unbounded::<SessionEvent>();
+    let deps = build_shared_view_session_deps(
+        &descriptor,
+        evt_rx,
+        Settings::default(),
+        Theme::default(),
+        None,
+    );
+    assert!(
+        deps.prompt_tx.is_none(),
+        "--read-only downgrade must not wire the composer sink"
+    );
+    assert!(
+        !deps.show_task_entry,
+        "--read-only downgrade must hide the composer"
+    );
+    // With no input sink the banner is the passive viewing label, not "driving".
+    let banner = deps.shared_view_banner.as_deref().unwrap_or("");
+    assert!(
+        banner.contains("viewing"),
+        "read-only banner is the passive viewing label: {banner}"
+    );
+}
+
+/// The interactive banner names the action + mode, and flags redaction.
+#[test]
+fn interactive_banner_names_action_mode_and_redaction() {
+    let driving = shared_input_banner_label(&view_descriptor(ShareMode::Drive, false));
+    assert!(
+        driving.contains("driving") && driving.contains("drive"),
+        "{driving}"
+    );
+
+    let suggesting = shared_input_banner_label(&view_descriptor(ShareMode::Suggest, true));
+    assert!(
+        suggesting.contains("suggesting") && suggesting.contains("suggest"),
+        "{suggesting}"
+    );
+    assert!(
+        suggesting.contains("redacted"),
+        "redacted grantee stream is flagged: {suggesting}"
     );
 }
 

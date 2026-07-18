@@ -221,11 +221,13 @@ fn bare_id_with_token_and_server_classifies_to_remote_share() {
     );
 }
 
-/// The remote arms are intentionally deferred to a later stage: running the real
-/// `ah` binary against a `RemoteShare` target (a permalink) must fail fast with
-/// the honest "not yet implemented" message, with no network I/O attempted.
+/// A `RemoteShare` target (a permalink) is a real, implemented path (S3 view /
+/// S4 suggest+drive): running the `ah` binary against a permalink resolves the
+/// capability token over the network. Pointed at an unreachable host it must fail
+/// fast with a clear "could not reach the shared session" error and exit non-zero
+/// — never silently succeed or hang.
 #[test]
-fn remote_share_target_reports_not_yet_implemented() {
+fn remote_share_target_reports_unreachable_server() {
     let home = tempfile::tempdir().expect("tempdir");
     let output = std::process::Command::new(assert_cmd::cargo::cargo_bin("ah"))
         .args([
@@ -242,13 +244,13 @@ fn remote_share_target_reports_not_yet_implemented() {
 
     assert!(
         !output.status.success(),
-        "a remote share join is deferred and must exit non-zero; stdout:\n{}\nstderr:\n{}",
+        "a remote share join against an unreachable server must exit non-zero; stdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("not yet implemented"),
-        "expected the deferral message on stderr, got:\n{stderr}"
+        stderr.contains("could not reach the shared session"),
+        "expected the unreachable-server error on stderr, got:\n{stderr}"
     );
 }

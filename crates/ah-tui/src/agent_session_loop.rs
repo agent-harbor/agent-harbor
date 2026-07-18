@@ -234,18 +234,41 @@ pub fn build_follower_session_view_deps(
 /// * starts in `AgentActivity` and sets `native_terminal_seed = None` — so the
 ///   loop computes `has_native_view = false`, which suppresses the runtime
 ///   switch affordance and makes the toggle inert (the exact ACP suppression);
-/// * is read-only: `prompt_tx = None`, `show_task_entry = false`,
-///   `keystroke_tx = None`, `live_pty_rx = None` (S4 re-enables the composer for
-///   `suggest` / `drive`);
 /// * feeds the joined event stream via `live_session_event_rx`; and
 /// * shows a passive, non-interactive footer banner naming the share mode (and
 ///   noting redaction when the grantee stream is redaction-filtered).
+///
+/// **Read-only vs. interactive (S4).** `shared_input_tx` selects the mode:
+/// * `None` (a `view` join, or `--read-only`) keeps the S3 read-only shape —
+///   `prompt_tx = None`, `show_task_entry = false`, a passive "viewing …" banner;
+/// * `Some(tx)` (a `suggest` / `drive` join) re-enables the composer:
+///   `show_task_entry = true` and `prompt_tx = Some(tx)` so a composed submit is
+///   routed onto the caller's channel (the CLI drains it and dispatches to
+///   `POST /shared/{id}/drive` or `POST /sessions/{id}/suggestions`), plus an
+///   interactive "driving …" / "suggesting …" banner. There is still no native
+///   PTY view and no `keystroke_tx` — the structured composer is the only input.
+///
+/// The whole `shared_input_tx` seam is additive: passing `None` reproduces the
+/// exact S3 read-only deps, so every existing caller is unaffected.
 pub fn build_shared_view_session_deps(
     descriptor: &ah_rest_api_contract::sharing::SharedViewDescriptor,
     session_event_rx: crossbeam_channel::Receiver<ah_core::SessionEvent>,
     settings: crate::settings::Settings,
     theme: Theme,
+    // S4: composer-submit sink for a `suggest` / `drive` join. `None` ⇒ read-only
+    // (view / `--read-only`); `Some` ⇒ the composer is enabled and each submitted
+    // prompt is sent here for the CLI to dispatch to the network.
+    shared_input_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> AgentSessionDependencies {
+    // Interactivity is decided entirely by the presence of an input sink: the CLI
+    // only supplies one when the effective mode is `suggest`/`drive` and
+    // `--read-only` is not forcing view.
+    let interactive = shared_input_tx.is_some();
+    let banner = if interactive {
+        shared_input_banner_label(descriptor)
+    } else {
+        shared_view_banner_label(descriptor)
+    };
     let viewer_config = ViewerConfig {
         terminal_cols: 120,
         terminal_rows: 40,
@@ -278,10 +301,11 @@ pub fn build_shared_view_session_deps(
         ui_mode: AgentSessionUiMode::AgentActivity,
         activity_entries: Vec::new(),
         live_activity_rx: None,
-        // Read-only for S3: no prompt sink and no task-entry composer. S4 wires
-        // these for `suggest` / `drive`.
-        prompt_tx: None,
-        show_task_entry: false,
+        // S4: a `suggest`/`drive` join wires the composer submit onto the CLI's
+        // input channel (`prompt_tx`) and shows the task-entry composer; a `view`
+        // join (or `--read-only`) stays read-only (both `None`/`false`).
+        prompt_tx: shared_input_tx,
+        show_task_entry: interactive,
         terminal_link_spans: Vec::new(),
         workspace_root: None,
         // No live Share-popup seam / bound REST session for a joined grantee.
@@ -297,8 +321,9 @@ pub fn build_shared_view_session_deps(
         backlog_floor_rx: None,
         // The joined shared-session event stream — the sole data source here.
         live_session_event_rx: Some(session_event_rx),
-        // Passive read-only banner naming the mode (and redaction, when forced).
-        shared_view_banner: Some(shared_view_banner_label(descriptor)),
+        // The footer banner: passive "viewing …" for a read-only view, or the
+        // interactive "driving …" / "suggesting …" label for a composer join.
+        shared_view_banner: Some(banner),
     }
 }
 
@@ -321,6 +346,36 @@ pub fn shared_view_banner_label(
             descriptor.mode.as_str(),
             phase
         )
+    }
+}
+
+/// Build the footer banner for an **interactive** joined shared session (S4 —
+/// `suggest` / `drive`). Names the action the composer performs ("driving" /
+/// "suggesting") plus the effective mode and live/replay phase, and notes
+/// redaction when the grantee stream is redaction-filtered. The banner is still a
+/// passive, non-interactive label (`set_acp_info_label`); the composer, not the
+/// banner, is the input surface. Padded to match the other footer slot labels.
+pub fn shared_input_banner_label(
+    descriptor: &ah_rest_api_contract::sharing::SharedViewDescriptor,
+) -> String {
+    use ah_rest_api_contract::sharing::ShareMode;
+    let verb = match descriptor.mode {
+        ShareMode::Drive => "driving shared session",
+        ShareMode::Suggest => "suggesting to shared session",
+        // Not reached for an interactive join (the CLI only supplies an input
+        // sink for suggest/drive), but keep the label honest if it ever is.
+        ShareMode::View => "viewing shared session",
+    };
+    let phase = if descriptor.live { "live" } else { "replay" };
+    if descriptor.redacted {
+        format!(
+            " {} · {} · {} · redacted ",
+            verb,
+            descriptor.mode.as_str(),
+            phase
+        )
+    } else {
+        format!(" {} · {} · {} ", verb, descriptor.mode.as_str(), phase)
     }
 }
 
