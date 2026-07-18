@@ -6811,6 +6811,13 @@ impl AgentStartArgs {
                 PathBuf::from(".local/state/goose/logs"),
             ],
             AgentSoftware::Opencode => vec![
+                // Current opencode (1.2+) stores the whole session in a single
+                // SQLite db at .local/share/opencode/opencode.db — a SIBLING of
+                // the legacy sessions/ and storage/ dirs below, so it must be
+                // listed explicitly or the SQLite session leaks across
+                // supervised runs. See crates/ah-agents/src/opencode_session/
+                // session_writer.rs (file_extension "db", opencode.db).
+                PathBuf::from(".local/share/opencode/opencode.db"),
                 PathBuf::from(".local/share/opencode/sessions"),
                 PathBuf::from(".local/share/opencode/storage/session"),
                 PathBuf::from(".local/share/opencode/storage/message"),
@@ -13059,6 +13066,9 @@ trust_level = "trusted"
         let part_path =
             home.path().join(".local/share/opencode/storage/part/msg_test/prt_test.json");
         let legacy_session_path = home.path().join(".local/share/opencode/sessions/ses_old.json");
+        // Current opencode (1.2+) SQLite session store — a sibling file of the
+        // sessions/ and storage/ dirs; must be pruned too.
+        let db_path = home.path().join(".local/share/opencode/opencode.db");
 
         for path in [
             &auth_path,
@@ -13067,6 +13077,7 @@ trust_level = "trusted"
             &message_path,
             &part_path,
             &legacy_session_path,
+            &db_path,
         ] {
             tokio::fs::create_dir_all(path.parent().unwrap())
                 .await
@@ -13083,7 +13094,7 @@ trust_level = "trusted"
         .await;
 
         assert_eq!(report.failed_paths, 0);
-        assert_eq!(report.removed_paths, 4);
+        assert_eq!(report.removed_paths, 5);
         assert!(auth_path.exists(), "OpenCode auth must be preserved");
         assert!(
             model_path.exists(),
@@ -13104,6 +13115,10 @@ trust_level = "trusted"
         assert!(
             !home.path().join(".local/share/opencode/sessions").exists(),
             "legacy OpenCode session files should be pruned"
+        );
+        assert!(
+            !db_path.exists(),
+            "OpenCode SQLite session store (opencode.db) should be pruned"
         );
     }
 
