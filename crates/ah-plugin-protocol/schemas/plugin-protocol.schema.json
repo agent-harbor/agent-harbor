@@ -81,6 +81,14 @@
     {
       "if": { "properties": { "method": { "const": "slot/frame" } }, "required": ["method"] },
       "then": { "properties": { "params": { "$ref": "#/$defs/SlotFrameParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "service/invoke" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/ServiceInvokeParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "service/result" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/ServiceResultParams" } } }
     }
   ],
   "$defs": {
@@ -414,6 +422,29 @@
         "web": { "type": "string" },
         "tui": { "type": "string" },
         "box": { "$ref": "#/$defs/Size" }
+      },
+      "additionalProperties": true
+    },
+    "ServiceInvokeParams": {
+      "type": "object",
+      "description": "Broker -> provider: a host-brokered cross-plugin service call. The interface is the negotiated name@major.minor. additionalProperties is true so a newer-minor peer's unknown fields are preserved, not rejected.",
+      "required": ["requestId", "interface", "method", "args"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "interface": { "type": "string" },
+        "method": { "type": "string" },
+        "args": {}
+      },
+      "additionalProperties": true
+    },
+    "ServiceResultParams": {
+      "type": "object",
+      "description": "Provider -> broker: the result of a brokered service call. Exactly one of value/error is set. Unknown fields are preserved.",
+      "required": ["requestId"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "value": {},
+        "error": { "type": "string" }
       },
       "additionalProperties": true
     }

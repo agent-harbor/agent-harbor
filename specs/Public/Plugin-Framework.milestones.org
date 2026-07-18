@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement X4 — services & composition: provides/consumes with versioned interfaces and cardinality, host-brokered cross-plugin calls (service/invoke, service/result) with capability + rate-limit enforcement, the credential-ownership property, and version negotiation for service interfaces. Builds on the extension points and tier gating delivered in X3.
+  :next_steps: Implement X5 — the repo-stats worked example plus its providers: define the forge.provider / ci.provider interfaces (drafted in Forge-CI-Provider-Contracts.md) as concrete provider plugins over the X4 service registry, the CI per-file custom-metrics scheme, and the platform-agnostic repo-stats aggregator that composes them through the host-brokered registry handle with zero platform-specific code. Builds on the services & composition layer delivered in X4.
   :last_updated: 2026-07-18
-  :current_milestone: X3
+  :current_milestone: X4
   :executive_summary: Planned (EXPERIMENTAL): a marketplace plugin framework that lets packages contribute live UI to the Analytics screen (and later the activity feed, inbox, and inline slots) via one frame mechanism, compose through host-brokered service interfaces, and store per-plugin time series — validated end to end by an abstract repo-stats plugin over swappable forge/CI providers. All contracts are unstable until the final stabilization milestone.
   :END:
 
@@ -185,26 +185,29 @@
 
 ** X4: Services & Composition
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :external_prereqs: X1
    :END:
 
 *** Deliverables
-    - [ ] =provides= / =consumes= in the manifest with versioned interfaces and cardinality; the host resolves consumers to providers at load and hands over a registry handle (=forges.detect(repo) → [provider…]=), mirroring the [[file:../../crates/cloud-providers][cloud-providers]] ProviderRegistry / [[file:../../crates/ah-agents][ah-agents]] AgentExecutor idiom
-    - [ ] Host-brokered cross-plugin calls (=service/invoke= / =service/result=) with capability + rate-limit enforcement at the boundary; NO peer-to-peer calls
-    - [ ] The credential-ownership property: a consumer reaches provider data only through the broker and never holds the provider's secrets
-    - [ ] Version negotiation + unknown-field preservation for service interfaces (same discipline as the host protocol)
+    - [X] =provides= / =consumes= in the manifest with versioned interfaces and cardinality; the host resolves consumers to providers at load and hands over a registry handle (=forges.detect(repo) → [provider…]=), mirroring the [[file:../../crates/cloud-providers][cloud-providers]] ProviderRegistry / [[file:../../crates/ah-agents][ah-agents]] AgentExecutor idiom (=crates/ah-plugin-protocol/src/services.rs= — =ServiceInterface=/=VersionReq=/=Cardinality=, =parse_provides=/=parse_consumes=, =ServiceHost::register_provider=/=bind_consumer=/=resolve=, and the =RegistryHandle= with =providers()=/=detect()=; mirrored host-side in =js-libs/plugin-host/src/services.ts=)
+    - [X] Host-brokered cross-plugin calls (=service/invoke= / =service/result=) with capability + rate-limit enforcement at the boundary; NO peer-to-peer calls (=ServiceHost::invoke= is the sole call path — structural tenant-enablement + consume-grant check + fixed-window =RateLimit=, then dispatch to the provider handler; every hop is recorded in the =BrokeredCall= audit log; a =ProviderRef= carries identity only, no callable, so there is no peer path; wire types =ServiceInvokeParams=/=ServiceResultParams= with flattened unknown-field catch-alls + schema defs)
+    - [X] The credential-ownership property: a consumer reaches provider data only through the broker and never holds the provider's secrets (the provider handler runs in the PROVIDER's =CallContext=, so only it reads the provider's secret via the X2 =SecretStore=/=CapabilityBroker=; the consumer receives only the normalized value and, lacking the grant, cannot read the secret by name)
+    - [X] Version negotiation + unknown-field preservation for service interfaces (same discipline as the host protocol) (=services::negotiate= — same-major, agree on the lower minor; =ServiceInvokeParams=/=ServiceResultParams= preserve unknown newer-minor fields across a serialize round-trip and validate against the shared schema)
 
 *** Verification
     - test_name: test_consumer_bound_to_registered_providers
-      description: A consumer with cardinality "many" receives a registry handle enumerating all registered providers of the interface
-      status: pending
+      file: crates/ah-plugin-protocol/tests/services.rs
+      description: A consumer with cardinality "many" receives a registry handle enumerating all registered providers of the interface (adding a second provider makes it appear with no consumer change); mirrored in js-libs/plugin-host/tests/services.test.ts
+      status: passing
     - test_name: test_cross_plugin_call_is_brokered_and_scoped
-      description: A service call routes through the host, is capability-checked and rate-limited, and never occurs peer-to-peer
-      status: pending
+      file: crates/ah-plugin-protocol/tests/services.rs
+      description: A service call routes through the host (recorded in the broker audit log), is capability-checked and rate-limited (a rate-limit breach is rejected), and never occurs peer-to-peer; a non-consumer and a cross-tenant consumer are denied at the boundary; mirrored in js-libs/plugin-host/tests/services.test.ts
+      status: passing
     - test_name: test_consumer_cannot_access_provider_secret
-      description: The consumer obtains normalized data via the broker but has no access to the provider's credential
-      status: pending
+      file: crates/ah-plugin-protocol/tests/services.rs
+      description: The consumer obtains normalized data via the broker but has no access to the provider's credential (the secret value never appears in the result and a direct read by the consumer is denied at the capability boundary); mirrored in js-libs/plugin-host/tests/services.test.ts
+      status: passing
 
 ** X5: repo-stats Worked Example + Providers + CI Metrics
    :PROPERTIES:

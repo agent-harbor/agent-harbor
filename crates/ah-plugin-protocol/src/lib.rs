@@ -33,6 +33,7 @@ pub mod relay;
 pub mod sanitize;
 pub mod schema;
 pub mod secrets;
+pub mod services;
 pub mod slot;
 pub mod timeseries;
 pub mod webhook;
@@ -62,6 +63,12 @@ pub use messages::{
 pub use poll::{CursorStore, InMemoryCursorStore, PollCursor, PollItem, PollScheduler};
 pub use sanitize::{is_neutralized, sanitize_item_text};
 pub use secrets::SecretStore;
+pub use services::{
+    BrokeredCall, CallOutcome, Cardinality, ConsumeRequirement, InterfaceVersion,
+    ProvideDeclaration, ProviderContext, ProviderHandler, ProviderRef, RateLimit, RegistryHandle,
+    RepoRef, ServiceError, ServiceHost, ServiceInterface, ServiceInvokeParams, ServiceResultParams,
+    SupportsRepo, VersionReq, negotiate as negotiate_interface, parse_consumes, parse_provides,
+};
 pub use slot::{PlacedSlot, SlotLocation, clamp_frame_text, place_slot};
 pub use timeseries::{QueriedPoint, StoredPoint, TimeseriesResult, TimeseriesStore};
 pub use webhook::{WEBHOOK_SIGNATURE_HEADER, WebhookError, verify_webhook};
