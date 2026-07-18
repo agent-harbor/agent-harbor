@@ -91,23 +91,36 @@ from agent_versions_common import (  # noqa: E402  # type: ignore[import-not-fou
     CURSOR_PLATFORMS,
     DEFAULT_ENV_FILE,
     DEFAULT_NIX_FILE,
+    GROK_DOWNLOAD_URL_TEMPLATE,
+    GROK_NIX_DEFAULT_KEY,
+    GROK_NIX_LIST_KEY,
+    GROK_NIX_SHA_KEY,
+    GROK_PLATFORMS,
     REPO_ROOT,
     TOOLS,
     WINDOW_DAYS,
     classify_release_versions,
     cursor_version_key,
     discover_cursor_versions,
+    discover_grok_versions,
+    enumerate_grok_recent,
     extract_version,
     fetch_cursor_latest_version,
+    fetch_grok_stable_version,
     fetch_npm_registry,
     fetch_releases,
+    grok_minor,
+    grok_version_key,
     load_cached_cursor_latest,
+    load_cached_grok_available,
+    load_cached_grok_stable,
     load_releases,
     parse_env_scalar,
     parse_iso8601,
     parse_nix_string_list,
     parse_versions_list,
     prune_cursor_versions,
+    prune_grok_versions,
     read_env_file,
     rewrite_nix_string_list,
     rewrite_nix_string_scalar,
@@ -1096,6 +1109,84 @@ def apply_cursor_nix_updates(
     return nix_text, True
 
 
+def _grok_platform_sha256(sha_source: "ChecksumSource", version: str, platform: str) -> str:
+    """sha256 (hex) of grok's bare per-platform binary for `version`/`platform`.
+
+    Cache mode reads checksums.json under tool slug `grok`; live mode downloads
+    x.ai/cli/grok-<version>-<platform> and hashes it.
+    """
+    if sha_source._cache_dir is not None:  # noqa: SLF001 — same-module helper reuse
+        value = sha_source.lookup_cached("grok", version, platform)
+        if value is None:
+            raise RuntimeError(
+                f"cache mode: no sha256 for grok/{version}/{platform} in "
+                f"{sha_source._cache_dir}/checksums.json"  # noqa: SLF001
+            )
+        return value
+    url = GROK_DOWNLOAD_URL_TEMPLATE.format(version=version, platform=platform)
+    body = ChecksumSource._fetch_bytes(url)  # noqa: SLF001
+    if body is None:
+        raise RuntimeError(f"grok asset not found: {url}")
+    return hashlib.sha256(body).hexdigest()
+
+
+def apply_grok_nix_updates(
+    nix_text: str,
+    sha_source: "ChecksumSource",
+    cache_dir: Optional[Path],
+) -> Tuple[str, bool]:
+    """Roll the grok version list/default/sha256 in `nix_text` forward.
+
+    Grok (xAI) is a vendor-CDN, nix-only tool with no release feed and NO
+    per-version publish dates. Discovery reads the stable channel pointer and
+    enumerates the newest current-minor patches; pruning drops any version
+    outside the current minor (xAI purges old minors → 404) and caps to the
+    forward-capture window. Its sha attrset has the same per-version ->
+    {platform: hex} shape as claude-code/cursor, so those renderers are reused.
+    Returns (new_text, changed).
+    """
+    existing = parse_nix_string_list(nix_text, GROK_NIX_LIST_KEY)
+    if cache_dir is not None:
+        stable = load_cached_grok_stable(cache_dir)
+        available = load_cached_grok_available(cache_dir)
+        if available is None and stable is not None:
+            available = enumerate_grok_recent(stable, probe=lambda *_a, **_k: False)
+            if stable not in available:
+                available = sorted({*available, stable}, key=grok_version_key)
+    else:
+        stable = fetch_grok_stable_version()
+        available = enumerate_grok_recent(stable) if stable else []
+
+    current_minor = grok_minor(stable) if stable else None
+    new_versions = prune_grok_versions(
+        discover_grok_versions(available or [], existing), current_minor
+    )
+    if not new_versions or new_versions == existing:
+        return nix_text, False
+
+    nix_text = rewrite_nix_string_list(nix_text, GROK_NIX_LIST_KEY, new_versions)
+
+    sha_start, sha_end, indent = _find_nix_attrset(nix_text, GROK_NIX_SHA_KEY)
+    sha_body_start = nix_text.find("{", sha_start) + 1
+    sha_body = nix_text[sha_body_start:sha_end - 2]
+    entries = _parse_existing_claude_sha(sha_body)
+    keep = set(new_versions)
+    for stale in [v for v in entries if v not in keep]:
+        entries.pop(stale, None)
+    for version in new_versions:
+        if version not in entries:
+            entries[version] = {
+                platform: _grok_platform_sha256(sha_source, version, platform)
+                for platform in GROK_PLATFORMS
+            }
+    rebuilt = _rebuild_claude_sha_attrset(indent, entries)
+    nix_text = nix_text[:sha_start] + rebuilt + nix_text[sha_end:]
+
+    default = stable if stable in new_versions else sorted(new_versions, key=grok_version_key)[-1]
+    nix_text = rewrite_nix_string_scalar(nix_text, GROK_NIX_DEFAULT_KEY, default)
+    return nix_text, True
+
+
 def apply_nix_updates(
     nix_text: str,
     tool: dict,
@@ -1395,6 +1486,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         nix_text, sha_source, now, args.window_days, args.cache
     )
     if cursor_changed:
+        changes_made = True
+
+    # Grok is likewise a non-github/npm, nix-only tool handled outside the TOOLS
+    # loop (vendor CDN, no release feed and no per-version publish dates —
+    # discovered from the stable channel pointer + a current-minor patch probe).
+    nix_text, grok_changed = apply_grok_nix_updates(nix_text, sha_source, args.cache)
+    if grok_changed:
         changes_made = True
 
     if not changes_made:

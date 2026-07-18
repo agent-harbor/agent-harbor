@@ -193,10 +193,81 @@ def test_cursor_latest_build_proposed_in_nix() -> None:
                 )
 
 
+def test_grok_current_minor_patch_proposed_in_nix() -> None:
+    """Grok's newest current-minor patch is proposed as an agent-versions.nix diff.
+
+    Grok (xAI) is a vendor-CDN, nix-only agent with no release feed and no
+    per-version publish dates. Discovery reads the stable channel pointer
+    (cache: grok-stable.txt) plus the available current-minor patch list
+    (cache: grok-available.txt) and unions the newest patches into the existing
+    grok list. The GitHub env stays no-op.
+    """
+    with tempfile.TemporaryDirectory(prefix="ah-discover-grok-") as tmp:
+        tmp_path = Path(tmp)
+        env_path = tmp_path / "toolchain-versions.env"
+        _write_env_file(
+            env_path,
+            ",".join(EXPECTED_IN_WINDOW_CLAUDE),
+            ",".join(EXPECTED_IN_WINDOW_CODEX),
+        )
+        nix_path = tmp_path / "agent-versions.nix"
+        nix_path.write_text(
+            "{\n"
+            '  grok-default = "0.2.103";\n'
+            "  grok = [\n"
+            '    "0.2.102"\n'
+            '    "0.2.103"\n'
+            "  ];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        cache_dir = tmp_path / "cache"
+        cache_dir.mkdir()
+        for name in ("claude-code-releases.json", "codex-releases.json"):
+            src = FIXTURE_DIR / name
+            if src.exists():
+                (cache_dir / name).write_bytes(src.read_bytes())
+        (cache_dir / "grok-stable.txt").write_text("0.2.104\n", encoding="utf-8")
+        (cache_dir / "grok-available.txt").write_text(
+            "0.2.102\n0.2.103\n0.2.104\n", encoding="utf-8"
+        )
+
+        result = subprocess.run(
+            [
+                sys.executable, str(SCRIPT),
+                "--env-file", str(env_path),
+                "--nix-file", str(nix_path),
+                "--cache", str(cache_dir),
+                "--now", NOW_ISO,
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        if result.returncode != 0:
+            raise TestFailure(
+                f"discover-agent-versions.py exited {result.returncode}\n"
+                f"stdout={result.stdout!r}\nstderr={result.stderr!r}"
+            )
+        stdout = result.stdout
+        for want in (
+            '+    "0.2.104"',
+            '+  grok-default = "0.2.104";',
+        ):
+            if want not in stdout:
+                raise TestFailure(
+                    f"expected grok diff line missing:\nwant {want!r}\ngot:\n{stdout}"
+                )
+        for marker in ("+DIY_CLAUDE_CODE_VERSIONS", "+DIY_CODEX_VERSIONS"):
+            if marker in stdout:
+                raise TestFailure(
+                    f"unexpected GitHub diff {marker!r} in grok-only test:\n{stdout}"
+                )
+
+
 def main() -> int:
     test_last_two_months_cut_proposes_new_versions()
     test_no_new_versions_prints_noop_sentinel()
     test_cursor_latest_build_proposed_in_nix()
+    test_grok_current_minor_patch_proposed_in_nix()
     print("ok")
     return 0
 

@@ -51,6 +51,7 @@ pub const SUPPORTED_TOOLS: &[&str] = &[
     "gemini",
     "qwen",
     "copilot",
+    "grok",
 ];
 
 /// Options for [`record_archive`]. All paths that are `None` fall back to
@@ -141,6 +142,7 @@ pub fn discover_install_dir(
         "gemini" => "AH_INSTALLED_GEMINI_VERSIONS",
         "qwen" => "AH_INSTALLED_QWEN_VERSIONS",
         "copilot" => "AH_INSTALLED_COPILOT_VERSIONS",
+        "grok" => "AH_INSTALLED_GROK_VERSIONS",
         other => bail!("no AH_INSTALLED_*_VERSIONS env var known for tool `{other}`"),
     };
 
@@ -327,6 +329,7 @@ pub fn record_archive(
                         "gemini" => "GEMINI",
                         "qwen" => "QWEN",
                         "copilot" => "COPILOT",
+                        "grok" => "GROK",
                         _ => unreachable!("validate_tool_slug rejected other tools"),
                     }
                 );

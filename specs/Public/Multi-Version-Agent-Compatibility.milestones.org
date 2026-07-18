@@ -764,8 +764,15 @@
 
 ** FOLLOW-UPS (box-doable later; not blocking)
 
-   - *amp / cursor / grok:* keep as single "current" pins; document that they
-     are intentionally excluded from the rolling matrix.
+   - *cursor / grok (LANDED):* now on the rolling per-version matrix as
+     vendor-CDN, forward-capture agents (no release feed, no per-version dates).
+     Cursor tracks the latest install-page lab build; grok tracks a bounded
+     recent slice of the current minor (=x.ai/cli/stable= + a =grok-<minor>.<N>=
+     probe, since xAI purges old minors). See ``scripts/agent_versions_common.py``
+     (=CURSOR_*= / =GROK_*=) and the grok M21 milestone in
+     [[file:Grok-Build-Integration.milestones.org][Grok-Build-Integration]].
+   - *amp:* keep as a single "current" pin; document that it is intentionally
+     excluded from the rolling matrix.
    - *M8x automation (LANDED):* ``.github/workflows/update-agent-versions.yml``
      now passes its ``agents`` dispatch input through to
      ``update-agent-versions.py --agents`` and its PR summary reports every

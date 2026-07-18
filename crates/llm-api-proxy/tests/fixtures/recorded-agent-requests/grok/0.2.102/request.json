@@ -9,7 +9,7 @@
       "type": "message"
     },
     {
-      "content": "<user_query>\nReply with exactly: matcher-ok. Do not use any tools.\n</user_query>",
+      "content": "<user_query>\nCreate a string helpers module for the project. Read the existing config, search for related patterns, list the source files, then create and refine the module. Run tests to verify everything works.\n</user_query>",
       "role": "user",
       "type": "message"
     }
@@ -20,6 +20,7 @@
     "summary": "concise"
   },
   "store": false,
+  "stream": true,
   "temperature": 1.0,
   "tool_choice": {
     "name": "session_title",

@@ -172,6 +172,78 @@
         assert builtins.elem agentVersions.cursor-default agentVersions.cursor;
         cursor-versions.${agentVersions.cursor-default};
 
+      # Grok CLI (xAI) has no public release feed AND no per-version publish
+      # dates (vendor CDN). Each version is a bare per-platform binary at
+      # x.ai/cli/grok-<version>-<os>-<arch> (checksums in nix/agent-versions.nix).
+      # Unlike cursor, xAI's download tokens (`linux-x86_64`, `macos-aarch64`, …)
+      # are used verbatim as the sha-attr keys and the URL segment. Linux ships an
+      # ELF binary → ELF-patch it; macOS ships a Mach-O that runs as-is. This is
+      # a separate, richer surface from `grok-build` (the numtide/llm-agents
+      # "current" pin used by the interactive dev shell): the matrix builds
+      # exact per-version binaries the record/resume arms pin via AH_GROK_BINARY.
+      grokPlatformKey =
+        if system == "x86_64-linux" then
+          "linux-x86_64"
+        else if system == "aarch64-linux" then
+          "linux-aarch64"
+        else if system == "x86_64-darwin" then
+          "macos-x86_64"
+        else if system == "aarch64-darwin" then
+          "macos-aarch64"
+        else
+          throw "unsupported system for grok packaging: ${system}";
+
+      mkGrokVersionEntry =
+        version:
+        let
+          checksum =
+            agentVersions.grok-sha256.${version}.${grokPlatformKey} or (throw ''
+              grok ${version} has no ${grokPlatformKey} checksum in
+              nix/agent-versions.nix
+            '');
+        in
+        pkgs.stdenv.mkDerivation {
+          pname = "grok";
+          inherit version;
+          src = pkgs.fetchurl {
+            url = "https://x.ai/cli/grok-${version}-${grokPlatformKey}";
+            sha256 = checksum;
+          };
+          # `src` is a single bare binary (no archive) — do not try to unpack it.
+          dontUnpack = true;
+          dontConfigure = true;
+          dontBuild = true;
+          # Prebuilt vendor binary; never strip/rewrite the payload.
+          dontStrip = true;
+          # Linux gnu binaries are ELF-patched via autoPatchelfHook (skipped for
+          # fully-static binaries); macOS Mach-O needs no patching.
+          nativeBuildInputs = lib.optionals isLinux [ pkgs.autoPatchelfHook ];
+          buildInputs = lib.optionals isLinux [
+            pkgs.stdenv.cc.cc.lib
+            pkgs.glibc
+          ];
+          installPhase = ''
+            runHook preInstall
+            install -Dm755 "$src" "$out/bin/grok"
+            runHook postInstall
+          '';
+          passthru.agentHarborVersionOverride = true;
+          meta = {
+            description = "Grok CLI ${version} (xAI vendor CDN, agent-harbor multi-version)";
+            mainProgram = "grok";
+          };
+        };
+
+      grok-versions = builtins.listToAttrs (
+        map (version: {
+          name = version;
+          value = mkGrokVersionEntry version;
+        }) agentVersions.grok
+      );
+      grok-default-package =
+        assert builtins.elem agentVersions.grok-default agentVersions.grok;
+        grok-versions.${agentVersions.grok-default};
+
       # ─────────────────────────────────────────────────────────────────────
       # Rolling multi-version support for additional third-party agents.
       #
@@ -788,6 +860,7 @@
               qwenVersions = qwen-versions;
               copilotVersions = copilot-versions;
               cursorVersions = cursor-versions;
+              grokVersions = grok-versions;
             };
           }
           ''
@@ -800,6 +873,7 @@
             ${mkAgentVersionSymlinkBlock "qwen" qwen-versions}
             ${mkAgentVersionSymlinkBlock "copilot" copilot-versions}
             ${mkAgentVersionSymlinkBlock "cursor-agent" cursor-versions}
+            ${mkAgentVersionSymlinkBlock "grok" grok-versions}
           '';
 
       # Build-time regression check for the exact failure mode that otherwise
@@ -857,6 +931,7 @@
           qwen-versions
           copilot-versions
           cursor-versions
+          grok-versions
           agentVersionSymlinks
           agentVersionMatrix
           ;

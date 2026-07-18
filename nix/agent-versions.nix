@@ -2148,4 +2148,47 @@
       "darwin-arm64" = "41adb6f9fe7ec79fb8b077acaa9db877d1a52aa3e9eb10491bb045c73e8b5155";
     };
   };
+
+  # Grok CLI (xAI, `grok`). Vendor CDN (x.ai/cli) — no public release feed AND no
+  # per-version publish dates, so the rolling 60-day window cannot be computed by
+  # date. xAI PURGES old MINORS (every 0.1.x / 0.0.x build 404s) while the
+  # CURRENT minor keeps a dense sequential patch run (0.2.0 .. 0.2.<latest>). We
+  # therefore model grok's window as a FORWARD-CAPTURE slice: track the newest
+  # few patches of the current minor (discovery reads x.ai/cli/stable and probes
+  # grok-<minor>.<N> upward to find the newest); CI adds new patches and the set
+  # self-resets when the minor rolls over. See scripts/agent_versions_common.py
+  # (GROK_* helpers) and the Static-Binary-Command-Interception /
+  # Agent-Test-Matrix-Completion follow-ups. Version strings are the plain
+  # X.Y.Z build ids used in the download URL grok-<ver>-<os>-<arch>.
+  grok-default = "0.2.103";
+  grok = [
+    "0.2.102"
+    "0.2.103"
+    "0.2.104"
+  ];
+
+  # Per-version, per-platform sha256 (hex) of grok's bare CDN binary. Keys are
+  # xAI's own <os>-<arch> download tokens (macos/linux × x86_64/aarch64), which
+  # the builder uses verbatim in the URL — no dash->slash remap (unlike cursor).
+  # Windows is intentionally omitted: the nix matrix never builds it.
+  grok-sha256 = {
+    "0.2.102" = {
+      "linux-x86_64" = "f5c39877aed36ac916e360aedfd519fe26c26542f8af6ae027fbf8ef22eed597";
+      "linux-aarch64" = "7023007a2b541d88b046cbc7e8016a598a8683f79fe6bba14fad6606dfa3d1fc";
+      "macos-x86_64" = "b76c438c9f3f9722420151be24199e0abbc665ff56b32a6923f9b077c3d7fb4f";
+      "macos-aarch64" = "1e424cf7264589f8e9ecf316acd34e486d0ff5f3bedbefe6832fb63f0fe89768";
+    };
+    "0.2.103" = {
+      "linux-x86_64" = "9a597598dd798333f75d2b577960eaa80a479dea6ae891045fe2b03e10b179b2";
+      "linux-aarch64" = "3e5e6f7f90cb8c3f3338bb2abbf638838af0e42620f0f88d3b36a38e09189aba";
+      "macos-x86_64" = "8969211f16948f0de3780360b72ab0d5f3fd08cecaf6c93bcc82692f7c59d1d8";
+      "macos-aarch64" = "1be9de92f31566f2d38992125f902220b022f4f1e3fb7330532a0513d1d6f0f2";
+    };
+    "0.2.104" = {
+      "linux-x86_64" = "7a7e0ea3cd43fb918e2ab549158eaa0cafe07e8be165eab8cd1f52f1e14df08d";
+      "linux-aarch64" = "187583567a9bf7766b32011f855f913290930374e7b3f0df1b520a516ce935d4";
+      "macos-x86_64" = "be6458e4df480e96761595f0d0a357d286bb9c08f724450ad54dfe911a06863b";
+      "macos-aarch64" = "74d04c07831ad39677164bd9ba4e95624fdaa13941f76d6a8839d5c48b804f94";
+    };
+  };
 }

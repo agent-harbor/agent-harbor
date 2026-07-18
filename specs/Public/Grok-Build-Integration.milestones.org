@@ -1002,6 +1002,84 @@
       description: The authoritative parity checklist has no unaddressed Grok row after M0-M15 and M17-M20 implementation evidence plus this M16 documentation pass
       status: passed 2026-07-03 — The checklist rows map to completed milestone deliverables and the final architecture, CLI, MITM, event-fusion, credential, and Grok agent-spec documentation updates.
 
+** M21: Rolling-Window Release Tracking and Per-Version Matrix
+   :PROPERTIES:
+   :status: done
+   :completed: 2026-07-18
+   :depends_on: M13 M14 M15
+   :END:
+
+   Bring Grok into the rolling 60-day-window per-version compatibility matrix
+   the other agents use (see [[file:Multi-Version-Agent-Compatibility.milestones.org][Multi-Version-Agent-Compatibility]] and
+   [[file:Agent-Test-Matrix-Completion.milestones.org][Agent-Test-Matrix-Completion]]). Before this milestone, =grok= was pinned to a
+   single "current" build (=grok-build= from numtide/llm-agents.nix on Linux; a
+   darwin install-note stub) and =session_file_agreement_grok= was a single
+   UNVERSIONED test resolving the binary via =which::which=.
+
+   Discovery model (vendor CDN, forward-capture):
+   Grok ships from the =x.ai/cli= vendor CDN (Cloudflare-fronted, GCS
+   fallback). It has NO public release feed AND — unlike even cursor — NO
+    per-version publish dates, so the rolling 60-day window cannot be computed
+    by date. xAI PURGES old MINORS (every =0.1.x= / =0.0.x= build 404s) while
+    the CURRENT minor keeps a dense sequential patch run (=0.2.0 .. 0.2.<latest>=;
+    at authoring time =0.2.0..0.2.104=, i.e. 105 live patches, with the
+    =x.ai/cli/stable= pointer at =0.2.103= and =0.2.104= already published ahead
+    of the stable promotion). The window is therefore modeled as a
+    FORWARD-CAPTURE slice of the current minor: discovery reads the stable
+    pointer and probes =grok-<minor>.<N>-<os>-<arch>= upward to find the newest
+    available patch; the tracked set is the newest =GROK_WINDOW_RECENT= (=3=)
+    patches of the live minor. CI adds new patches as they appear and the whole
+    set self-resets to the new minor on rollover (old-minor entries are pruned
+    because they 404). The =GROK_WINDOW_RECENT= cap keeps per-version archive
+    capture + build verification tractable given the ~100 near-identical dense
+    patches and the absence of dates. Platform tokens are xAI's own
+    =<os>-<arch>= download segments (=linux/macos × x86_64/aarch64=; windows is
+    published but the nix matrix never builds it).
+
+*** Deliverables
+    - [X] =scripts/agent_versions_common.py=: =GROK_*= forward-capture helpers
+      (stable pointer fetch, current-minor probe/enumerate, discover/prune),
+      mirroring the =CURSOR_*= block.
+    - [X] =scripts/discover-agent-versions.py= (=grok_diff=) and
+      =scripts/update-agent-versions.py= (=apply_grok_nix_updates= +
+      =_grok_platform_sha256=) wired into the read/write halves.
+    - [X] =nix/agent-versions.nix=: populated =grok= list (=0.2.102/103/104=),
+      =grok-default= (=0.2.103=), and per-version/per-platform =grok-sha256=.
+    - [X] =nix/package-sets/tools.nix=: =mkGrokVersionEntry= (per-version
+      =fetchurl= of =x.ai/cli/grok-<ver>-<os>-<arch>=; ELF-patched on Linux,
+      Mach-O runs as-is on macOS), =grok-versions=, =grok-default-package=,
+      exposed via =legacyPackages= + =agentVersionMatrix.grokVersions= passthru +
+      the =grok= symlink block.
+    - [X] =Justfile= =agent-matrix-env=: emits =AH_INSTALLED_GROK_VERSIONS=.
+    - [X] Record-arm matrix: =build.rs= grok entry +
+      =run_grok_agreement_for_install= / =run_grok_agreement_via_which= +
+      =mod session_file_agreement_grok= (NativeFile basis, =chat_history.jsonl=);
+      per-version binary pinned via =AH_GROK_BINARY= (grok.rs already resolves via
+      =resolve_preferred_binary("grok","AH_GROK_BINARY")=).
+    - [X] =scripts/capture-agent-archives.sh= grok case + grok row in
+      =scripts/check-agent-archive-coverage.py=.
+
+*** Verification
+    - test_name: test_grok_current_minor_patch_proposed_in_nix
+      description: Grok forward-capture discovery proposes the newest current-minor patch as an agent-versions.nix diff (hermetic, cached fixture)
+      status: passed 2026-07-18 — =python3 scripts/test_discover_agent_versions.py= reported =ok= (all discovery tests, including the new grok case). =scripts/test_update_agent_versions.py= also =ok=.
+      file: scripts/test_discover_agent_versions.py
+
+    - test_name: grok_nix_per_version_builds_and_runs
+      description: Every populated grok version builds via nix and reports its declared version
+      status: passed 2026-07-18 — on aarch64-darwin, =nix build .#legacyPackages.aarch64-darwin.grok-versions."0.2.103"= and ="0.2.104"= built and =grok --version= reported =grok 0.2.103 (89c3d36fb6f1)= / =grok 0.2.104 (c41333389cc8)=.
+      file: nix/package-sets/tools.nix
+
+    - test_name: cargo build --workspace --tests
+      description: The generated grok record-arm matrix compiles (fallback sub-test when AH_INSTALLED_GROK_VERSIONS is unset)
+      status: passed 2026-07-18 — =cargo build --tests -p acp-client-runs-scenario= finished clean inside =nix develop=.
+      file: tests/e2e-tests/acp-client-runs-scenario/build.rs
+
+    - test_name: session_file_agreement_grok per-version matrix
+      description: With AH_INSTALLED_GROK_VERSIONS set, session_file_agreement_grok::v<ver> drives each pinned per-version grok binary through the NativeFile agreement scenario and records agent-requests/grok/<ver>/tools.json
+      status: passed 2026-07-18 — on aarch64-darwin, with =AH_INSTALLED_GROK_VERSIONS= set to the three built store paths, =cargo nextest run -p acp-client-runs-scenario -E 'test(session_file_agreement_grok)'= generated =v0_2_102 / v0_2_103 / v0_2_104= and reported =3 tests run: 3 passed, 1236 skipped= (=AH_TEST_RESOURCE_GUARD=1=). Archives recorded via =bash scripts/capture-agent-archives.sh grok 0.2.102 0.2.103 0.2.104= (=ALL DONE (fail=0)=, tools=1 each); =python3 scripts/check-agent-archive-coverage.py= exits 0.
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/session_file_ahr_agreement.rs
+
 * References
 
   - [[file:../../docs/contributors/how-to-add-support-for-new-agents.md][How to Add Support for New Agents]] — contributor onboarding guide (sections 1–17 + Appendix 1 parity checklist); Appendix 3 milestone template aligns with this campaign's M0–M20 numbering

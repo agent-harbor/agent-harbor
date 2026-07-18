@@ -2268,6 +2268,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             AgentSoftware::Gemini => Some("AH_GEMINI_BINARY"),
             AgentSoftware::Qwen => Some("AH_QWEN_BINARY"),
             AgentSoftware::Copilot => Some("AH_COPILOT_BINARY"),
+            AgentSoftware::Grok => Some("AH_GROK_BINARY"),
             _ => None,
         };
         if let Some(var) = override_var {
@@ -4790,12 +4791,50 @@ mod session_file_agreement_copilot {
     include!(concat!(env!("OUT_DIR"), "/copilot_agreement_matrix.rs"));
 }
 
-/// Session file / AHR agreement test for Grok Build.
+/// Session file / AHR agreement for Grok (xAI) — one sub-test per installed
+/// version (`AH_INSTALLED_GROK_VERSIONS`), pinning the build via `AH_GROK_BINARY`,
+/// or a single `fallback` sub-test resolving `grok` via PATH when the env var is
+/// unset. See `build.rs`.
 ///
-/// Runs the real Grok binary through the REST direct-launcher path, captures
-/// both `chat_history.jsonl` and AHR events, and verifies structural agreement.
-#[tokio::test(flavor = "multi_thread")]
-async fn session_file_agreement_grok() -> Result<()> {
+/// Grok has a recoverable native session-event file
+/// (`$AH_HOME/agents/grok/.grok/sessions/<encoded-cwd>/<uuid>/chat_history.jsonl`),
+/// so it uses the `NativeFile` agreement basis like opencode/goose: the real
+/// agent's chat_history is parsed via `GrokSessionWatcher` and compared against
+/// the recorded AHR stream. Grok speaks the OpenAI chat-completions wire, so the
+/// mock proxy serves it via the OpenAI-chat handler.
+///
+/// Runs the real Grok binary through the REST direct-launcher path, captures both
+/// `chat_history.jsonl` and AHR events, and verifies structural agreement.
+#[allow(dead_code)]
+async fn run_grok_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
+    let install_path = PathBuf::from(install_dir);
+    let binary = resolve_agent_binary_in_install(&install_path, "grok")?;
+    let archive_dir = agent_archive_dir_for("grok", version);
+    run_session_file_ahr_agreement(AgreementTestConfig {
+        name: "grok",
+        scenario: "grok_all_events.yaml",
+        software: AgentSoftware::Grok,
+        agreement_basis: AgreementBasis::NativeFile,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Grok,
+        agent_binary_path: Some(binary),
+        agent_archive_dir: Some(archive_dir),
+        agent_version: Some(version.to_string()),
+    })
+    .await
+}
+
+#[allow(dead_code)]
+async fn run_grok_agreement_via_which(env_var: &str) -> Result<()> {
+    let test_name = ci_skip_tracker::current_test_name();
+    let reason = format!(
+        "[skip] {env_var} not set — session_file_agreement_grok matrix \
+         degraded to a single `which::which(\"grok\")` fallback. Populate \
+         AH_INSTALLED_GROK_VERSIONS (build .#agentVersionMatrix and export \
+         it) to run the full per-version matrix."
+    );
+    tracing::warn!(test = %test_name, reason = %reason, "grok fallback");
+    ci_skip_tracker::record_skipped_test(&test_name, &reason);
     assert!(
         which::which("grok").is_ok(),
         "grok required; install via nix develop or comparable"
@@ -4808,4 +4847,8 @@ async fn session_file_agreement_grok() -> Result<()> {
         AgentType::Grok,
     ))
     .await
+}
+
+mod session_file_agreement_grok {
+    include!(concat!(env!("OUT_DIR"), "/grok_agreement_matrix.rs"));
 }

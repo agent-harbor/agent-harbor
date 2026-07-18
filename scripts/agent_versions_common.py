@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -367,6 +368,181 @@ def prune_cursor_versions(
         if (date := cursor_version_date(version)) is None or date >= cutoff
     ]
     return sorted(kept, key=cursor_version_key)
+
+
+# ---------------------------------------------------------------------------
+# Grok CLI (xAI) — a vendor-CDN agent with NO release feed AND no per-version
+# publish dates.
+#
+# Grok ships from x.ai/cli (a Cloudflare-fronted CDN, with a GCS fallback):
+#
+#   * the "stable" channel pointer at ``https://x.ai/cli/stable`` is a plain
+#     version string (e.g. ``0.2.103``);
+#   * each build is a bare per-platform binary at
+#     ``https://x.ai/cli/grok-<version>-<os>-<arch>`` (``.exe`` on windows),
+#     where ``<os>`` is ``linux``/``macos``/``windows`` and ``<arch>`` is
+#     ``x86_64``/``aarch64``.
+#
+# Unlike the GitHub/npm tools there is no API to enumerate history and — unlike
+# even cursor — there are NO per-version publish dates, so the rolling 60-day
+# window cannot be computed by date. xAI PURGES old MINORS (every ``0.1.x`` /
+# ``0.0.x`` build 404s), while the CURRENT minor keeps a dense sequential run of
+# patches (``0.2.0 .. 0.2.<latest>``). We therefore model grok's window as a
+# FORWARD-CAPTURE slice of the current minor: probe ``grok-<minor>.<N>`` upward
+# from the stable pointer to find the newest available patch, track the newest
+# ``GROK_WINDOW_RECENT`` patches of that minor, and drop everything outside the
+# current minor (it is unreachable anyway). CI adds new patches as they appear
+# and the whole set self-resets when xAI rolls to a new minor.
+GROK_STABLE_URL = "https://x.ai/cli/stable"
+GROK_DOWNLOAD_URL_TEMPLATE = "https://x.ai/cli/grok-{version}-{platform}"
+# Platform tokens are xAI's own ``<os>-<arch>`` download segments and double as
+# the nix ``grok-sha256`` attribute keys (no dash->slash remap needed, unlike
+# cursor). Windows is intentionally omitted: the nix matrix never builds it.
+GROK_PLATFORMS = [
+    "linux-x86_64",
+    "linux-aarch64",
+    "macos-x86_64",
+    "macos-aarch64",
+]
+# The platform used for availability probing (any published platform works; the
+# dense patch run is identical across platforms).
+GROK_PROBE_PLATFORM = "linux-x86_64"
+GROK_NIX_LIST_KEY = "grok"
+GROK_NIX_DEFAULT_KEY = "grok-default"
+GROK_NIX_SHA_KEY = "grok-sha256"
+# How many of the newest current-minor patches to track. With no publish dates,
+# and a current minor holding ~100 dense, functionally-identical patches, the
+# window is a bounded recent slice rather than a date cut. Keeps per-version
+# archive capture + build verification tractable (mirrors cursor's small list).
+GROK_WINDOW_RECENT = 3
+
+_GROK_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-[A-Za-z0-9._]+)?$")
+
+
+def grok_version_key(version: str) -> Tuple[int, int, int, str]:
+    """Sort grok versions numerically by ``major.minor.patch`` (suffix last)."""
+    match = _GROK_VERSION_RE.match(version.strip())
+    if not match:
+        return (0, 0, 0, version)
+    major, minor, patch = (int(match.group(i)) for i in (1, 2, 3))
+    return (major, minor, patch, version)
+
+
+def grok_minor(version: str) -> str | None:
+    """Return the ``major.minor`` prefix of a grok version, or None if unparsed."""
+    match = _GROK_VERSION_RE.match(version.strip())
+    if not match:
+        return None
+    return f"{match.group(1)}.{match.group(2)}"
+
+
+def fetch_grok_stable_version(timeout: int = 30) -> str | None:
+    """Return grok's stable channel pointer (a plain version string) or None."""
+    req = urllib.request.Request(
+        GROK_STABLE_URL,
+        headers={"User-Agent": "agent-harbor discover-agent-versions"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        body = response.read().decode("utf-8", errors="replace")
+    version = body.strip().splitlines()[0].strip() if body.strip() else ""
+    return version or None
+
+
+def load_cached_grok_stable(cache_dir: Path) -> str | None:
+    """Offline mode: read the stable pointer from ``<cache>/grok-stable.txt``."""
+    path = cache_dir / "grok-stable.txt"
+    if not path.exists():
+        return None
+    return path.read_text(encoding="utf-8").strip() or None
+
+
+def load_cached_grok_available(cache_dir: Path) -> list[str] | None:
+    """Offline mode: read the available current-minor patch list (one per line)
+    from ``<cache>/grok-available.txt``. Returns None when the file is absent so
+    callers can fall back to deriving the recent slice from the stable pointer."""
+    path = cache_dir / "grok-available.txt"
+    if not path.exists():
+        return None
+    return [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def grok_head_available(version: str, platform: str = GROK_PROBE_PLATFORM, timeout: int = 30) -> bool:
+    """Return True if ``grok-<version>-<platform>`` exists on the CDN (HEAD 200)."""
+    url = GROK_DOWNLOAD_URL_TEMPLATE.format(version=version, platform=platform)
+    req = urllib.request.Request(
+        url,
+        method="HEAD",
+        headers={"User-Agent": "agent-harbor discover-agent-versions"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return 200 <= response.status < 400
+    except urllib.error.HTTPError:
+        return False
+    except urllib.error.URLError:
+        return False
+
+
+def enumerate_grok_recent(
+    stable: str,
+    platform: str = GROK_PROBE_PLATFORM,
+    recent: int = GROK_WINDOW_RECENT,
+    probe=grok_head_available,
+    timeout: int = 30,
+) -> list[str]:
+    """Return the newest ``recent`` available patches of the current minor.
+
+    Probes ``grok-<minor>.<N>`` UPWARD from the stable pointer's patch number to
+    find the newest published patch (the stable channel can lag a just-released
+    patch, e.g. stable=0.2.103 while 0.2.104 already exists), then returns that
+    patch and its immediate predecessors within the same minor. The current
+    minor's patch run is dense (0.2.0..0.2.<latest>), so no downward probing is
+    needed to fill the slice. Returns [] if the stable pointer is unparseable.
+    """
+    match = _GROK_VERSION_RE.match(stable.strip())
+    if not match:
+        return []
+    minor = f"{match.group(1)}.{match.group(2)}"
+    start = int(match.group(3))
+    # Walk upward from the stable patch until the first 404 — dense sequential.
+    newest = start
+    probe_n = start
+    while probe(f"{minor}.{probe_n + 1}", platform, timeout):
+        probe_n += 1
+        newest = probe_n
+    low = max(0, newest - recent + 1)
+    return [f"{minor}.{n}" for n in range(low, newest + 1)]
+
+
+def discover_grok_versions(available: Sequence[str], existing: Sequence[str]) -> list[str]:
+    """Union ``available`` into ``existing`` (read half: add-only, never prune).
+
+    Mirrors :func:`discover_cursor_versions`: the discover (read) half only
+    proposes ADDING newly-seen current-minor patches; dropping versions that
+    aged out of the window (old minors) is the write half's job — see
+    :func:`prune_grok_versions`.
+    """
+    combined = set(existing)
+    combined.update(available)
+    return sorted(combined, key=grok_version_key)
+
+
+def prune_grok_versions(
+    versions: Sequence[str],
+    current_minor: str | None,
+    recent: int = GROK_WINDOW_RECENT,
+) -> list[str]:
+    """Drop grok versions outside the current minor, then cap to newest ``recent``.
+
+    Used by the write half (update-agent-versions.py). xAI purges old minors
+    (they 404), so any tracked version whose minor differs from ``current_minor``
+    is unbuildable and is dropped. With no per-version dates the remaining
+    window is the newest ``recent`` patches of the live minor.
+    """
+    if current_minor is None:
+        return sorted(set(versions), key=grok_version_key)[-recent:]
+    in_minor = [v for v in versions if grok_minor(v) == current_minor]
+    return sorted(set(in_minor), key=grok_version_key)[-recent:]
 
 
 def parse_nix_string_list(nix_text: str, key: str) -> list[str]:

@@ -89,6 +89,10 @@ TOOLS: Sequence[tuple[str, str, str]] = (
     # sync); its version list comes solely from the `copilot` attr in
     # nix/agent-versions.nix.
     ("DIY_COPILOT_VERSIONS", "copilot", "copilot"),
+    # grok (xAI CLI) is likewise a Nix-only agent (vendor CDN, no Windows DIY
+    # sync); its version list comes solely from the `grok` attr in
+    # nix/agent-versions.nix (a forward-capture slice of the current minor).
+    ("DIY_GROK_VERSIONS", "grok", "grok"),
 )
 
 # Match a Nix list literal like `foo = [ "1.2.3" "4.5.6" ];`. The value

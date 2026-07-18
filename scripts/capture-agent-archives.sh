@@ -65,6 +65,12 @@ copilot)
   TEST=session_file_agreement_copilot
   NAME=copilot
   ;;
+grok)
+  BIN=grok
+  ENVV=AH_GROK_BINARY
+  TEST=session_file_agreement_grok
+  NAME=grok
+  ;;
 *)
   echo "unsupported agent: $AGENT" >&2
   exit 2

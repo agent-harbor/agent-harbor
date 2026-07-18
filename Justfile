@@ -1834,6 +1834,7 @@ agent-matrix-env:
         "GEMINI:gemini-versions"
         "QWEN:qwen-versions"
         "COPILOT:copilot-versions"
+        "GROK:grok-versions"
     )
     for entry in "${agents[@]}"; do
         suffix="${entry%%:*}"
