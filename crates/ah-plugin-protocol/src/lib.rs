@@ -20,12 +20,16 @@
 //! The whole framework is EXPERIMENTAL and off by default.
 
 pub mod compositor;
+pub mod container;
 pub mod gate;
 pub mod messages;
 pub mod relay;
 pub mod schema;
 
+pub use container::{PanelContainer, Scope};
 pub use messages::{
-    HelloParams, Message, Negotiation, PROTOCOL_MAJOR, PROTOCOL_MINOR, PanelContribution,
-    PanelTuiFrameParams, PanelWebFrameParams, PanelsRegisterParams, PluginManifest, negotiate,
+    BoxSize, ContributionCloseParams, ContributionEventParams, ContributionOpenParams,
+    ContributionResizeParams, EventPayload, HelloParams, Message, Negotiation, PROTOCOL_MAJOR,
+    PROTOCOL_MINOR, PanelContribution, PanelTuiFrameParams, PanelWebFrameParams,
+    PanelsRegisterParams, PluginManifest, negotiate,
 };

@@ -100,6 +100,100 @@ pub struct PanelTuiFrameParams {
     pub extra: Map<String, Value>,
 }
 
+/// A host-allocated box size, in surface-native units (cells on TUI, a grid
+/// cell on web). Carries a catch-all so newer-minor fields survive.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BoxSize {
+    pub w: u16,
+    pub h: u16,
+}
+
+impl BoxSize {
+    pub fn new(w: u16, h: u16) -> Self {
+        Self { w, h }
+    }
+}
+
+/// `contribution/open` — Core→Host: open a contribution into a host-allocated
+/// box, carrying the container's current scope, time range, and theme.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContributionOpenParams {
+    pub contribution_id: String,
+    /// `"web"` or `"tui"`.
+    pub surface: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub viewer: Option<String>,
+    #[serde(rename = "box")]
+    pub box_size: BoxSize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "timeRange")]
+    pub time_range: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// The payload of a `contribution/event`: a typed interaction the container
+/// forwards to a panel. `type` is one of `action`, `input`, `key`, `scope`,
+/// `timeRange`, `theme`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EventPayload {
+    #[serde(rename = "type")]
+    pub event_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<Value>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `contribution/event` — Core→Host: an interaction routed to a contribution.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContributionEventParams {
+    pub contribution_id: String,
+    /// `"web"` or `"tui"`.
+    pub surface: String,
+    pub event: EventPayload,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `contribution/resize` — Core→Host: the host-allocated box changed size.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContributionResizeParams {
+    pub contribution_id: String,
+    #[serde(rename = "box")]
+    pub box_size: BoxSize,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `contribution/close` — Core→Host: the contribution box was removed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContributionCloseParams {
+    pub contribution_id: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Message {
+    /// Build a Core→Host notification message from typed params.
+    pub fn notification<T: Serialize>(method: &str, params: &T) -> Self {
+        Message {
+            id: None,
+            method: method.to_string(),
+            params: serde_json::to_value(params).expect("protocol params serialize"),
+        }
+    }
+}
+
 /// The protocol version this build of the contract implements.
 pub const PROTOCOL_MAJOR: u32 = 1;
 /// The highest minor of [`PROTOCOL_MAJOR`] this build understands.

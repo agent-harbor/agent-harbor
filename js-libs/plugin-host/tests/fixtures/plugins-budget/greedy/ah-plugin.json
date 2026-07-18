@@ -1,0 +1,8 @@
+{
+  "id": "greedy",
+  "version": "0.1.0",
+  "experimental": true,
+  "surfaces": ["web"],
+  "contributes": { "panels": [{ "id": "greedy", "title": "Greedy Panel", "minSize": { "w": 10, "h": 3 } }] },
+  "capabilities": {}
+}

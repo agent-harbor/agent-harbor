@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement X0 — the Plugin Host process + versioned Plugin Protocol skeleton behind the experimental.plugins flag: load a package, negotiate protocol version, register a panel contribution, and render one static frame on each surface. Everything else builds on this loop.
-  :last_updated: 2026-07-17
-  :current_milestone: X0
+  :next_steps: Implement X2 — the host capabilities layer (data.read, timeseries, secrets, network/webhook/poll) with tenant isolation (T4) and the analytics-rollup data-processing golden (T1), building on the live panel loop delivered in X1.
+  :last_updated: 2026-07-18
+  :current_milestone: X1
   :executive_summary: Planned (EXPERIMENTAL): a marketplace plugin framework that lets packages contribute live UI to the Analytics screen (and later the activity feed, inbox, and inline slots) via one frame mechanism, compose through host-brokered service interfaces, and store per-plugin time series — validated end to end by an abstract repo-stats plugin over swappable forge/CI providers. All contracts are unstable until the final stabilization milestone.
   :END:
 
@@ -52,53 +52,64 @@
 
 *** Verification
     - test_name: test_protocol_golden_conforms_to_schema
+      file: crates/ah-plugin-protocol/tests/conformance.rs
       description: T0 — golden Plugin Protocol packets validate against the shared schema; a contract change fails on both producer and consumer sides
       status: passing
     - test_name: test_plugin_host_loads_and_registers_panel
+      file: js-libs/plugin-host/tests/host.test.ts
       description: A loaded plugin registers a panel contribution and the host relays its manifest to core via the negotiated protocol
       status: passing
     - test_name: test_static_frame_renders_on_both_surfaces
+      file: crates/ah-plugin-protocol/tests/render.rs
       description: A static HTML frame morphs into the WebUI box and a static cell buffer composites into the TUI Rect
       status: passing
     - test_name: test_unknown_protocol_fields_preserved
+      file: crates/ah-plugin-protocol/tests/unknown_fields.rs
       description: A plugin built against a newer minor protocol negotiates down and unknown fields are preserved, not rejected
       status: passing
     - test_name: test_plugin_disabled_without_flag
+      file: crates/ah-plugin-protocol/tests/gate.rs
       description: With experimental.plugins off, no plugin is loaded and no plugin surface is exposed
       status: passing
 
 ** X1: Panel Extension Point — Live & Interactive
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :external_prereqs: X0
    :END:
 
 *** Deliverables
-    - [ ] Live WebUI frames: the AH mini-LiveView client runtime morphs streamed HTML fragments (idiomorph/morphdom) into each contribution box, multiplexed over one connection and demuxed by contribution id
-    - [ ] Event round-trip: declarative bindings (=data-ah-action=, =data-ah-model=) delegate to the runtime, forward as =contribution/event=, and drive a re-render — with NO plugin JavaScript in the browser
-    - [ ] Live TUI frames + focus: streamed ANSI updates re-composite each frame through the VT parser; =ah-tui= forwards key events to the focused contribution and =contribution/resize= on layout change
-    - [ ] The Analytics screen becomes a panel container: grid layout (web) / stacked-tabbed Rects (TUI), owning the scope tab strip (session/project/global) and time range, forwarding =contribution/open=, =scope=, =timeRange=, =theme= events
-    - [ ] Per-frame size and per-contribution frame-rate budgets; breaches kill+restart the worker
+    - [X] Live WebUI frames: the AH mini-LiveView client runtime morphs streamed HTML fragments (morphdom/idiomorph-style, preserving focus/selection/scroll via node reuse) into each contribution box, demuxed by contribution id — plugin code never runs in the browser (=js-libs/plugin-host/src/client-runtime.ts=, =js-libs/plugin-host/src/morph.ts=)
+    - [X] Event round-trip: declarative bindings (=data-ah-action=, =data-ah-model=) delegate to the runtime, forward as =contribution/event=, and drive a re-render in the worker — with NO plugin JavaScript in the browser (scripts + inline handlers sanitized out) (=client-runtime.ts=, =js-libs/plugin-host/src/live-host.ts=, =worker.mjs=)
+    - [X] Live TUI frames + focus: streamed ANSI updates re-composite each frame through the VT parser; =ah-tui= forwards key events to the focused contribution and emits =contribution/resize= on layout change (=crates/ah-tui/src/view/plugin_panel.rs= over =ah-plugin-protocol::container=)
+    - [X] Panel-container LOGIC + event machinery: the container owns layout, the scope tab strip (session/project/global), time range, focus, and key routing, and forwards =contribution/open=, =scope=, =timeRange=, =theme=, and resize events to open panels (=crates/ah-plugin-protocol/src/container.rs=); wired live on the TUI as stacked-tabbed Rects (=crates/ah-tui/src/view/plugin_panel.rs=). NOTE: the WebUI SolidJS presentational shell (the CSS-grid Analytics route + on-screen scope tab-strip component that mounts the client runtime) is DEFERRED to X5, when a real panel exists to render — the web container logic (box demux, morph, event forwarding) is delivered and headless-tested here, only the SolidJS screen wiring is deferred
+    - [X] Per-frame size and per-contribution frame-rate budgets; a breach kills+restarts the worker with backoff (reusing X0 supervision) without affecting other plugins (=live-host.ts= =BudgetTracker= / =LiveSession=)
 
 *** Verification
     - test_name: test_web_frame_morph_preserves_focus_and_scroll
+      file: js-libs/plugin-host/tests/client-runtime.test.ts
       description: A streamed HTML update morphs in place, preserving input focus, form state, and scroll position
-      status: pending
+      status: passing
     - test_name: test_event_roundtrip_rerenders_without_browser_js
+      file: js-libs/plugin-host/tests/client-runtime.test.ts
       description: A data-ah-action click forwards to the plugin and yields a new frame; no plugin script executes in the page
-      status: pending
+      status: passing
     - test_name: test_tui_panel_focus_and_resize
+      file: crates/ah-plugin-protocol/tests/container.rs
       description: Key events route only to the focused panel; a layout change delivers contribution/resize with new box dims
-      status: pending
+      status: passing
     - test_name: test_scope_and_timerange_events_delivered
+      file: crates/ah-plugin-protocol/tests/container.rs
       description: Switching scope/time range in the container delivers the corresponding events to open panels
-      status: pending
+      status: passing
     - test_name: test_frame_budget_breach_restarts_worker
+      file: js-libs/plugin-host/tests/budget.test.ts
       description: A plugin exceeding its frame size/rate budget is killed and restarted with backoff without affecting other plugins
-      status: pending
+      status: passing
     - test_name: test_panel_golden_frame_renders_to_snapshot
-      description: T2 (headless) — a golden panel/web/frame morphs to the expected serialized DOM snapshot, and a golden ANSI frame VT-parses to the expected text cell-grid snapshot; no browser
-      status: pending
+      file: crates/ah-plugin-protocol/tests/snapshot.rs
+      description: T2 (headless) — a golden panel/web/frame morphs to the expected serialized DOM snapshot (jsdom, js-libs/plugin-host/tests/client-runtime.test.ts), and a golden ANSI frame VT-parses to the expected text cell-grid snapshot (Rust); no browser
+      status: passing
 
 ** X2: Host Capabilities — Data, Time Series, Secrets, Ingestion
    :PROPERTIES:

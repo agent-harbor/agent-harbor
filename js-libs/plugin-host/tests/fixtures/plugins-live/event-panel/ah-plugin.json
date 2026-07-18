@@ -1,0 +1,8 @@
+{
+  "id": "event-panel",
+  "version": "0.1.0",
+  "experimental": true,
+  "surfaces": ["web"],
+  "contributes": { "panels": [{ "id": "live", "title": "Live Panel", "minSize": { "w": 24, "h": 4 } }] },
+  "capabilities": {}
+}

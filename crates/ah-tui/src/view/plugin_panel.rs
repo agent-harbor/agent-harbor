@@ -13,9 +13,15 @@
 //!
 //! See `specs/Public/Plugin-Framework.md`.
 
+use std::collections::HashMap;
+
+use ah_plugin_protocol::container::{PanelContainer, Scope};
+use ah_plugin_protocol::messages::{
+    ContributionEventParams, ContributionOpenParams, ContributionResizeParams,
+};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier, Style};
 
 /// Composite a plugin's ANSI terminal frame into `area` of `buf`.
 ///
@@ -34,6 +40,138 @@ pub fn composite_plugin_tui_frame(
         return;
     }
     ah_plugin_protocol::compositor::composite_ansi_into_rect(ansi, area, buf, default_bg);
+}
+
+/// The Analytics screen's **live** plugin-panel container on the TUI.
+///
+/// It owns an [`ah_plugin_protocol::container::PanelContainer`] (the layout,
+/// scope, time range, and focus) plus the latest ANSI frame streamed for each
+/// open contribution. Each render **re-composites** the focused panel's most
+/// recent frame through the VT parser (so streamed updates are live), draws the
+/// container-owned tab strip, and clips every panel to its `Rect`. Key events are
+/// forwarded to the focused contribution only, and a layout change yields
+/// `contribution/resize` messages the host relays to the plugins.
+///
+/// Everything is gated behind `experimental.plugins`: when disabled, [`render`]
+/// draws nothing and no plugin content ever reaches the screen.
+///
+/// [`render`]: LivePluginPanels::render
+pub struct LivePluginPanels {
+    container: PanelContainer,
+    /// The latest ANSI frame per contribution id (the streamed live frame).
+    frames: HashMap<String, Vec<u8>>,
+}
+
+impl LivePluginPanels {
+    /// Create the container over `area` with the given initial scope/range/theme.
+    pub fn new(
+        area: Rect,
+        scope: Scope,
+        time_range: impl Into<String>,
+        theme: impl Into<String>,
+    ) -> Self {
+        Self {
+            container: PanelContainer::new(area, scope, time_range, theme),
+            frames: HashMap::new(),
+        }
+    }
+
+    /// Access the underlying container (scope/time-range/focus queries + mutators).
+    pub fn container(&self) -> &PanelContainer {
+        &self.container
+    }
+
+    /// Mutable access to the underlying container (scope/time-range broadcasts).
+    pub fn container_mut(&mut self) -> &mut PanelContainer {
+        &mut self.container
+    }
+
+    /// Open a panel contribution; returns the `contribution/open` to relay.
+    pub fn open(&mut self, contribution_id: impl Into<String>) -> ContributionOpenParams {
+        self.container.open(contribution_id)
+    }
+
+    /// Store the latest streamed ANSI frame for a contribution (re-composited on
+    /// the next render). This is the live-frame path: each `panel/tui/frame`
+    /// replaces the previous frame and the VT parser re-runs on render.
+    pub fn set_frame(&mut self, contribution_id: impl Into<String>, ansi: impl Into<Vec<u8>>) {
+        self.frames.insert(contribution_id.into(), ansi.into());
+    }
+
+    /// Route a key to the focused panel only, returning the `contribution/event`.
+    pub fn on_key(&self, key: &str) -> Option<ContributionEventParams> {
+        self.container.handle_key(key)
+    }
+
+    /// Move focus to the next / previous open panel.
+    pub fn focus_next(&mut self) {
+        self.container.focus_next();
+    }
+    pub fn focus_prev(&mut self) {
+        self.container.focus_prev();
+    }
+
+    /// Re-lay-out for a new area, returning a `contribution/resize` per panel
+    /// whose box changed (so the host asks the plugin to re-render to the new size).
+    pub fn on_resize(&mut self, area: Rect) -> Vec<ContributionResizeParams> {
+        self.container.set_area(area)
+    }
+
+    /// Render the container: the tab strip plus the focused panel's latest frame,
+    /// composited into the content `Rect`. No-op (nothing drawn) when disabled.
+    pub fn render(&self, enabled: bool, buf: &mut Buffer, default_bg: Color) {
+        if !enabled {
+            return;
+        }
+        self.render_tab_strip(buf, default_bg);
+
+        let content = self.container.content_rect();
+        if let Some(id) = self.container.focused_id() {
+            if let Some(ansi) = self.frames.get(id) {
+                ah_plugin_protocol::compositor::composite_ansi_into_rect(
+                    ansi, content, buf, default_bg,
+                );
+            }
+        }
+    }
+
+    /// Draw the one-row scope/panel tab strip the container owns.
+    fn render_tab_strip(&self, buf: &mut Buffer, default_bg: Color) {
+        let area = self.container.area();
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let y = area.y;
+        // Clear the strip row.
+        for x in area.x..area.x.saturating_add(area.width) {
+            let cell = &mut buf[(x, y)];
+            cell.set_char(' ');
+            cell.set_style(Style::default().bg(default_bg));
+        }
+        // Write each open panel's id, the focused one in reverse video.
+        let mut x = area.x;
+        let end = area.x.saturating_add(area.width);
+        let focus = self.container.focus_index();
+        for (i, panel) in self.container.panels().iter().enumerate() {
+            let mut label = String::from(" ");
+            label.push_str(&panel.contribution_id);
+            label.push(' ');
+            let style = if i == focus {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default().bg(default_bg)
+            };
+            for ch in label.chars() {
+                if x >= end {
+                    return;
+                }
+                let cell = &mut buf[(x, y)];
+                cell.set_char(ch);
+                cell.set_style(style);
+                x = x.saturating_add(1);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -77,5 +215,74 @@ mod tests {
         // "Hello" is bold; the space after it is not.
         assert!(buf[(0, 0)].modifier.contains(ratatui::style::Modifier::BOLD));
         assert!(!buf[(5, 0)].modifier.contains(ratatui::style::Modifier::BOLD));
+    }
+
+    fn row_text(buf: &Buffer, y: u16, w: u16) -> String {
+        (0..w)
+            .map(|x| buf[(x, y)].symbol().to_string())
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    #[test]
+    fn live_container_composites_focused_frame_and_tab_strip() {
+        // A 20x5 container with two open panels; the focused one's live frame is
+        // composited below the one-row tab strip.
+        let area = Rect::new(0, 0, 20, 5);
+        let mut panels = LivePluginPanels::new(area, Scope::Session, "24h", "dark");
+        let open_a = panels.open("plug:a");
+        panels.open("plug:b");
+        // Opening carries the container box (area minus the tab strip row).
+        assert_eq!(open_a.box_size.h, 4);
+
+        panels.set_frame("plug:a", esc("~[1mAAA~[0m"));
+        panels.set_frame("plug:b", b"BBB".to_vec());
+
+        let mut buf = Buffer::empty(area);
+        panels.render(true, &mut buf, Color::Reset);
+
+        // The tab strip (row 0) names both panels.
+        let strip = row_text(&buf, 0, 20);
+        assert!(strip.contains("plug:a"), "strip: {strip:?}");
+        assert!(strip.contains("plug:b"), "strip: {strip:?}");
+        // The focused panel's frame is composited into the content area (row 1).
+        assert_eq!(row_text(&buf, 1, 20), "AAA");
+        // The non-focused panel's frame is NOT drawn.
+        assert!(!row_text(&buf, 2, 20).contains("BBB"));
+    }
+
+    #[test]
+    fn live_container_disabled_draws_nothing() {
+        let area = Rect::new(0, 0, 20, 5);
+        let mut panels = LivePluginPanels::new(area, Scope::Session, "24h", "dark");
+        panels.open("plug:a");
+        panels.set_frame("plug:a", b"AAA".to_vec());
+        let mut buf = Buffer::empty(area);
+        panels.render(false, &mut buf, Color::Reset);
+        // Gated off: the buffer stays blank.
+        for y in 0..5 {
+            assert_eq!(row_text(&buf, y, 20), "");
+        }
+    }
+
+    #[test]
+    fn live_container_routes_keys_to_focus_and_resizes() {
+        let area = Rect::new(0, 0, 20, 5);
+        let mut panels = LivePluginPanels::new(area, Scope::Session, "24h", "dark");
+        panels.open("plug:a");
+        panels.open("plug:b");
+
+        // Keys route to the focused panel only.
+        let ev = panels.on_key("Enter").expect("focused panel receives key");
+        assert_eq!(ev.contribution_id, "plug:a");
+        panels.focus_next();
+        let ev2 = panels.on_key("j").expect("new focus receives key");
+        assert_eq!(ev2.contribution_id, "plug:b");
+
+        // A layout change yields a resize per open panel.
+        let resizes = panels.on_resize(Rect::new(0, 0, 40, 9));
+        assert_eq!(resizes.len(), 2);
+        assert!(resizes.iter().all(|r| r.box_size.w == 40 && r.box_size.h == 8));
     }
 }

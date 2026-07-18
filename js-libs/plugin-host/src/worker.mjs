@@ -6,6 +6,11 @@
  * and crashes are contained. The worker loads the plugin module, hands it a
  * deterministic context, and relays its registrations/frames up to the host.
  *
+ * X1 makes the loop **live**: after activation the worker stays alive and
+ * dispatches `contribution/event`s the host forwards down to a plugin-registered
+ * `onEvent` handler, which updates state and pushes new frames — the LiveView
+ * round-trip. Plugin code runs only here, never in the browser.
+ *
  * Written as plain ESM JavaScript (not TypeScript) so it can be spawned directly
  * as a worker_threads entry without a TypeScript loader.
  */
@@ -13,6 +18,9 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+
+/** The plugin's registered event handler, if any. */
+let eventHandler;
 
 async function run() {
   const { pluginDir, main, pluginId, clock } = workerData;
@@ -37,7 +45,29 @@ async function run() {
     pushTuiFrame(contributionId, ansi) {
       parentPort.postMessage({ type: 'tuiFrame', contributionId, ansi });
     },
+    onEvent(handler) {
+      eventHandler = handler;
+    },
   };
+
+  // Listen for events the host forwards down. Registered before `ready` so no
+  // event can race activation; the listener also keeps the worker thread alive.
+  parentPort.on('message', msg => {
+    if (msg && msg.type === 'event' && typeof eventHandler === 'function') {
+      Promise.resolve()
+        .then(() => eventHandler(msg.event))
+        .catch(err => {
+          try {
+            parentPort.postMessage({
+              type: 'error',
+              message: String(err && err.message ? err.message : err),
+            });
+          } catch {
+            // parentPort may be gone; ignore.
+          }
+        });
+    }
+  });
 
   await activate(ctx);
   parentPort.postMessage({ type: 'ready' });

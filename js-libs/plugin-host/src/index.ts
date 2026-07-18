@@ -11,3 +11,6 @@
 export * from './protocol.js';
 export * from './plugin-api.js';
 export * from './host.js';
+export * from './morph.js';
+export * from './client-runtime.js';
+export * from './live-host.js';

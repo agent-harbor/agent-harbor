@@ -33,6 +33,18 @@
     {
       "if": { "properties": { "method": { "const": "contribution/open" } }, "required": ["method"] },
       "then": { "properties": { "params": { "$ref": "#/$defs/ContributionOpenParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "contribution/event" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/ContributionEventParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "contribution/resize" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/ContributionResizeParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "contribution/close" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/ContributionCloseParams" } } }
     }
   ],
   "$defs": {
@@ -130,6 +142,50 @@
         "scope": { "type": "string" },
         "timeRange": { "type": "string" },
         "theme": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "EventPayload": {
+      "type": "object",
+      "description": "A typed interaction the container forwards to a panel.",
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["action", "input", "key", "scope", "timeRange", "theme"]
+        },
+        "name": { "type": "string" },
+        "value": {}
+      },
+      "additionalProperties": true
+    },
+    "ContributionEventParams": {
+      "type": "object",
+      "description": "Core -> Host: an interaction (action/input/key/scope/timeRange/theme) routed to a contribution.",
+      "required": ["contributionId", "surface", "event"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "surface": { "type": "string", "enum": ["web", "tui"] },
+        "event": { "$ref": "#/$defs/EventPayload" }
+      },
+      "additionalProperties": true
+    },
+    "ContributionResizeParams": {
+      "type": "object",
+      "description": "Core -> Host: the host-allocated box changed size.",
+      "required": ["contributionId", "box"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "box": { "$ref": "#/$defs/Size" }
+      },
+      "additionalProperties": true
+    },
+    "ContributionCloseParams": {
+      "type": "object",
+      "description": "Core -> Host: the contribution box was removed.",
+      "required": ["contributionId"],
+      "properties": {
+        "contributionId": { "type": "string" }
       },
       "additionalProperties": true
     }

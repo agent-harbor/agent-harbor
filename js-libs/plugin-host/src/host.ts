@@ -20,7 +20,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { PROTOCOL_MAJOR, type Message } from './protocol.js';
-import type { FixedClock, PanelContribution, WorkerToHost } from './plugin-api.js';
+import type { FixedClock, HostToWorker, PanelContribution, WorkerToHost } from './plugin-api.js';
 
 /** A discovered plugin package: its directory and parsed manifest. */
 export interface DiscoveredPlugin {
@@ -87,6 +87,13 @@ export interface HostOptions {
   workerFactory?: WorkerFactory;
 }
 
+/** A live handle to a spawned worker: send events down, terminate it. */
+export interface WorkerHandle {
+  terminate: () => unknown;
+  /** Send a message down to the worker (e.g. a forwarded `contribution/event`). */
+  postMessage: (m: HostToWorker) => void;
+}
+
 /** Abstraction over spawning a plugin worker (real threads by default). */
 export type WorkerFactory = (args: {
   pluginDir: string;
@@ -96,7 +103,7 @@ export type WorkerFactory = (args: {
   onMessage: (m: WorkerToHost) => void;
   onExit: (code: number) => void;
   onError: (err: Error) => void;
-}) => { terminate: () => unknown };
+}) => WorkerHandle;
 
 const DEFAULT_CLOCK: FixedClock = {
   nowMs: Date.parse('2026-07-17T10:00:00Z'),
@@ -114,7 +121,10 @@ function defaultWorkerFactory(): WorkerFactory {
     worker.on('message', (m: WorkerToHost) => onMessage(m));
     worker.on('error', (e: Error) => onError(e));
     worker.on('exit', (code: number) => onExit(code));
-    return { terminate: () => worker.terminate() };
+    return {
+      terminate: () => worker.terminate(),
+      postMessage: (m: HostToWorker) => worker.postMessage(m),
+    };
   };
 }
 

@@ -1,0 +1,8 @@
+{
+  "method": "contribution/event",
+  "params": {
+    "contributionId": "hello-panel:hello",
+    "surface": "web",
+    "event": { "type": "action", "name": "refresh", "value": null }
+  }
+}
