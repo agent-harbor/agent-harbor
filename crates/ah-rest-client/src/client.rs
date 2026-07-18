@@ -8,7 +8,7 @@ use reqwest::{
     Client as HttpClient, Method, Response, StatusCode,
     header::{
         ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
-        HeaderMap, IF_MATCH, RANGE,
+        HeaderMap, HeaderName, HeaderValue, IF_MATCH, RANGE,
     },
 };
 use serde::{Deserialize, de::DeserializeOwned};
@@ -511,6 +511,165 @@ impl RestClient {
     ) -> RestClientResult<()> {
         let url = format!("/api/v1/sessions/{}/shares/{}", session_id, grant_id);
         self.delete(&url).await
+    }
+
+    // ── `ah session join` — shared-session joiner (Session-Sharing M6/M8/M9) ──
+    //
+    // Identity-header policy: `resolve_shared` / `stream_shared_events` are the
+    // **view** path — the `st` capability token is the sole authorization and no
+    // identity headers are sent. `join_shared` / `drive_shared` /
+    // `submit_suggestion` attach the four `x-ah-*` grantee identity headers (see
+    // [`GranteeIdentity`]); the single-user OSS default identity is fully
+    // authenticated/bound/`task.steer`, so a drive token drives out of the box.
+
+    /// Resolve a shared permalink into its scoped [`SharedViewDescriptor`]
+    /// (`GET /api/v1/shared/{id}?st={token}[&mode=...]`). The `st` token is the
+    /// authorization; no identity headers are sent. A non-2xx response (revoked /
+    /// expired / session-mismatch / insufficient-mode token) surfaces as
+    /// [`RestClientError::ServerError`] carrying the server's rejection reason.
+    pub async fn resolve_shared(
+        &self,
+        session_id: &str,
+        token: &str,
+        requested_mode: Option<ah_rest_api_contract::sharing::ShareMode>,
+    ) -> RestClientResult<ah_rest_api_contract::sharing::SharedViewDescriptor> {
+        let mut url = self.base_url.join(&format!("/api/v1/shared/{}", session_id))?;
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("st", token);
+            if let Some(mode) = requested_mode {
+                qp.append_pair("mode", mode.as_str());
+            }
+        }
+        self.get(url.as_ref()).await
+    }
+
+    /// Stream a shared session's events over the stable permalink SSE route
+    /// (`GET /s/{id}?st={token}[&after=N]`). The `st` token is the authorization;
+    /// no identity headers are sent. Replays history from `after` then tails.
+    pub async fn stream_shared_events(
+        &self,
+        session_id: &str,
+        token: &str,
+        after: Option<usize>,
+    ) -> RestClientResult<SessionEventStream> {
+        SessionEventStream::connect_permalink(&self.base_url, session_id, token, after).await
+    }
+
+    /// Join a **drive** share as an attributed co-driver
+    /// (`POST /api/v1/shared/{id}/join?st={token}`). Sends the grantee identity
+    /// headers; adds the grantee to the roster and returns the join outcome.
+    pub async fn join_shared(
+        &self,
+        session_id: &str,
+        token: &str,
+        identity: &ah_rest_api_contract::sharing::GranteeIdentity,
+    ) -> RestClientResult<ah_rest_api_contract::sharing::DriveJoinResponse> {
+        let mut url = self.base_url.join(&format!("/api/v1/shared/{}/join", session_id))?;
+        url.query_pairs_mut().append_pair("st", token);
+        let response = self
+            .http_client
+            .post(url)
+            .headers(self.identity_headers(identity)?)
+            .send()
+            .await?;
+        self.handle_response(response).await
+    }
+
+    /// Steer the agent as a co-driver over a **drive** share
+    /// (`POST /api/v1/shared/{id}/drive?st={token}`, body `{message, displayName?}`).
+    /// Sends the grantee identity headers.
+    pub async fn drive_shared(
+        &self,
+        session_id: &str,
+        token: &str,
+        message: &str,
+        display_name: Option<&str>,
+        identity: &ah_rest_api_contract::sharing::GranteeIdentity,
+    ) -> RestClientResult<ah_rest_api_contract::sharing::DriveMessageResponse> {
+        let mut url = self.base_url.join(&format!("/api/v1/shared/{}/drive", session_id))?;
+        url.query_pairs_mut().append_pair("st", token);
+        let mut body = serde_json::json!({ "message": message });
+        if let Some(display_name) = display_name {
+            body["displayName"] = serde_json::Value::String(display_name.to_string());
+        }
+        let response = self
+            .http_client
+            .post(url)
+            .headers(self.identity_headers(identity)?)
+            .json(&body)
+            .send()
+            .await?;
+        self.handle_response(response).await
+    }
+
+    /// Submit a moderated-driving proposal as the tenant caller
+    /// (`POST /api/v1/sessions/{id}/suggestions`). Sends the grantee identity
+    /// headers so the proposal is attributed and (policy permitting) auto-approved.
+    pub async fn submit_suggestion(
+        &self,
+        session_id: &str,
+        message: &str,
+        identity: &ah_rest_api_contract::sharing::GranteeIdentity,
+    ) -> RestClientResult<ah_rest_api_contract::suggestions::SubmitSuggestionResponse> {
+        let url = self.base_url.join(&format!("/api/v1/sessions/{}/suggestions", session_id))?;
+        let body = ah_rest_api_contract::suggestions::SubmitSuggestionRequest {
+            input: message.to_string(),
+            display_name: None,
+            category: None,
+        };
+        let response = self
+            .http_client
+            .post(url)
+            .headers(self.identity_headers(identity)?)
+            .json(&body)
+            .send()
+            .await?;
+        self.handle_response(response).await
+    }
+
+    /// List a session's moderated-driving proposals
+    /// (`GET /api/v1/sessions/{id}/suggestions[?status=...]`).
+    pub async fn list_suggestions(
+        &self,
+        session_id: &str,
+        status: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::suggestions::ListSuggestionsResponse> {
+        let mut url =
+            self.base_url.join(&format!("/api/v1/sessions/{}/suggestions", session_id))?;
+        if let Some(status) = status {
+            url.query_pairs_mut().append_pair("status", status);
+        }
+        self.get(url.as_ref()).await
+    }
+
+    /// Build the request headers for a grantee action: the client's own auth
+    /// headers (to satisfy any tenant middleware) plus the four `x-ah-*` grantee
+    /// identity seam headers the drive/suggest handlers read.
+    fn identity_headers(
+        &self,
+        identity: &ah_rest_api_contract::sharing::GranteeIdentity,
+    ) -> RestClientResult<HeaderMap> {
+        let mut headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
+        headers.insert(
+            HeaderName::from_static("x-ah-user-id"),
+            HeaderValue::from_str(&identity.user_id)
+                .map_err(|e| RestClientError::Auth(e.to_string()))?,
+        );
+        let flag = |b: bool| HeaderValue::from_static(if b { "true" } else { "false" });
+        headers.insert(
+            HeaderName::from_static("x-ah-authenticated"),
+            flag(identity.authenticated),
+        );
+        headers.insert(
+            HeaderName::from_static("x-ah-bound-identity"),
+            flag(identity.bound_identity),
+        );
+        headers.insert(
+            HeaderName::from_static("x-ah-task-steer"),
+            flag(identity.task_steer),
+        );
+        Ok(headers)
     }
 
     /// Diff a session through its AgentFS snapshot anchors.
