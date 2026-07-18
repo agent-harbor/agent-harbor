@@ -1551,7 +1551,7 @@ fn goose_content_block_entry(block: &serde_json::Value, role: &str) -> Option<Se
         // Reasoning / redacted / image blocks are not part of the agreement
         // comparison; skip them rather than emitting Unknown events.
         "thinking" | "redactedThinking" | "image" => None,
-        other if other.is_empty() => None,
+        "" => None,
         other => Some(SessionEntryType::Unknown {
             description: format!("Goose content block type: {other}"),
         }),

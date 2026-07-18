@@ -44,8 +44,8 @@
 //!
 //! - Gemini CLI: https://github.com/google-gemini/gemini-cli
 //!   (`packages/core/src/services/chatRecordingService.ts`,
-//!    `packages/core/src/utils/sessionUtils.ts`,
-//!    `packages/cli/src/gemini.tsx`)
+//!   `packages/core/src/utils/sessionUtils.ts`,
+//!   `packages/cli/src/gemini.tsx`)
 
 mod session_writer;
 

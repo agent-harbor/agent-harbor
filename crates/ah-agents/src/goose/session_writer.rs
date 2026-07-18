@@ -64,6 +64,10 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+/// Contents read back from a goose `sessions.db`: `(session_id, working_dir,
+/// rows)` where each row is `(role, content_json, created_at)`.
+type GooseDbContents = (String, String, Vec<(String, String, i64)>);
+
 /// MIME type for the SQLite session database.
 const SQLITE_MIME_TYPE: &str = "application/x-sqlite3";
 
@@ -559,7 +563,7 @@ impl GooseSessionWriter {
     /// Read `(session_id, Vec<(role, content_json)>)` from a goose `sessions.db`.
     /// Used by [`Self::trim_session_file`] / [`Self::inject_message`] to rebuild
     /// a database from an existing one.
-    fn read_database(db_bytes: &[u8]) -> AhResult<(String, String, Vec<(String, String, i64)>)> {
+    fn read_database(db_bytes: &[u8]) -> AhResult<GooseDbContents> {
         let temp_dir = tempfile::tempdir().map_err(|e| {
             ah_core::Error::generic(format!("Failed to create temp dir for goose db read: {e}"))
         })?;
