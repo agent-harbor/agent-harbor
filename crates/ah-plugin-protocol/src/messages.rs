@@ -183,6 +183,116 @@ pub struct ContributionCloseParams {
     pub extra: Map<String, Value>,
 }
 
+/// `data/subscribe` — Host→Core: subscribe to streamed metric samples for a
+/// contribution, scoped to the container's current scope + time range. The core
+/// resolves the read against the **viewer's tenant** and streams `data/sample`
+/// packets back. (X2 `data.read`.)
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DataSubscribeParams {
+    /// The contribution box this subscription feeds.
+    pub contribution_id: String,
+    /// `"session"` | `"project"` | `"global"` — the container's current scope.
+    pub scope: String,
+    /// The scope identifier (session id / project id; empty for global).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// The metrics to stream (analytics metric `sql_key`s, e.g. `tokens`).
+    pub metrics: Vec<String>,
+    /// Inclusive lower bound of the time range (unix seconds).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<u64>,
+    /// Inclusive upper bound of the time range (unix seconds).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<u64>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `data/query` — Host→Core: a one-shot scoped rollup read (counters + samples).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DataQueryParams {
+    pub scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub metrics: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<u64>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// One streamed metric sample delivered by `data/sample` (Core→Host).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DataSamplePoint {
+    /// The analytics metric `sql_key`.
+    pub metric: String,
+    /// The dimension bucket (e.g. `role=implementation`), empty when none.
+    pub bucket: String,
+    /// Unix timestamp (seconds).
+    pub timestamp: u64,
+    pub value: f64,
+}
+
+/// `data/sample` — Core→Host: streamed metric samples for a subscription,
+/// confined to the viewer's tenant and the subscribed scope + range.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DataSampleParams {
+    pub contribution_id: String,
+    pub scope: String,
+    pub samples: Vec<DataSamplePoint>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// One point appended to a plugin-namespaced timeseries.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TimeseriesPoint {
+    /// Free-form dimension labels (e.g. `{ "project": "core", "file": "a.rs" }`).
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub labels: Map<String, Value>,
+    pub value: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    pub ts: u64,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `timeseries/append` — Host→Core: append points to a plugin-namespaced series.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TimeseriesAppendParams {
+    pub series: String,
+    pub points: Vec<TimeseriesPoint>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `timeseries/query` — Host→Core: query a plugin-namespaced series, rolled up to
+/// the requested scope over a time range.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TimeseriesQueryParams {
+    pub series: String,
+    pub scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<u64>,
+    /// Rollup function name (`sum` | `avg` | `raw`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollup: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
 impl Message {
     /// Build a Core→Host notification message from typed params.
     pub fn notification<T: Serialize>(method: &str, params: &T) -> Self {

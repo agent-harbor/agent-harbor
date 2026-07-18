@@ -19,17 +19,34 @@
 //!
 //! The whole framework is EXPERIMENTAL and off by default.
 
+pub mod capabilities;
 pub mod compositor;
 pub mod container;
 pub mod gate;
+pub mod host_data;
 pub mod messages;
+pub mod poll;
 pub mod relay;
 pub mod schema;
+pub mod secrets;
+pub mod timeseries;
+pub mod webhook;
 
+pub use capabilities::{
+    CallContext, Capability, CapabilityBroker, CapabilityError, CapabilityGrants, PluginId,
+    ScopeKind, TenantId,
+};
 pub use container::{PanelContainer, Scope};
+pub use host_data::{AnalyticsRollup, RollupCounter, RollupSample, TenantAnalytics};
 pub use messages::{
     BoxSize, ContributionCloseParams, ContributionEventParams, ContributionOpenParams,
-    ContributionResizeParams, EventPayload, HelloParams, Message, Negotiation, PROTOCOL_MAJOR,
+    ContributionResizeParams, DataQueryParams, DataSampleParams, DataSamplePoint,
+    DataSubscribeParams, EventPayload, HelloParams, Message, Negotiation, PROTOCOL_MAJOR,
     PROTOCOL_MINOR, PanelContribution, PanelTuiFrameParams, PanelWebFrameParams,
-    PanelsRegisterParams, PluginManifest, negotiate,
+    PanelsRegisterParams, PluginManifest, TimeseriesAppendParams, TimeseriesPoint,
+    TimeseriesQueryParams, negotiate,
 };
+pub use poll::{CursorStore, InMemoryCursorStore, PollCursor, PollItem, PollScheduler};
+pub use secrets::SecretStore;
+pub use timeseries::{QueriedPoint, StoredPoint, TimeseriesResult, TimeseriesStore};
+pub use webhook::{WEBHOOK_SIGNATURE_HEADER, WebhookError, verify_webhook};

@@ -45,6 +45,26 @@
     {
       "if": { "properties": { "method": { "const": "contribution/close" } }, "required": ["method"] },
       "then": { "properties": { "params": { "$ref": "#/$defs/ContributionCloseParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "data/subscribe" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/DataSubscribeParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "data/query" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/DataQueryParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "data/sample" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/DataSampleParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "timeseries/append" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/TimeseriesAppendParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "timeseries/query" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/TimeseriesQueryParams" } } }
     }
   ],
   "$defs": {
@@ -186,6 +206,90 @@
       "required": ["contributionId"],
       "properties": {
         "contributionId": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "DataSubscribeParams": {
+      "type": "object",
+      "description": "Host -> Core: subscribe to streamed analytics metric samples for a contribution, scoped to the container's current scope + time range. Resolved against the viewer's tenant.",
+      "required": ["contributionId", "scope", "metrics"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "scope": { "type": "string", "enum": ["session", "project", "global"] },
+        "id": { "type": "string" },
+        "metrics": { "type": "array", "items": { "type": "string" } },
+        "from": { "type": "integer", "minimum": 0 },
+        "to": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "DataQueryParams": {
+      "type": "object",
+      "description": "Host -> Core: a one-shot scoped rollup read (counters + samples) confined to the viewer's tenant.",
+      "required": ["scope", "metrics"],
+      "properties": {
+        "scope": { "type": "string", "enum": ["session", "project", "global"] },
+        "id": { "type": "string" },
+        "metrics": { "type": "array", "items": { "type": "string" } },
+        "from": { "type": "integer", "minimum": 0 },
+        "to": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "DataSamplePoint": {
+      "type": "object",
+      "required": ["metric", "bucket", "timestamp", "value"],
+      "properties": {
+        "metric": { "type": "string" },
+        "bucket": { "type": "string" },
+        "timestamp": { "type": "integer", "minimum": 0 },
+        "value": { "type": "number" }
+      },
+      "additionalProperties": true
+    },
+    "DataSampleParams": {
+      "type": "object",
+      "description": "Core -> Host: streamed metric samples for a subscription, confined to the viewer's tenant and the subscribed scope + range.",
+      "required": ["contributionId", "scope", "samples"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "scope": { "type": "string", "enum": ["session", "project", "global"] },
+        "samples": { "type": "array", "items": { "$ref": "#/$defs/DataSamplePoint" } }
+      },
+      "additionalProperties": true
+    },
+    "TimeseriesPoint": {
+      "type": "object",
+      "required": ["value", "ts"],
+      "properties": {
+        "labels": { "type": "object" },
+        "value": { "type": "number" },
+        "unit": { "type": "string" },
+        "ts": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "TimeseriesAppendParams": {
+      "type": "object",
+      "description": "Host -> Core: append points to a plugin-namespaced series (isolated per plugin + tenant).",
+      "required": ["series", "points"],
+      "properties": {
+        "series": { "type": "string" },
+        "points": { "type": "array", "items": { "$ref": "#/$defs/TimeseriesPoint" } }
+      },
+      "additionalProperties": true
+    },
+    "TimeseriesQueryParams": {
+      "type": "object",
+      "description": "Host -> Core: query a plugin-namespaced series rolled up to the requested scope over a time range.",
+      "required": ["series", "scope"],
+      "properties": {
+        "series": { "type": "string" },
+        "scope": { "type": "string", "enum": ["session", "project", "global"] },
+        "id": { "type": "string" },
+        "from": { "type": "integer", "minimum": 0 },
+        "to": { "type": "integer", "minimum": 0 },
+        "rollup": { "type": "string", "enum": ["sum", "avg", "raw"] }
       },
       "additionalProperties": true
     }

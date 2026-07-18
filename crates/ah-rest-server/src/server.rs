@@ -577,6 +577,14 @@ impl Server {
             )
             .route("/extras/install", post(handlers::extras::install_extra))
             .route("/extras/publish", post(handlers::extras::publish_extra))
+            // Plugin Framework (EXPERIMENTAL): the signature-verified inbound
+            // webhook route for the `webhook` capability. Inert unless
+            // `experimental.plugins` is enabled; delegates HMAC verification to
+            // the fast ah-plugin-protocol crate (see plugin_webhook.rs).
+            .route(
+                "/extras/:plugin/webhook",
+                post(crate::plugin_webhook::handle_plugin_webhook),
+            )
             // Marketplace catalog browse (D10) — enumerate a registry's
             // published Extras + their declared-capability audit surface.
             .route(

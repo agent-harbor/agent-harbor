@@ -11,10 +11,15 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+ah-analytics = { workspace = true }
+ah-rest-api-contract = { workspace = true }
 anyhow = { workspace = true }
+hex = "0.4"
+hmac = "0.12"
 jsonschema = { version = "0.29", default-features = false }
 ratatui = "0.29"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 vt100 = { workspace = true }

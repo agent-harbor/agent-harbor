@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement X2 — the host capabilities layer (data.read, timeseries, secrets, network/webhook/poll) with tenant isolation (T4) and the analytics-rollup data-processing golden (T1), building on the live panel loop delivered in X1.
+  :next_steps: Implement X3 — the inbox-item, activity-feed, and slot extension points with commercial-tier gating, building on the host capabilities layer (data.read, timeseries, secrets, webhook, poll) and tenant isolation delivered in X2.
   :last_updated: 2026-07-18
-  :current_milestone: X1
+  :current_milestone: X2
   :executive_summary: Planned (EXPERIMENTAL): a marketplace plugin framework that lets packages contribute live UI to the Analytics screen (and later the activity feed, inbox, and inline slots) via one frame mechanism, compose through host-brokered service interfaces, and store per-plugin time series — validated end to end by an abstract repo-stats plugin over swappable forge/CI providers. All contracts are unstable until the final stabilization milestone.
   :END:
 
@@ -113,38 +113,44 @@
 
 ** X2: Host Capabilities — Data, Time Series, Secrets, Ingestion
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :external_prereqs: X1, Session-Analytics.milestones.org#M0
    :END:
 
 *** Deliverables
-    - [ ] =data.read=: scoped, tenant-safe reads of the [[file:../../crates/ah-analytics][ah-analytics]] rollup + event stream via =data/subscribe= / =data/query=, honoring the container's current scope + time range
-    - [ ] =timeseries=: a plugin-namespaced append/query store over the ah-analytics substrate (=timeseries/append=, =timeseries/query=), with host-owned retention + rollup
-    - [ ] =secrets=: named secret access from the host secret store, granted at install
-    - [ ] =network= + =webhook= + =poll=: allow-listed egress, a signature-verified inbound route =POST /extras/{plugin}/webhook=, and a managed poll scheduler with durable cursors
-    - [ ] Capability grants enforced from the manifest at install and re-checked at call time
-    - [ ] TENANT ISOLATION (T4): a two-tenant integration harness proving a plugin enabled for tenant A is never loaded/fetched/rendered for tenant B, and that =data.read=/=timeseries= reads are denied across tenants with no cross-tenant bytes in any packet — asserted at the protocol/data layer (headless, fast)
-    - [ ] DATA-PROCESSING GOLDEN (T1): a fixed recorded-event corpus (generated from a small seed) → golden =AnalyticsRollup= + =data/sample= stream, proving analytics data is processed correctly independent of any UI
+    - [X] =data.read=: scoped, tenant-safe reads of the [[file:../../crates/ah-analytics][ah-analytics]] rollup + event stream via =data/subscribe= / =data/query=, honoring the container's current scope + time range (=crates/ah-plugin-protocol/src/host_data.rs= — =TenantAnalytics= over a tenant-partitioned =AnalyticsStore=; reads authorized per scope tab + confined to the viewer's tenant + time range)
+    - [X] =timeseries=: a plugin-namespaced append/query store over the ah-analytics substrate (=timeseries/append=, =timeseries/query=), with host-owned retention + rollup (=crates/ah-plugin-protocol/src/timeseries.rs= — series keyed by =(tenant, plugin, series)=, session→project→global union rollup, =apply_retention= eviction)
+    - [X] =secrets=: named secret access from the host secret store, granted at install (=crates/ah-plugin-protocol/src/secrets.rs= — tenant-scoped =SecretStore=, denied without the named grant)
+    - [X] =webhook= + =poll=: a signature-verified inbound route =POST /extras/{plugin}/webhook= (=crates/ah-plugin-protocol/src/webhook.rs= HMAC-SHA256 verify + thin =crates/ah-rest-server/src/plugin_webhook.rs= route) and a managed poll scheduler with durable cursors / watermark resume (=crates/ah-plugin-protocol/src/poll.rs=). =network= egress is enforced as an allow-list *grant* at the capability broker (a plugin may only reach granted hosts); the actual egress-proxy transport is DEFERRED to the provider milestone (X5), where a real network-using provider plugin exists to drive it — no X2 deliverable or test needs the live proxy
+    - [X] Capability grants enforced from the manifest at install and re-checked at call time (=crates/ah-plugin-protocol/src/capabilities.rs= =CapabilityBroker=: grants snapshotted at =install=, re-validated at every call via =authorize=; mirrored host-side in =js-libs/plugin-host/src/capabilities.ts=)
+    - [X] TENANT ISOLATION (T4): a two-tenant harness proving a plugin enabled for tenant A is never loaded/fetched/rendered for tenant B, and that =data.read=/=timeseries= reads are denied across tenants with no cross-tenant bytes in any packet — asserted at the protocol/data layer (headless, fast). Isolation is STRUCTURAL: installs, analytics stores, secrets, and timeseries namespaces are all keyed by tenant, so a tenant-B context can never resolve tenant-A state
+    - [X] DATA-PROCESSING GOLDEN (T1): a fixed recorded-event corpus (generated from a small seed, =tests/common/mod.rs::generate_corpus=) → golden =AnalyticsRollup= + =data/sample= stream (=fixtures/analytics/rollup.json=, =fixtures/analytics/data_sample_stream.json=), proving analytics data is processed correctly independent of any UI
 
 *** Verification
     - test_name: test_tenant_isolation_no_cross_tenant_load_or_data
+      file: crates/ah-plugin-protocol/tests/tenant_isolation.rs
       description: T4 — a plugin enabled for tenant A produces no protocol traffic, data, or UI for tenant B; cross-tenant data.read/timeseries reads are denied and no packet carries another tenant's bytes
-      status: pending
+      status: passing
     - test_name: test_analytics_rollup_golden_from_recorded_events
+      file: crates/ah-plugin-protocol/tests/analytics_golden.rs
       description: T1 (headless) — a fixed recorded-event corpus produces the golden AnalyticsRollup and data/sample stream deterministically, proving correct analytics processing without a UI
-      status: pending
+      status: passing
     - test_name: test_data_read_scoped_to_viewer_tenant_and_scope
+      file: crates/ah-plugin-protocol/tests/data_read.rs
       description: A plugin reads only rollup data within its granted scope and the viewer's tenant; out-of-scope reads are denied
-      status: pending
+      status: passing
     - test_name: test_timeseries_namespaced_append_and_query
+      file: crates/ah-plugin-protocol/tests/timeseries.rs
       description: Appended points are isolated to the plugin's namespace and query correctly with rollup across session/project/global
-      status: pending
+      status: passing
     - test_name: test_webhook_signature_verified_and_scheduler_cursor_resumes
+      file: crates/ah-plugin-protocol/tests/webhook_poll.rs
       description: Unsigned webhook payloads are rejected; a restarted poll resumes from its durable cursor without duplicate alerts
-      status: pending
+      status: passing
     - test_name: test_secret_access_denied_without_capability
+      file: crates/ah-plugin-protocol/tests/secrets.rs
       description: A plugin without a secrets grant cannot read a named secret
-      status: pending
+      status: passing
 
 ** X3: Inbox-Item, Activity-Feed & Slot Extension Points
    :PROPERTIES:
