@@ -59,6 +59,12 @@ qwen)
   TEST=session_file_agreement_qwen
   NAME=qwen
   ;;
+copilot)
+  BIN=copilot
+  ENVV=AH_COPILOT_BINARY
+  TEST=session_file_agreement_copilot
+  NAME=copilot
+  ;;
 *)
   echo "unsupported agent: $AGENT" >&2
   exit 2

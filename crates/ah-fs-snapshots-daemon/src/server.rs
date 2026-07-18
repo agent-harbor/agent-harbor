@@ -2656,10 +2656,13 @@ impl DaemonState {
                                             | TaskManagerMessage::RegisterRunner(_)
                                             | TaskManagerMessage::SessionEventSeq(_)
                                             | TaskManagerMessage::SendPrompt(_)
-                                            | TaskManagerMessage::DeliverQuestionAnswer(_),
+                                            | TaskManagerMessage::DeliverQuestionAnswer(_)
+                                            | TaskManagerMessage::BacklogFloor(_),
                                         ) => {
                                             // These recorder-originated or ACP-only messages are
-                                            // not controls for this child process.
+                                            // not controls for this child process. BacklogFloor is
+                                            // a server->follower frame (Session-Sharing M14),
+                                            // likewise not a child-process control.
                                         }
                                         Err(_) => break,
                                     }

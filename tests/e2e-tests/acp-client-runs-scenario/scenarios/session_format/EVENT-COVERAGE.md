@@ -77,8 +77,15 @@ Per-agent capability is taken from the scenario header notes and from
 - **qwen** — Gemini-CLI fork (OpenAI API); no reasoning capture; no sub-agent
   dispatch; `read_file`/`write_file`/`edit`/`run_shell_command`/`glob`/
   `grep_search`; `ask_user_question`.
-- **copilot** — OpenAI API; no reasoning capture; no sub-agent dispatch;
-  `apply_patch` (create+update), `view`, `bash`, `glob`.
+- **copilot** — OpenAI API (BYOK, `COPILOT_PROVIDER_BASE_URL` +
+  `COPILOT_PROVIDER_TYPE=openai`); no reasoning capture; no sub-agent dispatch.
+  The scenario tool-mappings (`tool_profiles.rs::map_copilot_tool_call`) cover
+  `apply_patch` (create+update, from writeFile/editFile), `view` (read), and
+  `bash` (shell). Copilot has **no** listDir/grep scenario mapping, so file
+  listing and content search go through `bash` (`ls`/`grep`), like codex/goose
+  (row note 2). Copilot persists NO recoverable native session-event file (it
+  only tars its whole `~/.copilot` state dir) — hence the ScenarioExpectation
+  basis.
 
 ## Coverage matrix
 
@@ -99,8 +106,8 @@ Legend: **Y** = applicable (must be exercised in that agent's scenario);
 | 9   | Tool: shell / terminal               |      Y      |   Y   |    Y     |   Y   |   Y    |  Y   |    Y    |
 | 10  | Shell streaming (stdout chunks)      |     Y³      |  Y³   |    Y³    |  Y³   |   Y³   |  Y³  |   Y³    |
 | 11  | Shell output truncation              |     Y³      |  Y³   |    Y³    |  Y³   |   Y³   |  Y³  |   Y³    |
-| 12  | Tool: glob / listDir                 |      Y      |  Y²   |    Y     |   Y   |   Y    |  Y   |    Y    |
-| 13  | Tool: grep / search                  |      Y      |  Y²   |    Y     |   Y   |   Y    |  Y   |    Y    |
+| 12  | Tool: glob / listDir                 |      Y      |  Y²   |    Y     |   Y   |   Y    |  Y   |   Y²    |
+| 13  | Tool: grep / search                  |      Y      |  Y²   |    Y     |   Y   |   Y    |  Y   |   Y²    |
 | 14  | Tool success (status ok)             |      Y      |   Y   |    Y     |   Y   |   Y    |  Y   |    Y    |
 | 15  | Tool error / failure (status not ok) |      Y      |   Y   |    Y     |   Y   |   Y    |  Y   |    Y    |
 | 16  | Concurrent / parallel tool calls     |     Y⁴      |   Y   |   N/A    |  N/A  |  N/A   | N/A  |   N/A   |
@@ -119,7 +126,10 @@ Legend: **Y** = applicable (must be exercised in that agent's scenario);
    satisfied via shell, not distinct native tool names. goose is a partial case:
    it has dedicated `developer__write`/`developer__edit`/`developer__tree` tools
    (rows 7/8/12 map to those), but no read or grep tool, so rows 6/13 are
-   satisfied through `developer__shell` (`cat`/`grep`).
+   satisfied through `developer__shell` (`cat`/`grep`). copilot is a similar
+   partial case: `map_copilot_tool_call` maps write/edit to `apply_patch` and
+   read to `view`, but there is no listDir/grep scenario mapping, so rows 12/13
+   are satisfied through `bash` (`ls`/`grep`).
 3. Shell streaming and output truncation are runtime behaviors of the _real_
    shell tool. In the agreement vehicle the real agent executes the command and
    the native session records the final tool result; the agreement compares tool
@@ -252,3 +262,39 @@ by row 9, not separately asserted, note 3), rows 16/18 (concurrent tool calls,
 cancel/interrupt — single-role, ordered-subsequence agreement), row 17 (sub-agent
 dispatch — single-role), and row 20 (native session header — qwen tars its whole
 `~/.qwen` state dir, note 5).
+
+## Copilot: applicable event -> concrete scenario step
+
+Mapping of every copilot-**applicable** row above to a concrete step in
+`copilot_all_events.yaml`. GitHub Copilot CLI drives BYOK against the mock proxy
+over the OpenAI chat-completions wire, so the proxy broadcasts its tool calls
+through the generic OpenAI-chat expected-event path (same as qwen — no
+copilot-specific broadcast code). The `toolName` column is the scenario event
+type; the native tool name is what `tool_profiles.rs::map_copilot_tool_call`
+maps it to.
+
+| #   | Event                              | copilot scenario step                                                                                                                    |
+| --- | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | User turn                          | Step 1 `userInputs` (initial prompt)                                                                                                     |
+| 3   | Multi-turn assistant/tool exchange | Steps 2–10 (interleaved `llmResponse` + `agentToolUse`)                                                                                  |
+| 4   | Assistant text                     | Steps 2, 4-planning, … and the final summary                                                                                             |
+| 6   | Tool: read                         | Step 4 `readFile` (Cargo.toml) + Step 5b `readFile` (lib.rs) -> native `view`                                                            |
+| 7   | Tool: write                        | Step 6 `writeFile` (src/strings.rs) -> native `apply_patch` (Add File)                                                                   |
+| 8   | Tool: edit (-> diff)               | Step 7 `editFile` (strings.rs docs) + Step 7b `editFile` (lib.rs) -> native `apply_patch` (Update File)                                  |
+| 9   | Tool: shell / terminal             | Steps 3/5 (`ls`/`grep`) + Step 8 (full suite) + Step 9 (focused) `runCmd` -> native `bash`                                               |
+| 12  | Tool: glob / listDir               | Step 3 `runCmd` (`ls src/`) -> native `bash` (no listDir mapping for copilot, note 2)                                                    |
+| 13  | Tool: grep / search                | Step 5 `runCmd` (`grep -rn …`) -> native `bash` (no grep mapping for copilot, note 2)                                                    |
+| 14  | Tool success                       | Steps 3–7b, 9 (`status: ok`)                                                                                                             |
+| 15  | Tool error / failure               | **Step 8 `runCmd`** — full suite exits non-zero (`status: error`, `exitCode: 1`); the agent re-runs a focused suite (Step 9) that passes |
+| 19  | Completion / summary               | Step 10 `llmResponse` summary + `complete: true`                                                                                         |
+
+Native tool sequence (in order): `bash, view, bash, view, apply_patch,
+apply_patch, apply_patch, bash, bash`.
+
+Rows determined N/A for copilot (same reasons as gemini/qwen): row 2 (multiple
+user turns — harness delivers only the first prompt), row 5 (thinking/reasoning —
+no reasoning capture), rows 10/11 (shell streaming/truncation — exercised
+implicitly by row 9, not separately asserted, note 3), rows 16/18 (concurrent
+tool calls, cancel/interrupt — single-role, ordered-subsequence agreement), row
+17 (sub-agent dispatch — single-role), and row 20 (native session header —
+copilot tars its whole `~/.copilot` state dir, note 5).

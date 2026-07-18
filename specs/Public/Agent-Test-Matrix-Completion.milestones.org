@@ -5,8 +5,8 @@
 * Document
   :PROPERTIES:
   :status: in_progress
-  :next_steps: Execute M6..M8 in order via the orchestrated sub-agent process (impl -> verify+commit -> self-review). M4 + M5 are COMPLETE: the proxy -> AHR tool-event bridge routes non-ACP / no-native-file agents' tool activity into the REST server's events.ahr, so the gemini AND qwen ScenarioExpectation assertions fire for real. M6 (copilot) reuses the same basis-B mode and the same bridge.
-  :current_milestone: M6 Copilot — agreement mode + wiring + exhaustive scenario + archives (reuses the M4 ScenarioExpectation basis and the proxy -> AHR tool-event bridge; M5 Qwen is COMPLETE).
+  :next_steps: Execute M8 via the orchestrated sub-agent process (impl -> verify+commit -> self-review). M4 + M5 + M6 + M7 are COMPLETE: the proxy -> AHR tool-event bridge routes non-ACP / no-native-file agents' tool activity into the REST server's events.ahr, so the gemini, qwen AND copilot ScenarioExpectation assertions fire for real; and M7 now wires the per-version agreement matrices for ALL SEVEN agents into CI (.github/workflows/agent-version-matrix.yml) with the archive-coverage gate as a merge gate.
+  :current_milestone: M8 Latest version of every agent in the OTHER matrices (M7 CI wiring + AH_INSTALLED_* export are COMPLETE — the per-version matrix now runs automatically in CI, coverage gate is a merge gate).
   :last_updated: 2026-07-18
   :owner_process: orchestrated sub-agents (impl -> verify -> self-review), one milestone at a time
   :executive_summary: Close every remaining gap so the AHR session-file agreement test is the single multi-version vehicle that exercises EVERY session event type and interaction for EVERY auto-tracked agent (claude-code, codex, opencode, goose, gemini, qwen, copilot), across all in-window versions, on all platforms; and so the latest version of each agent is exercised by all the OTHER matrices too. Builds on Multi-Version-Agent-Compatibility (packaging + discovery already landed) and the opencode record-arm wiring already landed there.
@@ -194,7 +194,7 @@
 
 ** M6: Copilot — agreement mode + wiring + exhaustive scenario + archives
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M4
    :END:
 
@@ -211,7 +211,7 @@
 
 ** M7: AH_INSTALLED_* export mechanism + CI runs the full per-version matrix
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2, M3, M4, M5, M6
    :END:
 
@@ -554,3 +554,94 @@
     M4 bug); NON-REGRESSION ~session_file_agreement_opencode::v1_17_18~ PASS
     (package-name==slug case unaffected). Coverage gate exits 0. No git commits by
     impl; no tests weakened/ignored; platform submodule untouched.
+  - 2026-07-18 M6 COMPLETED + VERIFIED: wired GitHub Copilot CLI
+    (~@github/copilot~, binary ~copilot~, ~AH_COPILOT_BINARY~) fully into the AHR
+    session-file agreement matrix on the M4 ScenarioExpectation basis — the last
+    non-ACP / no-native-file agent. This was a "mirror qwen" job: copilot BYOK
+    speaks the OpenAI chat-completions wire (~COPILOT_PROVIDER_BASE_URL~ +
+    ~COPILOT_PROVIDER_TYPE=openai~), so the proxy's generic OpenAI-chat handler
+    broadcasts its tool calls with NO copilot-specific broadcast code, and copilot
+    joins Grok/Qwen's ~/v1~ proxy_url arm (their OpenAI SDK appends only
+    ~/chat/completions~). LANDED: (1) ~CopilotAgent~ resolves its binary via
+    ~resolve_preferred_binary("copilot","AH_COPILOT_BINARY")~; (2)
+    ~agent_session_home~ / archive-precheck / binary-pin / ~run_copilot_agreement_for_install~
+    / ~_via_which~ + ~mod session_file_agreement_copilot~; (3) ~build.rs~ copilot
+    matrix + ~rerun-if-env-changed~; (4) recorder ~copilot~ slug; (5) coverage-gate
+    ~DIY_COPILOT_VERSIONS~ row + ~capture-agent-archives.sh~ copilot case; (6)
+    rewrote ~copilot_all_events.yaml~ EXHAUSTIVE per EVENT-COVERAGE (user turn,
+    ls->bash, readFile->view x2, grep->bash, writeFile->apply_patch, editFile
+    ->apply_patch x2, a genuine ~bash~ tool ERROR (exit 1) + focused passing
+    re-run, completion; rows 12/13 via bash like codex/goose, note 2; N/A:
+    thinking, sub-agent dispatch, concurrent tool calls, cancel/interrupt,
+    multiple user turns, native session header). Also carried a NECESSARY compile
+    fix: ~ah-fs-snapshots-daemon/src/server.rs~ adds a ~TaskManagerMessage::BacklogFloor(_)~
+    no-op arm to the child-process control match (the variant landed via
+    Session-Sharing M14 ~e72604bc4~ in the committed enum; the exhaustive match
+    would not compile without it — BacklogFloor is a server->follower frame, not a
+    child-process control, consistent with the sibling arms). VERIFICATION (nix
+    develop, ~AH_TEST_RESOURCE_GUARD=1~, sequential): copilot FALLBACK
+    (~session_file_agreement_copilot::fallback~) PASSES the REAL assertion — real
+    copilot binary ran to terminal completion, "Verified ScenarioExpectation
+    agreement", AHR tool-use names ~[bash, view, bash, view, edit, edit, edit,
+    bash, bash]~ (the real binary declares an ~edit~ tool; ~apply_patch~ and
+    ~edit~ canonicalize to the same capability group) == the scenario's 9 native
+    tools, user message matched, NO ci_skip/blocked gap. PER-VERSION (the M5
+    lesson): built copilot 1.0.70 + 1.0.48 and ran pinned —
+    ~session_file_agreement_copilot::v1_0_70~ + ~::v1_0_48~ BOTH PASS with CORRECT
+    keys (resolve ~agent-requests/copilot/{1.0.70,1.0.48}~ and pin
+    ~copilot-{1.0.70,1.0.48}/bin/copilot~; copilot's package name == slug, so the
+    M4/M5 npm-stem version-key bug does NOT apply). NON-REGRESSION:
+    ~session_file_agreement_{qwen,gemini,opencode}::fallback~ all PASS (opencode
+    exact 9 native==AHR, no double-emit). COVERAGE: all 23 in-window copilot
+    versions (1.0.48..1.0.70) have ~agent-requests/copilot/<ver>/tools.json~
+    (real, 18 advertised tools incl. bash/edit/view/glob/grep) + corpus
+    ~request.json~; set-diff empty; ~check-agent-archive-coverage.py~ exits 0.
+    ~ah lint~ = 0 errors. No tests weakened/ignored; platform submodule untouched.
+  - 2026-07-18 M7 completed (impl): wired the per-version AHR agreement matrix
+    for ALL SEVEN auto-tracked agents into CI, with the archive-coverage gate
+    as a merge gate. (1) GENERALIZED the ~agent-matrix-env~ just recipe (was
+    opencode-only from M2): it now builds ~.#agentVersionMatrix~ once and prints
+    an ~export AH_INSTALLED_<AGENT>_VERSIONS=<;-joined store paths>~ line for
+    claude-code, codex, goose, opencode, gemini, qwen, copilot — driven off each
+    top-level ~<slug>-versions~ attrset's ~builtins.attrNames~ (so per-platform
+    reality is honoured: github agents expose only versions whose current-platform
+    asset is recorded), resolving each version's store path via
+    ~nix build --print-out-paths .#<slug>-versions."<ver>"~ (cache hits after the
+    one-shot matrix build). CI consumes it as ~eval "$(just agent-matrix-env)"~.
+    (2) ADDED ~.github/workflows/agent-version-matrix.yml~ (modelled on
+    update-agent-versions.yml + ci.yml's ~test~ job; self-hosted ~[self-hosted,
+    nixos, x86-64-v3, bare-metal]~ runner; ~metacraft-labs/nixos-modules/.github/
+    setup-nix@main~ devshell). TWO jobs by cost profile: ~archive-coverage~ (the
+    MERGE GATE — runs ~just check-agent-archive-coverage~ on EVERY ~pull_request~
+    + ~merge_group~; fast + offline, only parses agent-versions.nix +
+    toolchain-versions.env and checks ~agent-requests/<tool>/<ver>/tools.json~,
+    so it is safe to require in branch protection and blocks merge when any
+    in-window version lacks an archive); and ~agent-version-matrix~ (the HEAVY
+    job — builds ~.#agentVersionMatrix~ (~169 versions on aarch64-darwin:
+    claude-code 57, codex 14, goose 8, opencode 35, gemini 11, qwen 21,
+    copilot 23), ~eval "$(just agent-matrix-env)"~, then
+    ~just test-rust-package acp-client-runs-scenario -E
+    'test(session_file_agreement_)'~ through run-test-suite.sh — which sets
+    ~AH_TEST_RESOURCE_GUARD=1~ and builds the test binaries in the Justfile,
+    avoiding the resource-guard / webui-rebuild churn of a raw nextest invoke).
+    The heavy job is GATED OFF ordinary PR pushes (building ~169 binaries + their
+    sub-tests per push would oversubscribe the pool); it runs on ~schedule~
+    (nightly 04:00 UTC), ~workflow_dispatch~, or a PR carrying the
+    ~run-agent-matrix~ label — the rationale is documented in the workflow's
+    header comment. The coverage gate still runs on that same PR, so nothing
+    merges with a missing archive even when the heavy matrix is skipped.
+    (3) Updated this file's M7 ~:status:~ -> completed + Document
+    ~:current_milestone:~ -> M8. VERIFIED LOCALLY: ~agent-matrix-env~ recipe
+    logic proven (nix-eval attrNames resolve for all 7 agents; a 2-version
+    gemini slice emits ~export AH_INSTALLED_GEMINI_VERSIONS=/nix/store/...-gemini-cli-0.43.0;/nix/store/...-gemini-cli-0.44.0~
+    with both ~bin/gemini~ present — full 169-version realization is genuinely
+    heavy so only the per-agent shape was exercised, not a full build);
+    ~python3 scripts/check-agent-archive-coverage.py~ exits 0; the workflow YAML
+    parses (PyYAML under ~nix develop~) and passes ~prettier --check~;
+    ~ah lint~ = 0 errors on this file. NOT LOCALLY VERIFIABLE (needs a real CI
+    run): the end-to-end GitHub Actions execution of both jobs on the
+    self-hosted runner (job triggers, the label gate, the full 169-version
+    matrix build + agreement sub-tests, and branch-protection enforcement of the
+    ~archive-coverage~ status check) cannot be exercised from a workstation — the
+    workflow must run in CI to confirm those. No git commits by impl; no tests
+    weakened/ignored; platform submodule untouched.

@@ -43,6 +43,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=AH_INSTALLED_GOOSE_VERSIONS");
     println!("cargo:rerun-if-env-changed=AH_INSTALLED_GEMINI_VERSIONS");
     println!("cargo:rerun-if-env-changed=AH_INSTALLED_QWEN_VERSIONS");
+    println!("cargo:rerun-if-env-changed=AH_INSTALLED_COPILOT_VERSIONS");
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set by cargo"));
 
@@ -54,6 +55,7 @@ fn main() {
     let goose_installs = parse_installs("AH_INSTALLED_GOOSE_VERSIONS", "goose");
     let gemini_installs = parse_installs("AH_INSTALLED_GEMINI_VERSIONS", "gemini");
     let qwen_installs = parse_installs("AH_INSTALLED_QWEN_VERSIONS", "qwen");
+    let copilot_installs = parse_installs("AH_INSTALLED_COPILOT_VERSIONS", "copilot");
 
     // M4 record arm.
     write_matrix(
@@ -131,6 +133,19 @@ fn main() {
             fallback_fn: "run_qwen_agreement_via_which",
             top_level_test_prefix: "session_file_agreement_qwen",
             installs: &qwen_installs,
+        },
+    );
+
+    write_matrix(
+        &out_dir,
+        "copilot_agreement_matrix.rs",
+        Matrix {
+            tool_ident: "copilot",
+            env_var: "AH_INSTALLED_COPILOT_VERSIONS",
+            per_install_fn: "run_copilot_agreement_for_install",
+            fallback_fn: "run_copilot_agreement_via_which",
+            top_level_test_prefix: "session_file_agreement_copilot",
+            installs: &copilot_installs,
         },
     );
 
