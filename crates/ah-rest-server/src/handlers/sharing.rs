@@ -50,6 +50,11 @@ use ah_rest_api_contract::sharing::{
     TokenClaims, TokenRejection, WorkspaceRole, authorize_token, check_mint, effective_capability,
     resolve_origins, visibility_preview,
 };
+// The joiner response DTOs live in the contract crate so the rest-client can
+// deserialize them; re-export here to preserve the existing
+// `ah_rest_server::handlers::sharing::{DriveJoinResponse, DriveMessageResponse}`
+// paths. The wire shape is byte-identical (same camelCase fields).
+pub use ah_rest_api_contract::sharing::{DriveJoinResponse, DriveMessageResponse};
 use ah_rest_api_contract::{
     ContextInjectionTag, Participant, ParticipantKind, ParticipantOrigin, ParticipantState,
     ParticipantTransition, ParticipantTrust, SessionEvent, SessionRoster, render_join_announcement,
@@ -61,7 +66,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::sse::Sse,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashMap;
 
 use crate::error::{ServerError, ServerResult};
@@ -705,39 +710,6 @@ pub struct DriveMessageRequest {
     /// the grantee's id.
     #[serde(default, rename = "displayName", alias = "display_name")]
     pub display_name: Option<String>,
-}
-
-/// Response body for a successful co-driver drive submission.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DriveMessageResponse {
-    /// The session the message was delivered into.
-    pub session_id: String,
-    /// Whether the message was accepted for delivery.
-    pub accepted: bool,
-    /// The roster participant id the delivery is attributed to.
-    pub participant_id: String,
-    /// The host-generated attribution header the agent sees (`[from: Bob (guest)]`).
-    pub attribution: String,
-    /// The effective capability exercised (`drive`).
-    pub mode: ShareMode,
-}
-
-/// Response body for `POST /api/v1/shared/{session_id}/join?st=<token>`.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DriveJoinResponse {
-    /// The session joined.
-    pub session_id: String,
-    /// The roster participant id assigned to the grantee.
-    pub participant_id: String,
-    /// The effective capability the grantee holds (`drive`).
-    pub mode: ShareMode,
-    /// `true` if this open added the grantee to the roster (first join), `false`
-    /// if they were already present.
-    pub joined: bool,
-    /// The system-authored join announcement emitted into the session.
-    pub announcement: String,
 }
 
 /// Build the `Collaborator` participant for a drive grantee.

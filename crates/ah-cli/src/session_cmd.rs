@@ -69,6 +69,11 @@ pub enum SessionCommands {
     /// Open the Agent Activity TUI viewer for a remote REST session, with the
     /// Share popup (Ctrl+Alt+S) wired live to the server.
     View(SessionViewArgs),
+    /// Join a session from a liberal `<TARGET>`: a WebUI permalink
+    /// (`https://…/s/<id>?st=<token>`), an `agent-harbor://` share link, a bare
+    /// `<session_id>` reached with `--token`/`--server`, or a local session
+    /// name/id. A local target behaves exactly like `ah session view <ID>`.
+    Join(SessionJoinArgs),
     /// List session filesystem snapshots.
     Snapshots(SessionSnapshotsArgs),
     /// Create a manual session filesystem snapshot.
@@ -229,6 +234,61 @@ pub struct SessionViewArgs {
     #[arg(long, value_enum, default_value_t = crate::show_execution::PredictionMode::Auto)]
     pub predict: crate::show_execution::PredictionMode,
     /// RTT threshold for `--predict=auto`.
+    #[arg(long, default_value_t = 15)]
+    pub predict_threshold_ms: u64,
+}
+
+/// Args for `ah session join <TARGET>` — the liberal front door to attaching
+/// to a session. `<TARGET>` may be a WebUI permalink, an `agent-harbor://`
+/// share link, a bare `<session_id>` reached with an explicit `--token` and
+/// `--server`, or a bare local session name/id. Classification is delegated to
+/// [`crate::session_join::classify_target`]; a `LocalSession` classification is
+/// dispatched down the exact same path as `ah session view <ID>`, so the local
+/// passthrough flags mirror [`SessionViewArgs`]. The remote arms are wired in a
+/// later stage and currently return a clear "not yet implemented" error.
+#[derive(Args, Clone)]
+pub struct SessionJoinArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The URL / share link / local session id or name to join.
+    pub target: String,
+    /// Share token, when it is not already embedded in the `<TARGET>` URL.
+    #[arg(long = "token", visible_alias = "st", value_name = "TOKEN")]
+    pub token: Option<String>,
+    /// Explicit server origin to reach a remote share/session at. An alias of
+    /// `--remote-server`; when both are given, `--server` wins.
+    #[arg(long = "server", value_name = "URL")]
+    pub server: Option<String>,
+    /// Mode to exercise on the shared session (`view` | `suggest` | `drive`),
+    /// passed to classification as a hint.
+    #[arg(long = "mode", value_enum)]
+    pub mode: Option<ShareModeArg>,
+    /// Force a view-only attachment even if the token grants more. Accepted now;
+    /// enforced when the remote join arms land in a later stage.
+    #[arg(long = "read-only", default_value_t = false)]
+    pub read_only: bool,
+    /// Path to the recorder's session socket (Unix domain), for a local target.
+    /// Mirrors `ah session view --session-socket`.
+    #[arg(long, value_name = "PATH")]
+    pub session_socket: Option<PathBuf>,
+    /// Execution id disambiguating the per-execution socket, for a local target.
+    /// Mirrors `ah session view --id`.
+    #[arg(long, value_name = "ID")]
+    pub id: Option<String>,
+    /// Tunnel a local target through the `ah daemon` control socket (requires
+    /// `--id`). Mirrors `ah session view --remote-via-daemon`.
+    #[arg(long, default_value_t = false)]
+    pub remote_via_daemon: bool,
+    /// Path to the daemon control socket, for `--remote-via-daemon`. Mirrors
+    /// `ah session view --daemon-socket`.
+    #[arg(long, value_name = "PATH")]
+    pub daemon_socket: Option<PathBuf>,
+    /// Predict local printable keystrokes before the recorder echoes them, for a
+    /// local target. Mirrors `ah session view --predict`.
+    #[arg(long, value_enum, default_value_t = crate::show_execution::PredictionMode::Auto)]
+    pub predict: crate::show_execution::PredictionMode,
+    /// RTT threshold for `--predict=auto`, for a local target. Mirrors
+    /// `ah session view --predict-threshold-ms`.
     #[arg(long, default_value_t = 15)]
     pub predict_threshold_ms: u64,
 }
@@ -728,6 +788,7 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::View(args) => handle_session_view(config, args).await,
+        SessionCommands::Join(args) => handle_session_join(config, args).await,
         SessionCommands::Snapshots(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let response = target
@@ -1039,6 +1100,62 @@ async fn handle_session_share(config: &Config, json: bool, args: SessionShareArg
             session_share_revoke(config, json, revoke_args).await
         }
         None => session_share_mint(config, json, args.mint).await,
+    }
+}
+
+/// Dispatch `ah session join <TARGET>` — the liberal front door to attaching to
+/// a session. The single positional target is classified by the pure
+/// [`crate::session_join::classify_target`] (WebUI permalink /
+/// `agent-harbor://` link / bare id+`--token` / local name-or-id); a
+/// `LocalSession` classification is dispatched down the *unchanged*
+/// [`handle_session_view`] path (`ah session join <local-id>` is exactly
+/// `ah session view <local-id>`), while the remote arms are intentionally
+/// deferred to a later stage and return a clear "not yet implemented" error.
+async fn handle_session_join(config: &Config, args: SessionJoinArgs) -> Result<()> {
+    use crate::session_join::{JoinFlags, JoinTarget, classify_target};
+
+    // Resolve the server hint for classification: an explicit `--server` wins,
+    // then the flattened `--remote-server`, then the configured remote-server.
+    let server = args
+        .server
+        .clone()
+        .or_else(|| args.rest.remote_server.clone())
+        .or_else(|| config.startup().remote_server.clone());
+
+    let flags = JoinFlags {
+        token: args.token.clone(),
+        server,
+        mode: args.mode.map(Into::into),
+    };
+
+    let target = classify_target(&args.target, &flags)
+        .map_err(|e| anyhow::anyhow!("cannot join {:?}: {e}", args.target))?;
+
+    match target {
+        // Attaching to a local session is exactly `ah session view <ID>`: build
+        // the equivalent `SessionViewArgs` from the local passthrough flags and
+        // delegate to the unchanged follower path.
+        JoinTarget::LocalSession { name_or_id } => {
+            let view_args = SessionViewArgs {
+                rest: args.rest,
+                session_id: name_or_id,
+                session_socket: args.session_socket,
+                id: args.id,
+                remote_via_daemon: args.remote_via_daemon,
+                daemon_socket: args.daemon_socket,
+                predict: args.predict,
+                predict_threshold_ms: args.predict_threshold_ms,
+            };
+            handle_session_view(config, view_args).await
+        }
+        // Remote arms are wired in a later stage (rest-client join / drive /
+        // suggest). Keep the deferral honest and specific.
+        JoinTarget::RemoteShare { .. } | JoinTarget::RemoteSession { .. } => {
+            bail!(
+                "joining a remote shared session from the terminal is not yet implemented \
+                 (coming in a later release); for now, open the link in the WebUI"
+            )
+        }
     }
 }
 

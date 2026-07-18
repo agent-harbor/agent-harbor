@@ -1,0 +1,168 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Agent-Test-Matrix-Completion M7: run the per-version AHR session-file
+# agreement matrices for EVERY auto-tracked agent in CI, and enforce the
+# archive-coverage gate as a merge gate.
+#
+# This workflow has TWO jobs with deliberately different triggers because they
+# have wildly different cost profiles:
+#
+#   1. `archive-coverage` — the MERGE GATE. It only parses
+#      nix/agent-versions.nix + scripts/windows-devenv/toolchain-versions.env
+#      and asserts every in-window version of every agent has a recorded
+#      agent-requests/<tool>/<ver>/tools.json (scripts/check-agent-archive-coverage.py).
+#      This is fast and fully offline (no agent builds, no tests), so it runs on
+#      EVERY pull_request and merge_group event and is safe to require as a
+#      branch-protection status check. If any in-window version lacks an
+#      archive, THIS JOB FAILS and the PR cannot merge — the reviewer must
+#      `just record-agent-archive <tool> <ver>` (or drop the version from the
+#      rolling window) before merging.
+#
+#   2. `agent-version-matrix` — the HEAVY per-version test matrix. It builds
+#      `.#agentVersionMatrix` (every rolling-window agent binary for the runner
+#      platform — ~150+ versions across the 7 agents), exports the
+#      AH_INSTALLED_<AGENT>_VERSIONS store-path lists via
+#      `just agent-matrix-env`, and runs the generated
+#      `session_file_agreement_<agent>::v<ver>` sub-tests through the standard
+#      run-test-suite.sh convention (which sets AH_TEST_RESOURCE_GUARD=1 and
+#      builds the test binaries once in the Justfile, avoiding the
+#      resource-guard / webui-rebuild churn seen when nextest is invoked
+#      directly). Building 150+ agent binaries and running their agreement
+#      sub-tests on every PR push would oversubscribe the self-hosted pool, so
+#      this job is GATED OFF ordinary PRs. It runs:
+#        * nightly (schedule) — full drift detection against the rolling window,
+#        * on workflow_dispatch — manual full run,
+#        * on a PR that carries the `run-agent-matrix` label — opt-in per PR
+#          when a change plausibly affects the agreement path.
+#      The coverage gate (job 1) still runs on that same PR, so nothing merges
+#      with a missing archive even when the heavy matrix is skipped.
+
+name: Agent version matrix
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - main
+  merge_group:
+  schedule:
+    # Nightly at 04:00 UTC — before the 06:00 update-agent-versions cron, so a
+    # freshly-added version surfaces its missing archive here first.
+    - cron: '0 4 * * *'
+
+concurrency:
+  group: agent-version-matrix-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # ── MERGE GATE: fast, offline, runs on every PR + merge_group ──────────────
+  archive-coverage:
+    name: Agent archive coverage gate
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
+
+      # Merge gate. Exits non-zero (fails the PR) if any in-window agent
+      # version is missing its agent-requests/<tool>/<ver>/tools.json archive.
+      - name: Check agent-requests archive coverage (merge gate)
+        run: just check-agent-archive-coverage
+
+  # ── HEAVY per-version matrix: nightly / dispatch / labelled PR only ────────
+  agent-version-matrix:
+    name: Per-version agreement matrix
+    # Skip on ordinary PR pushes; only run when explicitly requested (label),
+    # on demand (workflow_dispatch), or on the nightly schedule.
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+       contains(github.event.pull_request.labels.*.name, 'run-agent-matrix'))
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    env:
+      AH_DEV_MODE: '1'
+
+    steps:
+      # The agreement harness compiles the full workspace (incl. crates behind
+      # the internal `platform` submodule), so mint the same short-lived,
+      # read-only submodule token the ci.yml `test` job uses.
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
+
+      - name: Install Node.js dependencies
+        run: yarn install --frozen-lockfile
+
+      # Coverage is also asserted here so a labelled/nightly run fails fast
+      # before spending time building ~150 agent binaries if an archive is
+      # missing.
+      - name: Check agent-requests archive coverage
+        run: just check-agent-archive-coverage
+
+      # Realize every rolling-window agent binary for this platform once. This
+      # is the expensive step (cache hits when Cachix is warm; a cold cache
+      # downloads/builds all of them).
+      - name: Build the per-version agent matrix
+        run: nix build --no-link --print-out-paths .#agentVersionMatrix
+
+      # Export AH_INSTALLED_<AGENT>_VERSIONS for all 7 agents, then run the
+      # generated per-version agreement sub-tests through run-test-suite.sh
+      # (via the test-rust-package recipe, which builds the test binaries in the
+      # Justfile and sets AH_TEST_RESOURCE_GUARD=1). The env vars are consumed
+      # at build.rs time, so they must be exported into the shell that invokes
+      # `just` — hence the `eval` immediately before the test recipe.
+      - name: Run per-version session-file agreement matrices (all agents)
+        run: |
+          set -euo pipefail
+          eval "$(just agent-matrix-env)"
+          echo "Installed-version env exported:"
+          env | grep '^AH_INSTALLED_' | sed 's/=.*/=<paths>/'
+          just test-rust-package acp-client-runs-scenario \
+            -E 'test(session_file_agreement_)'
+
+      - name: Upload skipped tests report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: skipped-tests-agent-version-matrix
+          path: .ci-skipped-tests/
+          if-no-files-found: ignore
+          include-hidden-files: true

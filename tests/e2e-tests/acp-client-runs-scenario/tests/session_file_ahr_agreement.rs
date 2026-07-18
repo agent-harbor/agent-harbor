@@ -374,6 +374,8 @@ fn agent_session_home(ah_home: &Path, software: AgentSoftware) -> Option<PathBuf
         AgentSoftware::Opencode => "opencode",
         AgentSoftware::Goose => "goose",
         AgentSoftware::Gemini => "gemini",
+        AgentSoftware::Qwen => "qwen",
+        AgentSoftware::Copilot => "copilot",
         AgentSoftware::Grok => "grok",
         _ => return None,
     };
@@ -2141,6 +2143,8 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
                 AgentSoftware::Opencode => "opencode",
                 AgentSoftware::Goose => "goose",
                 AgentSoftware::Gemini => "gemini",
+                AgentSoftware::Qwen => "qwen",
+                AgentSoftware::Copilot => "copilot",
                 other => anyhow::bail!(
                     "M4 archive check invoked for unsupported agent software {other:?}"
                 ),
@@ -2262,6 +2266,8 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             AgentSoftware::Opencode => Some("AH_OPENCODE_BINARY"),
             AgentSoftware::Goose => Some("AH_GOOSE_BINARY"),
             AgentSoftware::Gemini => Some("AH_GEMINI_BINARY"),
+            AgentSoftware::Qwen => Some("AH_QWEN_BINARY"),
+            AgentSoftware::Copilot => Some("AH_COPILOT_BINARY"),
             _ => None,
         };
         if let Some(var) = override_var {
@@ -2314,7 +2320,17 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
     );
 
     let proxy_url = match config.software {
-        AgentSoftware::Grok => format!("http://127.0.0.1:{}/v1", proxy.port()),
+        // Grok, Qwen, and Copilot drive an OpenAI-compatible client that appends
+        // only `/chat/completions` to the configured base URL (Qwen Code sets it
+        // via `OPENAI_BASE_URL`; Copilot BYOK sets it via
+        // `COPILOT_PROVIDER_BASE_URL`). The mock proxy serves
+        // `/v1/chat/completions`, so the base URL handed to these agents MUST
+        // include the `/v1` version segment or every request 404s and the agent
+        // never reaches the proxy (no tool calls broadcast, empty AHR).
+        // Opencode/Goose configure their own provider path and take the bare host.
+        AgentSoftware::Grok | AgentSoftware::Qwen | AgentSoftware::Copilot => {
+            format!("http://127.0.0.1:{}/v1", proxy.port())
+        }
         _ => format!("http://127.0.0.1:{}", proxy.port()),
     };
 
@@ -4640,6 +4656,138 @@ async fn run_gemini_agreement_via_which(env_var: &str) -> Result<()> {
 
 mod session_file_agreement_gemini {
     include!(concat!(env!("OUT_DIR"), "/gemini_agreement_matrix.rs"));
+}
+
+/// Session file / AHR agreement for Qwen — one sub-test per installed version
+/// (`AH_INSTALLED_QWEN_VERSIONS`), pinning the build via `AH_QWEN_BINARY`, or a
+/// single `fallback` sub-test resolving `qwen` via PATH when the env var is
+/// unset. See `build.rs`.
+///
+/// Qwen Code is a Gemini CLI fork and, like Gemini, uses the `ScenarioExpectation`
+/// agreement basis (M5): it has no recoverable native session-event file (it only
+/// tars its whole `~/.qwen` state dir), so the comprehensive scenario's declared
+/// tool calls + user messages are the contract the real agent's AHR stream must
+/// reproduce. Unlike Gemini (native `generateContent`), qwen-code speaks the
+/// OpenAI chat-completions wire (Alibaba DashScope), so the proxy broadcasts its
+/// tool calls through the generic OpenAI-chat expected-event path that feeds the
+/// proxy -> AHR tool-event bridge.
+#[allow(dead_code)]
+async fn run_qwen_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
+    let install_path = PathBuf::from(install_dir);
+    let binary = resolve_agent_binary_in_install(&install_path, "qwen")?;
+    let archive_dir = agent_archive_dir_for("qwen", version);
+    run_session_file_ahr_agreement(AgreementTestConfig {
+        name: "qwen",
+        scenario: "qwen_all_events.yaml",
+        software: AgentSoftware::Qwen,
+        agreement_basis: AgreementBasis::ScenarioExpectation,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Qwen,
+        agent_binary_path: Some(binary),
+        agent_archive_dir: Some(archive_dir),
+        agent_version: Some(version.to_string()),
+    })
+    .await
+}
+
+#[allow(dead_code)]
+async fn run_qwen_agreement_via_which(env_var: &str) -> Result<()> {
+    let test_name = ci_skip_tracker::current_test_name();
+    let reason = format!(
+        "[skip] {env_var} not set — session_file_agreement_qwen matrix \
+         degraded to a single `which::which(\"qwen\")` fallback. Populate \
+         AH_INSTALLED_QWEN_VERSIONS (build .#agentVersionMatrix and export \
+         it) to run the full per-version matrix."
+    );
+    tracing::warn!(test = %test_name, reason = %reason, "M5 fallback");
+    ci_skip_tracker::record_skipped_test(&test_name, &reason);
+    assert!(
+        which::which("qwen").is_ok(),
+        "qwen required; install via nix develop or comparable"
+    );
+    run_session_file_ahr_agreement(AgreementTestConfig {
+        name: "qwen",
+        scenario: "qwen_all_events.yaml",
+        software: AgentSoftware::Qwen,
+        agreement_basis: AgreementBasis::ScenarioExpectation,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Qwen,
+        agent_binary_path: None,
+        agent_archive_dir: None,
+        agent_version: None,
+    })
+    .await
+}
+
+mod session_file_agreement_qwen {
+    include!(concat!(env!("OUT_DIR"), "/qwen_agreement_matrix.rs"));
+}
+
+/// Session file / AHR agreement for Copilot — one sub-test per installed version
+/// (`AH_INSTALLED_COPILOT_VERSIONS`), pinning the build via `AH_COPILOT_BINARY`,
+/// or a single `fallback` sub-test resolving `copilot` via PATH when the env var
+/// is unset. See `build.rs`.
+///
+/// GitHub Copilot CLI uses the `ScenarioExpectation` agreement basis (M6,
+/// reusing M4): it has no recoverable native session-event file (it only tars its
+/// whole `~/.copilot` state dir), so the comprehensive scenario's declared tool
+/// calls + user messages are the contract the real agent's AHR stream must
+/// reproduce. Copilot BYOK speaks the OpenAI chat-completions wire
+/// (`COPILOT_PROVIDER_BASE_URL` + `COPILOT_PROVIDER_TYPE=openai`), so — exactly
+/// like qwen — the mock proxy serves it via the OpenAI-chat handler and
+/// broadcasts each scripted tool call through the generic OpenAI-chat
+/// expected-event path that feeds the proxy -> AHR tool-event bridge. No
+/// copilot-specific proxy broadcast code is required.
+#[allow(dead_code)]
+async fn run_copilot_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
+    let install_path = PathBuf::from(install_dir);
+    let binary = resolve_agent_binary_in_install(&install_path, "copilot")?;
+    let archive_dir = agent_archive_dir_for("copilot", version);
+    run_session_file_ahr_agreement(AgreementTestConfig {
+        name: "copilot",
+        scenario: "copilot_all_events.yaml",
+        software: AgentSoftware::Copilot,
+        agreement_basis: AgreementBasis::ScenarioExpectation,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Copilot,
+        agent_binary_path: Some(binary),
+        agent_archive_dir: Some(archive_dir),
+        agent_version: Some(version.to_string()),
+    })
+    .await
+}
+
+#[allow(dead_code)]
+async fn run_copilot_agreement_via_which(env_var: &str) -> Result<()> {
+    let test_name = ci_skip_tracker::current_test_name();
+    let reason = format!(
+        "[skip] {env_var} not set — session_file_agreement_copilot matrix \
+         degraded to a single `which::which(\"copilot\")` fallback. Populate \
+         AH_INSTALLED_COPILOT_VERSIONS (build .#agentVersionMatrix and export \
+         it) to run the full per-version matrix."
+    );
+    tracing::warn!(test = %test_name, reason = %reason, "M6 fallback");
+    ci_skip_tracker::record_skipped_test(&test_name, &reason);
+    assert!(
+        which::which("copilot").is_ok(),
+        "copilot required; install via nix develop or comparable"
+    );
+    run_session_file_ahr_agreement(AgreementTestConfig {
+        name: "copilot",
+        scenario: "copilot_all_events.yaml",
+        software: AgentSoftware::Copilot,
+        agreement_basis: AgreementBasis::ScenarioExpectation,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Copilot,
+        agent_binary_path: None,
+        agent_archive_dir: None,
+        agent_version: None,
+    })
+    .await
+}
+
+mod session_file_agreement_copilot {
+    include!(concat!(env!("OUT_DIR"), "/copilot_agreement_matrix.rs"));
 }
 
 /// Session file / AHR agreement test for Grok Build.
