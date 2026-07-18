@@ -9,12 +9,16 @@
 //!
 //! # Goose Session Format
 //!
-//! Goose stores sessions as JSONL files at:
+//! Current Goose (1.2x+) persists every session into a single SQLite database
+//! at:
 //! ```text
-//! ~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl
+//! ~/.local/share/goose/sessions/sessions.db
 //! ```
 //!
-//! The first line is a header containing session metadata, followed by message entries.
+//! [`GooseSessionWriter`] synthesizes a resumable `sessions.db` (schema v15)
+//! from an observed event timeline; see [`session_writer`] for the schema and
+//! `content_json` block shapes. Older per-session `*.jsonl` files are a legacy
+//! import format still parsed by the read watcher for backwards compatibility.
 //!
 //! # Line 1 - Header
 //!
@@ -92,7 +96,10 @@ use tracing::{debug, info};
 
 mod session_writer;
 
-pub use session_writer::{GooseContentBlock, GooseHeader, GooseMessage, GooseSessionWriter};
+pub use session_writer::{
+    GOOSE_SCHEMA_VERSION, GooseContentBlock, GooseHeader, GooseMessage, GooseSessionWriter,
+    goose_session_id,
+};
 
 const DEFAULT_OPENAI_BASE_PATH: &str = "v1/chat/completions";
 const DEFAULT_OPENAI_MODEL: &str = "gpt-4o";

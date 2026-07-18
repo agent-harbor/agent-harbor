@@ -7,7 +7,7 @@
   :status: in_progress
   :last_updated: 2026-07-18
   :next_steps: Execute SW1..SW4 (native session read+write writers for goose, opencode, gemini, qwen) via the orchestrated impl -> verify+commit -> self-review process, one milestone at a time. SW5 (copilot/cursor/amp) is blocked on credentialed runs / server-side session state and is documented, not built. A separate release-depth decision (all-time vs rolling window, and amp/cursor/grok forward-tracking) is pending the user and tracked in Agent-Test-Matrix-Completion follow-ups, not here.
-  :current_milestone: SW1 goose SQLite session writer
+  :current_milestone: SW2 OpenCode version-gated session writer
   :owner_process: orchestrated sub-agents (impl -> verify -> self-review), one milestone at a time
   :executive_summary: Support the native session scheme of every AH-driven agent for BOTH reading (native session -> observed events, powering the record-arm AHR agreement) and writing (synthesize a native session from an AHR so the agent RESUMES from it, powering the resume arm). claude-code/codex/grok are already complete. This initiative adds real writers for goose (SQLite), opencode (version-gated JSON/SQLite), gemini (checkpoint), and qwen (gemini fork) — converting the Agent-Test-Matrix-Completion M8 resume-arm GAPS into real per-version resume coverage. copilot/cursor/amp are documented blockers (closed-source + credentialed runs / server-authoritative threads).
   :END:
@@ -60,7 +60,7 @@
 
 ** SW1: Goose SQLite session writer (resume-arm real coverage)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :END:
 *** Deliverables
@@ -152,4 +152,23 @@
       exists (credentialed run); amp's server-side blocker is recorded.
 
 * Status log
-  - (none yet)
+  - 2026-07-18 SW1 completed. Replaced the stale JSONL ~GooseSessionWriter~
+    with a real SQLite ~sessions.db~ writer (schema v15: ~schema_version~,
+    ~sessions~, ~messages~, ~usage_ledger~ + indexes; FKs on; ~content_json~ =
+    serde-tagged ~MessageContent~ text/toolRequest/toolResponse in goose's
+    ~{status,value}~ shape; id ~YYYYMMDD_N~; ~user_set_name=1~ to suppress
+    goose's auto-title ~complete_fast~ request on resume). Schema/CLI matched
+    against ~third-party/goose~ (session_manager.rs CURRENT_SCHEMA_VERSION=15,
+    message.rs serde tags, cli.rs ~run --resume --session-id~). Registry now
+    targets the SQLite writer (~file_extension~ = ~db~, storage
+    ~.local/share/goose/sessions~); read watcher left unchanged. Added a
+    write→read round-trip unit test (AH-synthesized ~sessions.db~ replays back
+    through ~GooseSessionWatcher~ to identical events). Converted the M8
+    ~resume_from_ahr_goose_gap~ into a real per-version resume matrix
+    (~build.rs~ ~goose_resume_matrix.rs~ + ~run_resume_from_ahr_goose_*~ in
+    ~resume_from_ahr_matrix.rs~). VERIFIED: real goose 1.41.0 resumes from the
+    AH-synthesized db — ~resume_from_ahr_goose::v1_41_0~ PASS (22.9s), first
+    resumed LLM request carries the full AHR history (all required markers +
+    tool history + user/assistant conversation). Record-arm non-regression:
+    ~session_file_agreement_goose::v1_41_0~ PASS (54.5s). ah-agents goose lib
+    tests 56/56 pass. current_milestone -> SW2.
