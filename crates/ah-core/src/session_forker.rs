@@ -228,6 +228,23 @@ impl AgentLaunchConfig {
                         args.push("--session-file".to_string());
                         args.push(session_path.to_string_lossy().to_string());
                     }
+                    AgentType::Qwen => {
+                        // Qwen Code (a Gemini CLI fork) diverged from gemini's
+                        // `--session-file`: it persists a claude-code-style
+                        // parentUuid JSONL at
+                        // `~/.qwen/projects/<sanitize(cwd)>/chats/<sessionId>.jsonl`
+                        // and RESUMES BY SESSION ID via `-r <id>` (discovered by
+                        // scanning the project chats dir). The session file is
+                        // named `<sessionId>.jsonl`, so the file stem is the id.
+                        // See `ah_agents::qwen_session::QwenSessionWriter`.
+                        let id = self.resume_identifier.clone().or_else(|| {
+                            session_path.file_stem().map(|stem| stem.to_string_lossy().to_string())
+                        });
+                        if let Some(id) = id {
+                            args.push("-r".to_string());
+                            args.push(id);
+                        }
+                    }
                     AgentType::Grok => {
                         if let Some(target) = resume_target {
                             args.push("--resume".to_string());
@@ -723,6 +740,30 @@ impl SessionForker {
                 // Keep in sync with `ah_agents::gemini_session::GeminiSessionWriter`
                 // (`file_extension()` == "jsonl").
                 base.join(".gemini").join("tmp").join("chats").join("forked-session.jsonl")
+            }
+            AgentType::Qwen => {
+                // Qwen Code (a Gemini CLI fork) diverged from gemini's on-disk
+                // scheme: it persists a claude-code-style parentUuid JSONL at
+                // `~/.qwen/projects/<sanitize(cwd)>/chats/<sessionId>.jsonl` and
+                // resumes BY SESSION ID via `-r <id>` (see the launch-arg match
+                // above). `sanitize(cwd)` replaces every non-alphanumeric char
+                // with `-` (qwen's `sanitizeCwd`, identical to claude-code's
+                // `encode_project_path`). The filename stem MUST equal the
+                // session id so `-r <id>` finds the file when the chats dir is
+                // scanned. Keep in sync with
+                // `ah_agents::qwen_session::QwenSessionWriter`
+                // (`file_extension()` == "jsonl").
+                let session_id = fork_session_id.unwrap_or(session_metadata.session_id.as_str());
+                let encoded: String = base
+                    .to_string_lossy()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                    .collect();
+                base.join(".qwen")
+                    .join("projects")
+                    .join(encoded)
+                    .join("chats")
+                    .join(format!("{session_id}.jsonl"))
             }
             AgentType::MockAgent => {
                 // Mock agent for testing

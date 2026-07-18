@@ -6,8 +6,8 @@
   :PROPERTIES:
   :status: in_progress
   :last_updated: 2026-07-18
-  :next_steps: Execute SW1..SW4 (native session read+write writers for goose, opencode, gemini, qwen) via the orchestrated impl -> verify+commit -> self-review process, one milestone at a time. SW5 (copilot/cursor/amp) is blocked on credentialed runs / server-side session state and is documented, not built. A separate release-depth decision (all-time vs rolling window, and amp/cursor/grok forward-tracking) is pending the user and tracked in Agent-Test-Matrix-Completion follow-ups, not here.
-  :current_milestone: SW4 Qwen session read + write (gemini fork)
+  :next_steps: SW1..SW4 complete (native session read+write writers for goose, opencode, gemini, qwen). SW5 (copilot/cursor/amp) is blocked on credentialed runs / server-side session state and is documented, not built. A separate release-depth decision (all-time vs rolling window, and amp/cursor/grok forward-tracking) is pending the user and tracked in Agent-Test-Matrix-Completion follow-ups, not here.
+  :current_milestone: SW5 copilot/cursor/amp (blocked — documented, not built)
   :owner_process: orchestrated sub-agents (impl -> verify -> self-review), one milestone at a time
   :executive_summary: Support the native session scheme of every AH-driven agent for BOTH reading (native session -> observed events, powering the record-arm AHR agreement) and writing (synthesize a native session from an AHR so the agent RESUMES from it, powering the resume arm). claude-code/codex/grok are already complete. This initiative adds real writers for goose (SQLite), opencode (version-gated JSON/SQLite), gemini (checkpoint), and qwen (gemini fork) — converting the Agent-Test-Matrix-Completion M8 resume-arm GAPS into real per-version resume coverage. copilot/cursor/amp are documented blockers (closed-source + credentialed runs / server-authoritative threads).
   :END:
@@ -116,7 +116,7 @@
 *** Definition of Done
     - OpenCode resume arm real across the in-window range; no regressions.
 
-** SW3: Gemini session read (watcher) + write (named checkpoint)
+** SW3: Gemini session read (watcher) + write (auto-session)
    :PROPERTIES:
    :status: completed
    :depends_on:
@@ -135,20 +135,51 @@
 *** Definition of Done
     - Gemini read+write native session supported; resume gap removed; no regressions.
 
-** SW4: Qwen session read + write (gemini fork)
+** SW4: Qwen session read + write (DIVERGED from gemini)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: SW3
    :END:
 *** Deliverables
-    - Reuse the SW3 gemini watcher/checkpoint-writer at ~~/.qwen~ paths; verify
-      the fork didn't change the resume reconstruction. Convert the M8
-      ~resume_from_ahr_qwen_gap~ to real per-version resume.
+    - STEP-0 EMPIRICAL CORRECTION to the "reuse the gemini watcher/writer at
+      ~~/.qwen~" plan: qwen (a Gemini CLI fork) has DIVERGED from gemini's
+      session scheme in every in-window release (0.16.0 oldest .. 0.19.9
+      newest). It no longer writes gemini's ~ConversationRecord~ auto-session
+      (~~/.gemini/tmp/<hash>/chats/session-*.jsonl~) and does not accept
+      ~--session-file~. Instead it persists a CLAUDE-CODE-STYLE parentUuid
+      record log at ~~/.qwen/projects/<sanitize(cwd)>/chats/<sessionId>.jsonl~
+      (filename = a UUID; ~sanitize(cwd)~ replaces every non-alphanumeric char
+      with ~-~, identical to claude-code's ~encode_project_path~), carrying the
+      conversation inside ~message.parts[]~ in the Google ~Content~ shape
+      (~{text}~ / ~{functionCall}~ / ~{functionResponse}~). It RESUMES BY
+      SESSION ID via ~qwen -r <sessionId>~ (the file is discovered by scanning
+      the project chats dir) and drives an OpenAI-compatible backend
+      (~--auth-type openai~ / ~--openai-base-url~ / ~OPENAI_API_KEY~), so the
+      resumed history replays as OpenAI ~messages[]~ — NOT gemini
+      ~generateContent~.
+    - Implemented a REAL qwen writer for the ACTUAL format (not a gemini clone):
+      ~QwenSessionWriter~ (~crates/ah-agents/src/qwen_session/~) synthesizes the
+      parentUuid record log (grouped ~assistant~ turn = text + ~functionCall~
+      parts, followed by one ~tool_result~ record per tool; AH→qwen tool-name
+      mapping reuses gemini's ~map_tool_name_to_gemini~), and a qwen read watcher
+      (~crates/ah-agents/src/session_watchers/qwen.rs~) parses the records back
+      (reusing gemini's part-text helper). Added the ~AgentType::Qwen~ variant to
+      ~ah_core::observed_events::AgentType~ and all exhaustive matches
+      (~session_forker.rs~ launch args ~-r <id>~ + fork path;
+      ~ah-cli/session_file_cmd.rs~ ~SessionFileAgent::Qwen~; ~ah-cli/agent/start.rs~
+      prune ~.qwen/projects~ + ~.qwen/tmp~; ~session_writer_registry.rs~;
+      ~session_watchers/mod.rs~).
+    - Converted the M8 ~resume_from_ahr_qwen_gap~ to a real per-version resume
+      matrix (~build.rs~ ~qwen_resume_matrix.rs~ +
+      ~run_resume_from_ahr_qwen_{via_which,for_install,impl}~ +
+      ~mod resume_from_ahr_qwen~ + ~tests/scenarios/session/qwen_resume.yaml~).
 *** Verification
-    - Real qwen resumes from the AH-written checkpoint; record arm unaffected;
-      no regression.
+    - Real qwen resumes from the AH-written record log via ~qwen -r <sessionId>~
+      for BOTH ends of the in-window range (0.16.0 and 0.19.9); record arm
+      unaffected; no regression.
 *** Definition of Done
-    - Qwen read+write native session supported; resume gap removed; no regressions.
+    - Qwen read+write native session supported (its ACTUAL diverged format);
+      resume gap removed; no regressions.
 
 ** SW5: copilot / cursor / amp — blocked, documented (no blind build)
    :PROPERTIES:
@@ -311,3 +342,50 @@
     reality (path ends with the db under the right dir, extension ~db~).
     claude-code/codex/grok/mock paths unchanged. ~cargo build -p ah-core~ clean;
     ~test_session_forker_compute_session_path~ PASS.
+  - 2026-07-18 SW4 completed. EMPIRICAL STEP-0 finding (corrects the "qwen is a
+    gemini fork with the same format — reuse SW3's watcher/writer" plan): built
+    and ran the oldest (0.16.0) and newest (0.19.9) in-window qwen releases. Qwen
+    has DIVERGED from gemini's session scheme entirely. It no longer writes
+    gemini's ~ConversationRecord~ auto-session and does NOT accept
+    ~--session-file~; instead it persists a CLAUDE-CODE-STYLE parentUuid record
+    log at ~~/.qwen/projects/<sanitize(cwd)>/chats/<sessionId>.jsonl~ (filename =
+    a UUID matching ~/^[0-9a-fA-F-]{32,36}\.jsonl$/~; ~sanitize(cwd)~ = every
+    non-alphanumeric char → ~-~, identical to claude-code's
+    ~encode_project_path~), carrying the conversation inside ~message.parts[]~ in
+    the Google ~Content~ shape (~{text}~ / ~{functionCall:{id,name,args}}~ /
+    ~{functionResponse:{id,name,response:{output|error}}}~). It RESUMES BY
+    SESSION ID via ~qwen -r <sessionId>~ (discovered by scanning the project
+    chats dir) and drives an OpenAI-compatible backend, so the resumed history
+    replays as OpenAI ~messages[]~ (roles user/assistant/tool) — NOT gemini
+    ~generateContent~. Proven empirically: a synthesized ~<sessionId>.jsonl~
+    resumed with ~qwen -r~ produced a first LLM request carrying the full history
+    (all markers + tool call/result + user/assistant/tool roles) on BOTH 0.16.0
+    and 0.19.9. Implemented a REAL qwen writer for the ACTUAL format (not a gemini
+    clone): ~QwenSessionWriter~ (~crates/ah-agents/src/qwen_session/~) synthesizes
+    the record log (grouped ~assistant~ turn = text + ~functionCall~ parts + one
+    ~tool_result~ record per tool; parentUuid linear chain; tool-name mapping
+    reuses gemini's ~map_tool_name_to_gemini~), plus a qwen read watcher
+    (~crates/ah-agents/src/session_watchers/qwen.rs~) that parses the records back
+    (reusing gemini's part-text helper) with a write→read round-trip unit test.
+    Added the ~AgentType::Qwen~ variant to ~ah_core::observed_events::AgentType~
+    and ALL exhaustive matches (~session_forker.rs~ launch args ~-r <id>~ + fork
+    path ~.qwen/projects/<enc>/chats/<sid>.jsonl~; ~ah-cli/session_file_cmd.rs~
+    ~SessionFileAgent::Qwen~ full support; ~ah-cli/agent/start.rs~ prune
+    ~.qwen/projects~ + ~.qwen/tmp~; ~session_writer_registry.rs~;
+    ~session_watchers/mod.rs~ module/re-export/infer/create). Converted the M8
+    ~resume_from_ahr_qwen_gap~ into a real per-version resume matrix (~build.rs~
+    ~qwen_resume_matrix.rs~ + ~run_resume_from_ahr_qwen_*~ +
+    ~mod resume_from_ahr_qwen~ + ~tests/scenarios/session/qwen_resume.yaml~); the
+    impl synthesizes the record log from an AHR, launches real pinned qwen with
+    ~-r <sessionId> --auth-type openai --openai-base-url .../v1 -p~ against the
+    mock proxy, and asserts a resumed OpenAI request carries the full AHR history.
+    VERIFIED real resume for BOTH ends of the range: ~resume_from_ahr_qwen::v0_16_0~
+    and ~resume_from_ahr_qwen::v0_19_9~ PASS (2 tests run: 2 passed, 28.3s).
+    RECORD-ARM non-regression: ~session_file_agreement_qwen::v0_19_9~ PASS (58s);
+    gemini shared-parser intact (~cargo nextest run -p ah-agents -E 'test(gemini)'~
+    63/63 pass). ah-agents qwen surface 21/21 pass
+    (~cargo nextest run -p ah-agents -E 'test(qwen)'~) incl. write→read round-trip.
+    WORKSPACE build: ~cargo build --workspace --tests~ clean — the
+    ~AgentType::Qwen~ addition broke no exhaustive match anywhere. Also fixed the
+    stale SW3 heading ("write (named checkpoint)" → "auto-session"). platform
+    untouched. current_milestone -> SW5 (blocked, documented).

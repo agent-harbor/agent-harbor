@@ -6832,6 +6832,16 @@ impl AgentStartArgs {
                 // (auto-session `chats/session-*.jsonl`).
                 PathBuf::from(".gemini/tmp"),
             ],
+            AgentSoftware::Qwen => vec![
+                // Qwen Code (a Gemini CLI fork that DIVERGED from gemini's scheme)
+                // persists per-project sessions as a claude-code-style parentUuid
+                // JSONL under .qwen/projects/<sanitize(cwd)>/chats/<sessionId>.jsonl
+                // (plus a per-project .qwen/tmp/<hash>/ for checkpoints). Prune both
+                // roots so supervised sessions do not leak across runs. See
+                // crates/ah-agents/src/qwen_session/session_writer.rs.
+                PathBuf::from(".qwen/projects"),
+                PathBuf::from(".qwen/tmp"),
+            ],
             _ => Vec::new(),
         }
     }

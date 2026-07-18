@@ -230,6 +230,28 @@ fn main() {
         },
     );
 
+    // Agent-Session-Scheme-Support SW4 — qwen resume arm. STEP-0 empirically
+    // found qwen (a Gemini CLI fork) DIVERGED from gemini: it persists a
+    // claude-code-style parentUuid JSONL at
+    // `~/.qwen/projects/<sanitize(cwd)>/chats/<sessionId>.jsonl` and resumes BY
+    // SESSION ID via `qwen -r <sessionId>` (NOT gemini's `--session-file`).
+    // `QwenSessionWriter` synthesizes that record log from an AHR and a real qwen
+    // binary resumes from it (one sub-test per installed version, mirroring the
+    // goose/opencode/gemini resume arms). Replaces the M8
+    // `resume_from_ahr_qwen_gap`.
+    write_matrix(
+        &out_dir,
+        "qwen_resume_matrix.rs",
+        Matrix {
+            tool_ident: "qwen",
+            env_var: "AH_INSTALLED_QWEN_VERSIONS",
+            per_install_fn: "run_resume_from_ahr_qwen_for_install",
+            fallback_fn: "run_resume_from_ahr_qwen_via_which",
+            top_level_test_prefix: "resume_from_ahr_qwen",
+            installs: &qwen_installs,
+        },
+    );
+
     // Agent-Test-Matrix-Completion M8 — native-TUI question matrix, LATEST
     // installed version only. Unlike the record/resume arms (one sub-test per
     // version), the native-TUI arm is expensive (real agent under a PTY), so it

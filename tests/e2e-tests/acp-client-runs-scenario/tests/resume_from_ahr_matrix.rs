@@ -46,6 +46,7 @@ use ah_agents::gemini_session::GeminiSessionWriter;
 use ah_agents::goose::GooseSessionWriter;
 use ah_agents::grok_session::{GrokSessionWriter, validate_grok_session_structure};
 use ah_agents::opencode_session::OpenCodeSessionWriter;
+use ah_agents::qwen_session::QwenSessionWriter;
 use ah_core::{
     AgentSessionWriter, AgentType as CoreAgentType, ObservedEvent, ObservedEventKind,
     ObservedEventTimeline, SessionMetadata, ToolResult as AhToolResult,
@@ -3643,19 +3644,21 @@ mod resume_from_ahr_opencode {
 // per-version matrices generate a sub-test for every install incl. the newest;
 // pinning a single latest install yields exactly the `v<latest>` sub-test).
 //
-// goose (SW1), opencode (SW2), and gemini (SW3) now HAVE resume-capable native
-// session writers, each covered by a per-version
-// `resume_from_ahr_{goose,opencode,gemini}` matrix above. (SW3 empirically
+// goose (SW1), opencode (SW2), gemini (SW3), and qwen (SW4) now HAVE
+// resume-capable native session writers, each covered by a per-version
+// `resume_from_ahr_{goose,opencode,gemini,qwen}` matrix above. (SW3 empirically
 // corrected the earlier "gemini has no native session" claim: gemini's
 // auto-session `~/.gemini/tmp/<projId>/chats/session-*.jsonl` — a
 // `ConversationRecord` JSONL with `toolCalls[]` — is resumable WITH tool calls
 // via `gemini --session-file`/`--resume`, because `convertSessionToClientHistory`
-// rebuilds the `functionCall`/`functionResponse` parts from `toolCalls[]`.)
-// The remaining M8 "other-matrix" agents still have NO resume-capable native
+// rebuilds the `functionCall`/`functionResponse` parts from `toolCalls[]`. SW4
+// STEP-0 corrected the "qwen == gemini fork, same format" assumption: qwen
+// DIVERGED into a claude-code-style parentUuid JSONL at
+// `~/.qwen/projects/<sanitize(cwd)>/chats/<sessionId>.jsonl`, resumed BY SESSION
+// ID via `qwen -r <sessionId>` — see `ah_agents::qwen_session`.)
+// The remaining M8 "other-matrix" agent still has NO resume-capable native
 // session writer:
 //
-//   * qwen — a gemini-cli fork with the same architecture; SW4 will reuse the
-//            gemini writer at `~/.qwen` paths.
 //   * copilot — persists no recoverable native session-event file at all
 //               (closed-source; only assessable via a credentialed run).
 //
@@ -4045,14 +4048,404 @@ mod resume_from_ahr_gemini {
     include!(concat!(env!("OUT_DIR"), "/gemini_resume_matrix.rs"));
 }
 
-/// M8 resume-arm GAP: qwen persists no recoverable native session-event file.
-#[tokio::test(flavor = "multi_thread")]
-async fn resume_from_ahr_qwen_gap() -> Result<()> {
-    init();
-    record_resume_arm_gap(
-        "qwen",
-        "resume arm needs a native session file; qwen has none — see M8 non-goals.",
+// ---------------------------------------------------------------------------
+// AHR -> Qwen native session (parentUuid record log) conversion + resume (SW4)
+// ---------------------------------------------------------------------------
+//
+// SW4 STEP-0 empirically established that qwen (a Gemini CLI fork) DIVERGED from
+// gemini's on-disk scheme. Both in-window releases (0.16.0 oldest, 0.19.9
+// newest) persist a claude-code-style parentUuid JSONL record log at
+// `~/.qwen/projects/<sanitize(cwd)>/chats/<sessionId>.jsonl` and RESUME BY
+// SESSION ID via `qwen -r <sessionId>` (NOT gemini's `--session-file`). Qwen
+// drives an OpenAI-compatible backend, so the resumed history is replayed as
+// OpenAI `messages[]`. Verified by writing a synthesized `<sessionId>.jsonl` and
+// resuming with `qwen -r`: the first LLM request carried the full history (all
+// markers + tool call/result + user/assistant/tool roles) on BOTH 0.16.0 and
+// 0.19.9. See `ah_agents::qwen_session::QwenSessionWriter`.
+
+/// Convert AHR `SessionEvent`s into an [`ObservedEventTimeline`] the
+/// [`QwenSessionWriter`] serializes into a native qwen record log. Mirrors
+/// [`ahr_events_to_gemini_timeline`] (same event folding; a different writer).
+fn ahr_events_to_qwen_timeline(
+    events: &[ApiSessionEvent],
+    session_id: &str,
+    cwd: &str,
+) -> ObservedEventTimeline {
+    let metadata = SessionMetadata::new(session_id.to_string(), PathBuf::from(cwd))
+        .with_model("qwen-max")
+        .with_provider("openai");
+    let mut timeline = ObservedEventTimeline::new(CoreAgentType::Qwen, metadata);
+
+    let mut results: HashMap<String, (String, bool)> = HashMap::new();
+    for event in events {
+        if let ApiSessionEvent::ToolResult(tr) = event {
+            let exec_id = String::from_utf8_lossy(&tr.tool_execution_id).to_string();
+            let content = String::from_utf8_lossy(&tr.tool_output).to_string();
+            let is_error = matches!(tr.status, SessionToolStatus::Failed);
+            results.insert(exec_id, (content, is_error));
+        }
+    }
+
+    let mut seq = 0u64;
+    let mut next_seq = || {
+        let s = seq;
+        seq += 1;
+        s
+    };
+
+    for event in events {
+        match event {
+            ApiSessionEvent::UserInput(ui) => {
+                let content = String::from_utf8_lossy(&ui.content).to_string();
+                if content.is_empty() {
+                    continue;
+                }
+                timeline.push_event(ObservedEvent::new(
+                    format!("qwen-ahr-{}", next_seq()),
+                    ObservedEventKind::UserMessage { content },
+                    next_seq(),
+                ));
+            }
+            ApiSessionEvent::Thought(t) => {
+                let content = String::from_utf8_lossy(&t.thought).to_string();
+                if content.is_empty() {
+                    continue;
+                }
+                timeline.push_event(ObservedEvent::new(
+                    format!("qwen-ahr-{}", next_seq()),
+                    ObservedEventKind::AgentMessage {
+                        content,
+                        is_thinking: false,
+                    },
+                    next_seq(),
+                ));
+            }
+            ApiSessionEvent::ToolUse(tu) => {
+                let tool_name = String::from_utf8_lossy(&tu.tool_name).to_string();
+                let tool_args_str = String::from_utf8_lossy(&tu.tool_args).to_string();
+                let args: serde_json::Value =
+                    serde_json::from_str(&tool_args_str).unwrap_or(serde_json::json!({}));
+                let exec_id = String::from_utf8_lossy(&tu.tool_execution_id).to_string();
+                let (content, is_error) = results
+                    .get(&exec_id)
+                    .cloned()
+                    .unwrap_or_else(|| ("Tool execution was interrupted".to_string(), false));
+                let result = if is_error {
+                    AhToolResult::error(content)
+                } else {
+                    AhToolResult::success(content)
+                };
+                timeline.push_event(ObservedEvent::new(
+                    format!("qwen-ahr-{}", next_seq()),
+                    ObservedEventKind::ToolExecution {
+                        tool_name,
+                        args,
+                        result,
+                        duration_ms: 0,
+                    },
+                    next_seq(),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    timeline
+}
+
+/// Assert the synthesized qwen `<sessionId>.jsonl` embeds every required AHR
+/// history marker so the resumed request cannot pass by chance.
+fn assert_qwen_session_contains_required_history(path: &Path) {
+    let content = std::fs::read_to_string(path).expect("read synthesized qwen session file");
+    let missing = REQUIRED_HISTORY_MARKERS
+        .iter()
+        .copied()
+        .filter(|marker| !content.contains(marker))
+        .collect::<Vec<_>>();
+    assert!(
+        missing.is_empty(),
+        "Synthesized qwen session file is missing required AHR history markers: {missing:?}"
+    );
+}
+
+/// Seed `<home>/.qwen/settings.json` so real qwen starts non-interactively
+/// (openai auth preselected, telemetry/nags off, yolo tool approval).
+fn write_qwen_resume_settings(home: &Path) -> Result<()> {
+    let qwen_dir = home.join(".qwen");
+    std::fs::create_dir_all(&qwen_dir).context("create resume .qwen dir")?;
+    let settings = serde_json::json!({
+        "privacy": {"usageStatisticsEnabled": false},
+        "telemetry": {"enabled": false},
+        "ui": {"hideTips": true},
+        "ide": {"enabled": false, "hasSeenNudge": true},
+        "tools": {"approvalMode": "yolo"},
+        "security": {
+            "auth": {"selectedType": "openai"},
+            "folderTrust": {"enabled": false}
+        }
+    });
+    std::fs::write(
+        qwen_dir.join("settings.json"),
+        serde_json::to_string_pretty(&settings)?,
     )
+    .context("write resume .qwen/settings.json")?;
+    Ok(())
+}
+
+/// Compute qwen's per-project chats dir under `home` for `project_cwd`:
+/// `~/.qwen/projects/<sanitize(project_cwd)>/chats` (qwen's `sanitizeCwd`
+/// replaces every non-alphanumeric char with `-`, identical to claude-code's
+/// `encode_project_path`).
+fn qwen_project_chats_dir(home: &Path, project_cwd: &Path) -> PathBuf {
+    let encoded: String = project_cwd
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    home.join(".qwen").join("projects").join(encoded).join("chats")
+}
+
+/// SW4 fallback entry point: resolve `qwen` via `which::which` when
+/// `AH_INSTALLED_QWEN_VERSIONS` is unset at build time (tracked as a soft skip).
+#[allow(dead_code)]
+async fn run_resume_from_ahr_qwen_via_which(env_var: &str) -> Result<()> {
+    let test_name = ci_skip_tracker::current_test_name();
+    let reason = format!(
+        "{env_var} not set — resume_from_ahr_qwen matrix degraded to a \
+         single `which::which(\"qwen\")` fallback. Populate \
+         AH_INSTALLED_QWEN_VERSIONS via the DIY / Nix dev shell to run the \
+         full per-version matrix."
+    );
+    tracing::warn!(test = %test_name, reason = %reason, "SW4 fallback");
+    ci_skip_tracker::record_skipped_test(&test_name, &reason);
+
+    assert_agent_binary("qwen");
+    let binary = which::which("qwen").context("qwen binary not on PATH")?;
+    run_resume_from_ahr_qwen_impl(binary, None, None).await
+}
+
+/// SW4 per-install entry point for Qwen. Resolves the versioned binary and
+/// drives the same resume assertion as the fallback path.
+#[allow(dead_code)]
+async fn run_resume_from_ahr_qwen_for_install(version: &str, install_dir: &str) -> Result<()> {
+    let install_path = PathBuf::from(install_dir);
+    let binary = acp_client_runs_scenario::version_matrix::resolve_agent_binary_in_install(
+        &install_path,
+        "qwen",
+    )?;
+    let archive_dir =
+        acp_client_runs_scenario::version_matrix::require_agent_archive_dir("qwen", version)?;
+    run_resume_from_ahr_qwen_impl(binary, Some(version.to_string()), Some(archive_dir)).await
+}
+
+/// Level 3 test body (SW4): record a session via AHR, synthesize a native qwen
+/// record log (`<sessionId>.jsonl`) via [`QwenSessionWriter`], resume the real
+/// qwen binary from it BY SESSION ID via `qwen -r <sessionId>` against the mock
+/// proxy, and verify a resumed LLM request contains the original conversation
+/// history.
+///
+/// STEP-0 empirical finding (see the SW4 status log): qwen DIVERGED from gemini —
+/// it stores a claude-code-style parentUuid JSONL at
+/// `~/.qwen/projects/<sanitize(cwd)>/chats/<sessionId>.jsonl` and resumes by
+/// session ID (`-r`), NOT via `--session-file`; it also speaks OpenAI
+/// chat-completions (not gemini `generateContent`).
+async fn run_resume_from_ahr_qwen_impl(
+    binary: PathBuf,
+    version: Option<String>,
+    archive_dir: Option<PathBuf>,
+) -> Result<()> {
+    init();
+    let resume_phase_started = Instant::now();
+    match (&version, &archive_dir) {
+        (Some(ver), Some(dir)) => tracing::info!(
+            "Test: resume_from_ahr_qwen (version {}, binary {}, archive {})",
+            ver,
+            binary.display(),
+            dir.display(),
+        ),
+        _ => tracing::info!(
+            "Test: resume_from_ahr_qwen (fallback — no per-version binary pinned; binary {})",
+            binary.display(),
+        ),
+    }
+
+    let _ = assert_mock_agent_binary();
+
+    // Phase 1: record a session via REST server + mock-agent.
+    let (ahr_events, _capture_dir) =
+        record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
+            .await?;
+    tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
+
+    // Phase 2: synthesize a qwen native record log from the AHR via the writer.
+    let resume_dir = tempfile::tempdir()?;
+    let resume_home = resume_dir.path().join("home");
+    std::fs::create_dir_all(&resume_home)?;
+    let project_dir = resume_dir.path().join("project");
+    std::fs::create_dir_all(&project_dir)?;
+    init_git_repo(&project_dir)?;
+    write_qwen_resume_settings(&resume_home)?;
+
+    // qwen validates `-r <id>` as a UUID and names the file `<sessionId>.jsonl`.
+    let resume_session_id = Uuid::new_v4().to_string();
+    // qwen discovers the session by scanning the chats dir for the CANONICAL
+    // (`fs::canonicalize`) project cwd — macOS `/tmp` is a symlink to
+    // `/private/tmp`, and qwen sanitizes the resolved path.
+    let canonical_project = std::fs::canonicalize(&project_dir).unwrap_or(project_dir.clone());
+    let project_cwd = canonical_project.to_string_lossy().to_string();
+    let timeline = ahr_events_to_qwen_timeline(&ahr_events, &resume_session_id, &project_cwd);
+    assert!(
+        !timeline.events.is_empty(),
+        "AHR should yield at least one qwen timeline event"
+    );
+
+    let writer = QwenSessionWriter::new();
+    let session_content =
+        writer.generate_session_file(&timeline, timeline.len(), &timeline.session)?;
+
+    // qwen resumes BY SESSION ID (`-r <id>`), discovering the file by scanning
+    // `~/.qwen/projects/<sanitize(cwd)>/chats/`, so the file MUST live there and
+    // be named `<sessionId>.jsonl`.
+    let chats_dir = qwen_project_chats_dir(&resume_home, &canonical_project);
+    std::fs::create_dir_all(&chats_dir)?;
+    let session_path = chats_dir.join(format!("{resume_session_id}.jsonl"));
+    std::fs::write(&session_path, &session_content.bytes)?;
+    assert_qwen_session_contains_required_history(&session_path);
+
+    tracing::info!(
+        "Wrote qwen session file: {} ({} bytes, session id {})",
+        session_path.display(),
+        std::fs::metadata(&session_path)?.len(),
+        resume_session_id,
+    );
+
+    // Phase 3: start the LLM mock proxy and resume qwen.
+    let resume_scenario_path = resume_scenarios_dir().join("qwen_resume.yaml");
+    if !resume_scenario_path.exists() {
+        anyhow::bail!(
+            "Resume scenario not found: {}",
+            resume_scenario_path.display()
+        );
+    }
+
+    let port = allocate_port().await?;
+    let request_log = resume_dir.path().join("captured-requests.jsonl");
+
+    let mut orchestrator = TestOrchestrator::new()
+        .with_working_dir(resume_dir.path())
+        .with_spawn_timeout(Duration::from_secs(30))
+        .with_health_check_timeout(Duration::from_secs(10));
+
+    let proxy = orchestrator
+        .spawn_proxy_for_agent_with_options(
+            &resume_scenario_path,
+            port,
+            AgentType::Qwen,
+            None,
+            Some(request_log.as_path()),
+        )
+        .await?;
+
+    tracing::info!(
+        "Proxy started on port {} (PID: {})",
+        proxy.port(),
+        proxy.pid()
+    );
+
+    // Qwen speaks the OpenAI chat-completions wire; the mock proxy serves
+    // `/v1/chat/completions`, so the base URL handed to qwen MUST include `/v1`.
+    let base_url = format!("http://127.0.0.1:{}/v1", proxy.port());
+
+    let mut cmd = tokio::process::Command::new(&binary);
+    cmd.arg("--chat-recording")
+        .arg("--approval-mode")
+        .arg("yolo")
+        .arg("--auth-type")
+        .arg("openai")
+        .arg("--openai-base-url")
+        .arg(&base_url)
+        .arg("--openai-api-key")
+        .arg("test-ahr-resume-key")
+        .arg("-m")
+        .arg("qwen-max")
+        .arg("-o")
+        .arg("text")
+        .arg("-r")
+        .arg(&resume_session_id)
+        .arg("-p")
+        .arg("Continue from where you left off")
+        .env("HOME", &resume_home)
+        .env("USERPROFILE", &resume_home)
+        .env("OPENAI_API_KEY", "test-ahr-resume-key")
+        .env("OPENAI_BASE_URL", &base_url)
+        .env("QWEN_CODE_NO_RELAUNCH", "true")
+        .env("QWEN_CODE_SUPPRESS_YOLO_WARNING", "1")
+        .current_dir(&project_dir)
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    tracing::info!(
+        "Launching: {} -r {} -p ...",
+        binary.display(),
+        resume_session_id
+    );
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            if let Err(e) = proxy.kill().await {
+                tracing::warn!("Failed to kill proxy: {}", e);
+            }
+            orchestrator.cleanup().await?;
+            anyhow::bail!("Failed to spawn Qwen: {e}");
+        }
+    };
+
+    // Phase 4: qwen resumes and issues its first LLM request carrying the
+    // migrated history. Poll the request log until some request contains the full
+    // AHR history, then stop qwen.
+    let poll_budget =
+        remaining_resume_phase_budget(resume_phase_started, "Qwen")?.min(Duration::from_secs(150));
+    let deadline = Instant::now() + poll_budget;
+    let (verification_passed, detail) = loop {
+        let (passed, detail) = verify_any_request_has_history(&request_log);
+        if passed {
+            break (true, detail);
+        }
+        if child.try_wait().ok().flatten().is_some() {
+            break verify_any_request_has_history(&request_log);
+        }
+        if Instant::now() >= deadline {
+            break (false, detail);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    tracing::info!("Qwen resume verification: {}", detail);
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    if let Err(e) = proxy.kill().await {
+        tracing::warn!("Failed to kill proxy: {}", e);
+    }
+    orchestrator.cleanup().await?;
+
+    assert!(
+        verification_passed,
+        "No Qwen resumed request contained the exact AHR-derived history: {detail}"
+    );
+
+    Ok(())
+}
+
+/// SW4 resume matrix for Qwen — one sub-test per version listed in
+/// `AH_INSTALLED_QWEN_VERSIONS`, or a single `fallback` sub-test when the env
+/// var is unset. See `build.rs`. Replaces the M8 `resume_from_ahr_qwen_gap` with
+/// real per-version resume coverage: qwen synthesizes a native parentUuid record
+/// log via `QwenSessionWriter` and a real qwen binary resumes from it by session
+/// id via `qwen -r <sessionId>`.
+mod resume_from_ahr_qwen {
+    include!(concat!(env!("OUT_DIR"), "/qwen_resume_matrix.rs"));
 }
 
 /// M8 resume-arm GAP: copilot persists no recoverable native session-event file.

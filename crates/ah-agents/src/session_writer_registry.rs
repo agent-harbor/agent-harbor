@@ -16,6 +16,7 @@ use crate::codex_session::CodexSessionWriter;
 use crate::gemini_session::GeminiSessionWriter;
 use crate::goose::GooseSessionWriter;
 use crate::opencode_session::OpenCodeSessionWriter;
+use crate::qwen_session::QwenSessionWriter;
 
 #[cfg(feature = "grok-build")]
 use crate::grok_session::GrokSessionWriter;
@@ -38,6 +39,7 @@ pub fn register_production_session_writers(forker: &mut SessionForker) {
     forker.register_writer(AgentType::Goose, Arc::new(GooseSessionWriter::new()));
     forker.register_writer(AgentType::OpenCode, Arc::new(OpenCodeSessionWriter::new()));
     forker.register_writer(AgentType::Gemini, Arc::new(GeminiSessionWriter::new()));
+    forker.register_writer(AgentType::Qwen, Arc::new(QwenSessionWriter::new()));
 
     #[cfg(feature = "grok-build")]
     forker.register_writer(AgentType::Grok, Arc::new(GrokSessionWriter::new()));
@@ -142,6 +144,7 @@ mod tests {
         assert!(forker.has_writer(&AgentType::Goose));
         assert!(forker.has_writer(&AgentType::OpenCode));
         assert!(forker.has_writer(&AgentType::Gemini));
+        assert!(forker.has_writer(&AgentType::Qwen));
 
         #[cfg(feature = "grok-build")]
         {
@@ -162,6 +165,7 @@ mod tests {
         assert!(forker.has_writer(&AgentType::Goose));
         assert!(forker.has_writer(&AgentType::OpenCode));
         assert!(forker.has_writer(&AgentType::Gemini));
+        assert!(forker.has_writer(&AgentType::Qwen));
 
         #[cfg(feature = "grok-build")]
         assert!(forker.has_writer(&AgentType::Grok));

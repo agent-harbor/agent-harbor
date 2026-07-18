@@ -120,6 +120,8 @@ pub mod opencode_session;
 // Gemini session writer
 pub mod gemini_session;
 
+pub mod qwen_session;
+
 // Grok Build session writer
 #[cfg(feature = "grok-build")]
 pub mod grok_session;
@@ -242,6 +244,9 @@ pub use opencode_session::{
 
 // Re-export Gemini session writer
 pub use gemini_session::{GeminiSessionWriter, map_tool_name_to_gemini};
+
+// Re-export Qwen session writer
+pub use qwen_session::QwenSessionWriter;
 
 // Re-export Grok session writer
 #[cfg(feature = "grok-build")]
