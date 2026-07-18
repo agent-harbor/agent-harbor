@@ -629,3 +629,178 @@ fn test_moment_source_selection_is_explicit() {
     let rpc = RpcMomentSource::new(Vec::new());
     assert!(rpc.is_rpc());
 }
+
+/// Session-Sharing M16 (part C): the follower seek control (timeline scrubber)
+/// moves through the moment index and updates the rendered view accordingly.
+///
+/// Drives the M16 `seek_control_*` API (the affordance over the M14 scrubbing
+/// machinery) against a real in-process rest-server + real `recording.ahr`:
+/// scrubbing lands on successive real recorded moments and the rendered state
+/// changes — a follower moment older than the buffered window is fetched via the
+/// real M13 seek RPC and rendered, and the two fetched grids differ (earlier
+/// moment shows strictly less content).
+#[tokio::test]
+async fn test_follower_seek_control_scrubs_timeline() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace)?;
+    let recordings_dir = temp.path().join("recordings");
+
+    let server = create_server(temp.path()).await?;
+    let client = Arc::new(RestClient::from_url(
+        &server.base_url,
+        AuthConfig::default(),
+    )?);
+    let session_id =
+        create_recorded_session(&client, &recordings_dir, &workspace, "M16 seek control").await?;
+
+    let index = client.get_recording_moments(&session_id).await?;
+    assert_eq!(index.moments.len(), 3, "three recorded moments");
+
+    let inner: Arc<dyn RecordingRpc> = client.clone();
+    let spy = Arc::new(SpyRpc::new(Some(inner)));
+
+    let (mut vm, live) = make_follower_viewer();
+    vm.set_moment_source(Box::new(
+        RpcMomentSource::from_response(&index).with_live(live),
+    ));
+    // Only the last recording bytes are buffered: moments at anchors 10 and 20
+    // predate the window (25), anchor 32 is inside it.
+    vm.set_earliest_buffered_byte(25);
+
+    // The scrubber starts with no explicit position but reports the full length.
+    let scrubber = vm.seek_scrubber().expect("scrubber present when there are moments");
+    assert_eq!(scrubber.total, 3);
+
+    // Seek the scrubber to the LATEST moment (index 2, anchor 32, in-buffer): a
+    // local scroll, no seek RPC.
+    assert!(vm.seek_control_to_index(2));
+    assert_eq!(vm.current_snapshot_index, Some(2));
+    assert_eq!(vm.seek_scrubber().unwrap().label(), "◀ 3/3 ▶");
+    assert!(
+        vm.take_pending_seek().is_none(),
+        "an in-buffer moment does not raise a pre-backlog seek"
+    );
+
+    // Scrub BACK one moment (index 1, anchor 20): predates the buffer → a
+    // pre-backlog seek is raised. Dispatch it and render the returned state.
+    assert!(vm.seek_control_backward());
+    assert_eq!(vm.current_snapshot_index, Some(1));
+    assert_eq!(vm.seek_scrubber().unwrap().label(), "◀ 2/3 ▶");
+    let moment_mid = vm
+        .take_pending_seek()
+        .expect("scrubbing before the buffered window raises a seek");
+    assert_eq!(moment_mid.anchor_byte, 20);
+    let request_mid = RecordingSeekRequest {
+        anchor_byte: Some(moment_mid.anchor_byte),
+        include_grid: Some(true),
+        ..Default::default()
+    };
+    let response_mid = spy.recording_seek(&session_id, &request_mid).await.expect("seek RPC");
+    vm.apply_seeked_state(&response_mid);
+    let grid_mid = vm.scrub_grid().expect("mid grid").join("\n");
+    assert!(
+        grid_mid.contains("line one") && grid_mid.contains("line two"),
+        "grid_mid: {grid_mid:?}"
+    );
+    assert!(!grid_mid.contains("line three"), "grid_mid: {grid_mid:?}");
+
+    // Scrub BACK again (index 0, anchor 10): another pre-backlog seek; the
+    // rendered view changes — this earlier moment shows strictly less content.
+    assert!(vm.seek_control_backward());
+    assert_eq!(vm.current_snapshot_index, Some(0));
+    assert_eq!(vm.seek_scrubber().unwrap().label(), "◀ 1/3 ▶");
+    let moment_first = vm.take_pending_seek().expect("older moment raises a seek");
+    assert_eq!(moment_first.anchor_byte, 10);
+    let request_first = RecordingSeekRequest {
+        anchor_byte: Some(moment_first.anchor_byte),
+        include_grid: Some(true),
+        ..Default::default()
+    };
+    let response_first = spy.recording_seek(&session_id, &request_first).await.expect("seek RPC");
+    vm.apply_seeked_state(&response_first);
+    let grid_first = vm.scrub_grid().expect("first grid").join("\n");
+    assert!(
+        grid_first.contains("line one"),
+        "grid_first: {grid_first:?}"
+    );
+    assert!(
+        !grid_first.contains("line two") && !grid_first.contains("line three"),
+        "the earlier moment renders strictly less content: {grid_first:?}"
+    );
+
+    // The scrubber genuinely moved across all three moments and two real seek
+    // RPCs fired (the in-buffer moment did not).
+    assert_eq!(spy.seek_calls(), 2, "two pre-backlog seeks actually fired");
+
+    // Scrubbing forward returns towards the tail.
+    assert!(vm.seek_control_forward());
+    assert_eq!(vm.current_snapshot_index, Some(1));
+
+    server.stop().await;
+    Ok(())
+}
+
+/// Session-Sharing M16 (part B): a follower resolves the AgentFS filesystem
+/// snapshot correlated with a terminal moment (exact anchor match), and falls
+/// back to the nearest correlated snapshot for a moment without an exact
+/// correlation — so a follower seeking a moment can browse/diff the tree at that
+/// moment.
+#[test]
+fn test_follower_seek_control_resolves_correlated_fs_snapshot() {
+    use ah_rest_api_contract::{RecordingMoment, RecordingMomentIndexResponse};
+
+    let moment = |index: usize, anchor: u64, ts: u64, fs: Option<&str>| RecordingMoment {
+        id: format!("m{index}"),
+        index,
+        label: Some(format!("moment-{index}")),
+        ts_ns: ts,
+        anchor_byte: anchor,
+        terminal_line: index,
+        column: 0,
+        fs_snapshot_id: fs.map(|s| s.to_string()),
+    };
+    let response = RecordingMomentIndexResponse {
+        session_id: "sv-fs".to_string(),
+        initial_cols: 80,
+        initial_rows: 24,
+        total_bytes: 40,
+        moments: vec![
+            moment(0, 10, 100, Some("fs-snap-A")),
+            moment(1, 20, 200, None), // no exact correlation
+            moment(2, 30, 300, Some("fs-snap-C")),
+        ],
+    };
+
+    let (mut vm, live) = make_follower_viewer();
+    vm.set_moment_source(Box::new(
+        RpcMomentSource::from_response(&response).with_live(live),
+    ));
+    vm.set_moment_fs_correlation(&response);
+    vm.set_earliest_buffered_byte(0);
+    assert!(vm.has_fs_correlation());
+
+    let moments = vm.scrub_moments();
+    // Exact-anchor correlation on the first moment.
+    assert_eq!(
+        vm.resolve_fs_snapshot_for_moment(&moments[0]).as_deref(),
+        Some("fs-snap-A")
+    );
+    // The middle moment has no exact correlation → nearest by anchor. Anchor 20
+    // is equidistant to 10 (A) and 30 (C) and the ts distances tie too, so the
+    // first correlation (A) wins — a deterministic nearest fallback.
+    assert_eq!(
+        vm.resolve_fs_snapshot_for_moment(&moments[1]).as_deref(),
+        Some("fs-snap-A")
+    );
+    // Exact-anchor correlation on the last moment.
+    assert_eq!(
+        vm.resolve_fs_snapshot_for_moment(&moments[2]).as_deref(),
+        Some("fs-snap-C")
+    );
+
+    // Landing the seek control on a correlated moment exposes its fs snapshot as
+    // the current browse/diff target.
+    assert!(vm.seek_control_to_index(2));
+    assert_eq!(vm.current_fs_snapshot_id().as_deref(), Some("fs-snap-C"));
+}

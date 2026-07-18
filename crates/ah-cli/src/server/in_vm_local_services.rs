@@ -89,7 +89,7 @@ use ah_recorder::format::{
 };
 use ah_recorder::passthrough_recorder::{
     PassthroughRecorder, PassthroughRecorderConfig, PassthroughRecorderShutdown,
-    default_mitm_proxy_env,
+    RecorderSnapshotMoment, default_mitm_proxy_env,
 };
 use ah_recorder::reader::AhrReader;
 use ah_recorder::writer::now_ns;
@@ -4630,6 +4630,15 @@ impl LocalServices for InVmLocalServices {
             recordings_dir.join("cmdtrace.sock")
         });
         let sidecar_ahr_path = recordings_dir.join("cmdtrace.ahr");
+        // Session-Sharing M16: a channel from the AgentFS snapshot trigger to the
+        // in-VM `PassthroughRecorder`. Created up-front (before both the trigger
+        // and the recorder, which is spawned later on a dedicated thread) so the
+        // trigger can hold the sender while the recorder consumes the receiver.
+        // Each AgentFS snapshot the trigger captures emits one correlated
+        // terminal `RecSnapshot` into the MAIN `events.ahr`, making the in-VM
+        // (M15-delegated) moment index non-empty and FS-correlated.
+        let (snapshot_moment_tx, snapshot_moment_rx) =
+            tokio::sync::mpsc::unbounded_channel::<RecorderSnapshotMoment>();
         // SC31: if the session is backed by an AgentFS branch, build a
         // `SnapshotTrigger` over its provider + workspace so each
         // shim `FileWrite` event captures a CoW snapshot (the
@@ -4648,6 +4657,7 @@ impl LocalServices for InVmLocalServices {
                 Some(Arc::new(AgentFsSnapshotTrigger {
                     provider,
                     workspace,
+                    moment_sink: Some(snapshot_moment_tx.clone()),
                 }))
             } else {
                 None
@@ -4905,6 +4915,10 @@ impl LocalServices for InVmLocalServices {
         let binary_for_thread = binary.clone();
         let session_id_for_thread = session_id.clone();
         let ahr_path_for_thread = ahr_path.clone();
+        // Session-Sharing M16: hand the AgentFS-snapshot → terminal-moment
+        // receiver to the recorder thread so the recorder writes correlated
+        // `RecSnapshot` records into the MAIN recording.
+        let mut snapshot_moment_rx = Some(snapshot_moment_rx);
         let recorder_join = std::thread::spawn(move || -> Result<i32, String> {
             let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => rt,
@@ -4919,6 +4933,9 @@ impl LocalServices for InVmLocalServices {
                         binary_for_thread
                     )
                 })?;
+                if let Some(rx) = snapshot_moment_rx.take() {
+                    recorder.set_snapshot_receiver(rx);
+                }
                 install_recorder_shutdown_handle(&shutdown_state, recorder.shutdown_handle());
                 debug!(
                     component = "in-vm-local-services",
@@ -5920,6 +5937,13 @@ pub trait SnapshotTrigger: Send + Sync {
 pub struct AgentFsSnapshotTrigger {
     pub provider: Arc<dyn FsSnapshotProvider>,
     pub workspace: Arc<PreparedWorkspace>,
+    /// Session-Sharing M16: when set, each successful AgentFS snapshot also
+    /// emits a correlated terminal snapshot-moment into the in-VM
+    /// `PassthroughRecorder`'s MAIN recording (`events.ahr`). This is what makes
+    /// the in-VM (M15-delegated) moment index non-empty AND carries each
+    /// moment's AgentFS snapshot id, closing the M15 recorder-side gap. `None`
+    /// keeps the SC31 snapshot-only behavior (e.g. in unit tests).
+    pub moment_sink: Option<tokio::sync::mpsc::UnboundedSender<RecorderSnapshotMoment>>,
 }
 
 impl SnapshotTrigger for AgentFsSnapshotTrigger {
@@ -5933,6 +5957,28 @@ impl SnapshotTrigger for AgentFsSnapshotTrigger {
                     label = %label,
                     "SC31: AgentFS snapshot captured from shim FileWrite"
                 );
+                // Session-Sharing M16: emit one correlated terminal moment per
+                // AgentFS snapshot (same gating as the SC31 snapshot itself, so
+                // we do not flood the recording beyond the existing snapshot
+                // cadence). The AgentFS snapshot id rides on the encoded label
+                // so the M13 renderer can decode the correlation.
+                if let Some(sink) = self.moment_sink.as_ref() {
+                    let moment_label = ah_rest_api_contract::encode_fs_snapshot_moment_label(
+                        &snap.id,
+                        Some(&label),
+                    );
+                    if let Err(err) = sink.send(RecorderSnapshotMoment {
+                        label: moment_label,
+                        ts_ns: None,
+                    }) {
+                        debug!(
+                            component = "in-vm-local-services",
+                            error = %err,
+                            "M16: recorder snapshot-moment channel closed; \
+                             terminal moment not emitted"
+                        );
+                    }
+                }
             }
             Err(err) => {
                 warn!(
@@ -8815,6 +8861,99 @@ mod tests {
         );
     }
 
+    /// Session-Sharing M16 (part A): when an AgentFS filesystem snapshot is
+    /// captured, `AgentFsSnapshotTrigger::on_file_written` emits a correlated
+    /// terminal snapshot-moment to the recorder's channel, with the AgentFS
+    /// snapshot id encoded in the moment label. This is the trigger→recorder
+    /// wiring that (together with the recorder's channel handling) makes the
+    /// in-VM moment index non-empty and FS-correlated.
+    #[test]
+    fn agentfs_snapshot_trigger_emits_correlated_terminal_moment() {
+        use ah_fs_snapshots_traits::{Result as FsResult, SnapshotRef};
+
+        // Minimal provider stub: only `snapshot_now` is meaningful; it returns a
+        // known snapshot id that must ride onto the correlated terminal moment.
+        struct StubProvider;
+        impl FsSnapshotProvider for StubProvider {
+            fn kind(&self) -> SnapshotProviderKind {
+                SnapshotProviderKind::AgentFs
+            }
+            fn detect_capabilities(
+                &self,
+                _repo: &Path,
+            ) -> ah_fs_snapshots_traits::ProviderCapabilities {
+                unimplemented!()
+            }
+            fn prepare_writable_workspace(
+                &self,
+                _repo: &Path,
+                _mode: WorkingCopyMode,
+            ) -> FsResult<PreparedWorkspace> {
+                unimplemented!()
+            }
+            fn snapshot_now(
+                &self,
+                _ws: &PreparedWorkspace,
+                label: Option<&str>,
+            ) -> FsResult<SnapshotRef> {
+                Ok(SnapshotRef {
+                    id: "agentfs-snap-777".to_string(),
+                    label: label.map(|s| s.to_string()),
+                    provider: SnapshotProviderKind::AgentFs,
+                    meta: std::collections::HashMap::new(),
+                })
+            }
+            fn mount_readonly(&self, _snap: &SnapshotRef) -> FsResult<PathBuf> {
+                unimplemented!()
+            }
+            fn branch_from_snapshot(
+                &self,
+                _snap: &SnapshotRef,
+                _mode: WorkingCopyMode,
+            ) -> FsResult<PreparedWorkspace> {
+                unimplemented!()
+            }
+            fn list_snapshots(
+                &self,
+                _directory: &Path,
+            ) -> FsResult<Vec<ah_fs_snapshots_traits::SnapshotInfo>> {
+                unimplemented!()
+            }
+            fn cleanup(&self, _token: &str) -> FsResult<()> {
+                unimplemented!()
+            }
+            fn release_cleanup_ownership(&self, _token: &str) -> FsResult<()> {
+                unimplemented!()
+            }
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RecorderSnapshotMoment>();
+        let trigger = AgentFsSnapshotTrigger {
+            provider: Arc::new(StubProvider),
+            workspace: Arc::new(PreparedWorkspace {
+                exec_path: PathBuf::from("/workspace"),
+                working_copy: WorkingCopyMode::CowOverlay,
+                provider: SnapshotProviderKind::AgentFs,
+                cleanup_token: "tok".to_string(),
+            }),
+            moment_sink: Some(tx),
+        };
+
+        trigger.on_file_written(Path::new("/workspace/out.txt"), 12);
+
+        let moment = rx.try_recv().expect("trigger emitted a terminal snapshot-moment");
+        let (fs_id, human) = ah_rest_api_contract::decode_fs_snapshot_moment_label(&moment.label);
+        assert_eq!(
+            fs_id.as_deref(),
+            Some("agentfs-snap-777"),
+            "the AgentFS snapshot id is encoded into the correlated moment label"
+        );
+        assert!(
+            human.is_some_and(|h| h.contains("/workspace/out.txt")),
+            "the human-readable file-write label is preserved"
+        );
+    }
+
     /// Session-Sharing M15 executor-side render (end-to-end, real production
     /// path). This drives the SAME `pull_rpc_dispatcher::dispatch` entry the
     /// enrollment QUIC channel calls on delegation, against the REAL
@@ -8828,15 +8967,18 @@ mod tests {
     /// - seek renders a real terminal grid (real rendered cells) matching a
     ///   local `TerminalState` replay oracle — NOT a stub echo, NOT empty.
     ///
-    /// The moment index is checked structurally (real `total_bytes` / dims) and
-    /// is expectedly empty because the in-VM `PassthroughRecorder` does not emit
-    /// terminal `Snapshot` records — the documented Outstanding Task, not a
-    /// success signal here.
+    /// Session-Sharing M16 (part A): the in-VM `PassthroughRecorder` now emits a
+    /// terminal `RecSnapshot` correlated with each AgentFS filesystem snapshot,
+    /// so the moment index for an in-VM session is NON-empty and each moment
+    /// carries its AgentFS snapshot id — closing the M15 recorder-side gap. This
+    /// test writes the recording exactly as the recorder now does (a correlated
+    /// `RecSnapshot`, fs id encoded in the label) and asserts the delegated
+    /// moment-index RPC returns the correlated moment.
     #[tokio::test]
     async fn m15_dispatch_renders_recording_rpcs_from_in_vm_events_ahr() {
         use crate::server::pull_rpc_dispatcher::dispatch;
         use ah_executor_control_proto::{PullRpcRequest, PullRpcResponse};
-        use ah_recorder::format::{RecData, RecResize, Record};
+        use ah_recorder::format::{RecData, RecResize, RecSnapshot, Record};
         use ah_recorder::writer::{AhrWriter, WriterConfig};
         use ah_recorder::{InMemoryLineIndex, TerminalState};
         use ah_rest_api_contract::{
@@ -8874,6 +9016,20 @@ mod tests {
                     .expect("write data");
                 ts += 1;
             }
+            // Session-Sharing M16 (part A): a correlated terminal snapshot-moment
+            // anchored at the end of the stream (byte 32), fs id encoded in the
+            // label — exactly what the in-VM recorder now writes when an AgentFS
+            // snapshot fires.
+            let moment_label =
+                ah_rest_api_contract::encode_fs_snapshot_moment_label("agentfs-snap-xyz", None);
+            writer
+                .append_record(Record::Snapshot(RecSnapshot::new_without_events(
+                    99,
+                    1,
+                    32,
+                    moment_label,
+                )))
+                .expect("write correlated snapshot");
             writer.finalize().expect("finalize events.ahr");
         }
 
@@ -8993,9 +9149,20 @@ mod tests {
         );
         assert_eq!(moments.initial_cols, 80);
         assert_eq!(moments.initial_rows, 24);
-        assert!(
-            moments.moments.is_empty(),
-            "known gap: the in-VM PassthroughRecorder emits no Snapshot records"
+        // Session-Sharing M16 (part A): the in-VM moment index is now NON-empty
+        // and each moment carries its correlated AgentFS snapshot id — the M15
+        // recorder-side gap is closed.
+        assert_eq!(
+            moments.moments.len(),
+            1,
+            "the in-VM recorder now emits a correlated terminal snapshot-moment"
+        );
+        let moment = &moments.moments[0];
+        assert_eq!(moment.anchor_byte, 32, "moment anchored at the PTY tail");
+        assert_eq!(
+            moment.fs_snapshot_id.as_deref(),
+            Some("agentfs-snap-xyz"),
+            "the moment carries its correlated AgentFS snapshot id"
         );
 
         // A session with no on-disk recording maps to not_found, not a fake
