@@ -963,6 +963,50 @@ impl RestClient {
         self.get(url.as_ref()).await
     }
 
+    /// Session-Sharing M13 follower RPC: list the session's terminal
+    /// snapshot-moments (id/label/anchor/scrollback line) read from the
+    /// server's locally-held `recording.ahr`.
+    pub async fn get_recording_moments(
+        &self,
+        session_id: &str,
+    ) -> RestClientResult<RecordingMomentIndexResponse> {
+        let url = format!("/api/v1/sessions/{}/recording/moments", session_id);
+        self.get(&url).await
+    }
+
+    /// Session-Sharing M13 follower RPC: seek to a recorded moment and receive
+    /// the rendered terminal grid and/or the minimal AHR event range needed to
+    /// render it locally.
+    pub async fn seek_recording(
+        &self,
+        session_id: &str,
+        request: &RecordingSeekRequest,
+    ) -> RestClientResult<RecordingSeekResponse> {
+        let url = format!("/api/v1/sessions/{}/recording/seek", session_id);
+        self.post(&url, request).await
+    }
+
+    /// Session-Sharing M13 follower RPC: fetch a bounded range of AHR
+    /// `Data`/`Resize` events (by byte offset or timestamp) to extend
+    /// scrollback on demand.
+    pub async fn get_recording_history(
+        &self,
+        session_id: &str,
+        query: Option<&RecordingHistoryQuery>,
+    ) -> RestClientResult<RecordingHistoryResponse> {
+        let mut url = self.base_url.join(&format!(
+            "/api/v1/sessions/{}/recording/history",
+            session_id
+        ))?;
+        if let Some(query) = query {
+            let query_params = self.build_query_params(query);
+            if !query_params.is_empty() {
+                url.set_query(Some(&query_params));
+            }
+        }
+        self.get(url.as_ref()).await
+    }
+
     /// Read bytes from the selected AgentFS branch head snapshot.
     pub async fn read_agentfs_branch_file(
         &self,

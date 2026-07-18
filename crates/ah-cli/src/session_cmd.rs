@@ -1062,8 +1062,39 @@ async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<(
 
     let target = args.rest.client_or_observe_local_daemon(config).await?;
     // A cloned owned client backs the live Share popup seam (`RestClient`
-    // implements `SessionShareApi`).
-    let client = target.rest_client().clone();
+    // implements `SessionShareApi`) and the M14 follower recording RPCs
+    // (`RestClient` implements `RecordingRpc`).
+    let client = Arc::new(target.rest_client().clone());
+
+    // Session-Sharing M14: source the follower viewer's snapshot-moment index
+    // from the M13 moment-index RPC so Ctrl+Shift+Up/Down scrubs between real
+    // recorded moments (the low-latency passthrough carries no `Snapshot`
+    // frames, so the local `all_snapshots()` is empty). Best-effort: a session
+    // whose recording is not held by the server (M15 delegation) 404s here and
+    // the viewer degrades to the (empty) local moment source without failing.
+    let recording_moment_index = match client.get_recording_moments(&args.session_id).await {
+        Ok(index) => {
+            tracing::debug!(
+                moments = index.moments.len(),
+                "session view(M14): sourced follower moment index from RPC"
+            );
+            Some(index)
+        }
+        Err(e) => {
+            tracing::debug!(error = %e, "session view(M14): no follower moment index (leader / not-held recording); scrubbing uses local moments");
+            None
+        }
+    };
+    // The seek RPC seam backs pre-backlog scrubbing (Session-Sharing M14). The
+    // follower's buffered-window floor (`earliest_buffered_byte`) is no longer
+    // hardcoded to 0: the recorder advertises the recording-byte offset of the
+    // earliest byte in the replayed backlog as a `ServerToFollower::BacklogFloor`
+    // frame on attach; the follower forwards it over `backlog_floor_rx` and the
+    // viewer loop raises its seek floor to it. Moments older than the floor then
+    // fetch history via the seek RPC instead of clamping to the buffered window.
+    let recording_seek_rpc: Option<Arc<dyn ah_tui::view_model::moment_source::RecordingRpc>> =
+        Some(client.clone() as Arc<dyn ah_tui::view_model::moment_source::RecordingRpc>);
+    let (backlog_floor_tx, backlog_floor_rx) = crossbeam_channel::unbounded::<u64>();
 
     // Follower → viewer: decoded `PtyData` bytes flow over this crossbeam
     // channel into the TUI's blocking select loop (`feed_pty_bytes`).
@@ -1104,6 +1135,7 @@ async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<(
                     prediction_threshold,
                     pty_tx,
                     keystroke_rx,
+                    backlog_floor_tx,
                 )
                 .await
                 {
@@ -1114,10 +1146,13 @@ async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<(
         .context("spawning session-view follower thread")?;
 
     let deps = ah_tui::agent_session_loop::build_follower_session_view_deps(
-        Arc::new(client),
+        client,
         args.session_id.clone(),
         pty_rx,
         keystroke_tx,
+        recording_moment_index,
+        recording_seek_rpc,
+        backlog_floor_rx,
     );
     let result = ah_tui::agent_session_loop::run_session_viewer(deps).await;
     // The follower thread exits when its stdio pipes close (viewer dropped) or the
@@ -1141,6 +1176,10 @@ pub async fn run_session_view_follower(
     prediction_threshold: std::time::Duration,
     pty_tx: crossbeam_channel::Sender<Vec<u8>>,
     mut keystroke_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    // Session-Sharing M14: forwards the recorder-advertised backlog floor (the
+    // recording-byte offset of the earliest replayed backlog byte) to the viewer
+    // loop, which raises its pre-backlog seek floor to it.
+    backlog_floor_tx: crossbeam_channel::Sender<u64>,
 ) -> Result<()> {
     use crate::show_execution::{FollowerOptions, FollowerStdio, run_follower_with_options};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1226,6 +1265,7 @@ pub async fn run_session_view_follower(
             prediction_mode,
             prediction_transport: transport,
             prediction_threshold,
+            backlog_floor_tx: Some(backlog_floor_tx),
             ..FollowerOptions::default()
         },
     )

@@ -374,6 +374,7 @@ fn agent_session_home(ah_home: &Path, software: AgentSoftware) -> Option<PathBuf
         AgentSoftware::Opencode => "opencode",
         AgentSoftware::Goose => "goose",
         AgentSoftware::Gemini => "gemini",
+        AgentSoftware::Qwen => "qwen",
         AgentSoftware::Grok => "grok",
         _ => return None,
     };
@@ -426,6 +427,7 @@ async fn start_test_server(
     db_path: &Path,
     recordings_dir: &Path,
     agent_env_overrides: Vec<(String, String)>,
+    expected_events_socket_path: Option<PathBuf>,
 ) -> Result<TestServerHandle> {
     std::fs::create_dir_all(recordings_dir).ok();
 
@@ -437,6 +439,12 @@ async fn start_test_server(
         ..Default::default()
     };
     config.execution.agent_env_overrides = agent_env_overrides;
+    // Proxy -> AHR tool-event bridge (Agent-Test-Matrix-Completion M4): when the
+    // proxy was launched with a notification socket, wire it into the executor
+    // so proxy-observed tool calls are mirrored into the AHR for a non-ACP agent
+    // with no native session-file watcher. Harmless (no double-emit) for ACP and
+    // native-file agents, whose tool events come from their own source.
+    config.execution.expected_events_socket_path = expected_events_socket_path;
 
     let deps = DefaultServerDependencies::new(config.clone())
         .await
@@ -2134,6 +2142,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
                 AgentSoftware::Opencode => "opencode",
                 AgentSoftware::Goose => "goose",
                 AgentSoftware::Gemini => "gemini",
+                AgentSoftware::Qwen => "qwen",
                 other => anyhow::bail!(
                     "M4 archive check invoked for unsupported agent software {other:?}"
                 ),
@@ -2255,6 +2264,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             AgentSoftware::Opencode => Some("AH_OPENCODE_BINARY"),
             AgentSoftware::Goose => Some("AH_GOOSE_BINARY"),
             AgentSoftware::Gemini => Some("AH_GEMINI_BINARY"),
+            AgentSoftware::Qwen => Some("AH_QWEN_BINARY"),
             _ => None,
         };
         if let Some(var) = override_var {
@@ -2279,7 +2289,13 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(&working_dir)
         .with_spawn_timeout(Duration::from_secs(60))
-        .with_health_check_timeout(Duration::from_secs(10));
+        .with_health_check_timeout(Duration::from_secs(10))
+        // Proxy -> AHR tool-event bridge (Agent-Test-Matrix-Completion M4):
+        // launch the proxy with a notification socket for every agent so the
+        // REST executor can mirror proxy-observed tool calls into the AHR for
+        // ScenarioExpectation-basis agents (gemini/qwen/copilot). The no-double-
+        // emit guard keeps ACP and native-file agents unaffected.
+        .with_notification_socket();
 
     let proxy = orchestrator
         .spawn_proxy_for_agent_with_options(
@@ -2301,13 +2317,29 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
     );
 
     let proxy_url = match config.software {
-        AgentSoftware::Grok => format!("http://127.0.0.1:{}/v1", proxy.port()),
+        // Grok and Qwen drive an OpenAI-compatible client that appends only
+        // `/chat/completions` to the configured base URL (Qwen Code sets it via
+        // `OPENAI_BASE_URL`). The mock proxy serves `/v1/chat/completions`, so the
+        // base URL handed to these agents MUST include the `/v1` version segment
+        // or every request 404s and the agent never reaches the proxy (no tool
+        // calls broadcast, empty AHR). Opencode/Goose configure their own provider
+        // path and take the bare host.
+        AgentSoftware::Grok | AgentSoftware::Qwen => {
+            format!("http://127.0.0.1:{}/v1", proxy.port())
+        }
         _ => format!("http://127.0.0.1:{}", proxy.port()),
     };
 
     // --- Phase 2: Start REST server ---
 
-    let server = start_test_server(&db_path, &recordings_dir, agent_env_overrides).await?;
+    let expected_events_socket_path = proxy.notification_socket_path().map(Path::to_path_buf);
+    let server = start_test_server(
+        &db_path,
+        &recordings_dir,
+        agent_env_overrides,
+        expected_events_socket_path,
+    )
+    .await?;
     let api_url = server.url();
     tracing::info!("[{}] REST server started at {}", config.name, api_url);
 
@@ -4620,6 +4652,71 @@ async fn run_gemini_agreement_via_which(env_var: &str) -> Result<()> {
 
 mod session_file_agreement_gemini {
     include!(concat!(env!("OUT_DIR"), "/gemini_agreement_matrix.rs"));
+}
+
+/// Session file / AHR agreement for Qwen — one sub-test per installed version
+/// (`AH_INSTALLED_QWEN_VERSIONS`), pinning the build via `AH_QWEN_BINARY`, or a
+/// single `fallback` sub-test resolving `qwen` via PATH when the env var is
+/// unset. See `build.rs`.
+///
+/// Qwen Code is a Gemini CLI fork and, like Gemini, uses the `ScenarioExpectation`
+/// agreement basis (M5): it has no recoverable native session-event file (it only
+/// tars its whole `~/.qwen` state dir), so the comprehensive scenario's declared
+/// tool calls + user messages are the contract the real agent's AHR stream must
+/// reproduce. Unlike Gemini (native `generateContent`), qwen-code speaks the
+/// OpenAI chat-completions wire (Alibaba DashScope), so the proxy broadcasts its
+/// tool calls through the generic OpenAI-chat expected-event path that feeds the
+/// proxy -> AHR tool-event bridge.
+#[allow(dead_code)]
+async fn run_qwen_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
+    let install_path = PathBuf::from(install_dir);
+    let binary = resolve_agent_binary_in_install(&install_path, "qwen")?;
+    let archive_dir = agent_archive_dir_for("qwen", version);
+    run_session_file_ahr_agreement(AgreementTestConfig {
+        name: "qwen",
+        scenario: "qwen_all_events.yaml",
+        software: AgentSoftware::Qwen,
+        agreement_basis: AgreementBasis::ScenarioExpectation,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Qwen,
+        agent_binary_path: Some(binary),
+        agent_archive_dir: Some(archive_dir),
+        agent_version: Some(version.to_string()),
+    })
+    .await
+}
+
+#[allow(dead_code)]
+async fn run_qwen_agreement_via_which(env_var: &str) -> Result<()> {
+    let test_name = ci_skip_tracker::current_test_name();
+    let reason = format!(
+        "[skip] {env_var} not set — session_file_agreement_qwen matrix \
+         degraded to a single `which::which(\"qwen\")` fallback. Populate \
+         AH_INSTALLED_QWEN_VERSIONS (build .#agentVersionMatrix and export \
+         it) to run the full per-version matrix."
+    );
+    tracing::warn!(test = %test_name, reason = %reason, "M5 fallback");
+    ci_skip_tracker::record_skipped_test(&test_name, &reason);
+    assert!(
+        which::which("qwen").is_ok(),
+        "qwen required; install via nix develop or comparable"
+    );
+    run_session_file_ahr_agreement(AgreementTestConfig {
+        name: "qwen",
+        scenario: "qwen_all_events.yaml",
+        software: AgentSoftware::Qwen,
+        agreement_basis: AgreementBasis::ScenarioExpectation,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Qwen,
+        agent_binary_path: None,
+        agent_archive_dir: None,
+        agent_version: None,
+    })
+    .await
+}
+
+mod session_file_agreement_qwen {
+    include!(concat!(env!("OUT_DIR"), "/qwen_agreement_matrix.rs"));
 }
 
 /// Session file / AHR agreement test for Grok Build.

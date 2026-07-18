@@ -14,6 +14,7 @@ use crate::theme::Theme;
 use crate::view_model::autocomplete::{AutocompleteDependencies, InlineAutocomplete};
 use crate::view_model::changes_modal::{ChangesModalRow, ChangesModalViewModel};
 use crate::view_model::input::minor_modes;
+use crate::view_model::moment_source::{LocalMomentSource, MomentSource};
 use crate::view_model::session_indicators::SessionIndicatorsViewModel;
 use crate::view_model::task_entry::DRAFT_TEXT_EDITING_MODE;
 use crate::view_model::task_entry::{
@@ -486,6 +487,35 @@ pub struct SessionViewerViewModel {
     /// The cell the mouse currently hovers (for hover-underline), if any.
     pub hover_cell: Option<(u16, u16)>,
 
+    /// Source of the snapshot-moment index the scrubbing navigation moves
+    /// through (Session-Sharing M14). Defaults to [`LocalMomentSource`] over
+    /// this viewer's recording — the leader fast path, which issues no RPCs. The
+    /// `ah session view` follower launch path replaces it with an
+    /// [`crate::view_model::moment_source::RpcMomentSource`] sourced from the M13
+    /// moment-index RPC.
+    moment_source: Box<dyn MomentSource>,
+
+    /// The PTY byte offset of the oldest byte the local passthrough scrollback
+    /// still holds (Session-Sharing M14). A moment whose `anchor_byte` is below
+    /// this predates the buffered window; over a follower ([`MomentSource::is_rpc`])
+    /// scrubbing to it must fetch the state via the M13 seek RPC rather than
+    /// clamping to the buffer. `0` (the default) means "everything is buffered",
+    /// which is always true for the leader.
+    pub earliest_buffered_byte: u64,
+
+    /// A pending pre-backlog seek produced by scrubbing to a moment older than
+    /// [`Self::earliest_buffered_byte`] over a follower (Session-Sharing M14).
+    /// Drained by the event loop, which performs the M13 seek RPC and feeds the
+    /// result back via [`Self::apply_seeked_state`]. Mirrors the Share popup's
+    /// intent/dispatch split so the view model stays sync and RPC-free.
+    pending_seek: Option<Snapshot>,
+
+    /// The rendered terminal grid returned by the last pre-backlog seek RPC
+    /// (Session-Sharing M14). When `Some`, the viewer is showing recorded
+    /// history fetched from the server rather than the live passthrough buffer;
+    /// cleared when scrubbing returns to an in-buffer moment or the live tail.
+    scrub_grid: Option<Vec<String>>,
+
     /// Context-window usage percentage for the unified footer, propagated from
     /// the co-owned Agent Activity model by the switchable session loop (which is
     /// the only component with a live token source). `None` when no token source
@@ -522,6 +552,12 @@ impl SessionViewerViewModel {
         } else {
             SessionViewerFocusState::Terminal
         };
+
+        // Leader fast path by default: the moments are the local recording's
+        // snapshots and no RPCs are issued. The follower launch path swaps in an
+        // `RpcMomentSource` via `set_moment_source`.
+        let moment_source: Box<dyn MomentSource> =
+            Box::new(LocalMomentSource::new(recording_terminal_state.clone()));
 
         Self {
             focus_element: initial_focus,
@@ -564,9 +600,64 @@ impl SessionViewerViewModel {
             last_terminal_area: ratatui::layout::Rect::default(),
             last_scroll_top: 0,
             hover_cell: None,
+            moment_source,
+            earliest_buffered_byte: 0,
+            pending_seek: None,
+            scrub_grid: None,
             footer_context_percent: None,
             show_shortcut_help: false,
         }
+    }
+
+    /// Install the snapshot-moment source used by scrubbing navigation
+    /// (Session-Sharing M14). The `ah session view` follower launch path calls
+    /// this with an [`crate::view_model::moment_source::RpcMomentSource`] built
+    /// from the M13 moment-index RPC; the leader keeps the default
+    /// [`LocalMomentSource`].
+    pub fn set_moment_source(&mut self, source: Box<dyn MomentSource>) {
+        self.moment_source = source;
+    }
+
+    /// Set the oldest PTY byte offset still held in the local passthrough
+    /// scrollback (Session-Sharing M14). Scrubbing to a moment below this over a
+    /// follower issues a pre-backlog seek RPC instead of clamping.
+    pub fn set_earliest_buffered_byte(&mut self, byte: u64) {
+        self.earliest_buffered_byte = byte;
+    }
+
+    /// Whether the viewer sources its moments from the follower RPC path
+    /// (`true`) or the local leader recording (`false`). Explicit
+    /// leader-vs-follower detection (Session-Sharing M14 deliverable 3).
+    pub fn is_rpc_moment_source(&self) -> bool {
+        self.moment_source.is_rpc()
+    }
+
+    /// The ordered scrubbing moments the navigation moves through. Leader: the
+    /// local recording's `all_snapshots()`; follower: the M13 RPC index
+    /// reconciled with any live markers (Session-Sharing M14).
+    pub fn scrub_moments(&self) -> Vec<Snapshot> {
+        self.moment_source.moments()
+    }
+
+    /// Drain a pending pre-backlog seek produced by scrubbing to a moment older
+    /// than the buffered window (Session-Sharing M14). The event loop performs
+    /// the M13 seek RPC for the returned moment and calls
+    /// [`Self::apply_seeked_state`] with the result.
+    pub fn take_pending_seek(&mut self) -> Option<Snapshot> {
+        self.pending_seek.take()
+    }
+
+    /// Apply the terminal grid returned by a pre-backlog seek RPC
+    /// (Session-Sharing M14): the viewer now shows recorded history fetched from
+    /// the server. `None`/empty grids clear any prior scrub state.
+    pub fn apply_seeked_state(&mut self, response: &ah_rest_api_contract::RecordingSeekResponse) {
+        self.scrub_grid = response.grid.clone().filter(|g| !g.is_empty());
+    }
+
+    /// The rendered grid from the last pre-backlog seek, when the viewer is
+    /// showing server-fetched history rather than the live buffer.
+    pub fn scrub_grid(&self) -> Option<&[String]> {
+        self.scrub_grid.as_deref()
     }
 
     /// Replace the terminal file-link source map (M5). Only `SPAN_TERMINAL`
@@ -1183,14 +1274,13 @@ impl SessionViewerViewModel {
 
     /// Show task entry UI at the latest snapshot position (live mode)
     fn show_task_entry_at_latest_snapshot(&mut self) {
-        let snapshot_info = {
-            let recording_state = self.recording_terminal_state.borrow();
-            let snapshots = recording_state.all_snapshots();
-            snapshots.last().cloned().map(|snapshot| {
-                let index = snapshots.len().saturating_sub(1);
-                (snapshot, index)
-            })
-        };
+        // Session-Sharing M14: source the moments via the moment-source seam so
+        // a follower shows the RPC index rather than the empty passthrough list.
+        let snapshots = self.scrub_moments();
+        let snapshot_info = snapshots.last().cloned().map(|snapshot| {
+            let index = snapshots.len().saturating_sub(1);
+            (snapshot, index)
+        });
 
         if let Some((latest_snapshot, latest_index)) = snapshot_info {
             // Set the current snapshot index to the latest
@@ -1203,21 +1293,19 @@ impl SessionViewerViewModel {
             ));
             self.start_instruction_overlay("latest", instruction_text);
 
-            // Scroll to make the snapshot visible
-            self.scroll_to_snapshot(&latest_snapshot);
+            // Scroll to make the snapshot visible (or seek if pre-backlog).
+            self.land_on_moment(&latest_snapshot);
         }
     }
 
     /// Show task entry at a specific snapshot index (for testing)
     pub fn show_task_entry_at_snapshot_index(&mut self, snapshot_index: usize) {
-        let snapshot_info = {
-            let recording_state = self.recording_terminal_state.borrow();
-            let snapshots = recording_state.all_snapshots();
-            snapshots
-                .get(snapshot_index)
-                .cloned()
-                .map(|snapshot| (snapshot, snapshot_index))
-        };
+        // Session-Sharing M14: source via the moment-source seam.
+        let snapshots = self.scrub_moments();
+        let snapshot_info = snapshots
+            .get(snapshot_index)
+            .cloned()
+            .map(|snapshot| (snapshot, snapshot_index));
 
         if let Some((snapshot, index)) = snapshot_info {
             // Set the current snapshot index
@@ -1230,8 +1318,8 @@ impl SessionViewerViewModel {
             ));
             self.start_instruction_overlay("test", instruction_text);
 
-            // Scroll to make the snapshot visible
-            self.scroll_to_snapshot(&snapshot);
+            // Scroll to make the snapshot visible (or seek if pre-backlog).
+            self.land_on_moment(&snapshot);
         }
     }
 
@@ -1241,10 +1329,9 @@ impl SessionViewerViewModel {
             return; // Only navigate if task entry is already shown
         }
 
-        let all_snapshots = {
-            let recording_state = self.recording_terminal_state.borrow();
-            recording_state.all_snapshots().to_vec()
-        };
+        // Session-Sharing M14: the moments come from the moment source — the
+        // local recording for the leader, the M13 RPC index for a follower.
+        let all_snapshots = self.scrub_moments();
 
         if all_snapshots.is_empty() {
             return;
@@ -1262,9 +1349,9 @@ impl SessionViewerViewModel {
         if next_index != current_index {
             self.current_snapshot_index = Some(next_index);
             debug!(next_index = next_index, "Navigating to next snapshot");
-            let snapshot = &all_snapshots[next_index];
-            self.update_task_entry_for_snapshot(snapshot);
-            self.scroll_to_snapshot(snapshot);
+            let snapshot = all_snapshots[next_index].clone();
+            self.update_task_entry_for_snapshot(&snapshot);
+            self.land_on_moment(&snapshot);
         }
     }
 
@@ -1274,10 +1361,8 @@ impl SessionViewerViewModel {
             return; // Only navigate if task entry is already shown
         }
 
-        let all_snapshots = {
-            let recording_state = self.recording_terminal_state.borrow();
-            recording_state.all_snapshots().to_vec()
-        };
+        // Session-Sharing M14: moments sourced via the moment-source seam.
+        let all_snapshots = self.scrub_moments();
 
         if all_snapshots.is_empty() {
             return;
@@ -1294,9 +1379,28 @@ impl SessionViewerViewModel {
 
         if prev_index != current_index {
             self.current_snapshot_index = Some(prev_index);
-            let snapshot = &all_snapshots[prev_index];
-            self.update_task_entry_for_snapshot(snapshot);
-            self.scroll_to_snapshot(snapshot);
+            let snapshot = all_snapshots[prev_index].clone();
+            self.update_task_entry_for_snapshot(&snapshot);
+            self.land_on_moment(&snapshot);
+        }
+    }
+
+    /// Land on `moment` after scrubbing (Session-Sharing M14).
+    ///
+    /// Over a **follower** ([`MomentSource::is_rpc`]) a moment whose
+    /// `anchor_byte` predates [`Self::earliest_buffered_byte`] is *not* in the
+    /// local passthrough scrollback, so instead of clamping to the buffered
+    /// window we schedule a pre-backlog seek: the event loop performs the M13
+    /// seek RPC for [`Self::take_pending_seek`] and renders the returned state
+    /// via [`Self::apply_seeked_state`]. Every other case (leader, or an
+    /// in-buffer follower moment) is a local scroll with no round-trip.
+    fn land_on_moment(&mut self, moment: &Snapshot) {
+        if self.moment_source.is_rpc() && moment.anchor_byte < self.earliest_buffered_byte {
+            self.pending_seek = Some(moment.clone());
+        } else {
+            self.scrub_grid = None;
+            self.pending_seek = None;
+            self.scroll_to_snapshot(moment);
         }
     }
 

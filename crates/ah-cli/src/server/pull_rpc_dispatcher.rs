@@ -319,6 +319,47 @@ pub trait LocalServices: Send + Sync {
         ))
     }
 
+    /// Session-Sharing M15: render the terminal snapshot-moment index for a
+    /// session whose `recording.ahr` is held on this executor. Production
+    /// wiring runs the SAME M13 render path the front-door REST handler uses
+    /// (`ah_rest_server::handlers::recording_rpc`), so the delegated call
+    /// reuses one implementation. Default = `not_implemented`.
+    async fn get_recording_moments(
+        &self,
+        session_id: &str,
+    ) -> Result<ah_executor_control_proto::RecordingRpcPayload, PullRpcError> {
+        let _ = session_id;
+        Err(PullRpcError::not_implemented(
+            "get_recording_moments not implemented in this LocalServices",
+        ))
+    }
+
+    /// Session-Sharing M15: seek-at-moment against the executor-held recording.
+    /// `request_json` is a serialized `RecordingSeekRequest`.
+    async fn recording_seek(
+        &self,
+        session_id: &str,
+        request_json: &str,
+    ) -> Result<ah_executor_control_proto::RecordingRpcPayload, PullRpcError> {
+        let _ = (session_id, request_json);
+        Err(PullRpcError::not_implemented(
+            "recording_seek not implemented in this LocalServices",
+        ))
+    }
+
+    /// Session-Sharing M15: bounded history range from the executor-held
+    /// recording. `query_json` is a serialized `RecordingHistoryQuery`.
+    async fn get_recording_history(
+        &self,
+        session_id: &str,
+        query_json: &str,
+    ) -> Result<ah_executor_control_proto::RecordingRpcPayload, PullRpcError> {
+        let _ = (session_id, query_json);
+        Err(PullRpcError::not_implemented(
+            "get_recording_history not implemented in this LocalServices",
+        ))
+    }
+
     /// Hook the executor side wants to run when it sees its own
     /// Heartbeat reflected back from the server (e.g. update telemetry).
     /// Default = no-op.
@@ -545,6 +586,26 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
             limit,
         } => match services.get_session_logs(&session_id, since, until, limit).await {
             Ok(p) => PullRpcResponse::SessionLogs(p),
+            Err(e) => PullRpcResponse::Error(e),
+        },
+        PullRpcRequest::GetRecordingMoments { session_id } => {
+            match services.get_recording_moments(&session_id).await {
+                Ok(p) => PullRpcResponse::RecordingMoments(p),
+                Err(e) => PullRpcResponse::Error(e),
+            }
+        }
+        PullRpcRequest::RecordingSeek {
+            session_id,
+            request_json,
+        } => match services.recording_seek(&session_id, &request_json).await {
+            Ok(p) => PullRpcResponse::RecordingSeek(p),
+            Err(e) => PullRpcResponse::Error(e),
+        },
+        PullRpcRequest::GetRecordingHistory {
+            session_id,
+            query_json,
+        } => match services.get_recording_history(&session_id, &query_json).await {
+            Ok(p) => PullRpcResponse::RecordingHistory(p),
             Err(e) => PullRpcResponse::Error(e),
         },
         PullRpcRequest::StreamSessionEvents { session_id } => {

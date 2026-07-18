@@ -5,9 +5,9 @@
 * Document
   :PROPERTIES:
   :status: in_progress
-  :next_steps: Execute M1..M8 in order via the orchestrated sub-agent process (impl -> verify+commit -> self-review). M4 is BLOCKED pending a milestone-level decision (see M4 Status log): the ScenarioExpectation agreement basis needs an AHR tool-event source for non-ACP / no-native-file agents.
-  :current_milestone: M4 Gemini — BLOCKED (impl): plumbing + exhaustive scenario + archives landed, but the AHR-vs-scenario agreement cannot be asserted until gemini's tool activity reaches the AHR (gemini is non-ACP and emits no recoverable native session file). See M4 Status log.
-  :last_updated: 2026-07-17
+  :next_steps: Execute M6..M8 in order via the orchestrated sub-agent process (impl -> verify+commit -> self-review). M4 + M5 are COMPLETE: the proxy -> AHR tool-event bridge routes non-ACP / no-native-file agents' tool activity into the REST server's events.ahr, so the gemini AND qwen ScenarioExpectation assertions fire for real. M6 (copilot) reuses the same basis-B mode and the same bridge.
+  :current_milestone: M6 Copilot — agreement mode + wiring + exhaustive scenario + archives (reuses the M4 ScenarioExpectation basis and the proxy -> AHR tool-event bridge; M5 Qwen is COMPLETE).
+  :last_updated: 2026-07-18
   :owner_process: orchestrated sub-agents (impl -> verify -> self-review), one milestone at a time
   :executive_summary: Close every remaining gap so the AHR session-file agreement test is the single multi-version vehicle that exercises EVERY session event type and interaction for EVERY auto-tracked agent (claude-code, codex, opencode, goose, gemini, qwen, copilot), across all in-window versions, on all platforms; and so the latest version of each agent is exercised by all the OTHER matrices too. Builds on Multi-Version-Agent-Compatibility (packaging + discovery already landed) and the opencode record-arm wiring already landed there.
   :END:
@@ -149,7 +149,7 @@
 
 ** M4: Gemini — AHR-vs-scenario agreement mode + wiring + exhaustive scenario
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M1
    :END:
 
@@ -177,7 +177,7 @@
 
 ** M5: Qwen — agreement mode + wiring + exhaustive scenario + archives
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M4
    :END:
 
@@ -371,3 +371,186 @@
     EVENT-COVERAGE.md's gemini column + blocker note. gemini/opencode/goose
     agreement fallbacks pass; coverage gate exits 0. No git commits by impl;
     platform submodule untouched.
+  - 2026-07-17 M4 (impl, mechanism landed; end-to-end still blocked): implemented
+    the proxy -> AHR tool-event emission mechanism the prior entry named as the
+    RESOLUTION REQUIRED. In ~crates/ah-recorder/src/event_fusion.rs~ the
+    ~EventFusionBuffer~ now turns an *unconsumed* proxy expected event into a
+    tool-use ~RecAgentEvent~ at flush time, so a non-ACP agent with no native
+    session watcher (gemini/qwen/copilot) gets its proxy-observed tool calls into
+    the AHR per AHR-Event-Fusion.md (proxy is a listed ~tool_boundary_source~).
+    Details: ~ExpectedEventInfo~ gained ~received_at~ + ~consumed~;
+    ~register_session_event~ marks the matching expected event ~consumed~ (the
+    NO-DOUBLE-EMIT guard — claude/codex/opencode/goose already carry the tool via
+    their session watcher, so their expected events are consumed and never
+    re-emitted); ~flush_timed_out~ (timeout-gated) and ~flush_all~ (session end)
+    emit a ~SessionEvent::ToolUse~-shaped payload (byte-identical to the
+    session-watcher tool payload, so ~reconstruct_session_events~ +
+    ~extract_ahr_tool_use_names~ read it identically) for every unconsumed
+    expected event, drained in ~event_index~ order. Three new unit tests cover:
+    (a) unmatched expected event alone -> one tool-use event; (b) expected +
+    matching session event -> exactly ONE tool-use event (guard proven, no double
+    emit); (c) event_index ordering preserved. Two existing flush tests were
+    STRENGTHENED (not weakened) to assert the additional correct records. All 16
+    ~event_fusion~ tests pass (22 incl. ~session_moments~); no ah-recorder
+    regressions.
+    REMAINING BLOCKER (still milestone-level, gemini assertion NOT yet asserting):
+    the mechanism is correct but currently UNREACHABLE in the agreement-test data
+    path, so gemini still records the ci_skip gap. Root facts established this
+    session: (1) ~register_expected_event~ has ZERO production callers anywhere —
+    the recorder's fusion buffer never receives proxy expected events; (2) the
+    ~session_file_ahr_agreement~ tests read the *REST server's* ~events.ahr~
+    (~ahr_events::AhrEventWriter~, fed by ~session_store.add_session_event~ from
+    the ACP bridge / native session-file watcher), NOT the ah-recorder passthrough
+    recorder's events.ahr (which the REST path deliberately bypasses via
+    ~AH_TASK_MANAGER_DIRECT_SOCKET~); (3) the REST executor's
+    ~start_expected_events_client~ (the only production consumer of proxy expected
+    events) runs ONLY when ~enable_filtered_snapshot_policy~ AND
+    ~expected_events_socket_path~ are set — the agreement test's
+    ~with_agent_env_overrides~ path leaves both at ~false~/~None~; (4) the mock
+    proxy is launched as ~llm-api-proxy test-server~ with no notification socket,
+    so it exposes no expected-event stream for the REST server to consume.
+    COMPLETING M4 therefore requires wiring the proxy -> recording-path expected-
+    event delivery for the ScenarioExpectation basis: (i) ~test-server~ mode binds
+    a ~NotificationSocketServer~ and emits ~ExpectedEventData~ for each served
+    tool call; (ii) the agreement harness (~start_test_server~ + orchestrator)
+    passes that socket path to the REST server and enables the expected-events
+    client for the session; (iii) the REST executor turns unconsumed expected
+    events into AHR tool ~SessionEvent~s at session end (reusing the
+    ~EventFusionBuffer~ guard landed here). That cross-crate wiring + a real
+    gemini/opencode/goose e2e verification pass is the remaining work; status kept
+    ~partially_completed~ (NOT ~completed~) rather than fake a pass. No git commits
+    by impl; no tests weakened; platform submodule untouched.
+  - 2026-07-17 M4 COMPLETED (impl): landed the cross-crate proxy -> AHR
+    tool-event bridge the prior entry named as the remaining work, so the gemini
+    ScenarioExpectation assertion now FIRES FOR REAL and passes end-to-end.
+    WIRING (all three legs): (i) PROXY EMIT — the ~llm-api-proxy test-server~
+    already binds a ~NotificationSocketServer~ and broadcasts ~ExpectedEventData~
+    per served tool call (incl. gemini via ~extract_and_broadcast_gemini_events~,
+    main.rs); the missing piece was the harness never passing
+    ~--notification-socket~. Added ~TestOrchestrator::with_notification_socket~ +
+    ~ProxyHandle::{set_,}notification_socket_path~ (orchestrator.rs, proxy_handle.rs)
+    so the proxy is launched with a short ~$TMPDIR/ah-llm-events-<uuid>.sock~ and
+    the caller can read the path back. (ii) REST CONSUME — new
+    ~ExecutionConfig::expected_events_socket_path~ (config.rs) threaded through
+    ~build_default_task_executor~ (dependencies.rs) into a new
+    ~TaskExecutor::with_expected_events_bridge~ builder; ~start_task_inner~ now
+    starts a per-session ~start_proxy_tool_event_client~ (independent of the
+    filtered-snapshot-policy path) that subscribes BEFORE the agent boots and
+    buffers proxy tool calls into ~proxy_tool_event_buffers~ (executor.rs).
+    (iii) EXECUTOR AHR EMIT + GUARD — ~cleanup_completed_tasks~ calls a new
+    ~flush_proxy_tool_events_to_ahr~ after ~await_session_file_watcher~: it writes
+    one ~SessionEvent::tool_use~ per proxy-observed tool (proxy ~event_index~
+    order, de-duped by tool_use_id) via ~session_store.add_session_event~ (the same
+    ~events.ahr~ path ~extract_ahr_tool_use_names~ reads), and ALSO mirrors the
+    task prompt as a ~UserInput~ event. NO-DOUBLE-EMIT GUARD: the flush reads the
+    session's AHR events first and stays silent for tools when any ~ToolUse~ is
+    already present, and for user input when any ~UserInput~ is already present —
+    so ACP agents (claude/codex/opencode) and native-file agents (goose/grok),
+    whose authoritative source already wrote those events, are untouched.
+    (Presence-of-any-authoritative-event is used rather than per-tool_use_id
+    matching because proxy and native session-file ids differ on the REST path.)
+    The whole bridge is OFF by default (~expected_events_socket_path: None~) — only
+    the agreement harness sets it, and only there for every agent so the guard is
+    exercised. The M4 ci_skip gap branch in ~session_file_ahr_agreement.rs~ is now
+    NOT taken; its REAL assertion fires unchanged. VERIFICATION (nix develop,
+    ~AH_TEST_RESOURCE_GUARD=1~): ~session_file_agreement_gemini::fallback~ PASSES —
+    log shows "Proxy -> AHR tool-event bridge wrote ... emitted=9", AHR tool-use
+    names ~[glob, read_file, grep_search, read_file, write_file, replace, replace,
+    run_shell_command, run_shell_command]~ == the scenario's 9 native tools, user
+    message matched, and "Verified ScenarioExpectation agreement" (no gap
+    recorded). NON-REGRESSION + NO-DOUBLE-EMIT: ~opencode~ + ~goose~ fallbacks PASS
+    with EXACTLY their 9 native-file tools (opencode uses the strict exact-match
+    assertion — would fail on any duplicate); the bridge client connected in both
+    but wrote 0 events (guard engaged). ~session_file_agreement_codex~ 14/14
+    versions PASS, bridge connected in all 14, wrote 0 (ACP path unaffected). All
+    16 ~event_fusion~ unit tests still pass; ~ah-rest-server~ executor unit tests
+    pass (the one ~complete_rest_m19_sdk~ failure is a pre-existing macOS
+    ~/tmp~ vs ~/private/tmp~ symlink-canonicalization mismatch in an unrelated
+    workspace-path assertion, not touched by this change). Coverage gate exits 0.
+    No git commits by impl; no tests weakened/ignored; platform submodule
+    untouched.
+  - 2026-07-18 M5 COMPLETED (impl): wired qwen-code (~@qwen-code/qwen-code~,
+    binary ~qwen~, ~AH_QWEN_BINARY~) fully into the AHR session-file agreement
+    matrix on the M4 ScenarioExpectation basis. This was a "mirror gemini" job —
+    NO new agreement infrastructure. KEY FINDING (the load-bearing piece): the
+    proxy already broadcasts qwen tool calls WITHOUT any qwen-specific code —
+    qwen-code speaks the OpenAI chat-completions wire (Alibaba DashScope), so the
+    proxy's generic OpenAI-chat handler (~extract_and_broadcast_openai_chat_sse_events~
+    / ~extract_and_broadcast_openai_events~ / ~extract_and_broadcast_openai_chat_tool_results~,
+    crates/llm-api-proxy/src/main.rs:4307/4324/4326) broadcasts every served tool
+    call over the notification socket unconditionally. NO ~extract_and_broadcast_qwen_events~
+    was needed. THE REAL BLOCKER turned out to be elsewhere: qwen initially failed
+    to reach the proxy at all (terminal status Failed, exit 1, ZERO proxy requests,
+    bridge emitted=0, ci_skip gap taken). Root cause: qwen's OpenAI SDK appends only
+    ~/chat/completions~ to its ~OPENAI_BASE_URL~ (set verbatim from ~--llm-api~ /
+    ~config.api_server~), but the mock proxy serves ~/v1/chat/completions~ — so the
+    agreement harness's proxy_url for qwen was missing the ~/v1~ version segment and
+    every request 404'd. FIX (session_file_ahr_agreement.rs): qwen now shares Grok's
+    ~/v1~ proxy_url arm (Opencode/Goose configure their own provider path and take
+    the bare host). LANDED (mirror-gemini wiring, all compiles, no tests weakened):
+    (1) ~QwenAgent~ resolves its binary via ~resolve_preferred_binary("qwen","AH_QWEN_BINARY")~;
+    (2) ~agent_session_home~ / archive-precheck (~Qwen => "qwen"~) / binary-pin
+    (~Qwen => Some("AH_QWEN_BINARY")~) / ~run_qwen_agreement_for_install~ / ~_via_which~
+    (~AgreementBasis::ScenarioExpectation~) + ~mod session_file_agreement_qwen~; (3)
+    ~build.rs~ qwen matrix + ~rerun-if-env-changed=AH_INSTALLED_QWEN_VERSIONS~; (4)
+    recorder ~qwen~ slug (~SUPPORTED_TOOLS~ + env-key arms + CLI help); (5) coverage-gate
+    qwen row (~DIY_QWEN_VERSIONS~) + ~scripts/capture-agent-archives.sh~ qwen case; (6)
+    rewrote ~qwen_all_events.yaml~ EXHAUSTIVE per EVENT-COVERAGE (user turn, listDir
+    ->glob, readFile->read_file x2, grep->grep_search, writeFile->write_file, editFile
+    ->edit x2 (qwen's tool is ~edit~, NOT gemini's ~replace~), a genuine
+    ~run_shell_command~ tool ERROR (exit 1) + focused passing re-run, completion;
+    N/A: thinking, sub-agent dispatch, concurrent tool calls, cancel/interrupt,
+    multiple user turns, native session header) and added the qwen mapping section +
+    updated the (now-resolved) M4 blocker note in EVENT-COVERAGE.md. Tool names verified
+    from ~tool_profiles.rs~ qwen mappings (from captured qwen-code 0.14.5). VERIFICATION
+    (nix develop, ~AH_TEST_RESOURCE_GUARD=1~): ~session_file_agreement_qwen::fallback~
+    PASSES with the REAL assertion firing — "bridge wrote ... emitted=9", terminal
+    Completed, 16 SSE events incl. tool_use:9, AHR tool-use names ~[glob, read_file,
+    grep_search, read_file, write_file, edit, edit, run_shell_command, run_shell_command]~
+    == the scenario's 9 native tools, user message matched, "Verified ScenarioExpectation
+    agreement" (NO ci_skip gap). NON-REGRESSION: ~session_file_agreement_gemini::fallback~
+    (emitted=9, verified) and ~session_file_agreement_opencode::fallback~ (exact 9
+    native tools) both PASS. Captured per-version archives via
+    ~scripts/capture-agent-archives.sh qwen~ for ALL 21 in-window versions
+    (0.16.0..0.19.9), 14 tools each, request.json + canonical tools.json under
+    ~crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/qwen/<ver>/~ and
+    ~agent-requests/qwen/<ver>/~. Tally 21/21 clean, ZERO genuine failures. (NOTE:
+    the first batch was externally stopped at 18/21 mid-0.19.7 — an external task
+    interruption, NOT a capture failure; a resume run
+    ~capture-agent-archives.sh qwen 0.19.7 0.19.8 0.19.9~ finished the last three
+    cleanly with ~ALL DONE (fail=0)~.) Coverage gate exits 0 for qwen (and every
+    other agent). No git commits by impl; no tests weakened/ignored; platform
+    submodule untouched.
+  - 2026-07-18 M5 version-key parse FIX (impl): repaired the per-version subtest
+    matrix for npm agents whose Nix package stem differs from the agent slug.
+    BUG: ~install_version::version_from_install_dir~ derived the archive version
+    key by splitting the Nix store-path basename on ~-{tool_slug}-~. That works
+    when the package name equals the slug (claude-code/codex/opencode/goose/
+    copilot) but BREAKS for gemini (~<hash>-gemini-cli-<ver>~ split on ~-gemini-~
+    -> ~cli-<ver>~) and qwen (~<hash>-qwen-code-<ver>~ split on ~-qwen-~ ->
+    ~code-<ver>~). Consequence: subtests were misnamed ~vcli_0_50_0~ /
+    ~vcode_0_19_9~ and the archive precheck looked up nonexistent
+    ~agent-requests/gemini/cli-0.50.0~ / ~agent-requests/qwen/code-0.19.9~, so the
+    QWEN per-version matrix (the M5 deliverable) FAILED — and the SAME latent bug
+    was shipped in M4 (gemini's per-version arm was never run; only the ~fallback~
+    subtest verified M4). FIX
+    (~tests/e2e-tests/acp-client-runs-scenario/src/install_version.rs:26~): added
+    a private ~nix_stem_for_slug~ map (~gemini~ -> ~gemini-cli~, ~qwen~ ->
+    ~qwen-code~, everything else -> itself) used ONLY to build the store-path
+    marker; ~version_from_install_dir~ keeps its ~(install_dir, tool_slug)~
+    signature so callers still pass the ARCHIVE slug (decoupling the Nix stem from
+    the archive/test slug). The single call site (~build.rs:206~
+    ~parse_installs~) computes the version ONCE; that value flows to BOTH the
+    generated subtest name and the ~agent_archive_dir_for(slug, version)~ lookup in
+    the test body, so both are now consistent. Extended the unit test
+    (~install_version.rs~): new ~extracts_versions_for_npm_agents_with_divergent_nix_stems~
+    asserts gemini-cli->0.50.0/0.43.0 and qwen-code->0.19.9/0.16.0, plus opencode/
+    goose regression asserts added to ~extracts_versions_from_nix_store_agent_paths~;
+    the plain-dir fallback tests are preserved. VERIFICATION (nix develop,
+    ~AH_TEST_RESOURCE_GUARD=1~, sequential): unit tests 3/3 pass; QWEN per-version
+    ~session_file_agreement_qwen::v0_16_0~ + ~::v0_19_9~ PASS (correct names,
+    resolve ~agent-requests/qwen/{0.16.0,0.19.9}~); GEMINI per-version
+    ~session_file_agreement_gemini::v0_43_0~ + ~::v0_50_0~ PASS (repairs the latent
+    M4 bug); NON-REGRESSION ~session_file_agreement_opencode::v1_17_18~ PASS
+    (package-name==slug case unaffected). Coverage gate exits 0. No git commits by
+    impl; no tests weakened/ignored; platform submodule untouched.

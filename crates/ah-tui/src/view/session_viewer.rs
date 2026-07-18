@@ -484,6 +484,20 @@ fn render_terminal_content(
     hit_registry: &mut HitTestRegistry<SessionViewerMouseAction>,
     theme: &Theme,
 ) {
+    // Session-Sharing M14: when scrubbing landed on a moment older than the
+    // follower's buffered passthrough window, the viewer is showing recorded
+    // history fetched via the M13 seek RPC rather than the live grid. Render the
+    // server-provided plain-text grid directly.
+    if let Some(grid) = view_model.scrub_grid() {
+        let lines: Vec<Line<'static>> =
+            grid.iter().map(|row| Line::from(Span::raw(row.clone()))).collect();
+        let paragraph = Paragraph::new(lines)
+            .style(Style::default().bg(theme.bg))
+            .wrap(Wrap { trim: false });
+        frame.render_widget(paragraph, area);
+        return;
+    }
+
     let recorded_cols = view_model.display_cols();
     let recorded_rows = view_model.display_rows();
     let gutter_width = view_model.gutter_config.width();

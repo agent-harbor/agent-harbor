@@ -127,6 +127,13 @@ pub struct FollowerOptions {
     pub prediction_threshold: Duration,
     /// Maximum time spent waiting for the initial ping/pong RTT probe.
     pub prediction_rtt_timeout: Duration,
+    /// Session-Sharing M14: sink for the recorder's advertised backlog floor
+    /// (the recording-byte offset of the earliest byte in the replayed backlog).
+    /// When set, the reader forwards the value of the first
+    /// [`ServerToFollower::BacklogFloor`] frame here so the viewer can set its
+    /// pre-backlog seek floor (`earliest_buffered_byte`). `None` for consumers
+    /// that don't scrub (e.g. `ah show-sandbox-execution`).
+    pub backlog_floor_tx: Option<crossbeam_channel::Sender<u64>>,
 }
 
 impl Default for FollowerOptions {
@@ -136,6 +143,7 @@ impl Default for FollowerOptions {
             prediction_transport: PredictionTransport::Local,
             prediction_threshold: Duration::from_millis(15),
             prediction_rtt_timeout: Duration::from_millis(500),
+            backlog_floor_tx: None,
         }
     }
 }
@@ -298,15 +306,32 @@ where
     // the local stdout.
     let reader_stdout = local_stdout.clone();
     let reader_echo = predictive_echo.clone();
+    let reader_floor_tx = options.backlog_floor_tx.clone();
     let mut reader_task = tokio::spawn(async move {
         for frame in buffered_frames {
-            if handle_server_frame(frame, &reader_echo, &reader_stdout, clock_origin).await {
+            if handle_server_frame(
+                frame,
+                &reader_echo,
+                &reader_stdout,
+                clock_origin,
+                &reader_floor_tx,
+            )
+            .await
+            {
                 return;
             }
         }
 
         while let Ok(frame) = ServerToFollower::read_from(&mut reader).await {
-            if handle_server_frame(frame, &reader_echo, &reader_stdout, clock_origin).await {
+            if handle_server_frame(
+                frame,
+                &reader_echo,
+                &reader_stdout,
+                clock_origin,
+                &reader_floor_tx,
+            )
+            .await
+            {
                 break;
             }
         }
@@ -385,11 +410,22 @@ async fn handle_server_frame<O>(
     predictive_echo: &Arc<Mutex<PredictiveEcho>>,
     stdout: &Arc<Mutex<O>>,
     clock_origin: StdInstant,
+    backlog_floor_tx: &Option<crossbeam_channel::Sender<u64>>,
 ) -> bool
 where
     O: AsyncWrite + Unpin + Send + 'static,
 {
     match frame {
+        ServerToFollower::BacklogFloor {
+            recording_byte_offset,
+        } => {
+            // Session-Sharing M14: forward the recorder-advertised backlog floor
+            // to the viewer (if it scrubs). Not terminal, produces no PTY output.
+            if let Some(tx) = backlog_floor_tx {
+                let _ = tx.send(recording_byte_offset);
+            }
+            false
+        }
         ServerToFollower::PtyData(data) => {
             let output = {
                 let mut echo = predictive_echo.lock().await;
