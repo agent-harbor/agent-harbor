@@ -17,10 +17,32 @@ import { useParams, useSearchParams } from '@solidjs/router';
 import { Meta, Title } from '@solidjs/meta';
 
 import { SharedSessionView } from '~/components/task-details/SharedSessionView';
+import type { SharedSessionRecordingBoundary } from '~/components/task-details/SharedSessionTimeline';
+import { apiClient } from '~/lib/api';
+import { createRecordingClient } from '@agent-harbor/webui-shared/lib/recording-api';
+
+/**
+ * Session-Sharing M16: bind the M13 follower recording RPCs (deliberately kept
+ * out of the published OpenAPI schema) to the read-only viewer, reusing the live
+ * client's base URL, plus the existing `/snapshots/{id}/diff` consumption for
+ * the moment↔AgentFS-snapshot browse/diff affordance.
+ */
+function createRecordingBoundary(): SharedSessionRecordingBoundary {
+  const recordingClient = createRecordingClient(apiClient.getBaseUrl());
+  return {
+    fetchMoments: id => recordingClient.fetchMoments(id),
+    seek: (id, request) => recordingClient.seek(id, request),
+    fetchSnapshotDiff: async (snapshotId, against) => {
+      const response = await apiClient.diffSnapshots(snapshotId, against ?? snapshotId);
+      return response.diff;
+    },
+  };
+}
 
 export default function SharedSession() {
   const params = useParams();
   const [search] = useSearchParams();
+  const recording = createRecordingBoundary();
 
   const sessionId = () => params['id'] ?? '';
   const ownerName = () => {
@@ -54,6 +76,7 @@ export default function SharedSession() {
             return (
               <SharedSessionView
                 sessionId={id()}
+                recording={recording}
                 {...(owner !== undefined ? { ownerName: owner } : {})}
                 {...(scope !== undefined ? { shareScope: scope } : {})}
               />
