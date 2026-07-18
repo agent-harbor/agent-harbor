@@ -120,18 +120,27 @@ fn load_recording_from_dir(
     session_id: &str,
 ) -> ServerResult<LocalRecording> {
     let path = recording_ahr_path_in(recordings_dir, session_id)?;
+    load_recording_from_path(&path)
+}
+
+/// Read+replay a recording from an explicit on-disk file path.
+///
+/// This is the path-agnostic core of the M13 read+replay: the front door
+/// passes `<dir>/<session_id>/recording.ahr` (via [`load_recording_from_dir`]),
+/// while the executor's in-VM daemon passes its own on-disk recording (which is
+/// named `events.ahr` — see
+/// `crates/ah-cli/src/server/in_vm_local_services.rs`). The renderer does not
+/// care about the filename; it only needs a readable AHR containing the PTY
+/// `Data`/`Resize` (and, where present, terminal `Snapshot`) records.
+fn load_recording_from_path(path: &Path) -> ServerResult<LocalRecording> {
     if !path.exists() {
         return Ok(LocalRecording::NotHeld);
     }
-    let mut reader = AhrReader::new(&path).map_err(|e| {
-        ServerError::Internal(format!(
-            "failed to open recording.ahr for {session_id}: {e}"
-        ))
+    let mut reader = AhrReader::new(path).map_err(|e| {
+        ServerError::Internal(format!("failed to open recording {}: {e}", path.display()))
     })?;
     let events = reader.read_all_events().map_err(|e| {
-        ServerError::Internal(format!(
-            "failed to read recording.ahr for {session_id}: {e}"
-        ))
+        ServerError::Internal(format!("failed to read recording {}: {e}", path.display()))
     })?;
     Ok(LocalRecording::Held(replay_recording(events)))
 }
@@ -515,6 +524,61 @@ pub fn render_history_from_dir(
     query: &RecordingHistoryQuery,
 ) -> ServerResult<Option<RecordingHistoryResponse>> {
     match load_recording_from_dir(recordings_dir, session_id)? {
+        LocalRecording::Held(rec) => Ok(Some(build_history_response(
+            session_id.to_string(),
+            &rec,
+            query,
+        ))),
+        LocalRecording::NotHeld => Ok(None),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Path-based render entry points (Session-Sharing M15 executor-side render).
+//
+// The executor's in-VM daemon holds its recording under a DIFFERENT filename
+// than the front door (`events.ahr`, not `recording.ahr`), so it cannot use the
+// `*_from_dir` wrappers (which hardcode `recording.ahr`). These variants take
+// the recording file path directly and re-enter the SAME read+replay+render
+// code, so a delegated executor-side call renders identically to the front
+// door's local fast path. `Ok(None)` means the file does not exist.
+// -----------------------------------------------------------------------------
+
+/// See [`render_moment_index_from_dir`]. Renders the moment index from an
+/// explicit recording file path (the executor's on-disk `events.ahr`).
+pub fn render_moment_index_from_file(
+    recording_path: &Path,
+    session_id: &str,
+) -> ServerResult<Option<RecordingMomentIndexResponse>> {
+    match load_recording_from_path(recording_path)? {
+        LocalRecording::Held(rec) => Ok(Some(build_moment_index(session_id.to_string(), rec))),
+        LocalRecording::NotHeld => Ok(None),
+    }
+}
+
+/// See [`render_moment_index_from_file`]. Renders the seek-at-moment response.
+pub fn render_seek_from_file(
+    recording_path: &Path,
+    session_id: &str,
+    request: &RecordingSeekRequest,
+) -> ServerResult<Option<RecordingSeekResponse>> {
+    match load_recording_from_path(recording_path)? {
+        LocalRecording::Held(rec) => Ok(Some(build_seek_response(
+            session_id.to_string(),
+            &rec,
+            request,
+        )?)),
+        LocalRecording::NotHeld => Ok(None),
+    }
+}
+
+/// See [`render_moment_index_from_file`]. Renders the bounded history range.
+pub fn render_history_from_file(
+    recording_path: &Path,
+    session_id: &str,
+    query: &RecordingHistoryQuery,
+) -> ServerResult<Option<RecordingHistoryResponse>> {
+    match load_recording_from_path(recording_path)? {
         LocalRecording::Held(rec) => Ok(Some(build_history_response(
             session_id.to_string(),
             &rec,

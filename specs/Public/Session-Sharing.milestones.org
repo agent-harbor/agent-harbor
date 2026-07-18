@@ -1132,23 +1132,32 @@
       history handlers over its control surface so the delegated call reuses one
       implementation (the M13 handler runs on whichever node holds the recording).
       The delegated pull-RPC re-enters the SAME M13 read+replay+render code via the
-      shared =render_moment_index_from_dir= / =render_seek_from_dir= /
-      =render_history_from_dir= entry points (called by the local fast path and by the
+      shared render entry points (called by the local fast path and by the
       executor-side =LocalServices::{get_recording_moments,recording_seek,
       get_recording_history}= dispatch arms in
       =crates/ah-cli/src/server/pull_rpc_dispatcher.rs=) — no forked second renderer.
-      **Honest gap:** only the pull-RPC *plumbing* is complete end-to-end — the proto
-      variants, the typed client, the dispatch arms, the shared renderer, and the
-      =LocalServices= trait methods (which default to =not_implemented=). The real
-      production executor daemon impl (=InVmLocalServices=, which *does* implement
-      =get_session_diff= / =get_session_logs= / =read_session_file= for real) does
-      **not** yet override the three recording methods, so a delegated recording RPC
-      hits the =not_implemented= default in production. The M15 delegation is verified
-      only through a test stub that renders via the shared =render_*_from_dir= code;
-      wiring the production =InVmLocalServices= render (which must reconcile the
-      in-VM =events.ahr= layout with the renderer's =recording.ahr= convention and
-      confirm the PassthroughRecorder emits the =RecSnapshot= records the moment
-      index depends on) is an Outstanding Task.
+      **Production render wiring is now complete.** The renderer was made
+      path-agnostic — new =render_moment_index_from_file= / =render_seek_from_file= /
+      =render_history_from_file= entry points take the recording file path directly
+      (=crates/ah-rest-server/src/handlers/recording_rpc.rs=), keeping the front-door
+      =render_*_from_dir= convention (=<dir>/<session_id>/recording.ahr=) unchanged.
+      The real production executor daemon impl =InVmLocalServices= (which already
+      implements =get_session_diff= / =get_session_logs= / =read_session_file= for
+      real) now overrides all three recording methods, running the shared renderer
+      against the executor's on-disk recording at
+      =pick_recordings_dir(session_id)/events.ahr= — the file the in-VM
+      =PassthroughRecorder= actually writes — and returns a real =RecordingRpcPayload=
+      (the =not_implemented= default is gone in production). **Seek and history render
+      real content end-to-end in production** (they need only PTY =RecData= /
+      =RecResize= records, which the in-VM =events.ahr= contains). **Remaining honest
+      gap (recorder-side, not delegation-side):** the in-VM =PassthroughRecorder=
+      never emits terminal =RecSnapshot= records into =events.ahr= — its run loop
+      handles only =PtyEvent::Data= / =Resize= / =Exit= / =Error=, and the only
+      snapshot trigger in the in-VM path (=AgentFsSnapshotTrigger=) feeds the separate
+      =cmdtrace.ahr= sidecar, which the =CommandTraceServer= populates with
+      =RecAgentEvent= tool-trace records only. So the moment index for an in-VM session
+      is structurally correct but **empty** until the recorder is taught to write
+      =RecSnapshot= records with PTY byte anchors. See Outstanding Tasks.
     - [X] Freshness policy: define when the server answers from its own aggregate vs
       delegates (e.g. finalized recording → local; live/unfinalized → delegate), and
       make it observable/testable. Explicit predicate =answer_from_local_aggregate= /
@@ -1166,22 +1175,28 @@
       description: For a finalized session whose recording the server holds, the moment-index RPC is answered locally with no executor delegation.
       status: passing
       file: crates/ah-rest-server/tests/session_sharing_recording_delegation_m15.rs
+    - test_name: m15_dispatch_renders_recording_rpcs_from_in_vm_events_ahr
+      description: Drives the real pull_rpc_dispatcher::dispatch entry against the real InVmLocalServices with a real on-disk in-VM-layout recording (events.ahr, PTY Data + Resize records under pick_recordings_dir). Asserts the executor renders REAL content — history returns the recording's real Data bytes at real offsets, and seek renders a real terminal grid matching a local TerminalState replay oracle (not a stub echo, not empty). Also asserts a missing recording maps to not_found, and documents the empty moment index (no in-VM RecSnapshot records).
+      status: passing
+      file: crates/ah-cli/src/server/in_vm_local_services.rs
 
 *** Outstanding Tasks
-    - Wire the production executor daemon impl =InVmLocalServices=
-      (=crates/ah-cli/src/server/in_vm_local_services.rs=) to override
-      =get_recording_moments= / =recording_seek= / =get_recording_history= by calling
-      the shared =render_*_from_dir= entry points against the executor's on-disk
-      recording, mirroring how it already implements =get_session_diff= /
-      =get_session_logs=. This is what makes the M15 delegation functional in
-      production; until then, a delegated recording RPC returns =not_implemented=.
-      The wiring must reconcile the in-VM recording layout (PassthroughRecorder writes
-      a single =events.ahr= under =pick_recordings_dir(session_id)=) with the shared
-      renderer's =<dir>/<session_id>/recording.ahr= convention — either by
-      parameterizing the recording filename or by confirming which on-disk artifact
-      carries the PTY =RecData= / =RecResize= / =RecSnapshot= records the moment index
-      and seek grid replay require — and validate it end-to-end against a real in-VM
-      recording (the current M15 tests only exercise the front-door relay via a stub).
+    - The executor-side render is wired and functional in production for seek + history
+      (=InVmLocalServices::{get_recording_moments,recording_seek,get_recording_history}=
+      in =crates/ah-cli/src/server/in_vm_local_services.rs= call the shared
+      =render_*_from_file= entry points against =pick_recordings_dir(session_id)/events.ahr=).
+      The remaining gap is **recorder-side, not delegation-side**: teach the in-VM
+      =PassthroughRecorder= (=crates/ah-recorder/src/passthrough_recorder.rs= +
+      =pty.rs=) to emit terminal =RecSnapshot= records (with PTY byte anchors) into its
+      =events.ahr= for in-VM sessions — e.g. by wiring the existing
+      =RecordingSession::process_snapshot_event*= path (currently only reachable from
+      the local/host recorder) to the in-VM =AgentFsSnapshotTrigger= so a snapshot is
+      captured and written to the MAIN recording (not just the =cmdtrace.ahr= sidecar,
+      which carries only =RecAgentEvent= tool traces). Until then, a delegated
+      moment-index RPC for an in-VM session correctly returns an EMPTY moment list
+      (the renderer is faithful — there are simply no snapshots to index), and
+      seek-by-moment-id/index cannot resolve (seek-by-anchor-byte / -ts / -end and the
+      history range all work). This is the reason M15 stays =partially_completed=.
 
 ** M16: Filesystem-Moment Integration and Seek Control (Optional)
    :PROPERTIES:
