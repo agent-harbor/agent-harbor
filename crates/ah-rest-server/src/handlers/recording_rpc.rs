@@ -183,17 +183,26 @@ fn replay_recording(events: Vec<AhrEvent>) -> ReplayedRecording {
                 // `record_snapshot` computes the absolute terminal line index
                 // (including scrollback) exactly as a local viewer would.
                 let full = terminal.record_snapshot(snapshot.clone());
+                // Session-Sharing M16: an in-VM terminal moment carries its
+                // correlated AgentFS snapshot id encoded in the label. Decode it
+                // so the follower can browse/diff the tree at this moment; the
+                // human-readable remainder (if any) stays as the moment label.
+                let (fs_snapshot_id, human_label) = match full.label.as_deref() {
+                    Some(label) => ah_rest_api_contract::decode_fs_snapshot_moment_label(label),
+                    None => (None, None),
+                };
                 let moment = RecordingMoment {
                     id: snapshot
                         .snapshot_id
                         .map(|id| id.to_string())
                         .unwrap_or_else(|| format!("moment-{ordinal}")),
                     index: ordinal,
-                    label: full.label.clone(),
+                    label: human_label,
                     ts_ns: snapshot.ts_ns,
                     anchor_byte: snapshot.pty_byte_offset.unwrap_or(0),
                     terminal_line: full.line.as_usize(),
                     column: full.column.as_usize(),
+                    fs_snapshot_id,
                 };
                 moments.push((idx, moment));
                 ordinal += 1;

@@ -8397,6 +8397,61 @@ pub struct RecordingMoment {
     pub terminal_line: usize,
     /// Cursor column at snapshot time — matches `ah_recorder::Snapshot::column`.
     pub column: usize,
+    /// Session-Sharing M16: the AgentFS filesystem-snapshot id this terminal
+    /// moment is correlated with, when the recorder captured an AgentFS snapshot
+    /// at this PTY byte anchor (in-VM path). A follower seeking this moment can
+    /// browse the tree or diff at that moment via the `/sessions/{id}/snapshots`
+    /// and `/diff` endpoints against this id. It is `None` for moments without
+    /// an FS correlation (e.g. host/leader terminal-only snapshots); the
+    /// follower then resolves the nearest by timestamp/anchor. Backward
+    /// compatible: older recordings and older servers simply omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_snapshot_id: Option<String>,
+}
+
+/// Session-Sharing M16: label convention that carries an AgentFS
+/// filesystem-snapshot id on a terminal `RecSnapshot` moment.
+///
+/// The recorder's `RecSnapshot` record only has a numeric `snapshot_id` (an
+/// AHR-local counter) and a free-form `label` string — it has no dedicated slot
+/// for the AgentFS snapshot id (which is a provider string, e.g. a hash or
+/// UUID). So the in-VM emission path (`AgentFsSnapshotTrigger` →
+/// `PassthroughRecorder`) encodes the AgentFS snapshot id into the terminal
+/// moment's label with this prefix, and the M13 moment-index renderer decodes it
+/// back into [`RecordingMoment::fs_snapshot_id`].
+pub const FS_SNAPSHOT_MOMENT_LABEL_PREFIX: &str = "agentfs-snapshot:";
+
+/// Build the terminal-moment label that carries an AgentFS snapshot id
+/// (Session-Sharing M16). The optional `human` label (e.g. the shim
+/// file-write description) is preserved after a `|` separator so the moment
+/// keeps a readable label too.
+pub fn encode_fs_snapshot_moment_label(fs_snapshot_id: &str, human: Option<&str>) -> String {
+    match human {
+        Some(h) if !h.is_empty() => {
+            format!("{FS_SNAPSHOT_MOMENT_LABEL_PREFIX}{fs_snapshot_id}|{h}")
+        }
+        _ => format!("{FS_SNAPSHOT_MOMENT_LABEL_PREFIX}{fs_snapshot_id}"),
+    }
+}
+
+/// Decode a terminal-moment label into `(fs_snapshot_id, human_label)`
+/// (Session-Sharing M16). A label without the
+/// [`FS_SNAPSHOT_MOMENT_LABEL_PREFIX`] carries no FS correlation, so the whole
+/// label is returned as the human part.
+pub fn decode_fs_snapshot_moment_label(label: &str) -> (Option<String>, Option<String>) {
+    if let Some(rest) = label.strip_prefix(FS_SNAPSHOT_MOMENT_LABEL_PREFIX) {
+        match rest.split_once('|') {
+            Some((id, human)) => (
+                Some(id.to_string()),
+                (!human.is_empty()).then(|| human.to_string()),
+            ),
+            None => (Some(rest.to_string()), None),
+        }
+    } else if label.is_empty() {
+        (None, None)
+    } else {
+        (None, Some(label.to_string()))
+    }
 }
 
 /// Response for `GET /api/v1/sessions/{id}/recording/moments`.

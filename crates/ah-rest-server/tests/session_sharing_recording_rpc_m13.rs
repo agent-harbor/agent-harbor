@@ -18,8 +18,9 @@ use ah_recorder::format::{RecData, RecResize, RecSnapshot, Record};
 use ah_recorder::writer::{AhrWriter, WriterConfig};
 use ah_recorder::{AhrEvent, AhrReader, InMemoryLineIndex, TerminalState};
 use ah_rest_api_contract::{
-    CreateTaskRequest, OutputConfig, RecordingHistoryQuery, RecordingSeekRequest, RepoConfig,
-    RepoMode, RuntimeConfig, RuntimeType,
+    CreateSnapshotRequest, CreateTaskRequest, OutputConfig, RecordingHistoryQuery,
+    RecordingSeekRequest, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+    encode_fs_snapshot_moment_label,
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{
@@ -514,6 +515,140 @@ async fn test_recording_rpcs_404_when_recording_not_held_locally() -> anyhow::Re
         .await
         .expect_err("history must not fabricate an answer for a not-held recording");
     assert_not_held_404(&history_err, "history");
+
+    server.stop().await;
+    Ok(())
+}
+
+/// Write a `recording.ahr` whose single terminal moment is correlated with the
+/// AgentFS filesystem-snapshot `fs_snapshot_id` (Session-Sharing M16 — the
+/// in-VM `PassthroughRecorder` encodes the AgentFS snapshot id into the moment
+/// label). Returns the human label the recorder attached to the moment.
+fn write_fs_correlated_recording(
+    recordings_dir: &Path,
+    session_id: &str,
+    fs_snapshot_id: &str,
+) -> String {
+    let dir = recordings_dir.join(session_id);
+    fs::create_dir_all(&dir).expect("create session recording dir");
+    let path = dir.join("recording.ahr");
+    let human = "shim-file-write:/workspace/out.txt:12";
+    let label = encode_fs_snapshot_moment_label(fs_snapshot_id, Some(human));
+
+    let mut writer = AhrWriter::create(&path, WriterConfig::default()).expect("create AHR writer");
+    writer
+        .append_record(Record::Resize(RecResize::new(1, 80, 24)))
+        .expect("write resize");
+    writer
+        .append_record(Record::Data(RecData::new(
+            2,
+            0,
+            b"building project\r\n".to_vec(),
+        )))
+        .expect("write data");
+    // One correlated terminal moment anchored after the 18 emitted PTY bytes —
+    // exactly what the in-VM recorder now writes when an AgentFS snapshot fires.
+    writer
+        .append_record(Record::Snapshot(RecSnapshot::new_without_events(
+            9, 1, 18, label,
+        )))
+        .expect("write correlated snapshot");
+    writer.finalize().expect("finalize AHR");
+    human.to_string()
+}
+
+/// Session-Sharing M16: seeking a terminal moment resolves the correlated
+/// AgentFS filesystem snapshot, and the follower can browse the tree /
+/// diff at that moment via the existing `/snapshots` + `/diff` endpoints.
+///
+/// Fully real: a genuine AgentFS snapshot is created for the session (so it has
+/// a real provider id), the recording's terminal moment is labeled with that id
+/// exactly as the in-VM recorder now does, and the assertions run against the
+/// real M13 moment-index / seek RPCs plus the real snapshot browse + diff
+/// handlers — no id is fabricated.
+#[tokio::test]
+async fn test_moment_correlates_with_filesystem_snapshot() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    fs::write(workspace.join("out.txt"), "initial\n")?;
+    let recordings_dir = temp.path().join("recordings");
+
+    let server = create_server(temp.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = client
+        .create_task(&sample_task_request(&workspace, "M16 fs correlation"))
+        .await?;
+    let session_id = task.session_ids.first().expect("session id").clone();
+
+    // A REAL AgentFS filesystem snapshot for the session → a real provider id.
+    let fs_snapshot = client
+        .create_snapshot(&CreateSnapshotRequest {
+            workspace_path: None,
+            session_id: Some(session_id.clone()),
+            branch_id: None,
+            name: Some("m16-moment".to_string()),
+        })
+        .await?;
+    assert!(!fs_snapshot.id.is_empty(), "real fs snapshot id");
+
+    // The recording's terminal moment carries that AgentFS snapshot id, exactly
+    // as the in-VM recorder now writes it.
+    let human = write_fs_correlated_recording(&recordings_dir, &session_id, &fs_snapshot.id);
+
+    // (1) The M13 moment index surfaces the correlated fs_snapshot_id.
+    let index = client.get_recording_moments(&session_id).await?;
+    assert_eq!(index.moments.len(), 1, "one correlated moment");
+    let moment = &index.moments[0];
+    assert_eq!(
+        moment.fs_snapshot_id.as_deref(),
+        Some(fs_snapshot.id.as_str()),
+        "the moment index carries the correlated AgentFS snapshot id"
+    );
+    assert_eq!(
+        moment.label.as_deref(),
+        Some(human.as_str()),
+        "the human-readable remainder of the label survives correlation"
+    );
+    assert_eq!(moment.anchor_byte, 18);
+
+    // (2) Seeking that moment resolves the correlated AgentFS snapshot — the
+    //     seek response's moment carries the same fs_snapshot_id.
+    let seek = client
+        .seek_recording(
+            &session_id,
+            &RecordingSeekRequest {
+                moment_id: Some(moment.id.clone()),
+                include_grid: Some(true),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let seeked = seek.moment.expect("seek resolves the moment");
+    let resolved_fs_id = seeked
+        .fs_snapshot_id
+        .clone()
+        .expect("seeking a correlated moment resolves an AgentFS snapshot");
+    assert_eq!(
+        resolved_fs_id, fs_snapshot.id,
+        "the seek resolves the correlated AgentFS snapshot"
+    );
+
+    // (3) The follower can browse the tree at that moment: the resolved id is a
+    //     real, fetchable AgentFS snapshot.
+    let browsed = client.get_snapshot(&resolved_fs_id).await?;
+    assert_eq!(
+        browsed.id, resolved_fs_id,
+        "browse targets the correlated snapshot"
+    );
+
+    // (4) The follower can diff at that moment: the diff call targets the
+    //     resolved snapshot id (the `{id}` / `to` side of the comparison).
+    let diff = client.diff_snapshots(&resolved_fs_id, &resolved_fs_id).await?;
+    assert_eq!(
+        diff.to.id, resolved_fs_id,
+        "diff targets the correlated snapshot"
+    );
 
     server.stop().await;
     Ok(())
