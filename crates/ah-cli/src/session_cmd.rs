@@ -1188,6 +1188,33 @@ async fn handle_session_join(config: &Config, args: SessionJoinArgs) -> Result<(
     }
 }
 
+/// Shared entry for routing an `agent-harbor://shared/<id>?st=<token>[&host=]`
+/// URL received by `ah open` into the terminal joiner. It builds the exact
+/// equivalent of `ah session join <url>` (the URL is the positional target; every
+/// local-passthrough flag takes its default) and dispatches through the *same*
+/// [`handle_session_join`] flow, so `ah open`'s shared-link path and `ah session
+/// join` can never diverge. The origin is resolved from the link's `host=` param,
+/// else the configured `remote-server` (via `handle_session_join`); when neither
+/// resolves, `join_remote_share` fails with a clear "no server origin" error.
+pub async fn join_from_open_url(config: &Config, url: String) -> Result<()> {
+    let args = SessionJoinArgs {
+        rest: RestTargetArgs::default(),
+        target: url,
+        token: None,
+        server: None,
+        mode: None,
+        read_only: false,
+        session_socket: None,
+        id: None,
+        remote_via_daemon: false,
+        daemon_socket: None,
+        predict: crate::show_execution::PredictionMode::Auto,
+        predict_threshold_ms: 15,
+        as_user: None,
+    };
+    handle_session_join(config, args).await
+}
+
 /// Join a `view` / `suggest` / `drive` **shared session** from the terminal
 /// (`ah session join <permalink>` — Session-Sharing "ah session join" S3+S4).
 /// Resolves the capability token to its [`SharedViewDescriptor`], opens the

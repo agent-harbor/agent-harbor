@@ -179,6 +179,64 @@ The command resolves the permalink origin from the server's `service-base-url` /
 links under its own domain. `--remote-server <URL>` targets a non-default server as
 with the other `ah session` verbs.
 
+### CLI/TUI — `ah session join`
+
+`ah session join <TARGET>` is the liberal front door for _opening_ a share (the
+receiving counterpart to `ah session share`, see
+[CLI.md](CLI.md#ah-session-join)). It accepts every form a link can take and
+figures out what to do:
+
+- a full WebUI **permalink** — `https://<host>/s/<session_id>?st=<token>` — pasted
+  straight from a browser or chat;
+- an **`agent-harbor://shared/<session_id>?st=<token>[&host=<origin>]`** deep-link
+  (the [URL scheme](Handling-AH-URL-Scheme.md), also the target `ah open`
+  hands off — see below), where the optional `host=` names the origin to reach a
+  cross-machine share at;
+- a **bare local session id or name** (`ah session join my-session`), resolved
+  local-first; and
+- a **bare `<session_id>` with an explicit `--token <tok> --server <URL>`**, for
+  reaching a share whose link you do not have in full.
+
+**Local-first resolution.** A bare id/name with no token is treated as a local
+session and dispatched down the exact same path as `ah session view <ID>` (the
+live in-process follower over the recorder session socket) — joining a local
+session is identical to viewing it. Only a permalink, an `agent-harbor://shared`
+link, or an explicit `--token` routes to the **remote-share** path, which resolves
+the [capability token](#permalink-and-token-model) to its scoped descriptor and
+streams the session's live/replay events over the auth-free `/s/<id>?st=` route.
+
+**Mode → affordance.** The effective capability is the mode the server resolves
+_after_ intersecting the link's granted mode with the joiner's org-context
+authority (see [Access Control](#access-control)); the terminal maps it to an
+affordance:
+
+- **view** — read-only. A passive "viewing …" banner, no composer; the `st` token
+  is the sole authorization for the stream and no identity headers ride the SSE
+  route.
+- **suggest** — the composer is enabled and each composed prompt is **enqueued as a
+  proposal** into the approval queue (`POST .../suggestions`); it is delivered to
+  the agent only after the owner approves (moderated driving, [M9](#access-control)).
+- **drive** — the joiner **registers on the live roster** (a join announcement is
+  emitted) and each composed prompt **steers the agent directly**, attributed
+  `[from: <user> (guest)]` (collaborative driving, [M8](#access-control)).
+
+`--mode <view|suggest|drive>` is only a hint passed to resolution; the resolved
+descriptor is the source of truth and is never overridden upward by the hint.
+`--read-only` may only **downgrade** the effective mode to view — it never
+upgrades.
+
+**Grantee identity.** `--as <user>` sets the `ah_user_id` that attributes every
+steering / proposal action; when omitted the joiner falls back to `$USER`, then a
+generated id. In single-user OSS mode this identity is fully authorized out of the
+box: the `x-ah-authenticated` / `x-ah-bound-identity` / `x-ah-task-steer` authority
+seams default true locally, so a `drive` link drives immediately. This is the
+**same header seam the WebUI joiner uses**; real RBAC identity (an authenticated,
+org-role-bound person) arrives with the org-context resolver
+([Organizational-Context](Organizational-Context.md), M3), at which point
+`effective_capability` caps under-authorized grantees at `suggest`/`view`. In every
+case resolution is **executor/broker-side** and the capability **token is the
+authorization** — a `view` join needs no bearer credential at all.
+
 ### TUI — the Share affordance
 
 The [Agent Activity TUI](Agent-Activity-TUI-PRD.md) — the per-session live view —
