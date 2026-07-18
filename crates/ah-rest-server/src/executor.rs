@@ -5512,6 +5512,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PassthroughPong(_) => "PassthroughPong",
         TaskManagerMessage::RegisterRunner(_) => "RegisterRunner",
         TaskManagerMessage::DeliverQuestionAnswer(_) => "DeliverQuestionAnswer",
+        TaskManagerMessage::BacklogFloor(_) => "BacklogFloor",
     }
 }
 
@@ -5905,6 +5906,12 @@ async fn handle_recorder_connection(
                 // Session-socket follower latency probes are handled by the
                 // recorder follower channel, not the REST executor socket.
                 debug!(session = %session_id, "Received passthrough latency probe on REST executor socket; ignoring");
+            }
+            Ok(TaskManagerMessage::BacklogFloor(_)) => {
+                // Session-Sharing M14: the backlog-floor frame is a recorder →
+                // follower session-socket control frame, not a recorder → server
+                // frame. The REST executor socket should never see it; drop it.
+                debug!(session = %session_id, "Received BacklogFloor on REST executor socket; ignoring");
             }
             Err(_) => {
                 if let Ok(event) = <SessionEvent as ssz::Decode>::from_ssz_bytes(&buf) {

@@ -53,6 +53,12 @@ gemini)
   TEST=session_file_agreement_gemini
   NAME=gemini
   ;;
+qwen)
+  BIN=qwen
+  ENVV=AH_QWEN_BINARY
+  TEST=session_file_agreement_qwen
+  NAME=qwen
+  ;;
 *)
   echo "unsupported agent: $AGENT" >&2
   exit 2

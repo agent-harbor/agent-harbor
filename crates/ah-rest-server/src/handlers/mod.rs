@@ -53,6 +53,7 @@ pub mod openapi;
 pub mod platform;
 pub mod projects;
 pub mod recording;
+pub mod recording_rpc;
 pub mod remote_view;
 pub mod repositories;
 // SC32 — RemoteRunningAgent REST endpoints (input/model/permissions).

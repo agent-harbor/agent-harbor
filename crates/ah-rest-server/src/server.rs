@@ -1106,6 +1106,22 @@ impl Server {
                 "/sessions/:id/recording/finalize",
                 post(handlers::recording::finalize_recording),
             )
+            // Session-Sharing M13 — follower recording RPCs (moment index,
+            // seek-at-moment, history range) answered from the locally-held
+            // `recording.ahr`. Executor delegation for not-locally-held
+            // recordings is M15.
+            .route(
+                "/sessions/:id/recording/moments",
+                get(handlers::recording_rpc::recording_moments),
+            )
+            .route(
+                "/sessions/:id/recording/seek",
+                post(handlers::recording_rpc::recording_seek),
+            )
+            .route(
+                "/sessions/:id/recording/history",
+                get(handlers::recording_rpc::recording_history),
+            )
             // Capability discovery
             .route("/agents", get(handlers::capabilities::list_agents))
             .route("/runtimes", get(handlers::capabilities::list_runtimes))

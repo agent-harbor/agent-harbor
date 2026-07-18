@@ -32,7 +32,8 @@ use clap::Parser;
     long_about = None,
 )]
 struct Cli {
-    /// Tool slug — one of `claude-code`, `codex`, `opencode`, `goose`, `gemini`.
+    /// Tool slug — one of `claude-code`, `codex`, `opencode`, `goose`, `gemini`,
+    /// `qwen`.
     tool: String,
 
     /// Agent version (matches the `<InstallRoot>/<tool>/<version>/` directory
