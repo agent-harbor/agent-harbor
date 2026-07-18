@@ -2314,23 +2314,17 @@
   # on-screen "Run this command?" round-trip, so it is the default. Cursor has no
   # public release feed (vendor CDN / install script), so the discovery half
   # tracks the latest lab build from cursor.com/install rather than a Releases API.
-  cursor-default = "2026.06.19-20-24-33-653a7fb";
+  cursor-default = "2026.07.16-899851b";
   cursor = [
-    "2026.04.08-a41fba1"
     "2026.05.24-dda726e"
     "2026.06.19-20-24-33-653a7fb"
+    "2026.07.16-899851b"
   ];
 
   # Per-version, per-platform sha256 (hex) of Cursor's `agent-cli-package.tar.gz`.
   # Platform keys match `agentPlatformKey` (node platform-arch); the builder maps
   # the dash to the slash the download layout uses (linux-x64 -> linux/x64).
   cursor-sha256 = {
-    "2026.04.08-a41fba1" = {
-      "linux-x64" = "cc7362cb923ad5c37a0697d1bf54e8cdd464fb647f44dc486a708f930a9d7d91";
-      "linux-arm64" = "c5c6c8a13ba70652fbf52804f21e4f793e07c20b8763451441389876da69bfb7";
-      "darwin-x64" = "3bd3a83da0411c001acd89c4bc7481f289320c7744a8cbb503409b530b30f772";
-      "darwin-arm64" = "4c6c90c596e7e721938eaa9fadb2911970a9f4c86e107495ea83593881286430";
-    };
     "2026.05.24-dda726e" = {
       "linux-x64" = "fa12b54c8a7a80b2dba079594133ad036a9b9c1e7ca0a90f1a5686be0fd4c987";
       "linux-arm64" = "528f4d99aed2df241fb7aa1c28e5450649ca0d80904d988f24f84405e84b39b6";
@@ -2342,6 +2336,12 @@
       "linux-arm64" = "ea28a29c87b18842aa5c35ce1f32aeb7577432d83cf40f337a5d337979dae107";
       "darwin-x64" = "1e0c726754cf2e7c89249baf8bc56b4219b7dffaf30fd902c31cb8329d03f42d";
       "darwin-arm64" = "41adb6f9fe7ec79fb8b077acaa9db877d1a52aa3e9eb10491bb045c73e8b5155";
+    };
+    "2026.07.16-899851b" = {
+      "linux-x64" = "106acf6b3a3781cd279038726abc4f79f987449b9f5219b0f6e62d96c88fee6d";
+      "linux-arm64" = "8ee8caf3f54aca6c73b68c13c0d64bdb989b1a65dfb6574414d9b030d0d10918";
+      "darwin-x64" = "5cbcc4ab84e15b78cf7dab792313c8c8f68e8220573883d7ec865635213b7e0b";
+      "darwin-arm64" = "c0cd7b63c01fb63b44e33c7a2613432e8fd8cb13881da72ac1613c9f1408115f";
     };
   };
 
