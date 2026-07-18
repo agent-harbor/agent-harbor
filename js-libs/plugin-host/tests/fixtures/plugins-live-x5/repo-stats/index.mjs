@@ -84,17 +84,36 @@ export async function activate(ctx) {
     .sort()
     .map(login => `<li>${login}: ${reviewers[login]}</li>`)
     .join('');
-  const html =
-    `<section data-ah-panel="repo-overview">` +
-    `<h3>Repository Stats</h3>` +
-    `<p class="providers">providers: ${providerList.join(', ')}</p>` +
-    `<p class="repos">repos: ${repos.sort().join(', ')}</p>` +
-    `<ul class="counts"><li>merged commits: ${mergedCommits}</li><li>merged PRs: ${mergedPrs}</li></ul>` +
-    `<ul class="reviewers">${reviewerList}</ul>` +
-    `<p class="metrics">ci metrics: ${ciMetricCount}</p>` +
-    `<p class="threads" data-threads="${threadLine}"></p>` +
-    `</section>`;
-  ctx.pushWebFrame('repo-stats:repo-overview', html);
+
+  // Render the panel from the composed (cached) provider data. Re-rendering on a
+  // `refresh` contribution/event bumps a counter WITHOUT re-composing providers,
+  // so the LiveView round-trip is proven end-to-end (host → worker onEvent →
+  // new frame → host) without re-authenticating any provider.
+  let refreshCount = 0;
+  const render = () =>
+    ctx.pushWebFrame(
+      'repo-stats:repo-overview',
+      `<section data-ah-panel="repo-overview">` +
+        `<h3>Repository Stats</h3>` +
+        `<p class="providers">providers: ${providerList.join(', ')}</p>` +
+        `<p class="repos">repos: ${repos.sort().join(', ')}</p>` +
+        `<ul class="counts"><li>merged commits: ${mergedCommits}</li><li>merged PRs: ${mergedPrs}</li></ul>` +
+        `<ul class="reviewers">${reviewerList}</ul>` +
+        `<p class="metrics">ci metrics: ${ciMetricCount}</p>` +
+        `<p class="threads" data-threads="${threadLine}"></p>` +
+        `<p class="refresh-count">refreshed: ${refreshCount}</p>` +
+        `<button data-ah-action="refresh" type="button">Refresh</button>` +
+        `</section>`,
+      'outer',
+    );
+  render();
+
+  ctx.onEvent(event => {
+    if (event.type === 'action' && event.name === 'refresh') {
+      refreshCount += 1;
+      render();
+    }
+  });
 
   for (const o of overdue) {
     ctx.upsertInbox('repo-stats:review-waiting', {

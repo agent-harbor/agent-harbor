@@ -208,6 +208,11 @@ export default defineConfig({
         // with capabilities + the analytics/platform-analytics/prompt-feed
         // endpoints doubled via `page.route`.
         '**/platform-analytics-pm3-prompt-feed.spec.ts',
+        // Plugin-Framework X7a: the SolidStart Analytics screen mounts the
+        // mini-LiveView plugin panel container behind `experimental.plugins` and
+        // renders the repo-stats plugin panel with live streamed content + a
+        // data-ah-action round-trip; absent + unchanged when the flag is off.
+        '**/plugin-panel-live.spec.ts',
         '**/complete-rest-m10-session-forking.spec.ts',
         '**/complete-rest-m11-binary-file-preview.spec.ts',
         '**/session-viewer-m6-click-to-open.spec.ts',

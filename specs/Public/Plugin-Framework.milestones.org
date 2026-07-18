@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: The contract campaign is complete (X0–X6). The remaining work is the on-screen LIVE APP INTEGRATION follow-on: mount the frozen contracts in the real product — the WebUI SolidJS Analytics-route shell (CSS-grid container + scope tab-strip) that mounts the client runtime, the on-screen inbox/activity-feed cards, and the ah-tui status-bar/badge slot compositing — plus landing an extra's bundled third-party-agent skills/assets into ah-agents at install. None of this changes the frozen v1 wire surface; it renders it. The feature stays behind the off-by-default experimental.plugins flag until that integration ships.
   :last_updated: 2026-07-18
-  :current_milestone: X6
+  :current_milestone: X7
   :executive_summary: EXPERIMENTAL, CONTRACT-COMPLETE: a marketplace plugin framework that lets packages contribute live UI to the Analytics screen (and later the activity feed, inbox, and inline slots) via one frame mechanism, compose through host-brokered service interfaces, and store per-plugin time series — validated end to end by an abstract repo-stats plugin over swappable forge/CI providers. X6 freezes v1 of the whole contract surface (protocol 1.0, the four extension-point contracts, and the promoted forge.provider@1 / ci.provider@1 interfaces) behind a machine-checkable baseline, ships a published conformance test-kit (host mock + plugin mock + a breaking-vs-additive compatibility checker), and finalizes Extras marketplace packaging (ah-extra.json + ah-plugin.json, install/enable/disable/capability-grant flows, install-time version checks). The FEATURE stays off by default behind experimental.plugins — what is frozen is the contract, not the enablement. The one remaining piece is the on-screen live-app UI integration (the SolidJS/ah-tui rendered screens), deferred to an app-integration follow-on.
   :END:
 
@@ -262,3 +262,35 @@
       file: crates/ah-plugin-protocol/tests/x6_stabilization.rs
       description: Installing a plugin checks protocol/interface version compatibility (rejecting an incompatible protocol major, a too-new protocol minor, and an unsatisfiable known-interface major) and prompts for / records its requested capability grants (a declined grant aborts the install; a granted secret authorizes, an un-requested capability is denied; disable drops the row); mirrored in js-libs/plugin-host/tests/x6-marketplace.test.ts
       status: passing
+
+** X7: Live App Integration — render the frozen contracts in the real product
+   :PROPERTIES:
+   :status: in_progress
+   :external_prereqs: X6
+   :END:
+
+   Mounts the frozen v1 contracts in the running WebUI (SolidStart) + TUI (ratatui)
+   product, behind the off-by-default =experimental.plugins= flag. Delivered as
+   focused sub-passes (each its own commit): X7a WebUI panel render, X7b dashboard
+   inbox/activity cards, X7c TUI on-screen, X7d ExtraBundle→ah-agents skill landing.
+
+*** Deliverables
+    - [X] X7a WebUI panel render: =ah-rest-server= serves plugin =panel/web/frame= frames over the real SSE/WS fan-out — =GET /api/v1/plugin/frames= (SSE) + =POST /api/v1/plugin/events=, mounting the frozen =plugin_frame_relay= seam, both 404 unless =experimental.plugins= (proven over real TCP by =crates/ah-rest-server/tests/plugin_frames_route.rs=); the SolidStart Analytics route (=webui/app/src/routes/(app)/analytics/index.tsx=) mounts the mini-LiveView client runtime + a panel-container (CSS grid + scope tab strip); the =repo-stats= panel renders live in the browser and a =data-ah-action= click round-trips to a morphed frame, behind =experimental.plugins=; default (flag off) product unchanged. The browser e2e subscribes to the IDENTICAL =panel/web/frame= SSE wire served by an out-of-process host running the real X5 workers (the WebUI mock harness cannot host Node =worker_threads=); the Rust route serving that exact wire is proven separately, per the framework's wire-seam decoupling discipline. REMAINING (later X7): the deployed running-host → =ah-rest-server= =PluginFrameHub= production feed is not yet wired — X7a proves the route and the wire, but no live host yet pushes frames into the server's hub (a test pushes them); a deployed server does not auto-emit frames until that glue lands.
+    - [ ] X7b dashboard inbox + activity cards: plugin =inbox-item=s render as actionable cards in the dashboard Input-Required inbox (attributed, distinct from agent task cards; action clicks round-trip as =contribution/event=); =activity-feed= items render in the per-user activity feed (commercial-gated); flag off / OSS → absent.
+    - [ ] X7c TUI on-screen: =ah-tui= renders the plugin panel container (=LivePluginPanels=/=PanelContainer=) on the real Analytics screen + slot compositing (status bar / task-card badge) in the dashboard, behind the flag.
+    - [ ] X7d ExtraBundle → ah-agents skill landing: installing an extra lands its bundled third-party-agent skills / plugin files (=ExtraBundle.parts.agentSkills=) into the agent adapter layer (=ah-agents=) at install time.
+
+*** Verification
+    - test_name: test_webui_analytics_renders_plugin_panel_live
+      file: webui/e2e-tests/tests/plugin-panel-live.spec.ts
+      description: With experimental.plugins on, the SolidStart Analytics screen renders the repo-stats plugin panel with live streamed content and a data-ah-action interaction round-trips to a new frame; with the flag off the panel is absent and the default screen is unchanged (browser/e2e). The ah-rest-server plugin frame transport (GET /api/v1/plugin/frames SSE + POST /api/v1/plugin/events, mounting plugin_frame_relay) is proven by crates/ah-rest-server/tests/plugin_frames_route.rs.
+      status: passing
+    - test_name: test_dashboard_inbox_and_activity_cards_render
+      description: A plugin inbox-item appears as an actionable, source-attributed card in the dashboard inbox (distinct from agent task cards; an action click round-trips) and a commercial activity-feed item renders only on the platform; both absent when the flag is off / on OSS
+      status: pending
+    - test_name: test_tui_analytics_renders_plugin_panel_and_slot
+      description: The ah-tui Analytics screen composites the plugin panel container into its Rect and a slot contribution renders in its host-managed location; absent when the flag is off
+      status: pending
+    - test_name: test_extra_install_lands_agent_skills
+      description: Installing an extra whose ah-extra.json declares bundled agent skills lands those skill/plugin files into ah-agents at install; a bundle without them is a no-op
+      status: pending

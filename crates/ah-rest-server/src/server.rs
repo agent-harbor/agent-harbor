@@ -585,6 +585,13 @@ impl Server {
                 "/extras/:plugin/webhook",
                 post(crate::plugin_webhook::handle_plugin_webhook),
             )
+            // Plugin Framework (EXPERIMENTAL): the browser-facing panel frame
+            // transport — `GET /plugin/frames` (the multiplexed panel/web/frame
+            // SSE stream the mini-LiveView runtime subscribes to, mounting the
+            // frozen plugin_frame_relay seam) and `POST /plugin/events` (the
+            // contribution/event round-trip). Both 404 unless
+            // `experimental.plugins` is enabled. See plugin_frames.rs.
+            .merge(crate::plugin_frames::routes())
             // Marketplace catalog browse (D10) — enumerate a registry's
             // published Extras + their declared-capability audit surface.
             .route(
