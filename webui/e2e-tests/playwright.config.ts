@@ -213,6 +213,12 @@ export default defineConfig({
         // renders the repo-stats plugin panel with live streamed content + a
         // data-ah-action round-trip; absent + unchanged when the flag is off.
         '**/plugin-panel-live.spec.ts',
+        // Plugin-Framework X7b: the dashboard renders plugin inbox-item cards
+        // (source-attributed, distinct from agent task cards, action round-trip)
+        // behind `experimental.plugins`, and the Analytics screen renders a
+        // commercial activity-feed card only on the commercial tier; both absent
+        // + unchanged when the flag is off / on OSS.
+        '**/plugin-inbox-activity.spec.ts',
         '**/complete-rest-m10-session-forking.spec.ts',
         '**/complete-rest-m11-binary-file-preview.spec.ts',
         '**/session-viewer-m6-click-to-open.spec.ts',

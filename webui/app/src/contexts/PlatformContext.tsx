@@ -99,6 +99,22 @@ export interface PlatformCapabilities {
    */
   pluginEventsUrl?: string;
   /**
+   * The SSE URL the dashboard inbox subscribes to for host-ordered plugin
+   * `inbox-item` card snapshots (Plugin-Framework X7b). Defaults to the
+   * `ah-rest-server` route `/api/v1/plugin/inbox`. Overridable so an e2e harness
+   * whose plugin host runs out-of-process can point the browser at it. Only
+   * consulted when {@link experimentalPlugins} is on.
+   */
+  pluginInboxUrl?: string;
+  /**
+   * The SSE URL the per-user activity feed subscribes to for host-ordered,
+   * host-sanitized plugin `activity-feed` card snapshots (Plugin-Framework X7b,
+   * COMMERCIAL-tier). Defaults to `/api/v1/plugin/activity`. Only consulted when
+   * {@link experimentalPlugins} is on AND the deployment is commercial
+   * ({@link commercialAnalytics}); on OSS the payload is never fetched.
+   */
+  pluginActivityUrl?: string;
+  /**
    * Stripe publishable key for the hosted billing UI (M7). Surfaced by the
    * access point so the subscription page can initialise Stripe.js / Elements
    * for the add-payment-method flow. Absent when Stripe is not configured, in

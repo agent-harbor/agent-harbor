@@ -16,6 +16,8 @@ export * from './client-runtime.js';
 export * from './live-host.js';
 export * from './capabilities.js';
 export * from './extension-points.js';
+export * from './inbox.js';
+export * from './activity.js';
 export * from './services.js';
 export * from './live-services.js';
 export * from './conformance.js';

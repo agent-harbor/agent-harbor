@@ -96,6 +96,13 @@ export interface PluginContext {
   invokeService(iface: string, provider: string, method: string, args: unknown): Promise<unknown>;
   /** (Consumer) Upsert an actionable inbox item (attributed to this plugin). */
   upsertInbox(contributionId: string, item: unknown): void;
+  /** (Consumer) Retract a previously-upserted inbox item by id. */
+  retractInbox(contributionId: string, itemId: string): void;
+  /**
+   * (Commercial) Contribute one informational per-user activity item. The host
+   * owns ordering/sanitization and NEVER invokes this on an OSS deployment.
+   */
+  pushActivity(contributionId: string, item: unknown): void;
 }
 
 /** A plugin module exports `activate(ctx)`. */
@@ -112,6 +119,9 @@ export type WorkerToHost =
   | { type: 'error'; message: string }
   // X5 — services & composition:
   | { type: 'inboxUpsert'; contributionId: string; item: unknown }
+  | { type: 'inboxRetract'; contributionId: string; itemId: string }
+  // X7b — commercial activity feed:
+  | { type: 'activityItem'; contributionId: string; item: unknown }
   // (consumer) ask the host broker to enumerate/detect providers:
   | { type: 'listProviders'; queryId: string; interface: string; repo?: RepoRef }
   // (consumer) invoke a provider method through the broker:

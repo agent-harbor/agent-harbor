@@ -72,6 +72,12 @@ async function run() {
     upsertInbox(contributionId, item) {
       parentPort.postMessage({ type: 'inboxUpsert', contributionId, item });
     },
+    retractInbox(contributionId, itemId) {
+      parentPort.postMessage({ type: 'inboxRetract', contributionId, itemId });
+    },
+    pushActivity(contributionId, item) {
+      parentPort.postMessage({ type: 'activityItem', contributionId, item });
+    },
     listProviders(iface, repo) {
       const queryId = `q${pluginId}-${seq++}`;
       return new Promise(resolve => {
