@@ -19,10 +19,20 @@ use crate::view_model::analytics_model::AnalyticsViewModel;
 /// The heatmap shading ramp (low → high occupancy).
 const HEATMAP_RAMP: [char; 5] = [' ', '░', '▒', '▓', '█'];
 
+/// The height, in rows, of the experimental plugin panel band on the Analytics
+/// screen (X7c): one row for the container's tab strip plus content rows.
+const PLUGIN_PANEL_HEIGHT: u16 = 7;
+
 /// Render the Analytics screen into `area`.
+///
+/// Takes `&mut` because, when `experimental.plugins` is on, the plugin panel
+/// container is repositioned to its host-allocated `Rect` at render time (the
+/// same mutable-render pattern the dashboard uses for its per-frame layout
+/// state). With the flag off (`plugin_surface` is `None`) the layout and drawing
+/// are identical to before.
 pub fn render_analytics_screen(
     frame: &mut Frame<'_>,
-    view_model: &AnalyticsViewModel,
+    view_model: &mut AnalyticsViewModel,
     area: Rect,
     theme: &Theme,
 ) {
@@ -36,17 +46,60 @@ pub fn render_analytics_screen(
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1), // scope tabs
-            Constraint::Length(1), // spacer
-            Constraint::Min(1),    // metric sections
-        ])
-        .split(inner);
+    let has_plugins = view_model.plugin_surface().is_some();
+
+    let chunks = if has_plugins {
+        // Behind `experimental.plugins`: reserve a bottom band for the plugin
+        // panel container plus a one-row host-managed status bar for the slot.
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),                   // scope tabs
+                Constraint::Length(1),                   // spacer
+                Constraint::Min(1),                      // metric sections
+                Constraint::Length(PLUGIN_PANEL_HEIGHT), // plugin panel container
+                Constraint::Length(1),                   // host status bar (slot)
+            ])
+            .split(inner)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1), // scope tabs
+                Constraint::Length(1), // spacer
+                Constraint::Min(1),    // metric sections
+            ])
+            .split(inner)
+    };
 
     render_scope_tabs(frame, view_model, chunks[0], theme);
     render_sections(frame, view_model.current_view(), chunks[2], theme);
+
+    // Experimental Plugin Framework (X7c): composite the plugin panel container
+    // into its host-allocated `Rect` (VT-parsing the streamed ANSI frame into
+    // cells, drawing the container-owned tab strip, routing focus) and render the
+    // host-placed slot in the status-bar location. This whole block is gated on
+    // the presence of the surface, which only exists when `experimental.plugins`
+    // is on.
+    if has_plugins {
+        let plugin_area = chunks[3];
+        let status_area = chunks[4];
+        let bg = theme.bg;
+        let surface = view_model.plugin_surface_mut().expect("surface present when has_plugins");
+        // Reposition the container to its host-allocated Rect so the composited
+        // box always lands inside the reserved band.
+        surface.panels.place(plugin_area);
+        surface.panels.render(true, frame.buffer_mut(), bg);
+        if let Some(slot) = surface.status_slot.as_ref() {
+            crate::view::plugin_panel::render_slot_into(
+                slot,
+                true,
+                status_area,
+                frame.buffer_mut(),
+                bg,
+            );
+        }
+    }
 }
 
 fn render_scope_tabs(

@@ -19,6 +19,7 @@ use ah_plugin_protocol::container::{PanelContainer, Scope};
 use ah_plugin_protocol::messages::{
     ContributionEventParams, ContributionOpenParams, ContributionResizeParams,
 };
+use ah_plugin_protocol::slot::PlacedSlot;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -56,6 +57,7 @@ pub fn composite_plugin_tui_frame(
 /// draws nothing and no plugin content ever reaches the screen.
 ///
 /// [`render`]: LivePluginPanels::render
+#[derive(Debug, Clone)]
 pub struct LivePluginPanels {
     container: PanelContainer,
     /// The latest ANSI frame per contribution id (the streamed live frame).
@@ -117,6 +119,16 @@ impl LivePluginPanels {
         self.container.set_area(area)
     }
 
+    /// Reposition the container to `area` for **render-time** layout, updating
+    /// each open panel's box. Unlike [`on_resize`], this discards the
+    /// `contribution/resize` messages: the host relays those over the event path
+    /// (e.g. when the terminal resizes), whereas this is the pure layout
+    /// reposition the Analytics screen performs while drawing so the composited
+    /// box always lands in the host-allocated `Rect`.
+    pub fn place(&mut self, area: Rect) {
+        let _ = self.container.set_area(area);
+    }
+
     /// Render the container: the tab strip plus the focused panel's latest frame,
     /// composited into the content `Rect`. No-op (nothing drawn) when disabled.
     pub fn render(&self, enabled: bool, buf: &mut Buffer, default_bg: Color) {
@@ -171,6 +183,78 @@ impl LivePluginPanels {
                 x = x.saturating_add(1);
             }
         }
+    }
+}
+
+/// The Analytics screen's host-owned plugin surface (X7c): the live panel
+/// container plus the slot placed in the screen's host-managed status-bar
+/// location. Present **only** when `experimental.plugins` is on — the Analytics
+/// screen carries `Option<AnalyticsPluginSurface>` and it is `None` on the
+/// default product, so no plugin content is ever laid out or drawn when the flag
+/// is off.
+#[derive(Debug, Clone)]
+pub struct AnalyticsPluginSurface {
+    /// The live panel container composited into the screen's plugin `Rect`.
+    pub panels: LivePluginPanels,
+    /// The slot placed in the screen's host-managed status-bar location, if any.
+    pub status_slot: Option<PlacedSlot>,
+}
+
+impl AnalyticsPluginSurface {
+    /// Wrap a live panel container as the Analytics screen's plugin surface.
+    pub fn new(panels: LivePluginPanels) -> Self {
+        Self {
+            panels,
+            status_slot: None,
+        }
+    }
+
+    /// Attach a host-placed slot (already clamped + sanitized by the host slot
+    /// placer) to the status-bar location.
+    pub fn with_status_slot(mut self, slot: PlacedSlot) -> Self {
+        self.status_slot = Some(slot);
+        self
+    }
+}
+
+/// Composite a host-placed [`PlacedSlot`] into an inline `area` (the status-bar
+/// row the host manages). The slot's TUI content is already sanitized and
+/// width-clamped to its allocated box by [`ah_plugin_protocol::slot::place_slot`];
+/// this additionally clamps to `area` so the slot can never disturb the host
+/// layout. No-op when disabled or when the slot carries no TUI content.
+pub fn render_slot_into(
+    slot: &PlacedSlot,
+    enabled: bool,
+    area: Rect,
+    buf: &mut Buffer,
+    default_bg: Color,
+) {
+    if !enabled || area.width == 0 || area.height == 0 {
+        return;
+    }
+    let Some(text) = slot.tui.as_deref() else {
+        return;
+    };
+    // The host owns placement + a hard size cap: clamp the drawable width to the
+    // smaller of the allocated box and the inline area.
+    let max_w = area.width.min(slot.box_size.w);
+    let y = area.y;
+    let end = area.x.saturating_add(max_w);
+    // Clear the slot cells to the theme background first.
+    for x in area.x..end {
+        let cell = &mut buf[(x, y)];
+        cell.set_char(' ');
+        cell.set_style(Style::default().bg(default_bg));
+    }
+    let mut x = area.x;
+    for ch in text.chars() {
+        if x >= end {
+            break;
+        }
+        let cell = &mut buf[(x, y)];
+        cell.set_char(ch);
+        cell.set_style(Style::default().bg(default_bg));
+        x = x.saturating_add(1);
     }
 }
 

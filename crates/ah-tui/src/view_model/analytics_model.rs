@@ -61,6 +61,11 @@ pub struct AnalyticsViewModel {
     selected: usize,
     /// The focused session id (from the deep-link), for the title/header.
     session_id: Option<String>,
+    /// The experimental Plugin Framework surface (X7c): the live panel container
+    /// composited into the screen's plugin `Rect` plus a status-bar slot.
+    /// Present **only** when `experimental.plugins` is on; `None` on the default
+    /// product so the Analytics screen renders exactly as today with the flag off.
+    plugin_surface: Option<crate::view::plugin_panel::AnalyticsPluginSurface>,
 }
 
 impl AnalyticsViewModel {
@@ -98,12 +103,41 @@ impl AnalyticsViewModel {
             scopes,
             selected: 0,
             session_id,
+            plugin_surface: None,
         }
     }
 
     /// The focused session id (from the deep-link), if any.
     pub fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
+    }
+
+    /// Attach the experimental Plugin Framework surface (X7c). Call sites do this
+    /// **only** behind `experimental.plugins`; the default product never attaches
+    /// a surface, so the flag-off screen is unchanged.
+    pub fn attach_plugin_surface(
+        &mut self,
+        surface: crate::view::plugin_panel::AnalyticsPluginSurface,
+    ) {
+        self.plugin_surface = Some(surface);
+    }
+
+    /// The attached plugin surface, if `experimental.plugins` is on.
+    pub fn plugin_surface(&self) -> Option<&crate::view::plugin_panel::AnalyticsPluginSurface> {
+        self.plugin_surface.as_ref()
+    }
+
+    /// Mutable access to the attached plugin surface (render-time reposition +
+    /// live-frame updates).
+    pub fn plugin_surface_mut(
+        &mut self,
+    ) -> Option<&mut crate::view::plugin_panel::AnalyticsPluginSurface> {
+        self.plugin_surface.as_mut()
+    }
+
+    /// Whether the experimental plugin panel container is active on this screen.
+    pub fn plugins_enabled(&self) -> bool {
+        self.plugin_surface.is_some()
     }
 
     /// The tiers available as tabs, in display order.
