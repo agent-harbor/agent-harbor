@@ -126,6 +126,8 @@ async fn main() -> anyhow::Result<()> {
         recording_seek_rpc: None,
         earliest_buffered_byte: 0,
         backlog_floor_rx: None,
+        live_session_event_rx: None,
+        shared_view_banner: None,
     };
 
     ah_tui::agent_session_loop::run_session_viewer(deps).await

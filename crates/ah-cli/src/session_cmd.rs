@@ -1148,14 +1148,190 @@ async fn handle_session_join(config: &Config, args: SessionJoinArgs) -> Result<(
             };
             handle_session_view(config, view_args).await
         }
-        // Remote arms are wired in a later stage (rest-client join / drive /
-        // suggest). Keep the deferral honest and specific.
-        JoinTarget::RemoteShare { .. } | JoinTarget::RemoteSession { .. } => {
+        // A shared session reached through a capability token: resolve the token
+        // to its scoped descriptor, then render the live/replay `SessionEvent`
+        // stream read-only in the Agent Activity viewer (S3). `suggest` / `drive`
+        // INPUT wiring lands in S4; S3 renders every mode read-only.
+        JoinTarget::RemoteShare {
+            base_url,
+            session_id,
+            token,
+            mode_hint,
+        } => {
+            join_remote_share(
+                config,
+                &args.rest,
+                base_url,
+                session_id,
+                token,
+                mode_hint,
+                args.read_only,
+            )
+            .await
+        }
+        // A remote server session without a share token. The Stage 1 classifier
+        // never produces this variant; keep the deferral honest and specific.
+        JoinTarget::RemoteSession { .. } => {
             bail!(
-                "joining a remote shared session from the terminal is not yet implemented \
-                 (coming in a later release); for now, open the link in the WebUI"
+                "joining a non-shared remote session from the terminal is not yet implemented \
+                 (coming in a later release); for now, open it in the WebUI"
             )
         }
+    }
+}
+
+/// Join a `view` (or, read-only for now, `suggest`/`drive`) **shared session**
+/// from the terminal (`ah session join <permalink>` — Session-Sharing "ah
+/// session join" S3). Resolves the capability token to its
+/// [`SharedViewDescriptor`], opens the auth-free `/s/{id}?st=` SSE stream from
+/// history cursor 0 (replay then live tail), and renders it in the Agent
+/// Activity viewer read-only (no native view, a passive "shared session" banner).
+///
+/// The `st` token is the sole authorization for the view path — no identity
+/// headers are sent (see [`ah_rest_client::RestClient::resolve_shared`] /
+/// `stream_shared_events`). S4 adds the `suggest`/`drive` input composer; S3
+/// renders every mode read-only.
+#[allow(clippy::too_many_arguments)]
+async fn join_remote_share(
+    _config: &Config,
+    rest: &RestTargetArgs,
+    base_url: Option<String>,
+    session_id: String,
+    token: String,
+    mode_hint: Option<ah_rest_api_contract::sharing::ShareMode>,
+    read_only: bool,
+) -> Result<()> {
+    use ah_core::session_event_from_contract;
+    use futures_util::StreamExt;
+    use std::sync::Arc;
+
+    // A full permalink / scheme-link with `host=` carries the origin; the bare
+    // `--token` form requires an explicit `--server` (the S1 classifier already
+    // enforces that), so a missing base_url here is a genuine misconfiguration.
+    let base_url = base_url.context(
+        "no server origin for the shared session: pass a full permalink or add --server <URL>",
+    )?;
+    let target = rest.client_for_base_url(&base_url)?;
+    // An owned client backs both the resolve call and the SSE bridge thread
+    // (`RestClient` is cheaply cloneable and `Send`).
+    let client = Arc::new(target.rest_client().clone());
+
+    // Resolve the capability token into its scoped descriptor. A rejected token
+    // (revoked / expired / session-mismatch / insufficient-mode) or any 403
+    // surfaces as a clear user-facing message.
+    let descriptor = client
+        .resolve_shared(&session_id, &token, mode_hint)
+        .await
+        .map_err(|e| describe_share_error(&e))?;
+
+    // S3 renders read-only regardless of mode; `--read-only` is accepted and is a
+    // no-op here (there is no input to suppress yet). S4 gates the input composer
+    // on `mode`/`--read-only`.
+    let _ = read_only;
+    tracing::info!(
+        session_id = %descriptor.session_id,
+        mode = %descriptor.mode.as_str(),
+        live = descriptor.live,
+        redacted = descriptor.redacted,
+        "session join: resolved shared view descriptor"
+    );
+
+    // Bridge: drive the auth-free permalink SSE stream (history replay from
+    // cursor 0, then live tail) on a dedicated OS thread with its own
+    // current-thread runtime (mirroring `handle_session_view`'s follower thread),
+    // decode each `SessionEvent`, convert it to the `ah_core` shape the viewer
+    // folds, and forward it onto the crossbeam channel the TUI select loop reads.
+    let (session_event_tx, session_event_rx) =
+        crossbeam_channel::unbounded::<ah_core::SessionEvent>();
+    let stream_client = client.clone();
+    let stream_session_id = session_id.clone();
+    let stream_token = token.clone();
+    let bridge = std::thread::Builder::new()
+        .name("ah-session-join-share".to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    tracing::error!(error = %e, "session join: failed to build share stream runtime");
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                let mut stream = match stream_client
+                    .stream_shared_events(&stream_session_id, &stream_token, Some(0))
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::error!(error = %e, "session join: failed to open shared event stream");
+                        return;
+                    }
+                };
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(event) => {
+                            // Convert the wire contract event to the viewer's
+                            // `ah_core::SessionEvent` and forward it. A send error
+                            // means the viewer quit → stop draining.
+                            if session_event_tx.send(session_event_from_contract(event)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            // Stream end / replay complete / socket EOF: log and
+                            // stop. Dropping `session_event_tx` disconnects the
+                            // viewer's arm, which parks it on a never-channel.
+                            tracing::debug!(error = %e, "session join: shared event stream ended");
+                            break;
+                        }
+                    }
+                }
+            });
+        })
+        .context("spawning session-join share stream thread")?;
+
+    // Read-only shared view: no native PTY view, no keystroke/prompt sinks, a
+    // passive "shared session" banner. The event stream is the sole data source.
+    let deps = ah_tui::agent_session_loop::build_shared_view_session_deps(
+        &descriptor,
+        session_event_rx,
+        ah_tui::settings::Settings::default(),
+        ah_tui::theme::Theme::default(),
+    );
+    let result = ah_tui::agent_session_loop::run_session_viewer(deps).await;
+    // The bridge thread exits when its SSE stream ends or the viewer drops the
+    // receiver; join best-effort so we don't leak it.
+    let _ = bridge.join();
+    result
+}
+
+/// Render a shared-session token rejection / transport error from
+/// [`resolve_shared`](ah_rest_client::RestClient::resolve_shared) as a clear,
+/// user-facing message. A 403 (revoked / expired / session-mismatch /
+/// insufficient-mode / invalid token) surfaces the server's rejection reason
+/// with a "share link" framing; other statuses and transport failures pass their
+/// detail through.
+fn describe_share_error(err: &ah_rest_client::RestClientError) -> anyhow::Error {
+    use ah_rest_client::RestClientError;
+    match err {
+        RestClientError::ServerError { status, details } => {
+            let reason = if !details.detail.is_empty() {
+                details.detail.clone()
+            } else {
+                details.title.clone()
+            };
+            if status.as_u16() == 403 {
+                anyhow::anyhow!(
+                    "this share link does not grant access ({reason}); it may have been revoked, \
+                     expired, or been minted for a different session"
+                )
+            } else if status.as_u16() == 404 {
+                anyhow::anyhow!("shared session not found ({reason})")
+            } else {
+                anyhow::anyhow!("could not resolve the share link (HTTP {status}): {reason}")
+            }
+        }
+        other => anyhow::anyhow!("could not reach the shared session: {other}"),
     }
 }
 

@@ -7542,6 +7542,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             recording_seek_rpc: None,
             earliest_buffered_byte: 0,
             backlog_floor_rx: None,
+            // Post-record playback is not a joined shared session.
+            live_session_event_rx: None,
+            shared_view_banner: None,
         };
         // Best-effort playback; don't fail the recording if the viewer errors.
         if let Err(err) = run_session_viewer(deps).await {
