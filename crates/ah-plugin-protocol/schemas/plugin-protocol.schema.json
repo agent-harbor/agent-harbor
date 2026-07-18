@@ -65,6 +65,22 @@
     {
       "if": { "properties": { "method": { "const": "timeseries/query" } }, "required": ["method"] },
       "then": { "properties": { "params": { "$ref": "#/$defs/TimeseriesQueryParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "inbox/upsert" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/InboxUpsertParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "inbox/retract" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/InboxRetractParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "activity/item" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/ActivityItemParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "slot/frame" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/SlotFrameParams" } } }
     }
   ],
   "$defs": {
@@ -290,6 +306,114 @@
         "from": { "type": "integer", "minimum": 0 },
         "to": { "type": "integer", "minimum": 0 },
         "rollup": { "type": "string", "enum": ["sum", "avg", "raw"] }
+      },
+      "additionalProperties": true
+    },
+    "ItemLink": {
+      "type": "object",
+      "description": "A deep-link target carried by an inbox or activity item.",
+      "required": ["label", "href"],
+      "properties": {
+        "label": { "type": "string" },
+        "href": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "InboxAction": {
+      "type": "object",
+      "description": "One typed, actionable button on an inbox-item. The kind is drawn from the closed X3 vocabulary.",
+      "required": ["id", "label", "kind"],
+      "properties": {
+        "id": { "type": "string" },
+        "label": { "type": "string" },
+        "kind": { "type": "string", "enum": ["open", "approve", "snooze", "dismiss"] },
+        "href": { "type": "string" },
+        "confirm": { "type": "boolean" }
+      },
+      "additionalProperties": true
+    },
+    "InboxItem": {
+      "type": "object",
+      "description": "An actionable dashboard Input-Required inbox item upserted by an inbox-item contribution (OSS tier).",
+      "required": ["id", "kind", "title", "urgency", "state", "ts"],
+      "properties": {
+        "id": { "type": "string" },
+        "kind": { "type": "string" },
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "urgency": { "type": "string", "enum": ["low", "normal", "high", "critical"] },
+        "actions": { "type": "array", "items": { "$ref": "#/$defs/InboxAction" } },
+        "state": { "type": "string", "enum": ["pending", "done", "dismissed"] },
+        "links": { "type": "array", "items": { "$ref": "#/$defs/ItemLink" } },
+        "ts": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "InboxUpsertParams": {
+      "type": "object",
+      "description": "Host -> Core: upsert one actionable item into the dashboard inbox. Attribution is carried by contributionId.",
+      "required": ["contributionId", "item"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "item": { "$ref": "#/$defs/InboxItem" }
+      },
+      "additionalProperties": true
+    },
+    "InboxRetractParams": {
+      "type": "object",
+      "description": "Host -> Core: retract a previously-upserted inbox item.",
+      "required": ["contributionId", "itemId"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "itemId": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "ActivityFrame": {
+      "type": "object",
+      "description": "An optional size-limited per-item frame on an activity-feed item (host-sanitized).",
+      "properties": {
+        "web": { "type": "string" },
+        "tui": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "ActivityItem": {
+      "type": "object",
+      "description": "An informational per-user activity item (commercial tier). The host owns ordering and sanitization.",
+      "required": ["kind", "sortKey", "ts", "title"],
+      "properties": {
+        "id": { "type": "string" },
+        "kind": { "type": "string" },
+        "sortKey": { "type": "integer" },
+        "ts": { "type": "integer", "minimum": 0 },
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "links": { "type": "array", "items": { "$ref": "#/$defs/ItemLink" } },
+        "frame": { "$ref": "#/$defs/ActivityFrame" }
+      },
+      "additionalProperties": true
+    },
+    "ActivityItemParams": {
+      "type": "object",
+      "description": "Host -> Core: contribute one informational activity item into the per-user activity feed (commercial tier).",
+      "required": ["contributionId", "item"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "item": { "$ref": "#/$defs/ActivityItem" }
+      },
+      "additionalProperties": true
+    },
+    "SlotFrameParams": {
+      "type": "object",
+      "description": "Host -> Core: a tiny typed widget/frame for a host-managed inline location. The host clamps to the location's size limit.",
+      "required": ["contributionId", "location", "box"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "location": { "type": "string", "enum": ["status-bar", "task-card-badge", "indicator"] },
+        "web": { "type": "string" },
+        "tui": { "type": "string" },
+        "box": { "$ref": "#/$defs/Size" }
       },
       "additionalProperties": true
     }

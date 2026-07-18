@@ -21,6 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { PROTOCOL_MAJOR, type Message } from './protocol.js';
 import type { FixedClock, HostToWorker, PanelContribution, WorkerToHost } from './plugin-api.js';
+import { type Deployment, deploymentAdmitsPlugin } from './extension-points.js';
 
 /** A discovered plugin package: its directory and parsed manifest. */
 export interface DiscoveredPlugin {
@@ -70,6 +71,12 @@ export interface LoadedPlugin {
 export interface HostOptions {
   /** The resolved config JSON (or the `experimental` subtree). */
   config?: unknown;
+  /**
+   * The deployment tier this host runs on. Defaults to `'oss'` so the default
+   * product never loads a commercial-tier plugin; a commercial platform passes
+   * `'commercial'`. Mirrors the WebUI `commercialAnalytics`/`promptFeed` gate.
+   */
+  deployment?: Deployment;
   /** Directory scanned for plugin packages. */
   pluginsDir: string;
   /** Deterministic clock/seed injected into every plugin. */
@@ -138,8 +145,10 @@ export function pluginsEnabled(config: unknown): boolean {
 }
 
 export class PluginHost {
-  private readonly opts: Required<Omit<HostOptions, 'config' | 'clock' | 'workerFactory'>> &
-    Pick<HostOptions, 'config' | 'clock' | 'workerFactory'>;
+  private readonly opts: Required<
+    Omit<HostOptions, 'config' | 'clock' | 'workerFactory' | 'deployment'>
+  > &
+    Pick<HostOptions, 'config' | 'clock' | 'workerFactory'> & { deployment: Deployment };
   private loaded: LoadedPlugin[] = [];
 
   constructor(options: HostOptions) {
@@ -149,9 +158,25 @@ export class PluginHost {
       backoffBaseMs: options.backoffBaseMs ?? 5,
       sleep: options.sleep ?? ((ms: number) => new Promise(r => setTimeout(r, ms))),
       config: options.config,
+      deployment: options.deployment ?? 'oss',
       clock: options.clock ?? DEFAULT_CLOCK,
       workerFactory: options.workerFactory ?? defaultWorkerFactory(),
     };
+  }
+
+  /** The deployment tier this host runs on. */
+  deployment(): Deployment {
+    return this.opts.deployment;
+  }
+
+  /**
+   * The discovered plugins this deployment admits: on OSS, commercial-tier
+   * plugins are filtered out **structurally** so they are never loaded. This is
+   * applied before any worker is spawned — the tier gate has teeth at the load
+   * boundary, not merely at render.
+   */
+  admitted(): DiscoveredPlugin[] {
+    return this.discover().filter(d => deploymentAdmitsPlugin(this.opts.deployment, d.manifest));
   }
 
   /** Whether the framework is enabled for this host's config. */
@@ -185,7 +210,9 @@ export class PluginHost {
     this.loaded = [];
     if (!this.enabled()) return this.loaded;
 
-    for (const discovered of this.discover()) {
+    // Only iterate the plugins this deployment admits: a commercial plugin on an
+    // OSS deployment is never even considered, so no worker is spawned for it.
+    for (const discovered of this.admitted()) {
       const loaded = await this.superviseOne(discovered);
       if (loaded) this.loaded.push(loaded);
     }

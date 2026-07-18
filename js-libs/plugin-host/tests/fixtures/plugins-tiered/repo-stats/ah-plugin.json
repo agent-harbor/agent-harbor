@@ -1,0 +1,13 @@
+{
+  "id": "repo-stats",
+  "version": "0.3.0",
+  "experimental": true,
+  "main": "index.mjs",
+  "surfaces": ["web", "tui"],
+  "contributes": {
+    "panels": [{ "id": "repo-overview" }],
+    "inboxItems": [{ "id": "review-waiting", "kinds": ["pr.review-requested"] }],
+    "slots": [{ "id": "ci-badge", "location": "task-card-badge" }]
+  },
+  "capabilities": { "data": ["read"] }
+}

@@ -1,7 +1,7 @@
 ---
 title: Plugin Framework
 status: Draft (Experimental)
-last_updated: 2026-07-17
+last_updated: 2026-07-18
 ---
 
 # Plugin Framework
@@ -618,6 +618,35 @@ item is called out at the end.
    now [Cloud Setup Mixins](Cloud-Setup-Mixins.md); this spec is the Plugin
    Framework. See [Naming](#naming-extras-plugins-and-cloud-setup-mixins).
 
-**Still open (deferred to X3 UX design):** the exact `inbox-item` `actions[]`
-vocabulary and how plugin items visually coexist with agent task cards in the
-Input-Required inbox.
+**Resolved in X3 (was the last open item — the `inbox-item` UX design).**
+
+- **`actions[]` vocabulary — a small, closed, typed set.** An inbox action is
+  `{ id, label, kind, href?, confirm? }` where `kind` is one of exactly four:
+
+  | kind      | semantics                 | link (`href`) | `confirm?` | resolves state      |
+  | --------- | ------------------------- | ------------- | ---------- | ------------------- |
+  | `open`    | navigate to a link target | **required**  | no         | — (non-terminal)    |
+  | `approve` | affirm / accept           | no            | optional   | → `done`            |
+  | `snooze`  | defer, resurface later    | no            | no         | — (stays `pending`) |
+  | `dismiss` | reject / close            | no            | optional   | → `dismissed`       |
+
+  `open`/`snooze` are **non-terminal** (the item stays actionable); `approve`/
+  `dismiss` are **terminal** and resolve the item's `state`. Every click is
+  delivered to the plugin as a `contribution/event` of `type: "action"`
+  (`name` = the action id, `value` carries `itemId`/`actionKind`/`href`); the host
+  may _additionally_ follow an `open` action's link. The plugin stays the source of
+  truth and confirms a resolution with a fresh `inbox/upsert` or `inbox/retract`.
+  Unknown kinds are rejected — the vocabulary is closed so the host card render is
+  total.
+
+- **Coexistence with agent task cards.** The inbox is a **single unified list** (so
+  it is the user's whole-work-life command center), but every item declares a
+  **source**: `agent` (a session needing input — the existing task cards) or
+  `plugin:{id}` (attributed, visibly distinct via a source badge). Ordering is
+  deterministic: **`(urgency desc, source: agent-before-plugin, ts asc)`** — the
+  most urgent items lead; within an urgency band the agent's own task cards stay
+  ahead of external plugin items; oldest-first breaks the final tie. Terminal or
+  retracted items drop out of the rendered list.
+
+  Both are implemented + tested in `crates/ah-plugin-protocol`
+  (`inbox.rs::InboxModel`, `tests/inbox_item.rs`).

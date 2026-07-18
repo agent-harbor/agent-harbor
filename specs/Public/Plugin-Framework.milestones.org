@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement X3 — the inbox-item, activity-feed, and slot extension points with commercial-tier gating, building on the host capabilities layer (data.read, timeseries, secrets, webhook, poll) and tenant isolation delivered in X2.
+  :next_steps: Implement X4 — services & composition: provides/consumes with versioned interfaces and cardinality, host-brokered cross-plugin calls (service/invoke, service/result) with capability + rate-limit enforcement, the credential-ownership property, and version negotiation for service interfaces. Builds on the extension points and tier gating delivered in X3.
   :last_updated: 2026-07-18
-  :current_milestone: X2
+  :current_milestone: X3
   :executive_summary: Planned (EXPERIMENTAL): a marketplace plugin framework that lets packages contribute live UI to the Analytics screen (and later the activity feed, inbox, and inline slots) via one frame mechanism, compose through host-brokered service interfaces, and store per-plugin time series — validated end to end by an abstract repo-stats plugin over swappable forge/CI providers. All contracts are unstable until the final stabilization milestone.
   :END:
 
@@ -154,26 +154,34 @@
 
 ** X3: Inbox-Item, Activity-Feed & Slot Extension Points
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :external_prereqs: X2
    :END:
 
 *** Deliverables
-    - [ ] =inbox-item= (OSS): plugins upsert *actionable* items (kind, title, body, urgency, =actions[]=, state, links) into the dashboard Input-Required inbox (=inbox/upsert= + =inbox/retract=), attributed to their source and visibly distinct from agent task cards; action clicks arrive as =contribution/event=. This is a UI-surface contribution, NOT a [[file:Notification-Routing.md][Notification Routing]] sink/source
-    - [ ] =activity-feed= (COMMERCIAL): commercial-tier plugins contribute informational per-user activity items into the per-user activity feed; the host owns ordering/virtualization and SANITIZES item text, extending [[file:../../crates/ah-tui/tests/activity_feed_sanitization.rs][activity_feed_sanitization]] to plugin content; optional size-limited per-item frame
-    - [ ] =slot=: tiny typed widget/frame contributions in host-managed inline locations (status bar, task-card badge, indicator)
-    - [ ] Tier gating: a contribution to a commercial-tier extension point is never loaded/fetched/rendered on an OSS deployment (mirrors =commercialAnalytics=/=promptFeed= gating); the marketplace surfaces each extra's targets and tier
+    - [X] =inbox-item= (OSS): plugins upsert *actionable* items (kind, title, body, urgency, =actions[]=, state, links) into the dashboard Input-Required inbox (=inbox/upsert= + =inbox/retract=), attributed to their source and visibly distinct from agent task cards; action clicks arrive as =contribution/event=. This is a UI-surface contribution, NOT a [[file:Notification-Routing.md][Notification Routing]] sink/source (protocol messages in =crates/ah-plugin-protocol/src/messages.rs=; host model =crates/ah-plugin-protocol/src/inbox.rs= =InboxModel= — upsert/retract, source attribution, closed =actions[]= vocabulary, coexistence ordering, action→=contribution/event=)
+    - [X] =activity-feed= (COMMERCIAL): commercial-tier plugins contribute informational per-user activity items into the per-user activity feed; the host owns ordering/virtualization and SANITIZES item text, extending the [[file:../../crates/ah-tui/tests/activity_feed_sanitization.rs][activity_feed_sanitization]] discipline to plugin content (ported into =crates/ah-plugin-protocol/src/sanitize.rs= — the fast crate cannot depend on =ah-tui=, which already depends on it); optional size-limited per-item frame (host model =crates/ah-plugin-protocol/src/activity.rs= =build_activity_feed= — gated so the payload is NEVER fetched on OSS, host-ordered, sanitized)
+    - [X] =slot=: tiny typed widget/frame contributions in host-managed inline locations (status bar, task-card badge, indicator) with host-owned size limits (=crates/ah-plugin-protocol/src/slot.rs= =place_slot= — clamp to location max + sanitize on both surfaces)
+    - [X] Tier gating: a contribution to a commercial-tier extension point is never loaded/fetched/rendered on an OSS deployment (mirrors =commercialAnalytics=/=promptFeed= gating), enforced STRUCTURALLY both in the fast crate (=crates/ah-plugin-protocol/src/extensions.rs= =DeploymentTier::admit_plugins=) and at the JS host load boundary (=js-libs/plugin-host/src/extension-points.ts= + =host.ts=: an OSS deployment never spawns a worker for a commercial plugin); the manifest =contributes= keys surface each extra's targets and tier
+    - NOTE (honest deferral): the fully wired on-screen SolidJS inbox/feed cards and the ah-tui status-bar/badge slot compositing are DEFERRED (as X1 deferred the SolidJS panel shell to X5) — the item CONTRACTS, tier gating, sanitization, and protocol messages are implemented and tested here in the fast =ah-plugin-protocol= crate + JS host; =ah-tui=/=ah-rest-server= were not modified (confirmed still building). The X3 verification tests exercise the host models directly, not a rendered screen.
 
 *** Verification
     - test_name: test_inbox_item_actionable_and_attributed
+      file: crates/ah-plugin-protocol/tests/inbox_item.rs
       description: A plugin inbox item appears in the dashboard inbox with its actions[] and source attribution, visibly distinct from agent task cards; an action click is delivered as contribution/event
-      status: pending
+      status: passing
     - test_name: test_activity_feed_item_gated_and_sanitized
-      description: An activity-feed item renders on the commercial platform (host-ordered, sanitized) and is absent — never fetched — on an OSS deployment
-      status: pending
+      file: crates/ah-plugin-protocol/tests/activity_feed.rs
+      description: An activity-feed item renders on the commercial platform (host-ordered, sanitized of ANSI/control/script payloads) and is absent — never fetched, never loaded (both structural load-gating and fetch-gating) — on an OSS deployment
+      status: passing
     - test_name: test_slot_contribution_renders_inline
-      description: A slot contribution renders in its host-managed location within size limits on both surfaces
-      status: pending
+      file: crates/ah-plugin-protocol/tests/slot.rs
+      description: A slot contribution renders in its host-managed location within size limits on both surfaces (oversized/hostile requests clamped + sanitized)
+      status: passing
+    - test_name: (JS) tier gating at the host load boundary
+      file: js-libs/plugin-host/tests/extension-points.test.ts
+      description: An OSS PluginHost never spawns a worker for a commercial-tier plugin (structurally absent from the admitted set); a commercial deployment loads both; default deployment is OSS. Plus host-side item sanitization of escape/control/script content
+      status: passing
 
 ** X4: Services & Composition
    :PROPERTIES:

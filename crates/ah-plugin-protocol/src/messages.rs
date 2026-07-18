@@ -293,6 +293,166 @@ pub struct TimeseriesQueryParams {
     pub extra: Map<String, Value>,
 }
 
+// ---------------------------------------------------------------------------
+// X3 — inbox-item, activity-feed, and slot extension-point messages.
+// ---------------------------------------------------------------------------
+
+/// A deep-link target carried by an inbox or activity item.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ItemLink {
+    /// Human-readable label.
+    pub label: String,
+    /// The target href/route.
+    pub href: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// One typed, actionable button on an `inbox-item`.
+///
+/// The `kind` is drawn from the closed X3 `actions[]` vocabulary
+/// (`open` / `approve` / `snooze` / `dismiss`); see
+/// [`crate::inbox::InboxActionKind`] for the resolved semantics.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxAction {
+    /// A plugin-defined action id, echoed back in the `contribution/event`.
+    pub id: String,
+    /// The button label.
+    pub label: String,
+    /// The action kind (`open` | `approve` | `snooze` | `dismiss`).
+    pub kind: String,
+    /// For `open` actions: the link the host may follow (link semantics).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub href: Option<String>,
+    /// Whether the host must show a confirm step before delivering the action
+    /// (confirm semantics; typically set on `approve`/`dismiss`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirm: bool,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// An **actionable** dashboard inbox item, upserted by a plugin via `inbox/upsert`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxItem {
+    /// Stable per-contribution item id (the upsert/retract key).
+    pub id: String,
+    /// The plugin-defined item kind (e.g. `pr.review-requested`).
+    pub kind: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    /// `low` | `normal` | `high` | `critical`.
+    pub urgency: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<InboxAction>,
+    /// `pending` | `done` | `dismissed`.
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<ItemLink>,
+    pub ts: u64,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `inbox/upsert` — Host→Core: upsert one actionable item into the dashboard
+/// Input-Required inbox. Attribution is carried by `contributionId`
+/// (`{pluginId}:{contribId}`) so plugin items stay visibly distinct from agent
+/// task cards.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxUpsertParams {
+    pub contribution_id: String,
+    pub item: InboxItem,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `inbox/retract` — Host→Core: retract a previously-upserted inbox item.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxRetractParams {
+    pub contribution_id: String,
+    pub item_id: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// An optional size-limited per-item frame on an `activity-feed` item.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityFrame {
+    /// A size-limited HTML fragment (web) — sanitized by the host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web: Option<String>,
+    /// A size-limited ANSI terminal frame (TUI) — sanitized by the host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tui: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// An **informational** per-user activity item, contributed via `activity/item`.
+/// Commercial-tier only; the host owns ordering/virtualization and sanitizes the
+/// text. The plugin never controls where the item sorts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityItem {
+    /// Optional stable id (dedupe key); the host may synthesize one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// The plugin-defined activity kind (e.g. `review.performed`).
+    pub kind: String,
+    /// A host-honored ordering key (higher sorts later). The host owns final
+    /// ordering — this is only a hint the host folds into `(sortKey, ts)`.
+    pub sort_key: i64,
+    pub ts: u64,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<ItemLink>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<ActivityFrame>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `activity/item` — Host→Core: contribute one informational activity item into
+/// the per-user activity feed (commercial-tier).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityItemParams {
+    pub contribution_id: String,
+    pub item: ActivityItem,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `slot/frame` — Host→Core: a tiny typed widget/frame for a host-managed inline
+/// location (status bar, task-card badge, indicator). The host owns placement and
+/// enforces the location's size limit.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotFrameParams {
+    pub contribution_id: String,
+    /// `status-bar` | `task-card-badge` | `indicator`.
+    pub location: String,
+    /// The web (HTML) content of the slot, if the plugin targets web.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web: Option<String>,
+    /// The TUI (ANSI) content of the slot, if the plugin targets the TUI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tui: Option<String>,
+    /// The plugin's requested content size (the host clamps to the location max).
+    #[serde(rename = "box")]
+    pub box_size: BoxSize,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
 impl Message {
     /// Build a Core→Host notification message from typed params.
     pub fn notification<T: Serialize>(method: &str, params: &T) -> Self {
