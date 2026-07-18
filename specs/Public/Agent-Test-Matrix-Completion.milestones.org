@@ -5,8 +5,8 @@
 * Document
   :PROPERTIES:
   :status: in_progress
-  :next_steps: Execute M7..M8 in order via the orchestrated sub-agent process (impl -> verify+commit -> self-review). M4 + M5 + M6 are COMPLETE: the proxy -> AHR tool-event bridge routes non-ACP / no-native-file agents' tool activity into the REST server's events.ahr, so the gemini, qwen AND copilot ScenarioExpectation assertions fire for real. M6 (copilot) reused the same basis-B mode and the same bridge — the last non-ACP agent is now wired.
-  :current_milestone: M7 AH_INSTALLED_* export mechanism + CI runs the full per-version matrix (M6 Copilot is COMPLETE — all non-ACP / no-native-file agents are now in the AHR agreement matrix).
+  :next_steps: Execute M8 via the orchestrated sub-agent process (impl -> verify+commit -> self-review). M4 + M5 + M6 + M7 are COMPLETE: the proxy -> AHR tool-event bridge routes non-ACP / no-native-file agents' tool activity into the REST server's events.ahr, so the gemini, qwen AND copilot ScenarioExpectation assertions fire for real; and M7 now wires the per-version agreement matrices for ALL SEVEN agents into CI (.github/workflows/agent-version-matrix.yml) with the archive-coverage gate as a merge gate.
+  :current_milestone: M8 Latest version of every agent in the OTHER matrices (M7 CI wiring + AH_INSTALLED_* export are COMPLETE — the per-version matrix now runs automatically in CI, coverage gate is a merge gate).
   :last_updated: 2026-07-18
   :owner_process: orchestrated sub-agents (impl -> verify -> self-review), one milestone at a time
   :executive_summary: Close every remaining gap so the AHR session-file agreement test is the single multi-version vehicle that exercises EVERY session event type and interaction for EVERY auto-tracked agent (claude-code, codex, opencode, goose, gemini, qwen, copilot), across all in-window versions, on all platforms; and so the latest version of each agent is exercised by all the OTHER matrices too. Builds on Multi-Version-Agent-Compatibility (packaging + discovery already landed) and the opencode record-arm wiring already landed there.
@@ -211,7 +211,7 @@
 
 ** M7: AH_INSTALLED_* export mechanism + CI runs the full per-version matrix
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2, M3, M4, M5, M6
    :END:
 
@@ -597,3 +597,51 @@
     (real, 18 advertised tools incl. bash/edit/view/glob/grep) + corpus
     ~request.json~; set-diff empty; ~check-agent-archive-coverage.py~ exits 0.
     ~ah lint~ = 0 errors. No tests weakened/ignored; platform submodule untouched.
+  - 2026-07-18 M7 completed (impl): wired the per-version AHR agreement matrix
+    for ALL SEVEN auto-tracked agents into CI, with the archive-coverage gate
+    as a merge gate. (1) GENERALIZED the ~agent-matrix-env~ just recipe (was
+    opencode-only from M2): it now builds ~.#agentVersionMatrix~ once and prints
+    an ~export AH_INSTALLED_<AGENT>_VERSIONS=<;-joined store paths>~ line for
+    claude-code, codex, goose, opencode, gemini, qwen, copilot — driven off each
+    top-level ~<slug>-versions~ attrset's ~builtins.attrNames~ (so per-platform
+    reality is honoured: github agents expose only versions whose current-platform
+    asset is recorded), resolving each version's store path via
+    ~nix build --print-out-paths .#<slug>-versions."<ver>"~ (cache hits after the
+    one-shot matrix build). CI consumes it as ~eval "$(just agent-matrix-env)"~.
+    (2) ADDED ~.github/workflows/agent-version-matrix.yml~ (modelled on
+    update-agent-versions.yml + ci.yml's ~test~ job; self-hosted ~[self-hosted,
+    nixos, x86-64-v3, bare-metal]~ runner; ~metacraft-labs/nixos-modules/.github/
+    setup-nix@main~ devshell). TWO jobs by cost profile: ~archive-coverage~ (the
+    MERGE GATE — runs ~just check-agent-archive-coverage~ on EVERY ~pull_request~
+    + ~merge_group~; fast + offline, only parses agent-versions.nix +
+    toolchain-versions.env and checks ~agent-requests/<tool>/<ver>/tools.json~,
+    so it is safe to require in branch protection and blocks merge when any
+    in-window version lacks an archive); and ~agent-version-matrix~ (the HEAVY
+    job — builds ~.#agentVersionMatrix~ (~169 versions on aarch64-darwin:
+    claude-code 57, codex 14, goose 8, opencode 35, gemini 11, qwen 21,
+    copilot 23), ~eval "$(just agent-matrix-env)"~, then
+    ~just test-rust-package acp-client-runs-scenario -E
+    'test(session_file_agreement_)'~ through run-test-suite.sh — which sets
+    ~AH_TEST_RESOURCE_GUARD=1~ and builds the test binaries in the Justfile,
+    avoiding the resource-guard / webui-rebuild churn of a raw nextest invoke).
+    The heavy job is GATED OFF ordinary PR pushes (building ~169 binaries + their
+    sub-tests per push would oversubscribe the pool); it runs on ~schedule~
+    (nightly 04:00 UTC), ~workflow_dispatch~, or a PR carrying the
+    ~run-agent-matrix~ label — the rationale is documented in the workflow's
+    header comment. The coverage gate still runs on that same PR, so nothing
+    merges with a missing archive even when the heavy matrix is skipped.
+    (3) Updated this file's M7 ~:status:~ -> completed + Document
+    ~:current_milestone:~ -> M8. VERIFIED LOCALLY: ~agent-matrix-env~ recipe
+    logic proven (nix-eval attrNames resolve for all 7 agents; a 2-version
+    gemini slice emits ~export AH_INSTALLED_GEMINI_VERSIONS=/nix/store/...-gemini-cli-0.43.0;/nix/store/...-gemini-cli-0.44.0~
+    with both ~bin/gemini~ present — full 169-version realization is genuinely
+    heavy so only the per-agent shape was exercised, not a full build);
+    ~python3 scripts/check-agent-archive-coverage.py~ exits 0; the workflow YAML
+    parses (PyYAML under ~nix develop~) and passes ~prettier --check~;
+    ~ah lint~ = 0 errors on this file. NOT LOCALLY VERIFIABLE (needs a real CI
+    run): the end-to-end GitHub Actions execution of both jobs on the
+    self-hosted runner (job triggers, the label gate, the full 169-version
+    matrix build + agreement sub-tests, and branch-protection enforcement of the
+    ~archive-coverage~ status check) cannot be exercised from a workstation — the
+    workflow must run in CI to confirm those. No git commits by impl; no tests
+    weakened/ignored; platform submodule untouched.
