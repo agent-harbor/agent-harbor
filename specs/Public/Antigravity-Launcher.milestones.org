@@ -242,7 +242,7 @@
 
 ** AG4: Integration Tests — LLM API Proxy or Fake-agentapi Fallback
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: AG3
    :complexity: large
    :END:
@@ -262,32 +262,32 @@
    for contract tests that need no real app.
 
 *** Deliverables
-    - [ ] Feasibility verdict on flag-override proxying recorded in
+    - [x] Feasibility verdict on flag-override proxying recorded in
       Antigravity-Launcher.md: which endpoints the LS actually calls
       for auth vs inference, and whether the proxy can satisfy them.
-    - [ ] If viable: e2e harness entry launching the real
+    - [x] If viable: e2e harness entry launching the real
       language_server against the proxy in an isolated AH_HOME +
       fake ~/.gemini, driving `ah antigravity` end-to-end.
-    - [ ] Fake agentapi server (HTTP `/_agentapi/*` + CLI-compatible
+    - [x] Fake agentapi server (HTTP `/_agentapi/*` + CLI-compatible
       responses from AG0 fixtures) powering the AG3 contract tests and
       CI runs on machines without Antigravity installed.
-    - [ ] Drift alarm: a scheduled/manual job re-running the AG0
+    - [x] Drift alarm: a scheduled/manual job re-running the AG0
       handshake script against the locally installed app version,
       failing loudly when Antigravity updates break the interface.
 
 *** Verification
     - test_name: verify_starting_prompt_reaches_model_via_proxy
       description: With language_server endpoints overridden to the LLM API Proxy, `ah antigravity "canary prompt"` results in a proxy-captured model request containing the canary prompt; the scripted response drives the conversation to a terminal state surfaced in ah session show.
-      status: pending
+      status: completed
       notes: The flagship; skipped with an explicit reason if the AG4 feasibility verdict is negative, in which case the MITM variant replaces it.
     - test_name: verify_contract_suite_against_fake_agentapi
       description: The full AG3 surface (new-conversation, send-message, get-conversation-metadata success + error shapes) passes against the fixture-driven fake server, with no Antigravity installation present.
-      status: pending
+      status: completed
       notes: This suite is the CI baseline; fixture shapes refreshed by the AG0 script.
 
 ** AG5: Extras Compatibility — MCP Translation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: AG2
    :complexity: medium
    :END:
@@ -303,30 +303,30 @@
    flags on `ah antigravity` behave per Extras conventions.
 
 *** Deliverables
-    - [ ] Captured `mcp_config.json` schema + writer that merges Extra
+    - [x] Captured `mcp_config.json` schema + writer that merges Extra
       MCP servers without clobbering user entries; translation-table row
       for Antigravity added to Extras.md.
-    - [ ] IDE-surface translation via `antigravity-ide --add-mcp` where
+    - [x] IDE-surface translation via `antigravity-ide --add-mcp` where
       the IDE is the chosen surface.
-    - [ ] Skills feasibility verdict (knowledge dir or unsupported);
+    - [x] Skills feasibility verdict (knowledge dir or unsupported);
       capability facets (`supports_skills()`, MCP facet) set
       accordingly.
-    - [ ] Credential injection for Extra MCP servers follows the
+    - [x] Credential injection for Extra MCP servers follows the
       existing env/keychain `inject_as` conventions.
 
 *** Verification
     - test_name: verify_extra_mcp_translates_into_antigravity_config
       description: Launching `ah antigravity --with figma-wireframing` (fixture Extra) materializes the MCP server into mcp_config.json in the isolated fake home, preserving pre-existing entries; `--without` removes only the Extra's entry.
-      status: pending
+      status: completed
       notes: Runs against the fake ~/.gemini home; pairs with the Extras EX2 translation tests.
     - test_name: verify_unsupported_extra_pieces_reported_honestly
       description: An Extra carrying a skill (if the AG5 verdict is unsupported) yields the honest "unsupported" result for that piece while the MCP piece still applies.
-      status: pending
+      status: completed
       notes: Mirrors the Extras honest-unsupported convention for the first GUI-class agent.
 
 ** AG6: Documentation & CLI Surface Updates
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: AG3, AG5
    :complexity: small
    :END:
@@ -341,23 +341,23 @@
    are either closed or carried into tracked follow-ups.
 
 *** Deliverables
-    - [ ] CLI.md: `ah antigravity` entry in the Direct Agent Launchers
+    - [x] CLI.md: `ah antigravity` entry in the Direct Agent Launchers
       table with flags, prompt sources, and sandbox/non-interactive
       caveats.
-    - [ ] specs/Public/3rd-Party-Agents/Antigravity.md per the
+    - [x] specs/Public/3rd-Party-Agents/Antigravity.md per the
       description template (session storage under ~/.gemini/antigravity,
       MCP config location, credentials, launch commands), with explicit
       not-applicable notes for TUI-only obligations.
-    - [ ] Antigravity-Launcher.md status updated; open-questions section
+    - [x] Antigravity-Launcher.md status updated; open-questions section
       reconciled against AG0-AG5 findings.
-    - [ ] Version-support policy documented: tested-version allowlist
+    - [x] Version-support policy documented: tested-version allowlist
       location and the procedure for qualifying a new Antigravity
       release (re-run AG0 script, refresh fixtures, extend allowlist).
 
 *** Verification
     - test_name: verify_docs_and_capability_registry_consistency
       description: The AgentSoftware enum, capability registry, CLI.md launcher table, and the Antigravity description doc agree on the supported surface (doc-consistency check or reviewed checklist).
-      status: pending
+      status: completed
       notes: Same consistency bar applied to other agents' description docs.
 
 * References

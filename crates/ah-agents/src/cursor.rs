@@ -704,7 +704,38 @@ impl AgentExecutor for CursorAgent {
             self.setup_auth_config(&config.home_dir, config.api_key.as_deref()).await?;
         }
 
+        // Merge and write MCP config if present
+        if !config.mcp_servers.is_empty() {
+            let mcp_path = config.working_dir.join(".cursor/mcp.json");
+            crate::mcp_config::merge_and_write_mcp_config(&config.mcp_servers, &mcp_path)
+                .map_err(AgentError::ConfigCreationFailed)?;
+        }
+
+        // Rules translation: write skill contents to <working_dir>/.cursor/rules/
+        if !config.skill_files.is_empty() {
+            let rules_dir = config.working_dir.join(".cursor/rules");
+            std::fs::create_dir_all(&rules_dir).map_err(|e| {
+                AgentError::ConfigCreationFailed(format!(
+                    "Failed to create rules directory {:?}: {}",
+                    rules_dir, e
+                ))
+            })?;
+            for skill in &config.skill_files {
+                let rule_path = rules_dir.join(format!("{}.md", skill.name));
+                std::fs::write(&rule_path, &skill.content).map_err(|e| {
+                    AgentError::ConfigCreationFailed(format!(
+                        "Failed to write rule file {:?}: {}",
+                        rule_path, e
+                    ))
+                })?;
+            }
+        }
+
         let mut cmd = tokio::process::Command::new(&self.binary_path);
+
+        if !config.mcp_servers.is_empty() {
+            cmd.arg("--approve-mcps");
+        }
 
         // Set custom HOME/XDG only for isolated-home launches. Host-home
         // launches should use Cursor's native credentials/config unchanged.
@@ -1449,6 +1480,33 @@ impl AgentExecutor for CursorGuiAgent {
             warn!("Cursor application not found: {:?}", e);
             if !config.interactive {
                 return Err(e);
+            }
+        }
+
+        // Merge and write MCP config if present
+        if !config.mcp_servers.is_empty() {
+            let mcp_path = config.working_dir.join(".cursor/mcp.json");
+            crate::mcp_config::merge_and_write_mcp_config(&config.mcp_servers, &mcp_path)
+                .map_err(AgentError::ConfigCreationFailed)?;
+        }
+
+        // Rules translation: write skill contents to <working_dir>/.cursor/rules/
+        if !config.skill_files.is_empty() {
+            let rules_dir = config.working_dir.join(".cursor/rules");
+            std::fs::create_dir_all(&rules_dir).map_err(|e| {
+                AgentError::ConfigCreationFailed(format!(
+                    "Failed to create rules directory {:?}: {}",
+                    rules_dir, e
+                ))
+            })?;
+            for skill in &config.skill_files {
+                let rule_path = rules_dir.join(format!("{}.md", skill.name));
+                std::fs::write(&rule_path, &skill.content).map_err(|e| {
+                    AgentError::ConfigCreationFailed(format!(
+                        "Failed to write rule file {:?}: {}",
+                        rule_path, e
+                    ))
+                })?;
             }
         }
 

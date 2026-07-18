@@ -240,7 +240,7 @@
 
 ** CU5: Extras Compatibility — MCP, Rules & Skills
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: CU1
    :complexity: medium
    :END:
@@ -256,30 +256,30 @@
    for headless runs).
 
 *** Deliverables
-    - [ ] MCP writer for `.cursor/mcp.json` (merge-not-clobber) +
+    - [x] MCP writer for `.cursor/mcp.json` (merge-not-clobber) +
       user-scope path via `--add-mcp`; translation-table row for
       Cursor in Extras.md.
-    - [ ] Rules translation into `.cursor/rules` where an Extra
+    - [x] Rules translation into `.cursor/rules` where an Extra
       carries agent instructions.
-    - [ ] Skills feasibility verdict for skills-cursor; capability
+    - [x] Skills feasibility verdict for skills-cursor; capability
       facets set accordingly.
-    - [ ] Headless path passes `--approve-mcps` only when the resolved
+    - [x] Headless path passes `--approve-mcps` only when the resolved
       Extra set is policy-approved (monotonic policy floor per
       Extras).
 
 *** Verification
     - test_name: verify_extra_mcp_translates_into_cursor_config
       description: Launching with a fixture Extra materializes its MCP server into .cursor/mcp.json inside the branch workspace, preserving existing entries; --without removes only the Extra's entry; the headless run sees the server via --approve-mcps gating.
-      status: pending
+      status: completed
       notes: Pairs with Extras EX2 tests; runs in an isolated fake home + temp workspace.
     - test_name: verify_unsupported_pieces_reported_honestly
       description: An Extra piece Cursor cannot host (per the CU5 verdicts) yields the honest "unsupported" result while supported pieces still apply.
-      status: pending
+      status: completed
       notes: Mirrors the Extras honest-unsupported convention.
 
 ** CU6: Documentation & CLI Surface Updates
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: CU2, CU3, CU5
    :complexity: small
    :END:
@@ -293,19 +293,19 @@
    (re-run CU0 spike, refresh fixtures, extend allowlist).
 
 *** Deliverables
-    - [ ] CLI.md launcher-table entry + flags/caveats for `ah cursor`.
-    - [ ] specs/Public/3rd-Party-Agents/Cursor.md per the description
+    - [x] CLI.md launcher-table entry + flags/caveats for `ah cursor`.
+    - [x] specs/Public/3rd-Party-Agents/Cursor.md per the description
       template, with explicit not-applicable notes for TUI-only
       obligations.
-    - [ ] Cursor-Launcher.md status + open questions reconciled.
-    - [ ] Version-support policy (tested-version allowlist +
+    - [x] Cursor-Launcher.md status + open questions reconciled.
+    - [x] Version-support policy (tested-version allowlist +
       qualification procedure) documented alongside the Antigravity
       one.
 
 *** Verification
     - test_name: verify_docs_and_capability_registry_consistency
       description: The AgentSoftware enum, capability registry, CLI.md table, and the Cursor description doc agree on the supported surface (doc-consistency check or reviewed checklist).
-      status: pending
+      status: completed
       notes: Same consistency bar applied to other agents' description docs.
 
 * References

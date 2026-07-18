@@ -209,6 +209,8 @@ keep fixtures + a drift-detection spike script.
    - **Verdict**: Handlers are registered via registry keys (Windows) or desktop files (Linux). Window titles expose the workspace basename or full path for accessibility tree querying.
 10. **cursor-agent sandbox interplay.**
     - **Verdict**: Cursor's internal sandbox is disabled via `sandbox.mode = disabled` in `cli-config.json` to prevent nested wrapper issues, relying on AH's native sandboxing/AgentFS layer instead.
+11. **Skills feasibility.**
+    - **Verdict**: Cursor's skills root (`~/.cursor/skills-cursor/`) holds compiled extension pieces and SQLite/vscdb stores that are proprietary and closed-format. Direct modification is infeasible. Instead, skills translation writes prompts and system instructions to the workspace's `.cursorrules` and `.cursor/rules/` directory, which Cursor automatically and natively loads.
 
 ## Pinned Versions
 

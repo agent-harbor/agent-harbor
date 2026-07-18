@@ -739,13 +739,21 @@ impl AgentSoftware {
             | Self::Qwen
             | Self::Grok
             | Self::Amp
-            | AgentSoftware::AntiGravity
-            | AgentSoftware::Antigravity => ExtraTranslationCapability {
+            | AgentSoftware::AntiGravity => ExtraTranslationCapability {
                 skills: ExtraPieceSupport::Unverified,
                 mcp: ExtraPieceSupport::Unverified,
                 plugins: ExtraPieceSupport::Unverified,
                 verified_version: "unverified",
                 last_verified: "2026-07-13",
+            },
+            AgentSoftware::Antigravity => ExtraTranslationCapability {
+                skills: ExtraPieceSupport::Unsupported,
+                mcp: ExtraPieceSupport::Supported {
+                    native_surface: "~/.gemini/config/mcp_config.json",
+                },
+                plugins: ExtraPieceSupport::Unsupported,
+                verified_version: "Antigravity 2.2.1",
+                last_verified: "2026-07-17",
             },
             // The generic ACP bridge and cloud browser-automation adapters have
             // no local materialization surface: a piece cannot be hosted here.

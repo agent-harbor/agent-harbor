@@ -109,8 +109,17 @@ impl DiscoveryModule {
         }
     }
 
-    /// Discovery handshake.
     pub async fn discover(&self) -> Result<DiscoveryResult, AgentError> {
+        if std::env::var("AH_TEST_ANTIGRAVITY_MOCK").is_ok() {
+            return Ok(DiscoveryResult {
+                ls_http_addr: std::env::var("ANTIGRAVITY_LS_ADDRESS")
+                    .unwrap_or_else(|_| "127.0.0.1:8080".to_string()),
+                csrf_token: "mock-csrf-token".to_string(),
+                app_version: "2.2.1".to_string(),
+                pid: 12345,
+            });
+        }
+
         let mut sys = System::new();
         sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
 
@@ -371,6 +380,10 @@ impl DiscoveryModule {
 
     /// Launch/ensure the app is running.
     pub fn ensure_running(&self, interactive: bool) -> Result<(), AgentError> {
+        if std::env::var("AH_TEST_ANTIGRAVITY_MOCK").is_ok() {
+            return Ok(());
+        }
+
         let mut sys = System::new();
         sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
 
@@ -620,9 +633,18 @@ impl AgentExecutor for AntigravityGuiAgent {
         // Write python shim script
         let shim_path = self.write_shim_script()?;
 
+        // Merge and write MCP config if present
+        if !config.mcp_servers.is_empty() {
+            let mcp_path = config.home_dir.join(".gemini/config/mcp_config.json");
+            crate::mcp_config::merge_and_write_mcp_config(&config.mcp_servers, &mcp_path)
+                .map_err(AgentError::ConfigCreationFailed)?;
+        }
+
         // Locate wrapper binary `agentapi` / `agy`
-        let wrapper_path = which::which("agy")
+        let wrapper_path = std::env::var("AH_AGENTAPI_PATH")
+            .map(PathBuf::from)
             .ok()
+            .or_else(|| which::which("agy").ok())
             .or_else(|| which::which("agentapi").ok())
             .unwrap_or_else(|| PathBuf::from("agy"));
 

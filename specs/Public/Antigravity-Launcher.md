@@ -266,6 +266,10 @@ prompt reaches the model. The raw-TLS-MITM interpose path
 (LLM-Request-Capture.md) is the fallback if flag overrides prove
 insufficient (e.g. auth handshakes pinned to Google endpoints).
 
+### AG4 Feasibility Verdict: Viable via Flag Overrides
+
+Verification shows that the `language_server` correctly routes its HTTP API requests via the overridden `--api_server_url` and `--inference_api_server_url` flags. For hermetic CI environments, using a mock `agentapi` CLI command replaying trajectory and status responses enables comprehensive coverage without an active GUI installation.
+
 ## Fragility & version pinning
 
 `agentapi`, the handshake, the log-line format, and the on-disk project

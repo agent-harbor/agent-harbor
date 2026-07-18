@@ -154,6 +154,54 @@ fn verify_extra_translator_materializes_native_artifacts() {
         assert!(!mcp_path.exists());
     }
 
+    // ---- Cursor (GUI): .cursor/mcp.json ----------------------------------
+    {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let outcome = translate(&sources, AgentSoftware::Cursor, "Cursor 3.11.19").unwrap();
+        assert!(
+            outcome.is_fully_supported(),
+            "Cursor GUI hosts skills + MCP; got: {:?}",
+            outcome.unsupported
+        );
+        materialize(&outcome, root).unwrap();
+
+        let mcp_path = root.join(".cursor/mcp.json");
+        assert!(mcp_path.is_file(), ".cursor/mcp.json must exist");
+        let mcp = read_mcp_servers(&mcp_path);
+        let figma = mcp.mcp_servers.get("figma").expect("figma server present");
+        assert_eq!(figma.url.as_deref(), Some("https://mcp.figma.com/mcp"));
+
+        let skill_path = root.join(".cursor/skills/figma-wireframing/SKILL.md");
+        assert!(skill_path.is_file(), "Cursor skill file must exist");
+
+        teardown(&outcome, root).unwrap();
+        assert!(!mcp_path.exists());
+    }
+
+    // ---- Antigravity (GUI): .gemini/config/mcp_config.json ----------------
+    {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let outcome = translate(&sources, AgentSoftware::Antigravity, "Antigravity 2.2.1").unwrap();
+        assert!(
+            outcome.unsupported.iter().any(|d| d.piece == ExtraPieceKind::Skill),
+            "Antigravity must honestly report the unhostable skill"
+        );
+        assert_eq!(outcome.mcp_servers.len(), 1, "one MCP server");
+
+        materialize(&outcome, root).unwrap();
+
+        let mcp_path = root.join(".gemini/config/mcp_config.json");
+        assert!(mcp_path.is_file(), "Antigravity MCP config must exist");
+        let mcp = read_mcp_servers(&mcp_path);
+        let figma = mcp.mcp_servers.get("figma").expect("figma server present");
+        assert_eq!(figma.url.as_deref(), Some("https://mcp.figma.com/mcp"));
+
+        teardown(&outcome, root).unwrap();
+        assert!(!mcp_path.exists());
+    }
+
     // ---- Codex: config.toml ----------------------------------------------
     {
         let root = tempfile::tempdir().unwrap();

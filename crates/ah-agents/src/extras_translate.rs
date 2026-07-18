@@ -42,7 +42,7 @@ use ah_extras::{
     Credential, CredentialKind, Extra, InjectTarget, McpServer, Plugin, interpolate_options,
 };
 
-use crate::mcp_config::{McpServerConfig, McpTransportType, write_mcp_config_file};
+use crate::mcp_config::{McpServerConfig, McpTransportType, merge_and_write_mcp_config};
 use crate::traits::{AgentLaunchConfig, SkillConfig};
 
 /// The env-var value prefix used to stand in for a not-yet-resolved Extra
@@ -460,7 +460,7 @@ pub fn materialize(
             }
             match format {
                 McpConfigFormat::Json => {
-                    write_mcp_config_file(&outcome.mcp_servers, &path).map_err(|message| {
+                    merge_and_write_mcp_config(&outcome.mcp_servers, &path).map_err(|message| {
                         TranslationError::Materialize {
                             path: path.clone(),
                             message,
@@ -761,7 +761,9 @@ pub(crate) fn skills_root_for(agent: AgentSoftware, root: &Path) -> Option<PathB
     match agent {
         AgentSoftware::Claude => Some(root.join(".claude").join("skills")),
         AgentSoftware::Codex => Some(root.join(".codex").join("skills")),
-        AgentSoftware::CursorCli => Some(root.join(".cursor").join("skills")),
+        AgentSoftware::CursorCli | AgentSoftware::Cursor => {
+            Some(root.join(".cursor").join("skills"))
+        }
         _ => None,
     }
 }
@@ -789,13 +791,17 @@ fn mcp_config_target(agent: AgentSoftware, root: &Path) -> Option<McpConfigTarge
             path: root.join(".mcp.json"),
             format: McpConfigFormat::Json,
         }),
-        AgentSoftware::CursorCli => Some(McpConfigTarget {
+        AgentSoftware::CursorCli | AgentSoftware::Cursor => Some(McpConfigTarget {
             path: root.join(".cursor").join("mcp.json"),
             format: McpConfigFormat::Json,
         }),
         AgentSoftware::Codex => Some(McpConfigTarget {
             path: root.join(".codex").join("config.toml"),
             format: McpConfigFormat::CodexToml,
+        }),
+        AgentSoftware::Antigravity => Some(McpConfigTarget {
+            path: root.join(".gemini").join("config").join("mcp_config.json"),
+            format: McpConfigFormat::Json,
         }),
         _ => None,
     }

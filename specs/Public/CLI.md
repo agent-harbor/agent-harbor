@@ -6902,7 +6902,7 @@ OPTIONS
   --accessibility         Run the accessibility reviewer.
   --agent <TYPE>          Agent software for reviews (default: claude)
                            Supported direct launchers include claude, codex,
-                           copilot, gemini, opencode, qwen, cursor, goose, amp,
+                           copilot, gemini, opencode, qwen, cursor, antigravity, goose, amp,
                            and supported cloud variants. ACP is not supported.
   --model <MODEL>         Model override
   --account <NAME>        Credential account for the selected agent launcher
