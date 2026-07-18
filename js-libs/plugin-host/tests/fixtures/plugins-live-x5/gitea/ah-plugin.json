@@ -1,0 +1,10 @@
+{
+  "id": "gitea",
+  "version": "0.1.0",
+  "experimental": true,
+  "main": "index.mjs",
+  "provides": [
+    { "interface": "forge.provider", "version": "1.0", "impl": "GiteaForge", "forge": "gitea" }
+  ],
+  "capabilities": { "network": ["gitea.example.com"], "secrets": ["forge_token"] }
+}

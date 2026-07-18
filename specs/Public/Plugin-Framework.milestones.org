@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement X5 — the repo-stats worked example plus its providers: define the forge.provider / ci.provider interfaces (drafted in Forge-CI-Provider-Contracts.md) as concrete provider plugins over the X4 service registry, the CI per-file custom-metrics scheme, and the platform-agnostic repo-stats aggregator that composes them through the host-brokered registry handle with zero platform-specific code. Builds on the services & composition layer delivered in X4.
+  :next_steps: Implement X6 — freeze v1 of the Plugin Protocol, the four extension-point contracts, and the (now proven) forge.provider / ci.provider service interfaces; ship the conformance/mock harness that graduates the T0 schema + golden-packet tiers into a published, versioned contract test-kit; and finalize Extras marketplace packaging (install/enable/disable/capability-grant flows + version-compatibility checks). Builds on the repo-stats worked example delivered in X5.
   :last_updated: 2026-07-18
-  :current_milestone: X4
+  :current_milestone: X5
   :executive_summary: Planned (EXPERIMENTAL): a marketplace plugin framework that lets packages contribute live UI to the Analytics screen (and later the activity feed, inbox, and inline slots) via one frame mechanism, compose through host-brokered service interfaces, and store per-plugin time series — validated end to end by an abstract repo-stats plugin over swappable forge/CI providers. All contracts are unstable until the final stabilization milestone.
   :END:
 
@@ -211,27 +211,31 @@
 
 ** X5: repo-stats Worked Example + Providers + CI Metrics
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :external_prereqs: X3, X4
    :END:
 
 *** Deliverables
-    - [ ] The =forge.provider= and =ci.provider= interfaces (defined by repo-stats initially; drafted in [[file:Forge-CI-Provider-Contracts.md][Forge & CI Provider Contracts]])
-    - [ ] =github= (and one more, e.g. =gitlab=) provider plugins: own the tokens/egress/webhooks, normalize commits/PRs/reviewers/PR-events into the common model
-    - [ ] A =ci-x= provider plugin: job status, durations, and ingestion of the CI custom-metrics artifacts
-    - [ ] The CI per-file custom-metrics scheme: =.ah/metrics/*.jsonl= records ({metric, value, unit?, file?, labels?, ts?}), OpenMetrics-compatible, ingested into the timeseries store keyed by (plugin, project, file, metric)
-    - [ ] The =repo-stats= aggregator: panel (merged commits/PRs, PRs-waiting-for-review series, reviewer stats, CI status + series, avg CI job time per project + series, custom-metric series), feed items (pr.merged, ci.failed), notification sources (review-waiting, ci-broken) — with zero platform-specific code
+    - [X] The =forge.provider= and =ci.provider= interfaces (defined by repo-stats initially; drafted in [[file:Forge-CI-Provider-Contracts.md][Forge & CI Provider Contracts]]) — normalized model + capabilities implemented in =crates/ah-plugin-protocol/src/providers.rs=; the wire =forge.provider@1= / =ci.provider@1= methods answered by real provider workers in =js-libs/plugin-host/tests/fixtures/plugins-live-x5/{github,gitlab,ci-x,gitea}=
+    - [X] =github= + =gitlab= provider plugins: own the token/egress/webhook and normalize commits/PRs/reviewers into the common model from RECORDED API-response fixtures (T1 discipline, no live network) — Rust normalizers =normalize_github=/=normalize_gitlab= (=providers.rs=) + live worker plugins that hold the secret (injected only into the provider worker) and answer brokered calls
+    - [X] A =ci-x= provider plugin: run/job status, durations, and =fetchMetrics= over the CI custom-metrics artifact (=providers.rs= =normalize_ci_runs=/=ci_provider_handler= + =plugins-live-x5/ci-x=)
+    - [X] The CI per-file custom-metrics scheme: =.ah/metrics/*.jsonl= records ({metric, value, unit?, file?, labels?, ts?}) parsed (=parse_metrics_jsonl=) and ingested (=ingest_ci_metrics=) into the X2 timeseries store keyed by =(plugin, project, file, metric)= (series name =project/file/metric=), queryable per file
+    - [X] The =repo-stats= aggregator: platform-agnostic (ZERO forge-/CI-vendor code, asserted at the source level) panel (merged commits/PRs, PRs-waiting-for-review spans, human-reviewer stats, CI status, avg CI job time per project, custom-metric count) + actionable =inbox-item=s (pr.review-requested, ci.broken) computed ONLY through the X4 registry handle — Rust =crates/ah-plugin-protocol/src/repo_stats.rs= + the live consumer =plugins-live-x5/repo-stats/index.mjs=. NOTE (honest deferral): the on-screen SolidJS Analytics-route panel/inbox card rendering remains DEFERRED (as in X1/X3); X5 delivers + tests the data/composition/live-worker delivery, not a rendered SolidJS screen. The optional commercial =work-activity= sibling was not added in X5 (the tier-targeting seam is already proven by X3).
+    - [X] LIVE delivery (X4's deferred half made real): repo-stats consumes providers through the registry over LIVE =worker_threads= =service/invoke= / =service/result= — real provider workers answering real wire messages via the host broker (=js-libs/plugin-host/src/live-services.ts= =LiveServiceHost= + =src/worker.mjs= service round-trip), proven end to end with distinct non-main worker thread ids + the brokered audit log
 
 *** Verification
     - test_name: test_repo_stats_renders_over_swappable_providers
-      description: repo-stats produces its panel/feed/notification contributions using only the provider registry, unchanged when a second forge provider is added
-      status: pending
+      file: crates/ah-plugin-protocol/tests/repo_stats.rs (golden, in-process registry) + js-libs/plugin-host/tests/repo-stats-live.test.ts (LIVE worker_threads)
+      description: repo-stats produces its panel + inbox contributions using only the provider registry, unchanged when a second forge provider is added; the live variant proves real workers over the wire (brokered audit log + distinct worker thread ids)
+      status: passing
     - test_name: test_ci_per_file_metrics_ingested_as_timeseries
-      description: A .ah/metrics JSONL artifact with per-file records is ingested and queryable as per-file time series
-      status: pending
+      file: crates/ah-plugin-protocol/tests/repo_stats.rs
+      description: A .ah/metrics JSONL artifact with per-file records is ingested into the X2 plugin-namespaced timeseries store keyed by (plugin, project, file, metric) and is queryable per file (two coverage points for src/router.rs, isolated from src/store.rs and the webui bundle metric)
+      status: passing
     - test_name: test_new_forge_added_without_aggregator_change
-      description: Installing an additional forge.provider plugin surfaces its repos in repo-stats with no change to the repo-stats package
-      status: pending
+      file: crates/ah-plugin-protocol/tests/repo_stats.rs + js-libs/plugin-host/tests/repo-stats-live.test.ts
+      description: Installing an additional forge.provider plugin (a brand-new gitea package) surfaces its repos in repo-stats with NO change to the byte-identical repo-stats source, asserted at the source level (the aggregator names no platform) and behaviorally (the new forge's repo appears)
+      status: passing
 
 ** X6: Stabilize v1 Contracts
    :PROPERTIES:

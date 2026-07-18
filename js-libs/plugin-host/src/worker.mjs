@@ -11,19 +11,32 @@
  * `onEvent` handler, which updates state and pushes new frames — the LiveView
  * round-trip. Plugin code runs only here, never in the browser.
  *
+ * X5 makes it **composable**: a plugin may `provide` a service (answering
+ * host-brokered `service/invoke` calls in this worker with its own secrets) and/or
+ * `consume` one (asking the host broker to enumerate providers and invoke their
+ * methods over a real `service/invoke` → `service/result` round-trip). All calls
+ * are mediated by the host — there is no peer-to-peer channel between workers.
+ *
  * Written as plain ESM JavaScript (not TypeScript) so it can be spawned directly
  * as a worker_threads entry without a TypeScript loader.
  */
 
-import { parentPort, workerData } from 'node:worker_threads';
+import { parentPort, workerData, threadId } from 'node:worker_threads';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 /** The plugin's registered event handler, if any. */
 let eventHandler;
+/** The plugin's registered `service/invoke` handler, if any (provider role). */
+let serviceHandler;
+/** Pending consumer round-trips, keyed by callId / queryId. */
+const pendingCalls = new Map();
+const pendingQueries = new Map();
+let seq = 0;
 
 async function run() {
-  const { pluginDir, main, pluginId, clock } = workerData;
+  const { pluginDir, main, pluginId, clock, secrets } = workerData;
+  const ownSecrets = secrets ?? {};
 
   const modUrl = pathToFileURL(join(pluginDir, main)).href;
   const mod = await import(modUrl);
@@ -35,6 +48,7 @@ async function run() {
   const ctx = {
     pluginId,
     clock,
+    threadId,
     registerPanel(panel) {
       parentPort.postMessage({ type: 'registerPanel', pluginId, panel });
       return `${pluginId}:${panel.id}`;
@@ -48,24 +62,91 @@ async function run() {
     onEvent(handler) {
       eventHandler = handler;
     },
+    // --- X5: services & composition ---
+    onServiceInvoke(handler) {
+      serviceHandler = handler;
+    },
+    secret(name) {
+      return ownSecrets[name];
+    },
+    upsertInbox(contributionId, item) {
+      parentPort.postMessage({ type: 'inboxUpsert', contributionId, item });
+    },
+    listProviders(iface, repo) {
+      const queryId = `q${pluginId}-${seq++}`;
+      return new Promise(resolve => {
+        pendingQueries.set(queryId, resolve);
+        parentPort.postMessage({ type: 'listProviders', queryId, interface: iface, repo });
+      });
+    },
+    invokeService(iface, provider, method, args) {
+      const callId = `c${pluginId}-${seq++}`;
+      return new Promise((resolve, reject) => {
+        pendingCalls.set(callId, { resolve, reject });
+        parentPort.postMessage({
+          type: 'serviceCall',
+          callId,
+          interface: iface,
+          provider,
+          method,
+          args,
+        });
+      });
+    },
   };
 
-  // Listen for events the host forwards down. Registered before `ready` so no
-  // event can race activation; the listener also keeps the worker thread alive.
+  // Listen for messages the host forwards down. Registered before `ready` so no
+  // message can race activation; the listener also keeps the worker thread alive.
   parentPort.on('message', msg => {
-    if (msg && msg.type === 'event' && typeof eventHandler === 'function') {
-      Promise.resolve()
-        .then(() => eventHandler(msg.event))
-        .catch(err => {
-          try {
+    if (!msg || typeof msg !== 'object') return;
+    switch (msg.type) {
+      case 'event':
+        if (typeof eventHandler === 'function') {
+          Promise.resolve()
+            .then(() => eventHandler(msg.event))
+            .catch(reportError);
+        }
+        break;
+      case 'serviceInvoke':
+        // Provider role: answer a brokered service/invoke in THIS worker.
+        Promise.resolve()
+          .then(() => {
+            if (typeof serviceHandler !== 'function') {
+              throw new Error(`plugin ${pluginId} provides no service handler`);
+            }
+            return serviceHandler(msg.method, msg.args);
+          })
+          .then(value => {
+            parentPort.postMessage({ type: 'serviceResult', requestId: msg.requestId, value });
+          })
+          .catch(err => {
             parentPort.postMessage({
-              type: 'error',
-              message: String(err && err.message ? err.message : err),
+              type: 'serviceResult',
+              requestId: msg.requestId,
+              error: String(err && err.message ? err.message : err),
             });
-          } catch {
-            // parentPort may be gone; ignore.
-          }
-        });
+          });
+        break;
+      case 'serviceResponse': {
+        // Consumer role: a brokered call resolved.
+        const pending = pendingCalls.get(msg.callId);
+        if (pending) {
+          pendingCalls.delete(msg.callId);
+          if (msg.ok) pending.resolve(msg.value);
+          else pending.reject(new Error(msg.error ?? 'service call denied'));
+        }
+        break;
+      }
+      case 'providersList': {
+        const resolve = pendingQueries.get(msg.queryId);
+        if (resolve) {
+          pendingQueries.delete(msg.queryId);
+          resolve(msg.providers ?? []);
+        }
+        break;
+      }
+      default:
+        break;
     }
   });
 
@@ -73,15 +154,19 @@ async function run() {
   parentPort.postMessage({ type: 'ready' });
 }
 
-run().catch(err => {
+function reportError(err) {
   try {
     parentPort.postMessage({
       type: 'error',
       message: String(err && err.message ? err.message : err),
     });
   } catch {
-    // parentPort may be gone; fall through to a hard non-zero exit.
+    // parentPort may be gone; ignore.
   }
+}
+
+run().catch(err => {
+  reportError(err);
   // A non-zero exit signals a crash the host supervisor restarts with backoff.
   process.exit(1);
 });

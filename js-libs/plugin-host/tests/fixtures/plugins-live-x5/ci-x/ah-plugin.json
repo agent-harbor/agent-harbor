@@ -1,0 +1,8 @@
+{
+  "id": "ci-x",
+  "version": "0.5.0",
+  "experimental": true,
+  "main": "index.mjs",
+  "provides": [{ "interface": "ci.provider", "version": "1.0", "impl": "CiXProvider" }],
+  "capabilities": { "network": ["ci.example.com"], "secrets": ["ci_token"] }
+}

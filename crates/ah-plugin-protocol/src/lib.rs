@@ -29,7 +29,9 @@ pub mod host_data;
 pub mod inbox;
 pub mod messages;
 pub mod poll;
+pub mod providers;
 pub mod relay;
+pub mod repo_stats;
 pub mod sanitize;
 pub mod schema;
 pub mod secrets;
@@ -61,6 +63,16 @@ pub use messages::{
     TimeseriesQueryParams, negotiate,
 };
 pub use poll::{CursorStore, InMemoryCursorStore, PollCursor, PollItem, PollScheduler};
+pub use providers::{
+    CiConclusion, CiData, CiJob, CiRun, Commit, ForgeData, MetricRecord, PrState, PullRequest,
+    Review, ReviewDecision, UserKind, UserRef, ci_metric_series, ci_provider_handler,
+    forge_provider_handler, ingest_ci_metrics, iso8601_to_unix, normalize_ci_runs,
+    normalize_github, normalize_gitlab, parse_metrics_jsonl,
+};
+pub use repo_stats::{
+    CiStatusEntry, RepoStatsReport, ReviewerStat, WaitingSpan, build_inbox_items, compute,
+    render_tui_panel, render_web_panel,
+};
 pub use sanitize::{is_neutralized, sanitize_item_text};
 pub use secrets::SecretStore;
 pub use services::{

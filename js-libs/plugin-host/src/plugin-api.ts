@@ -41,6 +41,18 @@ export interface ContributionEvent {
 /** A handler a plugin registers to react to `contribution/event`s. */
 export type ContributionEventHandler = (event: ContributionEvent) => void | Promise<void>;
 
+// The canonical `RepoRef` / `ProviderRef` live in `services.ts`; re-use them so a
+// consumer sees one shape across the batch and live paths (imported, not
+// re-exported, to keep a single export site).
+import type { ProviderRef, RepoRef } from './services.js';
+
+/**
+ * A provider's `service/invoke` handler (X4/X5). Runs **in the provider's own
+ * worker** with the provider's secrets; answers a brokered call with normalized
+ * data. May be async.
+ */
+export type ServiceInvokeHandler = (method: string, args: unknown) => unknown | Promise<unknown>;
+
 /** The context handed to a plugin's `activate` function. */
 export interface PluginContext {
   readonly pluginId: string;
@@ -57,6 +69,33 @@ export interface PluginContext {
    * — and typically updates state and pushes a new frame (the LiveView loop).
    */
   onEvent(handler: ContributionEventHandler): void;
+
+  // --- X5: services & composition over live worker_threads ---
+
+  /**
+   * (Provider) Register the handler for brokered `service/invoke` calls. The host
+   * routes a consumer's call to this handler, which runs in THIS worker with this
+   * plugin's own secrets, and returns normalized data.
+   */
+  onServiceInvoke(handler: ServiceInvokeHandler): void;
+  /**
+   * (Provider) Read one of this plugin's own granted secrets (injected by the
+   * host into this worker only). The consumer never receives these.
+   */
+  secret(name: string): string | undefined;
+  /**
+   * (Consumer) The registry handle over the wire: enumerate the providers of an
+   * interface, optionally filtered to those supporting `repo`
+   * (`forges.detect(repo)`). Round-trips to the host broker.
+   */
+  listProviders(iface: string, repo?: RepoRef): Promise<ProviderRef[]>;
+  /**
+   * (Consumer) Invoke a provider method through the host broker over a real
+   * `service/invoke` → `service/result` round-trip. Never peer-to-peer.
+   */
+  invokeService(iface: string, provider: string, method: string, args: unknown): Promise<unknown>;
+  /** (Consumer) Upsert an actionable inbox item (attributed to this plugin). */
+  upsertInbox(contributionId: string, item: unknown): void;
 }
 
 /** A plugin module exports `activate(ctx)`. */
@@ -70,9 +109,29 @@ export type WorkerToHost =
   | { type: 'webFrame'; contributionId: string; html: string; morph: 'outer' | 'inner' }
   | { type: 'tuiFrame'; contributionId: string; ansi: string }
   | { type: 'ready' }
-  | { type: 'error'; message: string };
+  | { type: 'error'; message: string }
+  // X5 — services & composition:
+  | { type: 'inboxUpsert'; contributionId: string; item: unknown }
+  // (consumer) ask the host broker to enumerate/detect providers:
+  | { type: 'listProviders'; queryId: string; interface: string; repo?: RepoRef }
+  // (consumer) invoke a provider method through the broker:
+  | {
+      type: 'serviceCall';
+      callId: string;
+      interface: string;
+      provider: string;
+      method: string;
+      args: unknown;
+    }
+  // (provider) answer a brokered service/invoke:
+  | { type: 'serviceResult'; requestId: string; value?: unknown; error?: string };
 
 /** Messages the host sends down to a worker. */
 export type HostToWorker =
   | { type: 'activate'; pluginId: string; clock: FixedClock }
-  | { type: 'event'; event: ContributionEvent };
+  | { type: 'event'; event: ContributionEvent }
+  // X5:
+  | { type: 'providersList'; queryId: string; providers: ProviderRef[] }
+  | { type: 'serviceResponse'; callId: string; ok: boolean; value?: unknown; error?: string }
+  // (provider) a brokered service/invoke to answer:
+  | { type: 'serviceInvoke'; requestId: string; interface: string; method: string; args: unknown };

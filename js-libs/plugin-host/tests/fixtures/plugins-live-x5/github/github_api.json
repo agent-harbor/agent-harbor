@@ -1,0 +1,16 @@
+{
+  "repos": [{ "owner": "acme", "name": "core" }],
+  "commits": [
+    { "sha": "a1", "author": { "login": "alice", "type": "User" }, "committed_at": "2026-07-10T09:00:00Z", "merged_at": "2026-07-10T12:00:00Z" },
+    { "sha": "a2", "author": { "login": "bob", "type": "User" }, "committed_at": "2026-07-11T09:00:00Z", "merged_at": "2026-07-11T15:00:00Z" },
+    { "sha": "a3", "author": { "login": "alice", "type": "User" }, "committed_at": "2026-07-12T09:00:00Z" }
+  ],
+  "pullRequests": [
+    { "number": 101, "title": "Add router", "html_url": "https://github.com/acme/core/pull/101", "user": { "login": "alice", "type": "User" }, "merged_at": "2026-07-10T12:00:00Z", "state": "closed", "review_requested_at": "2026-07-10T08:00:00Z", "first_review_at": "2026-07-10T10:00:00Z" },
+    { "number": 102, "title": "Refactor store", "html_url": "https://github.com/acme/core/pull/102", "user": { "login": "bob", "type": "User" }, "state": "open", "review_requested_at": "2026-07-13T08:00:00Z" }
+  ],
+  "reviews": [
+    { "pull_number": 101, "user": { "login": "carol", "type": "User" }, "state": "APPROVED", "submitted_at": "2026-07-10T10:00:00Z" },
+    { "pull_number": 101, "user": { "login": "dependabot", "type": "bot" }, "state": "COMMENTED", "submitted_at": "2026-07-10T10:05:00Z" }
+  ]
+}
