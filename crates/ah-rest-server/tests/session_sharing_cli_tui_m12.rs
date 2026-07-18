@@ -341,3 +341,92 @@ async fn e2e_cli_and_tui_share_reuse_webui_endpoints() {
 
     handle.abort();
 }
+
+/// `ah session join <permalink>` terminal counterpart (Session-Sharing "ah
+/// session join" S3): a `view` link minted on the server is joined through the
+/// **rest-client joiner** the CLI uses — `RestClient::resolve_shared` returns the
+/// scoped `SharedViewDescriptor`, and `RestClient::stream_shared_events` (the
+/// auth-free `/s/{id}?st=` SSE) replays the seeded session events from cursor 0.
+/// This is the terminal analog of `e2e_cli_and_tui_share_reuse_webui_endpoints`,
+/// exercising the exact client methods the `join_remote_share` command drives
+/// (the TUI render itself is covered headlessly by the `shared_view_join`
+/// ah-tui test — the binary path needs a TTY).
+#[tokio::test]
+#[serial(m9_sse)]
+async fn e2e_cli_minted_link_joined_in_tui() {
+    use ah_rest_api_contract::sharing::ShareMode;
+    use ah_rest_client::{RestClient, auth::AuthConfig};
+
+    let (base, handle, _sock, mock_control) = spawn_server_with_origin(CONFIGURED_ORIGIN).await;
+    let http = Client::new();
+    let (session_id, tenant) = create_mock_session(&mock_control, "terminal join view share");
+    let seeded = ["join.event.one", "join.event.two", "join.event.three"];
+    push_events(&mock_control, &tenant, &session_id, &seeded);
+
+    // Mint a `view` share exactly as `ah session share` does.
+    let mint_body = json!({ "mode": "view", "scope": "org_members" });
+    let minted: Value = http
+        .post(format!("{}/api/v1/sessions/{}/shares", base, session_id))
+        .json(&mint_body)
+        .send()
+        .await
+        .expect("mint request")
+        .json()
+        .await
+        .expect("mint json");
+    let token = minted["token"].as_str().expect("token").to_string();
+
+    // The rest-client joiner points at the live bind (the CLI builds this from
+    // the permalink origin / `--server`).
+    let client = RestClient::from_url(&base, AuthConfig::default()).expect("rest client");
+
+    // (1) resolve_shared → the scoped descriptor the viewer renders. The `st`
+    // token is the sole authorization (no identity headers).
+    let descriptor = client
+        .resolve_shared(&session_id, &token, Some(ShareMode::View))
+        .await
+        .expect("resolve_shared");
+    assert_eq!(descriptor.session_id, session_id);
+    assert_eq!(descriptor.mode, ShareMode::View);
+    assert!(descriptor.live, "a running session resolves as live");
+    assert!(
+        !descriptor.redacted,
+        "an org_members (internal) scope is not redaction-forced"
+    );
+
+    // (2) stream_shared_events(after=0) → replays the seeded history, exactly the
+    // stream the join bridge thread drains into the viewer.
+    let mut stream = client
+        .stream_shared_events(&session_id, &token, Some(0))
+        .await
+        .expect("stream_shared_events");
+
+    let mut streamed: Vec<String> = Vec::new();
+    let collect = async {
+        while streamed.len() < seeded.len() {
+            match stream.next().await {
+                Some(Ok(event)) => {
+                    // Match the seeded messages by their serialized form so the
+                    // assertion is independent of the log-event field layout.
+                    let json = serde_json::to_string(&event).unwrap_or_default();
+                    for m in seeded {
+                        if json.contains(m) && !streamed.iter().any(|s| s == m) {
+                            streamed.push(m.to_string());
+                        }
+                    }
+                }
+                Some(Err(_)) | None => break,
+            }
+        }
+    };
+    let _ = timeout(Duration::from_secs(5), collect).await;
+
+    for m in seeded {
+        assert!(
+            streamed.iter().any(|s| s == m),
+            "the joined /s stream must replay seeded event {m}; got {streamed:?}"
+        );
+    }
+
+    handle.abort();
+}

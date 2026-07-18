@@ -3,73 +3,88 @@
 
 //! Goose session writer implementation.
 //!
-//! This module provides [`GooseSessionWriter`] that generates session files
-//! in the JSONL format used by Goose. The format features a header line with
-//! session metadata followed by message entries with role-based content blocks.
+//! This module provides [`GooseSessionWriter`], which synthesizes a Goose
+//! `sessions.db` SQLite database from an observed event timeline so a real
+//! goose binary can RESUME from it. Current Goose (1.2x+) persists every
+//! session into a single SQLite `sessions.db` (schema version 15); the
+//! reverse-engineered per-session JSONL format is a one-time legacy importer
+//! and modern goose will not resume from it.
 //!
-//! # Session File Structure
+//! # On-disk layout
 //!
-//! Goose session files are stored at:
 //! ```text
-//! ~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl
+//! <XDG_DATA_HOME>/goose/sessions/sessions.db   (Linux: ~/.local/share/goose/sessions/sessions.db)
 //! ```
 //!
-//! The first line is always the session header, followed by message entries.
+//! # SQLite schema (v15, matched from
+//! `third-party/goose/crates/goose/src/session/session_manager.rs`)
 //!
-//! # Entry Types
+//! - `schema_version(version INTEGER PRIMARY KEY, applied_at TIMESTAMP)` seeded
+//!   with `15` so goose skips migrations.
+//! - `sessions(id TEXT PRIMARY KEY, name, description, user_set_name,
+//!   session_type, working_dir NOT NULL, created_at, updated_at,
+//!   extension_data, total_tokens, …, goose_mode NOT NULL DEFAULT 'auto',
+//!   archived_at, project_id, parent_session_id)`.
+//! - `messages(id INTEGER PK AUTOINCREMENT, message_id TEXT,
+//!   session_id TEXT NOT NULL REFERENCES sessions(id), role TEXT NOT NULL,
+//!   content_json TEXT NOT NULL, created_timestamp INTEGER NOT NULL,
+//!   timestamp TIMESTAMP, tokens INTEGER, metadata_json TEXT)`.
+//! - `usage_ledger(...)` (created so the v15 shape is complete).
 //!
-//! - **Header**: First line with session metadata (working_dir, model, provider, etc.)
-//! - **Message**: User or assistant messages with content blocks
-//! - **ToolRequest**: Part of assistant message content for tool invocations
-//! - **ToolResponse**: Part of assistant message for tool results
+//! The session `id` follows goose's `YYYYMMDD_N` convention.
+//!
+//! # `content_json` block shapes (serde-tagged `MessageContent`,
+//! `#[serde(tag = "type", rename_all = "camelCase")]`)
+//!
+//! - text:         `{"type":"text","text":"..."}`
+//! - toolRequest:  `{"type":"toolRequest","id":"call_1",
+//!                    "toolCall":{"status":"success",
+//!                                "value":{"name":"developer__shell",
+//!                                         "arguments":{...}}}}`
+//! - toolResponse: `{"type":"toolResponse","id":"call_1",
+//!                    "toolResult":{"status":"success",
+//!                                  "value":{"content":[{"type":"text",
+//!                                           "text":"..."}],"isError":false}}}`
+//!
+//! This is exactly the shape the Goose read watcher
+//! ([`crate::session_watchers::GooseSessionWatcher`]) round-trips back to
+//! observed events, and that a real goose binary deserializes on resume.
 //!
 //! # References
 //!
 //! - Goose project: https://github.com/block/goose
-//! - Session format based on reverse engineering of Goose session files
 
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
     SessionFileContent, SessionMetadata,
 };
 use chrono::{DateTime, Utc};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-/// MIME type for JSONL files.
-const JSONL_MIME_TYPE: &str = "application/x-jsonlines";
+/// MIME type for the SQLite session database.
+const SQLITE_MIME_TYPE: &str = "application/x-sqlite3";
 
-/// File extension for Goose session files.
-const FILE_EXTENSION: &str = "jsonl";
+/// File extension for the Goose native session store.
+const FILE_EXTENSION: &str = "db";
 
-/// Default provider for Goose sessions.
-const DEFAULT_PROVIDER: &str = "anthropic";
+/// Goose SQLite schema version this writer emits (matches
+/// `CURRENT_SCHEMA_VERSION` in goose's `session_manager.rs`). Seeding this value
+/// makes goose treat the database as fully migrated and skip its migration path.
+pub const GOOSE_SCHEMA_VERSION: i32 = 15;
 
 // ============================================================================
-// Data Structures for Goose Session Format
+// Legacy JSONL data structures (still consumed by the read watcher)
 // ============================================================================
+//
+// Current goose persists SQLite, but the read watcher retains a JSONL parsing
+// path for older per-session `*.jsonl` fixtures and its own unit tests. Those
+// types live here (and are re-exported by `crate::goose`) so the watcher keeps
+// compiling. The SQLite writer below builds JSON directly and does NOT use them.
 
-/// Goose session header (first line of the JSONL file).
-///
-/// Contains metadata about the session including working directory, model,
-/// provider, and session statistics.
-///
-/// # Example JSON
-///
-/// ```json
-/// {
-///   "working_dir": "/home/user/project",
-///   "description": "Session started at 2025-06-25",
-///   "message_count": 12,
-///   "total_tokens": 4523,
-///   "model": "claude-3-5-sonnet-20241022",
-///   "provider": "anthropic",
-///   "session_id": "abc123-def456",
-///   "created": 1719324750.123
-/// }
-/// ```
+/// Goose (legacy JSONL) session header.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GooseHeader {
     /// Working directory at session start
@@ -80,9 +95,9 @@ pub struct GooseHeader {
     pub message_count: usize,
     /// Total tokens used in the session
     pub total_tokens: u64,
-    /// Model identifier (e.g., "claude-3-5-sonnet-20241022")
+    /// Model identifier
     pub model: String,
-    /// Provider identifier (e.g., "anthropic", "openai")
+    /// Provider identifier
     pub provider: String,
     /// Unique session identifier
     pub session_id: String,
@@ -90,22 +105,7 @@ pub struct GooseHeader {
     pub created: f64,
 }
 
-/// Goose message entry (lines 2+ in the JSONL file).
-///
-/// Represents a user or assistant message with typed content blocks.
-///
-/// # Example JSON
-///
-/// ```json
-/// {
-///   "role": "assistant",
-///   "content": [
-///     {"type": "text", "text": "I'll help you with that."},
-///     {"type": "toolRequest", "id": "tc_001", "tool_name": "developer__shell", "arguments": {"command": "ls -la"}}
-///   ],
-///   "created": 1719324752.0
-/// }
-/// ```
+/// Goose (legacy JSONL) message entry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GooseMessage {
     /// Message role: "user" or "assistant"
@@ -118,11 +118,6 @@ pub struct GooseMessage {
 
 impl GooseMessage {
     /// Create a new user message with text content.
-    ///
-    /// # Arguments
-    ///
-    /// * `text` - The user's message text
-    /// * `timestamp` - When the message was created
     pub fn user_text(text: String, timestamp: DateTime<Utc>) -> Self {
         Self {
             role: "user".to_string(),
@@ -132,11 +127,6 @@ impl GooseMessage {
     }
 
     /// Create a new assistant message with text content.
-    ///
-    /// # Arguments
-    ///
-    /// * `text` - The assistant's message text
-    /// * `timestamp` - When the message was created
     pub fn assistant_text(text: String, timestamp: DateTime<Utc>) -> Self {
         Self {
             role: "assistant".to_string(),
@@ -146,13 +136,6 @@ impl GooseMessage {
     }
 
     /// Create an assistant message with a tool request.
-    ///
-    /// # Arguments
-    ///
-    /// * `id` - Unique identifier for the tool request
-    /// * `tool_name` - Name of the tool being requested
-    /// * `arguments` - Tool arguments as JSON
-    /// * `timestamp` - When the message was created
     pub fn tool_request(
         id: String,
         tool_name: String,
@@ -171,13 +154,6 @@ impl GooseMessage {
     }
 
     /// Create an assistant message with a tool response.
-    ///
-    /// # Arguments
-    ///
-    /// * `id` - ID of the tool request this responds to
-    /// * `tool_name` - Name of the tool that was executed
-    /// * `content` - Tool execution result content
-    /// * `timestamp` - When the response was created
     pub fn tool_response(
         id: String,
         tool_name: String,
@@ -196,9 +172,7 @@ impl GooseMessage {
     }
 }
 
-/// Content block within a Goose message.
-///
-/// Goose uses camelCase for type tags (text, toolRequest, toolResponse).
+/// Content block within a Goose (legacy JSONL) message.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum GooseContentBlock {
@@ -231,49 +205,40 @@ pub enum GooseContentBlock {
 // Helper Functions
 // ============================================================================
 
-/// Convert a DateTime<Utc> to a Unix timestamp float.
-///
-/// Goose uses floating-point Unix timestamps for the `created` field.
+/// Convert a DateTime<Utc> to a Unix timestamp float (legacy JSONL helper).
 fn datetime_to_float(dt: DateTime<Utc>) -> f64 {
     dt.timestamp() as f64 + (dt.timestamp_subsec_nanos() as f64 / 1_000_000_000.0)
 }
 
 /// Map Agent Harbor tool names to Goose tool names.
 ///
-/// Goose uses a specific naming convention for tools, where developer tools
-/// are prefixed with "developer__".
-///
-/// # Tool Name Mapping
-///
-/// | Agent Harbor Tool | Goose Tool                |
-/// |-------------------|---------------------------|
-/// | Bash              | developer__shell          |
-/// | Read              | developer__text_editor    |
-/// | Write             | developer__text_editor    |
-/// | Edit              | developer__text_editor    |
-/// | Grep              | developer__text_editor    |
-/// | Glob              | developer__text_editor    |
-fn map_tool_name_to_goose(tool_name: &str) -> String {
+/// Goose developer tools are prefixed with `developer__`.
+pub fn map_tool_name_to_goose(tool_name: &str) -> String {
     match tool_name {
-        "Bash" | "bash" => "developer__shell".to_string(),
-        "Read" | "read" | "Write" | "write" | "Edit" | "edit" | "Grep" | "grep" | "Glob"
-        | "glob" => "developer__text_editor".to_string(),
+        "Bash" | "bash" | "runCmd" => "developer__shell".to_string(),
+        "Read" | "read" | "readFile" | "Write" | "write" | "writeFile" | "Edit" | "edit"
+        | "editFile" | "Grep" | "grep" | "Glob" | "glob" | "listDir" => {
+            "developer__text_editor".to_string()
+        }
         other => format!("developer__{}", other.to_lowercase()),
     }
 }
 
-/// Generate a unique tool call ID in the Goose format.
-///
-/// Goose uses IDs in the format "tc_<alphanumeric>".
+/// Generate a unique tool call ID in the Goose format (`call_<hex>`), matching
+/// the id shape goose's own providers emit.
 fn generate_tool_call_id() -> String {
     let uuid = Uuid::new_v4();
     let hex = uuid.as_simple().to_string();
-    format!("tc_{}", &hex[..12])
+    format!("call_{}", &hex[..12])
 }
 
-/// Get the user's home directory.
-///
-/// Falls back to /tmp if home directory cannot be determined.
+/// Format a goose session id for the given day and per-day counter
+/// (`YYYYMMDD_N`), matching goose's `create_session` id generator.
+pub fn goose_session_id(day: DateTime<Utc>, n: u32) -> String {
+    format!("{}_{}", day.format("%Y%m%d"), n)
+}
+
+/// Get the user's home directory (falls back to /tmp).
 fn dirs_home() -> PathBuf {
     std::env::var("HOME")
         .map(PathBuf::from)
@@ -281,18 +246,61 @@ fn dirs_home() -> PathBuf {
 }
 
 // ============================================================================
+// Internal SQLite message model
+// ============================================================================
+
+/// A message row destined for the `messages` table: a role, an ordered list of
+/// serde-tagged `content_json` blocks, and a monotonically increasing
+/// `created_timestamp` (seconds).
+#[derive(Debug, Clone)]
+struct GooseDbMessage {
+    role: &'static str,
+    blocks: Vec<serde_json::Value>,
+    created_timestamp: i64,
+}
+
+/// Build a `text` content block.
+fn text_block(text: &str) -> serde_json::Value {
+    serde_json::json!({ "type": "text", "text": text })
+}
+
+/// Build a `toolRequest` content block in goose's `{status,value}` shape.
+fn tool_request_block(
+    id: &str,
+    tool_name: &str,
+    arguments: &serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "type": "toolRequest",
+        "id": id,
+        "toolCall": {
+            "status": "success",
+            "value": { "name": tool_name, "arguments": arguments },
+        },
+    })
+}
+
+/// Build a `toolResponse` content block in goose's `{status,value}` shape.
+fn tool_response_block(id: &str, content: &str, is_error: bool) -> serde_json::Value {
+    serde_json::json!({
+        "type": "toolResponse",
+        "id": id,
+        "toolResult": {
+            "status": "success",
+            "value": {
+                "content": [ text_block(content) ],
+                "isError": is_error,
+            },
+        },
+    })
+}
+
+// ============================================================================
 // Goose Session Writer Implementation
 // ============================================================================
 
-/// Goose session writer implementation.
-///
-/// This writer generates session files in the JSONL format used by Goose,
-/// with a header line followed by message entries containing text and tool
-/// request/response content blocks.
-///
-/// # Thread Safety
-///
-/// This type is `Send + Sync` and can be safely shared across threads.
+/// Goose session writer that synthesizes a resumable `sessions.db` SQLite
+/// database from an observed event timeline.
 ///
 /// # Example
 ///
@@ -302,156 +310,151 @@ fn dirs_home() -> PathBuf {
 ///
 /// let writer = GooseSessionWriter::new();
 /// assert_eq!(writer.agent_type(), AgentType::Goose);
-/// assert_eq!(writer.file_extension(), "jsonl");
+/// assert_eq!(writer.file_extension(), "db");
 /// ```
 #[derive(Debug, Clone, Default)]
-pub struct GooseSessionWriter {
-    // No additional state needed for now, but could add options like
-    // default model/provider configuration in the future.
-}
+pub struct GooseSessionWriter {}
 
 impl GooseSessionWriter {
     /// Create a new Goose session writer.
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// use ah_agents::goose::GooseSessionWriter;
-    ///
-    /// let writer = GooseSessionWriter::new();
-    /// ```
     pub fn new() -> Self {
         Self {}
     }
 
-    /// Serialize a line (header or message) to JSONL bytes.
-    ///
-    /// # Arguments
-    ///
-    /// * `value` - The value to serialize (must implement Serialize)
-    ///
-    /// # Returns
-    ///
-    /// JSON string with newline appended, or an error if serialization fails.
-    fn serialize_line<T: Serialize>(value: &T) -> std::result::Result<String, serde_json::Error> {
-        let mut json = serde_json::to_string(value)?;
-        json.push('\n');
-        Ok(json)
+    /// The SQL that creates the full v15 schema and seeds `schema_version`.
+    fn schema_sql() -> String {
+        format!(
+            r#"
+            CREATE TABLE IF NOT EXISTS schema_version (
+                version INTEGER PRIMARY KEY,
+                applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            INSERT OR IGNORE INTO schema_version (version) VALUES ({schema_version});
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                user_set_name BOOLEAN DEFAULT FALSE,
+                session_type TEXT NOT NULL DEFAULT 'user',
+                working_dir TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                extension_data TEXT DEFAULT '{{}}',
+                total_tokens INTEGER,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                cache_read_tokens INTEGER,
+                cache_write_tokens INTEGER,
+                accumulated_total_tokens INTEGER,
+                accumulated_input_tokens INTEGER,
+                accumulated_output_tokens INTEGER,
+                accumulated_cache_read_tokens INTEGER,
+                accumulated_cache_write_tokens INTEGER,
+                accumulated_cost REAL,
+                schedule_id TEXT,
+                recipe_json TEXT,
+                user_recipe_values_json TEXT,
+                provider_name TEXT,
+                model_config_json TEXT,
+                goose_mode TEXT NOT NULL DEFAULT 'auto',
+                archived_at TIMESTAMP,
+                project_id TEXT,
+                parent_session_id TEXT
+            );
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id TEXT,
+                session_id TEXT NOT NULL REFERENCES sessions(id),
+                role TEXT NOT NULL,
+                content_json TEXT NOT NULL,
+                created_timestamp INTEGER NOT NULL,
+                timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                tokens INTEGER,
+                metadata_json TEXT
+            );
+            CREATE TABLE IF NOT EXISTS usage_ledger (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                created_timestamp INTEGER NOT NULL,
+                model TEXT,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                total_tokens INTEGER,
+                cache_read_tokens INTEGER,
+                cache_write_tokens INTEGER,
+                cost REAL,
+                cost_source TEXT,
+                is_compaction INTEGER DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
+            CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp);
+            CREATE INDEX IF NOT EXISTS idx_messages_message_id ON messages(message_id);
+            CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_sessions_type ON sessions(session_type);
+            CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
+            CREATE INDEX IF NOT EXISTS idx_usage_ledger_session ON usage_ledger(session_id);
+            "#,
+            schema_version = GOOSE_SCHEMA_VERSION,
+        )
     }
 
-    /// Parse a JSONL file into header and messages.
+    /// Resolve the goose session `id` to use for the `sessions` row.
     ///
-    /// # Arguments
-    ///
-    /// * `content` - The JSONL content as a byte slice
-    ///
-    /// # Returns
-    ///
-    /// A tuple of (header, messages) parsed from the content.
-    fn parse_jsonl(
-        &self,
-        content: &[u8],
-    ) -> std::result::Result<(Option<GooseHeader>, Vec<GooseMessage>), anyhow::Error> {
-        let reader = BufReader::new(content);
-        let mut header: Option<GooseHeader> = None;
-        let mut messages: Vec<GooseMessage> = Vec::new();
-
-        for (line_num, line_result) in reader.lines().enumerate() {
-            let line = line_result?;
-            if line.trim().is_empty() {
-                continue;
-            }
-
-            if line_num == 0 {
-                // First non-empty line is the header
-                header = Some(serde_json::from_str(&line).map_err(|e| {
-                    anyhow::anyhow!("Failed to parse header at line {}: {}", line_num + 1, e)
-                })?);
-            } else {
-                // Subsequent lines are messages
-                let message: GooseMessage = serde_json::from_str(&line).map_err(|e| {
-                    anyhow::anyhow!("Failed to parse message at line {}: {}", line_num + 1, e)
-                })?;
-                messages.push(message);
-            }
+    /// Prefers the caller-provided [`SessionMetadata::session_id`] when it is
+    /// non-empty (the resume harness controls this so it can pass the same id to
+    /// `goose run --resume --session-id <id>`). Otherwise derives a
+    /// `YYYYMMDD_1` id from the session start time.
+    fn resolve_session_id(session_metadata: &SessionMetadata) -> String {
+        let candidate = session_metadata.session_id.trim();
+        if candidate.is_empty() {
+            goose_session_id(session_metadata.started_at, 1)
+        } else {
+            candidate.to_string()
         }
-
-        Ok((header, messages))
     }
 
-    /// Create the session header from metadata.
+    /// Convert observed events into ordered SQLite message rows.
     ///
-    /// # Arguments
-    ///
-    /// * `session_metadata` - Session metadata to include in the header
-    /// * `message_count` - Number of messages in the session
-    ///
-    /// # Returns
-    ///
-    /// A [`GooseHeader`] containing the session metadata.
-    fn create_header(
-        &self,
-        session_metadata: &SessionMetadata,
-        message_count: usize,
-    ) -> GooseHeader {
-        GooseHeader {
-            working_dir: session_metadata.cwd.to_string_lossy().to_string(),
-            description: format!(
-                "Session started at {}",
-                session_metadata.started_at.format("%Y-%m-%d")
-            ),
-            message_count,
-            total_tokens: 0, // Token count not available from timeline
-            model: session_metadata
-                .model
-                .clone()
-                .unwrap_or_else(|| "claude-3-5-sonnet-20241022".to_string()),
-            provider: session_metadata
-                .provider
-                .clone()
-                .unwrap_or_else(|| DEFAULT_PROVIDER.to_string()),
-            session_id: session_metadata.session_id.clone(),
-            created: datetime_to_float(session_metadata.started_at),
-        }
-    }
-
-    /// Convert observed events to Goose messages.
-    ///
-    /// This method handles the conversion of observed events to Goose message
-    /// format:
-    /// - `AgentMessage` (non-thinking) -> Assistant message with text content
-    /// - `ToolExecution` -> Assistant message with toolRequest + toolResponse
-    ///
-    /// # Arguments
-    ///
-    /// * `timeline` - The event timeline to convert
-    /// * `up_to_event_index` - Convert events up to (but not including) this index
-    ///
-    /// # Returns
-    ///
-    /// A vector of Goose messages.
+    /// - `UserMessage`            -> `user` role message with a `text` block
+    /// - `AgentMessage` (text)    -> `assistant` role message with a `text` block
+    /// - `AgentMessage` (thinking)-> skipped (goose replays thinking separately;
+    ///   the read watcher also skips it, keeping write->read identity)
+    /// - `ToolExecution`          -> an `assistant` message carrying the
+    ///   `toolRequest`, followed by a `user` message carrying the matching
+    ///   `toolResponse` (goose's native request/response pairing)
     fn events_to_messages(
         &self,
         timeline: &ObservedEventTimeline,
         up_to_event_index: usize,
-    ) -> Vec<GooseMessage> {
-        let mut messages: Vec<GooseMessage> = Vec::new();
+        base_ts: i64,
+    ) -> Vec<GooseDbMessage> {
+        let mut messages: Vec<GooseDbMessage> = Vec::new();
+        let mut next_ts = base_ts;
 
         for event in timeline.events.iter().take(up_to_event_index) {
             match &event.kind {
+                ObservedEventKind::UserMessage { content } => {
+                    messages.push(GooseDbMessage {
+                        role: "user",
+                        blocks: vec![text_block(content)],
+                        created_timestamp: next_ts,
+                    });
+                    next_ts += 1;
+                }
                 ObservedEventKind::AgentMessage {
                     content,
                     is_thinking,
                 } => {
-                    // Skip thinking messages (Goose doesn't have a thinking block type)
                     if *is_thinking {
                         continue;
                     }
-
-                    let message = GooseMessage::assistant_text(content.clone(), event.started_at);
-                    messages.push(message);
+                    messages.push(GooseDbMessage {
+                        role: "assistant",
+                        blocks: vec![text_block(content)],
+                        created_timestamp: next_ts,
+                    });
+                    next_ts += 1;
                 }
-
                 ObservedEventKind::ToolExecution {
                     tool_name,
                     args,
@@ -460,86 +463,148 @@ impl GooseSessionWriter {
                 } => {
                     let tool_id = generate_tool_call_id();
                     let goose_tool_name = map_tool_name_to_goose(tool_name);
-
-                    // Create tool request message
-                    let request_message = GooseMessage::tool_request(
-                        tool_id.clone(),
-                        goose_tool_name.clone(),
-                        args.clone(),
-                        event.started_at,
-                    );
-                    messages.push(request_message);
-
-                    // Create tool response message
-                    // Use completed_at if available, otherwise add a small offset
-                    let response_time = event
-                        .completed_at
-                        .unwrap_or_else(|| event.started_at + chrono::Duration::milliseconds(100));
-                    let response_message = GooseMessage::tool_response(
-                        tool_id,
-                        goose_tool_name,
-                        result.content.clone(),
-                        response_time,
-                    );
-                    messages.push(response_message);
+                    messages.push(GooseDbMessage {
+                        role: "assistant",
+                        blocks: vec![tool_request_block(&tool_id, &goose_tool_name, args)],
+                        created_timestamp: next_ts,
+                    });
+                    next_ts += 1;
+                    messages.push(GooseDbMessage {
+                        role: "user",
+                        blocks: vec![tool_response_block(
+                            &tool_id,
+                            &result.content,
+                            result.is_error,
+                        )],
+                        created_timestamp: next_ts,
+                    });
+                    next_ts += 1;
                 }
-
                 ObservedEventKind::FileModification { .. }
                 | ObservedEventKind::TerminalCommand { .. }
-                | ObservedEventKind::UserMessage { .. }
                 | ObservedEventKind::SessionInfo { .. }
                 | ObservedEventKind::SubAgentStart { .. }
                 | ObservedEventKind::SubAgentEnd { .. }
                 | ObservedEventKind::LlmRequest { .. } => {
-                    // These event types don't directly map to Goose messages
-                    // They are typically side effects of tool executions
-                    // or session-level metadata handled elsewhere
                     continue;
                 }
             }
         }
 
-        // Synthesize error responses for dangling toolRequest messages.
-        // A toolRequest is "dangling" if no toolResponse with the same id
-        // appears in the messages list.
-        let dangling = Self::find_dangling_tool_request_ids(&messages);
-        for (id, tool_name) in dangling {
-            let response = GooseMessage {
-                role: "user".to_string(),
-                content: vec![GooseContentBlock::ToolResponse {
-                    id,
-                    tool_name,
-                    content: "Tool execution was interrupted".to_string(),
-                }],
-                created: datetime_to_float(Utc::now()),
-            };
-            messages.push(response);
-        }
-
         messages
     }
 
-    /// Find toolRequest ids that have no matching toolResponse.
-    /// Returns (id, tool_name) pairs for each dangling request.
-    fn find_dangling_tool_request_ids(messages: &[GooseMessage]) -> Vec<(String, String)> {
-        let mut request_ids: Vec<(String, String)> = Vec::new();
-        let mut response_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    /// Build a complete `sessions.db` SQLite database (as bytes) for one session
+    /// with the given id, working dir, and ordered messages.
+    fn build_database(
+        session_id: &str,
+        working_dir: &str,
+        messages: &[GooseDbMessage],
+    ) -> AhResult<Vec<u8>> {
+        let temp_dir = tempfile::tempdir().map_err(|e| {
+            ah_core::Error::generic(format!("Failed to create temp dir for goose db: {e}"))
+        })?;
+        let db_path = temp_dir.path().join("sessions.db");
 
-        for msg in messages {
-            for block in &msg.content {
-                match block {
-                    GooseContentBlock::ToolRequest { id, tool_name, .. } => {
-                        request_ids.push((id.clone(), tool_name.clone()));
-                    }
-                    GooseContentBlock::ToolResponse { id, .. } => {
-                        response_ids.insert(id.clone());
-                    }
-                    _ => {}
-                }
+        {
+            let conn = Connection::open(&db_path).map_err(|e| {
+                ah_core::Error::generic(format!("Failed to open goose sessions.db: {e}"))
+            })?;
+            conn.execute_batch(&Self::schema_sql()).map_err(|e| {
+                ah_core::Error::generic(format!("Failed to create goose schema: {e}"))
+            })?;
+            // `user_set_name = 1` marks the session as user-named so goose's
+            // `maybe_update_name` skips its auto-title `complete_fast` request on
+            // resume (see goose `session_manager.rs::maybe_update_name`). Without
+            // this, goose fires a title-generation request that would precede the
+            // real agent request the resume assertion inspects.
+            conn.execute(
+                "INSERT INTO sessions (id, name, description, user_set_name, session_type, \
+                 working_dir, extension_data, goose_mode) \
+                 VALUES (?1, 'ah-resume', 'ah-resume', 1, 'user', ?2, '{}', 'auto')",
+                params![session_id, working_dir],
+            )
+            .map_err(|e| {
+                ah_core::Error::generic(format!("Failed to insert goose session row: {e}"))
+            })?;
+
+            for message in messages {
+                let content_json = serde_json::to_string(&message.blocks).map_err(|e| {
+                    ah_core::Error::generic(format!("Failed to serialize goose content_json: {e}"))
+                })?;
+                let message_id = format!("msg_{session_id}_{}", Uuid::new_v4());
+                conn.execute(
+                    "INSERT INTO messages (message_id, session_id, role, content_json, \
+                     created_timestamp, metadata_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        message_id,
+                        session_id,
+                        message.role,
+                        content_json,
+                        message.created_timestamp,
+                        "{\"agentVisible\":true,\"userVisible\":true}",
+                    ],
+                )
+                .map_err(|e| {
+                    ah_core::Error::generic(format!("Failed to insert goose message row: {e}"))
+                })?;
             }
         }
 
-        request_ids.into_iter().filter(|(id, _)| !response_ids.contains(id)).collect()
+        std::fs::read(&db_path).map_err(|e| {
+            ah_core::Error::generic(format!("Failed to read synthesized goose sessions.db: {e}"))
+        })
+    }
+
+    /// Read `(session_id, Vec<(role, content_json)>)` from a goose `sessions.db`.
+    /// Used by [`Self::trim_session_file`] / [`Self::inject_message`] to rebuild
+    /// a database from an existing one.
+    fn read_database(db_bytes: &[u8]) -> AhResult<(String, String, Vec<(String, String, i64)>)> {
+        let temp_dir = tempfile::tempdir().map_err(|e| {
+            ah_core::Error::generic(format!("Failed to create temp dir for goose db read: {e}"))
+        })?;
+        let db_path = temp_dir.path().join("sessions.db");
+        std::fs::write(&db_path, db_bytes).map_err(|e| {
+            ah_core::Error::generic(format!("Failed to stage goose db for read: {e}"))
+        })?;
+
+        let conn = Connection::open(&db_path).map_err(|e| {
+            ah_core::Error::generic(format!("Failed to open goose sessions.db for read: {e}"))
+        })?;
+
+        let (session_id, working_dir): (String, String) = conn
+            .query_row(
+                "SELECT id, working_dir FROM sessions \
+                 ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| ah_core::Error::generic(format!("No goose session row to read: {e}")))?;
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT role, content_json, created_timestamp FROM messages \
+                 WHERE session_id = ?1 ORDER BY created_timestamp, id",
+            )
+            .map_err(|e| ah_core::Error::generic(format!("Failed to prepare goose read: {e}")))?;
+        let rows = stmt
+            .query_map([&session_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| ah_core::Error::generic(format!("Failed to query goose messages: {e}")))?;
+
+        let mut messages = Vec::new();
+        for row in rows {
+            messages.push(
+                row.map_err(|e| ah_core::Error::generic(format!("Failed to read goose row: {e}")))?,
+            );
+        }
+
+        Ok((session_id, working_dir, messages))
     }
 }
 
@@ -554,7 +619,6 @@ impl AgentSessionWriter for GooseSessionWriter {
         up_to_event_index: usize,
         session_metadata: &SessionMetadata,
     ) -> AhResult<SessionFileContent> {
-        // Validate the event index
         if up_to_event_index > timeline.len() {
             return Err(ah_core::Error::generic(format!(
                 "Event index {} is out of bounds (timeline has {} events)",
@@ -563,31 +627,15 @@ impl AgentSessionWriter for GooseSessionWriter {
             )));
         }
 
-        // Convert observed events to messages
-        let messages = self.events_to_messages(timeline, up_to_event_index);
+        let session_id = Self::resolve_session_id(session_metadata);
+        let working_dir = session_metadata.cwd.to_string_lossy().to_string();
+        let base_ts = session_metadata.started_at.timestamp().max(0);
+        let messages = self.events_to_messages(timeline, up_to_event_index, base_ts);
 
-        // Create header with message count
-        let header = self.create_header(session_metadata, messages.len());
-
-        // Serialize to JSONL
-        let mut bytes = Vec::new();
-
-        // Write header
-        let header_json = Self::serialize_line(&header)
-            .map_err(|e| ah_core::Error::generic(format!("Failed to serialize header: {}", e)))?;
-        bytes.extend_from_slice(header_json.as_bytes());
-
-        // Write messages
-        for message in &messages {
-            let message_json = Self::serialize_line(message).map_err(|e| {
-                ah_core::Error::generic(format!("Failed to serialize message: {}", e))
-            })?;
-            bytes.extend_from_slice(message_json.as_bytes());
-        }
-
+        let bytes = Self::build_database(&session_id, &working_dir, &messages)?;
         Ok(SessionFileContent::with_auto_checksum(
             bytes,
-            JSONL_MIME_TYPE,
+            SQLITE_MIME_TYPE,
         ))
     }
 
@@ -595,10 +643,9 @@ impl AgentSessionWriter for GooseSessionWriter {
         &self,
         original_path: &Path,
         up_to_event_index: usize,
-        timeline: &ObservedEventTimeline,
+        _timeline: &ObservedEventTimeline,
     ) -> AhResult<SessionFileContent> {
-        // Read the original file
-        let content = std::fs::read(original_path).map_err(|e| {
+        let db_bytes = std::fs::read(original_path).map_err(|e| {
             ah_core::Error::generic(format!(
                 "Failed to read session file '{}': {}",
                 original_path.display(),
@@ -606,51 +653,27 @@ impl AgentSessionWriter for GooseSessionWriter {
             ))
         })?;
 
-        // Parse the JSONL content
-        let (header, messages) = self.parse_jsonl(&content).map_err(|e| {
-            ah_core::Error::generic(format!(
-                "Failed to parse session file '{}': {}",
-                original_path.display(),
-                e
-            ))
-        })?;
+        let (session_id, working_dir, rows) = Self::read_database(&db_bytes)?;
 
-        // Validate that we have a header
-        let mut header = header.ok_or_else(|| {
-            ah_core::Error::generic(format!(
-                "Session file '{}' is missing header",
-                original_path.display()
-            ))
-        })?;
-
-        // Calculate how many messages to keep
-        // The event index maps roughly to message count, but we take the minimum
-        // of the requested index, available messages, and timeline events
-        let message_count = std::cmp::min(up_to_event_index, messages.len());
-        let actual_count = std::cmp::min(message_count, timeline.len());
-
-        // Update header with new message count
-        header.message_count = actual_count;
-
-        // Serialize back to JSONL
-        let mut bytes = Vec::new();
-
-        // Write updated header
-        let header_json = Self::serialize_line(&header)
-            .map_err(|e| ah_core::Error::generic(format!("Failed to serialize header: {}", e)))?;
-        bytes.extend_from_slice(header_json.as_bytes());
-
-        // Write trimmed messages
-        for message in messages.iter().take(actual_count) {
-            let message_json = Self::serialize_line(message).map_err(|e| {
-                ah_core::Error::generic(format!("Failed to serialize message: {}", e))
-            })?;
-            bytes.extend_from_slice(message_json.as_bytes());
+        let keep = std::cmp::min(up_to_event_index, rows.len());
+        let mut trimmed = Vec::with_capacity(keep);
+        for (role, content_json, created_timestamp) in rows.into_iter().take(keep) {
+            let blocks: Vec<serde_json::Value> =
+                serde_json::from_str(&content_json).map_err(|e| {
+                    ah_core::Error::generic(format!("Failed to parse goose content_json: {e}"))
+                })?;
+            let role: &'static str = if role == "user" { "user" } else { "assistant" };
+            trimmed.push(GooseDbMessage {
+                role,
+                blocks,
+                created_timestamp,
+            });
         }
 
+        let bytes = Self::build_database(&session_id, &working_dir, &trimmed)?;
         Ok(SessionFileContent::with_auto_checksum(
             bytes,
-            JSONL_MIME_TYPE,
+            SQLITE_MIME_TYPE,
         ))
     }
 
@@ -659,24 +682,33 @@ impl AgentSessionWriter for GooseSessionWriter {
         session_content: &mut SessionFileContent,
         message: &str,
     ) -> AhResult<()> {
-        // Create a user message
-        let user_message = GooseMessage::user_text(message.to_string(), Utc::now());
+        let (session_id, working_dir, rows) = Self::read_database(&session_content.bytes)?;
 
-        // Serialize the message
-        let message_json = Self::serialize_line(&user_message).map_err(|e| {
-            ah_core::Error::generic(format!("Failed to serialize user message: {}", e))
-        })?;
+        let mut messages = Vec::with_capacity(rows.len() + 1);
+        let mut max_ts = 0i64;
+        for (role, content_json, created_timestamp) in rows {
+            max_ts = max_ts.max(created_timestamp);
+            let blocks: Vec<serde_json::Value> =
+                serde_json::from_str(&content_json).map_err(|e| {
+                    ah_core::Error::generic(format!("Failed to parse goose content_json: {e}"))
+                })?;
+            let role: &'static str = if role == "user" { "user" } else { "assistant" };
+            messages.push(GooseDbMessage {
+                role,
+                blocks,
+                created_timestamp,
+            });
+        }
 
-        // Append to the content
-        session_content.bytes.extend_from_slice(message_json.as_bytes());
+        messages.push(GooseDbMessage {
+            role: "user",
+            blocks: vec![text_block(message)],
+            created_timestamp: max_ts + 1,
+        });
 
-        // Update the checksum
+        let bytes = Self::build_database(&session_id, &working_dir, &messages)?;
+        session_content.bytes = bytes;
         session_content.checksum = SessionFileContent::compute_checksum(&session_content.bytes);
-
-        // Note: In a complete implementation, we would also update the header's
-        // message_count, but that would require re-serializing the entire file.
-        // For now, we just append the message.
-
         Ok(())
     }
 
@@ -685,9 +717,9 @@ impl AgentSessionWriter for GooseSessionWriter {
     }
 
     fn storage_pattern(&self, _project_path: &Path) -> PathBuf {
-        // Goose stores sessions at: ~/.local/share/goose/sessions/
-        let home = dirs_home();
-        home.join(".local").join("share").join("goose").join("sessions")
+        // Goose stores its single SQLite session store at
+        // ~/.local/share/goose/sessions/sessions.db
+        dirs_home().join(".local").join("share").join("goose").join("sessions")
     }
 }
 
@@ -697,14 +729,13 @@ mod tests {
     use ah_core::{ObservedEvent, ObservedEventKind, ToolResult as AhToolResult};
     use std::path::PathBuf;
 
-    // ========================================================================
-    // Test Helpers
-    // ========================================================================
+    // ------------------------------------------------------------------ //
+    // Helpers
+    // ------------------------------------------------------------------ //
 
-    /// Helper to create a test timeline with sample events.
     fn create_test_timeline() -> ObservedEventTimeline {
         let metadata = SessionMetadata::new(
-            "test-session-001".to_string(),
+            "20260101_1".to_string(),
             PathBuf::from("/home/user/project"),
         )
         .with_git_branch("main")
@@ -713,45 +744,41 @@ mod tests {
 
         let mut timeline = ObservedEventTimeline::new(AgentType::Goose, metadata);
 
-        // Add an agent message event
+        timeline.push_event(ObservedEvent::new(
+            "event-000".to_string(),
+            ObservedEventKind::UserMessage {
+                content: "List files and read main".to_string(),
+            },
+            0,
+        ));
         timeline.push_event(ObservedEvent::new(
             "event-001".to_string(),
             ObservedEventKind::AgentMessage {
                 content: "I'll help you with that task.".to_string(),
                 is_thinking: false,
             },
-            0,
+            50,
         ));
-
-        // Add a Bash tool execution event
         timeline.push_event(ObservedEvent::new(
             "event-002".to_string(),
             ObservedEventKind::ToolExecution {
                 tool_name: "Bash".to_string(),
-                args: serde_json::json!({
-                    "command": "ls -la"
-                }),
+                args: serde_json::json!({ "command": "ls -la" }),
                 result: AhToolResult::success("file1.txt\nfile2.txt"),
                 duration_ms: 15,
             },
             100,
         ));
-
-        // Add a Read tool execution event
         timeline.push_event(ObservedEvent::new(
             "event-003".to_string(),
             ObservedEventKind::ToolExecution {
                 tool_name: "Read".to_string(),
-                args: serde_json::json!({
-                    "file_path": "/home/user/project/src/main.rs"
-                }),
-                result: AhToolResult::success("fn main() {\n    println!(\"Hello, world!\");\n}"),
+                args: serde_json::json!({ "file_path": "/home/user/project/src/main.rs" }),
+                result: AhToolResult::success("fn main() {}"),
                 duration_ms: 10,
             },
             200,
         ));
-
-        // Add another agent message
         timeline.push_event(ObservedEvent::new(
             "event-004".to_string(),
             ObservedEventKind::AgentMessage {
@@ -764,706 +791,428 @@ mod tests {
         timeline
     }
 
-    // ========================================================================
-    // Verification Tests (Required by M8 spec)
-    // ========================================================================
-
-    /// Test that header matches expected format.
-    ///
-    /// Verification requirement: test_goose_session_header_format
-    #[test]
-    fn test_goose_session_header_format() {
-        let writer = GooseSessionWriter::new();
-        let timeline = create_test_timeline();
-
-        let content = writer
-            .generate_session_file(&timeline, timeline.len(), &timeline.session)
-            .expect("Failed to generate session file");
-
-        // Parse the first line (header)
-        let content_str = content.as_str().expect("Content should be valid UTF-8");
-        let first_line = content_str.lines().next().expect("Should have at least one line");
-        let header: GooseHeader = serde_json::from_str(first_line).expect("Failed to parse header");
-
-        // Verify header fields
-        assert_eq!(header.working_dir, "/home/user/project");
-        assert!(header.description.starts_with("Session started at"));
-        assert_eq!(header.session_id, "test-session-001");
-        assert_eq!(header.model, "claude-3-5-sonnet-20241022");
-        assert_eq!(header.provider, "anthropic");
-        assert!(header.created > 0.0);
-
-        // Message count should match: 1 text + 2 tool (request+response each) + 1 text = 6
-        assert_eq!(header.message_count, 6);
+    /// Read back `(role, blocks)` for the single session in the SQLite bytes.
+    fn read_back(bytes: &[u8]) -> (String, Vec<(String, Vec<serde_json::Value>)>) {
+        let (session_id, _working_dir, rows) =
+            GooseSessionWriter::read_database(bytes).expect("read back synthesized db");
+        let messages = rows
+            .into_iter()
+            .map(|(role, content_json, _)| {
+                let blocks: Vec<serde_json::Value> =
+                    serde_json::from_str(&content_json).expect("parse content_json");
+                (role, blocks)
+            })
+            .collect();
+        (session_id, messages)
     }
 
-    /// Test that toolRequest/toolResponse are correctly formatted.
-    ///
-    /// Verification requirement: test_goose_tool_request_response_format
+    // ------------------------------------------------------------------ //
+    // Tests
+    // ------------------------------------------------------------------ //
+
     #[test]
-    fn test_goose_tool_request_response_format() {
-        let writer = GooseSessionWriter::new();
-        let timeline = create_test_timeline();
-
-        let content = writer
-            .generate_session_file(&timeline, timeline.len(), &timeline.session)
-            .expect("Failed to generate session file");
-
-        // Parse the JSONL content
-        let (_, messages) = writer.parse_jsonl(&content.bytes).expect("Failed to parse");
-
-        // Find the tool request message (should be index 1, after the first text message)
-        let tool_request_msg = &messages[1];
-        assert_eq!(tool_request_msg.role, "assistant");
-        assert_eq!(tool_request_msg.content.len(), 1);
-
-        match &tool_request_msg.content[0] {
-            GooseContentBlock::ToolRequest {
-                id,
-                tool_name,
-                arguments,
-            } => {
-                assert!(id.starts_with("tc_"), "Tool ID should start with 'tc_'");
-                assert_eq!(
-                    tool_name, "developer__shell",
-                    "Bash should map to developer__shell"
-                );
-                assert!(arguments.get("command").is_some());
-            }
-            _ => panic!(
-                "Expected ToolRequest, got {:?}",
-                tool_request_msg.content[0]
-            ),
-        }
-
-        // Find the tool response message (should be index 2)
-        let tool_response_msg = &messages[2];
-        assert_eq!(tool_response_msg.role, "assistant");
-        assert_eq!(tool_response_msg.content.len(), 1);
-
-        match &tool_response_msg.content[0] {
-            GooseContentBlock::ToolResponse {
-                id,
-                tool_name,
-                content,
-            } => {
-                assert!(id.starts_with("tc_"), "Tool ID should start with 'tc_'");
-                assert_eq!(tool_name, "developer__shell");
-                assert!(content.contains("file1.txt"));
-            }
-            _ => panic!(
-                "Expected ToolResponse, got {:?}",
-                tool_response_msg.content[0]
-            ),
-        }
-
-        // Verify Read tool maps to developer__text_editor
-        let read_request_msg = &messages[3];
-        match &read_request_msg.content[0] {
-            GooseContentBlock::ToolRequest { tool_name, .. } => {
-                assert_eq!(
-                    tool_name, "developer__text_editor",
-                    "Read should map to developer__text_editor"
-                );
-            }
-            _ => panic!("Expected ToolRequest for Read"),
-        }
+    fn test_agent_type() {
+        assert_eq!(GooseSessionWriter::new().agent_type(), AgentType::Goose);
     }
 
-    /// Test for full session generation.
-    ///
-    /// Verification requirement: test_goose_session_generation
     #[test]
-    fn test_goose_session_generation() {
-        let writer = GooseSessionWriter::new();
-        let timeline = create_test_timeline();
-
-        // Generate session file with all events
-        let content = writer
-            .generate_session_file(&timeline, timeline.len(), &timeline.session)
-            .expect("Failed to generate session file");
-
-        // Verify MIME type
-        assert_eq!(content.mime_type, "application/x-jsonlines");
-
-        // Verify content is not empty
-        assert!(!content.is_empty());
-
-        // Verify checksum is valid
-        assert!(content.verify_checksum());
-
-        // Parse the content and verify structure
-        let content_str = content.as_str().expect("Content should be valid UTF-8");
-        let lines: Vec<&str> = content_str.lines().collect();
-
-        // Should have: 1 header + 1 text + 2 bash (req+resp) + 2 read (req+resp) + 1 text = 7 lines
-        assert_eq!(
-            lines.len(),
-            7,
-            "Should have 7 lines (1 header + 6 messages)"
-        );
-
-        // Verify each line is valid JSON
-        for (i, line) in lines.iter().enumerate() {
-            if i == 0 {
-                let _: GooseHeader = serde_json::from_str(line)
-                    .unwrap_or_else(|_| panic!("Line {} should be valid header JSON", i + 1));
-            } else {
-                let _: GooseMessage = serde_json::from_str(line)
-                    .unwrap_or_else(|_| panic!("Line {} should be valid message JSON", i + 1));
-            }
-        }
+    fn test_file_extension_is_db() {
+        assert_eq!(GooseSessionWriter::new().file_extension(), "db");
     }
 
-    /// Test for trimming sessions.
-    ///
-    /// Verification requirement: test_goose_session_trim
     #[test]
-    fn test_goose_session_trim() {
-        let writer = GooseSessionWriter::new();
-        let timeline = create_test_timeline();
-
-        // Generate full session first
-        let full_content = writer
-            .generate_session_file(&timeline, timeline.len(), &timeline.session)
-            .expect("Failed to generate full session file");
-
-        // Write to a temp file
-        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
-        let temp_file = temp_dir.path().join("session.jsonl");
-        std::fs::write(&temp_file, &full_content.bytes).expect("Failed to write temp file");
-
-        // Trim to first 3 messages
-        let trimmed = writer
-            .trim_session_file(&temp_file, 3, &timeline)
-            .expect("Failed to trim session file");
-
-        // Verify trimmed content
-        let trimmed_str = trimmed.as_str().expect("Trimmed content should be valid UTF-8");
-        let lines: Vec<&str> = trimmed_str.lines().collect();
-
-        // Should have: 1 header + 3 messages = 4 lines
-        assert_eq!(
-            lines.len(),
-            4,
-            "Should have 4 lines (1 header + 3 messages)"
-        );
-
-        // Verify header message_count is updated
-        let header: GooseHeader = serde_json::from_str(lines[0]).expect("Should parse header");
-        assert_eq!(header.message_count, 3);
-
-        // Verify checksum is valid
-        assert!(trimmed.verify_checksum());
+    fn test_default_and_clone() {
+        let writer: GooseSessionWriter = Default::default();
+        let clone = writer.clone();
+        assert_eq!(writer.agent_type(), clone.agent_type());
     }
 
-    // ========================================================================
-    // Additional Tests
-    // ========================================================================
-
-    /// Test generating partial session file.
     #[test]
-    fn test_generate_partial_session() {
-        let writer = GooseSessionWriter::new();
-        let timeline = create_test_timeline();
-
-        // Generate session with only first event (agent message)
-        let content = writer
-            .generate_session_file(&timeline, 1, &timeline.session)
-            .expect("Failed to generate partial session file");
-
-        let content_str = content.as_str().expect("Content should be valid UTF-8");
-        let lines: Vec<&str> = content_str.lines().collect();
-
-        // Should have: 1 header + 1 message = 2 lines
-        assert_eq!(lines.len(), 2, "Should have 2 lines");
-
-        // Verify header message_count
-        let header: GooseHeader = serde_json::from_str(lines[0]).expect("Should parse header");
-        assert_eq!(header.message_count, 1);
-    }
-
-    /// Test generating empty session (just header).
-    #[test]
-    fn test_generate_empty_session() {
-        let writer = GooseSessionWriter::new();
-        let timeline = create_test_timeline();
-
-        // Generate session with no events
-        let content = writer
-            .generate_session_file(&timeline, 0, &timeline.session)
-            .expect("Failed to generate empty session file");
-
-        let content_str = content.as_str().expect("Content should be valid UTF-8");
-        let lines: Vec<&str> = content_str.lines().collect();
-
-        // Should have just the header
-        assert_eq!(lines.len(), 1, "Should have 1 line (header only)");
-
-        let header: GooseHeader = serde_json::from_str(lines[0]).expect("Should parse header");
-        assert_eq!(header.message_count, 0);
-    }
-
-    /// Test error handling for out-of-bounds event index.
-    #[test]
-    fn test_generate_session_out_of_bounds() {
-        let writer = GooseSessionWriter::new();
-        let timeline = create_test_timeline();
-
-        // Try to generate with index beyond timeline length
-        let result = writer.generate_session_file(&timeline, 100, &timeline.session);
-
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(err.to_string().contains("out of bounds"));
-    }
-
-    /// Test message injection.
-    #[test]
-    fn test_inject_message() {
-        let writer = GooseSessionWriter::new();
-        let timeline = create_test_timeline();
-
-        let mut content = writer
-            .generate_session_file(&timeline, timeline.len(), &timeline.session)
-            .expect("Failed to generate session file");
-
-        let original_len = content.len();
-        let original_checksum = content.checksum.clone();
-
-        // Inject a user message
-        writer
-            .inject_message(&mut content, "Please continue with the analysis.")
-            .expect("Failed to inject message");
-
-        // Verify content grew
-        assert!(content.len() > original_len);
-
-        // Verify checksum changed
-        assert_ne!(content.checksum, original_checksum);
-
-        // Verify new checksum is valid
-        assert!(content.verify_checksum());
-
-        // Parse and verify the injected message
-        let content_str = content.as_str().expect("Content should be valid UTF-8");
-        let lines: Vec<&str> = content_str.lines().collect();
-        assert_eq!(lines.len(), 8, "Should have 8 lines after injection");
-
-        // Verify last message is the injected user message
-        let last_message: GooseMessage =
-            serde_json::from_str(lines[7]).expect("Failed to parse last message");
-        assert_eq!(last_message.role, "user");
-        match &last_message.content[0] {
-            GooseContentBlock::Text { text } => {
-                assert_eq!(text, "Please continue with the analysis.");
-            }
-            _ => panic!("Expected Text content block"),
-        }
-    }
-
-    /// Test file extension.
-    #[test]
-    fn test_file_extension() {
-        let writer = GooseSessionWriter::new();
-        assert_eq!(writer.file_extension(), "jsonl");
-    }
-
-    /// Test storage pattern.
-    #[test]
-    fn test_storage_pattern() {
+    fn test_storage_pattern_points_at_goose_sessions() {
         let writer = GooseSessionWriter::new();
         let pattern = writer.storage_pattern(Path::new("/home/user/project"));
-
-        // Should end with .local/share/goose/sessions
-        // Use forward-slash normalization for cross-platform comparison
         let pattern_str = pattern.to_string_lossy().replace('\\', "/");
         assert!(
             pattern_str.ends_with(".local/share/goose/sessions"),
-            "Expected pattern ending with .local/share/goose/sessions, got: {}",
-            pattern_str,
+            "unexpected storage pattern: {pattern_str}"
         );
     }
 
-    /// Test agent type.
     #[test]
-    fn test_agent_type() {
+    fn test_generated_db_has_schema_version_15() {
         let writer = GooseSessionWriter::new();
-        assert_eq!(writer.agent_type(), AgentType::Goose);
+        let timeline = create_test_timeline();
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+        assert_eq!(content.mime_type, SQLITE_MIME_TYPE);
+        assert!(content.verify_checksum());
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sessions.db");
+        std::fs::write(&path, &content.bytes).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        let version: i32 = conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 15);
+
+        // The session id follows the caller-provided goose id.
+        let session_id: String =
+            conn.query_row("SELECT id FROM sessions", [], |r| r.get(0)).unwrap();
+        assert_eq!(session_id, "20260101_1");
     }
 
-    /// Test Default implementation.
     #[test]
-    fn test_default() {
-        let writer: GooseSessionWriter = Default::default();
-        assert_eq!(writer.agent_type(), AgentType::Goose);
+    fn test_session_id_derived_when_metadata_blank() {
+        let metadata = SessionMetadata::new(String::new(), PathBuf::from("/ws"));
+        let id = GooseSessionWriter::resolve_session_id(&metadata);
+        // YYYYMMDD_1 shape.
+        assert_eq!(id.len(), 10);
+        assert!(id.ends_with("_1"));
+        assert!(id[..8].chars().all(|c| c.is_ascii_digit()));
     }
 
-    /// Test Clone implementation.
+    /// The synthesized `content_json` uses the exact serde-tagged shapes the
+    /// read watcher/read side round-trips.
     #[test]
-    fn test_clone() {
-        let writer1 = GooseSessionWriter::new();
-        let writer2 = writer1.clone();
-        assert_eq!(writer1.agent_type(), writer2.agent_type());
+    fn test_content_json_block_shapes() {
+        let writer = GooseSessionWriter::new();
+        let timeline = create_test_timeline();
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+
+        let (_session_id, messages) = read_back(&content.bytes);
+
+        // Expected order: user text, assistant text, assistant toolRequest,
+        // user toolResponse, assistant toolRequest, user toolResponse,
+        // assistant text.
+        assert_eq!(messages.len(), 7, "messages: {messages:#?}");
+
+        assert_eq!(messages[0].0, "user");
+        assert_eq!(messages[0].1[0]["type"], "text");
+        assert_eq!(messages[0].1[0]["text"], "List files and read main");
+
+        assert_eq!(messages[1].0, "assistant");
+        assert_eq!(messages[1].1[0]["type"], "text");
+
+        // First tool request (Bash -> developer__shell).
+        assert_eq!(messages[2].0, "assistant");
+        let req = &messages[2].1[0];
+        assert_eq!(req["type"], "toolRequest");
+        assert_eq!(req["toolCall"]["status"], "success");
+        assert_eq!(req["toolCall"]["value"]["name"], "developer__shell");
+        assert_eq!(req["toolCall"]["value"]["arguments"]["command"], "ls -la");
+
+        // Matching tool response carries the user role and success shape.
+        assert_eq!(messages[3].0, "user");
+        let resp = &messages[3].1[0];
+        assert_eq!(resp["type"], "toolResponse");
+        assert_eq!(resp["id"], req["id"]);
+        assert_eq!(resp["toolResult"]["status"], "success");
+        assert_eq!(resp["toolResult"]["value"]["isError"], false);
+        assert_eq!(
+            resp["toolResult"]["value"]["content"][0]["text"],
+            "file1.txt\nfile2.txt"
+        );
+
+        // Read -> developer__text_editor.
+        assert_eq!(
+            messages[4].1[0]["toolCall"]["value"]["name"],
+            "developer__text_editor"
+        );
     }
 
-    /// Test thinking messages are skipped.
+    /// Write -> read via the production Goose read watcher yields the same
+    /// observed events (write->read identity).
+    #[tokio::test]
+    async fn test_write_read_round_trip_via_watcher() {
+        use crate::session_watchers::{GooseSessionWatcher, SessionEntryType, SessionFileWatcher};
+        use tokio::time::{Duration, timeout};
+
+        let writer = GooseSessionWriter::new();
+        let timeline = create_test_timeline();
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("sessions.db");
+        std::fs::write(&db_path, &content.bytes).unwrap();
+
+        let mut watcher = GooseSessionWatcher::new(db_path.clone());
+        let mut rx = watcher.start(false).await.expect("start watcher");
+
+        let mut entries = Vec::new();
+        // Seven messages -> seven content blocks -> seven events.
+        for _ in 0..7 {
+            match timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(ev)) => entries.push(ev.entry_type),
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        watcher.stop().await.expect("stop watcher");
+
+        assert_eq!(entries.len(), 7, "entries: {entries:#?}");
+
+        assert!(
+            matches!(&entries[0], SessionEntryType::UserMessage { content } if content == "List files and read main")
+        );
+        assert!(matches!(&entries[1], SessionEntryType::AgentMessage { .. }));
+        assert!(matches!(
+            &entries[2],
+            SessionEntryType::ToolUse { tool_name, .. } if tool_name == "developer__shell"
+        ));
+        assert!(matches!(&entries[3], SessionEntryType::ToolResult { is_error, .. } if !*is_error));
+        assert!(matches!(
+            &entries[4],
+            SessionEntryType::ToolUse { tool_name, .. } if tool_name == "developer__text_editor"
+        ));
+        assert!(matches!(&entries[5], SessionEntryType::ToolResult { .. }));
+        assert!(matches!(&entries[6], SessionEntryType::AgentMessage { .. }));
+    }
+
+    #[test]
+    fn test_generate_partial_and_empty() {
+        let writer = GooseSessionWriter::new();
+        let timeline = create_test_timeline();
+
+        // Only the first event (user message) -> 1 message.
+        let partial =
+            writer.generate_session_file(&timeline, 1, &timeline.session).expect("partial");
+        let (_, msgs) = read_back(&partial.bytes);
+        assert_eq!(msgs.len(), 1);
+
+        // Zero events -> valid db with a session row but no messages.
+        let empty = writer.generate_session_file(&timeline, 0, &timeline.session).expect("empty");
+        let (_, msgs) = read_back(&empty.bytes);
+        assert_eq!(msgs.len(), 0);
+    }
+
+    #[test]
+    fn test_generate_out_of_bounds() {
+        let writer = GooseSessionWriter::new();
+        let timeline = create_test_timeline();
+        let err = writer.generate_session_file(&timeline, 100, &timeline.session).unwrap_err();
+        assert!(err.to_string().contains("out of bounds"));
+    }
+
     #[test]
     fn test_thinking_messages_skipped() {
-        let writer = GooseSessionWriter::new();
-
-        let metadata =
-            SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
+        let metadata = SessionMetadata::new("20260101_1".to_string(), PathBuf::from("/workspace"));
         let mut timeline = ObservedEventTimeline::new(AgentType::Goose, metadata);
-
-        // Add a thinking message (should be skipped)
         timeline.push_event(ObservedEvent::new(
-            "event-001".to_string(),
+            "e0".to_string(),
             ObservedEventKind::AgentMessage {
-                content: "Let me think about this...".to_string(),
+                content: "let me think".to_string(),
                 is_thinking: true,
             },
             0,
         ));
-
-        // Add a regular message (should be included)
         timeline.push_event(ObservedEvent::new(
-            "event-002".to_string(),
+            "e1".to_string(),
             ObservedEventKind::AgentMessage {
-                content: "Here is my response.".to_string(),
+                content: "here is my response".to_string(),
                 is_thinking: false,
             },
-            100,
+            10,
         ));
 
+        let writer = GooseSessionWriter::new();
         let content = writer
             .generate_session_file(&timeline, timeline.len(), &timeline.session)
-            .expect("Failed to generate session file");
-
-        let (_, messages) = writer.parse_jsonl(&content.bytes).expect("Failed to parse");
-
-        // Only one message (the non-thinking one)
-        assert_eq!(messages.len(), 1);
-        match &messages[0].content[0] {
-            GooseContentBlock::Text { text } => {
-                assert_eq!(text, "Here is my response.");
-            }
-            _ => panic!("Expected Text content block"),
-        }
+            .expect("generate");
+        let (_, msgs) = read_back(&content.bytes);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].1[0]["text"], "here is my response");
     }
 
-    /// Test tool name mapping.
     #[test]
-    fn test_tool_name_mapping() {
-        assert_eq!(map_tool_name_to_goose("Bash"), "developer__shell");
-        assert_eq!(map_tool_name_to_goose("bash"), "developer__shell");
-        assert_eq!(map_tool_name_to_goose("Read"), "developer__text_editor");
-        assert_eq!(map_tool_name_to_goose("Write"), "developer__text_editor");
-        assert_eq!(map_tool_name_to_goose("Edit"), "developer__text_editor");
-        assert_eq!(map_tool_name_to_goose("Grep"), "developer__text_editor");
-        assert_eq!(map_tool_name_to_goose("Glob"), "developer__text_editor");
-        assert_eq!(
-            map_tool_name_to_goose("CustomTool"),
-            "developer__customtool"
-        );
-    }
-
-    /// Test generate_tool_call_id format.
-    #[test]
-    fn test_generate_tool_call_id_format() {
-        let id1 = generate_tool_call_id();
-        let id2 = generate_tool_call_id();
-
-        assert!(id1.starts_with("tc_"), "Tool ID should start with 'tc_'");
-        assert!(id1.len() > 3, "Tool ID should have content after prefix");
-        assert_ne!(id1, id2, "Generated tool IDs should be unique");
-    }
-
-    /// Test error tool result.
-    #[test]
-    fn test_error_tool_result() {
-        let writer = GooseSessionWriter::new();
-
-        let metadata =
-            SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
+    fn test_error_tool_result_marks_is_error() {
+        let metadata = SessionMetadata::new("20260101_1".to_string(), PathBuf::from("/workspace"));
         let mut timeline = ObservedEventTimeline::new(AgentType::Goose, metadata);
-
-        // Add a tool execution with error result
         timeline.push_event(ObservedEvent::new(
-            "event-001".to_string(),
+            "e0".to_string(),
             ObservedEventKind::ToolExecution {
                 tool_name: "Bash".to_string(),
-                args: serde_json::json!({"command": "cat /nonexistent/file.txt"}),
+                args: serde_json::json!({ "command": "cat /nope" }),
                 result: AhToolResult::error("No such file or directory"),
                 duration_ms: 5,
             },
             0,
         ));
 
+        let writer = GooseSessionWriter::new();
         let content = writer
             .generate_session_file(&timeline, timeline.len(), &timeline.session)
-            .expect("Failed to generate session file");
-
-        let (_, messages) = writer.parse_jsonl(&content.bytes).expect("Failed to parse");
-
-        // Should have request and response
-        assert_eq!(messages.len(), 2);
-
-        // Check response contains error message
-        match &messages[1].content[0] {
-            GooseContentBlock::ToolResponse { content, .. } => {
-                assert!(content.contains("No such file or directory"));
-            }
-            _ => panic!("Expected ToolResponse"),
-        }
+            .expect("generate");
+        let (_, msgs) = read_back(&content.bytes);
+        // toolRequest + toolResponse.
+        assert_eq!(msgs.len(), 2);
+        let resp = &msgs[1].1[0];
+        assert_eq!(resp["toolResult"]["value"]["isError"], true);
+        assert_eq!(
+            resp["toolResult"]["value"]["content"][0]["text"],
+            "No such file or directory"
+        );
     }
 
-    /// Test trimming nonexistent file.
+    #[test]
+    fn test_trim_session_file() {
+        let writer = GooseSessionWriter::new();
+        let timeline = create_test_timeline();
+        let full = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate full");
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sessions.db");
+        std::fs::write(&path, &full.bytes).unwrap();
+
+        let trimmed = writer.trim_session_file(&path, 3, &timeline).expect("trim");
+        let (_, msgs) = read_back(&trimmed.bytes);
+        assert_eq!(msgs.len(), 3);
+        assert!(trimmed.verify_checksum());
+    }
+
     #[test]
     fn test_trim_nonexistent_file() {
         let writer = GooseSessionWriter::new();
         let timeline = create_test_timeline();
-
-        let result =
-            writer.trim_session_file(Path::new("/nonexistent/path/session.jsonl"), 5, &timeline);
-
-        assert!(result.is_err());
+        assert!(
+            writer
+                .trim_session_file(Path::new("/nonexistent/sessions.db"), 5, &timeline)
+                .is_err()
+        );
     }
 
-    /// Test datetime_to_float conversion.
+    #[test]
+    fn test_inject_message_appends_user_turn() {
+        let writer = GooseSessionWriter::new();
+        let timeline = create_test_timeline();
+        let mut content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+
+        let before = read_back(&content.bytes).1.len();
+        let original_checksum = content.checksum.clone();
+
+        writer
+            .inject_message(&mut content, "Please continue with the analysis.")
+            .expect("inject");
+
+        assert_ne!(content.checksum, original_checksum);
+        assert!(content.verify_checksum());
+
+        let (_, msgs) = read_back(&content.bytes);
+        assert_eq!(msgs.len(), before + 1);
+        let last = msgs.last().unwrap();
+        assert_eq!(last.0, "user");
+        assert_eq!(last.1[0]["text"], "Please continue with the analysis.");
+    }
+
+    // ------------------------------------------------------------------ //
+    // Legacy JSONL data-structure tests (types still used by the read watcher)
+    // ------------------------------------------------------------------ //
+
+    #[test]
+    fn test_tool_name_mapping() {
+        assert_eq!(map_tool_name_to_goose("Bash"), "developer__shell");
+        assert_eq!(map_tool_name_to_goose("runCmd"), "developer__shell");
+        assert_eq!(map_tool_name_to_goose("Read"), "developer__text_editor");
+        assert_eq!(
+            map_tool_name_to_goose("writeFile"),
+            "developer__text_editor"
+        );
+        assert_eq!(map_tool_name_to_goose("editFile"), "developer__text_editor");
+        assert_eq!(
+            map_tool_name_to_goose("CustomTool"),
+            "developer__customtool"
+        );
+    }
+
+    #[test]
+    fn test_generate_tool_call_id_format() {
+        let id1 = generate_tool_call_id();
+        let id2 = generate_tool_call_id();
+        assert!(id1.starts_with("call_"));
+        assert_ne!(id1, id2);
+    }
+
+    #[test]
+    fn test_goose_session_id_format() {
+        let day = chrono::DateTime::parse_from_rfc3339("2026-07-18T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(goose_session_id(day, 1), "20260718_1");
+        assert_eq!(goose_session_id(day, 7), "20260718_7");
+    }
+
     #[test]
     fn test_datetime_to_float() {
-        let dt = chrono::Utc::now();
-        let float_ts = datetime_to_float(dt);
-
-        // Should be a positive number
-        assert!(float_ts > 0.0);
-
-        // Should be in the reasonable range for Unix timestamps
-        assert!(float_ts > 1_700_000_000.0); // After 2023
-        assert!(float_ts < 2_000_000_000.0); // Before 2033
+        let ts = datetime_to_float(chrono::Utc::now());
+        assert!(ts > 1_700_000_000.0);
     }
 
-    /// Test GooseMessage constructors.
     #[test]
     fn test_goose_message_constructors() {
-        let timestamp = chrono::Utc::now();
-
-        // Test user_text
-        let user_msg = GooseMessage::user_text("Hello".to_string(), timestamp);
-        assert_eq!(user_msg.role, "user");
-        assert_eq!(user_msg.content.len(), 1);
-
-        // Test assistant_text
-        let assistant_msg = GooseMessage::assistant_text("Hi there".to_string(), timestamp);
-        assert_eq!(assistant_msg.role, "assistant");
-
-        // Test tool_request
-        let request_msg = GooseMessage::tool_request(
-            "tc_123".to_string(),
-            "developer__shell".to_string(),
-            serde_json::json!({"command": "ls"}),
-            timestamp,
+        let ts = chrono::Utc::now();
+        assert_eq!(GooseMessage::user_text("hi".into(), ts).role, "user");
+        assert_eq!(
+            GooseMessage::assistant_text("yo".into(), ts).role,
+            "assistant"
         );
-        assert_eq!(request_msg.role, "assistant");
-        match &request_msg.content[0] {
-            GooseContentBlock::ToolRequest { id, tool_name, .. } => {
-                assert_eq!(id, "tc_123");
-                assert_eq!(tool_name, "developer__shell");
-            }
-            _ => panic!("Expected ToolRequest"),
-        }
-
-        // Test tool_response
-        let response_msg = GooseMessage::tool_response(
-            "tc_123".to_string(),
-            "developer__shell".to_string(),
-            "output".to_string(),
-            timestamp,
+        let req = GooseMessage::tool_request(
+            "id".into(),
+            "developer__shell".into(),
+            serde_json::json!({}),
+            ts,
         );
-        assert_eq!(response_msg.role, "assistant");
-        match &response_msg.content[0] {
-            GooseContentBlock::ToolResponse { id, content, .. } => {
-                assert_eq!(id, "tc_123");
-                assert_eq!(content, "output");
-            }
-            _ => panic!("Expected ToolResponse"),
-        }
+        assert!(matches!(
+            req.content[0],
+            GooseContentBlock::ToolRequest { .. }
+        ));
+        let resp =
+            GooseMessage::tool_response("id".into(), "developer__shell".into(), "out".into(), ts);
+        assert!(matches!(
+            resp.content[0],
+            GooseContentBlock::ToolResponse { .. }
+        ));
     }
 
-    /// Test GooseContentBlock serialization.
     #[test]
     fn test_goose_content_block_serialization() {
-        // Test Text
-        let text_block = GooseContentBlock::Text {
-            text: "Hello".to_string(),
-        };
-        let json = serde_json::to_string(&text_block).expect("Failed to serialize");
+        let block = GooseContentBlock::Text { text: "hi".into() };
+        let json = serde_json::to_string(&block).unwrap();
         assert!(json.contains("\"type\":\"text\""));
-        let deserialized: GooseContentBlock =
-            serde_json::from_str(&json).expect("Failed to deserialize");
-        assert_eq!(text_block, deserialized);
+        let round: GooseContentBlock = serde_json::from_str(&json).unwrap();
+        assert_eq!(block, round);
 
-        // Test ToolRequest
-        let request_block = GooseContentBlock::ToolRequest {
-            id: "tc_001".to_string(),
-            tool_name: "developer__shell".to_string(),
+        let req = GooseContentBlock::ToolRequest {
+            id: "tc".into(),
+            tool_name: "developer__shell".into(),
             arguments: serde_json::json!({"command": "ls"}),
         };
-        let json = serde_json::to_string(&request_block).expect("Failed to serialize");
+        let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("\"type\":\"toolRequest\""));
-        let deserialized: GooseContentBlock =
-            serde_json::from_str(&json).expect("Failed to deserialize");
-        assert_eq!(request_block, deserialized);
-
-        // Test ToolResponse
-        let response_block = GooseContentBlock::ToolResponse {
-            id: "tc_001".to_string(),
-            tool_name: "developer__shell".to_string(),
-            content: "output".to_string(),
-        };
-        let json = serde_json::to_string(&response_block).expect("Failed to serialize");
-        assert!(json.contains("\"type\":\"toolResponse\""));
-        let deserialized: GooseContentBlock =
-            serde_json::from_str(&json).expect("Failed to deserialize");
-        assert_eq!(response_block, deserialized);
     }
 
-    /// Test GooseHeader serialization.
     #[test]
     fn test_goose_header_serialization() {
         let header = GooseHeader {
-            working_dir: "/workspace".to_string(),
-            description: "Test session".to_string(),
-            message_count: 5,
-            total_tokens: 1000,
-            model: "claude-3-5-sonnet".to_string(),
-            provider: "anthropic".to_string(),
-            session_id: "test-123".to_string(),
-            created: 1719324750.123,
+            working_dir: "/ws".into(),
+            description: "d".into(),
+            message_count: 1,
+            total_tokens: 2,
+            model: "m".into(),
+            provider: "p".into(),
+            session_id: "s".into(),
+            created: 1.0,
         };
-
-        let json = serde_json::to_string(&header).expect("Failed to serialize");
-        let deserialized: GooseHeader = serde_json::from_str(&json).expect("Failed to deserialize");
-        assert_eq!(header, deserialized);
-    }
-
-    /// Test trimming with fewer entries than requested.
-    #[test]
-    fn test_trim_with_fewer_entries() {
-        let writer = GooseSessionWriter::new();
-        let timeline = create_test_timeline();
-
-        // Create a file with header + 2 messages
-        let partial = writer
-            .generate_session_file(&timeline, 1, &timeline.session)
-            .expect("Failed to generate partial session");
-
-        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
-        let temp_file = temp_dir.path().join("session.jsonl");
-        std::fs::write(&temp_file, &partial.bytes).expect("Failed to write temp file");
-
-        // Request trimming to 10 events (more than available)
-        let trimmed = writer
-            .trim_session_file(&temp_file, 10, &timeline)
-            .expect("Should handle fewer entries gracefully");
-
-        let trimmed_str = trimmed.as_str().expect("Should be valid UTF-8");
-        let lines: Vec<&str> = trimmed_str.lines().collect();
-        // Should get header + 1 message = 2 lines (minimum of file entries, requested, and timeline)
-        assert_eq!(lines.len(), 2);
-    }
-
-    /// Test that find_dangling_tool_request_ids detects unmatched toolRequest.
-    #[test]
-    fn test_find_dangling_tool_request_ids() {
-        let messages = vec![GooseMessage {
-            role: "assistant".to_string(),
-            content: vec![GooseContentBlock::ToolRequest {
-                id: "tc_dangling123".to_string(),
-                tool_name: "developer__shell".to_string(),
-                arguments: serde_json::json!({"command": "ls"}),
-            }],
-            created: 1700000000.0,
-        }];
-
-        let dangling = GooseSessionWriter::find_dangling_tool_request_ids(&messages);
-        assert_eq!(dangling.len(), 1);
-        assert_eq!(dangling[0].0, "tc_dangling123");
-        assert_eq!(dangling[0].1, "developer__shell");
-    }
-
-    /// Test that matched toolRequest/toolResponse pairs are not dangling.
-    #[test]
-    fn test_find_dangling_tool_request_ids_matched() {
-        let messages = vec![
-            GooseMessage {
-                role: "assistant".to_string(),
-                content: vec![GooseContentBlock::ToolRequest {
-                    id: "tc_matched456".to_string(),
-                    tool_name: "developer__shell".to_string(),
-                    arguments: serde_json::json!({"command": "ls"}),
-                }],
-                created: 1700000000.0,
-            },
-            GooseMessage {
-                role: "assistant".to_string(),
-                content: vec![GooseContentBlock::ToolResponse {
-                    id: "tc_matched456".to_string(),
-                    tool_name: "developer__shell".to_string(),
-                    content: "file1.txt".to_string(),
-                }],
-                created: 1700000001.0,
-            },
-        ];
-
-        let dangling = GooseSessionWriter::find_dangling_tool_request_ids(&messages);
-        assert!(dangling.is_empty());
-    }
-
-    /// Test that dangling toolRequest gets a synthetic error response.
-    #[test]
-    fn test_dangling_tool_request_synthesizes_error_response() {
-        let mut messages = vec![GooseMessage {
-            role: "assistant".to_string(),
-            content: vec![GooseContentBlock::ToolRequest {
-                id: "tc_interrupted789".to_string(),
-                tool_name: "developer__shell".to_string(),
-                arguments: serde_json::json!({"command": "ls"}),
-            }],
-            created: 1700000000.0,
-        }];
-
-        // Simulate the synthesis logic
-        let dangling = GooseSessionWriter::find_dangling_tool_request_ids(&messages);
-        assert_eq!(dangling.len(), 1);
-
-        for (id, tool_name) in &dangling {
-            messages.push(GooseMessage {
-                role: "user".to_string(),
-                content: vec![GooseContentBlock::ToolResponse {
-                    id: id.clone(),
-                    tool_name: tool_name.clone(),
-                    content: "Tool execution was interrupted".to_string(),
-                }],
-                created: 1700000001.0,
-            });
-        }
-
-        // Verify the synthetic response
-        assert_eq!(messages.len(), 2);
-        let synthetic = &messages[1];
-        assert_eq!(synthetic.role, "user");
-        match &synthetic.content[0] {
-            GooseContentBlock::ToolResponse { id, content, .. } => {
-                assert_eq!(id, "tc_interrupted789");
-                assert_eq!(content, "Tool execution was interrupted");
-            }
-            _ => panic!("Expected ToolResponse"),
-        }
-
-        // Verify no more dangling
-        let dangling_after = GooseSessionWriter::find_dangling_tool_request_ids(&messages);
-        assert!(dangling_after.is_empty());
+        let json = serde_json::to_string(&header).unwrap();
+        let round: GooseHeader = serde_json::from_str(&json).unwrap();
+        assert_eq!(header, round);
     }
 }

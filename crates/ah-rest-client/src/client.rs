@@ -533,6 +533,24 @@ impl RestClient {
         token: &str,
         requested_mode: Option<ah_rest_api_contract::sharing::ShareMode>,
     ) -> RestClientResult<ah_rest_api_contract::sharing::SharedViewDescriptor> {
+        self.resolve_shared_as(session_id, token, requested_mode, None).await
+    }
+
+    /// Resolve a shared permalink into its scoped [`SharedViewDescriptor`],
+    /// sending the grantee identity headers so the server's
+    /// `effective_capability` intersection yields the grantee's **true** mode.
+    /// This matters for `suggest` / `drive` joins: a drive/suggest token resolved
+    /// *anonymously* is capped at `view` (drive/suggest are never anonymous), so
+    /// `ah session join` passes the local grantee identity here to learn the real
+    /// interactive capability. `identity: None` is the anonymous view resolve
+    /// (the `st` token is the sole authorization — see [`Self::resolve_shared`]).
+    pub async fn resolve_shared_as(
+        &self,
+        session_id: &str,
+        token: &str,
+        requested_mode: Option<ah_rest_api_contract::sharing::ShareMode>,
+        identity: Option<&ah_rest_api_contract::sharing::GranteeIdentity>,
+    ) -> RestClientResult<ah_rest_api_contract::sharing::SharedViewDescriptor> {
         let mut url = self.base_url.join(&format!("/api/v1/shared/{}", session_id))?;
         {
             let mut qp = url.query_pairs_mut();
@@ -541,7 +559,12 @@ impl RestClient {
                 qp.append_pair("mode", mode.as_str());
             }
         }
-        self.get(url.as_ref()).await
+        let headers = match identity {
+            Some(identity) => self.identity_headers(identity)?,
+            None => self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?,
+        };
+        let response = self.http_client.get(url).headers(headers).send().await?;
+        self.handle_response(response).await
     }
 
     /// Stream a shared session's events over the stable permalink SSE route

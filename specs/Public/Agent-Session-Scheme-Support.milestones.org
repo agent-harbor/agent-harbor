@@ -1,0 +1,174 @@
+#+TITLE: Agent Session-Scheme Support (Read + Write) Milestones
+
+# cspell:words rollout jsonl nextest AHR sqlite sqlx rusqlite checkpoint packument
+
+* Document
+  :PROPERTIES:
+  :status: in_progress
+  :last_updated: 2026-07-18
+  :next_steps: Execute SW1..SW4 (native session read+write writers for goose, opencode, gemini, qwen) via the orchestrated impl -> verify+commit -> self-review process, one milestone at a time. SW5 (copilot/cursor/amp) is blocked on credentialed runs / server-side session state and is documented, not built. A separate release-depth decision (all-time vs rolling window, and amp/cursor/grok forward-tracking) is pending the user and tracked in Agent-Test-Matrix-Completion follow-ups, not here.
+  :current_milestone: SW2 OpenCode version-gated session writer
+  :owner_process: orchestrated sub-agents (impl -> verify -> self-review), one milestone at a time
+  :executive_summary: Support the native session scheme of every AH-driven agent for BOTH reading (native session -> observed events, powering the record-arm AHR agreement) and writing (synthesize a native session from an AHR so the agent RESUMES from it, powering the resume arm). claude-code/codex/grok are already complete. This initiative adds real writers for goose (SQLite), opencode (version-gated JSON/SQLite), gemini (checkpoint), and qwen (gemini fork) — converting the Agent-Test-Matrix-Completion M8 resume-arm GAPS into real per-version resume coverage. copilot/cursor/amp are documented blockers (closed-source + credentialed runs / server-authoritative threads).
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Every AH-driven agent's native session scheme is supported read AND write, so both the record arm (native-vs-AHR agreement) and the resume arm (resume from an AHR-synthesized native session) cover it per-version — or, where a native resumable session provably does not exist locally, an explicit reasoned gap is recorded.
+  :related_specs: [[file:Agent-Test-Matrix-Completion.milestones.org][Agent-Test-Matrix-Completion.milestones.org]], [[file:AHR-Event-Fusion.md][AHR-Event-Fusion.md]]
+  :END:
+
+  *Evidence base (2026-07 investigation, corrects stale spec/test claims).*
+  - Goose persists sessions to a SQLite ~sessions.db~ (NOT the JSONL the spec
+    table + resume test still claim); the JSONL path is a one-time legacy
+    importer. Read watcher already handles SQLite; the registered writer still
+    emits legacy JSONL that modern goose won't resume.
+  - OpenCode session format is version-fragmented: 1.1.x multi-file JSON
+    (~storage/{session,message,part}/*.json~), 1.2.x SQLite. Read handles both;
+    the registered writer emits the old 1.0.x single-JSON.
+  - Gemini DOES persist a full resumable session with tool calls — via
+    ~/chat save~ named checkpoints (~checkpoint-<tag>.json~, raw
+    ~@google/genai~ ~Content[]~ incl. functionCall/functionResponse) and
+    ~--checkpointing~ edit checkpoints; plus an auto-session JSONL. The earlier
+    "user-messages-only ~logs.json~" finding looked at the wrong file. A
+    faithful writer targets the NAMED CHECKPOINT (native ~--resume~ of the
+    auto-session drops assistant functionCall parts).
+  - Qwen forks gemini-cli; same checkpoint/session architecture at ~~/.qwen~.
+  - copilot/cursor: closed-source, no clone; their on-disk session format
+    can only be assessed via a real CREDENTIALED run (GitHub/Cursor auth) —
+    not possible in the hermetic matrix. amp: threads are server-authoritative
+    (ampcode.com) — no local session to synthesize; write is infeasible by
+    design.
+
+  *Infrastructure (write side).* Implement ~ah_core::AgentSessionWriter~
+  (~crates/ah-core/src/session_writer.rs~: generate/trim/inject-user-message)
+  and register in ~crates/ah-agents/src/session_writer_registry.rs~
+  (currently ClaudeCode/Codex/Goose/OpenCode/Grok — but goose+opencode point at
+  stale-format writers, so ~has_writer~ is true while the produced file is not
+  what the agent resumes from; that is exactly why the resume arm skips them).
+  The resume arm ~tests/e2e-tests/acp-client-runs-scenario/tests/resume_from_ahr_matrix.rs~
+  is the target; claude/codex/grok arms are the proven template.
+
+  *Process contract.* Same as Agent-Test-Matrix-Completion: impl agents make
+  no commits and never weaken/ignore tests; an independent verification agent
+  confirms real resume (not a gap/fake pass), runs regressions, rejects weak
+  tests, and commits on green; one working-copy mutation at a time; tests run
+  under ~nix develop~ + ~AH_TEST_RESOURCE_GUARD=1~. A resume test PASSES only
+  if the real agent actually resumes from the AH-synthesized native session.
+
+* Milestones
+
+** SW1: Goose SQLite session writer (resume-arm real coverage)
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+*** Deliverables
+    - Replace the stale JSONL ~GooseSessionWriter~ with a SQLite ~sessions.db~
+      writer: create the ~sessions~ row then ~messages~ rows
+      (~content_json~ = serde-tagged MessageContent: text/toolRequest/
+      toolResponse/thinking), FKs on, schema v15, id ~YYYYMMDD_N~. Keep read as-is.
+    - Convert the M8 ~resume_from_ahr_goose_gap~ into a real per-version resume
+      matrix (mirror claude/codex), so the latest (and per-version) goose
+      resumes from the AH-synthesized ~sessions.db~.
+*** Verification
+    - A real goose binary RESUMES from the AH-written ~sessions.db~ and the
+      resumed session matches the AHR (per-version subtest passes, not a gap).
+    - Read/record-arm goose agreement still passes; no regression.
+*** Definition of Done
+    - Goose resume arm is real (gap removed), writer produces a resumable
+      ~sessions.db~, per-version subtests pass, no regressions.
+
+** SW2: OpenCode version-gated session writer
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+*** Deliverables
+    - Version-gated writer: 1.1.x multi-file JSON first, then 1.2.x SQLite;
+      select by the installed opencode version. Replace the M8
+      ~resume_from_ahr_opencode_gap~ with real per-version resume coverage.
+*** Verification
+    - Real opencode resumes from the AH-synthesized session for a 1.1.x and a
+      1.2.x version; record-arm agreement unaffected; no regression.
+*** Definition of Done
+    - OpenCode resume arm real across the version-format split; no regressions.
+
+** SW3: Gemini session read (watcher) + write (named checkpoint)
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+*** Deliverables
+    - Add a gemini session watcher (parse ~chats/session-*.jsonl~ MessageRecord)
+      so the record arm can use NATIVE-FILE agreement instead of the M4
+      ScenarioExpectation proxy-only basis (keep ScenarioExpectation as a
+      fallback). Add a named-checkpoint writer (~checkpoint-<tag>.json~, full
+      ~Content[]~) so the resume arm resumes gemini for real.
+    - Convert the M8 ~resume_from_ahr_gemini_gap~ to real per-version resume.
+*** Verification
+    - Record arm: gemini native-file agreement passes per-version (or documents
+      why ScenarioExpectation remains preferable). Resume arm: real gemini
+      resumes from the AH-written named checkpoint. No regression.
+*** Definition of Done
+    - Gemini read+write native session supported; resume gap removed; no regressions.
+
+** SW4: Qwen session read + write (gemini fork)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: SW3
+   :END:
+*** Deliverables
+    - Reuse the SW3 gemini watcher/checkpoint-writer at ~~/.qwen~ paths; verify
+      the fork didn't change the resume reconstruction. Convert the M8
+      ~resume_from_ahr_qwen_gap~ to real per-version resume.
+*** Verification
+    - Real qwen resumes from the AH-written checkpoint; record arm unaffected;
+      no regression.
+*** Definition of Done
+    - Qwen read+write native session supported; resume gap removed; no regressions.
+
+** SW5: copilot / cursor / amp — blocked, documented (no blind build)
+   :PROPERTIES:
+   :status: blocked
+   :depends_on:
+   :END:
+*** Context
+    - copilot, cursor: closed-source, no clone; their on-disk session format
+      can only be captured via a real CREDENTIALED run (GitHub/Cursor auth),
+      which the hermetic matrix cannot do. Do NOT build a writer blind.
+    - amp: threads are server-authoritative (ampcode.com); no local resumable
+      session exists to synthesize — write is infeasible by design.
+*** Deliverables
+    - Keep the M8 resume-arm gaps for these three with accurate reasons.
+    - If/when a credentialed environment is available, run copilot/cursor,
+      capture their session artifacts, and re-scope read+write from evidence.
+*** Verification
+    - The M8 resume-arm gap tests for copilot/cursor/amp still record explicit
+      reasoned ci_skip_tracker gaps (never silent skips or fake passes); no
+      writer is registered for them until evidence exists.
+*** Definition of Done
+    - Gaps remain explicit + reasoned; a documented path to close copilot/cursor
+      exists (credentialed run); amp's server-side blocker is recorded.
+
+* Status log
+  - 2026-07-18 SW1 completed. Replaced the stale JSONL ~GooseSessionWriter~
+    with a real SQLite ~sessions.db~ writer (schema v15: ~schema_version~,
+    ~sessions~, ~messages~, ~usage_ledger~ + indexes; FKs on; ~content_json~ =
+    serde-tagged ~MessageContent~ text/toolRequest/toolResponse in goose's
+    ~{status,value}~ shape; id ~YYYYMMDD_N~; ~user_set_name=1~ to suppress
+    goose's auto-title ~complete_fast~ request on resume). Schema/CLI matched
+    against ~third-party/goose~ (session_manager.rs CURRENT_SCHEMA_VERSION=15,
+    message.rs serde tags, cli.rs ~run --resume --session-id~). Registry now
+    targets the SQLite writer (~file_extension~ = ~db~, storage
+    ~.local/share/goose/sessions~); read watcher left unchanged. Added a
+    write→read round-trip unit test (AH-synthesized ~sessions.db~ replays back
+    through ~GooseSessionWatcher~ to identical events). Converted the M8
+    ~resume_from_ahr_goose_gap~ into a real per-version resume matrix
+    (~build.rs~ ~goose_resume_matrix.rs~ + ~run_resume_from_ahr_goose_*~ in
+    ~resume_from_ahr_matrix.rs~). VERIFIED: real goose 1.41.0 resumes from the
+    AH-synthesized db — ~resume_from_ahr_goose::v1_41_0~ PASS (22.9s), first
+    resumed LLM request carries the full AHR history (all required markers +
+    tool history + user/assistant conversation). Record-arm non-regression:
+    ~session_file_agreement_goose::v1_41_0~ PASS (54.5s). ah-agents goose lib
+    tests 56/56 pass. current_milestone -> SW2.

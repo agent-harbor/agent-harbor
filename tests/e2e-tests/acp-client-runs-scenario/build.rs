@@ -176,6 +176,23 @@ fn main() {
         },
     );
 
+    // Agent-Session-Scheme-Support SW1 — goose resume arm. Goose synthesizes a
+    // native SQLite `sessions.db` from an AHR via `GooseSessionWriter` and a real
+    // goose binary resumes from it (one sub-test per installed version, mirroring
+    // the claude/codex resume arms).
+    write_matrix(
+        &out_dir,
+        "goose_resume_matrix.rs",
+        Matrix {
+            tool_ident: "goose",
+            env_var: "AH_INSTALLED_GOOSE_VERSIONS",
+            per_install_fn: "run_resume_from_ahr_goose_for_install",
+            fallback_fn: "run_resume_from_ahr_goose_via_which",
+            top_level_test_prefix: "resume_from_ahr_goose",
+            installs: &goose_installs,
+        },
+    );
+
     // Agent-Test-Matrix-Completion M8 — native-TUI question matrix, LATEST
     // installed version only. Unlike the record/resume arms (one sub-test per
     // version), the native-TUI arm is expensive (real agent under a PTY), so it

@@ -8,6 +8,8 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 
+use crate::config::Config;
+
 #[derive(Debug, Clone, Args)]
 pub struct OpenArgs {
     #[command(subcommand)]
@@ -30,18 +32,43 @@ pub struct OpenVimArgs {
 }
 
 impl OpenArgs {
-    pub async fn run(self) -> Result<()> {
+    pub async fn run(self, config: &Config) -> Result<()> {
         match self.command {
-            OpenCommand::Vim(args) => args.run(),
+            OpenCommand::Vim(args) => args.run(config).await,
         }
     }
 }
 
+/// Whether `uri` is an `agent-harbor://shared/<id>?…` share link — the only
+/// agent-harbor action that carries a cross-machine session share (and therefore
+/// a `host=` origin and/or a capability token). Every other action stays a
+/// local-only editor open. Detection is by the parsed scheme + `shared` authority
+/// so a query-string `shared` value elsewhere can never masquerade as the action.
+fn is_ah_shared_link(uri: &str) -> bool {
+    url::Url::parse(uri)
+        .ok()
+        .filter(|u| u.scheme() == "agent-harbor")
+        .and_then(|u| u.host_str().map(|host| host == "shared"))
+        .unwrap_or(false)
+}
+
 impl OpenVimArgs {
-    fn run(self) -> Result<()> {
+    async fn run(self, config: &Config) -> Result<()> {
         if !self.uri.starts_with("agent-harbor://") {
             bail!("ah open vim only accepts agent-harbor:// URLs");
         }
+
+        // A `agent-harbor://shared/<id>?st=<token>[&host=<origin>]` link is a
+        // cross-machine session share, not a local editor location: route it to
+        // the terminal joiner (`ah session join`) BEFORE the generic host/token
+        // bail below. This is the *only* agent-harbor action that gains
+        // cross-machine (host/token) support; the origin comes from the link's
+        // `host=` param, else the configured `remote-server`. Any other action
+        // carrying a host/token still hits the local-only refusal.
+        if is_ah_shared_link(&self.uri) {
+            return crate::session_cmd::join_from_open_url(config, self.uri).await;
+        }
+
         if self.uri.contains("?host=")
             || self.uri.contains("&host=")
             || self.uri.contains("?token=")
@@ -68,5 +95,45 @@ impl OpenVimArgs {
             "nvim --server failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_ah_shared_link;
+
+    #[test]
+    fn shared_action_links_route_to_the_joiner() {
+        // The share action — with a host, a bare token, or neither — is a
+        // cross-machine session share and must be recognized for joiner routing.
+        assert!(is_ah_shared_link(
+            "agent-harbor://shared/01ABCSESSION?st=tok&host=https://ah.example.com"
+        ));
+        assert!(is_ah_shared_link(
+            "agent-harbor://shared/01ABCSESSION?st=tok"
+        ));
+        assert!(is_ah_shared_link("agent-harbor://shared/01ABCSESSION"));
+    }
+
+    #[test]
+    fn non_shared_agent_harbor_actions_stay_local() {
+        // Every other action stays a local editor open (and keeps the generic
+        // host/token refusal), even when it carries a token/host query param.
+        assert!(!is_ah_shared_link(
+            "agent-harbor://file/src/main.rs?token=abc"
+        ));
+        assert!(!is_ah_shared_link(
+            "agent-harbor://open/foo?host=https://ah.example.com"
+        ));
+        // A `shared` value elsewhere in the URL is not the action authority.
+        assert!(!is_ah_shared_link("agent-harbor://file/shared?st=tok"));
+    }
+
+    #[test]
+    fn non_agent_harbor_uris_are_not_shared_links() {
+        assert!(!is_ah_shared_link(
+            "https://ah.example.com/s/01ABCSESSION?st=t"
+        ));
+        assert!(!is_ah_shared_link("not a url"));
     }
 }

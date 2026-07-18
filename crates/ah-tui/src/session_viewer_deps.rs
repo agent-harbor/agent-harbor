@@ -107,6 +107,17 @@ pub struct AgentSessionDependencies {
     /// [`crate::view_model::session_viewer_model::SessionViewerViewModel::set_earliest_buffered_byte`].
     /// `None` for the leader / mock / local sessions (no follower stream).
     pub backlog_floor_rx: Option<crossbeam_channel::Receiver<u64>>,
+    /// Live contract-`SessionEvent` stream from a joined **shared** session
+    /// (`ah session join` S3). When present, the agent-session loop folds each
+    /// event into the Agent Activity model via
+    /// `SwitchableSession::feed_session_event`. `None` for every non-share
+    /// session. Events arrive as `ah_core::SessionEvent` (the CLI bridge converts
+    /// the wire contract type via `ah_core::session_event_from_contract`).
+    pub live_session_event_rx: Option<crossbeam_channel::Receiver<ah_core::SessionEvent>>,
+    /// Passive footer banner for a read-only shared-session view (`ah session
+    /// join` S3), e.g. ` viewing shared session · view `. Rendered in the Agent
+    /// Activity footer's passive-label slot (no hit zone). `None` otherwise.
+    pub shared_view_banner: Option<String>,
 }
 
 impl Clone for AgentSessionDependencies {
@@ -135,6 +146,8 @@ impl Clone for AgentSessionDependencies {
             recording_seek_rpc: self.recording_seek_rpc.clone(),
             earliest_buffered_byte: self.earliest_buffered_byte,
             backlog_floor_rx: None, // Receivers cannot be cloned, so we set to None
+            live_session_event_rx: None, // Receivers cannot be cloned, so we set to None
+            shared_view_banner: self.shared_view_banner.clone(),
         }
     }
 }
@@ -171,6 +184,8 @@ impl AgentSessionDependencies {
             recording_seek_rpc: None,
             earliest_buffered_byte: 0,
             backlog_floor_rx: None,
+            live_session_event_rx: None,
+            shared_view_banner: None,
         }
     }
 
@@ -208,6 +223,8 @@ impl AgentSessionDependencies {
             recording_seek_rpc: None,
             earliest_buffered_byte: 0,
             backlog_floor_rx: None,
+            live_session_event_rx: None,
+            shared_view_banner: None,
         }
     }
 }

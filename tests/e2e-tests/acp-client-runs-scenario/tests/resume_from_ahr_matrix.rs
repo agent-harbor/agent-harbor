@@ -42,6 +42,7 @@ use acp_client_runs_scenario::native_tui_harness::write_claude_onboarding_skip;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::port_allocator::allocate_port;
 use ah_agents::claude_code::{ClaudeContent, ClaudeContentBlock, ClaudeSessionEntry};
+use ah_agents::goose::GooseSessionWriter;
 use ah_agents::grok_session::{GrokSessionWriter, validate_grok_session_structure};
 use ah_core::{
     AgentSessionWriter, AgentType as CoreAgentType, ObservedEvent, ObservedEventKind,
@@ -2745,6 +2746,353 @@ async fn run_resume_from_ahr_codex_impl(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// AHR -> Goose SQLite `sessions.db` conversion + resume (SW1)
+// ---------------------------------------------------------------------------
+
+/// Convert AHR `SessionEvent`s into an [`ObservedEventTimeline`] the
+/// [`GooseSessionWriter`] serializes into a native `sessions.db`.
+///
+/// AHR tool telemetry arrives as separate `ToolUse` / `ToolResult` events keyed
+/// by `tool_execution_id`; the writer's `ToolExecution` event pairs the request
+/// and result, so we pre-index results by execution id and fold each `ToolUse`
+/// into a single `ToolExecution` (synthesizing an empty result when no matching
+/// `ToolResult` was recorded).
+fn ahr_events_to_goose_timeline(
+    events: &[ApiSessionEvent],
+    session_id: &str,
+    cwd: &str,
+) -> ObservedEventTimeline {
+    let metadata = SessionMetadata::new(session_id.to_string(), PathBuf::from(cwd))
+        .with_model("test-model")
+        .with_provider("openai");
+    let mut timeline = ObservedEventTimeline::new(CoreAgentType::Goose, metadata);
+
+    // Pre-index tool results by execution id.
+    let mut results: HashMap<String, (String, bool)> = HashMap::new();
+    for event in events {
+        if let ApiSessionEvent::ToolResult(tr) = event {
+            let exec_id = String::from_utf8_lossy(&tr.tool_execution_id).to_string();
+            let content = String::from_utf8_lossy(&tr.tool_output).to_string();
+            let is_error = matches!(tr.status, SessionToolStatus::Failed);
+            results.insert(exec_id, (content, is_error));
+        }
+    }
+
+    let mut seq = 0u64;
+    let mut next_seq = || {
+        let s = seq;
+        seq += 1;
+        s
+    };
+
+    for event in events {
+        match event {
+            ApiSessionEvent::UserInput(ui) => {
+                let content = String::from_utf8_lossy(&ui.content).to_string();
+                if content.is_empty() {
+                    continue;
+                }
+                timeline.push_event(ObservedEvent::new(
+                    format!("goose-ahr-{}", next_seq()),
+                    ObservedEventKind::UserMessage { content },
+                    next_seq(),
+                ));
+            }
+            ApiSessionEvent::Thought(t) => {
+                let content = String::from_utf8_lossy(&t.thought).to_string();
+                if content.is_empty() {
+                    continue;
+                }
+                timeline.push_event(ObservedEvent::new(
+                    format!("goose-ahr-{}", next_seq()),
+                    ObservedEventKind::AgentMessage {
+                        content,
+                        is_thinking: false,
+                    },
+                    next_seq(),
+                ));
+            }
+            ApiSessionEvent::ToolUse(tu) => {
+                let tool_name = String::from_utf8_lossy(&tu.tool_name).to_string();
+                let tool_args_str = String::from_utf8_lossy(&tu.tool_args).to_string();
+                let args: serde_json::Value =
+                    serde_json::from_str(&tool_args_str).unwrap_or(serde_json::json!({}));
+                let exec_id = String::from_utf8_lossy(&tu.tool_execution_id).to_string();
+                let (content, is_error) = results
+                    .get(&exec_id)
+                    .cloned()
+                    .unwrap_or_else(|| ("Tool execution was interrupted".to_string(), false));
+                let result = if is_error {
+                    AhToolResult::error(content)
+                } else {
+                    AhToolResult::success(content)
+                };
+                timeline.push_event(ObservedEvent::new(
+                    format!("goose-ahr-{}", next_seq()),
+                    ObservedEventKind::ToolExecution {
+                        tool_name,
+                        args,
+                        result,
+                        duration_ms: 0,
+                    },
+                    next_seq(),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    timeline
+}
+
+/// Assert the synthesized goose `sessions.db` embeds every required AHR history
+/// marker in its `content_json` so the resumed request cannot pass by chance.
+fn assert_goose_db_contains_required_history(db_path: &Path) {
+    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("open synthesized goose sessions.db");
+    let mut stmt = conn.prepare("SELECT content_json FROM messages").expect("prepare");
+    let mut all = String::new();
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0)).expect("query content_json");
+    for row in rows {
+        all.push_str(&row.expect("content_json row"));
+        all.push('\n');
+    }
+    let missing = REQUIRED_HISTORY_MARKERS
+        .iter()
+        .copied()
+        .filter(|marker| !all.contains(marker))
+        .collect::<Vec<_>>();
+    assert!(
+        missing.is_empty(),
+        "Synthesized goose sessions.db is missing required AHR history markers: {missing:?}"
+    );
+}
+
+/// SW1 fallback entry point: resolve `goose` via `which::which` when
+/// `AH_INSTALLED_GOOSE_VERSIONS` is unset at build time (tracked as a soft skip).
+#[allow(dead_code)]
+async fn run_resume_from_ahr_goose_via_which(env_var: &str) -> Result<()> {
+    let test_name = ci_skip_tracker::current_test_name();
+    let reason = format!(
+        "{env_var} not set — resume_from_ahr_goose matrix degraded to a \
+         single `which::which(\"goose\")` fallback. Populate \
+         AH_INSTALLED_GOOSE_VERSIONS via the DIY / Nix dev shell to run the \
+         full per-version matrix."
+    );
+    tracing::warn!(test = %test_name, reason = %reason, "SW1 fallback");
+    ci_skip_tracker::record_skipped_test(&test_name, &reason);
+
+    assert_agent_binary("goose");
+    let binary = which::which("goose").context("goose binary not on PATH")?;
+    run_resume_from_ahr_goose_impl(binary, None, None).await
+}
+
+/// SW1 per-install entry point for Goose. Resolves the versioned binary and
+/// drives the same resume assertion as the fallback path.
+#[allow(dead_code)]
+async fn run_resume_from_ahr_goose_for_install(version: &str, install_dir: &str) -> Result<()> {
+    let install_path = PathBuf::from(install_dir);
+    let binary = acp_client_runs_scenario::version_matrix::resolve_agent_binary_in_install(
+        &install_path,
+        "goose",
+    )?;
+    let archive_dir =
+        acp_client_runs_scenario::version_matrix::require_agent_archive_dir("goose", version)?;
+    run_resume_from_ahr_goose_impl(binary, Some(version.to_string()), Some(archive_dir)).await
+}
+
+/// Level 3 test body (SW1): record a session via AHR, synthesize a native goose
+/// SQLite `sessions.db` via [`GooseSessionWriter`], resume the real goose binary
+/// from it, and verify the first LLM request contains the original conversation
+/// history.
+async fn run_resume_from_ahr_goose_impl(
+    binary: PathBuf,
+    version: Option<String>,
+    archive_dir: Option<PathBuf>,
+) -> Result<()> {
+    init();
+    let resume_phase_started = Instant::now();
+    match (&version, &archive_dir) {
+        (Some(ver), Some(dir)) => tracing::info!(
+            "Test: resume_from_ahr_goose (version {}, binary {}, archive {})",
+            ver,
+            binary.display(),
+            dir.display(),
+        ),
+        _ => tracing::info!(
+            "Test: resume_from_ahr_goose (fallback — no per-version binary pinned; binary {})",
+            binary.display(),
+        ),
+    }
+
+    let _ = assert_mock_agent_binary();
+
+    // Phase 1: record a session via REST server + mock-agent.
+    let (ahr_events, _capture_dir) =
+        record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
+            .await?;
+    tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
+
+    // Phase 2: synthesize a goose sessions.db from the AHR via the real writer.
+    let resume_dir = tempfile::tempdir()?;
+    let resume_home = resume_dir.path().join("home");
+    std::fs::create_dir_all(&resume_home)?;
+    let project_dir = resume_dir.path().join("project");
+    std::fs::create_dir_all(&project_dir)?;
+    init_git_repo(&project_dir)?;
+
+    let resume_session_id = ah_agents::goose::goose_session_id(Utc::now(), 1);
+    let project_cwd = project_dir.to_string_lossy().to_string();
+    let timeline = ahr_events_to_goose_timeline(&ahr_events, &resume_session_id, &project_cwd);
+    assert!(
+        !timeline.events.is_empty(),
+        "AHR should yield at least one goose timeline event"
+    );
+
+    let writer = GooseSessionWriter::new();
+    let session_content =
+        writer.generate_session_file(&timeline, timeline.len(), &timeline.session)?;
+
+    // Goose keeps a single SQLite store at
+    // <XDG_DATA_HOME>/goose/sessions/sessions.db.
+    let goose_data = resume_home.join(".local").join("share").join("goose");
+    let sessions_dir = goose_data.join("sessions");
+    std::fs::create_dir_all(&sessions_dir)?;
+    let db_path = sessions_dir.join("sessions.db");
+    std::fs::write(&db_path, &session_content.bytes)?;
+    assert_goose_db_contains_required_history(&db_path);
+
+    tracing::info!(
+        "Wrote goose sessions.db: {} ({} bytes, session id {})",
+        db_path.display(),
+        std::fs::metadata(&db_path)?.len(),
+        resume_session_id,
+    );
+
+    // Phase 3: start the LLM mock proxy and resume goose.
+    let resume_scenario_path = resume_scenarios_dir().join("goose_resume.yaml");
+    if !resume_scenario_path.exists() {
+        anyhow::bail!(
+            "Resume scenario not found: {}",
+            resume_scenario_path.display()
+        );
+    }
+
+    let port = allocate_port().await?;
+    let request_log = resume_dir.path().join("captured-requests.jsonl");
+
+    let mut orchestrator = TestOrchestrator::new()
+        .with_working_dir(resume_dir.path())
+        .with_spawn_timeout(Duration::from_secs(30))
+        .with_health_check_timeout(Duration::from_secs(10));
+
+    let proxy = orchestrator
+        .spawn_proxy_for_agent_with_options(
+            &resume_scenario_path,
+            port,
+            AgentType::Goose,
+            None,
+            Some(request_log.as_path()),
+        )
+        .await?;
+
+    tracing::info!(
+        "Proxy started on port {} (PID: {})",
+        proxy.port(),
+        proxy.pid()
+    );
+
+    // Goose configures its own OpenAI provider path and takes the bare host in
+    // OPENAI_HOST; OPENAI_BASE_PATH supplies the `/v1/chat/completions` suffix.
+    let base_host = format!("http://127.0.0.1:{}", proxy.port());
+    let base_url = format!("{base_host}/v1/chat/completions");
+    let xdg_data = resume_home.join(".local").join("share");
+    let xdg_config = resume_home.join(".config");
+    let xdg_state = resume_home.join(".local").join("state");
+    std::fs::create_dir_all(&xdg_config)?;
+    std::fs::create_dir_all(&xdg_state)?;
+
+    let mut cmd = tokio::process::Command::new(&binary);
+    cmd.arg("run")
+        .arg("--resume")
+        .arg("--session-id")
+        .arg(&resume_session_id)
+        .arg("--no-profile")
+        .arg("--with-builtin")
+        .arg("developer")
+        .arg("--provider")
+        .arg("openai")
+        .arg("--model")
+        .arg("test-model")
+        .arg("--text")
+        .arg("Continue from where you left off")
+        .env("HOME", &resume_home)
+        .env("USERPROFILE", &resume_home)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("GOOSE_PROVIDER", "openai")
+        .env("GOOSE_MODEL", "test-model")
+        .env("GOOSE_MODE", "auto")
+        .env("OPENAI_HOST", &base_host)
+        .env("OPENAI_BASE_PATH", "v1/chat/completions")
+        .env("OPENAI_BASE_URL", &base_url)
+        .env("OPENAI_API_BASE", &base_url)
+        .env("OPENAI_API_KEY", "test-ahr-resume-key")
+        .current_dir(&project_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    tracing::info!(
+        "Launching: {} run --resume --session-id {} ...",
+        binary.display(),
+        resume_session_id
+    );
+
+    let child = cmd.spawn();
+    match child {
+        Ok(child) => {
+            let exit_timeout = remaining_resume_phase_budget(resume_phase_started, "Goose")?;
+            let output = wait_for_child_output(child, "Goose", exit_timeout).await?;
+            tracing::info!("Goose exited with status: {}", output.status);
+            let stdout_text = String::from_utf8_lossy(&output.stdout);
+            let stderr_text = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "Goose resume exited with {}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                stdout_text,
+                stderr_text
+            );
+        }
+        Err(e) => {
+            if let Err(e) = proxy.kill().await {
+                tracing::warn!("Failed to kill proxy: {}", e);
+            }
+            orchestrator.cleanup().await?;
+            anyhow::bail!("Failed to spawn Goose: {e}");
+        }
+    }
+
+    // Phase 4: verify the first resumed request carries the AHR history.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (verification_passed, detail) = verify_request_log_has_history(&request_log);
+    tracing::info!("Goose resume verification: {}", detail);
+
+    if let Err(e) = proxy.kill().await {
+        tracing::warn!("Failed to kill proxy: {}", e);
+    }
+    orchestrator.cleanup().await?;
+
+    assert!(
+        verification_passed,
+        "Goose first resumed request did not contain the exact AHR-derived history: {detail}"
+    );
+
+    Ok(())
+}
+
 /// M7 resume matrix for Claude Code — one sub-test per version listed in
 /// `AH_INSTALLED_CLAUDE_CODE_VERSIONS`, or a single `fallback` sub-test when
 /// the env var is unset. See `build.rs`. The generated tests reach back
@@ -2758,6 +3106,14 @@ mod resume_from_ahr_claude_code {
 /// env var is unset. See `build.rs`.
 mod resume_from_ahr_codex {
     include!(concat!(env!("OUT_DIR"), "/codex_resume_matrix.rs"));
+}
+
+/// SW1 resume matrix for Goose — one sub-test per version listed in
+/// `AH_INSTALLED_GOOSE_VERSIONS`, or a single `fallback` sub-test when the env
+/// var is unset. See `build.rs`. Replaces the M8 `resume_from_ahr_goose_gap`
+/// with real per-version resume coverage.
+mod resume_from_ahr_goose {
+    include!(concat!(env!("OUT_DIR"), "/goose_resume_matrix.rs"));
 }
 
 // ---------------------------------------------------------------------------
@@ -2806,17 +3162,10 @@ fn record_resume_arm_gap(agent: &str, reason: &str) -> Result<()> {
     Ok(())
 }
 
-/// M8 resume-arm GAP: goose stores sessions in a SQLite database the resume arm
-/// cannot synthesize from AHR.
-#[tokio::test(flavor = "multi_thread")]
-async fn resume_from_ahr_goose_gap() -> Result<()> {
-    init();
-    record_resume_arm_gap(
-        "goose",
-        "resume arm needs a synthesizable native session file; goose stores sessions in a \
-         SQLite database the resume arm cannot synthesize from AHR — see M8 non-goals.",
-    )
-}
+// Agent-Session-Scheme-Support SW1 removed the goose resume-arm gap: goose now
+// synthesizes a native SQLite `sessions.db` via `GooseSessionWriter` and a real
+// goose binary resumes from it. See the per-version `resume_from_ahr_goose`
+// matrix above (mirrors the claude/codex resume arms).
 
 /// M8 resume-arm GAP: opencode stores sessions in a SQLite database the resume
 /// arm cannot synthesize from AHR.

@@ -2513,6 +2513,10 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
             // bridged ACP agent (derived from the launch-command binary) instead
             // of a switch affordance.
             acp_agent_name: Some(acp_agent_label_name(&config.acp_command)),
+            // The ACP interactive path folds its structured stream through the
+            // ACP client's own channel, not the shared-session-join seam.
+            live_session_event_rx: None,
+            shared_view_banner: None,
         })
     } else {
         None

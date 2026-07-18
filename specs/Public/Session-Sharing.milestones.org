@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Milestones M0–M11 are implemented and committed; the OSS session-sharing product is functional end-to-end via the WebUI. M12 (CLI + TUI share surfaces) is completed — `ah session share` (mint/list/revoke) is fully wired and tested against the existing M5 origin resolution + M6 mint/list/revoke endpoints, and the TUI Share popup is reachable in the shipping binary via `ah session view <ID>`, which opens the interactive native session viewer over a live in-process follower attached to the session's recorder socket (live output + keystroke forwarding; direct-UDS or `--remote-via-daemon` tunnel) with the `RestClient` threaded in as the live Share-popup seam (remaining honest gaps: AHR snapshot-moment scrubbing over a live proxy, and the cross-machine QUIC executor leg of `--remote-via-daemon`; see M12 Outstanding Tasks). Tracked follow-ups (see each milestone's Outstanding Tasks): integrations with separate unbuilt subsystems — the .ah/org/ org-context grant parser + escalation and the answering-policy/autonomy engine (M3, M9 consume them as frameworks); M11 commercial-package backends (concurrent-viewer/driver metering, enforced-SSO enforcement, per-tenant share_policy overlay); and minor polish (M4 completed-view per-endpoint redaction + seek control; M7 scenario-harness driving of the share/roster events).
+  :next_steps: Milestones M0–M11 are implemented and committed; the OSS session-sharing product is functional end-to-end via the WebUI. M12 (CLI + TUI share surfaces) is completed — `ah session share` (mint/list/revoke) is fully wired and tested against the existing M5 origin resolution + M6 mint/list/revoke endpoints, and the TUI Share popup is reachable in the shipping binary via `ah session view <ID>`, which opens the interactive native session viewer over a live in-process follower attached to the session's recorder socket (live output + keystroke forwarding; direct-UDS or `--remote-via-daemon` tunnel) with the `RestClient` threaded in as the live Share-popup seam (remaining honest gaps: AHR snapshot-moment scrubbing over a live proxy, and the cross-machine QUIC executor leg of `--remote-via-daemon`; see M12 Outstanding Tasks). M17 (Terminal Join) is completed — the receiving counterpart to M12: `ah session join <TARGET>` opens a share minted anywhere (WebUI permalink, `agent-harbor://shared` deep-link, or bare id + `--token`/`--server`), local-first for a bare id and remote-share via the capability token (view read-only / suggest → approval queue / drive → attributed steering), and the `agent-harbor://shared/<id>?st=<token>[&host=<origin>]` URL scheme (including through `ah open`) routes to that joiner. Tracked follow-ups (see each milestone's Outstanding Tasks): integrations with separate unbuilt subsystems — the .ah/org/ org-context grant parser + escalation and the answering-policy/autonomy engine (M3, M9 consume them as frameworks); M11 commercial-package backends (concurrent-viewer/driver metering, enforced-SSO enforcement, per-tenant share_policy overlay); and minor polish (M4 completed-view per-endpoint redaction + seek control; M7 scenario-harness driving of the share/roster events).
   :last_updated: 2026-07-17
-  :current_milestone: M13
-  :executive_summary: Attributed multi-participant messaging plus read-only, moderated, and collaborative session sharing via permalinks — implemented across M0–M11; M12 adds CLI (`ah session share`) and TUI share surfaces at parity with the WebUI control. M13–M16 (planned) make session **following** correct under the Auto-Daemonization leader/follower doctrine: the leader keeps its fast local path, while followers scrub AHR snapshot-moments through server RPCs that the server answers from its worldview or delegates to the executor. M3/M4/M7 carry tracked follow-ups to separate/commercial subsystems.
+  :current_milestone: M17
+  :executive_summary: Attributed multi-participant messaging plus read-only, moderated, and collaborative session sharing via permalinks — implemented across M0–M11; M12 adds CLI (`ah session share`) and TUI share surfaces at parity with the WebUI control, and M17 (Terminal Join) adds the receiving counterpart — `ah session join` plus `agent-harbor://shared` URL-scheme routing (through `ah open`) into the terminal joiner. M13–M16 (planned) make session **following** correct under the Auto-Daemonization leader/follower doctrine: the leader keeps its fast local path, while followers scrub AHR snapshot-moments through server RPCs that the server answers from its worldview or delegates to the executor. M3/M4/M7 carry tracked follow-ups to separate/commercial subsystems.
   :status: partially_completed
   :END:
 
@@ -1292,6 +1292,127 @@
       slot); =encode/decode_fs_snapshot_moment_label= own that convention. If a
       future AHR format revision adds a first-class correlation field, the
       encode/decode helpers are the single place to migrate.
+
+** M17: Terminal Join
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M6 M8 M9 M12
+   :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"CLI/TUI — ah session join"]], [[file:CLI.md][CLI.md §"ah session join"]], [[file:Handling-AH-URL-Scheme.md][Handling-AH-URL-Scheme.md §"agent-harbor://shared"]]
+   :END:
+
+*** Goal
+    Bring the WebUI joiner to the terminal: the receiving counterpart to M12's
+    =ah session share=. A share minted anywhere — a WebUI permalink, an
+    =agent-harbor://shared= deep-link, or a bare id + =--token=/=--server= — can be
+    *opened* from a terminal with =ah session join=, and the =agent-harbor://shared=
+    URL scheme routes to that joiner (including through =ah open=). Reuse — do not
+    re-implement — the M5 origin resolution, the M6 capability-token/permalink model,
+    and the M8/M9 drive/suggest server surface; only the terminal joiner presentation
+    and the URL-scheme routing are new. No new REST surface or token model.
+
+*** Deliverables
+    - [X] =parse_ah_scheme_share= / =parse_permalink= in =crates/ah-rest-api-contract=
+      (=src/sharing.rs=): pure parsers for the WebUI permalink
+      (=<origin>/s/<id>?st==) and the =agent-harbor://shared/<id>?st=<token>[&host=<origin>]=
+      deep-link (optional =host== origin, validated as an absolute origin), plus the
+      joiner response DTOs (=SharedViewDescriptor=, =DriveJoinResponse=,
+      =DriveMessageResponse=) and the =GranteeIdentity= header seam.
+    - [X] =RestClient= joiner methods (=crates/ah-rest-client=): =resolve_shared= /
+      =resolve_shared_as= (token → scoped descriptor, with the grantee identity so
+      =descriptor.mode= reflects the effective capability), =stream_shared_events=
+      (auth-free =/s/<id>?st== SSE replay-then-live), =join_shared= (drive roster
+      registration), =drive_shared= (attributed steering), and the suggest enqueue.
+    - [X] =ah session join <TARGET>= command in =crates/ah-cli=
+      (=src/session_cmd.rs=, =src/session_join.rs=): the liberal front door. A pure
+      =classify_target= disambiguates the positional target into a WebUI permalink /
+      =agent-harbor://= link / bare id+=--token= / local name-or-id. A =LocalSession=
+      classification dispatches down the *unchanged* =ah session view <ID>= follower
+      path (local-first); a =RemoteShare= resolves the token and renders the
+      live/replay stream in the Agent Activity viewer — read-only for =view=, the
+      approval-queue composer for =suggest= (=POST .../suggestions=, delivered only
+      after approval), attributed steering for =drive= (roster register + =POST
+      .../drive=). =--mode= is a hint only (the resolved descriptor wins);
+      =--read-only= only downgrades; =--as <user>= sets the attributing =ah_user_id=
+      (single-user OSS default is fully authorized so a =drive= link drives out of the
+      box).
+    - [X] =agent-harbor://shared/…= routing in =ah open=
+      (=crates/ah-cli/src/open.rs=): the =shared/= action is detected (parsed scheme +
+      =shared= authority) BEFORE the generic host/token refusal and routed to the
+      joiner via =session_cmd::join_from_open_url= (a thin shared entry that builds the
+      equivalent =ah session join <url>= invocation and dispatches through the same
+      =handle_session_join= flow). The origin comes from the link's =host== param, else
+      the configured =remote-server=; when neither resolves, a clear "no server origin"
+      error. Every *other* agent-harbor action keeps the unchanged local-only refusal
+      for host/token URLs — the =shared/= action is the only one that gains
+      cross-machine support.
+
+*** Verification
+    - test_name: parse_ah_scheme_share_with_and_without_host
+      description: The =agent-harbor://shared/<id>?st=<token>[&host=<origin>]= parser yields the session id + token and the normalized =host== origin when present (=None= when omitted); malformed / missing-token / bad-session-id inputs error.
+      status: passing
+      file: crates/ah-rest-api-contract/src/sharing.rs
+    - test_name: classify_ah_scheme_with_host
+      description: =classify_target= routes an =agent-harbor://shared= link to a =RemoteShare= with =base_url= from the link's =host==, falling back to =--server= when the link omits it.
+      status: passing
+      file: crates/ah-cli/src/session_join.rs
+    - test_name: shared_action_links_route_to_the_joiner
+      description: =is_ah_shared_link= recognizes the =shared/= action (with a host, a bare token, or neither) for joiner routing while non-=shared/= agent-harbor actions — even those carrying a token/host query param — stay local.
+      status: passing
+      file: crates/ah-cli/src/open.rs
+    - test_name: shared_link_with_host_routes_to_joiner_and_reaches_network
+      description: =ah open vim agent-harbor://shared/<id>?st=<tok>&host=<unreachable>= reaches the joiner's network resolve path (fails with "could not reach the shared session"), NOT the generic host/token "not supported locally" bail — proving =ah open= routes the =shared/= action to =ah session join=.
+      status: passing
+      file: crates/ah-cli/tests/open_shared_routing.rs
+    - test_name: non_shared_token_url_still_refused_locally
+      description: A non-=shared/= agent-harbor action carrying a =?token== (and, separately, a =?host==) still hits the unchanged local-only refusal — the bail was carved out for =shared/= only, not broadened.
+      status: passing
+      file: crates/ah-cli/tests/open_shared_routing.rs
+    - test_name: client_resolves_and_streams_a_view_share
+      description: Against the live in-process rest-server, =resolve_shared= returns the scoped =SharedViewDescriptor= and =stream_shared_events= yields the seeded session events over the =/s/<id>?st== permalink route.
+      status: passing
+      file: crates/ah-rest-server/tests/session_join_client_stage1.rs
+    - test_name: drive_joiner_registers_and_delivers_attributed
+      description: A =drive= token registers on the roster (=join_shared=, join announcement emitted) and =drive_shared= delivers an attributed (=[from: X (guest)]=) message that the agent sees.
+      status: passing
+      file: crates/ah-rest-server/tests/session_join_client_stage4.rs
+    - test_name: suggest_joiner_enqueues_pending_not_delivered
+      description: A =suggest= token enqueues a proposal (pending in the approval queue) that is NOT delivered to the agent until the owner approves — moderated driving, distinct from drive.
+      status: passing
+      file: crates/ah-rest-server/tests/session_join_client_stage4.rs
+    - test_name: shared_view_deps_are_read_only_no_native_with_banner
+      description: A =view= (or =--read-only=) join builds read-only viewer deps — no native view, a passive "viewing …" banner, no composer.
+      status: passing
+      file: crates/ah-tui/tests/shared_view_join.rs
+    - test_name: shared_suggest_and_drive_deps_enable_composer_and_route_input
+      description: A =suggest= / =drive= join enables the structured composer and routes each composed prompt to the input-dispatch path (suggest → approval queue, drive → attributed steering).
+      status: passing
+      file: crates/ah-tui/tests/shared_view_join.rs
+    - test_name: permalink_classifies_to_remote_share
+      description: =ah session join <permalink>= classifies a full WebUI permalink to a =RemoteShare= with the permalink's origin, session id, and token.
+      status: passing
+      file: crates/ah-cli/tests/session_join.rs
+    - test_name: remote_share_target_reports_unreachable_server
+      description: =ah session join <permalink>= against an unreachable host fails fast with a clear "could not reach the shared session" error and a non-zero exit — never a silent success or a hang.
+      status: passing
+      file: crates/ah-cli/tests/session_join.rs
+    - test_name: e2e_cli_minted_link_joined_in_tui
+      description: A link minted via =ah session share= is resolved + streamed by the joiner over the same =/s/<id>?st== route — proving the mint and join ends agree on the M5/M6 surface with no divergent link shape.
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_cli_tui_m12.rs
+
+*** Outstanding Tasks
+    - The joiner consumes only the existing M5 origin resolution, the M6 token/
+      permalink model, and the M8/M9 drive/suggest surface; no new REST surface or
+      token model is introduced. The grantee identity rides the same =x-ah-*= header
+      seam the WebUI joiner uses; real RBAC identity (an authenticated, org-role-bound
+      person) arrives with the org-context resolver ([[file:Organizational-Context.md][Organizational Context]], M3), at which
+      point =effective_capability= caps under-authorized grantees at =suggest=/=view=.
+      Until then the single-user OSS default is fully authorized locally, so a =drive=
+      link drives out of the box.
+    - The =view= join renders in the Agent Activity viewer, which is TTY-bound; the
+      =ah open= routing tests therefore assert at the routing level (the joiner's own
+      network/no-origin errors vs. the local-only refusal) rather than driving the
+      interactive viewer.
 
 * References
   - [[file:Multi-Participant-Sessions.md][Multi-Participant Sessions]]

@@ -291,6 +291,13 @@ pub struct SessionJoinArgs {
     /// `ah session view --predict-threshold-ms`.
     #[arg(long, default_value_t = 15)]
     pub predict_threshold_ms: u64,
+    /// The grantee identity (`ah_user_id`) that attributes every steering
+    /// (`drive`) / proposal (`suggest`) action taken from the joined session. When
+    /// omitted, a sensible local identity is used (`$USER`, else a generated id) —
+    /// the single-user OSS default is fully authorized (authenticated + bound +
+    /// `task.steer`), so a `drive` link drives out of the box.
+    #[arg(long = "as", value_name = "USER")]
+    pub as_user: Option<String>,
 }
 
 /// `ah session share` — mint (default form), list, or revoke share links.
@@ -1148,14 +1155,405 @@ async fn handle_session_join(config: &Config, args: SessionJoinArgs) -> Result<(
             };
             handle_session_view(config, view_args).await
         }
-        // Remote arms are wired in a later stage (rest-client join / drive /
-        // suggest). Keep the deferral honest and specific.
-        JoinTarget::RemoteShare { .. } | JoinTarget::RemoteSession { .. } => {
+        // A shared session reached through a capability token: resolve the token
+        // to its scoped descriptor, then render the live/replay `SessionEvent`
+        // stream read-only in the Agent Activity viewer (S3). `suggest` / `drive`
+        // INPUT wiring lands in S4; S3 renders every mode read-only.
+        JoinTarget::RemoteShare {
+            base_url,
+            session_id,
+            token,
+            mode_hint,
+        } => {
+            join_remote_share(
+                config,
+                &args.rest,
+                base_url,
+                session_id,
+                token,
+                mode_hint,
+                args.read_only,
+                args.as_user.clone(),
+            )
+            .await
+        }
+        // A remote server session without a share token. The Stage 1 classifier
+        // never produces this variant; keep the deferral honest and specific.
+        JoinTarget::RemoteSession { .. } => {
             bail!(
-                "joining a remote shared session from the terminal is not yet implemented \
-                 (coming in a later release); for now, open the link in the WebUI"
+                "joining a non-shared remote session from the terminal is not yet implemented \
+                 (coming in a later release); for now, open it in the WebUI"
             )
         }
+    }
+}
+
+/// Shared entry for routing an `agent-harbor://shared/<id>?st=<token>[&host=]`
+/// URL received by `ah open` into the terminal joiner. It builds the exact
+/// equivalent of `ah session join <url>` (the URL is the positional target; every
+/// local-passthrough flag takes its default) and dispatches through the *same*
+/// [`handle_session_join`] flow, so `ah open`'s shared-link path and `ah session
+/// join` can never diverge. The origin is resolved from the link's `host=` param,
+/// else the configured `remote-server` (via `handle_session_join`); when neither
+/// resolves, `join_remote_share` fails with a clear "no server origin" error.
+pub async fn join_from_open_url(config: &Config, url: String) -> Result<()> {
+    let args = SessionJoinArgs {
+        rest: RestTargetArgs::default(),
+        target: url,
+        token: None,
+        server: None,
+        mode: None,
+        read_only: false,
+        session_socket: None,
+        id: None,
+        remote_via_daemon: false,
+        daemon_socket: None,
+        predict: crate::show_execution::PredictionMode::Auto,
+        predict_threshold_ms: 15,
+        as_user: None,
+    };
+    handle_session_join(config, args).await
+}
+
+/// Join a `view` / `suggest` / `drive` **shared session** from the terminal
+/// (`ah session join <permalink>` — Session-Sharing "ah session join" S3+S4).
+/// Resolves the capability token to its [`SharedViewDescriptor`], opens the
+/// auth-free `/s/{id}?st=` SSE stream from history cursor 0 (replay then live
+/// tail), and renders it in the Agent Activity viewer.
+///
+/// * **view** (or `--read-only`): read-only — no native view, a passive
+///   "viewing …" banner, no composer. The `st` token is the sole authorization
+///   for the stream; no identity headers ride the SSE route.
+/// * **suggest** / **drive** (S4): the structured composer is enabled and each
+///   composed prompt is dispatched to the network — `drive` steers the agent via
+///   `POST /shared/{id}/drive` (attributed `[from: X (guest)]`), `suggest`
+///   enqueues a proposal via `POST /sessions/{id}/suggestions` (delivered only
+///   after the owner approves). Both carry the grantee identity headers.
+///
+/// The effective interactive capability is read from `descriptor.mode` — the
+/// server's `effective_capability` *after* intersecting the grant with the
+/// grantee's org context — which is why the descriptor is resolved **with** the
+/// grantee identity (`resolve_shared_as`); an anonymous resolve caps drive/suggest
+/// at view. `--read-only` may only DOWNGRADE the effective mode to view; it never
+/// upgrades, and the `--mode` hint is never trusted over the resolved descriptor.
+#[allow(clippy::too_many_arguments)]
+async fn join_remote_share(
+    _config: &Config,
+    rest: &RestTargetArgs,
+    base_url: Option<String>,
+    session_id: String,
+    token: String,
+    mode_hint: Option<ah_rest_api_contract::sharing::ShareMode>,
+    read_only: bool,
+    as_user: Option<String>,
+) -> Result<()> {
+    use ah_core::session_event_from_contract;
+    use ah_rest_api_contract::sharing::{GranteeIdentity, ShareMode};
+    use futures_util::StreamExt;
+    use std::sync::Arc;
+
+    // A full permalink / scheme-link with `host=` carries the origin; the bare
+    // `--token` form requires an explicit `--server` (the S1 classifier already
+    // enforces that), so a missing base_url here is a genuine misconfiguration.
+    let base_url = base_url.context(
+        "no server origin for the shared session: pass a full permalink or add --server <URL>",
+    )?;
+    let target = rest.client_for_base_url(&base_url)?;
+    // An owned client backs the resolve call, the SSE bridge thread, and the
+    // input-dispatch thread (`RestClient` is cheaply cloneable and `Send`).
+    let client = Arc::new(target.rest_client().clone());
+
+    // The grantee identity that attributes every steering / proposal action. The
+    // single-user OSS default (`for_local_user`) is fully authorized
+    // (authenticated + bound + task.steer), so a `drive` token yields full drive.
+    // `--as <user>` overrides; otherwise fall back to `$USER`, then a generated id.
+    let identity = match as_user
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("USER").ok().filter(|s| !s.trim().is_empty()))
+    {
+        Some(user_id) => GranteeIdentity::for_local_user(user_id),
+        None => GranteeIdentity::default(),
+    };
+    let display_name = identity.user_id.clone();
+
+    // Resolve the capability token into its scoped descriptor, WITH the grantee
+    // identity so `descriptor.mode` reflects the true effective capability (a
+    // drive/suggest token resolved anonymously is capped at view). A rejected
+    // token (revoked / expired / session-mismatch / insufficient-mode) or any 403
+    // surfaces as a clear user-facing message.
+    let descriptor = client
+        .resolve_shared_as(&session_id, &token, mode_hint, Some(&identity))
+        .await
+        .map_err(|e| describe_share_error(&e))?;
+
+    // Effective mode: the resolved descriptor is the source of truth. `--read-only`
+    // may only DOWNGRADE to view (never upgrade); the `--mode` hint is never
+    // trusted over the descriptor.
+    let mut effective = descriptor.clone();
+    if read_only {
+        effective.mode = ShareMode::View;
+    }
+    let interactive = effective.mode >= ShareMode::Suggest;
+    tracing::info!(
+        session_id = %effective.session_id,
+        granted_mode = %descriptor.mode.as_str(),
+        effective_mode = %effective.mode.as_str(),
+        read_only,
+        interactive,
+        live = effective.live,
+        redacted = effective.redacted,
+        "session join: resolved shared view descriptor"
+    );
+
+    // The viewer's structured-event source. The SSE bridge feeds decoded remote
+    // events; the input-dispatch thread pushes local feedback lines (attribution /
+    // enqueued confirmations) onto a cloned sender so the joiner sees the outcome
+    // of their own submissions in the same timeline.
+    let (session_event_tx, session_event_rx) =
+        crossbeam_channel::unbounded::<ah_core::SessionEvent>();
+
+    // For a `drive` join, register on the roster BEFORE streaming so the join
+    // announcement is emitted (and the roster shows the joiner) ahead of the live
+    // tail the viewer renders.
+    if interactive && effective.mode == ShareMode::Drive {
+        match client.join_shared(&session_id, &token, &identity).await {
+            Ok(join) => {
+                tracing::info!(
+                    participant_id = %join.participant_id,
+                    joined = join.joined,
+                    "session join: registered on the drive roster"
+                );
+                // Surface the join announcement in the viewer timeline.
+                let _ = session_event_tx.send(shared_feedback_event(&join.announcement));
+            }
+            Err(e) => return Err(describe_share_error(&e)),
+        }
+    }
+
+    // Bridge: drive the auth-free permalink SSE stream (history replay from
+    // cursor 0, then live tail) on a dedicated OS thread with its own
+    // current-thread runtime (mirroring `handle_session_view`'s follower thread),
+    // decode each `SessionEvent`, convert it to the `ah_core` shape the viewer
+    // folds, and forward it onto the crossbeam channel the TUI select loop reads.
+    let stream_client = client.clone();
+    let stream_session_id = session_id.clone();
+    let stream_token = token.clone();
+    let stream_event_tx = session_event_tx.clone();
+    let bridge = std::thread::Builder::new()
+        .name("ah-session-join-share".to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    tracing::error!(error = %e, "session join: failed to build share stream runtime");
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                let mut stream = match stream_client
+                    .stream_shared_events(&stream_session_id, &stream_token, Some(0))
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::error!(error = %e, "session join: failed to open shared event stream");
+                        return;
+                    }
+                };
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(event) => {
+                            // Convert the wire contract event to the viewer's
+                            // `ah_core::SessionEvent` and forward it. A send error
+                            // means the viewer quit → stop draining.
+                            if stream_event_tx.send(session_event_from_contract(event)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            // Stream end / replay complete / socket EOF: log and
+                            // stop. Dropping the sender disconnects the viewer's
+                            // arm, which parks it on a never-channel.
+                            tracing::debug!(error = %e, "session join: shared event stream ended");
+                            break;
+                        }
+                    }
+                }
+            });
+        })
+        .context("spawning session-join share stream thread")?;
+
+    // For a `suggest` / `drive` join, wire the composer's submit onto an input
+    // channel and dispatch each composed prompt to the network on a dedicated OS
+    // thread (its own current-thread runtime, like the stream bridge). `view` /
+    // `--read-only` leaves this `None`, reproducing the S3 read-only deps exactly.
+    let (shared_input_tx, input_dispatch) = if interactive {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let dispatch_client = client.clone();
+        let dispatch_session_id = session_id.clone();
+        let dispatch_token = token.clone();
+        let dispatch_identity = identity.clone();
+        let dispatch_display = display_name.clone();
+        let dispatch_mode = effective.mode;
+        let feedback_tx = session_event_tx.clone();
+        let handle = std::thread::Builder::new()
+            .name("ah-session-join-input".to_string())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        tracing::error!(error = %e, "session join: failed to build input-dispatch runtime");
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    while let Some(message) = rx.recv().await {
+                        let message = message.trim().to_string();
+                        if message.is_empty() {
+                            continue;
+                        }
+                        match dispatch_mode {
+                            ShareMode::Drive => {
+                                match dispatch_client
+                                    .drive_shared(
+                                        &dispatch_session_id,
+                                        &dispatch_token,
+                                        &message,
+                                        Some(&dispatch_display),
+                                        &dispatch_identity,
+                                    )
+                                    .await
+                                {
+                                    Ok(resp) => {
+                                        tracing::info!(
+                                            accepted = resp.accepted,
+                                            attribution = %resp.attribution,
+                                            "session join: drive message delivered"
+                                        );
+                                        let _ = feedback_tx.send(shared_feedback_event(&format!(
+                                            "delivered {}",
+                                            resp.attribution
+                                        )));
+                                    }
+                                    Err(e) => {
+                                        tracing::error!(error = %e, "session join: drive message failed");
+                                        let _ = feedback_tx.send(shared_feedback_event(&format!(
+                                            "could not deliver your message: {}",
+                                            describe_share_error(&e)
+                                        )));
+                                    }
+                                }
+                            }
+                            ShareMode::Suggest => {
+                                match dispatch_client
+                                    .submit_suggestion(
+                                        &dispatch_session_id,
+                                        &message,
+                                        &dispatch_identity,
+                                    )
+                                    .await
+                                {
+                                    Ok(resp) => {
+                                        let note = if resp.auto_approved {
+                                            format!(
+                                                "proposal auto-approved and delivered{}",
+                                                resp.attribution
+                                                    .as_deref()
+                                                    .map(|a| format!(" {a}"))
+                                                    .unwrap_or_default()
+                                            )
+                                        } else {
+                                            "proposal enqueued — pending owner approval (not yet delivered)".to_string()
+                                        };
+                                        tracing::info!(
+                                            auto_approved = resp.auto_approved,
+                                            "session join: suggestion submitted"
+                                        );
+                                        let _ = feedback_tx.send(shared_feedback_event(&note));
+                                    }
+                                    Err(e) => {
+                                        tracing::error!(error = %e, "session join: suggestion failed");
+                                        let _ = feedback_tx.send(shared_feedback_event(&format!(
+                                            "could not submit your proposal: {}",
+                                            describe_share_error(&e)
+                                        )));
+                                    }
+                                }
+                            }
+                            ShareMode::View => {}
+                        }
+                    }
+                });
+            })
+            .context("spawning session-join input-dispatch thread")?;
+        (Some(tx), Some(handle))
+    } else {
+        (None, None)
+    };
+
+    // Drop our own retained feedback sender so the only live senders are the two
+    // worker threads; the viewer's receiver disconnects cleanly when both exit.
+    drop(session_event_tx);
+
+    // Build the viewer deps: read-only for view, composer-enabled for
+    // suggest/drive (the composer submit routes onto `shared_input_tx`).
+    let deps = ah_tui::agent_session_loop::build_shared_view_session_deps(
+        &effective,
+        session_event_rx,
+        ah_tui::settings::Settings::default(),
+        ah_tui::theme::Theme::default(),
+        shared_input_tx,
+    );
+    let result = ah_tui::agent_session_loop::run_session_viewer(deps).await;
+    // Both worker threads exit when their stream ends or the viewer drops the
+    // receiver / input sender; join best-effort so we don't leak them.
+    let _ = bridge.join();
+    if let Some(handle) = input_dispatch {
+        let _ = handle.join();
+    }
+    result
+}
+
+/// Wrap a joiner-facing status line (join announcement, drive-delivery
+/// attribution, suggestion-enqueued confirmation) as an `Info` `SessionEvent::Log`
+/// so it folds into the Agent Activity timeline the joiner is watching. The
+/// viewer renders an `Info` log with no tool-execution id as an agent-thought row.
+fn shared_feedback_event(message: &str) -> ah_core::SessionEvent {
+    ah_core::SessionEvent::Log {
+        level: ah_domain_types::LogLevel::Info,
+        message: message.to_string(),
+        tool_execution_id: None,
+        ts: chrono::Utc::now(),
+    }
+}
+
+/// Render a shared-session token rejection / transport error from
+/// [`resolve_shared`](ah_rest_client::RestClient::resolve_shared) as a clear,
+/// user-facing message. A 403 (revoked / expired / session-mismatch /
+/// insufficient-mode / invalid token) surfaces the server's rejection reason
+/// with a "share link" framing; other statuses and transport failures pass their
+/// detail through.
+fn describe_share_error(err: &ah_rest_client::RestClientError) -> anyhow::Error {
+    use ah_rest_client::RestClientError;
+    match err {
+        RestClientError::ServerError { status, details } => {
+            let reason = if !details.detail.is_empty() {
+                details.detail.clone()
+            } else {
+                details.title.clone()
+            };
+            if status.as_u16() == 403 {
+                anyhow::anyhow!(
+                    "this share link does not grant access ({reason}); it may have been revoked, \
+                     expired, or been minted for a different session"
+                )
+            } else if status.as_u16() == 404 {
+                anyhow::anyhow!("shared session not found ({reason})")
+            } else {
+                anyhow::anyhow!("could not resolve the share link (HTTP {status}): {reason}")
+            }
+        }
+        other => anyhow::anyhow!("could not reach the shared session: {other}"),
     }
 }
 
