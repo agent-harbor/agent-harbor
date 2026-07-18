@@ -230,3 +230,21 @@
     user/assistant conversation). Record-arm non-regression:
     ~session_file_agreement_opencode::v1_14_51~ PASS (75s). ah-agents opencode
     lib tests 16/16 pass. current_milestone -> SW3.
+  - 2026-07-18 Production session-forking fix. ~SessionForker::compute_session_path_for_metadata~
+    (~crates/ah-core/src/session_forker.rs~) still targeted the stale
+    per-session layouts for goose (~.local/share/goose/sessions/forked.jsonl~)
+    and opencode (~.local/share/opencode/sessions/forked.json~) — both wrong on
+    directory, extension, AND filename now that SW1/SW2 moved those agents to a
+    single SQLite store. A real forked session was therefore written where the
+    agent never looks. Forking now targets the SQLite session paths:
+    goose -> ~.local/share/goose/sessions/sessions.db~ and
+    opencode -> ~.local/share/opencode/opencode.db~ (both ~db~), matching
+    ~GooseSessionWriter~/~OpenCodeSessionWriter~ ~file_extension~/~storage_pattern~.
+    Values are mirrored (with a cross-reference comment) rather than derived
+    from the writer trait: ah-core cannot depend on ah-agents, the trait does
+    not expose the ~sessions.db~/~opencode.db~ filename stem, and
+    ~storage_pattern~ is HOME-anchored rather than workspace-relative. The
+    self-consistent stale forker test assertions were corrected to the SQLite
+    reality (path ends with the db under the right dir, extension ~db~).
+    claude-code/codex/grok/mock paths unchanged. ~cargo build -p ah-core~ clean;
+    ~test_session_forker_compute_session_path~ PASS.

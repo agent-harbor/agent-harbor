@@ -25,8 +25,8 @@
 //!
 //! - **Claude Code**: `~/.claude/projects/<encoded-path>/<session-id>.jsonl`
 //! - **Codex**: `~/.codex/sessions/<date>/<session>.rollout.jsonl`
-//! - **Goose**: `~/.local/share/goose/sessions/<session>.jsonl`
-//! - **OpenCode**: `~/.local/share/opencode/sessions/<session>.json`
+//! - **Goose**: `~/.local/share/goose/sessions/sessions.db` (SQLite)
+//! - **OpenCode**: `~/.local/share/opencode/opencode.db` (SQLite)
 //!
 //! # Example
 //!
@@ -633,8 +633,8 @@ impl SessionForker {
     ///
     /// - **Claude Code**: `.claude/projects/forked-session.jsonl`
     /// - **Codex**: `.codex/sessions/forked.rollout.jsonl`
-    /// - **Goose**: `.local/share/goose/sessions/forked.jsonl`
-    /// - **OpenCode**: `.local/share/opencode/sessions/forked.json`
+    /// - **Goose**: `.local/share/goose/sessions/sessions.db` (SQLite)
+    /// - **OpenCode**: `.local/share/opencode/opencode.db` (SQLite)
     /// - **Grok**: `.grok/sessions/<url-encoded-cwd>/<session-uuid>/chat_history.jsonl`
     /// - **MockAgent**: `.mock-agent/sessions/forked.jsonl`
     #[cfg(test)]
@@ -670,20 +670,37 @@ impl SessionForker {
                 base.join(".codex").join("sessions").join("forked.rollout.jsonl")
             }
             AgentType::Goose => {
-                // Goose stores sessions in XDG data directory pattern
+                // Current Goose (1.2x+) persists every session into a single
+                // SQLite database at `<XDG_DATA_HOME>/goose/sessions/sessions.db`
+                // and resumes only from it (the reverse-engineered per-session
+                // `*.jsonl` layout is a legacy importer goose will not resume).
+                // The filename MUST be exactly `sessions.db` for goose to find it.
+                //
+                // Keep in sync with `ah_agents::goose::GooseSessionWriter`:
+                // `file_extension()` == "db" and `storage_pattern()` ==
+                // `~/.local/share/goose/sessions`. These cannot be fully derived
+                // from the `AgentSessionWriter` trait here (ah-core does not depend
+                // on ah-agents, the trait does not expose the `sessions.db`
+                // filename stem, and `storage_pattern()` is HOME-anchored rather
+                // than workspace-relative), so the correct values are mirrored.
                 base.join(".local")
                     .join("share")
                     .join("goose")
                     .join("sessions")
-                    .join("forked.jsonl")
+                    .join("sessions.db")
             }
             AgentType::OpenCode => {
-                // OpenCode uses JSON format (not JSONL)
-                base.join(".local")
-                    .join("share")
-                    .join("opencode")
-                    .join("sessions")
-                    .join("forked.json")
+                // Every in-window opencode release (1.14.x .. 1.17.x) persists
+                // sessions into a single SQLite database at
+                // `<XDG_DATA_HOME>/opencode/opencode.db` and resumes only from it
+                // (the pre-1.2 multi-file JSON layout is migrated into this db on
+                // first launch). The filename MUST be exactly `opencode.db`.
+                //
+                // Keep in sync with `ah_agents::opencode_session::OpenCodeSessionWriter`:
+                // `file_extension()` == "db" and `storage_pattern()` ==
+                // `~/.local/share/opencode`. See the Goose note above for why these
+                // are mirrored rather than derived from the writer trait.
+                base.join(".local").join("share").join("opencode").join("opencode.db")
             }
             AgentType::Grok => {
                 let session_id = fork_session_id.unwrap_or(session_metadata.session_id.as_str());
@@ -1292,23 +1309,43 @@ mod tests {
             codex_path.display()
         );
 
-        // Test Goose path
+        // Test Goose path. Current goose persists a single SQLite `sessions.db`
+        // under `.local/share/goose/sessions` and resumes only from it, so the
+        // forked session must land there with the `db` extension (mirrors
+        // `ah_agents::goose::GooseSessionWriter::{file_extension,storage_pattern}`).
         let goose_path = forker
             .compute_session_path(&workspace, &AgentType::Goose)
             .expect("Should compute Goose path");
+        let goose_norm = normalize(&goose_path);
         assert!(
-            normalize(&goose_path).contains(".local/share/goose/sessions/forked.jsonl"),
-            "Goose path should be under .local/share/goose: {}",
+            goose_norm.ends_with(".local/share/goose/sessions/sessions.db"),
+            "Goose path should be the SQLite sessions.db under .local/share/goose/sessions: {}",
+            goose_path.display()
+        );
+        assert_eq!(
+            goose_path.extension().and_then(|e| e.to_str()),
+            Some("db"),
+            "Goose forked session must use the SQLite `db` extension: {}",
             goose_path.display()
         );
 
-        // Test OpenCode path
+        // Test OpenCode path. Current opencode persists a single SQLite
+        // `opencode.db` under `.local/share/opencode` and resumes only from it
+        // (mirrors
+        // `ah_agents::opencode_session::OpenCodeSessionWriter::{file_extension,storage_pattern}`).
         let opencode_path = forker
             .compute_session_path(&workspace, &AgentType::OpenCode)
             .expect("Should compute OpenCode path");
+        let opencode_norm = normalize(&opencode_path);
         assert!(
-            normalize(&opencode_path).contains(".local/share/opencode/sessions/forked.json"),
-            "OpenCode path should be under .local/share/opencode: {}",
+            opencode_norm.ends_with(".local/share/opencode/opencode.db"),
+            "OpenCode path should be the SQLite opencode.db under .local/share/opencode: {}",
+            opencode_path.display()
+        );
+        assert_eq!(
+            opencode_path.extension().and_then(|e| e.to_str()),
+            Some("db"),
+            "OpenCode forked session must use the SQLite `db` extension: {}",
             opencode_path.display()
         );
 
