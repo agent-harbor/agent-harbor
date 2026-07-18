@@ -65,6 +65,12 @@ copilot)
   TEST=session_file_agreement_copilot
   NAME=copilot
   ;;
+amp)
+  BIN=amp
+  ENVV=AH_AMP_BINARY
+  TEST=session_file_agreement_amp
+  NAME=amp
+  ;;
 grok)
   BIN=grok
   ENVV=AH_GROK_BINARY

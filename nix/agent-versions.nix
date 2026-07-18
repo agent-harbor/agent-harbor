@@ -829,6 +829,33 @@
     "1.0.70"
   ];
 
+  # Amp (Sourcegraph) — a continuous-deployment npm agent tracked with a
+  # CADENCE-CAPPED rolling window: within the trailing 60 days keep AT MOST ONE
+  # build per calendar day (the latest published that day, by the npm packument
+  # `time` map) PLUS dist-tags.latest. See AMP_WINDOW_CADENCE in
+  # scripts/agent_versions_common.py. Each version's per-platform native binary
+  # comes from @ampcode/cli-<os>-<arch> (the same "npm-platform" shape copilot
+  # uses; SRI integrity in amp-sources below).
+  #
+  # CAVEAT (mirrors grok's forward-capture caveat): this committed slice is the
+  # most-recent latest-per-day run rather than the full 60-day set, because each
+  # tracked version needs a recorded agent-requests/amp/<ver> archive (coverage
+  # gate) and a per-version nix build. The add-only discovery
+  # (scripts/discover-agent-versions.py `amp_diff`) grows this slice toward the
+  # full cadence set one day at a time as archives are captured.
+  amp-default = "0.0.1784391370-g49c6a1";
+  amp = [
+    "0.0.1783715322-g80d9f1"
+    "0.0.1783800949-gaf0be3"
+    "0.0.1783887245-ga0784f"
+    "0.0.1783961169-ga39605"
+    "0.0.1784060561-g91077d"
+    "0.0.1784146780-g3f5892"
+    "0.0.1784232995-gb305b4"
+    "0.0.1784319456-g6a2cfc"
+    "0.0.1784391370-g49c6a1"
+  ];
+
   goose-default = "1.41.0";
   goose = [
     "1.34.1"
@@ -2107,6 +2134,175 @@
       "linux-x64" = {
         package = "@github/copilot-linux-x64";
         integrity = "sha512-4pyNKunm7GEzQZ+09Dwr4BwixJVNcQGBeqiZPKWBGxcSipwj90t8tidLYdNjgmXJoLerANhXZcY52wJW/HubEA==";
+      };
+    };
+  };
+
+  # Per-version, per-platform native amp binaries. Version list + cadence
+  # policy: see the `amp` attr above. Shape mirrors copilot-sources
+  # (npm-platform): each platform names the @ampcode/cli-<os>-<arch> native
+  # package and its SRI integrity (consumed by nix fetchurl as `hash`).
+  amp-sources = {
+    "0.0.1783715322-g80d9f1" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-rf/GXaBntw3GD2rL6EL+YjMHCeJTzADJ1MmY+L41wFwzETOKYuTwttsIMVvPqYoT+h22d8MAxNmdKNEytJwqyw==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-33dHBe4qZzTyX2XutYmWe3jbajRgu1+Z/R87GBX1TQK/8WCikEQJ2dm6AtwEynMaM4VGW9jdQzTdM9W01pC4vw==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-OM8Ca9pX/iibOzxkteeMHPfeOLtyWza3eHpt6rkm/vtRonLrkooGmW9o2ZvnASgW5ZsWF3A2fzwJ2gnCh9f02A==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-UNv1Xdu+A1Fz4Zi8UR0uMGKmr2IQCHk3IsUFL9+3w/Z/3Vaz8QT1ZbbkzstnzuFChyOj332pPzk/iC7nOH7CVw==";
+      };
+    };
+    "0.0.1783800949-gaf0be3" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-mdpfuXpdjTK8K3Aiec7h65p8M2z+E6/XeSNmWY6OcV14PxxGK02tailnm2RrDlzw1M0BbEg/BQ+5Pk4P8ppLhg==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-LJTSMUA1+yfffRGmAz/2vLQqbdd21YWVrkVFQGUY4FyyXgwlUZ5Ir2JfbtSNllqZg64K7zVs8WG4z5P4WAGlfg==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-u56y9VGfI6C1V88WgfVogvsN935QBsOhcL9GiPR9RigEqKHUopWQjLuArMZHSfDBLeRMOSgAD8Popc6Q2U9RKw==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-2mvvjIjYELh00w53KMp7V4Edcuutf9LFWQODBc1I/ZOkjel3l4T2eavsu8K8JadFOT5qwbQMWBvvRBLJ/V2H4A==";
+      };
+    };
+    "0.0.1783887245-ga0784f" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-Ncj8dFSFpP8YMDIZt2NK9aEqGE1kwrJFCgCbOtuD+mh6RTc6fcu74TnfI2ih5UelAazSj2hL4jwglTE9PG3YtA==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-O6PJbssUN4dUHzzi4JyvDciM1rybFOZ2Na5PLf/fCLjlIjRnFYiUrxmYhihg0RNZf514/ssYkvj7CR/xtc48Uw==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-d2+IN4hNh2i6bJNX8GE09WZWbh4QMHuIw5FFpNvsao6qc90hwtkAGLQT6j607qxYDmeiuiVA4kP8qWFTG+lPig==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-fz37RJKt3yOquJR66lhHbbsNqMbqZwjQr+HXEZ1Kh6+mP1iX/WApgZyzUnPCn1G+rT34mhNP5gX92DAg+2NUfw==";
+      };
+    };
+    "0.0.1783961169-ga39605" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-Ywhqmm6A+jlUQPJBbE/TKJVk+SY/hloH5iEXDw/QBodHaUPA2lTznrvW0WZZ2BglSzkSWiDxhnO/mxwcaViyew==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-db3g7i0tUgslT7JYZTBvicX3jUh88VnDi4ryIQsTKmPQyaEB9GjoLj56SZgxAJxvKfF5jmOKYSZ2q4XTtGWtHw==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-lw9N8Cv9LaXNm7O9XhUSe15Mhi8QYzkCHKn69ltBpE2KRnrKrBDSNFJa7RZ8qdO525C+T58nwQOmGYwzXdku1w==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-1rSleO1jY1A2+QmuxhQqLdYyaPHr5dOjf+xb8XmHi3SNPfPaAFddgfj3P2cOwjVoBLnBySrvx7ItuTX2iArGGQ==";
+      };
+    };
+    "0.0.1784060561-g91077d" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-UfzSYhScUva07xjJ/q31Sf8UjJ4UxWMOvAcWGkjM+HQpiivOOrF4SSUhNeBMWLmnD8Eexq44V4VPtub66rv1iw==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-FbYcErZ6gCDh0IMsrQeKVfHSo7L2zvxjCZXoBISwa3sg+NSRaQjJl4V8AugpWe89r0C0oYgd07G2wYwHNngcsw==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-dH5vJOfeZhUq/IXolyb9yo1pzjPqSY+8O4mddKwhOygd0FngV3ajZl0BVUVKQTK6QinTBxYw5QYvpSPu7BhwVw==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-wXXrOa8CBqVO13hgHydnmNcYc6QbxJNJtcMPsrSO83JadWebyon8xMHiAK3tvazOFSl96Nu++7KzNZ+NWXIR7Q==";
+      };
+    };
+    "0.0.1784146780-g3f5892" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-65e0ZjSAclVPyfJrPBvTLgEunKU8a+SaWHQE/y4daoaOc13mGcPD1rLMKwuQtzrKr89JaOHu/ck2V5vNmIUsHQ==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-HfMRE9eUUgwgOMGqffx2XSmEg6vOhcJ7jr5SzxsR5cGroV+nF2sLVtEO8sxrkIuSfimr7YZ5QQ4Bx0CpqasCtg==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-w0/sQg1o1SY1r+hnfZyhMTzcrs9rbPNNgRK3nyn3hsXpJ+vM0HADdk8rP/85JfUpT5a+ujsObkU+fRwcLooGpg==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-1Uvhm0lyaKjiCsam+IGhazWBRWqrjDhNR7MPTmYCURgF2Qk18c7IipfvLAhuz6XDHt9ZQnzdi++/VO8wZ3kfCA==";
+      };
+    };
+    "0.0.1784232995-gb305b4" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-L2+cYYfF8uROFsQ9uIidEU5IqeXBlgU9QnJFuutMWmfxPdTBBpmInJtAzTsrHTcZiSWBHJN4kAKuUl5ZXC/5mA==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-rGtDHjbQw/KuKEzt+RHVgFw8BYrofSfcMpzFSicEdOI1zcug4P5mtpOonRE9An1naABjlheoGwVLTIokl//Hzg==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-HAAtUVK+1nRZA9tbXi8NzqqYkFz1Kscw6y/7WgVmCpRoXNUwcUC7aI+ghoXCcmwSpPSkGkRP9J+/RNBl/H52/Q==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-IH5m6rCuLOB8e8KDDZ24ufCaCvvtAWfzcDfWPSsC+fLDILit3XijqaJDBDkJXukIkQ3wqM7n3bIfkip4cAoFCg==";
+      };
+    };
+    "0.0.1784319456-g6a2cfc" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-RxE2Zq035dVAvKMENn5qV0WzbB2+qMtn4CCXabDcU4SkDl1cNDLw9OPr+OgOQsVVEpNAjadQeaFEDZgSsiTcCA==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-mBA1Wqlg14hTSXaXBMNya7mNGK5nE7h979KDxrT4aYe6YkbbcWGk948elQCZVw5++H/jVucdbN/DaxtnMMZx8Q==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-UcvEfqsTlJFKcCZVKQoDQsDx+dcvuWW8hRZkqLY4X1l/L1FBJ6U5v/pEE6gWa2CJ9ZbKKjCnvt6Oz7jL2ygwWQ==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-asPLncruTxtZmR16cyu0xoe/hJRTivXtg684zH5ezQfGxxa2ikb6YlU9nE12F7ZzVvRR3BxrfeyaDs5ae8YD6Q==";
+      };
+    };
+    "0.0.1784391370-g49c6a1" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-FA0xeTs11gvw64pmDtIQiqYO3BmrrzgKFDymNgbyDF4cQAltw8yvB8oqdKBqiRLJhs3nzVLhuy/OEyUBcChEZg==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-vgGffHodm7P3z7S4KXCtSvLHSOZjKmIh7eGxnMG8E+9vAAGzvYJOUq4K2NZ4iZCgWttCcvtKSXV4q+7FLVy8wg==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-cmYiGMWX33mY2Y75xelsjIXdXFgFVJ/8WWer2gj+9v+1n+3jDK6xOwJPMRrlXTPzyOvGyknQ4OdpJ52nN76/dw==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-TqLOuWMJRYTqCtDTVIUVN0bdTb7f9hUZ57PyCdnduk6N3wbWw+Ttgt/ezqf3lIB9hthBp4DAP/9JZT20Hkr63A==";
       };
     };
   };

@@ -241,15 +241,25 @@ TOOLS: List[dict] = [
             "linux-x64": "@github/copilot-linux-x64",
         },
     },
-    # NOTE — agents intentionally NOT auto-enumerated here (tracked as a
+    # NOTE — amp (@sourcegraph/amp) IS tracked, but NOT via the generic TOOLS
+    # loop above.  It is a continuous-deployment npm agent with THOUSANDS of
+    # published builds (many per calendar day), each tagged 0.0.<epoch>-g<sha>.
+    # Enumerating "every release in the 60-day window" would yield thousands of
+    # functionally-identical builds — an unrunnable matrix.  It also cannot flow
+    # through the generic loop because (a) EVERY amp version carries a `-g<sha>`
+    # segment, which `normalize_npm_releases` classifies as a prerelease (so
+    # `discover_recent_versions` would drop them all), and (b) its versions are
+    # NOT semver-sortable (`semver_key` chokes on the epoch+sha tail).  amp is
+    # therefore handled by the dedicated cadence-capped helpers below
+    # (`amp_cadence_versions` / `discover_amp_versions` / `prune_amp_versions`),
+    # mirroring the nix-only special-casing of cursor and grok.  See the
+    # AMP_WINDOW_CADENCE constant for the "latest-per-day" policy.
+    #
+    # NOTE — agents intentionally NOT auto-enumerated at all (tracked as a
     # single "current" pin instead of a rolling window):
-    #   * amp (@sourcegraph/amp): continuous deployment — ~3766 published
-    #     versions, many per day, each tagged 0.0.<epoch>-g<sha>.  "Every
-    #     release in 2 months" would be thousands; a discrete test matrix is
-    #     meaningless.  Track dist-tags.latest.
-    #   * cursor-cli, grok: no public GitHub/npm/PyPI release feed at all
-    #     (vendor CDN / installer script).  Track the vendor "current" build.
-    # See specs Multi-Version-Agent-Compatibility (cursor/grok/amp follow-up).
+    #   * (none currently — cursor-cli and grok are handled below via their own
+    #     nix-only discovery paths.)
+    # See specs Multi-Version-Agent-Compatibility.
 ]
 
 
@@ -543,6 +553,149 @@ def prune_grok_versions(
         return sorted(set(versions), key=grok_version_key)[-recent:]
     in_minor = [v for v in versions if grok_minor(v) == current_minor]
     return sorted(set(in_minor), key=grok_version_key)[-recent:]
+
+
+# ---------------------------------------------------------------------------
+# Amp (Sourcegraph) — an npm continuous-deployment agent tracked with a
+# CADENCE-CAPPED rolling window.
+#
+# Amp publishes to npm as ``@sourcegraph/amp`` (a thin wrapper that pulls the
+# per-platform native binary from ``@ampcode/cli-<os>-<arch>`` — the same
+# per-platform "npm-platform" shape copilot uses).  It deploys continuously:
+# THOUSANDS of builds, many per calendar day, each tagged
+# ``0.0.<epoch-seconds>-g<short-sha>``.  A literal "every release in 60 days"
+# matrix would be thousands of functionally-identical builds — unrunnable.
+#
+# CADENCE POLICY (AMP_WINDOW_CADENCE = "latest-per-day"): within the trailing
+# 60-day window, keep AT MOST ONE build per calendar day — the LATEST published
+# that day (by the npm packument ``time`` map) — PLUS always the current
+# ``dist-tags.latest``.  This bounds the matrix to ~60 versions while genuinely
+# covering the window.  The discover (read) half is add-only and unions the
+# capped set into the existing list (like cursor/grok forward-capture); the
+# update (write) half re-derives the capped set and prunes anything that has
+# aged out of the window.
+#
+# CAVEAT (mirrors grok's GROK_WINDOW_RECENT forward-capture caveat): the
+# committed set in nix/agent-versions.nix may lag the full 60-day cadence set,
+# because each tracked version needs a recorded ``agent-requests/amp/<ver>``
+# archive (coverage gate) and a per-version nix build.  CI grows the committed
+# set toward the full cadence set one day at a time as archives are captured.
+AMP_NPM_PACKAGE = "@sourcegraph/amp"
+AMP_REGISTRY_URL = "https://registry.npmjs.org/@sourcegraph/amp"
+AMP_CACHE_FILENAME = "amp-releases.json"
+AMP_NIX_LIST_KEY = "amp"
+AMP_NIX_DEFAULT_KEY = "amp-default"
+AMP_NIX_SHA_KEY = "amp-sources"
+# The cadence-cap policy name (see the block comment above). Kept as a named
+# constant so the discover/update scripts and docs reference one string.
+AMP_WINDOW_CADENCE = "latest-per-day"
+# nix platform key -> the per-platform native npm package carrying that
+# platform's amp binary (SRI integrity stored verbatim in ``amp-sources``,
+# consumed by nix fetchurl as ``hash`` — the "npm-platform" shape, like copilot).
+AMP_NPM_PLATFORM_PACKAGES = {
+    "darwin-arm64": "@ampcode/cli-darwin-arm64",
+    "darwin-x64": "@ampcode/cli-darwin-x64",
+    "linux-arm64": "@ampcode/cli-linux-arm64",
+    "linux-x64": "@ampcode/cli-linux-x64",
+}
+# An amp RELEASE build: ``0.0.<epoch-seconds>-g<short-sha>``. The ``-dev`` and
+# other odd suffixes are NOT release builds and are excluded from the cadence.
+_AMP_RELEASE_RE = re.compile(r"^0\.0\.(\d+)-g[0-9a-f]+$")
+
+
+def amp_version_key(version: str) -> Tuple[int, str]:
+    """Sort amp versions by their embedded epoch seconds (then raw string).
+
+    ``semver_key`` cannot be used: an amp version's third dotted component is
+    ``<epoch>-g<sha>``, which is not an integer. The epoch is monotonic with
+    publish time, so it is a stable chronological sort key.
+    """
+    match = _AMP_RELEASE_RE.match(version.strip())
+    if not match:
+        return (0, version)
+    return (int(match.group(1)), version)
+
+
+def amp_cadence_versions(
+    doc: dict,
+    now: datetime,
+    window_days: int = WINDOW_DAYS,
+) -> list[str]:
+    """Return the cadence-capped in-window amp set (see AMP_WINDOW_CADENCE).
+
+    Selects, from the npm packument ``doc``, the LATEST release build per
+    calendar day within the trailing ``window_days`` window, plus the current
+    ``dist-tags.latest``. Non-release builds (``-dev`` etc.) and versions with
+    no/undeterminable publish time are ignored.
+    """
+    versions = doc.get("versions", {}) or {}
+    times = doc.get("time", {}) or {}
+    latest = (doc.get("dist-tags", {}) or {}).get("latest")
+    cutoff = now - timedelta(days=window_days)
+    by_day: dict[str, Tuple[str, datetime]] = {}
+    for version in versions:
+        if not _AMP_RELEASE_RE.match(version):
+            continue
+        stamp = times.get(version)
+        if not stamp:
+            continue
+        try:
+            published = parse_iso8601(stamp)
+        except ValueError:
+            continue
+        if published < cutoff or published > now:
+            continue
+        day = published.date().isoformat()
+        current = by_day.get(day)
+        if current is None or published > current[1]:
+            by_day[day] = (version, published)
+    selected = {entry[0] for entry in by_day.values()}
+    # dist-tags.latest is ALWAYS included (it is the day's newest build anyway,
+    # but this also captures a latest published moments ago on the boundary).
+    if latest and _AMP_RELEASE_RE.match(latest):
+        selected.add(latest)
+    return sorted(selected, key=amp_version_key)
+
+
+def discover_amp_versions(capped: Sequence[str], existing: Sequence[str]) -> list[str]:
+    """Union the cadence-capped set into ``existing`` (read half: add-only).
+
+    Mirrors :func:`discover_grok_versions` / :func:`discover_cursor_versions`:
+    the discover (read) half only proposes ADDING newly-seen cadence versions;
+    dropping versions that aged out of the window is the write half's job (see
+    :func:`prune_amp_versions`).
+    """
+    return sorted(set(existing) | set(capped), key=amp_version_key)
+
+
+def prune_amp_versions(
+    versions: Sequence[str],
+    doc: dict,
+    now: datetime,
+    window_days: int = WINDOW_DAYS,
+) -> list[str]:
+    """Drop amp versions outside the cadence-capped window (write-half prune).
+
+    The kept set is exactly the freshly-derived cadence set: a version stays iff
+    it is the latest-per-day build within the window (or dist-tags.latest).
+    """
+    keep = set(amp_cadence_versions(doc, now, window_days))
+    return sorted(keep, key=amp_version_key)
+
+
+def load_amp_packument(cache_dir: Path | None) -> dict | None:
+    """Load the amp npm packument (from ``<cache>/amp-releases.json`` or live).
+
+    Returns None in cache mode when the snapshot is absent (so the other tools'
+    hermetic tests, which never ship an amp fixture, treat amp as a no-op).
+    """
+    if cache_dir is not None:
+        path = cache_dir / AMP_CACHE_FILENAME
+        if not path.is_file():
+            return None
+        with path.open("r", encoding="utf-8") as handle:
+            return json.load(handle)
+    return fetch_npm_registry(AMP_REGISTRY_URL)
 
 
 def parse_nix_string_list(nix_text: str, key: str) -> list[str]:

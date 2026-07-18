@@ -84,6 +84,15 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 from agent_versions_common import (  # noqa: E402  # type: ignore[import-not-found]
+    AMP_NIX_DEFAULT_KEY,
+    AMP_NIX_LIST_KEY,
+    AMP_NIX_SHA_KEY,
+    AMP_NPM_PLATFORM_PACKAGES,
+    amp_cadence_versions,
+    amp_version_key,
+    discover_amp_versions,
+    load_amp_packument,
+    prune_amp_versions,
     CURSOR_DOWNLOAD_URL_TEMPLATE,
     CURSOR_NIX_DEFAULT_KEY,
     CURSOR_NIX_LIST_KEY,
@@ -1187,6 +1196,78 @@ def apply_grok_nix_updates(
     return nix_text, True
 
 
+def apply_amp_nix_updates(
+    nix_text: str,
+    sha_source: "ChecksumSource",
+    now: datetime,
+    window_days: int,
+    cache_dir: Optional[Path],
+) -> Tuple[str, bool]:
+    """Roll the amp version list/default/sha in `nix_text` forward (nix-only).
+
+    Amp (Sourcegraph) is a continuous-deployment npm agent tracked with a
+    cadence-capped window (latest-per-day + dist-tags.latest; see
+    AMP_WINDOW_CADENCE). It is nix-only (no Windows DIY env) and uses the same
+    per-platform "npm-platform" sha shape as copilot (``amp-sources`` =
+    {ver:{plat:{package,integrity}}}), so the copilot renderers are reused via a
+    synthetic tool dict. Returns (new_text, changed).
+    """
+    doc = load_amp_packument(cache_dir)
+    if doc is None:
+        return nix_text, False
+    existing = parse_nix_string_list(nix_text, AMP_NIX_LIST_KEY)
+    capped = amp_cadence_versions(doc, now, window_days)
+    new_versions = prune_amp_versions(
+        discover_amp_versions(capped, existing), doc, now, window_days
+    )
+    if not new_versions or new_versions == existing:
+        return nix_text, False
+
+    # Synthetic tool dict so the generic npm-platform renderers apply verbatim.
+    amp_tool = {
+        "tool_slug": "amp",
+        "sha_shape": "npm-platform",
+        "nix_sha_key": AMP_NIX_SHA_KEY,
+        "npm_platform_packages": AMP_NPM_PLATFORM_PACKAGES,
+        "releases_url": None,
+    }
+
+    nix_text = _replace_nix_list(nix_text, AMP_NIX_LIST_KEY, new_versions)
+    # _replace_nix_list sorts by semver_key, which is wrong for amp; re-render the
+    # list in amp chronological order.
+    nix_text = rewrite_nix_string_list(
+        nix_text, AMP_NIX_LIST_KEY, sorted(new_versions, key=amp_version_key)
+    )
+
+    sha_start, sha_end, indent = _find_nix_attrset(nix_text, AMP_NIX_SHA_KEY)
+    sha_body_start = nix_text.find("{", sha_start) + 1
+    sha_body = nix_text[sha_body_start:sha_end - 2]
+    plat_entries = _parse_existing_npm_platform(sha_body)
+    keep = set(new_versions)
+    for stale in [v for v in plat_entries if v not in keep]:
+        plat_entries.pop(stale, None)
+    for version in new_versions:
+        if version not in plat_entries:
+            block: dict[str, dict[str, str]] = {}
+            for plat, pkg in AMP_NPM_PLATFORM_PACKAGES.items():
+                block[plat] = {
+                    "package": pkg,
+                    "integrity": sha_source.sha256(amp_tool, version, plat),
+                }
+            plat_entries[version] = block
+    # Render sha entries in amp chronological order.
+    ordered = {
+        v: plat_entries[v] for v in sorted(plat_entries.keys(), key=amp_version_key)
+    }
+    rebuilt = _rebuild_npm_platform_attrset(indent, amp_tool, ordered)
+    nix_text = nix_text[:sha_start] + rebuilt + nix_text[sha_end:]
+
+    latest = (doc.get("dist-tags", {}) or {}).get("latest")
+    default = latest if latest in new_versions else sorted(new_versions, key=amp_version_key)[-1]
+    nix_text = rewrite_nix_string_scalar(nix_text, AMP_NIX_DEFAULT_KEY, default)
+    return nix_text, True
+
+
 def apply_nix_updates(
     nix_text: str,
     tool: dict,
@@ -1493,6 +1574,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     # discovered from the stable channel pointer + a current-minor patch probe).
     nix_text, grok_changed = apply_grok_nix_updates(nix_text, sha_source, args.cache)
     if grok_changed:
+        changes_made = True
+
+    # Amp is likewise a nix-only agent handled outside the TOOLS loop: a
+    # continuous-deployment npm agent tracked with a cadence-capped window
+    # (latest-per-day + dist-tags.latest; see AMP_WINDOW_CADENCE).
+    nix_text, amp_changed = apply_amp_nix_updates(
+        nix_text, sha_source, now, args.window_days, args.cache
+    )
+    if amp_changed:
         changes_made = True
 
     if not changes_made:

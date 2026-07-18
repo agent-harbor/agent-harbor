@@ -615,10 +615,30 @@
      binary + vendored ripgrep/prebuilds).  Packaged via the "npm-platform"
      shape (version list from the main package; per-version, per-platform hash =
      the native package's SRI integrity).
-   - *NOT auto-enumerable (single "current" pin):* amp (``@sourcegraph/amp``
-     — continuous deploy, ~3766 versions, many/day; a discrete rolling
-     matrix is meaningless), cursor-cli and grok (no public GitHub/npm/PyPI
-     release feed; vendor CDN / installer only).
+   - *npm, per-platform native, CADENCE-CAPPED (added):* amp
+     (``@sourcegraph/amp``) — a continuous-deployment agent (~3800 published
+     builds, many per calendar day, each tagged ``0.0.<epoch>-g<sha>``).  A
+     literal "every release in 60 days" matrix would be thousands of
+     functionally-identical builds, so amp is tracked with a CADENCE CAP
+     (``AMP_WINDOW_CADENCE = "latest-per-day"``): within the trailing 60-day
+     window keep AT MOST ONE build per calendar day (the latest published that
+     day, by the npm packument ``time`` map) PLUS ``dist-tags.latest`` — bounding
+     the matrix to ~60 versions while genuinely covering the window.  The
+     runnable CLI is a per-platform native package ``@ampcode/cli-<os>-<arch>``
+     (the top-level ``@sourcegraph/amp`` wrapper depends on ``@ampcode/cli``,
+     which pulls the platform binary), so amp is packaged via the SAME
+     "npm-platform" shape as copilot (``amp-sources`` = {ver:{plat:{package,
+     integrity}}}).  amp is a non-ACP agent with no native session file, so its
+     record-arm agreement test uses ``AgreementBasis::ScenarioExpectation`` via
+     the proxy→AHR tool-event bridge (exactly like copilot/gemini/qwen).
+     CAVEAT (mirrors grok's forward-capture caveat): the committed ``amp`` slice
+     in ``nix/agent-versions.nix`` may lag the full 60-day cadence set because
+     each tracked version needs a recorded ``agent-requests/amp/<ver>`` archive
+     (coverage gate) and a per-version nix build; the add-only discovery
+     (``discover-agent-versions.py`` ``amp_diff``) grows the committed slice
+     toward the full cadence set one day at a time as archives are captured.
+   - *NOT auto-enumerable (single "current" pin):* cursor-cli and grok (no
+     public GitHub/npm/PyPI release feed; vendor CDN / installer only).
 
 ** LANDED (verified on macOS/aarch64-darwin)
 
@@ -771,8 +791,24 @@
      probe, since xAI purges old minors). See ``scripts/agent_versions_common.py``
      (=CURSOR_*= / =GROK_*=) and the grok M21 milestone in
      [[file:Grok-Build-Integration.milestones.org][Grok-Build-Integration]].
-   - *amp:* keep as a single "current" pin; document that it is intentionally
-     excluded from the rolling matrix.
+   - *amp (LANDED):* now on the rolling per-version matrix as a CADENCE-CAPPED
+     npm agent.  amp deploys continuously (~3800 builds, many/day), so a literal
+     "every release in 60 days" matrix is unrunnable; instead the cadence cap
+     ``AMP_WINDOW_CADENCE = "latest-per-day"`` keeps AT MOST ONE build per
+     calendar day (the latest published that day, from the npm packument
+     ``time`` map) PLUS ``dist-tags.latest``, bounding the matrix to ~60
+     versions.  amp is packaged via the copilot "npm-platform" shape
+     (``@ampcode/cli-<os>-<arch>`` native packages; ``amp-sources`` in
+     ``nix/agent-versions.nix``), discovered by ``discover-agent-versions.py``
+     ``amp_diff`` (add-only) and pruned by ``update-agent-versions.py``
+     ``apply_amp_nix_updates``, and drives the record-arm agreement test with
+     ``AgreementBasis::ScenarioExpectation`` via the proxy→AHR bridge (like
+     copilot/gemini/qwen).  See ``scripts/agent_versions_common.py`` (=AMP_*=).
+     CAVEAT (mirrors grok's forward-capture caveat): the committed ``amp`` slice
+     may lag the full 60-day cadence set — each tracked version needs a recorded
+     ``agent-requests/amp/<ver>`` archive (coverage gate) + a per-version nix
+     build, and CI's add-only discovery grows the committed slice one day at a
+     time as archives are captured.
    - *M8x automation (LANDED):* ``.github/workflows/update-agent-versions.yml``
      now passes its ``agents`` dispatch input through to
      ``update-agent-versions.py --agents`` and its PR summary reports every

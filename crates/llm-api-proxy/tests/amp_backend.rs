@@ -22,6 +22,8 @@ async fn spawn_amp_server(marker: Option<std::path::PathBuf>) -> SocketAddr {
     let state = AmpState::new(AmpProtoConfig {
         marker,
         framelog: None,
+        scenario_tools: Vec::new(),
+        request_log: None,
     });
     let app = amp_routes(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -516,6 +516,68 @@
         ) agentVersions.copilot
       );
 
+      # amp (Sourcegraph Amp): like copilot, the runnable CLI is a self-contained
+      # native binary shipped in a per-platform npm package
+      # (@ampcode/cli-<os>-<arch>). We fetch that package (SRI integrity from
+      # amp-sources), keep its tree, and expose bin/amp as a symlink to the native
+      # binary (a single Bun/native `amp` executable at the package root — NO
+      # `bin/` subdir, unlike the parent @ampcode/cli wrapper). The nix store-path
+      # stem is `amp`, which equals the archive slug, so no nix_stem_for_slug
+      # remap is needed on the Rust side.
+      mkAmpVersionAgent =
+        {
+          version,
+          source, # { package; integrity; }
+        }:
+        let
+          unscoped = lib.last (lib.splitString "/" source.package);
+        in
+        pkgs.stdenv.mkDerivation {
+          pname = "amp";
+          inherit version;
+          src = pkgs.fetchurl {
+            url = "https://registry.npmjs.org/${source.package}/-/${unscoped}-${version}.tgz";
+            hash = source.integrity;
+          };
+          sourceRoot = "package";
+          # Linux ships an ELF native binary → ELF-patch it; macOS ships a Mach-O
+          # binary that needs no patching.
+          nativeBuildInputs = lib.optionals isLinux [ pkgs.autoPatchelfHook ];
+          buildInputs = lib.optionals isLinux [
+            pkgs.stdenv.cc.cc.lib
+            pkgs.glibc
+          ];
+          dontConfigure = true;
+          dontBuild = true;
+          dontStrip = true;
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out/lib/amp" "$out/bin"
+            cp -R . "$out/lib/amp/"
+            chmod +x "$out/lib/amp/amp"
+            ln -s "$out/lib/amp/amp" "$out/bin/amp"
+            runHook postInstall
+          '';
+          passthru.agentHarborVersionOverride = true;
+          meta = {
+            description = "Sourcegraph Amp ${version} (npm per-platform native, agent-harbor multi-version)";
+            mainProgram = "amp";
+          };
+        };
+
+      amp-versions = builtins.listToAttrs (
+        lib.concatMap (
+          version:
+          let
+            source = (agentVersions.amp-sources.${version} or { }).${githubAgentPlatformKey} or null;
+          in
+          lib.optional (source != null) {
+            name = version;
+            value = mkAmpVersionAgent { inherit version source; };
+          }
+        ) agentVersions.amp
+      );
+
       # nixpkgs renamed this package from `claude-code-acp` to
       # `claude-agent-acp`. Keep accepting the old name so older nixpkgs
       # revisions remain evaluable while newer revisions pick up the renamed
@@ -859,6 +921,7 @@
               geminiVersions = gemini-versions;
               qwenVersions = qwen-versions;
               copilotVersions = copilot-versions;
+              ampVersions = amp-versions;
               cursorVersions = cursor-versions;
               grokVersions = grok-versions;
             };
@@ -872,6 +935,7 @@
             ${mkAgentVersionSymlinkBlock "gemini" gemini-versions}
             ${mkAgentVersionSymlinkBlock "qwen" qwen-versions}
             ${mkAgentVersionSymlinkBlock "copilot" copilot-versions}
+            ${mkAgentVersionSymlinkBlock "amp" amp-versions}
             ${mkAgentVersionSymlinkBlock "cursor-agent" cursor-versions}
             ${mkAgentVersionSymlinkBlock "grok" grok-versions}
           '';
@@ -930,6 +994,7 @@
           gemini-versions
           qwen-versions
           copilot-versions
+          amp-versions
           cursor-versions
           grok-versions
           agentVersionSymlinks

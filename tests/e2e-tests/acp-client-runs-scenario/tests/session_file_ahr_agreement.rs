@@ -376,6 +376,7 @@ fn agent_session_home(ah_home: &Path, software: AgentSoftware) -> Option<PathBuf
         AgentSoftware::Gemini => "gemini",
         AgentSoftware::Qwen => "qwen",
         AgentSoftware::Copilot => "copilot",
+        AgentSoftware::Amp => "amp",
         AgentSoftware::Grok => "grok",
         _ => return None,
     };
@@ -2145,6 +2146,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
                 AgentSoftware::Gemini => "gemini",
                 AgentSoftware::Qwen => "qwen",
                 AgentSoftware::Copilot => "copilot",
+                AgentSoftware::Amp => "amp",
                 other => anyhow::bail!(
                     "M4 archive check invoked for unsupported agent software {other:?}"
                 ),
@@ -2268,6 +2270,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             AgentSoftware::Gemini => Some("AH_GEMINI_BINARY"),
             AgentSoftware::Qwen => Some("AH_QWEN_BINARY"),
             AgentSoftware::Copilot => Some("AH_COPILOT_BINARY"),
+            AgentSoftware::Amp => Some("AH_AMP_BINARY"),
             AgentSoftware::Grok => Some("AH_GROK_BINARY"),
             _ => None,
         };
@@ -4789,6 +4792,70 @@ async fn run_copilot_agreement_via_which(env_var: &str) -> Result<()> {
 
 mod session_file_agreement_copilot {
     include!(concat!(env!("OUT_DIR"), "/copilot_agreement_matrix.rs"));
+}
+
+/// Session file / AHR agreement for amp (Sourcegraph Amp) — one sub-test per
+/// installed version (`AH_INSTALLED_AMP_VERSIONS`), pinning the build via
+/// `AH_AMP_BINARY`, or a single `fallback` sub-test resolving `amp` via PATH
+/// when the env var is unset. See `build.rs`.
+///
+/// amp is a NON-ACP agent with no recoverable native session file, so — like
+/// copilot/gemini/qwen — it uses the `ScenarioExpectation` agreement basis: the
+/// mock proxy broadcasts each scripted tool call through the proxy -> AHR
+/// tool-event bridge and the test asserts the AHR reproduces the comprehensive
+/// scenario's tool sequence + user messages. No amp-specific proxy broadcast
+/// code is required (`initialize_amp_tools` in the proxy already maps amp's
+/// tool schema).
+#[allow(dead_code)]
+async fn run_amp_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
+    let install_path = PathBuf::from(install_dir);
+    let binary = resolve_agent_binary_in_install(&install_path, "amp")?;
+    let archive_dir = agent_archive_dir_for("amp", version);
+    run_session_file_ahr_agreement(AgreementTestConfig {
+        name: "amp",
+        scenario: "amp_all_events.yaml",
+        software: AgentSoftware::Amp,
+        agreement_basis: AgreementBasis::ScenarioExpectation,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Amp,
+        agent_binary_path: Some(binary),
+        agent_archive_dir: Some(archive_dir),
+        agent_version: Some(version.to_string()),
+    })
+    .await
+}
+
+#[allow(dead_code)]
+async fn run_amp_agreement_via_which(env_var: &str) -> Result<()> {
+    let test_name = ci_skip_tracker::current_test_name();
+    let reason = format!(
+        "[skip] {env_var} not set — session_file_agreement_amp matrix \
+         degraded to a single `which::which(\"amp\")` fallback. Populate \
+         AH_INSTALLED_AMP_VERSIONS (build .#agentVersionMatrix and export \
+         it) to run the full per-version matrix."
+    );
+    tracing::warn!(test = %test_name, reason = %reason, "amp fallback");
+    ci_skip_tracker::record_skipped_test(&test_name, &reason);
+    assert!(
+        which::which("amp").is_ok(),
+        "amp required; install via nix develop or comparable"
+    );
+    run_session_file_ahr_agreement(AgreementTestConfig {
+        name: "amp",
+        scenario: "amp_all_events.yaml",
+        software: AgentSoftware::Amp,
+        agreement_basis: AgreementBasis::ScenarioExpectation,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Amp,
+        agent_binary_path: None,
+        agent_archive_dir: None,
+        agent_version: None,
+    })
+    .await
+}
+
+mod session_file_agreement_amp {
+    include!(concat!(env!("OUT_DIR"), "/amp_agreement_matrix.rs"));
 }
 
 /// Session file / AHR agreement for Grok (xAI) — one sub-test per installed

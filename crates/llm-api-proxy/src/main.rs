@@ -2377,7 +2377,14 @@ async fn run_proxy_server(
     // state, so this is a plain merge that does not disturb the host router.
     // The marker/framelog paths are taken from the same env vars the standalone
     // POC backend uses, so the native-TUI recorder harness can drive it.
-    let app = maybe_add_amp_backend(app);
+    let app = maybe_add_amp_backend(
+        app,
+        None,
+        None,
+        &[],
+        request_log_path.as_deref(),
+        &notification_event_tx,
+    );
 
     // Bind to address. Port 0 requests dynamic allocation from the OS.
     let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
@@ -2470,7 +2477,7 @@ async fn run_test_server(
     config.scenario.minimize_logs = minimize_logs;
     config.scenario.backend_style = backend_style;
     if !scenario_defines.is_empty() {
-        config.scenario.scenario_defines = Some(scenario_defines);
+        config.scenario.scenario_defines = Some(scenario_defines.clone());
     }
 
     // Create the proxy
@@ -2625,7 +2632,14 @@ async fn run_test_server(
     // state, so this is a plain merge that does not disturb the host router.
     // The marker/framelog paths are taken from the same env vars the standalone
     // POC backend uses, so the native-TUI recorder harness can drive it.
-    let app = maybe_add_amp_backend(app);
+    let app = maybe_add_amp_backend(
+        app,
+        Some(scenario_file.as_path()),
+        Some(agent_type.as_str()),
+        &scenario_defines,
+        request_log_path.as_deref(),
+        &notification_event_tx,
+    );
 
     // Bind to address. Port 0 requests dynamic allocation from the OS.
     let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
@@ -2804,17 +2818,172 @@ data: [DONE]\n\n"
 /// Marker/framelog paths come from the same env vars the POC binary reads
 /// (`AMP_POC_MARKER`, `AMP_POC_FRAMELOG`), so the native-TUI recorder harness
 /// can point real amp at the proxy and observe the leased tool land its marker.
-fn maybe_add_amp_backend(app: Router) -> Router {
+///
+/// In scenario mode (`run_test_server` with `agent_type == "amp"`) the backend
+/// is additionally handed the scenario's scripted tool sequence — mapped to
+/// amp's native executor tools (`create_file`/`edit_file`/`Bash`) and resolved
+/// against `workspace_root` — plus a broadcast hook so each served tool is
+/// mirrored onto the proxy's notification socket for the proxy → AHR tool-event
+/// bridge (the same bridge cursor/gemini/qwen/copilot use). amp speaks its own
+/// RivetKit protocol (server-side inference), so this is the ONLY source of
+/// amp's tool activity for the AHR agreement.
+fn maybe_add_amp_backend(
+    app: Router,
+    scenario_file: Option<&std::path::Path>,
+    agent_type: Option<&str>,
+    scenario_defines: &[String],
+    request_log: Option<&std::path::Path>,
+    event_tx: &EventSender,
+) -> Router {
+    // Only build the scripted tool sequence when this run is actually driving
+    // amp; other agents may still have the (inert) amp routes mounted.
+    let scenario_tools = if agent_type == Some("amp") {
+        scenario_file
+            .map(|path| build_amp_scenario_tools(path, scenario_defines))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     let config = amp_poc_backend::amp_proto::AmpProtoConfig {
         marker: std::env::var_os("AMP_POC_MARKER").map(PathBuf::from),
         framelog: std::env::var_os("AMP_POC_FRAMELOG").map(PathBuf::from),
+        scenario_tools: scenario_tools.clone(),
+        request_log: request_log.map(std::path::Path::to_path_buf),
     };
-    let state = amp_poc_backend::amp_proto::AmpState::new(config);
+    let mut state = amp_poc_backend::amp_proto::AmpState::new(config);
+
+    // Attach the proxy → AHR broadcast hook mirroring cursor's
+    // broadcast_cursor_expected_event: each served scenario tool becomes an
+    // ExpectedEvent on the notification socket, which the REST executor's
+    // proxy-tool-event bridge accumulates and flushes into the AHR as ToolUse.
+    if let Some(tx) = event_tx.clone() {
+        let hook: amp_poc_backend::amp_proto::ToolEventHook = Arc::new(move |index, tool| {
+            let event = ah_core::expected_events::ExpectedEvent::new(
+                tool.tool_call_id.clone(),
+                index,
+                tool.tool_name.clone(),
+                tool.args.clone(),
+                ah_core::expected_events::ApiFormat::Anthropic,
+            );
+            let event_data = ExpectedEventData::from_expected_event(&event, "amp");
+            if let Err(error) =
+                llm_api_proxy::notification_socket::send_expected_event(&tx, event_data)
+            {
+                tracing::warn!("Failed to broadcast amp expected event: {:?}", error);
+            } else {
+                tracing::info!(
+                    "Broadcasted amp expected event: tool={}, id={}, index={}",
+                    tool.tool_name,
+                    tool.tool_call_id,
+                    index
+                );
+            }
+        });
+        state = state.with_tool_event_hook(hook);
+    }
+
     tracing::info!(
         thread_id = state.thread_id(),
+        scenario_tools = scenario_tools.len(),
         "amp protocol backend mounted (/api/*, /actors/*)"
     );
     amp_poc_backend::amp_proto::merge_amp_routes(app, state)
+}
+
+/// Parse a scenario file's ordered `agentToolUse` steps and map each to amp's
+/// native executor tool call (via [`ToolProfiles`] for `AgentSoftware::Amp`),
+/// resolving relative file `path` args to absolute paths under `workspace_root`
+/// (amp's create_file/edit_file/Read reject relative paths).
+fn build_amp_scenario_tools(
+    scenario_file: &std::path::Path,
+    scenario_defines: &[String],
+) -> Vec<amp_poc_backend::amp_proto::AmpScenarioTool> {
+    use llm_api_proxy::scenario::tool_profiles::{AgentSoftware, ToolProfiles};
+
+    let workspace_root = scenario_defines
+        .iter()
+        .find_map(|d| d.strip_prefix("workspace_root=").map(PathBuf::from))
+        .or_else(|| std::env::current_dir().ok());
+
+    let scenario = match ah_scenario_format::Scenario::from_file(scenario_file) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(
+                "amp backend: failed to parse scenario {}: {e}",
+                scenario_file.display()
+            );
+            return Vec::new();
+        }
+    };
+
+    let profiles = match &workspace_root {
+        Some(root) => ToolProfiles::with_workspace_root(root.clone()),
+        None => ToolProfiles::new(),
+    };
+
+    let mut tools = Vec::new();
+    let mut collect = |tool: &ah_scenario_format::ToolUseData| {
+        let Some(call) = profiles.map_tool_call_with_id(
+            AgentSoftware::Amp,
+            &tool.tool_name,
+            &tool.args,
+            tool.tool_call_id.as_deref(),
+        ) else {
+            tracing::warn!(
+                "amp backend: no amp mapping for scenario tool {}",
+                tool.tool_name
+            );
+            return;
+        };
+        // Convert mapped args (yaml) to json, making file `path` absolute.
+        let mut args_map = serde_json::Map::new();
+        for (k, v) in &call.args {
+            let mut jv = serde_json::to_value(v).unwrap_or(serde_json::Value::Null);
+            if k == "path" {
+                if let Some(s) = jv.as_str() {
+                    let p = std::path::Path::new(s);
+                    if p.is_relative() {
+                        if let Some(root) = &workspace_root {
+                            jv = serde_json::Value::String(
+                                root.join(p).to_string_lossy().to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+            args_map.insert(k.clone(), jv);
+        }
+        tools.push(amp_poc_backend::amp_proto::AmpScenarioTool {
+            tool_name: call.name,
+            tool_call_id: tool.tool_call_id.clone().unwrap_or_else(|| call.id.clone()),
+            args: serde_json::Value::Object(args_map),
+        });
+    };
+
+    for tagged in &scenario.timeline {
+        match &tagged.event {
+            ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } => {
+                collect(agent_tool_use);
+            }
+            ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } => {
+                for element in llm_response {
+                    if let ah_scenario_format::ResponseElement::AgentToolUse { agent_tool_use } =
+                        element
+                    {
+                        collect(agent_tool_use);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    tracing::info!(
+        "amp backend: built {} scripted tool(s) from {}",
+        tools.len(),
+        scenario_file.display()
+    );
+    tools
 }
 
 fn add_cursor_routes(app: Router, state: CursorMockState) -> Router {

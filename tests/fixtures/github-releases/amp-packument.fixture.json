@@ -1,0 +1,43 @@
+{
+  "_id": "@sourcegraph/amp",
+  "name": "@sourcegraph/amp",
+  "dist-tags": {
+    "latest": "0.0.3000-gcccccc"
+  },
+  "versions": {
+    "0.0.1000-gaaaaaa": {
+      "name": "@sourcegraph/amp",
+      "version": "0.0.1000-gaaaaaa",
+      "dist": { "integrity": "sha512-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaAA==" }
+    },
+    "0.0.2000-gbbbbbb": {
+      "name": "@sourcegraph/amp",
+      "version": "0.0.2000-gbbbbbb",
+      "dist": { "integrity": "sha512-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbBB==" }
+    },
+    "0.0.3000-gcccccc": {
+      "name": "@sourcegraph/amp",
+      "version": "0.0.3000-gcccccc",
+      "dist": { "integrity": "sha512-ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccCC==" }
+    },
+    "0.0.500-gdddddd": {
+      "name": "@sourcegraph/amp",
+      "version": "0.0.500-gdddddd",
+      "dist": { "integrity": "sha512-ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddDD==" }
+    },
+    "0.0.1500-dev": {
+      "name": "@sourcegraph/amp",
+      "version": "0.0.1500-dev",
+      "dist": { "integrity": "sha512-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeEE==" }
+    }
+  },
+  "time": {
+    "created": "2026-05-01T00:00:00.000Z",
+    "modified": "2026-07-10T12:00:00.000Z",
+    "0.0.500-gdddddd": "2026-05-01T00:00:00.000Z",
+    "0.0.1000-gaaaaaa": "2026-07-09T08:00:00.000Z",
+    "0.0.1500-dev": "2026-07-09T21:00:00.000Z",
+    "0.0.2000-gbbbbbb": "2026-07-09T20:00:00.000Z",
+    "0.0.3000-gcccccc": "2026-07-10T12:00:00.000Z"
+  }
+}

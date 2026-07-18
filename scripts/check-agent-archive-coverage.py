@@ -89,6 +89,11 @@ TOOLS: Sequence[tuple[str, str, str]] = (
     # sync); its version list comes solely from the `copilot` attr in
     # nix/agent-versions.nix.
     ("DIY_COPILOT_VERSIONS", "copilot", "copilot"),
+    # amp (Sourcegraph Amp) is likewise a Nix-only agent (no Windows DIY sync);
+    # its version list comes solely from the `amp` attr in
+    # nix/agent-versions.nix (a cadence-capped latest-per-day slice — see
+    # AMP_WINDOW_CADENCE in scripts/agent_versions_common.py).
+    ("DIY_AMP_VERSIONS", "amp", "amp"),
     # grok (xAI CLI) is likewise a Nix-only agent (vendor CDN, no Windows DIY
     # sync); its version list comes solely from the `grok` attr in
     # nix/agent-versions.nix (a forward-capture slice of the current minor).

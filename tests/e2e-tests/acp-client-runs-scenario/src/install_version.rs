@@ -135,6 +135,31 @@ mod tests {
         );
     }
 
+    /// amp (Sourcegraph) versions carry a `-g<sha>` suffix
+    /// (`0.0.<epoch>-g<sha>`). The nix package stem is `amp` (== the archive
+    /// slug), so no `nix_stem_for_slug` remap is needed; the parser must split
+    /// on the LAST `-amp-` marker and return the full epoch+sha version intact
+    /// (the version itself contains no `-amp-` substring).
+    #[test]
+    fn extracts_versions_for_amp_with_git_suffix() {
+        assert_eq!(
+            version_from_install_dir(
+                Path::new("/nix/store/gggggggggggggggggggggggggggggggg-amp-0.0.1784391370-g49c6a1"),
+                "amp",
+            )
+            .as_deref(),
+            Some("0.0.1784391370-g49c6a1")
+        );
+        assert_eq!(
+            version_from_install_dir(
+                Path::new("/nix/store/hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh-amp-0.0.1783715322-g80d9f1"),
+                "amp",
+            )
+            .as_deref(),
+            Some("0.0.1783715322-g80d9f1")
+        );
+    }
+
     #[test]
     fn preserves_plain_version_directories() {
         assert_eq!(
