@@ -122,6 +122,16 @@ export class CapabilityBroker {
   }
 
   /**
+   * Disable (uninstall) a plugin for a tenant by dropping its install row. Once
+   * removed the plugin can no longer authorize any capability — enable and
+   * disable are just the presence/absence of this per-`(tenant, plugin)` row.
+   * Returns whether a row was actually removed.
+   */
+  remove(tenant: string, plugin: string): boolean {
+    return this.installs.delete(installKey(tenant, plugin));
+  }
+
+  /**
    * The plugins enabled for a tenant, in stable (insertion) order. The load /
    * render path iterates ONLY these, so a plugin enabled for another tenant is
    * never even considered — no worker spawned, no frame produced, no data fetched.

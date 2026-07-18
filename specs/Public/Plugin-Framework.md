@@ -100,6 +100,45 @@ mechanism, one composition mechanism, and a short catalog of extension points.
   experimental plugin cannot wedge the render loop, exceed its data scope, or
   destabilize core. This is what _lets_ the framework ship while experimental.
 
+## V1 Contract Freeze
+
+The stabilization milestone (X6) freezes **v1** of the contract surface. What is
+frozen is the **contract**, not the feature: the framework still ships **off by
+default** behind `experimental.plugins`, and freezing v1 does not turn it on. It
+means the wire surface plugin authors build against is now stable and carries a
+back-compatibility promise.
+
+**What is frozen at v1.**
+
+- The **Plugin Protocol** at `1.0` (`PROTOCOL_MAJOR`/`PROTOCOL_MINOR`), including
+  the shared JSON Schema and the golden packet set.
+- The four **extension-point contracts** — `panel`, `inbox-item`,
+  `activity-feed`, `slot`.
+- The two promoted **service interfaces** — `forge.provider@1` and
+  `ci.provider@1` — lifted from their `repo-stats`-owned drafts to host-level
+  shared contracts (resolving the open question on interface ownership).
+
+**The back-compatibility guarantee.** Within protocol major version 1, a plugin
+built against any `1.x` contract keeps working on any host that speaks `1.y`.
+Minor versions are strictly **additive**: new optional message fields, new
+methods, and new extension-point / service-interface minors may be introduced,
+but **no existing field is removed or retyped and no new required field is
+added**. Unknown (newer-minor) fields are **preserved, never rejected**, and
+versions negotiate down to the highest common minor. A change that would break
+this promise requires a **new major** version. Any contract still marked
+`experimental: true` (or `x-`-prefixed) is explicitly outside this guarantee
+until promoted.
+
+**How the freeze is enforced.** The freeze is machine-checkable, not a comment: a
+recorded **baseline** (`fixtures/v1-baseline/contract-v1.json`) pins the SHA-256
+of the schema and every golden packet plus the frozen version constants. The
+conformance kit's baseline check trips if the surface drifts, so a change to the
+wire contract cannot land silently — it forces a deliberate, reviewed re-freeze.
+The same kit ships a **compatibility checker** that classifies a candidate
+contract against the baseline as _additive_ (a legal new minor) or _breaking_ (a
+required major bump), and a **host mock + plugin mock** so authors can validate
+their producer packets against a pinned contract version with no running core.
+
 ## Concepts
 
 The whole model is five concepts. Everything else is detail on these.

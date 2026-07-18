@@ -1,0 +1,280 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! X6 — Stabilize v1 Contracts. The three verification tests:
+//!
+//! - the v1 protocol/extension-point/service contracts are versioned, frozen,
+//!   and carry a documented back-compat guarantee;
+//! - the conformance harness flags a breaking contract change between two
+//!   protocol versions while leaving an additive change unflagged;
+//! - marketplace install enforces protocol/interface version compatibility and
+//!   records the plugin's requested capability grants.
+
+use ah_plugin_protocol::capabilities::{
+    CallContext, Capability, CapabilityBroker, CapabilityError, ScopeKind, TenantId,
+};
+use ah_plugin_protocol::conformance::{
+    self, BreakKind, CONTRACT_MAJOR, CONTRACT_MINOR, Compatibility, FROZEN_EXTENSION_POINTS,
+    FROZEN_SERVICE_INTERFACES, MockHost, MockPlugin, V1_BACKCOMPAT_GUARANTEE, check_compatibility,
+    compute_baseline, recorded_baseline, run_conformance,
+};
+use ah_plugin_protocol::marketplace::{
+    HostContract, InstallError, commit_install, disable, plan_install,
+};
+use ah_plugin_protocol::messages::{PROTOCOL_MAJOR, PROTOCOL_MINOR};
+use ah_plugin_protocol::schema;
+use serde_json::json;
+use std::path::PathBuf;
+
+// ===========================================================================
+// 1. v1 contracts are versioned, frozen, and carry a documented guarantee.
+// ===========================================================================
+
+#[test]
+fn test_v1_contracts_frozen_and_documented() {
+    // --- Versioned: the frozen v1 version constants exist and agree everywhere.
+    assert_eq!(PROTOCOL_MAJOR, 1, "protocol frozen at major 1");
+    assert_eq!(PROTOCOL_MINOR, 0, "protocol frozen at minor 0");
+    assert_eq!(CONTRACT_MAJOR, PROTOCOL_MAJOR);
+    assert_eq!(CONTRACT_MINOR, PROTOCOL_MINOR);
+
+    // The four extension-point contracts are frozen.
+    assert_eq!(
+        FROZEN_EXTENSION_POINTS,
+        &["panel", "inbox-item", "activity-feed", "slot"]
+    );
+    // The promoted service interfaces are frozen at major 1.
+    assert_eq!(
+        FROZEN_SERVICE_INTERFACES,
+        &[("forge.provider", 1u32), ("ci.provider", 1u32)]
+    );
+
+    // --- Frozen: a machine-checkable freeze. The recorded v1 baseline (pinned
+    // SHA-256 fingerprints of the schema + every golden packet) must match what
+    // the current tree produces. Any edit to the wire contract changes a hash and
+    // trips this — freezing v1 means the surface cannot drift silently.
+    let recorded = recorded_baseline();
+    let current = compute_baseline();
+    assert_eq!(
+        recorded, current,
+        "v1 contract surface drifted from the recorded baseline; if this change is \
+         intended and back-compatible it still requires a deliberate re-freeze \
+         (BLESS_GOLDENS=1) and a review"
+    );
+    assert_eq!(recorded.protocol, "1.0");
+    assert_eq!(recorded.extension_points.len(), 4);
+    assert_eq!(recorded.schema_sha256.len(), 64);
+    assert!(
+        !recorded.goldens.is_empty(),
+        "the frozen golden set is non-empty"
+    );
+
+    // The recorded fingerprint really pins the live schema bytes.
+    assert_eq!(
+        recorded.schema_sha256,
+        conformance::sha256_hex(schema::SCHEMA_JSON.as_bytes())
+    );
+
+    // --- Documented: the back-compat guarantee is embedded in code AND written
+    // in the public spec, so the two cannot drift.
+    assert!(V1_BACKCOMPAT_GUARANTEE.contains("major version 1"));
+    assert!(V1_BACKCOMPAT_GUARANTEE.contains("additive"));
+
+    let spec = std::fs::read_to_string(spec_path()).expect("read Plugin-Framework.md");
+    assert!(
+        spec.contains("V1 Contract Freeze"),
+        "the spec must document the v1 freeze section"
+    );
+    assert!(
+        spec.contains("backward compatibility") || spec.contains("back-compat"),
+        "the spec must document the back-compatibility guarantee"
+    );
+
+    // The frozen contract is self-consistent: the frozen goldens all conform to
+    // the frozen schema via the published host mock.
+    let report = run_conformance(&MockPlugin::conformant_v1(), &MockHost::at_v1());
+    assert!(
+        report.passed(),
+        "frozen goldens conform: {:?}",
+        report.failures
+    );
+}
+
+fn spec_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/Public/Plugin-Framework.md")
+}
+
+// ===========================================================================
+// 2. The conformance harness flags a breaking change, not an additive one.
+// ===========================================================================
+
+#[test]
+fn test_conformance_harness_flags_breaking_change() {
+    // The baseline is the frozen v1 contract: its schema + the golden producer
+    // packets, all valid under v1.
+    let v1_schema = schema::schema_value();
+    let v1_goldens = conformance::load_goldens();
+
+    // Sanity: a plugin's v1 packets conform to a v1 host mock.
+    let baseline_report = run_conformance(&MockPlugin::conformant_v1(), &MockHost::at_v1());
+    assert!(baseline_report.passed());
+
+    // --- A COMPATIBLE (additive-only) v2: add a new OPTIONAL field to an existing
+    // message and a brand-new message definition. No existing packet breaks.
+    let mut v2_compatible = v1_schema.clone();
+    v2_compatible["$defs"]["PanelWebFrameParams"]["properties"]["priority"] =
+        json!({ "type": "number" });
+    v2_compatible["$defs"]["NewFutureParams"] =
+        json!({ "type": "object", "required": ["x"], "properties": { "x": { "type": "string" } } });
+
+    let verdict_compatible = check_compatibility(&v1_schema, &v1_goldens, &v2_compatible);
+    assert_eq!(
+        verdict_compatible,
+        Compatibility::Compatible,
+        "an additive-only change must NOT be flagged as breaking"
+    );
+    // And the frozen goldens still pass a host mock speaking the additive v2.
+    let compat_host = MockHost::from_schema(&v2_compatible);
+    assert!(run_conformance(&MockPlugin::conformant_v1(), &compat_host).passed());
+
+    // --- A BREAKING v2: promote a previously-optional field to required. Every v1
+    // producer omits it, so their packets are now rejected — a broken contract.
+    let mut v2_breaking = v1_schema.clone();
+    v2_breaking["$defs"]["PanelWebFrameParams"]["properties"]["checksum"] =
+        json!({ "type": "string" });
+    v2_breaking["$defs"]["PanelWebFrameParams"]["required"] =
+        json!(["contributionId", "html", "checksum"]);
+
+    let verdict_breaking = check_compatibility(&v1_schema, &v1_goldens, &v2_breaking);
+    assert!(
+        verdict_breaking.is_breaking(),
+        "adding a required field must be flagged as breaking"
+    );
+    // The break is detected two independent ways: structurally (new required
+    // field) and end-to-end (a frozen golden no longer validates).
+    assert!(
+        verdict_breaking.changes().iter().any(|c| c.kind == BreakKind::NewRequiredField),
+        "structural diff must flag the new required field"
+    );
+    assert!(
+        verdict_breaking.changes().iter().any(|c| c.kind == BreakKind::GoldenRejected),
+        "golden re-validation must flag the rejected v1 packet"
+    );
+    // The published host mock at the breaking v2 concretely rejects a v1 producer.
+    let breaking_host = MockHost::from_schema(&v2_breaking);
+    assert!(!run_conformance(&MockPlugin::conformant_v1(), &breaking_host).passed());
+
+    // --- A second, different breaking shape: retyping an existing field. Proves
+    // the harness is not a one-trick detector.
+    let mut v2_retype = v1_schema.clone();
+    v2_retype["$defs"]["PanelWebFrameParams"]["properties"]["html"] = json!({ "type": "number" });
+    let verdict_retype = check_compatibility(&v1_schema, &v1_goldens, &v2_retype);
+    assert!(verdict_retype.is_breaking());
+    assert!(
+        verdict_retype.changes().iter().any(
+            |c| c.kind == BreakKind::ChangedPropertyType || c.kind == BreakKind::GoldenRejected
+        )
+    );
+}
+
+// ===========================================================================
+// 3. Marketplace install enforces version compatibility + capability grants.
+// ===========================================================================
+
+fn github_manifest() -> serde_json::Value {
+    json!({
+        "id": "github",
+        "version": "1.2.0",
+        "protocol": "1",
+        "provides": [{ "interface": "forge.provider", "version": "1.2", "impl": "GithubForge" }],
+        "capabilities": {
+            "network": ["api.github.com"],
+            "secrets": ["forge_token"],
+            "webhook": true
+        }
+    })
+}
+
+#[test]
+fn test_marketplace_install_enforces_version_and_capabilities() {
+    let host = HostContract::v1();
+    let tenant = TenantId::new("tenant-1");
+
+    // --- Compatible install: the plan surfaces the requested capabilities for a
+    // grant decision (the "prompts for its requested capability grants" half).
+    let plan = plan_install(&host, &github_manifest()).expect("github v1 is compatible");
+    assert!(plan.requested_capabilities.contains(&"secrets:forge_token".to_string()));
+    assert!(plan.requested_capabilities.contains(&"network:api.github.com".to_string()));
+    assert!(plan.requested_capabilities.contains(&"webhook".to_string()));
+
+    let mut broker = CapabilityBroker::new();
+    // Approving every prompt records the grants (the plugin becomes enabled).
+    commit_install(&mut broker, tenant.clone(), &plan, |_| true).expect("all grants approved");
+    assert!(broker.is_enabled(&tenant, "github"));
+
+    // The recorded grants are enforced at call time: a granted secret is allowed,
+    // an un-requested one is denied.
+    let ctx = CallContext::new(tenant.clone(), "github");
+    assert!(broker.authorize(&ctx, &Capability::Secret("forge_token".into())).is_ok());
+    assert!(matches!(
+        broker.authorize(&ctx, &Capability::Secret("stripe_key".into())),
+        Err(CapabilityError::NotGranted { .. })
+    ));
+    // A capability the manifest never requested (data.read) is not granted.
+    assert!(matches!(
+        broker.authorize(&ctx, &Capability::DataRead(ScopeKind::Session)),
+        Err(CapabilityError::NotGranted { .. })
+    ));
+
+    // --- Version-compatibility rejection: a plugin needing a protocol major the
+    // host cannot speak is rejected and never enabled.
+    let mut future = github_manifest();
+    future["id"] = json!("github-future");
+    future["protocol"] = json!("2");
+    assert!(matches!(
+        plan_install(&host, &future),
+        Err(InstallError::IncompatibleProtocol { .. })
+    ));
+
+    // A plugin needing a known interface at an unsatisfiable major is rejected.
+    let mut future_iface = github_manifest();
+    future_iface["id"] = json!("github-v2iface");
+    future_iface["provides"] = json!([{ "interface": "forge.provider", "version": "^2" }]);
+    assert!(matches!(
+        plan_install(&host, &future_iface),
+        Err(InstallError::IncompatibleInterface { .. })
+    ));
+
+    // A plugin needing a protocol minor newer than the host is rejected too.
+    let mut future_minor = github_manifest();
+    future_minor["id"] = json!("github-1_5");
+    future_minor["protocol"] = json!("1.5");
+    assert!(matches!(
+        plan_install(&host, &future_minor),
+        Err(InstallError::IncompatibleProtocol { .. })
+    ));
+
+    // --- Declining a requested capability aborts the install: nothing recorded.
+    let plan2 = plan_install(&host, &github_manifest()).unwrap();
+    let mut broker2 = CapabilityBroker::new();
+    let declined = commit_install(&mut broker2, tenant.clone(), &plan2, |c| {
+        c != "secrets:forge_token"
+    });
+    assert!(matches!(
+        declined,
+        Err(InstallError::CapabilityDenied { .. })
+    ));
+    assert!(
+        !broker2.is_enabled(&tenant, "github"),
+        "a declined grant must leave the plugin disabled"
+    );
+
+    // --- Enable/disable are the install row's presence/absence.
+    assert!(disable(&mut broker, &tenant, "github"));
+    assert!(!broker.is_enabled(&tenant, "github"));
+    // A disabled plugin can no longer authorize anything.
+    assert!(matches!(
+        broker.authorize(&ctx, &Capability::Secret("forge_token".into())),
+        Err(CapabilityError::NotEnabledForTenant { .. })
+    ));
+}

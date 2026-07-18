@@ -18,3 +18,5 @@ export * from './capabilities.js';
 export * from './extension-points.js';
 export * from './services.js';
 export * from './live-services.js';
+export * from './conformance.js';
+export * from './marketplace.js';

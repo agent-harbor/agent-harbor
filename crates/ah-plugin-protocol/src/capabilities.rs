@@ -257,6 +257,14 @@ impl CapabilityBroker {
         self.installs.contains_key(&(tenant.clone(), plugin.to_string()))
     }
 
+    /// Disable (uninstall) a plugin for a tenant by dropping its install row.
+    /// Once removed the plugin can no longer authorize any capability — enable
+    /// and disable are just the presence/absence of this per-`(tenant, plugin)`
+    /// row. Returns whether a row was actually removed.
+    pub fn remove(&mut self, tenant: &TenantId, plugin: &str) -> bool {
+        self.installs.remove(&(tenant.clone(), plugin.to_string())).is_some()
+    }
+
     /// The set of plugins enabled for a tenant, in stable order. Used by the
     /// render/fetch path to iterate only the plugins that belong to this tenant —
     /// so a plugin enabled for another tenant is never even considered.

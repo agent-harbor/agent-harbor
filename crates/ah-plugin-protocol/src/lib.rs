@@ -22,11 +22,13 @@
 pub mod activity;
 pub mod capabilities;
 pub mod compositor;
+pub mod conformance;
 pub mod container;
 pub mod extensions;
 pub mod gate;
 pub mod host_data;
 pub mod inbox;
+pub mod marketplace;
 pub mod messages;
 pub mod poll;
 pub mod providers;
@@ -47,11 +49,21 @@ pub use capabilities::{
     CallContext, Capability, CapabilityBroker, CapabilityError, CapabilityGrants, PluginId,
     ScopeKind, TenantId,
 };
+pub use conformance::{
+    BreakKind, BreakingChange, CONTRACT_MAJOR, CONTRACT_MINOR, Compatibility, ConformanceReport,
+    FROZEN_EXTENSION_POINTS, FROZEN_SERVICE_INTERFACES, FrozenBaseline, MockHost, MockPlugin,
+    V1_BACKCOMPAT_GUARANTEE, check_compatibility, compute_baseline, recorded_baseline,
+    run_conformance,
+};
 pub use container::{PanelContainer, Scope};
 pub use extensions::{DeploymentTier, ExtensionPoint, PluginTargets, Tier};
 pub use host_data::{AnalyticsRollup, RollupCounter, RollupSample, TenantAnalytics};
 pub use inbox::{
     ActionOutcome, HeldItem, InboxActionKind, InboxItemState, InboxModel, ItemSource, Urgency,
+};
+pub use marketplace::{
+    ExtraBundle, HostContract, InstallError, InstallPlan, commit_install, disable, plan_install,
+    requested_capabilities,
 };
 pub use messages::{
     ActivityFrame, ActivityItem, ActivityItemParams, BoxSize, ContributionCloseParams,
