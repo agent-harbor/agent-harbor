@@ -4,6 +4,7 @@
 use crate::common::AgentStatus;
 use crate::session::{export_directory, import_directory};
 use crate::traits::*;
+use crate::{binary_resolver, binary_resolver::ResolvedBinarySource};
 use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
 use regex::Regex;
@@ -18,10 +19,18 @@ pub struct CopilotAgent {
 
 impl CopilotAgent {
     pub fn new() -> Self {
-        let binary_path = which::which("copilot")
-            .ok()
-            .and_then(|p| p.to_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| "copilot".to_string());
+        // Honor the AH_COPILOT_BINARY override first (the multi-version test
+        // matrix pins a specific installed build this way, exactly like
+        // claude/codex/opencode/goose/grok/gemini/qwen). Only when nothing is
+        // resolved do we fall back to a plain `copilot` PATH lookup.
+        let resolved = binary_resolver::resolve_preferred_binary("copilot", "AH_COPILOT_BINARY");
+        let binary_path = match resolved.source {
+            ResolvedBinarySource::Fallback => which::which("copilot")
+                .ok()
+                .and_then(|p| p.to_str().map(|s| s.to_string()))
+                .unwrap_or(resolved.path),
+            _ => resolved.path,
+        };
 
         Self { binary_path }
     }

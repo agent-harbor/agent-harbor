@@ -5,8 +5,8 @@
 * Document
   :PROPERTIES:
   :status: in_progress
-  :next_steps: Execute M6..M8 in order via the orchestrated sub-agent process (impl -> verify+commit -> self-review). M4 + M5 are COMPLETE: the proxy -> AHR tool-event bridge routes non-ACP / no-native-file agents' tool activity into the REST server's events.ahr, so the gemini AND qwen ScenarioExpectation assertions fire for real. M6 (copilot) reuses the same basis-B mode and the same bridge.
-  :current_milestone: M6 Copilot — agreement mode + wiring + exhaustive scenario + archives (reuses the M4 ScenarioExpectation basis and the proxy -> AHR tool-event bridge; M5 Qwen is COMPLETE).
+  :next_steps: Execute M7..M8 in order via the orchestrated sub-agent process (impl -> verify+commit -> self-review). M4 + M5 + M6 are COMPLETE: the proxy -> AHR tool-event bridge routes non-ACP / no-native-file agents' tool activity into the REST server's events.ahr, so the gemini, qwen AND copilot ScenarioExpectation assertions fire for real. M6 (copilot) reused the same basis-B mode and the same bridge — the last non-ACP agent is now wired.
+  :current_milestone: M7 AH_INSTALLED_* export mechanism + CI runs the full per-version matrix (M6 Copilot is COMPLETE — all non-ACP / no-native-file agents are now in the AHR agreement matrix).
   :last_updated: 2026-07-18
   :owner_process: orchestrated sub-agents (impl -> verify -> self-review), one milestone at a time
   :executive_summary: Close every remaining gap so the AHR session-file agreement test is the single multi-version vehicle that exercises EVERY session event type and interaction for EVERY auto-tracked agent (claude-code, codex, opencode, goose, gemini, qwen, copilot), across all in-window versions, on all platforms; and so the latest version of each agent is exercised by all the OTHER matrices too. Builds on Multi-Version-Agent-Compatibility (packaging + discovery already landed) and the opencode record-arm wiring already landed there.
@@ -194,7 +194,7 @@
 
 ** M6: Copilot — agreement mode + wiring + exhaustive scenario + archives
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M4
    :END:
 
@@ -554,3 +554,46 @@
     M4 bug); NON-REGRESSION ~session_file_agreement_opencode::v1_17_18~ PASS
     (package-name==slug case unaffected). Coverage gate exits 0. No git commits by
     impl; no tests weakened/ignored; platform submodule untouched.
+  - 2026-07-18 M6 COMPLETED + VERIFIED: wired GitHub Copilot CLI
+    (~@github/copilot~, binary ~copilot~, ~AH_COPILOT_BINARY~) fully into the AHR
+    session-file agreement matrix on the M4 ScenarioExpectation basis — the last
+    non-ACP / no-native-file agent. This was a "mirror qwen" job: copilot BYOK
+    speaks the OpenAI chat-completions wire (~COPILOT_PROVIDER_BASE_URL~ +
+    ~COPILOT_PROVIDER_TYPE=openai~), so the proxy's generic OpenAI-chat handler
+    broadcasts its tool calls with NO copilot-specific broadcast code, and copilot
+    joins Grok/Qwen's ~/v1~ proxy_url arm (their OpenAI SDK appends only
+    ~/chat/completions~). LANDED: (1) ~CopilotAgent~ resolves its binary via
+    ~resolve_preferred_binary("copilot","AH_COPILOT_BINARY")~; (2)
+    ~agent_session_home~ / archive-precheck / binary-pin / ~run_copilot_agreement_for_install~
+    / ~_via_which~ + ~mod session_file_agreement_copilot~; (3) ~build.rs~ copilot
+    matrix + ~rerun-if-env-changed~; (4) recorder ~copilot~ slug; (5) coverage-gate
+    ~DIY_COPILOT_VERSIONS~ row + ~capture-agent-archives.sh~ copilot case; (6)
+    rewrote ~copilot_all_events.yaml~ EXHAUSTIVE per EVENT-COVERAGE (user turn,
+    ls->bash, readFile->view x2, grep->bash, writeFile->apply_patch, editFile
+    ->apply_patch x2, a genuine ~bash~ tool ERROR (exit 1) + focused passing
+    re-run, completion; rows 12/13 via bash like codex/goose, note 2; N/A:
+    thinking, sub-agent dispatch, concurrent tool calls, cancel/interrupt,
+    multiple user turns, native session header). Also carried a NECESSARY compile
+    fix: ~ah-fs-snapshots-daemon/src/server.rs~ adds a ~TaskManagerMessage::BacklogFloor(_)~
+    no-op arm to the child-process control match (the variant landed via
+    Session-Sharing M14 ~e72604bc4~ in the committed enum; the exhaustive match
+    would not compile without it — BacklogFloor is a server->follower frame, not a
+    child-process control, consistent with the sibling arms). VERIFICATION (nix
+    develop, ~AH_TEST_RESOURCE_GUARD=1~, sequential): copilot FALLBACK
+    (~session_file_agreement_copilot::fallback~) PASSES the REAL assertion — real
+    copilot binary ran to terminal completion, "Verified ScenarioExpectation
+    agreement", AHR tool-use names ~[bash, view, bash, view, edit, edit, edit,
+    bash, bash]~ (the real binary declares an ~edit~ tool; ~apply_patch~ and
+    ~edit~ canonicalize to the same capability group) == the scenario's 9 native
+    tools, user message matched, NO ci_skip/blocked gap. PER-VERSION (the M5
+    lesson): built copilot 1.0.70 + 1.0.48 and ran pinned —
+    ~session_file_agreement_copilot::v1_0_70~ + ~::v1_0_48~ BOTH PASS with CORRECT
+    keys (resolve ~agent-requests/copilot/{1.0.70,1.0.48}~ and pin
+    ~copilot-{1.0.70,1.0.48}/bin/copilot~; copilot's package name == slug, so the
+    M4/M5 npm-stem version-key bug does NOT apply). NON-REGRESSION:
+    ~session_file_agreement_{qwen,gemini,opencode}::fallback~ all PASS (opencode
+    exact 9 native==AHR, no double-emit). COVERAGE: all 23 in-window copilot
+    versions (1.0.48..1.0.70) have ~agent-requests/copilot/<ver>/tools.json~
+    (real, 18 advertised tools incl. bash/edit/view/glob/grep) + corpus
+    ~request.json~; set-diff empty; ~check-agent-archive-coverage.py~ exits 0.
+    ~ah lint~ = 0 errors. No tests weakened/ignored; platform submodule untouched.
