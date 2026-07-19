@@ -61,6 +61,13 @@ struct CursorMockState {
     proxy: Arc<tokio::sync::RwLock<LlmApiProxy>>,
     event_tx: EventSender,
     exchanges: Arc<AsyncMutex<HashMap<String, Arc<CursorRunExchange>>>>,
+    /// Session-monotonic expected-event index. Cursor opens a FRESH RunSSE
+    /// connection per turn (and reconnects after a shell tool, e.g. one that
+    /// exits non-zero), so a per-connection counter would reset to 0 mid-session
+    /// and the proxy → AHR bridge's `sort_by_key(event_index)` would then
+    /// scramble tool ordering. A single monotonic counter across every RunSSE
+    /// connection of the session keeps the broadcast order stable.
+    event_counter: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Default)]
@@ -87,6 +94,7 @@ impl CursorMockState {
             proxy,
             event_tx,
             exchanges: Arc::new(AsyncMutex::new(HashMap::new())),
+            event_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -3333,7 +3341,6 @@ async fn drive_cursor_run_sse(
         };
 
     let mut exec_id = 1u32;
-    let mut event_index = 0usize;
 
     for _turn in 0..16 {
         let (assistant_text, tool_calls) = openai_response_message_parts(&response.payload);
@@ -3363,6 +3370,10 @@ async fn drive_cursor_run_sse(
                 continue;
             };
 
+            // Session-monotonic index (survives cursor's per-turn RunSSE
+            // reconnects) so the proxy → AHR bridge preserves serve order.
+            let event_index =
+                state.event_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let bookkeeping = dispatch.bookkeeping();
             state.insert_pending_tool(&request_id, &bookkeeping, event_index).await;
             broadcast_cursor_expected_event(
@@ -3437,7 +3448,6 @@ async fn drive_cursor_run_sse(
             };
             advanced_after_tool = true;
             exec_id += 1;
-            event_index += 1;
         }
 
         if !advanced_after_tool {

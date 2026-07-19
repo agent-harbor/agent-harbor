@@ -2497,6 +2497,48 @@ if not path.exists():
             },
         );
 
+        // Content search maps to amp's real `Grep` executor tool (ripgrep-backed,
+        // reconstructed first-hand from amp's `executor_tools_register` frame:
+        // required `pattern`, optional `path` / `glob` / `caseSensitive` /
+        // `literal`). Note amp's Grep rejects `path` together with `glob`, so the
+        // amp scenario scopes the search with `path` only.
+        amp_mappings.insert(
+            "grep".to_string(),
+            ToolMapping {
+                name: "Grep".to_string(),
+                direct: true,
+                args_map: [
+                    ("pattern".to_string(), "pattern".to_string()),
+                    ("path".to_string(), "path".to_string()),
+                    ("include".to_string(), "glob".to_string()),
+                    ("glob".to_string(), "glob".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        // Directory listing / file discovery maps to amp's real `glob` executor
+        // tool (required `filePattern`, optional `limit` / `offset`;
+        // `additionalProperties:false`, so ONLY those keys may be leased). The
+        // scenario's canonical `listDir` `pattern` becomes amp's `filePattern`.
+        amp_mappings.insert(
+            "listDir".to_string(),
+            ToolMapping {
+                name: "glob".to_string(),
+                direct: true,
+                args_map: [
+                    ("pattern".to_string(), "filePattern".to_string()),
+                    ("glob_pattern".to_string(), "filePattern".to_string()),
+                    ("filePattern".to_string(), "filePattern".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
         self.tool_mappings.insert(AgentSoftware::Amp, amp_mappings);
     }
 
