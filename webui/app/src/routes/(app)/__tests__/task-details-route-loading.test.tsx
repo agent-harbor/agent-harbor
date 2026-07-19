@@ -30,6 +30,7 @@ const apiClientMock = vi.hoisted(() => ({
   stopSession: vi.fn(),
   promptSession: vi.fn(),
   exportConversationDocument: vi.fn(),
+  subscribeToSessionEvents: vi.fn(),
 }));
 
 function writeTestLog(name: string, body: string): string {
@@ -319,6 +320,7 @@ describe('TaskDetails route loading', () => {
     apiClientMock.diffSessionFile.mockResolvedValue({ diff: '@@ -1 +1 @@\n-old\n+new' });
     apiClientMock.listSessionFiles.mockResolvedValue({ items: [] });
     apiClientMock.getSemanticSearchStatus.mockResolvedValue({ exists: false });
+    apiClientMock.subscribeToSessionEvents.mockReturnValue({ close: vi.fn() });
   });
 
   afterEach(() => {
