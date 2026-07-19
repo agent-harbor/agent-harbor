@@ -41,7 +41,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::enrollment::EnrollmentService;
 use crate::enrollment::iid::{
@@ -125,6 +125,21 @@ pub struct MintBootstrapTokenResponse {
     pub fleet_url: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevokeExecutorResponse {
+    pub executor_id: String,
+    pub revoked_svids: u64,
+}
+
+fn principal_can_manage_executors(principal: &AuthenticatedTenantPrincipal) -> bool {
+    principal.role.as_deref().is_some_and(|role| {
+        ah_platform_api::middleware::role_grants(
+            role,
+            ah_platform_api::middleware::Permission::ManageExecutors,
+        ) || matches!(role, "admin" | "platform_admin")
+    })
+}
+
 fn tenant_scoped_executor_id(tenant_id: &str, display_id: &str) -> String {
     use sha2::{Digest, Sha256};
 
@@ -150,13 +165,7 @@ pub async fn mint_bootstrap_token(
             "BYO executor enrollment is not enabled on this server",
         );
     }
-    let can_manage = principal.role.as_deref().is_some_and(|role| {
-        ah_platform_api::middleware::role_grants(
-            role,
-            ah_platform_api::middleware::Permission::ManageExecutors,
-        ) || matches!(role, "admin" | "platform_admin")
-    });
-    if !can_manage {
+    if !principal_can_manage_executors(&principal) {
         return err(
             StatusCode::FORBIDDEN,
             "executor_permission_required",
@@ -226,6 +235,82 @@ pub async fn mint_bootstrap_token(
             bootstrap_token: minted.token,
             expires_at_unix: minted.exp_unix,
             fleet_url,
+        }),
+    )
+        .into_response()
+}
+
+/// Revoke every active SVID for one tenant-scoped BYO executor.
+///
+/// The authenticated tenant and membership role come from middleware. The
+/// update itself includes both tenant and executor id in one database
+/// predicate, avoiding a cross-tenant time-of-check/time-of-use gap. Existing
+/// gateway placement immediately excludes the revoked identity, and future
+/// QUIC reconnects fail the authoritative SVID lookup.
+pub async fn revoke_executor(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
+    Path(executor_id): Path<String>,
+) -> axum::response::Response {
+    if !state.config.platform.byo_executor_enabled {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "byo_executor_disabled",
+            "BYO executor enrollment is not enabled on this server",
+        );
+    }
+    if !principal_can_manage_executors(&principal) {
+        return err(
+            StatusCode::FORBIDDEN,
+            "executor_permission_required",
+            "organization owner or operator permission is required to revoke an executor",
+        );
+    }
+    let Some(service) = state.enrollment_service.clone() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "enrollment_disabled",
+            "enrollment service is not configured on this server",
+        );
+    };
+    let tenant_id = tenant_ctx.tenant_id().as_ref();
+    let revoked_at = chrono::Utc::now().timestamp();
+    let revoked = match IssuedSvidStore::new(service.db.pool())
+        .revoke_by_tenant_and_vm(tenant_id, &executor_id, revoked_at)
+        .await
+    {
+        Ok(revoked) => revoked,
+        Err(error) => {
+            warn!(error = %error, "failed to revoke BYO executor SVIDs");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "revoke_failed",
+                "failed to revoke executor identity",
+            );
+        }
+    };
+    if revoked == 0 {
+        return err(
+            StatusCode::NOT_FOUND,
+            "active_executor_not_found",
+            "no active executor identity exists in this organization",
+        );
+    }
+    info!(
+        target: "ah_audit",
+        event = "byo_executor_revoked",
+        tenant_id,
+        executor_id,
+        revoked_svids = revoked,
+        user_id = principal.user_id.as_deref().unwrap_or("unknown"),
+        "revoked BYO executor identity"
+    );
+    (
+        StatusCode::OK,
+        Json(RevokeExecutorResponse {
+            executor_id,
+            revoked_svids: revoked,
         }),
     )
         .into_response()
@@ -1066,12 +1151,16 @@ pub async fn heartbeat(
 
 #[cfg(test)]
 mod byo_tests {
-    use ah_local_db::TenantContext;
-    use axum::{Extension, Json, extract::State, http::StatusCode};
+    use ah_local_db::{IssuedSvidRow, IssuedSvidStore, TenantContext};
+    use axum::{
+        Extension, Json,
+        extract::{Path, State},
+        http::StatusCode,
+    };
 
     use super::{
-        MintBootstrapTokenRequest, MintBootstrapTokenResponse, mint_bootstrap_token,
-        tenant_scoped_executor_id,
+        MintBootstrapTokenRequest, MintBootstrapTokenResponse, RevokeExecutorResponse,
+        mint_bootstrap_token, revoke_executor, tenant_scoped_executor_id,
     };
     use crate::middleware::tenant::AuthenticatedTenantPrincipal;
     use crate::{config::ServerConfig, mock_dependencies::MockServerDependencies};
@@ -1145,5 +1234,104 @@ mod byo_tests {
         assert_eq!(claims.tenant_id, expected_tenant);
         assert_eq!(claims.vm_id, minted.executor_id);
         assert_eq!(claims.project_id.as_deref(), Some("project-a"));
+    }
+
+    #[tokio::test]
+    async fn revoke_is_role_and_tenant_scoped_and_persists() {
+        let mut config = ServerConfig::default();
+        config.platform.byo_executor_enabled = true;
+        let deps = MockServerDependencies::new(config).await.expect("mock deps");
+        let state = deps.into_state();
+        let tenant = TenantContext::default();
+        let tenant_id = tenant.tenant_id().as_ref().to_string();
+        let executor_id = tenant_scoped_executor_id(&tenant_id, "operator-workstation");
+        let other_executor_id = tenant_scoped_executor_id("other-tenant", "operator-workstation");
+        let store = IssuedSvidStore::new(state.db.pool());
+        for (serial, row_tenant, vm_id) in [
+            ("01", tenant_id.as_str(), executor_id.as_str()),
+            ("02", "other-tenant", other_executor_id.as_str()),
+        ] {
+            store
+                .record_issued(&IssuedSvidRow {
+                    serial_hex: serial.to_string(),
+                    tenant: row_tenant.to_string(),
+                    project: None,
+                    vm_id: vm_id.to_string(),
+                    spiffe_id: format!("spiffe://agent-harbor.test/ah/executor/{vm_id}"),
+                    issued_at: 1,
+                    expires_at: i64::MAX,
+                    revoked_at: None,
+                })
+                .await
+                .expect("seed SVID");
+        }
+
+        let denied = revoke_executor(
+            Extension(tenant.clone()),
+            Extension(AuthenticatedTenantPrincipal {
+                user_id: Some("viewer-user".to_string()),
+                role: Some("viewer".to_string()),
+            }),
+            State(state.clone()),
+            Path(executor_id.clone()),
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+        let operator = AuthenticatedTenantPrincipal {
+            user_id: Some("operator-user".to_string()),
+            role: Some("operator".to_string()),
+        };
+        let cross_tenant = revoke_executor(
+            Extension(tenant.clone()),
+            Extension(operator.clone()),
+            State(state.clone()),
+            Path(other_executor_id),
+        )
+        .await;
+        assert_eq!(cross_tenant.status(), StatusCode::NOT_FOUND);
+        assert!(
+            store
+                .get_by_serial("02")
+                .await
+                .expect("read cross-tenant SVID")
+                .unwrap()
+                .revoked_at
+                .is_none()
+        );
+
+        let response = revoke_executor(
+            Extension(tenant),
+            Extension(operator),
+            State(state.clone()),
+            Path(executor_id.clone()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        let revoked: RevokeExecutorResponse =
+            serde_json::from_slice(&bytes).expect("revoke response");
+        assert_eq!(revoked.executor_id, executor_id);
+        assert_eq!(revoked.revoked_svids, 1);
+        assert!(
+            store
+                .get_by_serial("01")
+                .await
+                .expect("read own SVID")
+                .unwrap()
+                .revoked_at
+                .is_some()
+        );
+        assert!(
+            store
+                .get_by_serial("02")
+                .await
+                .expect("read other SVID")
+                .unwrap()
+                .revoked_at
+                .is_none()
+        );
     }
 }
