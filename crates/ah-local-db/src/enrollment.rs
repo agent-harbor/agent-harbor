@@ -142,6 +142,33 @@ impl<'a> IssuedSvidStore<'a> {
         Ok(res.rows_affected())
     }
 
+    /// Mark every non-revoked row belonging to both `tenant` and `vm_id` as
+    /// revoked. Hosted operator APIs use this tenant-qualified form so a
+    /// guessed executor id can never revoke another tenant's identity.
+    pub async fn revoke_by_tenant_and_vm(
+        &self,
+        tenant: &str,
+        vm_id: &str,
+        revoked_at_unix: i64,
+    ) -> Result<u64> {
+        let sql = portable(
+            self.pool,
+            r#"
+            UPDATE issued_svids
+            SET revoked_at = ?
+            WHERE tenant = ? AND vm_id = ? AND revoked_at IS NULL
+            "#,
+        )
+        .await?;
+        let res = sqlx::query(&sql)
+            .bind(revoked_at_unix)
+            .bind(tenant)
+            .bind(vm_id)
+            .execute(self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
     /// Revoke a single row by serial. Returns the number of rows affected
     /// (0 if not found or already revoked).
     pub async fn revoke_by_serial(&self, serial_hex: &str, revoked_at_unix: i64) -> Result<u64> {

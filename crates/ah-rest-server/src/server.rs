@@ -1150,6 +1150,10 @@ impl Server {
                 post(handlers::executor_enrollment::mint_bootstrap_token),
             )
             .route(
+                "/executors/:id/revoke",
+                post(handlers::executor_enrollment::revoke_executor),
+            )
+            .route(
                 "/executors/enroll",
                 post(handlers::executor_enrollment::enroll),
             )

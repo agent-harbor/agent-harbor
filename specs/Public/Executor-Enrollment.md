@@ -488,6 +488,13 @@ Two enrollment methods are supported:
    SPIRE workload registration) and records the token's `jti` to
    prevent replay.
 
+   Hosted operators revoke a connected BYO identity with
+   `POST /api/v1/executors/{executor_id}/revoke`. The route requires the
+   current tenant's `executor.admin`/`ManageExecutors` grant and atomically
+   marks every still-active SVID for that `(tenant, executor_id)` pair revoked.
+   Revoked identities are immediately excluded from placement and are rejected
+   by the authoritative PostgreSQL issuance check on their next QUIC connect.
+
 2. **`iid_*` / cloud-native node attestation** — preferred where
    available. The in-VM enroller fetches the cloud's native
    instance identity document (AWS IMDSv2, GCP metadata identity
