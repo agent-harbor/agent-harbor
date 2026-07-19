@@ -3331,7 +3331,7 @@ deploy-fskit-extension-dev:
     @echo "📋 FSKit Extension Deployment Complete!"
     @echo ""
     @echo "🔄 Restarting fskitd to clear extension blacklist..."
-    ./scripts/fskitd-kickstart.sh
+    ./scripts/restart-fskitd.sh
     @sleep 2
     @echo "🔧 Enabling FSKit extension..."
     cargo run -p ah-cli --bin ah -- system enable-extensions
@@ -3358,7 +3358,7 @@ deploy-fskit-extension:
     @echo "📋 FSKit Extension Deployment Complete!"
     @echo ""
     @echo "🔄 Restarting fskitd to clear extension blacklist..."
-    ./scripts/fskitd-kickstart.sh
+    ./scripts/restart-fskitd.sh
     @sleep 2
     @echo "🚀 Launching Agent Harbor..."
     open "/Applications/Agent Harbor.app"
