@@ -1,57 +1,47 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! E2E Structural Validation Tests for GooseSessionWriter (M8)
+//! E2E Structural Validation Tests for GooseSessionWriter (SW1)
 //!
-//! This module provides comprehensive structural validation tests that verify
-//! GooseSessionWriter produces valid Goose session files conforming to the JSONL
-//! format used by the Goose project.
+//! These tests verify that [`GooseSessionWriter`] produces a valid, resumable
+//! Goose `sessions.db` SQLite database.
 //!
-//! # Test Coverage
+//! # Goose session format (matched from current goose 1.2x+)
 //!
-//! 1. **Header Format**: Validates working_dir, description, message_count, total_tokens,
-//!    model, provider, session_id, created fields
-//! 2. **Message Format**: Verifies role (user/assistant), content blocks, created timestamp
-//! 3. **Content Block Types**: Tests text, toolRequest, toolResponse structures
-//! 4. **Tool ID Format**: Validates tc_ prefix and uniqueness
-//! 5. **Timestamp Format**: Unix timestamp as float (seconds since epoch)
-//! 6. **JSONL Format**: Each line is valid, self-contained JSON with newline separator
-//! 7. **Storage Path Pattern**: ~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl
-//! 8. **Trim and Inject Functionality**: Session modification operations
+//! Current goose persists every session into a single SQLite `sessions.db`
+//! (schema version 15) at `<XDG_DATA_HOME>/goose/sessions/sessions.db`
+//! (Linux: `~/.local/share/goose/sessions/sessions.db`). The reverse-engineered
+//! per-session JSONL format is a one-time legacy importer that modern goose will
+//! not resume from, so the writer targets the SQLite store exclusively.
 //!
-//! # Goose Session File Format Reference
+//! Sessions span two tables that matter for resume:
 //!
-//! Each Goose session file is JSONL format where:
-//! - Line 1: Header with session metadata
-//! - Lines 2+: Message entries
+//! - `sessions(id, name, description, user_set_name, session_type, working_dir,
+//!   created_at, updated_at, …, goose_mode, …)`
+//! - `messages(id, message_id, session_id, role, content_json, created_timestamp,
+//!   timestamp, tokens, metadata_json)` — `content_json` is a JSON array of
+//!   serde-tagged `MessageContent` blocks.
 //!
-//! ## Header Structure
+//! ## `content_json` block shapes (serde-tagged, `rename_all = "camelCase"`)
 //!
-//! ```json
-//! {
-//!   "working_dir": "/home/user/project",
-//!   "description": "Session started at 2025-06-25",
-//!   "message_count": 12,
-//!   "total_tokens": 4523,
-//!   "model": "claude-3-5-sonnet-20241022",
-//!   "provider": "anthropic",
-//!   "session_id": "abc123-def456",
-//!   "created": 1719324750.123
-//! }
-//! ```
+//! - text:         `{"type":"text","text":"…"}`
+//! - toolRequest:  `{"type":"toolRequest","id":"call_…",
+//!                    "toolCall":{"status":"success",
+//!                                "value":{"name":"developer__shell",
+//!                                         "arguments":{…}}}}`
+//! - toolResponse: `{"type":"toolResponse","id":"call_…",
+//!                    "toolResult":{"status":"success",
+//!                                  "value":{"content":[{"type":"text",
+//!                                           "text":"…"}],"isError":false}}}`
 //!
-//! ## Message Structure
+//! # Test coverage
 //!
-//! ```json
-//! {
-//!   "role": "assistant",
-//!   "content": [
-//!     {"type": "text", "text": "I'll help you with that."},
-//!     {"type": "toolRequest", "id": "tc_001", "tool_name": "developer__shell", "arguments": {"command": "ls -la"}}
-//!   ],
-//!   "created": 1719324752.0
-//! }
-//! ```
+//! SQLite validity + schema version 15, session id/working_dir, message roles,
+//! content_json block shapes (text/toolRequest/toolResponse), tool id pairing +
+//! uniqueness, tool-name mapping (Bash -> developer__shell, file tools ->
+//! developer__text_editor), storage path + file extension, thinking exclusion,
+//! trim/inject, empty/out-of-bounds handling, error tool result, and a
+//! write->read round trip through the production `GooseSessionWatcher`.
 //!
 //! # References
 //!
@@ -63,10 +53,16 @@ use ah_core::{
     AgentSessionWriter, AgentType, ObservedEvent, ObservedEventKind, ObservedEventTimeline,
     SessionMetadata, ToolResult,
 };
-use serde::{Deserialize, Serialize};
+use rusqlite::Connection;
 use std::collections::HashSet;
 use std::path::Path;
 use tempfile::TempDir;
+
+const SQLITE_MIME_TYPE: &str = "application/x-sqlite3";
+
+/// Goose SQLite schema version the writer emits (matches goose's
+/// `CURRENT_SCHEMA_VERSION`).
+const GOOSE_SCHEMA_VERSION: i32 = 15;
 
 /// Initialize logging for tests with environment filter support.
 fn init_logging() {
@@ -80,39 +76,77 @@ fn init_logging() {
 }
 
 // ============================================================================
-// Test Data Structures for Parsing Goose Session Format
+// SQLite parsing utilities
 // ============================================================================
 
-/// Parsed Goose session header for structural validation.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ParsedGooseHeader {
-    /// Working directory at session start
-    pub working_dir: String,
-    /// Human-readable session description
-    pub description: String,
-    /// Number of messages in the session
-    pub message_count: usize,
-    /// Total tokens used in the session
-    pub total_tokens: u64,
-    /// Model identifier
-    pub model: String,
-    /// Provider identifier
-    pub provider: String,
-    /// Unique session identifier
-    pub session_id: String,
-    /// Unix timestamp as float
-    pub created: f64,
+/// A message read back from a `sessions.db`: its role plus its ordered
+/// `content_json` blocks.
+#[derive(Debug, Clone)]
+struct ParsedMessage {
+    role: String,
+    content: Vec<serde_json::Value>,
 }
 
-/// Parsed Goose message for structural validation.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ParsedGooseMessage {
-    /// Message role: "user" or "assistant"
-    pub role: String,
-    /// Content blocks
-    pub content: Vec<serde_json::Value>,
-    /// Unix timestamp as float
-    pub created: f64,
+/// Open a `sessions.db` from raw bytes. The returned `TempDir` must outlive the
+/// connection.
+fn open_db(content: &[u8]) -> (Connection, TempDir) {
+    assert!(
+        content.starts_with(b"SQLite format 3\0"),
+        "Goose writer output must be a SQLite database"
+    );
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("sessions.db");
+    std::fs::write(&path, content).expect("write db bytes");
+    let conn = Connection::open(&path).expect("open sessions.db");
+    (conn, dir)
+}
+
+/// Read `(session_id, working_dir, messages)` from a `sessions.db`.
+fn read_session(content: &[u8]) -> (String, String, Vec<ParsedMessage>) {
+    let (conn, _dir) = open_db(content);
+    let (session_id, working_dir): (String, String) = conn
+        .query_row(
+            "SELECT id, working_dir FROM sessions \
+             ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("session row");
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT role, content_json FROM messages \
+             WHERE session_id = ?1 ORDER BY created_timestamp, id",
+        )
+        .expect("prepare message read");
+    let rows: Vec<(String, String)> = stmt
+        .query_map([&session_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .expect("query messages")
+        .map(|r| r.expect("message row"))
+        .collect();
+
+    let messages = rows
+        .into_iter()
+        .map(|(role, content_json)| ParsedMessage {
+            role,
+            content: serde_json::from_str(&content_json).expect("content_json JSON"),
+        })
+        .collect();
+    (session_id, working_dir, messages)
+}
+
+/// Collect every content block matching `type` across all messages.
+fn blocks_of_type<'a>(
+    messages: &'a [ParsedMessage],
+    block_type: &str,
+) -> Vec<&'a serde_json::Value> {
+    messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some(block_type))
+        .collect()
 }
 
 // ============================================================================
@@ -282,721 +316,345 @@ fn create_multi_tool_goose_timeline(workspace_path: &Path) -> ObservedEventTimel
 }
 
 // ============================================================================
-// Parsing Utilities
+// E2E Test: Root SQLite structure + schema version
 // ============================================================================
 
-/// Parse a JSONL session file into header and messages.
-fn parse_goose_session(
-    content: &[u8],
-) -> anyhow::Result<(ParsedGooseHeader, Vec<ParsedGooseMessage>)> {
-    let content_str = std::str::from_utf8(content)?;
-    let mut lines = content_str.lines();
+/// The writer emits a SQLite `sessions.db` (schema version 15) with a `sessions`
+/// row carrying the caller's id and working dir.
+#[test]
+fn e2e_goose_session_root_structure() {
+    init_logging();
+    tracing::info!("Test: e2e_goose_session_root_structure");
 
-    // Parse header (first line)
-    let header_line = lines.next().ok_or_else(|| anyhow::anyhow!("Empty session file"))?;
-    let header: ParsedGooseHeader = serde_json::from_str(header_line)
-        .map_err(|e| anyhow::anyhow!("Failed to parse header: {}", e))?;
+    let temp_dir = TempDir::new().expect("temp dir");
+    let writer = GooseSessionWriter::new();
+    let timeline = create_comprehensive_goose_timeline(temp_dir.path());
 
-    // Parse messages (remaining lines)
-    let mut messages = Vec::new();
-    for (line_num, line) in lines.enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let message: ParsedGooseMessage = serde_json::from_str(line).map_err(|e| {
-            anyhow::anyhow!("Failed to parse message at line {}: {}", line_num + 2, e)
-        })?;
-        messages.push(message);
+    let content = writer
+        .generate_session_file(&timeline, timeline.len(), &timeline.session)
+        .expect("generate session file");
+
+    assert_eq!(content.mime_type, SQLITE_MIME_TYPE);
+    assert!(content.verify_checksum(), "checksum should be valid");
+    assert!(
+        content.bytes.starts_with(b"SQLite format 3\0"),
+        "output must be a SQLite database"
+    );
+
+    let (conn, _dir) = open_db(&content.bytes);
+    let version: i32 = conn
+        .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+        .expect("schema_version");
+    assert_eq!(version, GOOSE_SCHEMA_VERSION, "schema version should be 15");
+
+    for table in ["schema_version", "sessions", "messages"] {
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        assert_eq!(exists, 1, "sessions.db should contain a `{table}` table");
     }
 
-    Ok((header, messages))
+    let (session_id, working_dir, messages) = read_session(&content.bytes);
+    assert_eq!(session_id, "goose-e2e-test-session-001");
+    assert_eq!(working_dir, temp_dir.path().to_string_lossy());
+    assert!(!messages.is_empty(), "session should have messages");
 }
 
-/// Extract tool request IDs from content blocks.
-fn extract_tool_request_ids(content: &[serde_json::Value]) -> Vec<String> {
-    content
-        .iter()
-        .filter_map(|block| {
-            if block.get("type")?.as_str()? == "toolRequest" {
-                block.get("id")?.as_str().map(String::from)
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
-/// Extract tool response IDs from content blocks.
-fn extract_tool_response_ids(content: &[serde_json::Value]) -> Vec<String> {
-    content
-        .iter()
-        .filter_map(|block| {
-            if block.get("type")?.as_str()? == "toolResponse" {
-                block.get("id")?.as_str().map(String::from)
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
-// ============================================================================
-// E2E Test: Header Format Validation
-// ============================================================================
-
-/// Validates Goose session header line format.
-///
-/// Verification requirements:
-/// - Header is valid JSON with all required fields
-/// - working_dir matches session metadata
-/// - session_id matches session metadata
-/// - model and provider are populated
-/// - created is a Unix timestamp float
-/// - message_count reflects actual messages
+/// The session id is the caller-provided id verbatim.
 #[test]
-fn e2e_goose_session_header_format() {
+fn e2e_goose_session_id_format() {
     init_logging();
-    tracing::info!("Test: e2e_goose_session_header_format");
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = GooseSessionWriter::new();
+    let temp_dir = TempDir::new().expect("temp dir");
     let timeline = create_comprehensive_goose_timeline(temp_dir.path());
-
-    let content = writer
+    let content = GooseSessionWriter::new()
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
-
-    let (header, _) = parse_goose_session(&content.bytes).expect("Failed to parse session");
-
-    // Verify working directory
-    assert_eq!(
-        header.working_dir,
-        temp_dir.path().to_string_lossy().to_string(),
-        "working_dir should match session metadata"
-    );
-
-    // Verify session ID
-    assert_eq!(
-        header.session_id, "goose-e2e-test-session-001",
-        "session_id should match"
-    );
-
-    // Verify model and provider
-    assert_eq!(
-        header.model, "claude-3-5-sonnet-20241022",
-        "model should match"
-    );
-    assert_eq!(header.provider, "anthropic", "provider should match");
-
-    // Verify description format
-    assert!(
-        header.description.starts_with("Session started at"),
-        "description should start with 'Session started at'"
-    );
-
-    // Verify created timestamp is a valid Unix timestamp
-    assert!(
-        header.created > 1_700_000_000.0,
-        "created should be a recent Unix timestamp"
-    );
-    assert!(
-        header.created < 2_000_000_000.0,
-        "created should be a reasonable Unix timestamp"
-    );
-
-    tracing::info!(
-        "Header format validated: session_id={}, model={}",
-        header.session_id,
-        header.model
-    );
+        .expect("generate");
+    let (session_id, _, _) = read_session(&content.bytes);
+    assert_eq!(session_id, "goose-e2e-test-session-001");
 }
 
-/// Validates header message_count matches actual message count.
+/// The `sessions` row records the workspace directory (metadata cwd).
 #[test]
-fn e2e_goose_header_message_count_accuracy() {
+fn e2e_goose_metadata_preservation() {
     init_logging();
+    tracing::info!("Test: e2e_goose_metadata_preservation");
 
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = GooseSessionWriter::new();
+    let temp_dir = TempDir::new().expect("temp dir");
     let timeline = create_comprehensive_goose_timeline(temp_dir.path());
-
-    let content = writer
+    let content = GooseSessionWriter::new()
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
-
-    let (header, messages) = parse_goose_session(&content.bytes).expect("Failed to parse session");
-
-    assert_eq!(
-        header.message_count,
-        messages.len(),
-        "Header message_count should match actual message count"
-    );
-
-    tracing::info!(
-        "Message count validated: header={}, actual={}",
-        header.message_count,
-        messages.len()
-    );
-}
-
-// ============================================================================
-// E2E Test: JSONL Format Validation
-// ============================================================================
-
-/// Validates that each line is valid, self-contained JSON.
-#[test]
-fn e2e_goose_jsonl_format_correctness() {
-    init_logging();
-    tracing::info!("Test: e2e_goose_jsonl_format_correctness");
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = GooseSessionWriter::new();
-    let timeline = create_comprehensive_goose_timeline(temp_dir.path());
-
-    let content = writer
-        .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
-
-    // Verify MIME type
-    assert_eq!(
-        content.mime_type, "application/x-jsonlines",
-        "MIME type should be application/x-jsonlines"
-    );
-
-    // Verify checksum
-    assert!(content.verify_checksum(), "Checksum should be valid");
-
-    let content_str = content.as_str().expect("Content should be valid UTF-8");
-
-    for (line_num, line) in content_str.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-
-        // Each line must be valid JSON
-        let _: serde_json::Value = serde_json::from_str(line)
-            .unwrap_or_else(|e| panic!("Line {} is not valid JSON: {}", line_num + 1, e));
-
-        // No embedded newlines (already implicitly verified by successful parsing)
-        assert!(
-            !line.contains('\n'),
-            "Line {} contains embedded newlines",
-            line_num + 1
-        );
-    }
-
-    let line_count = content_str.lines().count();
-    tracing::info!("JSONL format validated: {} lines", line_count);
-}
-
-/// Validates that content ends with exactly one newline after the last entry.
-#[test]
-fn e2e_goose_jsonl_trailing_newline() {
-    init_logging();
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = GooseSessionWriter::new();
-    let timeline = create_comprehensive_goose_timeline(temp_dir.path());
-
-    let content = writer
-        .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
-
-    let content_str = content.as_str().expect("Content should be valid UTF-8");
-
-    // Each line should end with \n
-    assert!(
-        content_str.ends_with('\n'),
-        "Content should end with newline"
-    );
-
-    // No double newlines at the end
-    assert!(
-        !content_str.ends_with("\n\n"),
-        "Content should not end with double newline"
-    );
+        .expect("generate");
+    let (session_id, working_dir, _) = read_session(&content.bytes);
+    assert_eq!(session_id, "goose-e2e-test-session-001");
+    assert_eq!(working_dir, temp_dir.path().to_string_lossy());
 }
 
 // ============================================================================
 // E2E Test: Message Role Validation
 // ============================================================================
 
-/// Validates that message roles are correctly set.
+/// Message roles are the canonical user/assistant. Assistant turns carry text
+/// and toolRequest blocks; the matching toolResponse is a user-role message.
 #[test]
 fn e2e_goose_message_roles() {
     init_logging();
     tracing::info!("Test: e2e_goose_message_roles");
 
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = GooseSessionWriter::new();
+    let temp_dir = TempDir::new().expect("temp dir");
     let timeline = create_comprehensive_goose_timeline(temp_dir.path());
-
-    let content = writer
+    let content = GooseSessionWriter::new()
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
+        .expect("generate");
 
-    let (_, messages) = parse_goose_session(&content.bytes).expect("Failed to parse session");
+    let (_, _, messages) = read_session(&content.bytes);
 
-    // All messages from agent should have "assistant" role
-    // (Tool requests/responses are also assistant messages in Goose format)
     for (i, msg) in messages.iter().enumerate() {
         assert!(
             msg.role == "user" || msg.role == "assistant",
-            "Message {} has invalid role: '{}'",
-            i,
+            "Message {i} has invalid role: '{}'",
             msg.role
         );
     }
 
-    // In our test timeline, all messages should be "assistant" (from agent)
-    let assistant_count = messages.iter().filter(|m| m.role == "assistant").count();
-    assert!(assistant_count > 0, "Should have assistant messages");
-
-    tracing::info!("Message roles validated: {} total messages", messages.len());
+    assert!(
+        messages.iter().any(|m| m.role == "assistant"),
+        "should have assistant messages"
+    );
+    // Tool responses are emitted as user-role messages.
+    assert!(
+        messages.iter().any(|m| m.role == "user"),
+        "tool responses should produce user-role messages"
+    );
 }
 
 // ============================================================================
 // E2E Test: Content Block Types Validation
 // ============================================================================
 
-/// Validates text content block structure.
+/// Validates the text content block structure.
 #[test]
 fn e2e_goose_text_content_block() {
     init_logging();
     tracing::info!("Test: e2e_goose_text_content_block");
 
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = GooseSessionWriter::new();
+    let temp_dir = TempDir::new().expect("temp dir");
     let timeline = create_comprehensive_goose_timeline(temp_dir.path());
-
-    let content = writer
+    let content = GooseSessionWriter::new()
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
+        .expect("generate");
 
-    let (_, messages) = parse_goose_session(&content.bytes).expect("Failed to parse session");
+    let (_, _, messages) = read_session(&content.bytes);
 
-    // Find a text-only message (first message is agent greeting)
+    // The first message is the assistant greeting (a single text block).
     let text_message = &messages[0];
-    assert_eq!(
-        text_message.content.len(),
-        1,
-        "First message should have 1 content block"
-    );
-
-    let text_block = &text_message.content[0];
-    assert_eq!(
-        text_block.get("type").and_then(|v| v.as_str()),
-        Some("text"),
-        "Content block type should be 'text'"
-    );
-    assert!(
-        text_block.get("text").is_some(),
-        "Text block should have 'text' field"
-    );
-    assert_eq!(
-        text_block.get("text").and_then(|v| v.as_str()),
-        Some("I'll help you analyze this codebase."),
-        "Text content should match"
-    );
-
-    tracing::info!("Text content block validated");
+    assert_eq!(text_message.role, "assistant");
+    assert_eq!(text_message.content.len(), 1, "greeting has one block");
+    let block = &text_message.content[0];
+    assert_eq!(block["type"], "text");
+    assert_eq!(block["text"], "I'll help you analyze this codebase.");
 }
 
-/// Validates toolRequest content block structure.
+/// Validates the toolRequest content block structure (goose `{status,value}`
+/// shape).
 #[test]
 fn e2e_goose_tool_request_content_block() {
     init_logging();
     tracing::info!("Test: e2e_goose_tool_request_content_block");
 
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = GooseSessionWriter::new();
+    let temp_dir = TempDir::new().expect("temp dir");
     let timeline = create_comprehensive_goose_timeline(temp_dir.path());
-
-    let content = writer
+    let content = GooseSessionWriter::new()
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
+        .expect("generate");
 
-    let (_, messages) = parse_goose_session(&content.bytes).expect("Failed to parse session");
+    let (_, _, messages) = read_session(&content.bytes);
+    let requests = blocks_of_type(&messages, "toolRequest");
+    assert!(!requests.is_empty(), "should have toolRequest blocks");
 
-    // Find a tool request message (second message is Bash tool execution)
-    let tool_request_msg = &messages[1];
-    let tool_request = &tool_request_msg.content[0];
-
-    // Verify structure
-    assert_eq!(
-        tool_request.get("type").and_then(|v| v.as_str()),
-        Some("toolRequest"),
-        "Content block type should be 'toolRequest'"
-    );
-
-    // Verify id format (tc_...)
-    let id = tool_request
-        .get("id")
-        .and_then(|v| v.as_str())
-        .expect("toolRequest should have id");
+    // The first request corresponds to the Bash execution.
+    let req = requests[0];
+    assert_eq!(req["type"], "toolRequest");
+    let id = req["id"].as_str().expect("toolRequest id");
     assert!(
-        id.starts_with("tc_"),
-        "Tool request id should start with 'tc_', got: {}",
-        id
+        id.starts_with("call_"),
+        "tool id should start with 'call_', got: {id}"
     );
-
-    // Verify tool_name (Bash -> developer__shell)
+    assert_eq!(req["toolCall"]["status"], "success");
     assert_eq!(
-        tool_request.get("tool_name").and_then(|v| v.as_str()),
-        Some("developer__shell"),
+        req["toolCall"]["value"]["name"], "developer__shell",
         "Bash should map to developer__shell"
     );
-
-    // Verify arguments
     assert!(
-        tool_request.get("arguments").is_some(),
-        "toolRequest should have arguments"
+        req["toolCall"]["value"]["arguments"]["command"].is_string(),
+        "arguments should carry the command"
     );
-    let args = tool_request.get("arguments").unwrap();
-    assert!(
-        args.get("command").is_some(),
-        "Arguments should have 'command' field"
-    );
-
-    tracing::info!("Tool request content block validated: id={}", id);
 }
 
-/// Validates toolResponse content block structure.
+/// Validates the toolResponse content block structure.
 #[test]
 fn e2e_goose_tool_response_content_block() {
     init_logging();
     tracing::info!("Test: e2e_goose_tool_response_content_block");
 
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = GooseSessionWriter::new();
+    let temp_dir = TempDir::new().expect("temp dir");
     let timeline = create_comprehensive_goose_timeline(temp_dir.path());
-
-    let content = writer
+    let content = GooseSessionWriter::new()
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
+        .expect("generate");
 
-    let (_, messages) = parse_goose_session(&content.bytes).expect("Failed to parse session");
+    let (_, _, messages) = read_session(&content.bytes);
+    let responses = blocks_of_type(&messages, "toolResponse");
+    assert!(!responses.is_empty(), "should have toolResponse blocks");
 
-    // Find a tool response message (third message is the response to Bash)
-    let tool_response_msg = &messages[2];
-    let tool_response = &tool_response_msg.content[0];
-
-    // Verify structure
-    assert_eq!(
-        tool_response.get("type").and_then(|v| v.as_str()),
-        Some("toolResponse"),
-        "Content block type should be 'toolResponse'"
-    );
-
-    // Verify id format
-    let id = tool_response
-        .get("id")
-        .and_then(|v| v.as_str())
-        .expect("toolResponse should have id");
+    let resp = responses[0];
+    assert_eq!(resp["type"], "toolResponse");
+    let id = resp["id"].as_str().expect("toolResponse id");
     assert!(
-        id.starts_with("tc_"),
-        "Tool response id should start with 'tc_'"
+        id.starts_with("call_"),
+        "response id should start with 'call_'"
     );
-
-    // Verify tool_name
-    assert_eq!(
-        tool_response.get("tool_name").and_then(|v| v.as_str()),
-        Some("developer__shell"),
-        "Tool response should have matching tool_name"
-    );
-
-    // Verify content
+    assert_eq!(resp["toolResult"]["status"], "success");
+    assert_eq!(resp["toolResult"]["value"]["isError"], false);
+    let text = resp["toolResult"]["value"]["content"][0]["text"]
+        .as_str()
+        .expect("response text");
     assert!(
-        tool_response.get("content").is_some(),
-        "toolResponse should have content"
+        text.contains("main.rs"),
+        "tool response content should contain expected output: {text}"
     );
-    let response_content = tool_response.get("content").and_then(|v| v.as_str()).unwrap();
-    assert!(
-        response_content.contains("main.rs"),
-        "Tool response content should contain expected output"
-    );
-
-    tracing::info!("Tool response content block validated");
 }
 
 // ============================================================================
-// E2E Test: Tool ID Pairing Validation
+// E2E Test: Tool ID Pairing + Uniqueness
 // ============================================================================
 
-/// Validates that tool request and response IDs match within the same tool execution.
+/// Each toolResponse immediately follows its toolRequest and reuses the same id.
 #[test]
 fn e2e_goose_tool_id_pairing() {
     init_logging();
     tracing::info!("Test: e2e_goose_tool_id_pairing");
 
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = GooseSessionWriter::new();
+    let temp_dir = TempDir::new().expect("temp dir");
     let timeline = create_comprehensive_goose_timeline(temp_dir.path());
-
-    let content = writer
+    let content = GooseSessionWriter::new()
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
+        .expect("generate");
 
-    let (_, messages) = parse_goose_session(&content.bytes).expect("Failed to parse session");
+    let (_, _, messages) = read_session(&content.bytes);
 
-    // Collect all tool request and response IDs
     let mut request_ids: Vec<(usize, String)> = Vec::new();
     let mut response_ids: Vec<(usize, String)> = Vec::new();
-
     for (i, msg) in messages.iter().enumerate() {
-        for id in extract_tool_request_ids(&msg.content) {
-            request_ids.push((i, id));
-        }
-        for id in extract_tool_response_ids(&msg.content) {
-            response_ids.push((i, id));
+        for b in &msg.content {
+            match b.get("type").and_then(|v| v.as_str()) {
+                Some("toolRequest") => request_ids.push((i, b["id"].as_str().unwrap().to_string())),
+                Some("toolResponse") => {
+                    response_ids.push((i, b["id"].as_str().unwrap().to_string()))
+                }
+                _ => {}
+            }
         }
     }
 
-    // Each response should immediately follow its request
     assert_eq!(
         request_ids.len(),
         response_ids.len(),
-        "Number of tool requests and responses should match"
+        "number of requests and responses should match"
     );
-
     for ((req_idx, req_id), (resp_idx, resp_id)) in request_ids.iter().zip(response_ids.iter()) {
-        assert_eq!(
-            *resp_idx,
-            req_idx + 1,
-            "Tool response should immediately follow request"
-        );
-        assert_eq!(
-            req_id, resp_id,
-            "Tool request and response IDs should match"
-        );
+        assert_eq!(*resp_idx, req_idx + 1, "response should follow its request");
+        assert_eq!(req_id, resp_id, "request and response ids should match");
     }
-
-    tracing::info!("Tool ID pairing validated: {} pairs", request_ids.len());
 }
 
-/// Validates that all tool IDs are unique.
+/// All tool request ids are unique and carry the `call_` prefix.
 #[test]
 fn e2e_goose_tool_id_uniqueness() {
     init_logging();
 
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = GooseSessionWriter::new();
+    let temp_dir = TempDir::new().expect("temp dir");
     let timeline = create_comprehensive_goose_timeline(temp_dir.path());
-
-    let content = writer
+    let content = GooseSessionWriter::new()
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
+        .expect("generate");
 
-    let (_, messages) = parse_goose_session(&content.bytes).expect("Failed to parse session");
-
-    // Collect all tool request IDs (responses use the same ID)
-    let mut all_ids: Vec<String> = Vec::new();
-    for msg in &messages {
-        all_ids.extend(extract_tool_request_ids(&msg.content));
+    let (_, _, messages) = read_session(&content.bytes);
+    let ids: Vec<String> = blocks_of_type(&messages, "toolRequest")
+        .iter()
+        .map(|b| b["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(!ids.is_empty(), "should have tool ids");
+    let unique: HashSet<&String> = ids.iter().collect();
+    assert_eq!(ids.len(), unique.len(), "all tool ids should be unique");
+    for id in &ids {
+        assert!(
+            id.starts_with("call_"),
+            "tool id should start with call_: {id}"
+        );
     }
-
-    let unique_ids: HashSet<&String> = all_ids.iter().collect();
-    assert_eq!(
-        all_ids.len(),
-        unique_ids.len(),
-        "All tool IDs should be unique"
-    );
-
-    tracing::info!(
-        "Tool ID uniqueness validated: {} unique IDs",
-        unique_ids.len()
-    );
 }
 
 // ============================================================================
 // E2E Test: Tool Name Mapping Validation
 // ============================================================================
 
-/// Validates Bash tool maps to developer__shell.
+/// Bash maps to `developer__shell` (case-insensitive).
 #[test]
 fn e2e_goose_bash_to_developer_shell_mapping() {
     init_logging();
     tracing::info!("Test: e2e_goose_bash_to_developer_shell_mapping");
 
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = GooseSessionWriter::new();
+    let temp_dir = TempDir::new().expect("temp dir");
     let timeline = create_comprehensive_goose_timeline(temp_dir.path());
-
-    let content = writer
+    let content = GooseSessionWriter::new()
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
+        .expect("generate");
 
-    let (_, messages) = parse_goose_session(&content.bytes).expect("Failed to parse session");
-
-    // Find Bash tool executions
-    let shell_calls: Vec<_> = messages
-        .iter()
-        .flat_map(|m| &m.content)
-        .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("toolRequest"))
-        .filter(|b| b.get("tool_name").and_then(|v| v.as_str()) == Some("developer__shell"))
-        .collect();
-
-    // We have 2 Bash executions in the timeline
+    let (_, _, messages) = read_session(&content.bytes);
+    let shell_calls = blocks_of_type(&messages, "toolRequest")
+        .into_iter()
+        .filter(|b| b["toolCall"]["value"]["name"] == "developer__shell")
+        .count();
+    // The comprehensive timeline has two Bash executions ("Bash" and "bash").
     assert!(
-        shell_calls.len() >= 2,
-        "Should have at least 2 developer__shell calls"
+        shell_calls >= 2,
+        "should have at least 2 developer__shell calls, got {shell_calls}"
     );
-
-    tracing::info!("Bash to developer__shell mapping validated");
 }
 
-/// Validates file-related tools map to developer__text_editor.
+/// File-related tools map to `developer__text_editor`.
 #[test]
 fn e2e_goose_file_tools_to_text_editor_mapping() {
     init_logging();
     tracing::info!("Test: e2e_goose_file_tools_to_text_editor_mapping");
 
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = GooseSessionWriter::new();
+    let temp_dir = TempDir::new().expect("temp dir");
     let timeline = create_multi_tool_goose_timeline(temp_dir.path());
-
-    let content = writer
+    let content = GooseSessionWriter::new()
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
+        .expect("generate");
 
-    let (_, messages) = parse_goose_session(&content.bytes).expect("Failed to parse session");
-
-    // Count tool requests with developer__text_editor
-    let text_editor_calls: Vec<_> = messages
-        .iter()
-        .flat_map(|m| &m.content)
-        .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("toolRequest"))
-        .filter(|b| b.get("tool_name").and_then(|v| v.as_str()) == Some("developer__text_editor"))
-        .collect();
-
-    // All 5 file tools (Read, Write, Edit, Grep, Glob) should map to developer__text_editor
+    let (_, _, messages) = read_session(&content.bytes);
+    let editor_calls = blocks_of_type(&messages, "toolRequest")
+        .into_iter()
+        .filter(|b| b["toolCall"]["value"]["name"] == "developer__text_editor")
+        .count();
+    // All 5 file tools (Read, Write, Edit, Grep, Glob) map to developer__text_editor.
     assert_eq!(
-        text_editor_calls.len(),
-        5,
-        "All 5 file tools should map to developer__text_editor"
+        editor_calls, 5,
+        "all 5 file tools should map to developer__text_editor"
     );
-
-    tracing::info!("File tools to developer__text_editor mapping validated");
 }
 
 // ============================================================================
-// E2E Test: Timestamp Validation
+// E2E Test: Storage Path Pattern + File Extension
 // ============================================================================
 
-/// Validates message timestamps are Unix floats.
-///
-/// Note: Timestamps may not be strictly monotonic because tool responses use
-/// `completed_at` which can be very close to `started_at` for fast tool executions.
-/// We only verify timestamps are valid Unix timestamps in a reasonable range.
-#[test]
-fn e2e_goose_timestamp_format_and_order() {
-    init_logging();
-    tracing::info!("Test: e2e_goose_timestamp_format_and_order");
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = GooseSessionWriter::new();
-    let timeline = create_comprehensive_goose_timeline(temp_dir.path());
-
-    let content = writer
-        .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
-
-    let (header, messages) = parse_goose_session(&content.bytes).expect("Failed to parse session");
-
-    // Verify header timestamp
-    assert!(
-        header.created > 1_700_000_000.0,
-        "Header created should be valid Unix timestamp"
-    );
-
-    // Verify message timestamps are valid
-    for (i, msg) in messages.iter().enumerate() {
-        assert!(
-            msg.created > 1_700_000_000.0,
-            "Message {} created timestamp should be valid (after 2023)",
-            i
-        );
-        assert!(
-            msg.created < 2_100_000_000.0,
-            "Message {} created timestamp should be reasonable (before 2036)",
-            i
-        );
-    }
-
-    // Verify overall timestamp progression: first timestamp should be <= last timestamp
-    if messages.len() >= 2 {
-        let first = messages.first().unwrap().created;
-        let last = messages.last().unwrap().created;
-        assert!(
-            last >= first,
-            "Last message timestamp should be >= first: first={}, last={}",
-            first,
-            last
-        );
-    }
-
-    tracing::info!("Timestamps validated for {} messages", messages.len());
-}
-
-// ============================================================================
-// E2E Test: Thinking Messages Exclusion
-// ============================================================================
-
-/// Validates that thinking messages are not included in the output.
-#[test]
-fn e2e_goose_thinking_messages_excluded() {
-    init_logging();
-    tracing::info!("Test: e2e_goose_thinking_messages_excluded");
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = GooseSessionWriter::new();
-    let timeline = create_goose_timeline_with_thinking(temp_dir.path());
-
-    let content = writer
-        .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
-
-    let (_, messages) = parse_goose_session(&content.bytes).expect("Failed to parse session");
-
-    // Verify thinking message content is not present
-    for msg in &messages {
-        for block in &msg.content {
-            if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
-                assert!(
-                    !text.contains("step by step"),
-                    "Thinking content should not be present"
-                );
-            }
-        }
-    }
-
-    // Verify regular message IS present
-    let has_regular = messages.iter().any(|m| {
-        m.content.iter().any(|b| {
-            b.get("text")
-                .and_then(|v| v.as_str())
-                .map(|t| t.contains("I understand"))
-                .unwrap_or(false)
-        })
-    });
-    assert!(has_regular, "Regular message should be present");
-
-    // Timeline has 3 events: 1 thinking (excluded) + 1 regular + 1 tool (->2 messages)
-    // Expected: 1 + 2 = 3 messages
-    assert_eq!(
-        messages.len(),
-        3,
-        "Should have 3 messages (thinking excluded)"
-    );
-
-    tracing::info!("Thinking exclusion validated");
-}
-
-// ============================================================================
-// E2E Test: Storage Path Pattern
-// ============================================================================
-
-/// Validates storage path pattern matches ~/.local/share/goose/sessions/.
+/// Storage pattern points at the goose sessions dir that holds `sessions.db`.
 #[test]
 fn e2e_goose_storage_path_pattern() {
     init_logging();
@@ -1005,130 +663,135 @@ fn e2e_goose_storage_path_pattern() {
     let writer = GooseSessionWriter::new();
 
     let pattern = writer.storage_pattern(Path::new("/home/user/project"));
-    // Use forward-slash normalization for cross-platform comparison
     let pattern_str = pattern.to_string_lossy().replace('\\', "/");
-
     assert!(
         pattern_str.ends_with(".local/share/goose/sessions"),
-        "Storage pattern should end with '.local/share/goose/sessions', got: {}",
-        pattern_str
+        "storage pattern should end with '.local/share/goose/sessions', got: {pattern_str}"
     );
 
-    // Verify file extension
     assert_eq!(
         writer.file_extension(),
-        "jsonl",
-        "File extension should be 'jsonl'"
+        "db",
+        "file extension should be 'db' (SQLite sessions.db)"
     );
-
-    // Verify agent type
     assert_eq!(
         writer.agent_type(),
         AgentType::Goose,
-        "Agent type should be Goose"
+        "agent type should be Goose"
+    );
+}
+
+// ============================================================================
+// E2E Test: Thinking Messages Exclusion
+// ============================================================================
+
+/// Thinking messages are excluded from the synthesized session.
+#[test]
+fn e2e_goose_thinking_messages_excluded() {
+    init_logging();
+    tracing::info!("Test: e2e_goose_thinking_messages_excluded");
+
+    let temp_dir = TempDir::new().expect("temp dir");
+    let timeline = create_goose_timeline_with_thinking(temp_dir.path());
+    let content = GooseSessionWriter::new()
+        .generate_session_file(&timeline, timeline.len(), &timeline.session)
+        .expect("generate");
+
+    let (_, _, messages) = read_session(&content.bytes);
+
+    let all_text: String = messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|b| b["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !all_text.contains("step by step"),
+        "thinking content should be excluded"
+    );
+    assert!(
+        all_text.contains("I understand what you need."),
+        "regular message should be present"
     );
 
-    tracing::info!("Storage path pattern validated");
+    // 1 thinking (excluded) + 1 regular + 1 tool (-> toolRequest + toolResponse)
+    // = 3 messages.
+    assert_eq!(
+        messages.len(),
+        3,
+        "should have 3 messages (thinking excluded)"
+    );
 }
 
 // ============================================================================
 // E2E Test: Trim Functionality
 // ============================================================================
 
-/// Validates trim_session_file correctly truncates a session.
+/// Trimming keeps only the messages up to the requested boundary.
 #[test]
 fn e2e_goose_trim_session_file() {
     init_logging();
     tracing::info!("Test: e2e_goose_trim_session_file");
 
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_dir = TempDir::new().expect("temp dir");
     let writer = GooseSessionWriter::new();
     let timeline = create_comprehensive_goose_timeline(temp_dir.path());
 
-    // Generate full session
-    let full_content = writer
+    let full = writer
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate full session");
+        .expect("generate full");
+    let (_, _, full_messages) = read_session(&full.bytes);
 
-    let (_, full_messages) =
-        parse_goose_session(&full_content.bytes).expect("Failed to parse full session");
+    let session_file = temp_dir.path().join("sessions.db");
+    std::fs::write(&session_file, &full.bytes).expect("write session file");
 
-    // Write to temp file
-    let session_file = temp_dir.path().join("session.jsonl");
-    std::fs::write(&session_file, &full_content.bytes).expect("Failed to write session file");
+    let trimmed = writer.trim_session_file(&session_file, 3, &timeline).expect("trim session");
+    let (_, _, trimmed_messages) = read_session(&trimmed.bytes);
 
-    // Trim to first 3 messages
-    let trimmed = writer
-        .trim_session_file(&session_file, 3, &timeline)
-        .expect("Failed to trim session");
-
-    let (trimmed_header, trimmed_messages) =
-        parse_goose_session(&trimmed.bytes).expect("Failed to parse trimmed session");
-
-    // Verify message count
     assert_eq!(
         trimmed_messages.len(),
         3,
-        "Trimmed session should have 3 messages"
+        "trimmed session should have 3 messages"
     );
-
-    // Verify header message_count is updated
-    assert_eq!(
-        trimmed_header.message_count, 3,
-        "Header message_count should be updated"
-    );
-
-    // Verify first 3 messages match
     for i in 0..3 {
         assert_eq!(
             trimmed_messages[i].role, full_messages[i].role,
-            "Message {} role should match",
-            i
+            "message {i} role should match"
         );
     }
-
-    // Verify checksum
     assert!(
         trimmed.verify_checksum(),
-        "Trimmed checksum should be valid"
-    );
-
-    tracing::info!(
-        "Trim session validated: {} -> {} messages",
-        full_messages.len(),
-        trimmed_messages.len()
+        "trimmed checksum should be valid"
     );
 }
 
-/// Validates trimming with more entries than available gracefully handles the case.
+/// Trimming to more messages than exist keeps them all.
 #[test]
 fn e2e_goose_trim_fewer_than_requested() {
     init_logging();
 
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_dir = TempDir::new().expect("temp dir");
     let writer = GooseSessionWriter::new();
     let timeline = create_comprehensive_goose_timeline(temp_dir.path());
 
-    // Generate session with only 2 events
+    // Generate a session with only the first 2 events.
     let partial = writer
         .generate_session_file(&timeline, 2, &timeline.session)
-        .expect("Failed to generate partial session");
+        .expect("generate partial");
+    let (_, _, partial_messages) = read_session(&partial.bytes);
 
-    let session_file = temp_dir.path().join("session.jsonl");
-    std::fs::write(&session_file, &partial.bytes).expect("Failed to write session file");
+    let session_file = temp_dir.path().join("sessions.db");
+    std::fs::write(&session_file, &partial.bytes).expect("write session file");
 
-    // Request trim to 10 (more than available)
     let trimmed = writer
         .trim_session_file(&session_file, 10, &timeline)
-        .expect("Should handle gracefully");
+        .expect("should handle gracefully");
+    let (_, _, trimmed_messages) = read_session(&trimmed.bytes);
 
-    let (_, trimmed_messages) =
-        parse_goose_session(&trimmed.bytes).expect("Failed to parse trimmed session");
-
-    // Should return what's available, not error
-    assert!(
-        trimmed_messages.len() <= 10,
-        "Should have at most 10 messages"
+    assert_eq!(
+        trimmed_messages.len(),
+        partial_messages.len(),
+        "should keep all available messages"
     );
 }
 
@@ -1136,60 +799,41 @@ fn e2e_goose_trim_fewer_than_requested() {
 // E2E Test: Inject Message Functionality
 // ============================================================================
 
-/// Validates inject_message correctly appends a user message.
+/// Injecting a user message appends a trailing user turn.
 #[test]
 fn e2e_goose_inject_user_message() {
     init_logging();
     tracing::info!("Test: e2e_goose_inject_user_message");
 
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_dir = TempDir::new().expect("temp dir");
     let writer = GooseSessionWriter::new();
     let timeline = create_comprehensive_goose_timeline(temp_dir.path());
 
     let mut content = writer
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session");
-
-    let (_, original_messages) =
-        parse_goose_session(&content.bytes).expect("Failed to parse original session");
-    let original_len = original_messages.len();
+        .expect("generate");
+    let before = read_session(&content.bytes).2.len();
     let original_checksum = content.checksum.clone();
 
-    // Inject user message
     let injected_text = "Please continue with the analysis.";
-    writer
-        .inject_message(&mut content, injected_text)
-        .expect("Failed to inject message");
+    writer.inject_message(&mut content, injected_text).expect("inject message");
 
-    // Verify checksum changed
     assert_ne!(
         content.checksum, original_checksum,
-        "Checksum should change"
+        "checksum should change"
     );
-    assert!(content.verify_checksum(), "New checksum should be valid");
+    assert!(content.verify_checksum(), "new checksum should be valid");
 
-    let (_, new_messages) =
-        parse_goose_session(&content.bytes).expect("Failed to parse updated session");
+    let (_, _, messages) = read_session(&content.bytes);
+    assert_eq!(messages.len(), before + 1, "should have one more message");
 
-    // Verify message count increased
+    let injected = messages.last().unwrap();
+    assert_eq!(injected.role, "user", "injected message should be user");
+    assert_eq!(injected.content.len(), 1, "should have one content block");
     assert_eq!(
-        new_messages.len(),
-        original_len + 1,
-        "Should have one more message"
+        injected.content[0]["text"], injected_text,
+        "injected text should match"
     );
-
-    // Verify injected message
-    let injected = new_messages.last().unwrap();
-    assert_eq!(
-        injected.role, "user",
-        "Injected message should have role 'user'"
-    );
-    assert_eq!(injected.content.len(), 1, "Should have one content block");
-
-    let text = injected.content[0].get("text").and_then(|v| v.as_str()).unwrap();
-    assert_eq!(text, injected_text, "Injected text should match");
-
-    tracing::info!("Inject message validated");
 }
 
 /// Validates multiple message injections.
@@ -1197,29 +841,22 @@ fn e2e_goose_inject_user_message() {
 fn e2e_goose_inject_multiple_messages() {
     init_logging();
 
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_dir = TempDir::new().expect("temp dir");
     let writer = GooseSessionWriter::new();
     let timeline = create_comprehensive_goose_timeline(temp_dir.path());
 
-    let mut content = writer
-        .generate_session_file(&timeline, 1, &timeline.session)
-        .expect("Failed to generate session");
+    let mut content =
+        writer.generate_session_file(&timeline, 1, &timeline.session).expect("generate");
+    let before = read_session(&content.bytes).2.len();
 
-    let messages = vec!["First follow-up", "Second follow-up", "Third follow-up"];
-
-    for msg in &messages {
-        writer.inject_message(&mut content, msg).expect("Failed to inject");
+    for msg in ["First follow-up", "Second follow-up", "Third follow-up"] {
+        writer.inject_message(&mut content, msg).expect("inject");
     }
 
-    let (_, result_messages) =
-        parse_goose_session(&content.bytes).expect("Failed to parse session");
-
-    // Should have: 1 original + 3 injected = 4 messages
-    assert_eq!(result_messages.len(), 4, "Should have 4 messages");
-
-    // Verify injected messages are user messages
-    for (i, msg) in result_messages.iter().enumerate().skip(1).take(3) {
-        assert_eq!(msg.role, "user", "Injected message {} should be user", i);
+    let (_, _, messages) = read_session(&content.bytes);
+    assert_eq!(messages.len(), before + 3, "should have 3 more messages");
+    for msg in messages.iter().skip(before) {
+        assert_eq!(msg.role, "user", "injected messages should be user");
     }
 }
 
@@ -1227,191 +864,210 @@ fn e2e_goose_inject_multiple_messages() {
 // E2E Test: Empty Session
 // ============================================================================
 
-/// Validates generating an empty session (header only).
+/// An empty timeline yields a valid db with a session row and no messages.
 #[test]
 fn e2e_goose_empty_session() {
     init_logging();
     tracing::info!("Test: e2e_goose_empty_session");
 
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = GooseSessionWriter::new();
+    let temp_dir = TempDir::new().expect("temp dir");
     let timeline = create_comprehensive_goose_timeline(temp_dir.path());
-
-    let content = writer
+    let content = GooseSessionWriter::new()
         .generate_session_file(&timeline, 0, &timeline.session)
-        .expect("Failed to generate empty session");
+        .expect("generate empty");
 
-    let content_str = content.as_str().expect("Content should be valid UTF-8");
-    let lines: Vec<&str> = content_str.lines().collect();
-
-    // Should have exactly 1 line (header only)
-    assert_eq!(lines.len(), 1, "Empty session should have only header");
-
-    // Verify it's a valid header
-    let header: ParsedGooseHeader = serde_json::from_str(lines[0]).expect("Should parse as header");
-    assert_eq!(header.message_count, 0, "Message count should be 0");
-
-    assert!(content.verify_checksum(), "Checksum should be valid");
-
-    tracing::info!("Empty session validated");
+    assert!(content.verify_checksum(), "checksum should be valid");
+    let (session_id, _, messages) = read_session(&content.bytes);
+    assert_eq!(session_id, "goose-e2e-test-session-001");
+    assert!(messages.is_empty(), "empty session should have no messages");
 }
 
 // ============================================================================
-// E2E Test: Out of Bounds Error
+// E2E Test: Out of Bounds + Nonexistent File Errors
 // ============================================================================
 
-/// Validates that out-of-bounds event index returns an error.
+/// Out-of-bounds event index is rejected.
 #[test]
 fn e2e_goose_out_of_bounds_error() {
     init_logging();
     tracing::info!("Test: e2e_goose_out_of_bounds_error");
 
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = GooseSessionWriter::new();
+    let temp_dir = TempDir::new().expect("temp dir");
     let timeline = create_comprehensive_goose_timeline(temp_dir.path());
+    let result = GooseSessionWriter::new().generate_session_file(&timeline, 100, &timeline.session);
 
-    let result = writer.generate_session_file(&timeline, 100, &timeline.session);
-
-    assert!(result.is_err(), "Should error on out-of-bounds index");
+    assert!(result.is_err(), "should error on out-of-bounds index");
     let err = result.unwrap_err();
     assert!(
         err.to_string().contains("out of bounds"),
-        "Error should mention 'out of bounds'"
+        "error should mention 'out of bounds'"
     );
-
-    tracing::info!("Out of bounds error validated");
 }
 
-/// Validates trim with nonexistent file returns an error.
+/// Trimming a non-existent file errors.
 #[test]
 fn e2e_goose_trim_nonexistent_file_error() {
     init_logging();
 
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = GooseSessionWriter::new();
+    let temp_dir = TempDir::new().expect("temp dir");
     let timeline = create_comprehensive_goose_timeline(temp_dir.path());
-
-    let result =
-        writer.trim_session_file(Path::new("/nonexistent/path/session.jsonl"), 5, &timeline);
-
-    assert!(result.is_err(), "Should error for nonexistent file");
-}
-
-// ============================================================================
-// E2E Test: Round-Trip Validation
-// ============================================================================
-
-/// Validates that generated session can be written, read, and parsed identically.
-#[test]
-fn e2e_goose_round_trip() {
-    init_logging();
-    tracing::info!("Test: e2e_goose_round_trip");
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = GooseSessionWriter::new();
-    let timeline = create_comprehensive_goose_timeline(temp_dir.path());
-
-    // Generate session
-    let original = writer
-        .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session");
-
-    // Write to file
-    let session_file = temp_dir.path().join("round_trip.jsonl");
-    std::fs::write(&session_file, &original.bytes).expect("Failed to write file");
-
-    // Read back
-    let read_bytes = std::fs::read(&session_file).expect("Failed to read file");
-
-    // Parse both
-    let (orig_header, orig_messages) =
-        parse_goose_session(&original.bytes).expect("Failed to parse original");
-    let (read_header, read_messages) =
-        parse_goose_session(&read_bytes).expect("Failed to parse read");
-
-    // Compare headers
-    assert_eq!(
-        orig_header.session_id, read_header.session_id,
-        "Session ID should match"
+    let result = GooseSessionWriter::new().trim_session_file(
+        Path::new("/nonexistent/path/sessions.db"),
+        5,
+        &timeline,
     );
-    assert_eq!(
-        orig_header.message_count, read_header.message_count,
-        "Message count should match"
-    );
-
-    // Compare messages
-    assert_eq!(
-        orig_messages.len(),
-        read_messages.len(),
-        "Message count should match"
-    );
-    for (i, (orig, read)) in orig_messages.iter().zip(read_messages.iter()).enumerate() {
-        assert_eq!(orig.role, read.role, "Message {} role should match", i);
-        assert_eq!(
-            orig.created, read.created,
-            "Message {} created should match",
-            i
-        );
-    }
-
-    tracing::info!("Round-trip validated for {} messages", orig_messages.len());
+    assert!(result.is_err(), "should error for nonexistent file");
 }
 
 // ============================================================================
 // E2E Test: Error Tool Results
 // ============================================================================
 
-/// Validates that error tool results are correctly represented.
+/// An error tool result is recorded as an `isError` toolResponse with the error
+/// content preserved.
 #[test]
 fn e2e_goose_error_tool_result() {
     init_logging();
     tracing::info!("Test: e2e_goose_error_tool_result");
 
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_dir = TempDir::new().expect("temp dir");
+    let timeline = create_comprehensive_goose_timeline(temp_dir.path());
+    let content = GooseSessionWriter::new()
+        .generate_session_file(&timeline, timeline.len(), &timeline.session)
+        .expect("generate");
+
+    let (_, _, messages) = read_session(&content.bytes);
+    let error_response = blocks_of_type(&messages, "toolResponse")
+        .into_iter()
+        .find(|b| b["toolResult"]["value"]["isError"] == true);
+
+    assert!(
+        error_response.is_some(),
+        "should have an error tool response"
+    );
+    let text = error_response.unwrap()["toolResult"]["value"]["content"][0]["text"]
+        .as_str()
+        .expect("error content text");
+    assert!(
+        text.contains("No such file or directory"),
+        "error content should be preserved: {text}"
+    );
+}
+
+// ============================================================================
+// E2E Test: Round-Trip Validation (write -> file -> read)
+// ============================================================================
+
+/// A generated session can be written to disk, read back, and re-parsed
+/// identically.
+#[test]
+fn e2e_goose_round_trip() {
+    init_logging();
+    tracing::info!("Test: e2e_goose_round_trip");
+
+    let temp_dir = TempDir::new().expect("temp dir");
     let writer = GooseSessionWriter::new();
     let timeline = create_comprehensive_goose_timeline(temp_dir.path());
 
-    let content = writer
+    let original = writer
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session");
+        .expect("generate");
 
-    let (_, messages) = parse_goose_session(&content.bytes).expect("Failed to parse session");
+    let session_file = temp_dir.path().join("round_trip.db");
+    std::fs::write(&session_file, &original.bytes).expect("write file");
+    let read_bytes = std::fs::read(&session_file).expect("read file");
 
-    // Find the error tool response (from "cat /nonexistent/file.txt")
-    let error_response = messages
-        .iter()
-        .flat_map(|m| &m.content)
-        .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("toolResponse"))
-        .find(|b| {
-            b.get("content")
-                .and_then(|v| v.as_str())
-                .map(|c| c.contains("No such file"))
-                .unwrap_or(false)
-        });
+    let (orig_id, _, orig_messages) = read_session(&original.bytes);
+    let (read_id, _, read_messages) = read_session(&read_bytes);
 
-    assert!(error_response.is_some(), "Should have error tool response");
-    let error_content = error_response.unwrap().get("content").and_then(|v| v.as_str()).unwrap();
-    assert!(
-        error_content.contains("No such file or directory"),
-        "Error content should be preserved"
+    assert_eq!(orig_id, read_id, "session id should match");
+    assert_eq!(
+        orig_messages.len(),
+        read_messages.len(),
+        "message count should match"
     );
+    for (i, (orig, read)) in orig_messages.iter().zip(read_messages.iter()).enumerate() {
+        assert_eq!(orig.role, read.role, "message {i} role should match");
+        assert_eq!(
+            orig.content, read.content,
+            "message {i} content should match"
+        );
+    }
+}
 
-    tracing::info!("Error tool result validated");
+// ============================================================================
+// E2E Test: Write -> Read through the production Goose read watcher
+// ============================================================================
+
+/// Write -> read through the production Goose read watcher (SQLite path) yields
+/// the observed events, confirming write->read identity.
+#[tokio::test]
+async fn e2e_goose_round_trip_via_watcher() {
+    use ah_agents::session_watchers::{GooseSessionWatcher, SessionEntryType, SessionFileWatcher};
+    use tokio::time::{Duration, timeout};
+
+    init_logging();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let timeline = create_comprehensive_goose_timeline(temp_dir.path());
+    let content = GooseSessionWriter::new()
+        .generate_session_file(&timeline, timeline.len(), &timeline.session)
+        .expect("generate");
+
+    let db_path = temp_dir.path().join("sessions.db");
+    std::fs::write(&db_path, &content.bytes).expect("write db");
+
+    let mut watcher = GooseSessionWatcher::new(db_path.clone());
+    let mut rx = watcher.start(false).await.expect("start watcher");
+
+    let mut kinds = Vec::new();
+    for _ in 0..16 {
+        match timeout(Duration::from_secs(5), rx.recv()).await {
+            Ok(Some(ev)) => kinds.push(ev.entry_type),
+            _ => break,
+        }
+    }
+    watcher.stop().await.expect("stop watcher");
+
+    assert!(
+        kinds.iter().any(|k| matches!(k, SessionEntryType::AgentMessage { .. })),
+        "expected an AgentMessage event"
+    );
+    assert!(
+        kinds.iter().any(|k| matches!(
+            k,
+            SessionEntryType::ToolUse { tool_name, .. } if tool_name == "developer__shell"
+        )),
+        "expected a developer__shell ToolUse event"
+    );
+    assert!(
+        kinds.iter().any(|k| matches!(
+            k,
+            SessionEntryType::ToolUse { tool_name, .. } if tool_name == "developer__text_editor"
+        )),
+        "expected a developer__text_editor ToolUse event"
+    );
+    assert!(
+        kinds.iter().any(|k| matches!(
+            k,
+            SessionEntryType::ToolResult { is_error, .. } if *is_error
+        )),
+        "expected an error ToolResult event"
+    );
 }
 
 // ============================================================================
 // E2E Test: Default and Clone Implementations
 // ============================================================================
 
-/// Validates Default implementation.
+/// Validates the Default implementation.
 #[test]
 fn e2e_goose_session_writer_default() {
     let writer: GooseSessionWriter = Default::default();
     assert_eq!(writer.agent_type(), AgentType::Goose);
-    assert_eq!(writer.file_extension(), "jsonl");
+    assert_eq!(writer.file_extension(), "db");
 }
 
-/// Validates Clone implementation.
+/// Validates the Clone implementation.
 #[test]
 fn e2e_goose_session_writer_clone() {
     let writer1 = GooseSessionWriter::new();
@@ -1419,37 +1075,4 @@ fn e2e_goose_session_writer_clone() {
 
     assert_eq!(writer1.agent_type(), writer2.agent_type());
     assert_eq!(writer1.file_extension(), writer2.file_extension());
-}
-
-// ============================================================================
-// E2E Test: Metadata Preservation
-// ============================================================================
-
-/// Validates that session metadata is correctly preserved in header.
-#[test]
-fn e2e_goose_metadata_preservation() {
-    init_logging();
-    tracing::info!("Test: e2e_goose_metadata_preservation");
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = GooseSessionWriter::new();
-    let timeline = create_comprehensive_goose_timeline(temp_dir.path());
-
-    let content = writer
-        .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session");
-
-    let (header, _) = parse_goose_session(&content.bytes).expect("Failed to parse session");
-
-    // Verify all metadata fields
-    assert_eq!(header.session_id, "goose-e2e-test-session-001");
-    assert_eq!(
-        header.working_dir,
-        temp_dir.path().to_string_lossy().to_string()
-    );
-    assert_eq!(header.model, "claude-3-5-sonnet-20241022");
-    assert_eq!(header.provider, "anthropic");
-    assert!(header.description.contains("Session started"));
-
-    tracing::info!("Metadata preservation validated");
 }

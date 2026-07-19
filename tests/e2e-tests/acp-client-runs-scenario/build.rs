@@ -193,6 +193,65 @@ fn main() {
         },
     );
 
+    // Agent-Session-Scheme-Support SW2 — opencode resume arm. OpenCode
+    // synthesizes a native SQLite `opencode.db` from an AHR via
+    // `OpenCodeSessionWriter` (schema-templated off the exact installed binary)
+    // and a real opencode binary resumes from it (one sub-test per installed
+    // version, mirroring the goose/claude/codex resume arms).
+    write_matrix(
+        &out_dir,
+        "opencode_resume_matrix.rs",
+        Matrix {
+            tool_ident: "opencode",
+            env_var: "AH_INSTALLED_OPENCODE_VERSIONS",
+            per_install_fn: "run_resume_from_ahr_opencode_for_install",
+            fallback_fn: "run_resume_from_ahr_opencode_via_which",
+            top_level_test_prefix: "resume_from_ahr_opencode",
+            installs: &opencode_installs,
+        },
+    );
+
+    // Agent-Session-Scheme-Support SW3 — gemini resume arm. Gemini synthesizes a
+    // native auto-session (`ConversationRecord` JSONL) from an AHR via
+    // `GeminiSessionWriter` and a real gemini binary resumes from it
+    // non-interactively via `--session-file` (one sub-test per installed version,
+    // mirroring the goose/opencode resume arms). Replaces the M8
+    // `resume_from_ahr_gemini_gap`.
+    write_matrix(
+        &out_dir,
+        "gemini_resume_matrix.rs",
+        Matrix {
+            tool_ident: "gemini",
+            env_var: "AH_INSTALLED_GEMINI_VERSIONS",
+            per_install_fn: "run_resume_from_ahr_gemini_for_install",
+            fallback_fn: "run_resume_from_ahr_gemini_via_which",
+            top_level_test_prefix: "resume_from_ahr_gemini",
+            installs: &gemini_installs,
+        },
+    );
+
+    // Agent-Session-Scheme-Support SW4 — qwen resume arm. STEP-0 empirically
+    // found qwen (a Gemini CLI fork) DIVERGED from gemini: it persists a
+    // claude-code-style parentUuid JSONL at
+    // `~/.qwen/projects/<sanitize(cwd)>/chats/<sessionId>.jsonl` and resumes BY
+    // SESSION ID via `qwen -r <sessionId>` (NOT gemini's `--session-file`).
+    // `QwenSessionWriter` synthesizes that record log from an AHR and a real qwen
+    // binary resumes from it (one sub-test per installed version, mirroring the
+    // goose/opencode/gemini resume arms). Replaces the M8
+    // `resume_from_ahr_qwen_gap`.
+    write_matrix(
+        &out_dir,
+        "qwen_resume_matrix.rs",
+        Matrix {
+            tool_ident: "qwen",
+            env_var: "AH_INSTALLED_QWEN_VERSIONS",
+            per_install_fn: "run_resume_from_ahr_qwen_for_install",
+            fallback_fn: "run_resume_from_ahr_qwen_via_which",
+            top_level_test_prefix: "resume_from_ahr_qwen",
+            installs: &qwen_installs,
+        },
+    );
+
     // Agent-Test-Matrix-Completion M8 — native-TUI question matrix, LATEST
     // installed version only. Unlike the record/resume arms (one sub-test per
     // version), the native-TUI arm is expensive (real agent under a PTY), so it
