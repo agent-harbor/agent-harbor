@@ -1283,10 +1283,34 @@
       =fsSnapshotId=) plus a pure seek/resolution ViewModel
       (=webui/shared/src/viewmodel/recording-seek-vm.ts=) rather than
       regenerating the sibling public-repo client. The nearest-by-anchor/timestamp
-      resolution mirrors =resolve_fs_snapshot_for_moment=. Remaining slice: the
-      affordance mounts =DiffViewer= (diff at the moment) rather than the
-      full-tree =SnapshotBrowser=, which needs the session-wide snapshot/branch
-      list the read-only viewer does not fetch.
+      resolution mirrors =resolve_fs_snapshot_for_moment=.
+    - RESOLVED (webui-shared-snapshot-browser): the final slice — the **full-tree
+      =SnapshotBrowser= in the read-only WebUI viewer** — is delivered.
+      =SharedSessionTimeline= now also fetches the session-wide fs-snapshot list
+      (=apiClient.listSessionFsSnapshots= via a new =fetchFsSnapshots= boundary on
+      =SharedSessionRecordingBoundary=, wired in =shared/[id].tsx=), maps it onto
+      the =SnapshotBrowser= =snapshots= prop with the extracted, drift-free
+      =sessionFsSnapshotsToBrowserSnapshots= / =sessionFsSnapshotsToProviderStatus=
+      helpers (=webui/shared/src/viewmodel/snapshot-vm.ts=, now also consumed by
+      the authenticated Task Details viewer in =tasks/[id].tsx= so both viewers
+      map identically), and mounts the full-tree browser at the scrubbed moment
+      with =currentSnapshotId= bound to that moment's resolved =fsSnapshotId= — so
+      scrubbing highlights the snapshot as the "Current" tree node. It
+      *complements* (does not replace) the single-moment =DiffViewer=: the tree
+      gives whole-session context, the diff gives the file changes. Strictly
+      read-only — the browser is mounted =readOnly= (a new prop that suppresses
+      the per-snapshot "Create Branch" button while keeping the branch-point badge
+      for context) with no =onCreateBranch=/=onReclaim=/=onFootprintChange= and no
+      =recordedChanges=/=footprint= data, so the reclamation surface never renders
+      and the shared viewer gains no write action. Covered by
+      =snapshot-vm.test.ts= (mapping/VM) and =SharedSessionTimeline.test.tsx=
+      (scrub → tree renders with the correct snapshot active and no create-branch
+      /reclaim affordance reachable). Minor additive follow-up: the shared browser
+      is mounted with =branches={[]}= (=listSessionFsSnapshots= returns no named-branch
+      list), so it renders no branch side-panel — branch *points* still badge from
+      =usedInBranches=. This is at exact parity with the authenticated Task Details
+      viewer, which also passes =branches={[]}=; populating a real branch side-panel
+      is a shared, pre-existing enhancement for both viewers, not an M16 gap.
     - The correlated terminal moment carries the AgentFS snapshot id via the
       moment **label** (the =RecSnapshot= binary record has no dedicated string
       slot); =encode/decode_fs_snapshot_moment_label= own that convention. If a

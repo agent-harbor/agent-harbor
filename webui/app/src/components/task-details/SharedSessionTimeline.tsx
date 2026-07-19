@@ -14,27 +14,40 @@
  *   3. when the scrubbed moment carries (or resolves to the nearest) AgentFS
  *      filesystem-snapshot correlation, exposes a browse/diff affordance that
  *      reuses the existing `/snapshots/{id}` + `/diff` consumption via the
- *      injected `fetchSnapshotDiff` boundary and the shared `DiffViewer`.
+ *      injected `fetchSnapshotDiff` boundary and the shared `DiffViewer`; and
+ *   4. mounts the full-tree `SnapshotBrowser` (fed by the session-wide
+ *      `GET .../fs-snapshots` list via the injected `fetchFsSnapshots`
+ *      boundary), highlighting the scrubbed moment's resolved snapshot as the
+ *      "Current" node so a follower can browse the whole snapshot tree at that
+ *      moment — complementing, not replacing, the single-moment diff.
  *
- * Read-only: no branch-creation is wired (the scrubber renders no "Create
- * Branch" menu because its moments are not flagged branch points, and no
- * `onCreateBranch` handler is passed).
+ * Read-only: no branch-creation or reclamation is wired. The scrubber flags no
+ * moment as a branch point and no `onCreateBranch` handler is passed; the
+ * full-tree browser is mounted `readOnly` (its per-snapshot "Create Branch"
+ * button is suppressed) with no `onReclaim`/`onFootprintChange`/`recordedChanges`
+ * data, so the shared viewer gains no write action.
  */
 
 import { For, Show, createResource, createSignal } from 'solid-js';
 
 import { SessionTimelineScrubber } from './SessionTimelineScrubber';
 import { DiffViewer } from './DiffViewer';
+import { SnapshotBrowser } from './SnapshotBrowser';
 import {
   applySeekResponse,
   momentIndexToTimeline,
   type SeekResult,
 } from '@agent-harbor/webui-shared/viewmodel/recording-seek-vm';
+import {
+  sessionFsSnapshotsToBrowserSnapshots,
+  sessionFsSnapshotsToProviderStatus,
+} from '@agent-harbor/webui-shared/viewmodel/snapshot-vm';
 import type {
   RecordingMomentIndex,
   RecordingSeekRequest,
   RecordingSeekResponse,
 } from '@agent-harbor/webui-shared/lib/recording-api';
+import type { ListSessionFsSnapshotsResponse } from '@agent-harbor/rest-client';
 
 /**
  * The recording boundary the read-only viewer consumes. Kept as a prop so the
@@ -52,6 +65,13 @@ export interface SharedSessionRecordingBoundary {
    * shown.
    */
   fetchSnapshotDiff?: (snapshotId: string, against?: string) => Promise<string>;
+  /**
+   * Fetch the session-wide AgentFS filesystem-snapshot list (Session-Analytics
+   * M2/M4 shape, `GET /sessions/{id}/fs-snapshots`) backing the read-only
+   * full-tree `SnapshotBrowser`. When omitted, the tree browser is not shown
+   * (the scrubber + single-moment diff still work).
+   */
+  fetchFsSnapshots?: (sessionId: string) => Promise<ListSessionFsSnapshotsResponse>;
 }
 
 export interface SharedSessionTimelineProps {
@@ -74,6 +94,27 @@ export function SharedSessionTimeline(props: SharedSessionTimelineProps) {
     undefined,
   );
   const [diffLoading, setDiffLoading] = createSignal(false);
+
+  // Session-wide AgentFS filesystem-snapshot list backing the read-only
+  // full-tree browser. Fetched once per session; only when the boundary wires
+  // `fetchFsSnapshots`. A 404 (session without recorded changes) is swallowed so
+  // the viewer renders no browser rather than crashing.
+  const [fsSnapshots] = createResource(
+    () => (props.recording.fetchFsSnapshots ? props.sessionId : undefined),
+    id => props.recording.fetchFsSnapshots!(id),
+  );
+
+  const browserSnapshots = () => {
+    if (fsSnapshots.error) return [];
+    const resp = fsSnapshots();
+    if (!resp) return [];
+    return sessionFsSnapshotsToBrowserSnapshots(resp.snapshots, props.sessionId);
+  };
+
+  const browserProviderStatus = () => {
+    const resp = fsSnapshots();
+    return sessionFsSnapshotsToProviderStatus(resp?.snapshots ?? [], resp?.footprint.snapshotCount);
+  };
 
   const timeline = () => {
     // A session without a recording 404s on `/recording/moments`; swallow the
@@ -171,6 +212,31 @@ export function SharedSessionTimeline(props: SharedSessionTimelineProps) {
                       <DiffViewer content={d().content} filePath="" />
                     </div>
                   )}
+                </Show>
+
+                {/* Full-tree AgentFS SnapshotBrowser (Session-Sharing M16).
+                    Renders the whole session snapshot tree at the scrubbed
+                    moment, highlighting the moment's resolved snapshot as the
+                    "Current" node. Strictly read-only: no branch-creation and
+                    no reclamation callbacks are wired, so the browser exposes no
+                    write actions (see `readOnly`). Complements — does not
+                    replace — the single-moment diff above. */}
+                <Show when={browserSnapshots().length > 0}>
+                  <div
+                    class="mt-3"
+                    data-testid="shared-snapshot-browser"
+                    data-active-snapshot-id={st().fsSnapshotId ?? ''}
+                  >
+                    <SnapshotBrowser
+                      snapshots={browserSnapshots()}
+                      branches={[]}
+                      providerStatus={browserProviderStatus()}
+                      readOnly
+                      {...(st().fsSnapshotId !== undefined
+                        ? { currentSnapshotId: st().fsSnapshotId }
+                        : {})}
+                    />
+                  </div>
                 </Show>
               </div>
             )}

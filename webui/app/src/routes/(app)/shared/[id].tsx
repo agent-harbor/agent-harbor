@@ -36,6 +36,8 @@ function createRecordingBoundary(): SharedSessionRecordingBoundary {
       const response = await apiClient.diffSnapshots(snapshotId, against ?? snapshotId);
       return response.diff;
     },
+    // Session-wide fs-snapshot list backing the read-only full-tree browser.
+    fetchFsSnapshots: id => apiClient.listSessionFsSnapshots(id),
   };
 }
 

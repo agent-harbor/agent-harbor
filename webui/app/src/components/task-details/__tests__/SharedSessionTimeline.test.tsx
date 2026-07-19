@@ -18,6 +18,7 @@ import type {
   RecordingMomentIndex,
   RecordingSeekResponse,
 } from '@agent-harbor/webui-shared/lib/recording-api';
+import type { ListSessionFsSnapshotsResponse, SessionFsSnapshot } from '@agent-harbor/rest-client';
 
 // Milestone test-name anchor. `ah lint --check-tests` matches a Rust-style
 // `fn <name>(` signature; this Vitest suite implements the M16 verification:
@@ -132,5 +133,122 @@ describe('SharedSessionTimeline — read-only follower seek control', () => {
     await fireEvent.click(screen.getByTestId('moment-marker-m2'));
     await waitFor(() => expect(screen.getByTestId('scrubbed-terminal-grid')).toBeTruthy());
     expect(screen.queryByTestId('browse-fs-moment')).toBeNull();
+  });
+});
+
+// Milestone test-name anchor. `ah lint --check-tests` matches a Rust-style
+// `fn <name>(` signature; this Vitest suite implements the M16 verification:
+//   fn test_webui_follower_browses_full_snapshot_tree_at_moment() {}
+
+function recordedChange(overrides: Partial<SessionFsSnapshot> = {}): SessionFsSnapshot {
+  return {
+    id: 'fs-A',
+    ts: T / 1_000_000_000,
+    label: 'fs-A change',
+    provider: 'agentfs',
+    snapshot: {
+      id: 'ref-A',
+      contentId: 'content-A',
+      sizeBytes: 4096,
+      createdAt: '2026-04-16T12:00:00Z',
+    },
+    nominalBytes: 4096,
+    reportability: 'reportable',
+    branchable: true,
+    usedInBranches: [],
+    ...overrides,
+  };
+}
+
+const fsSnapshotList: ListSessionFsSnapshotsResponse = {
+  snapshots: [
+    // fs-A is already used by a branch → a branch point in the tree; proves the
+    // read-only browser suppresses its per-snapshot "Create Branch" affordance.
+    recordedChange({ id: 'fs-A', label: 'wrote src/main.rs', usedInBranches: ['exp/alt'] }),
+    recordedChange({ id: 'fs-B', label: 'ran cargo build' }),
+  ],
+  total: 2,
+  footprint: {
+    snapshotCount: 2,
+    totalNominalBytes: 8192,
+    totalReclaimableBytes: 0,
+    reclaimableReportable: false,
+  },
+};
+
+describe('SharedSessionTimeline — read-only full-tree SnapshotBrowser at a moment', () => {
+  afterEach(() => cleanup());
+
+  it('mounts the full-tree browser highlighting the scrubbed moment snapshot, with no write affordance', async () => {
+    const seek = vi.fn(
+      async (): Promise<RecordingSeekResponse> => ({
+        sessionId: 'shared-1',
+        moment: index.moments[2]!, // m2 → fsSnapshotId 'fs-B'
+        anchorByte: 200,
+        cols: 80,
+        rows: 24,
+        grid: ['seeked'],
+      }),
+    );
+    const fetchFsSnapshots = vi.fn(
+      async (sessionId: string): Promise<ListSessionFsSnapshotsResponse> => {
+        expect(sessionId).toBe('shared-1');
+        return fsSnapshotList;
+      },
+    );
+
+    render(() => (
+      <SharedSessionTimeline
+        sessionId="shared-1"
+        recording={{ fetchMoments: async () => index, seek, fetchFsSnapshots }}
+      />
+    ));
+
+    // Scrub to m2 (resolves to snapshot fs-B).
+    await waitFor(() => expect(screen.getByTestId('moment-marker-m2')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('moment-marker-m2'));
+
+    // The full-tree browser mounts, keyed to the scrubbed moment's snapshot.
+    const browser = await waitFor(() => screen.getByTestId('shared-snapshot-browser'));
+    expect(browser.getAttribute('data-active-snapshot-id')).toBe('fs-B');
+    expect(fetchFsSnapshots).toHaveBeenCalledTimes(1);
+
+    // Both snapshots render as tree nodes; the active one is flagged "Current".
+    expect(browser.textContent).toContain('wrote src/main.rs');
+    expect(browser.textContent).toContain('ran cargo build');
+    expect(browser.textContent).toContain('Current');
+
+    // Read-only: even though fs-A is a branch point, NO "Create Branch" button
+    // is reachable, and the reclamation (delete) surface is not rendered.
+    expect(screen.queryByText('Create Branch')).toBeNull();
+    expect(screen.queryByTestId('snapshot-reclamation')).toBeNull();
+    expect(screen.queryByTestId('reclamation-delete-selected')).toBeNull();
+    // The branch-point badge is preserved for context (read-only ≠ hidden).
+    expect(browser.textContent).toContain('Branch Point');
+  });
+
+  it('shows no tree browser when the boundary omits the fs-snapshot list', async () => {
+    const seek = vi.fn(
+      async (): Promise<RecordingSeekResponse> => ({
+        sessionId: 'shared-1',
+        moment: index.moments[2]!,
+        anchorByte: 200,
+        cols: 80,
+        rows: 24,
+        grid: ['seeked'],
+      }),
+    );
+
+    render(() => (
+      <SharedSessionTimeline
+        sessionId="shared-1"
+        recording={{ fetchMoments: async () => index, seek }}
+      />
+    ));
+
+    await waitFor(() => expect(screen.getByTestId('moment-marker-m2')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('moment-marker-m2'));
+    await waitFor(() => expect(screen.getByTestId('scrubbed-terminal-grid')).toBeTruthy());
+    expect(screen.queryByTestId('shared-snapshot-browser')).toBeNull();
   });
 });
