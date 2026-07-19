@@ -12,9 +12,23 @@
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Every release of `claude-code` and `codex` from the last two months must have working `session_file_agreement` coverage.  A newer CLI on developer or CI runners must NOT skip the test suite silently — every installed version runs to completion against a matching `agent-requests/<tool>/<ver>/` archive, and any missing archive fails LOUDLY with actionable guidance.
+  :initiative_goals: Every release of `claude-code` and `codex` from the last two months must have working `session_file_agreement` coverage.  A newer CLI on developer or CI runners must NOT skip the test suite silently — every installed version runs to completion against its resolved `agent-requests/<tool>/<ver>/` change-point archive, and an unresolvable version fails LOUDLY with actionable guidance.
   :related_specs: [[file:Agent-Request-Fixtures.milestones.org][Agent-Request-Fixtures.milestones.org]], [[file:AH-Lib-and-Packaging.milestones.org][AH-Lib-and-Packaging.milestones.org]], [[file:Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org][Windows-Sandbox-Path-Class-Enforcement.milestones.org]], [[file:../../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
   :END:
+
+  *ADDENDUM (change-point corpus redesign).* The =agent-requests/<tool>/<version>/tools.json=
+  corpus is a CHANGE-POINT corpus: an archive is committed only where an agent's
+  canonical tool schema first CHANGES (keyed by the first version carrying the new
+  schema), not one archive per version. A version without its own archive RESOLVES to
+  the archive at the latest archived version =<== it (the schema in effect). The
+  record-arm resolver =agent_archive_dir_for= performs this resolution; the coverage
+  gate =scripts/check-agent-archive-coverage.py= enforces resolvability + no-redundancy
+  + no-junk (with a documented allowlist for non-window capability-evidence fixtures);
+  and =scripts/capture-agent-archives.sh= captures on-change over the Nix window order.
+  See [[file:Agent-Request-Fixtures.md][Agent-Request-Fixtures.md]] "Change-point corpus model".
+  The M4/M5/M6 bodies below describe the earlier one-archive-per-version phrasing and are
+  kept as historical record; the resolution semantics now supersede the literal
+  "every installed version lacks a matching archive dir → fail" wording.
 
   *Problem statement.* On 2026-07-11 the campaign to bring the Windows
   test suite green landed `e987de0c7 fix(acp-client-tests): version-

@@ -2131,10 +2131,13 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         }
     }
 
-    // Multi-Version-Agent-Compatibility M4: verify the recorded scenario
-    // archive exists before doing any expensive spawn work. A newly installed
-    // version without a matching agent-requests/<tool>/<ver>/tools.json must
-    // fail LOUDLY here, not silently pass or drift into a confusing
+    // Multi-Version-Agent-Compatibility M4: verify the RESOLVED change-point
+    // archive exists before doing any expensive spawn work. Under the
+    // change-point corpus model `archive_dir` is `agent_archive_dir_for`'s
+    // RESOLVED directory — the archive at the latest archived in-window version
+    // `<=` this version (the schema in effect). If not even a prior change-point
+    // resolves (e.g. the baseline anchor is missing), this fails LOUDLY here
+    // with the `just record-agent-archive` hint, not silently or via a confusing
     // downstream assertion.
     if let (Some(archive_dir), Some(version)) = (&config.agent_archive_dir, &config.agent_version) {
         let tools_json = archive_dir.join("tools.json");
@@ -4482,12 +4485,249 @@ fn resolve_agent_binary_in_install(install_dir: &Path, tool: &str) -> Result<Pat
     );
 }
 
+/// Parse the chronological in-window version list assigned to `key` in
+/// `nix/agent-versions.nix` (e.g. `codex = [ "0.137.0" "0.138.0" ... ];`).
+///
+/// The list order is authoritative — it is NOT a naive semver sort. amp's
+/// `0.0.<epoch>-g<sha>` and grok's calendar/opaque tags break naive semver
+/// ordering, so the resolver trusts this order verbatim. Sibling attrs such as
+/// `codex-default`, `codex-sources`, `claude-code-sha256` are not matched
+/// because the key token must be immediately followed by ` =`.
 #[allow(dead_code)]
-/// Compute the archive dir for a `(tool, version)` cell — the M4 milestone
-/// requires this path to contain a `tools.json` recorded via
-/// `just record-agent-archive <tool> <version>`.
+fn parse_nix_version_list(text: &str, key: &str) -> Vec<String> {
+    fn collect_quoted(line: &str, out: &mut Vec<String>) {
+        let mut rest = line;
+        while let Some(open) = rest.find('"') {
+            let after = &rest[open + 1..];
+            let Some(close) = after.find('"') else { break };
+            out.push(after[..close].to_string());
+            rest = &after[close + 1..];
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut capturing = false;
+    for line in text.lines() {
+        if !capturing {
+            let trimmed = line.trim_start();
+            let Some(rest) = trimmed.strip_prefix(key) else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let Some(rest) = rest.strip_prefix('=') else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            if !rest.starts_with('[') {
+                continue;
+            }
+            capturing = true;
+            collect_quoted(&rest[1..], &mut out);
+            if rest.contains(']') {
+                break;
+            }
+        } else {
+            collect_quoted(line, &mut out);
+            if line.contains(']') {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The chronological in-window version order for `tool_slug`, read from
+/// `nix/agent-versions.nix`. Empty when the file or attr is missing.
+#[allow(dead_code)]
+fn nix_window_order(tool_slug: &str) -> Vec<String> {
+    let nix = workspace_root().join("nix").join("agent-versions.nix");
+    match std::fs::read_to_string(&nix) {
+        Ok(text) => parse_nix_version_list(&text, tool_slug),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Change-point resolution: given the requested `version`, the chronological
+/// `window_order`, and the set of `archived` version-dir names, return the
+/// archived in-window version whose window index is the GREATEST that is `<=`
+/// the requested version's window index — i.e. the schema in effect at the
+/// requested version. Returns `None` when the requested version is not in the
+/// window or no archived window version is at/before it (missing baseline).
+///
+/// Archived directories that are NOT in the window (allowlisted non-window
+/// capability fixtures such as `v0.16.1-acp`) are ignored here — they never
+/// participate in in-window resolution.
+#[allow(dead_code)]
+fn resolve_change_point(
+    version: &str,
+    window_order: &[String],
+    archived: &HashSet<String>,
+) -> Option<String> {
+    let req_idx = window_order.iter().position(|v| v == version)?;
+    let mut best: Option<usize> = None;
+    for (idx, candidate) in window_order.iter().enumerate() {
+        if idx > req_idx {
+            break;
+        }
+        if archived.contains(candidate) {
+            best = Some(idx);
+        }
+    }
+    best.map(|idx| window_order[idx].clone())
+}
+
+#[allow(dead_code)]
+/// Compute the archive dir for a `(tool, version)` cell under the CHANGE-POINT
+/// corpus model. An archive is committed only where the agent's tool schema
+/// first changes; a version WITHOUT its own archive resolves to the archive at
+/// the latest ARCHIVED in-window version `<=` it (the schema in effect).
+///
+/// Resolution order:
+/// 1. If the exact version has its own `tools.json`, use it (fast path; also
+///    covers allowlisted non-window fixtures whose exact version is installed).
+/// 2. Otherwise resolve to the change-point archive via the Nix window order.
+/// 3. On failure, return the (non-existent) exact dir so the caller's
+///    pre-check fails LOUDLY with the `just record-agent-archive` hint.
 fn agent_archive_dir_for(tool_slug: &str, version: &str) -> PathBuf {
-    workspace_root().join("agent-requests").join(tool_slug).join(version)
+    let root = workspace_root().join("agent-requests").join(tool_slug);
+    if root.join(version).join("tools.json").is_file() {
+        return root.join(version);
+    }
+    let window = nix_window_order(tool_slug);
+    let archived: HashSet<String> = std::fs::read_dir(&root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .collect();
+    match resolve_change_point(version, &window, &archived) {
+        Some(resolved) => {
+            tracing::info!(
+                "[{tool_slug}] version {version} resolved to change-point archive {resolved}"
+            );
+            root.join(resolved)
+        }
+        None => root.join(version),
+    }
+}
+
+/// Change-point archive resolution tests (Multi-Version-Agent-Compatibility).
+/// These are pure/filesystem tests — they do not spawn any agent binary — so
+/// they prove the resolver independently of the per-version matrix.
+#[cfg(test)]
+mod change_point_resolution_tests {
+    use super::{
+        agent_archive_dir_for, nix_window_order, parse_nix_version_list, resolve_change_point,
+    };
+    use std::collections::HashSet;
+
+    fn archived(versions: &[&str]) -> HashSet<String> {
+        versions.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_nix_list_without_matching_sibling_attrs() {
+        let text = "\
+  codex-default = \"0.144.1\";\n\
+  codex = [\n    \"0.137.0\"\n    \"0.140.0\"\n    \"0.144.0\"\n  ];\n\
+  codex-sources = { };\n";
+        assert_eq!(
+            parse_nix_version_list(text, "codex"),
+            vec!["0.137.0", "0.140.0", "0.144.0"]
+        );
+        // `codex-default` / `codex-sources` must NOT be matched by key "codex".
+        assert!(parse_nix_version_list(text, "codex-default").is_empty());
+    }
+
+    #[test]
+    fn resolves_to_latest_prior_change_point() {
+        let window: Vec<String> =
+            ["1.0.48", "1.0.49", "1.0.50", "1.0.51"].iter().map(|v| v.to_string()).collect();
+        // Only the baseline is archived → every later version resolves to it.
+        let arch = archived(&["1.0.48"]);
+        assert_eq!(
+            resolve_change_point("1.0.51", &window, &arch).as_deref(),
+            Some("1.0.48")
+        );
+        assert_eq!(
+            resolve_change_point("1.0.48", &window, &arch).as_deref(),
+            Some("1.0.48")
+        );
+        // Two change points → a middle version resolves to the prior one.
+        let arch = archived(&["1.0.48", "1.0.50"]);
+        assert_eq!(
+            resolve_change_point("1.0.49", &window, &arch).as_deref(),
+            Some("1.0.48")
+        );
+        assert_eq!(
+            resolve_change_point("1.0.50", &window, &arch).as_deref(),
+            Some("1.0.50")
+        );
+        assert_eq!(
+            resolve_change_point("1.0.51", &window, &arch).as_deref(),
+            Some("1.0.50")
+        );
+    }
+
+    #[test]
+    fn missing_baseline_is_unresolvable() {
+        let window: Vec<String> =
+            ["1.0.48", "1.0.49", "1.0.50"].iter().map(|v| v.to_string()).collect();
+        // No archived version at/before 1.0.49 → None (loud failure upstream).
+        let arch = archived(&["1.0.50"]);
+        assert_eq!(resolve_change_point("1.0.49", &window, &arch), None);
+        // A version outside the window never resolves.
+        assert_eq!(resolve_change_point("9.9.9", &window, &arch), None);
+    }
+
+    /// End-to-end against the REAL committed (pruned) change-point corpus: a
+    /// version WITHOUT its own archive must resolve to the correct prior
+    /// change-point directory that actually exists on disk. This is the
+    /// record-arm path `agent_archive_dir_for` takes for every matrix cell.
+    #[test]
+    fn real_corpus_resolves_uncaptured_versions_to_change_points() {
+        // copilot has a SINGLE change point (baseline 1.0.48); a late version
+        // with no own archive resolves to that single baseline.
+        let dir = agent_archive_dir_for("copilot", "1.0.70");
+        assert!(
+            dir.join("tools.json").is_file(),
+            "resolved copilot dir missing tools.json: {dir:?}"
+        );
+        assert_eq!(
+            dir.file_name().unwrap().to_string_lossy(),
+            "1.0.48",
+            "copilot 1.0.70 must resolve to the single baseline change-point 1.0.48"
+        );
+
+        // codex: 0.144.1 (redundant, pruned) resolves to change-point 0.144.0.
+        let dir = agent_archive_dir_for("codex", "0.144.1");
+        assert!(dir.join("tools.json").is_file());
+        assert_eq!(dir.file_name().unwrap().to_string_lossy(), "0.144.0");
+
+        // claude-code: a version BETWEEN change points resolves to the right
+        // prior schema. 2.1.150 lies between change points 2.1.142 and 2.1.152,
+        // so it must resolve to 2.1.142.
+        let dir = agent_archive_dir_for("claude-code", "2.1.150");
+        assert!(dir.join("tools.json").is_file());
+        assert_eq!(
+            dir.file_name().unwrap().to_string_lossy(),
+            "2.1.142",
+            "claude-code 2.1.150 (between change-points 2.1.142 and 2.1.152) must resolve to 2.1.142"
+        );
+
+        // opencode: 1.17.5 lies between change points 1.17.0 and 1.17.10 → 1.17.0.
+        let dir = agent_archive_dir_for("opencode", "1.17.5");
+        assert!(dir.join("tools.json").is_file());
+        assert_eq!(
+            dir.file_name().unwrap().to_string_lossy(),
+            "1.17.0",
+            "opencode 1.17.5 (between change-points 1.17.0 and 1.17.10) must resolve to 1.17.0"
+        );
+
+        // The window order must be non-empty for a gated agent (sanity).
+        assert!(!nix_window_order("claude-code").is_empty());
+    }
 }
 
 #[allow(dead_code)]

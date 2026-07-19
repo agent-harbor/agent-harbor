@@ -84,14 +84,33 @@ grok)
 esac
 LOG="$ROOT/tests/e2e-tests/acp-client-runs-scenario/target/session-file-agreement-logs/${NAME}-requests.jsonl"
 
-# Resolve the version list (args, else the Nix matrix's per-platform attrnames).
+# Resolve the version list. With args, capture exactly those (in the given
+# order). Otherwise read the CHRONOLOGICAL in-window order straight from the
+# `<agent> = [ ... ]` list in nix/agent-versions.nix. That order is
+# authoritative — NOT a naive semver sort and NOT `builtins.attrNames` (which
+# sorts alphabetically): amp's `0.0.<epoch>-g<sha>` and grok's calendar/opaque
+# tags break naive semver ordering, so the change-point walk must trust the Nix
+# list order verbatim.
 VERSIONS=("$@")
 if [ "${#VERSIONS[@]}" -eq 0 ]; then
-  mapfile -t VERSIONS < <(nix eval --json \
-    ".#legacyPackages.${SYS}.${AGENT}-versions" --apply 'builtins.attrNames' |
-    python3 -c 'import json,sys; [print(v) for v in json.load(sys.stdin)]')
+  mapfile -t VERSIONS < <(
+    python3 - "$AGENT" "$ROOT/nix/agent-versions.nix" <<'PY'
+import re, sys
+key, nix_path = sys.argv[1], sys.argv[2]
+text = open(nix_path, encoding="utf-8").read()
+m = re.search(r'^\s*' + re.escape(key) + r'\s*=\s*\[(.*?)\]\s*;', text, re.M | re.S)
+if m:
+    for v in re.findall(r'"([^"]+)"', m.group(1)):
+        print(v)
+PY
+  )
 fi
-echo "capturing ${#VERSIONS[@]} ${AGENT} version(s) on ${SYS}"
+echo "capturing ${#VERSIONS[@]} ${AGENT} version(s) on ${SYS} (change-point mode)"
+
+# Canonical (key-sorted) serialisation of a tools.json for change detection.
+canon_tools() {
+  python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])),sort_keys=True,separators=(",",":")))' "$1"
+}
 
 # ---- BUILD ONCE (the rule) -------------------------------------------------
 echo "=== build recorder (release) once ==="
@@ -100,7 +119,15 @@ RECORDER="$ROOT/target/release/ah-agent-archive-recorder"
 echo "=== build acp-client-runs-scenario test binary once ==="
 cargo build --tests -p acp-client-runs-scenario || exit 1
 
+# CHANGE-POINT CAPTURE: keep an archive only when a version's canonical
+# tools.json DIFFERS from the previous KEPT version's. Walk versions in Nix list
+# order; the first captured version is always the baseline change point. On an
+# unchanged version, the transiently-recorded archive + corpus entry are removed
+# so only change points remain committed.
 fail=0
+LAST_CANON="" # canonical tools of the last KEPT version ("" until baseline)
+LAST_VER=""   # the last KEPT version string
+LAST_NT=0     # tool count of the last KEPT version
 for V in "${VERSIONS[@]}"; do
   echo "=== [$V] resolve store path ==="
   STORE="$(nix build --no-link --print-out-paths \
@@ -132,6 +159,7 @@ for V in "${VERSIONS[@]}"; do
       fail=1
       continue
     }
+  # Record transiently, then decide whether this version is a change point.
   "$RECORDER" "$AGENT" "$V" --install-dir "$STORE" \
     --output-dir "$ARCHIVES" --corpus-dir "$CORPUS" >/dev/null ||
     {
@@ -139,8 +167,24 @@ for V in "${VERSIONS[@]}"; do
       fail=1
       continue
     }
-  NT="$(python3 -c "import json;print(len(json.load(open('$ARCHIVES/$AGENT/$V/tools.json'))))" 2>/dev/null)"
-  echo ">>> [$V] DONE tools=$NT"
+  TOOLS_JSON="$ARCHIVES/$AGENT/$V/tools.json"
+  NT="$(python3 -c "import json;print(len(json.load(open('$TOOLS_JSON'))))" 2>/dev/null)"
+  CUR_CANON="$(canon_tools "$TOOLS_JSON")"
+  if [ -n "$LAST_CANON" ] && [ "$CUR_CANON" = "$LAST_CANON" ]; then
+    # Unchanged from the last kept schema -> do NOT keep an archive for this
+    # version (it resolves to $LAST_VER at test time). Drop the transient dirs.
+    rm -rf "$ARCHIVES/$AGENT/$V" "$CORPUS/$AGENT/$V"
+    echo "--- [$V] unchanged, no archive (resolves to ${LAST_VER})"
+  else
+    if [ -z "$LAST_CANON" ]; then
+      echo ">>> [$V] KEPT (baseline: ${NT} tools)"
+    else
+      echo ">>> [$V] KEPT (schema changed: ${LAST_NT}->${NT} tools)"
+    fi
+    LAST_CANON="$CUR_CANON"
+    LAST_VER="$V"
+    LAST_NT="$NT"
+  fi
 done
 
 echo "=== ALL DONE (fail=$fail) ==="

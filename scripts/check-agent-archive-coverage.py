@@ -3,117 +3,126 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 """
-Multi-Version-Agent-Compatibility M6 + M7 coverage gate.
+Multi-Version-Agent-Compatibility archive gate — CHANGE-POINT model.
 
-Every claude-code and codex version enumerated by the rolling two-month
-compatibility window (see the milestone file
-``specs/Public/Multi-Version-Agent-Compatibility.milestones.org``) MUST
-have a recorded scenario archive at
-``agent-requests/<tool>/<version>/tools.json``.  Without it, M4's
-generator tests would fail at run time with a "record via
-``just record-agent-archive <tool> <version>``" hint.  This script
-front-loads that check to lint time so the coverage gap surfaces before
-tests even start.
+The ``agent-requests/<agent>/<version>/tools.json`` corpus archives each
+agent's LLM ``tools`` array. The corpus is a CHANGE-POINT corpus: an
+archive is committed only at the versions where an agent's canonical tool
+schema first CHANGES, keyed by the version where the new schema appears.
+A version WITHOUT its own archive resolves to the change-point archive at
+the latest archived version ``<=`` it (the schema in effect at that
+version). This matches the record-arm resolver
+``agent_archive_dir_for`` in
+``tests/e2e-tests/acp-client-runs-scenario/tests/session_file_ahr_agreement.rs``.
 
-Shared invariant across arms (M7).  The star topology has TWO test arms
-that iterate every installed version:
+The rolling two-month compatibility window (see the milestone file
+``specs/Public/Multi-Version-Agent-Compatibility.milestones.org``)
+enumerates each agent's in-window versions, in CHRONOLOGICAL order, in
+``nix/agent-versions.nix``. That order is authoritative — it is NOT a
+naive semver sort (amp's ``0.0.<epoch>-g<sha>`` and grok's calendar/opaque
+tags break naive semver ordering), so this gate trusts the Nix list order.
 
-  * ``session_file_ahr_agreement.rs`` (record arm, M4) — reads
-    ``agent-requests/<tool>/<version>/tools.json`` as the expected
-    scenario baseline.
-  * ``resume_from_ahr_matrix.rs``     (resume arm, M7) — records fresh
-    via mock-agent, converts AHR to native, seeds the resume session,
-    and verifies the first LLM request.  The archive dir is used only
-    as the "was this version covered?" gate; the resume assertions
-    themselves consume no per-version fixture.
+This gate enforces three change-point invariants, computed from the Nix
+window order plus the committed archives:
 
-Both arms therefore depend on the SAME per-version fixture shape — a
-single ``tools.json`` — so one archive-coverage check is enough.  If a
-future refactor adds resume-specific fixtures (e.g. a
-``resume.json``), extend ``missing_archives`` to require both shapes.
+  a. RESOLVABILITY — every in-window version resolves to some archived
+     version ``<=`` it. In particular the EARLIEST in-window version MUST
+     have its own archive (the baseline anchor); otherwise the earliest
+     versions cannot resolve. Any window version that cannot resolve is
+     reported.
 
-The tool versions are sourced from two files:
+  b. NO REDUNDANCY — no two CONSECUTIVE committed in-window archives (in
+     window order) have identical canonical (key-sorted) ``tools.json``.
+     A redundant archive is a committed "change point" that did not
+     actually change the schema, and is reported with the offending pair.
 
-* ``scripts/windows-devenv/toolchain-versions.env`` — the shell-style
-  env file consumed by ``windows-diy-sync.ps1``.  We parse the
-  ``DIY_CLAUDE_CODE_VERSIONS`` and ``DIY_CODEX_VERSIONS`` values via a
-  simple line-oriented scan.
-* ``nix/agent-versions.nix`` — the Nix attrset mirror consumed by
-  ``nix/package-sets/tools.nix``.  We parse the ``claude-code`` and
-  ``codex`` list literals via a regex.  A full Nix AST parser is
-  overkill for this file's constrained shape.
+  c. NO JUNK — every directory under ``agent-requests/<agent>/`` is either
+     a real in-window version for a known agent slug, or an entry on the
+     documented ALLOWLIST of intentional non-window capability-evidence
+     fixtures. Out-of-window / unknown-agent / mis-named directories
+     (e.g. ``unknown``, ``test``, ``8.14.1`` under codex, stray
+     ``claude/`` or ``gemini-cli/`` slugs) are reported.
 
-The union of the two lists is what M4 iterates: a Windows shard sees the
-env-file values, a Nix shard sees the Nix-file values, and both must
-compile against the same ``agent-requests/`` tree.  Any version listed
-in either source without a matching ``tools.json`` fails the gate.
+The record arm (``session_file_ahr_agreement.rs``) and the resume arm
+(``resume_from_ahr_matrix.rs``) both consume the SAME per-version fixture
+shape (a single ``tools.json``, resolved to its change point), so this one
+gate covers both.
 
-On success the script prints ``ok`` and exits 0; on failure it prints
-one line per missing archive followed by an actionable ``just
-record-agent-archive <tool> <version>`` hint and exits 1.
+On success the script prints ``ok`` and exits 0; on failure it prints one
+line per violation with an actionable hint and exits 1.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ENV_FILE = REPO_ROOT / "scripts" / "windows-devenv" / "toolchain-versions.env"
 DEFAULT_NIX_FILE = REPO_ROOT / "nix" / "agent-versions.nix"
 DEFAULT_ARCHIVES_DIR = REPO_ROOT / "agent-requests"
 
-# Maps the (env_key, nix_attr) pair to the agent-requests slug that the
-# archive lives under. The env key names and nix attribute names differ
-# by design: env is shell-style ALL_CAPS, nix is kebab-case.
+# Maps (env_key, nix_attr, agent-requests slug). The env key names (shell-style
+# ALL_CAPS) and nix attribute names (kebab-case) differ by design.
 TOOLS: Sequence[tuple[str, str, str]] = (
     ("DIY_CLAUDE_CODE_VERSIONS", "claude-code", "claude-code"),
     ("DIY_CODEX_VERSIONS", "codex", "codex"),
-    # opencode is a Nix-only agent: it has no Windows DIY sync, so the env-file
-    # key is absent (parse_env_versions returns []) and the version list comes
-    # solely from the `opencode` attr in nix/agent-versions.nix.
     ("DIY_OPENCODE_VERSIONS", "opencode", "opencode"),
-    # goose is likewise a Nix-only agent (no Windows DIY sync); its version list
-    # comes solely from the `goose` attr in nix/agent-versions.nix.
     ("DIY_GOOSE_VERSIONS", "goose", "goose"),
-    # gemini is likewise a Nix-only agent (no Windows DIY sync); its version list
-    # comes solely from the `gemini` attr in nix/agent-versions.nix.
     ("DIY_GEMINI_VERSIONS", "gemini", "gemini"),
-    # qwen (a Gemini CLI fork) is likewise a Nix-only agent (no Windows DIY sync);
-    # its version list comes solely from the `qwen` attr in nix/agent-versions.nix.
     ("DIY_QWEN_VERSIONS", "qwen", "qwen"),
-    # copilot (GitHub Copilot CLI) is likewise a Nix-only agent (no Windows DIY
-    # sync); its version list comes solely from the `copilot` attr in
-    # nix/agent-versions.nix.
     ("DIY_COPILOT_VERSIONS", "copilot", "copilot"),
-    # amp (Sourcegraph Amp) is likewise a Nix-only agent (no Windows DIY sync);
-    # its version list comes solely from the `amp` attr in
-    # nix/agent-versions.nix (a cadence-capped latest-per-day slice — see
-    # AMP_WINDOW_CADENCE in scripts/agent_versions_common.py).
     ("DIY_AMP_VERSIONS", "amp", "amp"),
-    # grok (xAI CLI) is likewise a Nix-only agent (vendor CDN, no Windows DIY
-    # sync); its version list comes solely from the `grok` attr in
-    # nix/agent-versions.nix (a forward-capture slice of the current minor).
     ("DIY_GROK_VERSIONS", "grok", "grok"),
 )
 
-# Agents intentionally EXEMPT from the request-archive coverage gate, mapped to
-# the documented rationale. This is an EXPLICIT, logged exemption — not a silent
-# omission from ``TOOLS`` — so the coverage rationale is auditable at lint time.
-#
-# cursor (Cursor CLI / cursor-agent): cursor speaks its OWN Connect/protobuf wire
-# (`agent.v1.AgentService/RunSSE`) and carries its tool schema CLIENT-SIDE — it
-# never emits an OpenAI/Anthropic-shaped `tools` request on the wire — so
-# `scripts/extract-agent-request.py` / `capture-agent-archives.sh` cannot produce
-# a cursor request archive the way amp/copilot/codex do. Fabricating one would be
-# a lie about the wire. Cursor's per-version agreement is instead asserted on the
-# ScenarioExpectation basis (`session_file_agreement_cursor` in
-# session_file_ahr_agreement.rs) via the transparent connect-redirect MITM plus
-# the proxy→AHR tool-event broadcast (`cursor_proto` mock), which pins
-# `agent_archive_dir: None` and skips the M4 archive-existence pre-check.
+# Known gated slugs (for the NO-JUNK unknown-slug check).
+KNOWN_SLUGS = {slug for _, _, slug in TOOLS}
+
+# Documented ALLOWLIST of intentional NON-WINDOW fixtures kept as capability
+# evidence (consumed by the version-aware question-capability registry tests in
+# crates/ah-scenario-format + crates/llm-api-proxy). Each entry is referenced by
+# its exact version string in those tests / the registry
+# (crates/ah-scenario-format/src/agent_question/capabilities.rs), so it is an
+# EXPLICIT, auditable exception to the in-window NO-JUNK rule — never a silent
+# skip. These directories are exempt from the resolvability / redundancy checks
+# (they are not part of any agent's rolling window).
+ALLOWLIST: dict[str, set[str]] = {
+    # ACP adapter build of Claude Code: the older -acp build does NOT surface
+    # AskUserQuestion — evidence for capabilities.rs + capability_registry_fixtures.rs.
+    "claude-code": {"v0.16.1-acp"},
+    # ACP adapter builds of Codex — request_user_input present across -acp builds.
+    # Referenced by capability_registry_fixtures.rs / capability_model_cm1.rs /
+    # request_user_input_genuine_question_e2e.rs.
+    "codex": {"v0.9.2-acp", "v0.11.1-acp"},
+    # OpenCode `question` tool: present in 1.2.27 and 8.14.1, DROPPED in 1.14.35.
+    # Historical capability evidence (capabilities.rs VersionScope + tests).
+    "opencode": {"1.2.27", "1.14.35", "8.14.1"},
+    # Qwen 0.14.5 declares a Claude-shaped `ask_user_question` tool — the
+    # capability evidence referenced by the registry survey + agent_types.rs.
+    "qwen": {"0.14.5"},
+}
+
+# ALLOWLISTED stray-slug directories. `agent-requests/gemini-cli/0.40.1` is the
+# Gemini `ask_user` capability fixture: QuestionAgent::Gemini.fixture_key()
+# returns "gemini-cli" (NOT "gemini"), so the capability survey in
+# capability_registry_fixtures.rs reads it from this exact slug. The rolling
+# window itself lives under the `gemini` slug. Kept + allowlisted here so the
+# NO-JUNK check does not flag the (deliberately) mis-named survey fixture.
+ALLOWLIST_SLUGS: dict[str, set[str]] = {
+    "gemini-cli": {"0.40.1"},
+}
+
+# Agents intentionally EXEMPT from the archive gate entirely, with rationale.
+# cursor (Cursor CLI / cursor-agent) speaks its OWN Connect/protobuf wire and
+# carries its tool schema CLIENT-SIDE — it never emits an OpenAI/Anthropic-shaped
+# `tools` request, so no request archive can be produced the way amp/copilot/codex
+# do. Its per-version agreement is asserted on the ScenarioExpectation basis
+# (session_file_agreement_cursor), which pins agent_archive_dir: None.
 EXEMPT_TOOLS: Sequence[tuple[str, str]] = (
     (
         "cursor",
@@ -123,23 +132,17 @@ EXEMPT_TOOLS: Sequence[tuple[str, str]] = (
     ),
 )
 
-# Match a Nix list literal like `foo = [ "1.2.3" "4.5.6" ];`. The value
-# capture is intentionally non-greedy so we stop at the closing bracket
-# on the same or a later line. Multiline mode lets `.` cross newlines.
 _NIX_LIST_RE = re.compile(
-    r'^\s*(?P<key>[a-zA-Z_][a-zA-Z0-9_-]*)\s*=\s*\[(?P<body>.*?)\]\s*;',
+    r"^\s*(?P<key>[a-zA-Z_][a-zA-Z0-9_-]*)\s*=\s*\[(?P<body>.*?)\]\s*;",
     re.MULTILINE | re.DOTALL,
 )
 
 
 def parse_env_versions(env_path: Path, key: str) -> list[str]:
-    """Extract the comma-separated list assigned to ``key`` in a shell env file.
-
-    Ignores lines starting with ``#`` and blank lines. Returns an empty
-    list if the key is present but empty, or if the key is missing entirely
-    (callers can distinguish the two by asking whether the key was found).
-    """
+    """Extract the comma-separated list assigned to ``key`` in a shell env file."""
     prefix = f"{key}="
+    if not env_path.is_file():
+        return []
     for raw_line in env_path.read_text(encoding="utf-8").splitlines():
         stripped = raw_line.lstrip()
         if not stripped or stripped.startswith("#"):
@@ -154,136 +157,182 @@ def parse_env_versions(env_path: Path, key: str) -> list[str]:
 
 
 def parse_nix_versions(nix_path: Path, key: str) -> list[str]:
-    """Extract the list of strings assigned to ``key`` in the Nix attrset."""
+    """Extract the ORDERED list of version strings assigned to ``key`` in the
+    Nix attrset. The list order is chronological and authoritative."""
     text = nix_path.read_text(encoding="utf-8")
     for match in _NIX_LIST_RE.finditer(text):
         if match.group("key") != key:
             continue
-        body = match.group("body")
-        # Match every double-quoted string literal in the list body. Nix
-        # supports ``''..''`` strings too but the version file uses double
-        # quotes throughout by convention.
-        return re.findall(r'"([^"]+)"', body)
+        return re.findall(r'"([^"]+)"', match.group("body"))
     return []
 
 
-def collect_versions(
-    env_path: Path,
-    nix_path: Path,
-) -> dict[str, set[str]]:
-    """Return {tool_slug: {version, ...}} unioned across env + Nix sources."""
-    versions: dict[str, set[str]] = {}
-    for env_key, nix_key, slug in TOOLS:
-        env_versions = parse_env_versions(env_path, env_key)
-        nix_versions = parse_nix_versions(nix_path, nix_key)
-        versions[slug] = set(env_versions) | set(nix_versions)
-    return versions
+def canonical_tools(tools_json: Path) -> str:
+    """Canonical (key-sorted) serialisation of a tools.json for comparison.
+    The committed archives are already canonicalised by the recorder; this
+    normalises any incidental whitespace so the compare is content-based."""
+    with tools_json.open(encoding="utf-8") as handle:
+        return json.dumps(json.load(handle), sort_keys=True, separators=(",", ":"))
 
 
-def missing_archives(
-    versions: dict[str, set[str]],
-    archives_dir: Path,
-) -> list[tuple[str, str, Path]]:
-    """Return [(tool_slug, version, expected_path), ...] for missing archives."""
-    missing: list[tuple[str, str, Path]] = []
-    for tool_slug, tool_versions in versions.items():
-        for version in sorted(tool_versions, key=semver_key):
-            archive_path = archives_dir / tool_slug / version / "tools.json"
-            if not archive_path.is_file():
-                missing.append((tool_slug, version, archive_path))
-    return missing
+def archived_versions(agent_dir: Path) -> set[str]:
+    """The set of version directories present under an agent's archive dir."""
+    if not agent_dir.is_dir():
+        return set()
+    return {p.name for p in agent_dir.iterdir() if p.is_dir()}
 
 
-def semver_key(version: str) -> tuple[int, ...]:
-    """Best-effort numeric sort key. Falls back to a tail of infinity on
-    non-numeric segments so mixed semver / opaque tags still sort stably."""
-    key: list[int] = []
-    for part in version.split("."):
-        try:
-            key.append(int(part))
-        except ValueError:
-            key.append(sys.maxsize)
-    return tuple(key)
+def check_agent(
+    slug: str,
+    window: list[str],
+    env_versions: list[str],
+    agent_dir: Path,
+) -> list[str]:
+    """Return the list of violation lines for one gated agent (empty = ok)."""
+    problems: list[str] = []
+    allow = ALLOWLIST.get(slug, set())
+    present = archived_versions(agent_dir)
 
+    def has_archive(version: str) -> bool:
+        return (agent_dir / version / "tools.json").is_file()
 
-def format_missing_report(
-    missing: Iterable[tuple[str, str, Path]],
-    archives_dir: Path,
-) -> str:
-    lines: list[str] = []
-    lines.append(
-        "error: agent-requests archive coverage is incomplete for the "
-        "Multi-Version-Agent-Compatibility rolling window."
-    )
-    lines.append("")
-    lines.append(f"Archives root: {archives_dir}")
-    lines.append("Missing archives (source: toolchain-versions.env + agent-versions.nix):")
-    for tool_slug, version, expected_path in missing:
-        try:
-            rel = expected_path.relative_to(REPO_ROOT)
-        except ValueError:
-            rel = expected_path
-        lines.append(f"  - {tool_slug} {version}: expected {rel}")
-    lines.append("")
-    lines.append("Record each missing archive via one of:")
-    seen: set[tuple[str, str]] = set()
-    for tool_slug, version, _ in missing:
-        pair = (tool_slug, version)
-        if pair in seen:
+    # In-window versions that have their own committed archive, in window order.
+    committed_window = [v for v in window if has_archive(v)]
+
+    # --- (a) RESOLVABILITY -------------------------------------------------
+    # Every in-window version (Nix window ∪ env-file window) must resolve to an
+    # archived window version at or before it. Walk window order tracking the
+    # most recent archived version; any version seen before the first archive is
+    # unresolvable (the baseline anchor is missing).
+    resolvable: dict[str, str | None] = {}
+    latest_archive: str | None = None
+    for version in window:
+        if has_archive(version):
+            latest_archive = version
+        resolvable[version] = latest_archive
+
+    check_versions = list(dict.fromkeys(window + env_versions))
+    for version in check_versions:
+        resolved = resolvable.get(version)
+        if version not in window:
+            # An env-file version outside the Nix window: resolvable only if it
+            # matches a window version exactly (handled above) — otherwise flag.
+            problems.append(
+                f"{slug} {version}: listed in the Windows DIY env file but absent "
+                f"from the Nix window order (nix/agent-versions.nix); cannot resolve."
+            )
             continue
-        seen.add(pair)
-        lines.append(f"    just record-agent-archive {tool_slug} {version}")
-    lines.append("")
-    lines.append(
-        "Or drop the version from DIY_{CLAUDE_CODE,CODEX}_VERSIONS "
-        "in scripts/windows-devenv/toolchain-versions.env and from "
-        "nix/agent-versions.nix if it is no longer in the rolling window."
-    )
-    return "\n".join(lines)
+        if resolved is None:
+            problems.append(
+                f"{slug} {version}: no archived change-point at or before this "
+                f"in-window version (the earliest in-window version must have its "
+                f"own agent-requests/{slug}/<version>/tools.json baseline anchor). "
+                f"Record it with:  just record-agent-archive {slug} {window[0]}"
+            )
+
+    # --- (b) NO REDUNDANCY -------------------------------------------------
+    prev_version: str | None = None
+    prev_canon: str | None = None
+    for version in committed_window:
+        cur_canon = canonical_tools(agent_dir / version / "tools.json")
+        if prev_canon is not None and cur_canon == prev_canon:
+            problems.append(
+                f"{slug} {version}: redundant archive — its canonical tools.json is "
+                f"IDENTICAL to the previous committed change-point {prev_version}. "
+                f"A change-point archive must actually change the schema. Remove "
+                f"agent-requests/{slug}/{version}/ (it resolves to {prev_version})."
+            )
+        prev_version, prev_canon = version, cur_canon
+
+    # --- (c) NO JUNK -------------------------------------------------------
+    window_set = set(window)
+    for version in sorted(present):
+        if version in window_set or version in allow:
+            continue
+        problems.append(
+            f"{slug} {version}: junk archive directory — not an in-window version "
+            f"(nix/agent-versions.nix) and not on the documented ALLOWLIST. "
+            f"Remove agent-requests/{slug}/{version}/, or add it to the ALLOWLIST "
+            f"in scripts/check-agent-archive-coverage.py if it is an intentional "
+            f"non-window capability fixture."
+        )
+
+    return problems
+
+
+def check_stray_slugs(archives_dir: Path, problems: list[str]) -> None:
+    """Flag whole directories under agent-requests/ whose slug is neither a known
+    gated agent, the exempt cursor agent, nor an allowlisted stray survey slug."""
+    if not archives_dir.is_dir():
+        return
+    exempt_slugs = {slug for slug, _ in EXEMPT_TOOLS}
+    for entry in sorted(archives_dir.iterdir()):
+        if not entry.is_dir():
+            continue
+        slug = entry.name
+        if slug in KNOWN_SLUGS or slug in exempt_slugs:
+            continue
+        allow = ALLOWLIST_SLUGS.get(slug)
+        if allow is None:
+            problems.append(
+                f"{slug}/: unknown agent slug — not a known gated agent, not the "
+                f"exempt cursor agent, and not an allowlisted survey slug. Remove "
+                f"agent-requests/{slug}/ (real agent slugs: {sorted(KNOWN_SLUGS)})."
+            )
+            continue
+        for version in sorted(archived_versions(entry)):
+            if version not in allow:
+                problems.append(
+                    f"{slug} {version}: junk directory under an allowlisted stray "
+                    f"survey slug. Allowlisted for {slug}: {sorted(allow)}. "
+                    f"Remove agent-requests/{slug}/{version}/."
+                )
 
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Assert every claude-code / codex version listed in "
-            "toolchain-versions.env + agent-versions.nix has a "
-            "recorded agent-requests archive."
+            "Assert the agent-requests change-point corpus is resolvable, "
+            "non-redundant, and free of junk directories."
         ),
     )
-    parser.add_argument(
-        "--env-file",
-        type=Path,
-        default=DEFAULT_ENV_FILE,
-        help=f"Path to toolchain-versions.env (default: {DEFAULT_ENV_FILE}).",
-    )
-    parser.add_argument(
-        "--nix-file",
-        type=Path,
-        default=DEFAULT_NIX_FILE,
-        help=f"Path to agent-versions.nix (default: {DEFAULT_NIX_FILE}).",
-    )
-    parser.add_argument(
-        "--archives-dir",
-        type=Path,
-        default=DEFAULT_ARCHIVES_DIR,
-        help=f"Path to the agent-requests/ root (default: {DEFAULT_ARCHIVES_DIR}).",
-    )
+    parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV_FILE)
+    parser.add_argument("--nix-file", type=Path, default=DEFAULT_NIX_FILE)
+    parser.add_argument("--archives-dir", type=Path, default=DEFAULT_ARCHIVES_DIR)
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv if argv is not None else sys.argv[1:])
 
-    # Log the explicit archive-coverage exemptions so the rationale is visible in
-    # lint output (never a silent skip).
     for slug, reason in EXEMPT_TOOLS:
         print(f"exempt: {slug} — {reason}", file=sys.stderr)
 
-    versions = collect_versions(args.env_file, args.nix_file)
-    missing = missing_archives(versions, args.archives_dir)
+    problems: list[str] = []
+    for env_key, nix_attr, slug in TOOLS:
+        window = parse_nix_versions(args.nix_file, nix_attr)
+        env_versions = parse_env_versions(args.env_file, env_key)
+        if not window:
+            problems.append(
+                f"{slug}: no version window found in {args.nix_file} (attr {nix_attr})."
+            )
+            continue
+        problems.extend(
+            check_agent(slug, window, env_versions, args.archives_dir / slug)
+        )
 
-    if missing:
-        print(format_missing_report(missing, args.archives_dir), file=sys.stderr)
+    check_stray_slugs(args.archives_dir, problems)
+
+    if problems:
+        print(
+            "error: agent-requests change-point corpus violates the "
+            "Multi-Version-Agent-Compatibility invariants:",
+            file=sys.stderr,
+        )
+        print("", file=sys.stderr)
+        print(f"Archives root: {args.archives_dir}", file=sys.stderr)
+        for line in problems:
+            print(f"  - {line}", file=sys.stderr)
         return 1
 
     print("ok")

@@ -106,6 +106,42 @@ watch.
   (either a genuine tool change to record, or a bug in canonicalization to fix — never
   "ignore the churn").
 
+### Change-point corpus model (rolling window)
+
+For the rolling multi-version compatibility window (`nix/agent-versions.nix`), the
+canonical `agent-requests/<agent>/<version>/tools.json` corpus is a **change-point
+corpus**, not one-archive-per-version. An archive is committed **only at the
+versions where an agent's canonical tool schema first CHANGES**, keyed by the
+version where the new schema appears. This follows directly from the
+material-change semantics above: consecutive versions with byte-identical
+canonical tool definitions collapse to a single archive.
+
+- **Resolution.** A version WITHOUT its own archive resolves to the change-point
+  archive at the **latest archived version `<=` it** — the schema in effect at
+  that version. The record-arm resolver `agent_archive_dir_for`
+  (`tests/e2e-tests/acp-client-runs-scenario/tests/session_file_ahr_agreement.rs`)
+  implements this against the chronological Nix window order. Example: with
+  claude-code change points at 2.1.142 and 2.1.152, version 2.1.150 resolves to
+  the 2.1.142 archive.
+- **Capture-on-change.** `scripts/capture-agent-archives.sh` walks the versions
+  in `nix/agent-versions.nix` **list order** (authoritative and chronological —
+  NOT a naive semver sort; amp's `0.0.<epoch>-g<sha>` and grok's calendar/opaque
+  tags break naive semver ordering) and keeps an archive for a version only when
+  its canonical `tools.json` differs from the previous kept version's; unchanged
+  versions are logged and skipped.
+- **Coverage gate.** `scripts/check-agent-archive-coverage.py` enforces three
+  change-point invariants over the Nix window order plus the committed archives:
+  (a) **resolvability** — every in-window version resolves to some archived
+  version `<=` it (so the earliest in-window version must have its own baseline
+  archive); (b) **no redundancy** — no two consecutive committed in-window
+  archives have identical canonical `tools.json`; (c) **no junk** — every
+  directory under `agent-requests/<agent>/` is a real in-window version or an
+  entry on a documented allowlist. The allowlist carries intentional NON-WINDOW
+  capability-evidence fixtures (e.g. the `-acp` adapter captures, OpenCode's
+  `question`-tool history, and the `gemini-cli/0.40.1` survey fixture) consumed
+  by the version-aware question-capability registry tests. `cursor` stays exempt
+  (client-side tool schema; no wire-logged `tools` request).
+
 ## Relationship to Agent Question Automation
 
 These fixtures are how we keep the [`agentQuestion`](Agent-Question-Automation.md) per-agent
