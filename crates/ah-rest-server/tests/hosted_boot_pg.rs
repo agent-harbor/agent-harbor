@@ -35,7 +35,9 @@
 //!     agent-execution routes (`/api/v1/version`, `/vm-sessions/launch`) are NOT
 //!     bounced by the front-door layer: they reach their handlers (the front-door
 //!     passes `/api/*` and bare agent-execution paths through), proving the
-//!     unification kept the durable-HA / agent-execution surface intact.
+//!     unification kept the durable-HA / agent-execution surface intact. It also
+//!     proves a real platform cookie resolves through the forced-RLS request pool
+//!     and can reach `/api/v1/tasks`; the in-memory readiness store is not involved.
 //!
 //! All three boot through the SAME shared forced-RLS path the production
 //! `ah-rest-server` uses (`ah_platform_api::hosted_boot::boot_hosted_serving_cell`
@@ -616,6 +618,25 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
         .expect("pre-boot to create the per-run schema + roles");
     let serving_url = test_support::prepare_request_login(&admin, &url, &names).await;
 
+    let seed = schema_pool(&url, &names).await;
+    let web_user = create_user(&seed, &format!("webui-{}@example.test", uniq())).await;
+    let web_org = create_org(&seed, &format!("webui-org-{}", uniq()), &web_user).await;
+    let raw_session = format!("hosted-cookie-{}", uniq());
+    let csrf_token = format!("csrf-{}", uniq());
+    sqlx::query(
+        "INSERT INTO auth_sessions \
+         (id_hash, user_id, auth_level, csrf_token, acting_org_id, expires_at) \
+         VALUES ($1, $2, 'authenticated', $3, $4::uuid, NOW() + INTERVAL '15 minutes')",
+    )
+    .bind(ah_auth::hash_session_id(&raw_session))
+    .bind(&web_user)
+    .bind(&csrf_token)
+    .bind(&web_org)
+    .execute(&seed)
+    .await
+    .expect("seed real hosted WebUI cookie session");
+    seed.close().await;
+
     // Boot the FULL real ah-rest-server through the production `Server::new` path
     // with the real-hosted surface enabled (multi-tenant + platform + PG, NOT the
     // readiness fixtures), with the per-run-unique PgNames seam.
@@ -634,6 +655,12 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
             sso_secrets_kek: Some(test_sso_kek()),
             canonical_origin: None,
             marketing_root: None,
+            executor_svid_ca_cert_path: None,
+            executor_svid_ca_key_path: None,
+            executor_trust_domain: None,
+            executor_gateway_url: None,
+            byo_executor_enabled: false,
+            managed_executor_enabled: false,
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -684,6 +711,22 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
     assert!(
         version_ok,
         "the agent-execution `/api/v1/version` route must stay reachable on the unified hosted server",
+    );
+
+    let tasks = client
+        .get(format!("{base}/api/v1/tasks"))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .send()
+        .await
+        .expect("real hosted cookie request reaches unified task API");
+    assert_eq!(
+        tasks.status(),
+        StatusCode::OK,
+        "a real platform cookie must resolve its authoritative org through the request-role pool"
     );
 
     // The bare `/vm-sessions/launch` agent-execution route is reachable: the

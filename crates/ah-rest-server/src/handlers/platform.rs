@@ -28,6 +28,9 @@ pub struct PlatformCapabilitiesResponse {
     /// Whether managed executor provisioning is available
     #[serde(rename = "managedExecutors")]
     pub managed_executors: bool,
+    /// Whether operator-supplied executor enrollment and task placement is available.
+    #[serde(rename = "byoExecutors")]
+    pub byo_executors: bool,
     /// Whether server-side PDF conversation export is configured
     #[serde(rename = "pdfExport")]
     pub pdf_export: bool,
@@ -46,6 +49,7 @@ pub async fn get_capabilities(State(state): State<AppState>) -> Json<PlatformCap
             billing: false,
             teams: false,
             managed_executors: false,
+            byo_executors: false,
             pdf_export: state.pdf_renderer.is_some(),
         });
     }
@@ -61,7 +65,8 @@ pub async fn get_capabilities(State(state): State<AppState>) -> Json<PlatformCap
         auth: true,
         billing: config.platform.billing_service_url.is_some(),
         teams: true,
-        managed_executors: true,
+        managed_executors: config.platform.managed_executor_enabled,
+        byo_executors: config.platform.byo_executor_enabled,
         pdf_export: state.pdf_renderer.is_some(),
     })
 }

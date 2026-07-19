@@ -168,6 +168,12 @@ fn hosted_config(db_url: &str) -> ServerConfig {
             sso_secrets_kek: Some((vec![0x42u8; 32], "hosted-rls-boot-test-kek-v1".to_string())),
             canonical_origin: None,
             marketing_root: None,
+            executor_svid_ca_cert_path: None,
+            executor_svid_ca_key_path: None,
+            executor_trust_domain: None,
+            executor_gateway_url: None,
+            byo_executor_enabled: false,
+            managed_executor_enabled: false,
         },
         ..Default::default()
     }

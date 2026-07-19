@@ -28,9 +28,9 @@
 //!   claims the `executor_id` row (this store) and then reclaims that executor's
 //!   in-flight command claims (see [`crate::commands`]).
 //!
-//! Ownership is committed **only after** the executor's auth + `Hello`
-//! succeeds: the real connection handler claims the gateway entry once the
-//! `Hello` is acknowledged, never during the bare QUIC handshake.
+//! Ownership is committed only after certificate and `Hello` validation, but
+//! before `HelloAck` publishes the connection as usable. This prevents two
+//! gateways from acknowledging the same executor concurrently.
 
 use sqlx::{AnyPool, Row};
 
@@ -45,6 +45,10 @@ pub struct ExecutorGateway {
     pub owner_node: Option<String>,
     pub epoch: i64,
     pub lease_deadline: Option<String>,
+    /// Tenant authorized by the exact SVID on the current hosted connection.
+    pub tenant_id: Option<String>,
+    /// Exact issued-SVID serial on the current hosted connection.
+    pub svid_serial: Option<String>,
 }
 
 /// Errors specific to the gateway coordinator.
@@ -218,6 +222,47 @@ impl<'a> ExecutorGatewayStore<'a> {
         })
     }
 
+    /// Claim a hosted executor connection and bind the winning lease to the
+    /// exact active SVID authority used at the mTLS handshake. Placement only
+    /// considers these bound rows, never an unqualified executor id.
+    pub async fn claim_authorized(
+        &self,
+        cell_id: &str,
+        executor_id: &str,
+        node_id: &str,
+        ttl_secs: i64,
+        tenant_id: &str,
+        svid_serial: &str,
+    ) -> GatewayResult<GatewayClaim> {
+        let claim = self.claim(cell_id, executor_id, node_id, ttl_secs).await?;
+        if claim.claimed {
+            let sql = portable(
+                self.pool,
+                r#"
+                UPDATE executor_gateways
+                   SET tenant_id = ?, svid_serial = ?
+                 WHERE cell_id = ? AND executor_id = ?
+                   AND owner_node = ? AND epoch = ?
+                "#,
+            )
+            .await?;
+            let affected = sqlx::query(&sql)
+                .bind(tenant_id)
+                .bind(svid_serial)
+                .bind(cell_id)
+                .bind(executor_id)
+                .bind(node_id)
+                .bind(claim.epoch)
+                .execute(self.pool)
+                .await?
+                .rows_affected();
+            if affected != 1 {
+                return Err(GatewayError::NotFound(executor_id.to_string()));
+            }
+        }
+        Ok(claim)
+    }
+
     /// **DB-time lease renewal (§4).** Conditional update fenced on
     /// `owner_node` + `epoch`; the new deadline is computed in database time.
     /// Returns `true` when this node still owns the gateway at the given epoch.
@@ -266,7 +311,8 @@ impl<'a> ExecutorGatewayStore<'a> {
             self.pool,
             r#"
             UPDATE executor_gateways
-               SET owner_node = NULL, lease_deadline = NULL
+               SET owner_node = NULL, lease_deadline = NULL,
+                   tenant_id = NULL, svid_serial = NULL
              WHERE cell_id = ? AND executor_id = ?
                AND owner_node = ? AND epoch = ?
             "#,
@@ -292,7 +338,8 @@ impl<'a> ExecutorGatewayStore<'a> {
         let sql = portable(
             self.pool,
             r#"
-            SELECT cell_id, executor_id, owner_node, epoch, lease_deadline
+            SELECT cell_id, executor_id, owner_node, epoch, lease_deadline,
+                   tenant_id, svid_serial
               FROM executor_gateways
              WHERE cell_id = ? AND executor_id = ?
             "#,
@@ -319,12 +366,69 @@ impl<'a> ExecutorGatewayStore<'a> {
         Ok(self.get(cell_id, executor_id).await?.and_then(|g| g.owner_node))
     }
 
+    /// Select one live, non-revoked executor authorized for `tenant_id`.
+    ///
+    /// Placement is derived entirely from durable authority: a current
+    /// DB-time gateway lease plus at least one unexpired, non-revoked issuance
+    /// row whose `vm_id` matches the gateway's `executor_id`.  The optional
+    /// requested id is still tenant-checked by the same query, so a caller
+    /// cannot select another tenant's executor by guessing its id.
+    pub async fn active_for_tenant(
+        &self,
+        cell_id: &str,
+        tenant_id: &str,
+        now_unix: i64,
+        requested_executor_id: Option<&str>,
+    ) -> GatewayResult<Option<ExecutorGateway>> {
+        let now = db_now(self.pool).await?;
+        let requested_clause = if requested_executor_id.is_some() {
+            " AND g.executor_id = ?"
+        } else {
+            ""
+        };
+        let sql = portable(
+            self.pool,
+            &format!(
+                r#"
+                SELECT g.cell_id, g.executor_id, g.owner_node, g.epoch, g.lease_deadline,
+                       g.tenant_id, g.svid_serial
+                  FROM executor_gateways g
+                 WHERE g.cell_id = ?
+                   AND g.owner_node IS NOT NULL
+                   AND g.lease_deadline IS NOT NULL
+                   AND g.lease_deadline > ?
+                   AND g.tenant_id = ?
+                   AND g.svid_serial IS NOT NULL
+                   AND EXISTS (
+                       SELECT 1
+                         FROM issued_svids s
+                        WHERE s.vm_id = g.executor_id
+                          AND s.tenant = g.tenant_id
+                          AND s.serial_hex = g.svid_serial
+                          AND s.revoked_at IS NULL
+                          AND s.expires_at > ?
+                   )
+                   {requested_clause}
+                 ORDER BY g.executor_id
+                 LIMIT 1
+                "#
+            ),
+        )
+        .await?;
+        let mut query = sqlx::query(&sql).bind(cell_id).bind(&now).bind(tenant_id).bind(now_unix);
+        if let Some(executor_id) = requested_executor_id {
+            query = query.bind(executor_id);
+        }
+        query.fetch_optional(self.pool).await?.as_ref().map(row_to_gateway).transpose()
+    }
+
     /// List the gateway entries owned by `node_id`.
     pub async fn list_owned_by(&self, node_id: &str) -> GatewayResult<Vec<ExecutorGateway>> {
         let sql = portable(
             self.pool,
             r#"
-            SELECT cell_id, executor_id, owner_node, epoch, lease_deadline
+            SELECT cell_id, executor_id, owner_node, epoch, lease_deadline,
+                   tenant_id, svid_serial
               FROM executor_gateways
              WHERE owner_node = ?
              ORDER BY executor_id
@@ -367,6 +471,8 @@ fn row_to_gateway(row: &sqlx::any::AnyRow) -> GatewayResult<ExecutorGateway> {
         owner_node: row.try_get("owner_node")?,
         epoch: row.try_get("epoch")?,
         lease_deadline: row.try_get("lease_deadline")?,
+        tenant_id: row.try_get("tenant_id")?,
+        svid_serial: row.try_get("svid_serial")?,
     })
 }
 
@@ -375,6 +481,7 @@ mod tests {
     use super::*;
     use crate::connection::Database;
     use crate::shards::ServerNodeStore;
+    use crate::{IssuedSvidRow, IssuedSvidStore};
 
     #[tokio::test]
     async fn gateway_claim_then_renew_release_and_reclaim() {
@@ -442,5 +549,56 @@ mod tests {
         let thief = store.claim("c", "exec-1", "g2", 300).await.unwrap();
         assert!(!thief.claimed);
         assert_eq!(thief.owner_node.as_deref(), Some("g1"));
+    }
+
+    #[tokio::test]
+    async fn tenant_placement_requires_live_gateway_and_active_svid() {
+        let db = Database::open_in_memory().await.unwrap();
+        ServerNodeStore::new(db.pool()).register("g1", "v", "e").await.unwrap();
+        let gateways = ExecutorGatewayStore::new(db.pool());
+        gateways
+            .claim_authorized("c", "exec-a", "g1", 300, "tenant-a", "01")
+            .await
+            .unwrap();
+        IssuedSvidStore::new(db.pool())
+            .record_issued(&IssuedSvidRow {
+                serial_hex: "01".to_string(),
+                tenant: "tenant-a".to_string(),
+                project: None,
+                vm_id: "exec-a".to_string(),
+                spiffe_id: "spiffe://example/ah/executor/exec-a".to_string(),
+                issued_at: 100,
+                expires_at: 10_000,
+                revoked_at: None,
+            })
+            .await
+            .unwrap();
+
+        let selected = gateways
+            .active_for_tenant("c", "tenant-a", 1_000, Some("exec-a"))
+            .await
+            .unwrap()
+            .expect("active tenant executor");
+        assert_eq!(selected.executor_id, "exec-a");
+        assert_eq!(selected.tenant_id.as_deref(), Some("tenant-a"));
+        assert_eq!(selected.svid_serial.as_deref(), Some("01"));
+        assert!(
+            gateways
+                .active_for_tenant("c", "tenant-b", 1_000, Some("exec-a"))
+                .await
+                .unwrap()
+                .is_none(),
+            "requested ids remain tenant scoped"
+        );
+
+        IssuedSvidStore::new(db.pool()).revoke_by_serial("01", 1_001).await.unwrap();
+        assert!(
+            gateways
+                .active_for_tenant("c", "tenant-a", 1_002, None)
+                .await
+                .unwrap()
+                .is_none(),
+            "revocation removes the executor from placement"
+        );
     }
 }

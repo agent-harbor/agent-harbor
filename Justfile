@@ -4519,6 +4519,12 @@ test-durable-ha-pg *args:
             -E '(package(ah-local-db) & binary(/durable_execution_|test_postgres|scheduled_tasks_integration|executor_features|test_channel_messages|test_tenant/)) | (package(ah-cli) & binary(/durable_execution_|local_refresh_m8|remote_refresh_m9/))' \
             {{args}}
 
+# Credential-free hosted BYO executor gate: shared enrollment authority,
+# tenant-bound gateway placement, durable reconnect/failover, and real-PG
+# enrollment stores. This target deliberately strips cloud credentials.
+test-hosted-byo-executor-m7:
+    ./scripts/test-hosted-byo-executor-m7.sh
+
 # Run manual test of M12 basic execution environment
 # See scripts/test-m12-basic-execution.sh for details
 test-m12-basic-execution:

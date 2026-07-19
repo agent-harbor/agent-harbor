@@ -215,6 +215,41 @@ async fn one_executor_serves_multiple_teams() {
     );
 }
 
+/// A hosted connection is bound to the tenant proven by its exact SVID serial.
+/// A durable command left behind by another tenant must be terminally rejected
+/// before any executor-side effect can run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_connection_never_executes_cross_tenant_command() {
+    let (_db, pool) = fresh_pool().await;
+    register_node(&pool, "gateway-hosted").await;
+    let executor_id = "exec-tenant-bound";
+    let shard = shard_id_for("tenant-a", "session", "0");
+
+    let store = CommandStore::new(&pool);
+    let mut command = mk_cmd("cmd-cross-tenant", executor_id, &shard, 1, false);
+    command.org_id = "tenant-a".to_string();
+    store.enqueue(&command).await.unwrap();
+
+    let (presence, _server_task, _client, connection, exec_calls) =
+        stand_up_executor(&pool, executor_id).await;
+    presence.set_authorized_connection(executor_id, "tenant-b", connection).await;
+
+    assert_eq!(
+        command_dispatch_worker::drain_once(&pool, &presence, "gateway-hosted").await,
+        1,
+        "the worker claims the stale command so it can terminally reject it"
+    );
+    assert_eq!(
+        store.state_of("cmd-cross-tenant").await.unwrap(),
+        Some(CommandState::DeadLetter)
+    );
+    assert_eq!(
+        exec_calls.load(Ordering::SeqCst),
+        0,
+        "tenant mismatch is rejected before opening an executor RPC"
+    );
+}
+
 // ===========================================================================
 // 2. command_dispatched_by_connection_owner
 // ===========================================================================

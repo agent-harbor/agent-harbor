@@ -2787,6 +2787,7 @@ dependencies = [
  "ethereum_ssz",
  "fuser",
  "futures",
+ "hex",
  "httpdate",
  "hyper 1.10.1",
  "jsonwebtoken 10.4.0",

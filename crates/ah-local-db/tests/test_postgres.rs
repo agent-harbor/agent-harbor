@@ -640,6 +640,280 @@ async fn durable_ha_stores_roundtrip_on_real_postgres() {
     db.close().await;
 }
 
+/// M7-BYO1 regression: enrollment and SVID authority must be genuinely shared
+/// PostgreSQL state. This exercises every query that the hosted HTTP replicas
+/// and separate gateway role use, including concurrent single-use redemption.
+#[tokio::test]
+async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
+    use std::sync::Arc;
+
+    use ah_local_db::{
+        BootstrapPickupStore, ConsumeJtiOutcome, CreateTaskParams, EnrollmentJtiStore,
+        ExecutorGatewayStore, HostedExecutorAssignmentStore, IssuedSvidRow, IssuedSvidStore,
+        PickupRedeemOutcome, ServerNodeStore, SessionRecord, SessionStore, TaskId,
+        TaskLaunchParamsRecord, TaskLaunchParamsStore, TaskStore, TenantContext, TenantId,
+        UpdateTaskParams,
+    };
+
+    skip_if_no_postgres!();
+    let Some(db) = open_durable_ha_pg().await else {
+        return;
+    };
+    let pool = db.pool();
+
+    let serial = format!("serial-{}", uniq());
+    let vm_id = format!("executor-{}", uniq());
+    let tenant_context = TenantContext::new(
+        TenantId::new(uuid::Uuid::new_v4().to_string()).expect("valid tenant UUID"),
+    );
+    let tenant = tenant_context.tenant_id().as_ref().to_string();
+    let now_unix = chrono::Utc::now().timestamp();
+    let issued = IssuedSvidRow {
+        serial_hex: serial.clone(),
+        tenant: tenant.clone(),
+        project: Some("project-pg".to_string()),
+        vm_id: vm_id.clone(),
+        spiffe_id: format!("spiffe://exec.example.test/ah/executor/{vm_id}"),
+        issued_at: now_unix - 1,
+        expires_at: now_unix + 3_600,
+        revoked_at: None,
+    };
+    let svids = IssuedSvidStore::new(pool);
+    svids.record_issued(&issued).await.expect("record issued SVID on Postgres");
+    assert_eq!(
+        svids.get_by_serial(&serial).await.unwrap(),
+        Some(issued.clone())
+    );
+    assert_eq!(
+        svids.latest_active_for_vm(&vm_id).await.unwrap(),
+        Some(issued)
+    );
+
+    let cell_id = format!("cell-{}", uniq());
+    let node_id = format!("gateway-{}", uniq());
+    ServerNodeStore::new(pool)
+        .register(&node_id, "m7-byo1-test", "127.0.0.1:443")
+        .await
+        .expect("register gateway node on Postgres");
+    let gateways = ExecutorGatewayStore::new(pool);
+    let claim = gateways
+        .claim_authorized(&cell_id, &vm_id, &node_id, 60, &tenant, &serial)
+        .await
+        .expect("claim tenant-authorized gateway on Postgres");
+    assert!(claim.claimed);
+    let selected = gateways
+        .active_for_tenant(&cell_id, &tenant, now_unix, Some(&vm_id))
+        .await
+        .expect("select tenant-authorized gateway on Postgres")
+        .expect("active issued SVID must make the gateway placeable");
+    assert_eq!(selected.executor_id, vm_id);
+    assert_eq!(selected.svid_serial.as_deref(), Some(serial.as_str()));
+
+    let task_id = TaskId(format!("hosted-task-{}", uniq()));
+    let tasks = TaskStore::new(pool, &tenant_context);
+    let task = tasks
+        .create(&CreateTaskParams {
+            id: Some(task_id.clone()),
+            prompt: "run on the connected executor".to_string(),
+            workspace_path: Some("/workspace".to_string()),
+            created_by_user_id: None,
+        })
+        .await
+        .expect("create hosted task on Postgres");
+    assert_eq!(task.id, task_id);
+
+    let session_id = format!("hosted-session-{}", uniq());
+    SessionStore::new(pool, &tenant_context)
+        .insert(&SessionRecord {
+            id: session_id.clone(),
+            task_id: Some(task_id.0.clone()),
+            role: None,
+            project_id: None,
+            repo_id: None,
+            workspace_id: None,
+            agent_id: None,
+            runtime_id: None,
+            multiplexer_kind: None,
+            mux_session: None,
+            mux_window: None,
+            pane_left: None,
+            pane_right: None,
+            pid_agent: None,
+            status: "queued".to_string(),
+            log_path: None,
+            workspace_path: Some("/workspace".to_string()),
+            started_at: chrono::Utc::now().to_rfc3339(),
+            ended_at: None,
+            agent_config: None,
+            runtime_config: None,
+            parent_session_ids: None,
+            continues_from: None,
+            forked_from_session_id: None,
+            forked_from_moment_id: None,
+            forked_from_snapshot_id: None,
+            agentfs_branch_id: None,
+            base_snapshot_id: None,
+            head_snapshot_id: None,
+            starting_point_selection_kind: None,
+            starting_point_artifact_identity: None,
+            starting_point_fallback_reason: None,
+        })
+        .await
+        .expect("insert hosted session on Postgres");
+    assert_eq!(tasks.get_sessions(&task_id).await.unwrap().len(), 1);
+
+    let launch_params = TaskLaunchParamsStore::new(pool, &tenant_context);
+    launch_params
+        .insert(&TaskLaunchParamsRecord {
+            id: 0,
+            session_id: session_id.clone(),
+            prompt: "run on the connected executor".to_string(),
+            repo_url: None,
+            branch: None,
+            commit: None,
+            delivery: None,
+            instances: Some(1),
+            labels: None,
+            browser_automation: 1,
+            browser_profile: None,
+            chatgpt_username: None,
+            codex_workspace: None,
+        })
+        .await
+        .expect("insert hosted task launch parameters on Postgres");
+    assert_eq!(
+        launch_params
+            .get_by_session(&session_id)
+            .await
+            .unwrap()
+            .expect("hosted launch parameters")
+            .prompt,
+        "run on the connected executor"
+    );
+    let assignments = HostedExecutorAssignmentStore::new(pool);
+    let command_id = format!("hosted-command-{}", uniq());
+    assignments
+        .assign(
+            &session_id,
+            &tenant,
+            &vm_id,
+            &session_id,
+            &command_id,
+            r#"{"method":"execute_agent"}"#,
+        )
+        .await
+        .expect("assign hosted session on Postgres");
+    assert!(assignments.set_status(&session_id, "running").await.unwrap());
+    let assignment =
+        assignments.get(&session_id).await.unwrap().expect("durable hosted assignment");
+    assert_eq!(assignment.executor_id, vm_id);
+    assert_eq!(assignment.command_id, command_id);
+    assert_eq!(assignment.status, "running");
+
+    let task = tasks
+        .update(
+            &task_id,
+            &UpdateTaskParams {
+                status: Some("running".to_string()),
+                workspace_path: None,
+            },
+        )
+        .await
+        .expect("mark hosted task running on Postgres");
+    assert_eq!(task.status, "running");
+
+    assert_eq!(svids.revoke_by_serial(&serial, now_unix).await.unwrap(), 1);
+    assert!(
+        svids
+            .get_by_serial(&serial)
+            .await
+            .unwrap()
+            .expect("SVID row")
+            .revoked_at
+            .is_some()
+    );
+    assert!(
+        gateways
+            .active_for_tenant(&cell_id, &tenant, now_unix + 1, Some(&vm_id))
+            .await
+            .expect("re-check placement after revocation")
+            .is_none(),
+        "revoked exact SVID must remove the gateway from tenant placement"
+    );
+
+    let jti = format!("jti-{}", uniq());
+    let barrier = Arc::new(tokio::sync::Barrier::new(3));
+    let mut consume_tasks = Vec::new();
+    for _ in 0..2 {
+        let pool = pool.clone();
+        let barrier = barrier.clone();
+        let jti = jti.clone();
+        let vm_id = vm_id.clone();
+        consume_tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            EnrollmentJtiStore::new(&pool)
+                .consume(&jti, 2_000, 1_000, &vm_id)
+                .await
+                .expect("consume hosted JTI")
+        }));
+    }
+    barrier.wait().await;
+    let a = consume_tasks.remove(0).await.expect("first JTI task");
+    let b = consume_tasks.remove(0).await.expect("second JTI task");
+    assert!(matches!(
+        (a, b),
+        (
+            ConsumeJtiOutcome::Consumed,
+            ConsumeJtiOutcome::AlreadyConsumed
+        ) | (
+            ConsumeJtiOutcome::AlreadyConsumed,
+            ConsumeJtiOutcome::Consumed
+        )
+    ));
+
+    let pickup_vm = format!("pickup-{}", uniq());
+    BootstrapPickupStore::new(pool)
+        .stage(
+            &pickup_vm,
+            "one-use-token",
+            "pickup-jti",
+            2_000,
+            b"payload",
+            1_000,
+        )
+        .await
+        .expect("stage hosted pickup");
+    let barrier = Arc::new(tokio::sync::Barrier::new(3));
+    let mut redeem_tasks = Vec::new();
+    for _ in 0..2 {
+        let pool = pool.clone();
+        let barrier = barrier.clone();
+        let pickup_vm = pickup_vm.clone();
+        redeem_tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            BootstrapPickupStore::new(&pool)
+                .redeem(&pickup_vm, "one-use-token", 1_500)
+                .await
+                .expect("redeem hosted pickup")
+        }));
+    }
+    barrier.wait().await;
+    let a = redeem_tasks.remove(0).await.expect("first pickup task");
+    let b = redeem_tasks.remove(0).await.expect("second pickup task");
+    assert!(matches!(
+        (a, b),
+        (
+            PickupRedeemOutcome::Delivered(_),
+            PickupRedeemOutcome::AlreadyConsumed
+        ) | (
+            PickupRedeemOutcome::AlreadyConsumed,
+            PickupRedeemOutcome::Delivered(_)
+        )
+    ));
+
+    db.close().await;
+}
+
 /// **Regression guard for the M3 quarantine placeholder-dialect defect (Fix #1).**
 ///
 /// `quarantine.rs` previously issued its SQL with raw `?` placeholders and never

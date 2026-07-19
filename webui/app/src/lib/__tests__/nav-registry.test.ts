@@ -22,6 +22,7 @@ const ALL_TRUE: PlatformCapabilities = {
   billing: true,
   teams: true,
   managedExecutors: true,
+  byoExecutors: true,
   pdfExport: true,
 };
 
@@ -74,12 +75,12 @@ describe('getPortalNavSections', () => {
     expect(orgItemNames).toContain('Team');
     expect(orgItemNames).toContain('Settings');
 
-    // Billing section: Subscription should be present, but Executors requires managedExecutors
+    // Billing is independent from the executor section.
     const billingSection = sections.find(s => s.title === 'Billing');
     expect(billingSection).toBeDefined();
     const billingItemNames = billingSection!.items.map(i => i.name);
     expect(billingItemNames).toContain('Subscription');
-    expect(billingItemNames).not.toContain('Executors'); // managedExecutors is false
+    expect(billingItemNames).not.toContain('Executors');
   });
 
   it('includes all items when all capabilities are true', () => {
@@ -94,6 +95,19 @@ describe('getPortalNavSections', () => {
     expect(allNames).toContain('Settings');
     expect(allNames).toContain('Subscription');
     expect(allNames).toContain('Executors');
+  });
+
+  it('exposes BYO executors without billing or managed capacity', () => {
+    const sections = getPortalNavSections({
+      ...ALL_FALSE,
+      mode: 'hosted',
+      auth: true,
+      byoExecutors: true,
+    });
+
+    const compute = sections.find(section => section.title === 'Compute');
+    expect(compute?.items.map(item => item.name)).toEqual(['Executors']);
+    expect(sections.some(section => section.title === 'Billing')).toBe(false);
   });
 
   it('filters out individual items with unmet requires', () => {
