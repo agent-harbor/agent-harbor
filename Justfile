@@ -2972,6 +2972,10 @@ test-webui-embedded-assets-release: webui-build-csr
     @echo "Running embedded assets smoke test..."
     AH_BINARY=target/release/ah ./scripts/test-webui-embedded-assets.sh
 
+# Validate the explicit, WebUI-only Cloudflare Pages production dispatch.
+test-production-webui-deploy-workflow:
+    @"{{root-dir}}/tests/production-webui-deploy-workflow-test"
+
 # Run all Electron GUI checks (lint, type-check)
 electron-check:
     just electron-lint
