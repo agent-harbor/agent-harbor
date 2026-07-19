@@ -21,11 +21,11 @@ import { Show } from 'solid-js';
 import { Title } from '@solidjs/meta';
 import { ExecutorsPage } from '@agent-harbor/platform-contract/executors';
 import { apiClient } from '~/lib/api';
-import { PlatformOnly } from '~/components/platform/PlatformOnly';
+import { UpgradeCTA } from '~/components/platform/UpgradeCTA';
 import { usePlatform } from '~/contexts/PlatformContext';
 
 function ExecutorsContent() {
-  const { user } = usePlatform();
+  const { user, capabilities } = usePlatform();
   const orgId = () => user()?.orgId ?? '';
 
   return (
@@ -40,18 +40,27 @@ function ExecutorsContent() {
         </div>
       }
     >
-      <ExecutorsPage api={apiClient} orgId={orgId()} />
+      <ExecutorsPage
+        api={apiClient}
+        orgId={orgId()}
+        managedExecutorsEnabled={capabilities().managedExecutors}
+        byoExecutorsEnabled={capabilities().byoExecutors === true}
+      />
     </Show>
   );
 }
 
 export default function ExecutorsRoute() {
+  const { capabilities } = usePlatform();
   return (
     <>
-      <Title>Managed Executors - Agent Harbor</Title>
-      <PlatformOnly feature="managedExecutors" featureLabel="Managed Executors">
+      <Title>Executors - Agent Harbor</Title>
+      <Show
+        when={capabilities().byoExecutors === true || capabilities().managedExecutors === true}
+        fallback={<UpgradeCTA featureLabel="Executors" />}
+      >
         <ExecutorsContent />
-      </PlatformOnly>
+      </Show>
     </>
   );
 }

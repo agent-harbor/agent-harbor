@@ -420,13 +420,21 @@ pub struct ExecutorPresenceRegistry {
     /// (notably `POST /api/v1/vm-sessions/launch`) that want to dispatch
     /// pull-RPC calls (e.g. `ExecuteAgent`) into the executor over the
     /// existing QUIC channel.
-    connections: RwLock<HashMap<String, quinn::Connection>>,
+    connections: RwLock<HashMap<String, ExecutorConnectionBinding>>,
     /// M8d: periodic minimum-durable-state checkpoint sink. `None` means no
     /// durable checkpoint (pure in-memory tests / single-node). When set, the
     /// periodic [`checkpoint_presence`](Self::checkpoint_presence) call persists
     /// `last_seen_at` for each live executor's lease — the ONLY presence write
     /// the OLTP primary ever sees. Heartbeats never touch this.
     checkpoint_sink: RwLock<Option<Arc<dyn PresenceCheckpointSink>>>,
+}
+
+#[derive(Clone)]
+struct ExecutorConnectionBinding {
+    connection: quinn::Connection,
+    /// `None` is retained only for local/single-user test and workstation
+    /// paths. Hosted gateways always set the SVID-authorized tenant.
+    tenant_id: Option<String>,
 }
 
 impl ExecutorPresenceRegistry {
@@ -508,7 +516,30 @@ impl ExecutorPresenceRegistry {
     /// the prior connection). Called by the access point's
     /// `handle_executor_connection` after a successful HelloAck.
     pub async fn set_connection(&self, executor_id: &str, conn: quinn::Connection) {
-        self.connections.write().await.insert(executor_id.to_string(), conn);
+        self.connections.write().await.insert(
+            executor_id.to_string(),
+            ExecutorConnectionBinding {
+                connection: conn,
+                tenant_id: None,
+            },
+        );
+    }
+
+    /// Publish a hosted connection together with the server-authoritative
+    /// tenant resolved from its exact active SVID issuance row.
+    pub async fn set_authorized_connection(
+        &self,
+        executor_id: &str,
+        tenant_id: &str,
+        conn: quinn::Connection,
+    ) {
+        self.connections.write().await.insert(
+            executor_id.to_string(),
+            ExecutorConnectionBinding {
+                connection: conn,
+                tenant_id: Some(tenant_id.to_string()),
+            },
+        );
     }
 
     /// SC7: drop the live QUIC connection for `executor_id` (on
@@ -517,6 +548,24 @@ impl ExecutorPresenceRegistry {
     /// exits.
     pub async fn forget_connection(&self, executor_id: &str) {
         self.connections.write().await.remove(executor_id);
+    }
+
+    /// Forget a connection only if the registry still points at this exact
+    /// QUIC connection. A stale disconnect must not erase a newer same-node
+    /// reconnect that already advanced the durable gateway epoch.
+    pub async fn forget_connection_if_matches(
+        &self,
+        executor_id: &str,
+        expected: &quinn::Connection,
+    ) -> bool {
+        let mut connections = self.connections.write().await;
+        let matches = connections
+            .get(executor_id)
+            .is_some_and(|binding| binding.connection.stable_id() == expected.stable_id());
+        if matches {
+            connections.remove(executor_id);
+        }
+        matches
     }
 
     /// SC7: look up the live QUIC connection for `executor_id`.
@@ -529,7 +578,21 @@ impl ExecutorPresenceRegistry {
     /// `quinn::Connection` is cheap to clone (refcounted handle), so
     /// returning a clone is fine.
     pub async fn get_connection(&self, executor_id: &str) -> Option<quinn::Connection> {
-        self.connections.read().await.get(executor_id).cloned()
+        self.connections
+            .read()
+            .await
+            .get(executor_id)
+            .map(|binding| binding.connection.clone())
+    }
+
+    /// Return the hosted tenant authorization bound to the current connection.
+    /// `None` denotes a local/development connection with no hosted tenant.
+    pub async fn connection_tenant(&self, executor_id: &str) -> Option<String> {
+        self.connections
+            .read()
+            .await
+            .get(executor_id)
+            .and_then(|binding| binding.tenant_id.clone())
     }
 
     /// Durable-Execution-State-and-HA M5 (§4): the `executor_id`s whose live

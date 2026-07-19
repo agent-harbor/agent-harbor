@@ -4,7 +4,8 @@
 //! Cloud-VM enrollment persistence (Milestone M13).
 //!
 //! Backs two tables introduced by
-//! `20260611000001_add_enrollment_tokens.up.sql`:
+//! `20260611000001_add_enrollment_tokens.up.sql`. The queries are portable
+//! across the local SQLite store and the hosted PostgreSQL authority:
 //!
 //! 1. `enrollment_jtis` — single-use replay-prevention store for the
 //!    per-VM bootstrap-token JWTs minted by the server. Insertion is
@@ -27,6 +28,8 @@
 
 use sqlx::{AnyPool, Row};
 
+use crate::db_time::backend_is_postgres;
+use crate::dialect::portable;
 use crate::{Error, Result};
 
 // =============================================================================
@@ -37,7 +40,7 @@ use crate::{Error, Result};
 ///
 /// Mirrors the in-memory `IssuedSvidRecord` previously held in
 /// `EnrollmentService::issued_svid_serials`. The M14 carry-over from M13
-/// moves the table to SQLite so a server restart doesn't drop the
+/// moves the table to durable database storage so a server restart doesn't drop the
 /// rotation-eligibility set on the floor and the reaper can persist
 /// revocation across restarts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,29 +65,32 @@ impl<'a> IssuedSvidStore<'a> {
         Self { pool }
     }
 
-    /// Insert (or replace) an issued-SVID row. We use `INSERT OR REPLACE`
-    /// because a re-enrollment for the same `serial_hex` (which never
-    /// happens in practice — serials are unique per `SvidIssuer`) should
-    /// not blow up; the caller's authorization check has already run.
+    /// Insert an issued-SVID row. Serial numbers are random and unique across
+    /// replicas sharing a CA. A collision is therefore a hard error rather
+    /// than permission to overwrite another executor's tenant/revocation row.
+    /// The portable query is valid on both SQLite and PostgreSQL.
     pub async fn record_issued(&self, row: &IssuedSvidRow) -> Result<()> {
-        sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
-            INSERT OR REPLACE INTO issued_svids (
+            INSERT INTO issued_svids (
                 serial_hex, tenant, project, vm_id, spiffe_id,
                 issued_at, expires_at, revoked_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
-        .bind(&row.serial_hex)
-        .bind(&row.tenant)
-        .bind(row.project.as_deref())
-        .bind(&row.vm_id)
-        .bind(&row.spiffe_id)
-        .bind(row.issued_at)
-        .bind(row.expires_at)
-        .bind(row.revoked_at)
-        .execute(self.pool)
         .await?;
+        sqlx::query(&sql)
+            .bind(&row.serial_hex)
+            .bind(&row.tenant)
+            .bind(row.project.as_deref())
+            .bind(&row.vm_id)
+            .bind(&row.spiffe_id)
+            .bind(row.issued_at)
+            .bind(row.expires_at)
+            .bind(row.revoked_at)
+            .execute(self.pool)
+            .await?;
         Ok(())
     }
 
@@ -92,7 +98,8 @@ impl<'a> IssuedSvidStore<'a> {
     /// inspect `revoked_at` themselves to decide whether the SVID is
     /// rotation-eligible.
     pub async fn get_by_serial(&self, serial_hex: &str) -> Result<Option<IssuedSvidRow>> {
-        let row_opt = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT serial_hex, tenant, project, vm_id, spiffe_id,
                    issued_at, expires_at, revoked_at
@@ -100,9 +107,8 @@ impl<'a> IssuedSvidStore<'a> {
             WHERE serial_hex = ?
             "#,
         )
-        .bind(serial_hex)
-        .fetch_optional(self.pool)
         .await?;
+        let row_opt = sqlx::query(&sql).bind(serial_hex).fetch_optional(self.pool).await?;
 
         match row_opt {
             None => Ok(None),
@@ -123,34 +129,36 @@ impl<'a> IssuedSvidStore<'a> {
     /// `revoked_at_unix`. Used by the presence reaper when an executor's
     /// `reattach_window` expires.
     pub async fn revoke_by_vm(&self, vm_id: &str, revoked_at_unix: i64) -> Result<u64> {
-        let res = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE issued_svids
             SET revoked_at = ?
             WHERE vm_id = ? AND revoked_at IS NULL
             "#,
         )
-        .bind(revoked_at_unix)
-        .bind(vm_id)
-        .execute(self.pool)
         .await?;
+        let res = sqlx::query(&sql).bind(revoked_at_unix).bind(vm_id).execute(self.pool).await?;
         Ok(res.rows_affected())
     }
 
     /// Revoke a single row by serial. Returns the number of rows affected
     /// (0 if not found or already revoked).
     pub async fn revoke_by_serial(&self, serial_hex: &str, revoked_at_unix: i64) -> Result<u64> {
-        let res = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE issued_svids
             SET revoked_at = ?
             WHERE serial_hex = ? AND revoked_at IS NULL
             "#,
         )
-        .bind(revoked_at_unix)
-        .bind(serial_hex)
-        .execute(self.pool)
         .await?;
+        let res = sqlx::query(&sql)
+            .bind(revoked_at_unix)
+            .bind(serial_hex)
+            .execute(self.pool)
+            .await?;
         Ok(res.rows_affected())
     }
 
@@ -158,7 +166,8 @@ impl<'a> IssuedSvidStore<'a> {
     /// reconnect-with-same-SVID path uses this when the presence layer
     /// wants to confirm a returning executor.
     pub async fn latest_active_for_vm(&self, vm_id: &str) -> Result<Option<IssuedSvidRow>> {
-        let row_opt = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT serial_hex, tenant, project, vm_id, spiffe_id,
                    issued_at, expires_at, revoked_at
@@ -168,9 +177,8 @@ impl<'a> IssuedSvidStore<'a> {
             LIMIT 1
             "#,
         )
-        .bind(vm_id)
-        .fetch_optional(self.pool)
         .await?;
+        let row_opt = sqlx::query(&sql).bind(vm_id).fetch_optional(self.pool).await?;
 
         match row_opt {
             None => Ok(None),
@@ -225,21 +233,22 @@ impl<'a> EnrollmentJtiStore<'a> {
         consumed_at_unix: i64,
         vm_id: &str,
     ) -> Result<ConsumeJtiOutcome> {
-        // `INSERT OR IGNORE` is portable across sqlite and any other
-        // backend that respects PRIMARY KEY uniqueness; we then check
-        // rows_affected to distinguish the two outcomes.
-        let res = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
-            INSERT OR IGNORE INTO enrollment_jtis (jti, exp, consumed_at, vm_id)
+            INSERT INTO enrollment_jtis (jti, exp, consumed_at, vm_id)
             VALUES (?, ?, ?, ?)
+            ON CONFLICT(jti) DO NOTHING
             "#,
         )
-        .bind(jti)
-        .bind(exp_unix)
-        .bind(consumed_at_unix)
-        .bind(vm_id)
-        .execute(self.pool)
         .await?;
+        let res = sqlx::query(&sql)
+            .bind(jti)
+            .bind(exp_unix)
+            .bind(consumed_at_unix)
+            .bind(vm_id)
+            .execute(self.pool)
+            .await?;
 
         if res.rows_affected() == 0 {
             Ok(ConsumeJtiOutcome::AlreadyConsumed)
@@ -250,10 +259,8 @@ impl<'a> EnrollmentJtiStore<'a> {
 
     /// Test-only helper: read back a consumed jti row.
     pub async fn exists(&self, jti: &str) -> Result<bool> {
-        let row = sqlx::query("SELECT 1 FROM enrollment_jtis WHERE jti = ?")
-            .bind(jti)
-            .fetch_optional(self.pool)
-            .await?;
+        let sql = portable(self.pool, "SELECT 1 FROM enrollment_jtis WHERE jti = ?").await?;
+        let row = sqlx::query(&sql).bind(jti).fetch_optional(self.pool).await?;
         Ok(row.is_some())
     }
 
@@ -263,10 +270,8 @@ impl<'a> EnrollmentJtiStore<'a> {
     /// `consume` calls so the table stays bounded without a
     /// dedicated background task. Returns the number of rows deleted.
     pub async fn prune_expired(&self, cutoff_unix: i64) -> Result<u64> {
-        let res = sqlx::query("DELETE FROM enrollment_jtis WHERE exp < ?")
-            .bind(cutoff_unix)
-            .execute(self.pool)
-            .await?;
+        let sql = portable(self.pool, "DELETE FROM enrollment_jtis WHERE exp < ?").await?;
+        let res = sqlx::query(&sql).bind(cutoff_unix).execute(self.pool).await?;
         Ok(res.rows_affected())
     }
 }
@@ -312,10 +317,10 @@ impl<'a> BootstrapPickupStore<'a> {
         Self { pool }
     }
 
-    /// Insert (or replace) a pickup row for `vm_id`.
+    /// Insert or replace a pickup row for `vm_id`.
     ///
     /// Operators can re-stage a payload (e.g. when the VM provisioner
-    /// retries); we use `INSERT OR REPLACE` so the latest call wins.
+    /// retries); the portable upsert makes the latest call win.
     pub async fn stage(
         &self,
         vm_id: &str,
@@ -325,22 +330,32 @@ impl<'a> BootstrapPickupStore<'a> {
         full_payload: &[u8],
         created_at_unix: i64,
     ) -> Result<()> {
-        sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
-            INSERT OR REPLACE INTO bootstrap_pickups (
+            INSERT INTO bootstrap_pickups (
                 vm_id, pickup_token, pickup_token_jti, pickup_token_exp,
                 full_payload, consumed_at, created_at
             ) VALUES (?, ?, ?, ?, ?, NULL, ?)
+            ON CONFLICT(vm_id) DO UPDATE SET
+                pickup_token = excluded.pickup_token,
+                pickup_token_jti = excluded.pickup_token_jti,
+                pickup_token_exp = excluded.pickup_token_exp,
+                full_payload = excluded.full_payload,
+                consumed_at = NULL,
+                created_at = excluded.created_at
             "#,
         )
-        .bind(vm_id)
-        .bind(pickup_token)
-        .bind(pickup_token_jti)
-        .bind(pickup_token_exp_unix)
-        .bind(full_payload)
-        .bind(created_at_unix)
-        .execute(self.pool)
         .await?;
+        sqlx::query(&sql)
+            .bind(vm_id)
+            .bind(pickup_token)
+            .bind(pickup_token_jti)
+            .bind(pickup_token_exp_unix)
+            .bind(full_payload)
+            .bind(created_at_unix)
+            .execute(self.pool)
+            .await?;
         Ok(())
     }
 
@@ -357,18 +372,29 @@ impl<'a> BootstrapPickupStore<'a> {
         presented_token: &str,
         now_unix: i64,
     ) -> Result<PickupRedeemOutcome> {
-        let mut tx = self.pool.begin().await?;
-
-        let row_opt = sqlx::query(
+        let select_template = if backend_is_postgres(self.pool).await? {
             r#"
             SELECT pickup_token, pickup_token_exp, full_payload, consumed_at
             FROM bootstrap_pickups
             WHERE vm_id = ?
-            "#,
+            FOR UPDATE
+            "#
+        } else {
+            r#"
+            SELECT pickup_token, pickup_token_exp, full_payload, consumed_at
+            FROM bootstrap_pickups
+            WHERE vm_id = ?
+            "#
+        };
+        let select_sql = portable(self.pool, select_template).await?;
+        let update_sql = portable(
+            self.pool,
+            "UPDATE bootstrap_pickups SET consumed_at = ? WHERE vm_id = ?",
         )
-        .bind(vm_id)
-        .fetch_optional(&mut *tx)
         .await?;
+        let mut tx = self.pool.begin().await?;
+
+        let row_opt = sqlx::query(&select_sql).bind(vm_id).fetch_optional(&mut *tx).await?;
 
         let Some(row) = row_opt else {
             tx.commit().await?;
@@ -400,11 +426,7 @@ impl<'a> BootstrapPickupStore<'a> {
         }
 
         // Mark consumed and commit.
-        sqlx::query("UPDATE bootstrap_pickups SET consumed_at = ? WHERE vm_id = ?")
-            .bind(now_unix)
-            .bind(vm_id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(&update_sql).bind(now_unix).bind(vm_id).execute(&mut *tx).await?;
 
         tx.commit().await?;
         Ok(PickupRedeemOutcome::Delivered(payload))
@@ -412,7 +434,8 @@ impl<'a> BootstrapPickupStore<'a> {
 
     /// Test-only helper: fetch the raw row.
     pub async fn get_row(&self, vm_id: &str) -> Result<Option<BootstrapPickupRow>> {
-        let row_opt = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT vm_id, pickup_token, pickup_token_jti, pickup_token_exp,
                    full_payload, consumed_at, created_at
@@ -420,9 +443,8 @@ impl<'a> BootstrapPickupStore<'a> {
             WHERE vm_id = ?
             "#,
         )
-        .bind(vm_id)
-        .fetch_optional(self.pool)
         .await?;
+        let row_opt = sqlx::query(&sql).bind(vm_id).fetch_optional(self.pool).await?;
 
         match row_opt {
             None => Ok(None),

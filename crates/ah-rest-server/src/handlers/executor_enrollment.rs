@@ -30,10 +30,10 @@ use std::sync::Arc;
 
 use ah_local_db::{
     BootstrapPickupStore, ConsumeJtiOutcome, EnrollmentJtiStore, IssuedSvidRow, IssuedSvidStore,
-    PickupRedeemOutcome,
+    PickupRedeemOutcome, TenantContext,
 };
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     response::IntoResponse,
@@ -49,7 +49,8 @@ use crate::enrollment::iid::{
     GcpIidProof, GenericIidVerifier, JwtFreshnessClaims, WorkloadIdentityDocument,
     WorkloadIdentityProof, aws_iid_uniqueness_key, check_aws_iid_fresh,
 };
-use crate::enrollment::tokens::BootstrapTokenError;
+use crate::enrollment::tokens::{BootstrapTokenError, BootstrapTokenScope};
+use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
 
 // =============================================================================
@@ -85,6 +86,7 @@ pub struct EnrollResponse {
     pub serial_hex: String,
     pub not_after_unix: i64,
     pub tenant_id: String,
+    pub project_id: Option<String>,
     pub vm_id: String,
 }
 
@@ -101,6 +103,129 @@ fn err(status: StatusCode, code: &str, detail: impl Into<String>) -> axum::respo
         Json(EnrollErrorBody {
             error: code.to_string(),
             detail: detail.into(),
+        }),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MintBootstrapTokenRequest {
+    pub executor_id: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub expires_in_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MintBootstrapTokenResponse {
+    pub executor_id: String,
+    pub bootstrap_token: String,
+    pub expires_at_unix: i64,
+    pub fleet_url: String,
+}
+
+fn tenant_scoped_executor_id(tenant_id: &str, display_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"agent-harbor/byo-executor-tenant-namespace/v1\0");
+    hasher.update(tenant_id.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("byo-{}-{display_id}", &digest[..16])
+}
+
+/// Mint a short-lived, single-use enrollment capability for a BYO executor.
+/// Tenant scope always comes from authenticated middleware, never the request.
+pub async fn mint_bootstrap_token(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
+    Json(req): Json<MintBootstrapTokenRequest>,
+) -> axum::response::Response {
+    if !state.config.platform.byo_executor_enabled {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "byo_executor_disabled",
+            "BYO executor enrollment is not enabled on this server",
+        );
+    }
+    let can_manage = principal.role.as_deref().is_some_and(|role| {
+        ah_platform_api::middleware::role_grants(
+            role,
+            ah_platform_api::middleware::Permission::ManageExecutors,
+        ) || matches!(role, "admin" | "platform_admin")
+    });
+    if !can_manage {
+        return err(
+            StatusCode::FORBIDDEN,
+            "executor_permission_required",
+            "organization owner or operator permission is required to connect an executor",
+        );
+    }
+    let Some(service) = state.enrollment_service.clone() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "enrollment_disabled",
+            "enrollment service is not configured on this server",
+        );
+    };
+    let Some(fleet_url) = state.config.platform.executor_gateway_url.clone() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gateway_unconfigured",
+            "BYO executor gateway URL is not configured",
+        );
+    };
+    let executor_id = req.executor_id.trim();
+    if executor_id.is_empty()
+        || executor_id.len() > 96
+        || !executor_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_executor_id",
+            "executor_id must be 1-96 ASCII letters, digits, '.', '_' or '-'",
+        );
+    }
+    let executor_id = tenant_scoped_executor_id(tenant_ctx.tenant_id().as_ref(), executor_id);
+    let ttl = req.expires_in_seconds.unwrap_or(600);
+    if !(60..=900).contains(&ttl) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_expiry",
+            "expires_in_seconds must be between 60 and 900",
+        );
+    }
+    let expires_at = chrono::Utc::now() + chrono::Duration::seconds(ttl as i64);
+    let minted = match service.token_issuer.mint(BootstrapTokenScope {
+        vm_id: executor_id.clone(),
+        tenant_id: tenant_ctx.tenant_id().as_ref().to_string(),
+        project_id: req.project_id,
+        feature_set_hint: Vec::new(),
+        expires_at: Some(expires_at),
+    }) {
+        Ok(minted) => minted,
+        Err(error) => {
+            warn!(error = %error, "failed to mint BYO executor bootstrap token");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "mint_failed",
+                "failed to mint executor bootstrap token",
+            );
+        }
+    };
+    // The dedicated gateway hostname is intentionally separate from the HTTP
+    // origin. It is DNS-only and carries QUIC on UDP/443.
+    (
+        StatusCode::CREATED,
+        Json(MintBootstrapTokenResponse {
+            executor_id,
+            bootstrap_token: minted.token,
+            expires_at_unix: minted.exp_unix,
+            fleet_url,
         }),
     )
         .into_response()
@@ -654,6 +779,7 @@ async fn issue_svid_for(
         serial_hex: issued.serial_hex,
         not_after_unix: issued.not_after_unix,
         tenant_id: tenant_id.to_string(),
+        project_id: project_id.map(str::to_string),
         vm_id: vm_id.to_string(),
     };
     (StatusCode::OK, Json(body)).into_response()
@@ -802,6 +928,7 @@ pub struct EnrollResponseSchema {
     pub serial_hex: String,
     pub not_after_unix: i64,
     pub tenant_id: String,
+    pub project_id: Option<String>,
     pub vm_id: String,
 }
 
@@ -935,4 +1062,88 @@ pub async fn heartbeat(
             presence,
         }),
     )
+}
+
+#[cfg(test)]
+mod byo_tests {
+    use ah_local_db::TenantContext;
+    use axum::{Extension, Json, extract::State, http::StatusCode};
+
+    use super::{
+        MintBootstrapTokenRequest, MintBootstrapTokenResponse, mint_bootstrap_token,
+        tenant_scoped_executor_id,
+    };
+    use crate::middleware::tenant::AuthenticatedTenantPrincipal;
+    use crate::{config::ServerConfig, mock_dependencies::MockServerDependencies};
+
+    #[test]
+    fn byo_executor_ids_are_stable_and_tenant_namespaced() {
+        let a = tenant_scoped_executor_id("tenant-a", "workstation");
+        let a_again = tenant_scoped_executor_id("tenant-a", "workstation");
+        let b = tenant_scoped_executor_id("tenant-b", "workstation");
+
+        assert_eq!(a, a_again);
+        assert_ne!(a, b);
+        assert!(a.ends_with("-workstation"));
+        assert!(a.len() <= 128);
+    }
+
+    #[tokio::test]
+    async fn mint_uses_authenticated_tenant_and_returns_gateway_contract() {
+        let mut config = ServerConfig::default();
+        config.platform.byo_executor_enabled = true;
+        config.platform.executor_gateway_url =
+            Some("https://exec.agent-harbor.com:443".to_string());
+        let deps = MockServerDependencies::new(config).await.expect("mock deps");
+        let state = deps.into_state();
+        let issuer = state
+            .enrollment_service
+            .as_ref()
+            .expect("test enrollment service")
+            .token_issuer
+            .clone();
+        let tenant = TenantContext::default();
+        let expected_tenant = tenant.tenant_id().as_ref().to_string();
+        let request = MintBootstrapTokenRequest {
+            executor_id: "operator-workstation".to_string(),
+            project_id: Some("project-a".to_string()),
+            expires_in_seconds: Some(600),
+        };
+
+        let denied = mint_bootstrap_token(
+            Extension(tenant.clone()),
+            Extension(AuthenticatedTenantPrincipal {
+                user_id: Some("viewer-user".to_string()),
+                role: Some("viewer".to_string()),
+            }),
+            State(state.clone()),
+            Json(request.clone()),
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+        let response = mint_bootstrap_token(
+            Extension(tenant),
+            Extension(AuthenticatedTenantPrincipal {
+                user_id: Some("operator-user".to_string()),
+                role: Some("operator".to_string()),
+            }),
+            State(state),
+            Json(request),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        let minted: MintBootstrapTokenResponse =
+            serde_json::from_slice(&bytes).expect("mint response");
+        assert_eq!(minted.fleet_url, "https://exec.agent-harbor.com:443");
+        assert!(minted.executor_id.ends_with("-operator-workstation"));
+
+        let claims = issuer.validate(&minted.bootstrap_token).expect("valid token");
+        assert_eq!(claims.tenant_id, expected_tenant);
+        assert_eq!(claims.vm_id, minted.executor_id);
+        assert_eq!(claims.project_id.as_deref(), Some("project-a"));
+    }
 }

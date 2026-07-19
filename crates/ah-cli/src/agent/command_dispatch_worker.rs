@@ -136,6 +136,32 @@ async fn dispatch_command(
         return;
     };
 
+    if let Some(tenant_id) = presence.connection_tenant(&cmd.executor_id).await {
+        if tenant_id != cmd.org_id {
+            // The durable queue can outlive an executor disconnect/re-enrollment.
+            // Never deliver an old tenant's command over a same-id connection that
+            // authenticated with another tenant's SVID.
+            warn!(
+                command_id = %cmd.command_id,
+                executor_id = %cmd.executor_id,
+                command_tenant = %cmd.org_id,
+                connection_tenant = %tenant_id,
+                "M7: refusing cross-tenant executor command dispatch"
+            );
+            let _ = store
+                .record_failure(
+                    &cmd.command_id,
+                    ErrorClass::Terminal,
+                    ah_local_db::DEFAULT_MAX_ATTEMPTS,
+                    RETRY_BACKOFF_SECS,
+                    Some(r#"{"error":"executor_tenant_mismatch"}"#),
+                    gateway_node,
+                )
+                .await;
+            return;
+        }
+    }
+
     let request = match build_request(cmd) {
         Some(r) => r,
         None => {
@@ -285,6 +311,16 @@ fn build_request(cmd: &ClaimedCommand) -> Option<PullRpcRequest> {
         .as_deref()
         .and_then(|p| serde_json::from_str(p).ok())
         .unwrap_or(serde_json::Value::Null);
+    // M7-BYO1 HTTP replicas enqueue the complete typed request under a
+    // `request` envelope.  Keep accepting the older flattened payloads below
+    // for already-deployed M5 producers and rolling upgrades.
+    if let Some(request) = payload
+        .get("request")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<PullRpcRequest>(value).ok())
+    {
+        return Some(request);
+    }
     let s = |k: &str| payload.get(k).and_then(|v| v.as_str()).map(str::to_string);
     let string_array = |k: &str| {
         payload

@@ -7,11 +7,11 @@
 //! shape and `specs/Public/Executor-Enrollment.md §3.7` for the
 //! enrollment semantics.
 //!
-//! Bootstrap tokens are signed with HS256 against a per-process secret
-//! (same server mints and validates), with a short hardcoded budget
+//! Bootstrap tokens are signed with HS256 against a service secret (same
+//! logical hosted service mints and validates across replicas), with a short budget
 //! (≤ 15 minutes per spec; default 10 minutes). The `jti` claim
-//! is registered in the `enrollment_jtis` SQLite table on successful
-//! redemption, preventing replays.
+//! is registered in the shared `enrollment_jtis` database table on successful
+//! redemption, preventing replays across replicas.
 
 use chrono::Utc;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};

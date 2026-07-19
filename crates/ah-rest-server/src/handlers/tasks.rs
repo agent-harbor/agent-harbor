@@ -20,6 +20,7 @@
 
 use crate::config::{DeploymentMode, ExecutionConfig};
 use crate::error::{ServerError, ServerResult};
+use crate::executor_routing::ExecutorRoute;
 use crate::fleet_assignment::{
     AvailableHost, FleetAssignmentError, HostRegistry, MockHostRegistry, assign_fleet,
 };
@@ -33,9 +34,11 @@ use crate::sandbox_defaults::resolve_sandbox_defaults_for_host;
 use crate::state::AppState;
 use ah_core::task_executor::TaskExecutor as _;
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
+use ah_executor_control_proto::{PullRpcRequest, PullRpcResponse};
 use ah_local_db::{
-    CreateTaskParams, TaskFilter, TaskId, TaskLaunchParamsRecord, TaskLaunchParamsStore, TaskStore,
-    TenantContext, UpdateTaskParams,
+    CommandStore, CreateTaskParams, DEFAULT_CELL_ID, ExecutorGatewayStore,
+    HostedExecutorAssignmentStore, TaskFilter, TaskId, TaskLaunchParamsRecord,
+    TaskLaunchParamsStore, TaskStore, TenantContext, TenantId, UpdateTaskParams,
 };
 use ah_rest_api_contract::{
     AgentChoice, CreateLongHorizonTaskRequest, CreateLongHorizonTaskResponse, CreateTaskRequest,
@@ -101,6 +104,354 @@ fn session_role_from_labels(labels: &HashMap<String, String>) -> Option<String> 
         .map(|role| role.trim())
         .filter(|role| !role.is_empty())
         .map(ToOwned::to_owned)
+}
+
+#[derive(Clone)]
+pub(crate) struct HostedByoExecutionJob {
+    session_id: String,
+    command_id: String,
+    request: PullRpcRequest,
+}
+
+fn requested_hosted_executor_id(labels: &HashMap<String, String>) -> Option<&str> {
+    ["agentHarbor.executorId", "agentHarborExecutorId"]
+        .into_iter()
+        .filter_map(|key| labels.get(key))
+        .map(String::as_str)
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+}
+
+async fn create_hosted_byo_session(
+    state: &AppState,
+    task_id: &str,
+    request: &CreateTaskRequest,
+    agent: &AgentChoice,
+) -> ServerResult<String> {
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let now = chrono::Utc::now();
+    let mut agent = agent.clone();
+    agent.count = 1;
+    let status = SessionStatus::Queued;
+    let internal_session = InternalSession {
+        session: Session {
+            id: session_id.clone(),
+            tenant_id: request.tenant_id.clone(),
+            project_id: request.project_id.clone(),
+            task: TaskInfo {
+                prompt: request.prompt.clone(),
+                attachments: HashMap::new(),
+                labels: request.labels.clone(),
+            },
+            agent,
+            runtime: request.runtime.clone(),
+            workspace: WorkspaceInfo {
+                snapshot_provider: request
+                    .working_copy_mode
+                    .clone()
+                    .unwrap_or_else(|| "in_place".to_string()),
+                snapshot_preference: request
+                    .workspace
+                    .as_ref()
+                    .map(|workspace| workspace.snapshot_preference.clone())
+                    .unwrap_or_default(),
+                mount_path: request.workspace_path.clone().unwrap_or_else(|| ".".to_string()),
+                host: None,
+                devcontainer_details: None,
+            },
+            vcs: VcsInfo {
+                repo_url: request.repo.url.as_ref().map(|url| url.to_string()),
+                branch: request.repo.branch.clone(),
+                commit: request.repo.commit.clone(),
+            },
+            sandbox: request.sandbox.clone(),
+            // Hosted BYO rejects request-supplied credentials before this
+            // session is built. Agent credentials remain on the operator host.
+            llm_provider: None,
+            status: status.clone(),
+            started_at: None,
+            ended_at: None,
+            parent_session_ids: request.parent_session_id.iter().cloned().collect(),
+            continues_from: None,
+            forked_from: None,
+            agentfs_branch_id: None,
+            base_snapshot: None,
+            starting_point_selection: None,
+            starting_point_fallback_reason: None,
+            head_snapshot: None,
+            links: SessionLinks {
+                self_link: format!("/api/v1/sessions/{session_id}"),
+                events: format!("/api/v1/sessions/{session_id}/events"),
+                logs: format!("/api/v1/sessions/{session_id}/logs"),
+            },
+        },
+        created_at: now,
+        updated_at: now,
+        logs: Vec::new(),
+        events: vec![SessionEvent::status(status, now.timestamp_millis() as u64)],
+        observed_timeline: None,
+        fleet_assignment: None,
+    };
+
+    state
+        .session_store
+        .cache_persisted_session(internal_session, Some(task_id.to_string()))
+        .await
+        .map_err(|err| {
+            tracing::error!(
+                task_id,
+                session_id,
+                error = %err,
+                "failed to cache hosted BYO session"
+            );
+            ServerError::Internal(format!("Failed to create hosted BYO session: {err}"))
+        })?;
+    Ok(session_id)
+}
+
+async fn append_hosted_byo_log(
+    state: &AppState,
+    session_id: &str,
+    level: SessionLogLevel,
+    message: String,
+) {
+    if message.is_empty() {
+        return;
+    }
+    if let Err(err) = state
+        .session_store
+        .add_session_event(
+            session_id,
+            SessionEvent::log(
+                level,
+                message,
+                None,
+                chrono::Utc::now().timestamp_millis() as u64,
+            ),
+        )
+        .await
+    {
+        tracing::warn!(session_id, error = %err, "failed to append hosted BYO session log");
+    }
+}
+
+async fn execute_hosted_byo_job(state: AppState, job: HostedByoExecutionJob) -> bool {
+    let assignment_store = HostedExecutorAssignmentStore::new(state.db.pool());
+    if let Err(err) = assignment_store.set_status(&job.session_id, "running").await {
+        tracing::error!(session_id = %job.session_id, error = %err, "failed to mark hosted BYO assignment running");
+        return false;
+    }
+    if let Err(err) =
+        update_lifecycle_session_status(&state, &job.session_id, SessionStatus::Running).await
+    {
+        tracing::error!(session_id = %job.session_id, error = %err, "failed to mark hosted BYO session running");
+        let _ = assignment_store.set_status(&job.session_id, "failed").await;
+        return false;
+    }
+
+    let result = match state.executor_session_router.as_ref() {
+        Some(router) => match router.route_session(&job.session_id).await {
+            Some(ExecutorRoute::Executor { client, .. }) => client.call(job.request).await,
+            _ => Err(crate::executor_routing::PullClientError::Transport(
+                "durable hosted executor assignment is not routable".to_string(),
+            )),
+        },
+        None => Err(crate::executor_routing::PullClientError::Transport(
+            "durable hosted executor router is disabled".to_string(),
+        )),
+    };
+
+    let succeeded = match result {
+        Ok(PullRpcResponse::AgentExited(exit)) => {
+            append_hosted_byo_log(&state, &job.session_id, SessionLogLevel::Info, exit.stdout)
+                .await;
+            append_hosted_byo_log(&state, &job.session_id, SessionLogLevel::Error, exit.stderr)
+                .await;
+            exit.exit_code == 0
+        }
+        Ok(PullRpcResponse::Error(err)) => {
+            append_hosted_byo_log(
+                &state,
+                &job.session_id,
+                SessionLogLevel::Error,
+                format!("Executor returned {}: {}", err.code, err.message),
+            )
+            .await;
+            false
+        }
+        Ok(other) => {
+            append_hosted_byo_log(
+                &state,
+                &job.session_id,
+                SessionLogLevel::Error,
+                format!(
+                    "Executor returned an unexpected response to execute_agent: {:?}",
+                    std::mem::discriminant(&other)
+                ),
+            )
+            .await;
+            false
+        }
+        Err(err) => {
+            append_hosted_byo_log(
+                &state,
+                &job.session_id,
+                SessionLogLevel::Error,
+                format!("Hosted BYO execution failed: {err}"),
+            )
+            .await;
+            false
+        }
+    };
+
+    let terminal_status = if succeeded {
+        SessionStatus::Completed
+    } else {
+        SessionStatus::Failed
+    };
+    if let Err(err) =
+        update_lifecycle_session_status(&state, &job.session_id, terminal_status).await
+    {
+        tracing::error!(session_id = %job.session_id, error = %err, "failed to persist hosted BYO session outcome");
+    }
+    if let Err(err) = assignment_store
+        .set_status(
+            &job.session_id,
+            if succeeded { "succeeded" } else { "failed" },
+        )
+        .await
+    {
+        tracing::error!(session_id = %job.session_id, error = %err, "failed to persist hosted BYO assignment outcome");
+    }
+    succeeded
+}
+
+async fn execute_hosted_byo_jobs(
+    state: AppState,
+    tenant_ctx: TenantContext,
+    task_id: String,
+    jobs: Vec<HostedByoExecutionJob>,
+) {
+    let outcomes: Vec<bool> = stream::iter(jobs)
+        .map(|job| execute_hosted_byo_job(state.clone(), job))
+        .buffer_unordered(16)
+        .collect()
+        .await;
+    let final_status = if !outcomes.is_empty() && outcomes.iter().all(|outcome| *outcome) {
+        "completed"
+    } else {
+        "failed"
+    };
+    let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+    match task_store.get(&TaskId(task_id.clone())).await {
+        Ok(Some(task)) if task.status == "cancelled" => {
+            tracing::info!(task_id, "leaving cancelled hosted BYO task terminal");
+        }
+        Ok(_) => {
+            if let Err(err) = task_store
+                .update(
+                    &TaskId(task_id.clone()),
+                    &UpdateTaskParams {
+                        status: Some(final_status.to_string()),
+                        workspace_path: None,
+                    },
+                )
+                .await
+            {
+                tracing::error!(task_id, error = %err, "failed to persist hosted BYO task outcome");
+            }
+        }
+        Err(err) => {
+            tracing::error!(task_id, error = %err, "failed to load hosted BYO task before outcome update");
+        }
+    }
+}
+
+/// Resume durable hosted executions after an HTTP replica restart. A stable
+/// assignment contains both the typed request and command id, so recovery is
+/// safe on every replica: enqueue is idempotent and terminal updates converge.
+pub(crate) async fn recover_hosted_byo_jobs(state: AppState) {
+    let assignments =
+        match HostedExecutorAssignmentStore::new(state.db.pool()).list_incomplete().await {
+            Ok(assignments) => assignments,
+            Err(err) => {
+                tracing::error!(error = %err, "failed to load hosted BYO recovery assignments");
+                return;
+            }
+        };
+    let mut groups: BTreeMap<(String, String), (TenantContext, Vec<HostedByoExecutionJob>)> =
+        BTreeMap::new();
+    for assignment in assignments {
+        let tenant_id = match TenantId::new(&assignment.tenant_id) {
+            Ok(tenant_id) => tenant_id,
+            Err(err) => {
+                tracing::error!(
+                    session_id = %assignment.session_id,
+                    tenant_id = %assignment.tenant_id,
+                    error = %err,
+                    "hosted BYO assignment has invalid tenant identity"
+                );
+                continue;
+            }
+        };
+        let tenant_ctx = TenantContext::new(tenant_id);
+        let session = match ah_local_db::SessionStore::new(state.db.pool(), &tenant_ctx)
+            .get(&assignment.session_id)
+            .await
+        {
+            Ok(Some(session)) => session,
+            Ok(None) => {
+                tracing::warn!(session_id = %assignment.session_id, "hosted BYO recovery session no longer exists");
+                continue;
+            }
+            Err(err) => {
+                tracing::error!(session_id = %assignment.session_id, error = %err, "failed to load hosted BYO recovery session");
+                continue;
+            }
+        };
+        let Some(task_id) = session.task_id else {
+            tracing::warn!(session_id = %assignment.session_id, "hosted BYO recovery session has no task");
+            continue;
+        };
+        if matches!(
+            TaskStore::new(state.db.pool(), &tenant_ctx)
+                .get(&TaskId(task_id.clone()))
+                .await,
+            Ok(Some(task)) if task.status == "cancelled"
+        ) {
+            let _ = CommandStore::new(state.db.pool()).cancel(&assignment.command_id).await;
+            let _ = HostedExecutorAssignmentStore::new(state.db.pool())
+                .set_status(&assignment.session_id, "cancelled")
+                .await;
+            continue;
+        }
+        let request = match serde_json::from_str(&assignment.request_payload) {
+            Ok(request) => request,
+            Err(err) => {
+                tracing::error!(session_id = %assignment.session_id, error = %err, "hosted BYO recovery request is invalid");
+                let _ = HostedExecutorAssignmentStore::new(state.db.pool())
+                    .set_status(&assignment.session_id, "failed")
+                    .await;
+                continue;
+            }
+        };
+        groups
+            .entry((assignment.tenant_id.clone(), task_id))
+            .or_insert_with(|| (tenant_ctx.clone(), Vec::new()))
+            .1
+            .push(HostedByoExecutionJob {
+                session_id: assignment.session_id,
+                command_id: assignment.command_id,
+                request,
+            });
+    }
+
+    for ((_tenant_id, task_id), (tenant_ctx, jobs)) in groups {
+        let state = state.clone();
+        tokio::spawn(async move {
+            execute_hosted_byo_jobs(state, tenant_ctx, task_id, jobs).await;
+        });
+    }
 }
 
 async fn create_executor_startup_anchor_session(
@@ -439,7 +790,16 @@ pub async fn create_task(
     // Inject default LLM provider if not specified in request
     let mut request = request;
     request.tenant_id = Some(tenant_ctx.tenant_id().as_ref().to_string());
-    if request.llm_provider.is_none() {
+    let hosted_byo_request = request
+        .task_executor
+        .as_ref()
+        .map(|executor| executor.engine)
+        .unwrap_or(TaskExecutorEngineConfig::Native)
+        == TaskExecutorEngineConfig::Native
+        && state.config.deployment_mode == DeploymentMode::MultiTenant
+        && state.config.platform.enabled
+        && state.config.platform.byo_executor_enabled;
+    if !hosted_byo_request && request.llm_provider.is_none() {
         if let Some(ref default_url) = state.config.execution.default_llm_provider_url {
             tracing::info!(
                 default_llm_provider_url = %default_url,
@@ -496,6 +856,10 @@ pub async fn create_task(
         .as_ref()
         .map(|te| te.engine)
         .unwrap_or(TaskExecutorEngineConfig::Native);
+    let hosted_byo_native = matches!(executor_engine, TaskExecutorEngineConfig::Native)
+        && state.config.deployment_mode == DeploymentMode::MultiTenant
+        && state.config.platform.enabled
+        && state.config.platform.byo_executor_enabled;
 
     if matches!(
         executor_engine,
@@ -508,15 +872,17 @@ pub async fn create_task(
     }
 
     // Validate workspace path if provided
-    if let Some(ref ws_path) = request.workspace_path {
-        validate_workspace_path(ws_path, &state.config.execution).map_err(|e| {
-            tracing::warn!(
-                workspace_path = %ws_path,
-                error = %e,
-                "Workspace path validation failed - rejecting task creation"
-            );
-            ServerError::BadRequest(e)
-        })?;
+    if !hosted_byo_native {
+        if let Some(ref ws_path) = request.workspace_path {
+            validate_workspace_path(ws_path, &state.config.execution).map_err(|e| {
+                tracing::warn!(
+                    workspace_path = %ws_path,
+                    error = %e,
+                    "Workspace path validation failed - rejecting task creation"
+                );
+                ServerError::BadRequest(e)
+            })?;
+        }
     }
 
     // Validate task-associated context files before creating any database
@@ -553,6 +919,53 @@ pub async fn create_task(
     if let Some(parent_session_id) = request.parent_session_id.as_deref() {
         require_tenant_parent_session(&state, &tenant_ctx, parent_session_id).await?;
     }
+
+    // Hosted placement is decided from durable, tenant-scoped gateway and SVID
+    // authority before a task row or session is created. There is deliberately
+    // no local/managed-capacity fallback when the BYO gate is enabled.
+    let hosted_byo_executor_id = if hosted_byo_native {
+        if request.agents.is_empty() || request.agents.iter().all(|agent| agent.count == 0) {
+            return Err(ServerError::BadRequest(
+                "At least one agent instance is required for hosted BYO execution".to_string(),
+            ));
+        }
+        if request.llm_provider.is_some() {
+            return Err(ServerError::BadRequest(
+                "Hosted BYO execution does not accept API credentials in task requests; configure the agent on the executor host"
+                    .to_string(),
+            ));
+        }
+        let requested_executor_id = requested_hosted_executor_id(&request.labels);
+        let active = ExecutorGatewayStore::new(state.db.pool())
+            .active_for_tenant(
+                DEFAULT_CELL_ID,
+                tenant_ctx.tenant_id().as_ref(),
+                chrono::Utc::now().timestamp(),
+                requested_executor_id,
+            )
+            .await
+            .map_err(|err| {
+                tracing::error!(
+                    tenant_id = %tenant_ctx.tenant_id(),
+                    error = %err,
+                    "hosted BYO placement authority is unavailable"
+                );
+                ServerError::ServiceUnavailable(
+                    "Hosted BYO placement is temporarily unavailable".to_string(),
+                )
+            })?;
+        let active = active.ok_or_else(|| {
+            ServerError::ServiceUnavailable(match requested_executor_id {
+                Some(executor_id) => {
+                    format!("Requested BYO executor '{executor_id}' is not active for this tenant")
+                }
+                None => "No active BYO executor is connected for this tenant".to_string(),
+            })
+        })?;
+        Some(active.executor_id)
+    } else {
+        None
+    };
 
     // Perform fleet assignment if fleet configuration is provided
     let fleet_assignment: Option<FleetAssignment> = if let Some(ref fleet_config) = request.fleet {
@@ -661,14 +1074,47 @@ pub async fn create_task(
     // This enables agent spawning when using AcpBridgeSessionStore (in E2E tests),
     // while still supporting other session store implementations.
     let mut executor_startup_anchor_session_ids = BTreeSet::new();
+    let mut hosted_byo_jobs = Vec::new();
     let session_ids: Vec<String> = match executor_engine {
         TaskExecutorEngineConfig::Native => {
-            // Native executor: Create sessions directly with the designated agent(s).
-            // The SessionStore::create_session handles the per-agent iteration internally.
-            state.session_store.create_session(&request).await.map_err(|e| {
-                tracing::error!(error = %e, task_id = %task_id, "Failed to create sessions");
-                ServerError::Internal(format!("Failed to create sessions: {}", e))
-            })?
+            if hosted_byo_executor_id.is_some() {
+                let mut session_ids = Vec::new();
+                for agent in &request.agents {
+                    for _ in 0..agent.count {
+                        let session_id =
+                            create_hosted_byo_session(&state, &task_id, &request, agent).await?;
+                        let model_name = agent.model.trim();
+                        let model = (!model_name.is_empty() && model_name != "default")
+                            .then(|| model_name.to_string());
+                        let command_id = uuid::Uuid::new_v4().to_string();
+                        hosted_byo_jobs.push(HostedByoExecutionJob {
+                            session_id: session_id.clone(),
+                            command_id,
+                            request: PullRpcRequest::ExecuteAgent {
+                                session_id: Some(session_id.clone()),
+                                agent: agent.agent.software.to_string(),
+                                prompt: Some(request.prompt.clone()),
+                                cwd: request.workspace_path.clone(),
+                                model,
+                                acp_agent_cmd: None,
+                                non_interactive: true,
+                                fs_snapshots: request.working_copy_mode.clone(),
+                                credential_files: Vec::new(),
+                                credential_env: Vec::new(),
+                                output_files: Vec::new(),
+                            },
+                        });
+                        session_ids.push(session_id);
+                    }
+                }
+                session_ids
+            } else {
+                // Native local mode preserves the existing polymorphic spawn path.
+                state.session_store.create_session(&request).await.map_err(|e| {
+                    tracing::error!(error = %e, task_id = %task_id, "Failed to create sessions");
+                    ServerError::Internal(format!("Failed to create sessions: {}", e))
+                })?
+            }
         }
         TaskExecutorEngineConfig::AgentHarbor => {
             // Agent-harbor executor: Enrich the prompt with semantic search results
@@ -1161,6 +1607,37 @@ pub async fn create_task(
             ServerError::Internal(format!("Failed to create session record: {}", e))
         })?;
 
+        if let Some(job) = hosted_byo_jobs.iter().find(|job| job.session_id == *session_id) {
+            let executor_id = hosted_byo_executor_id.as_deref().ok_or_else(|| {
+                ServerError::Internal(
+                    "Hosted BYO session was created without an executor placement".to_string(),
+                )
+            })?;
+            let request_payload = serde_json::to_string(&job.request).map_err(|err| {
+                ServerError::Internal(format!("Failed to encode hosted BYO command: {err}"))
+            })?;
+            HostedExecutorAssignmentStore::new(state.db.pool())
+                .assign(
+                    session_id,
+                    tenant_ctx.tenant_id().as_ref(),
+                    executor_id,
+                    session_id,
+                    &job.command_id,
+                    &request_payload,
+                )
+                .await
+                .map_err(|err| {
+                    tracing::error!(
+                        task_id,
+                        session_id,
+                        executor_id,
+                        error = %err,
+                        "failed to persist hosted BYO assignment"
+                    );
+                    ServerError::Internal(format!("Failed to persist hosted BYO assignment: {err}"))
+                })?;
+        }
+
         state
             .session_store
             .associate_session_with_task(session_id, &task_id)
@@ -1256,6 +1733,21 @@ pub async fn create_task(
             session_count = session_ids.len(),
             "Registered parent-child session relationships for event fan-out"
         );
+    }
+
+    if !hosted_byo_jobs.is_empty() {
+        let state_for_jobs = state.clone();
+        let tenant_for_jobs = tenant_ctx.clone();
+        let task_for_jobs = task_id.clone();
+        tokio::spawn(async move {
+            execute_hosted_byo_jobs(
+                state_for_jobs,
+                tenant_for_jobs,
+                task_for_jobs,
+                hosted_byo_jobs,
+            )
+            .await;
+        });
     }
 
     let first_session_id = session_ids.first().cloned().unwrap_or_default();

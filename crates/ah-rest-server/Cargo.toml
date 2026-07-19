@@ -183,8 +183,10 @@ ed25519-dalek = { version = "2.2", default-features = false, features = [
   "std",
   "rand_core",
 ] }
+hex = { workspace = true }
 rand = "0.8"
 rcgen = { workspace = true }
+rustls-pemfile = { workspace = true }
 sha2 = { workspace = true }
 time = "0.3"
 x509-parser = "0.16"
@@ -310,10 +312,6 @@ piper = "0.2"
 # fixture's DKIM signer (matches the unit-test dev-dep on
 # ah-bot-manager).
 rsa = { version = "0.9", features = ["pem"] }
-# SC22 D2: `from_pem_materials` round-trip test decodes the CA cert
-# PEM via rustls-pemfile so it can compare SubjectPublicKeyInfo across
-# the donor + reconstructed issuers.
-rustls-pemfile = { workspace = true }
 serde_yaml = { workspace = true }
 serial_test = "3"
 # Email-Channel M1: slog Logger required by cfdkim's signer API.
