@@ -791,6 +791,30 @@
      probe, since xAI purges old minors). See ``scripts/agent_versions_common.py``
      (=CURSOR_*= / =GROK_*=) and the grok M21 milestone in
      [[file:Grok-Build-Integration.milestones.org][Grok-Build-Integration]].
+     *Cursor record-arm (LANDED):* the per-version
+     ``session_file_agreement_cursor`` matrix now drives the REAL cursor-agent on
+     the ``AgreementBasis::ScenarioExpectation`` basis (pinned via
+     ``AH_CURSOR_BINARY`` / ``AH_INSTALLED_CURSOR_VERSIONS``).  Cursor is UNIQUE
+     among the ScenarioExpectation agents: it speaks its own Connect/protobuf wire
+     (=agent.v1.AgentService/RunSSE=) and IGNORES base-URL overrides, so its mock
+     reachability is the PRODUCTION transparent connect-redirect MITM
+     (=AH_REQUEST_CAPTURE= + per-session loopback TLS MITM + CA injection) engaged
+     on the REST direct-launcher path — the SAME machinery
+     ``crates/ah-cli/tests/remote_agent_matrix.rs`` uses over ``ah agent start``,
+     forwarded here through the REST server's per-agent env.  The =cursor_proto=
+     mock backend broadcasts each served AgentService Write onto the notification
+     socket the proxy→AHR bridge consumes, so the AHR reproduces cursor's genuine
+     tool activity (Blocked count = 0; the ScenarioExpectation assertion actually
+     fires: expected ``file_editor`` == AHR ``write_file`` under the shared
+     whole-file-write capability alias).  ARCHIVE MODEL: cursor emits NO
+     OpenAI/Anthropic-shaped =tools= request on the wire (client-side tool schema),
+     so it CANNOT produce a request archive the way amp/copilot do; it is EXPLICITLY
+     EXEMPT from the request-archive coverage gate
+     (``scripts/check-agent-archive-coverage.py`` =EXEMPT_TOOLS=, logged at lint
+     time) and pinned with ``agent_archive_dir: None``.  Cursor's NATIVE-session
+     read/write (recoverable native session file) remains the SW5 blocker — cursor
+     has no parseable native session-event file to watch, so the record-arm
+     agreement is asserted via the proxy→AHR broadcast, not a native file.
    - *amp (LANDED):* now on the rolling per-version matrix as a CADENCE-CAPPED
      npm agent.  amp deploys continuously (~3800 builds, many/day), so a literal
      "every release in 60 days" matrix is unrunnable; instead the cadence cap

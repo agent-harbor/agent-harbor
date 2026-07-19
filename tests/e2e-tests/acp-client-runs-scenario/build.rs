@@ -45,6 +45,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=AH_INSTALLED_QWEN_VERSIONS");
     println!("cargo:rerun-if-env-changed=AH_INSTALLED_COPILOT_VERSIONS");
     println!("cargo:rerun-if-env-changed=AH_INSTALLED_AMP_VERSIONS");
+    println!("cargo:rerun-if-env-changed=AH_INSTALLED_CURSOR_VERSIONS");
     println!("cargo:rerun-if-env-changed=AH_INSTALLED_GROK_VERSIONS");
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set by cargo"));
@@ -59,6 +60,7 @@ fn main() {
     let qwen_installs = parse_installs("AH_INSTALLED_QWEN_VERSIONS", "qwen");
     let copilot_installs = parse_installs("AH_INSTALLED_COPILOT_VERSIONS", "copilot");
     let amp_installs = parse_installs("AH_INSTALLED_AMP_VERSIONS", "amp");
+    let cursor_installs = parse_installs("AH_INSTALLED_CURSOR_VERSIONS", "cursor");
     let grok_installs = parse_installs("AH_INSTALLED_GROK_VERSIONS", "grok");
 
     // M4 record arm.
@@ -168,6 +170,30 @@ fn main() {
             fallback_fn: "run_amp_agreement_via_which",
             top_level_test_prefix: "session_file_agreement_amp",
             installs: &amp_installs,
+        },
+    );
+
+    // Static-Binary-Command-Interception — cursor (Cursor CLI / cursor-agent)
+    // record arm. Cursor is a non-ACP native agent that speaks Cursor's own
+    // Connect/protobuf `agent.v1.AgentService/RunSSE` wire (NOT an
+    // OpenAI/Anthropic HTTP surface), so it cannot be reached by a base-URL
+    // override. Its mock reachability is the transparent connect-redirect MITM
+    // (`AH_REQUEST_CAPTURE` engaged on the REST direct-launcher path), and its
+    // agreement is asserted on the ScenarioExpectation basis via the proxy→AHR
+    // tool-event bridge (the `cursor_proto` mock broadcasts each served
+    // AgentService Write onto the notification socket). One sub-test per
+    // installed version (AH_INSTALLED_CURSOR_VERSIONS), pinned via
+    // AH_CURSOR_BINARY, or a single `which::which("cursor-agent")` fallback.
+    write_matrix(
+        &out_dir,
+        "cursor_agreement_matrix.rs",
+        Matrix {
+            tool_ident: "cursor",
+            env_var: "AH_INSTALLED_CURSOR_VERSIONS",
+            per_install_fn: "run_cursor_agreement_for_install",
+            fallback_fn: "run_cursor_agreement_via_which",
+            top_level_test_prefix: "session_file_agreement_cursor",
+            installs: &cursor_installs,
         },
     );
 

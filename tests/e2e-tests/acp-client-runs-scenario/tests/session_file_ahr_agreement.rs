@@ -377,6 +377,7 @@ fn agent_session_home(ah_home: &Path, software: AgentSoftware) -> Option<PathBuf
         AgentSoftware::Qwen => "qwen",
         AgentSoftware::Copilot => "copilot",
         AgentSoftware::Amp => "amp",
+        AgentSoftware::CursorCli => "cursor",
         AgentSoftware::Grok => "grok",
         _ => return None,
     };
@@ -2271,6 +2272,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             AgentSoftware::Qwen => Some("AH_QWEN_BINARY"),
             AgentSoftware::Copilot => Some("AH_COPILOT_BINARY"),
             AgentSoftware::Amp => Some("AH_AMP_BINARY"),
+            AgentSoftware::CursorCli => Some("AH_CURSOR_BINARY"),
             AgentSoftware::Grok => Some("AH_GROK_BINARY"),
             _ => None,
         };
@@ -2338,6 +2340,102 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         _ => format!("http://127.0.0.1:{}", proxy.port()),
     };
 
+    // --- Cursor: transparent connect-redirect MITM reachability (SBCI) ---
+    //
+    // Unlike the OpenAI/Anthropic-HTTP ScenarioExpectation agents
+    // (gemini/qwen/copilot/amp), Cursor speaks its OWN Connect/protobuf wire to
+    // `api2.cursor.sh` and IGNORES base-URL overrides (setting
+    // `CURSOR_API_ENDPOINT` to a localhost mock makes cursor-agent exit 1 on
+    // hosted api-key validation). Its only mock-reachability path is the
+    // PRODUCTION transparent request-capture MITM: the REST executor launches
+    // cursor via `ah agent record -- ah cursor --no-record …`, whose inner
+    // `ah cursor` routes through `AgentStartArgs::run` and — when
+    // `AH_REQUEST_CAPTURE` is present in the agent env — wraps the real
+    // cursor-agent in `llm-api-proxy raw-tls-mitm-launch`, connect-redirecting
+    // cursor's real provider host to a per-session loopback TLS MITM whose
+    // backend is THIS mock proxy (which serves the `cursor_proto`
+    // RunSSE/BidiAppend routes and broadcasts each served AgentService Write onto
+    // the notification socket the proxy→AHR bridge consumes). Process-scoped CA
+    // injection makes cursor trust the MITM leaf. This mirrors the exact env
+    // recipe `crates/ah-cli/tests/remote_agent_matrix.rs` drives over
+    // `ah agent start`; here it is forwarded through the REST server's per-agent
+    // environment instead. See specs/Public/LLM-Request-Capture.md.
+    if config.software == AgentSoftware::CursorCli {
+        let backend = format!("http://127.0.0.1:{}", proxy.port());
+        let out_dir = temp_dir.path().join("cursor-request-capture");
+        std::fs::create_dir_all(&out_dir)?;
+        let routes = AgentSoftware::CursorCli
+            .provider_model()
+            .connect_redirect_hosts()
+            .iter()
+            .map(|h| format!("{host}={backend},backend={backend}", host = h.host))
+            .collect::<Vec<_>>()
+            .join(";");
+        let ca_pem = out_dir.join("ca.pem");
+        let ca_bundle = out_dir.join("ca-bundle.pem");
+        let node_shim = workspace_root().join("scripts").join("ah_node_connect_redirect.cjs");
+
+        let mut cursor_env: Vec<(String, String)> = vec![
+            ("AH_REQUEST_CAPTURE".to_string(), "1".to_string()),
+            ("AH_REQUEST_CAPTURE_BACKEND".to_string(), backend.clone()),
+            ("AH_REQUEST_CAPTURE_ROUTES".to_string(), routes),
+            (
+                "AH_REQUEST_CAPTURE_OUT_DIR".to_string(),
+                out_dir.to_string_lossy().into_owned(),
+            ),
+            // Native-endpoint auth-token mode (NOT `--api-key`, which triggers
+            // cursor's HOSTED api-key validation the local mock cannot satisfy) +
+            // file-credentials preload + mock CLI config (approvalMode
+            // unrestricted, HTTP/1.1 stream). Read by `CursorAgent::prepare_launch`.
+            (
+                "CURSOR_AUTH_TOKEN".to_string(),
+                agreement_api_key_for(&config),
+            ),
+            (
+                "AH_CURSOR_FORCE_FILE_CREDENTIALS".to_string(),
+                "1".to_string(),
+            ),
+            ("AH_CURSOR_FORCE_HTTP1_AGENT".to_string(), "1".to_string()),
+            // Process-scoped CA trust for cursor's Node TLS client + curl/rust
+            // fallbacks. The MITM wrapper writes ca.pem / ca-bundle.pem under
+            // OUT_DIR before cursor's first TLS call.
+            (
+                "NODE_EXTRA_CA_CERTS".to_string(),
+                ca_pem.to_string_lossy().into_owned(),
+            ),
+            (
+                "SSL_CERT_FILE".to_string(),
+                ca_bundle.to_string_lossy().into_owned(),
+            ),
+            (
+                "CURL_CA_BUNDLE".to_string(),
+                ca_bundle.to_string_lossy().into_owned(),
+            ),
+        ];
+        // Prefer the freshly-built workspace proxy so the MITM wrapper exercises
+        // the source-under-test binary, not a stale packaged one.
+        if let Ok(proxy_bin) = which::which("llm-api-proxy") {
+            cursor_env.push((
+                "AH_LLM_API_PROXY_BIN".to_string(),
+                proxy_bin.to_string_lossy().into_owned(),
+            ));
+        }
+        // Cursor redirects connect(2) in JS via the Node connect shim.
+        if node_shim.is_file() {
+            cursor_env.push((
+                "AH_NODE_CONNECT_SHIM_PATH".to_string(),
+                node_shim.to_string_lossy().into_owned(),
+            ));
+        }
+        agent_env_overrides.extend(cursor_env);
+        tracing::info!(
+            "[{}] SBCI: cursor transparent request-capture MITM engaged (backend={}, out_dir={})",
+            config.name,
+            backend,
+            out_dir.display(),
+        );
+    }
+
     // --- Phase 2: Start REST server ---
 
     let expected_events_socket_path = proxy.notification_socket_path().map(Path::to_path_buf);
@@ -2365,12 +2463,25 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         agent_settings.insert("max_turns".to_string(), serde_json::json!(12));
     }
 
+    // Most agents accept the mock's arbitrary `test-model` (the mock scenario
+    // engine ignores the model id). Cursor is the exception: cursor-agent
+    // validates the requested model against its OWN available-models list before
+    // it will issue a turn, and rejects an unknown id ("Cannot use this model:
+    // test-model. Available models: gpt-4o"). Cursor's mock RunSSE turn is driven
+    // internally as `gpt-4o` (see `drive_cursor_run_sse`), so launch cursor with
+    // `gpt-4o` — a model it accepts and the one the mock plays back.
+    let launch_model = if config.software == AgentSoftware::CursorCli {
+        "gpt-4o"
+    } else {
+        "test-model"
+    };
+
     let agent = AgentChoice {
         agent: AgentSoftwareBuild {
             software: config.software,
             version: "latest".to_string(),
         },
-        model: "test-model".to_string(),
+        model: launch_model.to_string(),
         count: 1,
         settings: agent_settings,
         display_name: Some(format!("Agreement Test {}", config.name)),
@@ -2381,7 +2492,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         api_style: config.api_style,
         base_url: Url::parse(&proxy_url).context("Failed to parse proxy URL")?,
         api_key: agreement_api_key_for(&config),
-        model: Some("test-model".to_string()),
+        model: Some(launch_model.to_string()),
     };
 
     let request = CreateTaskRequest {
@@ -4856,6 +4967,83 @@ async fn run_amp_agreement_via_which(env_var: &str) -> Result<()> {
 
 mod session_file_agreement_amp {
     include!(concat!(env!("OUT_DIR"), "/amp_agreement_matrix.rs"));
+}
+
+/// Session file / AHR agreement for Cursor (Cursor CLI / `cursor-agent`) — one
+/// sub-test per installed version (`AH_INSTALLED_CURSOR_VERSIONS`), pinning the
+/// build via `AH_CURSOR_BINARY`, or a single `fallback` sub-test resolving
+/// `cursor-agent` via PATH when the env var is unset. See `build.rs`.
+///
+/// Cursor is a NON-ACP native agent with no recoverable native session file, so
+/// — like copilot/gemini/qwen/amp — it uses the `ScenarioExpectation` agreement
+/// basis: the mock proxy's `cursor_proto` backend broadcasts each served
+/// AgentService Write through the proxy → AHR tool-event bridge and the test
+/// asserts the AHR reproduces the scenario's tool sequence + user messages.
+///
+/// Cursor is UNIQUE among the ScenarioExpectation agents in HOW it reaches the
+/// mock: it speaks Cursor's own Connect/protobuf wire (not an OpenAI/Anthropic
+/// HTTP surface) and ignores base-URL overrides, so `run_session_file_ahr_agreement`
+/// engages the transparent connect-redirect MITM (`AH_REQUEST_CAPTURE` + routes +
+/// per-session CA) on the REST direct-launcher path — see the cursor block there.
+///
+/// ARCHIVE MODEL: cursor emits NO OpenAI/Anthropic-shaped `tools` request on the
+/// wire (its tool schema is client-side), so it CANNOT produce a request archive
+/// the way amp/copilot do. It is therefore EXEMPT from the request-archive
+/// coverage gate (`scripts/check-agent-archive-coverage.py`) and pinned with
+/// `agent_archive_dir: None` (the M4 archive-existence pre-check is skipped). Its
+/// agreement is asserted via ScenarioExpectation + the proxy→AHR broadcast, not a
+/// wire-logged tools request.
+#[allow(dead_code)]
+async fn run_cursor_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
+    let install_path = PathBuf::from(install_dir);
+    let binary = resolve_agent_binary_in_install(&install_path, "cursor-agent")?;
+    run_session_file_ahr_agreement(AgreementTestConfig {
+        name: "cursor",
+        scenario: "cursor_cli_all_events.yaml",
+        software: AgentSoftware::CursorCli,
+        agreement_basis: AgreementBasis::ScenarioExpectation,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Cursor,
+        agent_binary_path: Some(binary),
+        // Cursor is EXEMPT from the request-archive coverage gate (client-side
+        // tool schema; no wire-logged tools request). No archive to locate.
+        agent_archive_dir: None,
+        agent_version: Some(version.to_string()),
+    })
+    .await
+}
+
+#[allow(dead_code)]
+async fn run_cursor_agreement_via_which(env_var: &str) -> Result<()> {
+    let test_name = ci_skip_tracker::current_test_name();
+    let reason = format!(
+        "[skip] {env_var} not set — session_file_agreement_cursor matrix \
+         degraded to a single `which::which(\"cursor-agent\")` fallback. Populate \
+         AH_INSTALLED_CURSOR_VERSIONS (build .#agentVersionMatrix and export \
+         it) to run the full per-version matrix."
+    );
+    tracing::warn!(test = %test_name, reason = %reason, "cursor fallback");
+    ci_skip_tracker::record_skipped_test(&test_name, &reason);
+    assert!(
+        which::which("cursor-agent").is_ok(),
+        "cursor-agent required; install via nix develop or comparable"
+    );
+    run_session_file_ahr_agreement(AgreementTestConfig {
+        name: "cursor",
+        scenario: "cursor_cli_all_events.yaml",
+        software: AgentSoftware::CursorCli,
+        agreement_basis: AgreementBasis::ScenarioExpectation,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Cursor,
+        agent_binary_path: None,
+        agent_archive_dir: None,
+        agent_version: None,
+    })
+    .await
+}
+
+mod session_file_agreement_cursor {
+    include!(concat!(env!("OUT_DIR"), "/cursor_agreement_matrix.rs"));
 }
 
 /// Session file / AHR agreement for Grok (xAI) — one sub-test per installed

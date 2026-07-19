@@ -1835,6 +1835,7 @@ agent-matrix-env:
         "QWEN:qwen-versions"
         "COPILOT:copilot-versions"
         "AMP:amp-versions"
+        "CURSOR:cursor-versions"
         "GROK:grok-versions"
     )
     for entry in "${agents[@]}"; do

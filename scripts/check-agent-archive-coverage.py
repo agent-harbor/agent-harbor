@@ -100,6 +100,29 @@ TOOLS: Sequence[tuple[str, str, str]] = (
     ("DIY_GROK_VERSIONS", "grok", "grok"),
 )
 
+# Agents intentionally EXEMPT from the request-archive coverage gate, mapped to
+# the documented rationale. This is an EXPLICIT, logged exemption — not a silent
+# omission from ``TOOLS`` — so the coverage rationale is auditable at lint time.
+#
+# cursor (Cursor CLI / cursor-agent): cursor speaks its OWN Connect/protobuf wire
+# (`agent.v1.AgentService/RunSSE`) and carries its tool schema CLIENT-SIDE — it
+# never emits an OpenAI/Anthropic-shaped `tools` request on the wire — so
+# `scripts/extract-agent-request.py` / `capture-agent-archives.sh` cannot produce
+# a cursor request archive the way amp/copilot/codex do. Fabricating one would be
+# a lie about the wire. Cursor's per-version agreement is instead asserted on the
+# ScenarioExpectation basis (`session_file_agreement_cursor` in
+# session_file_ahr_agreement.rs) via the transparent connect-redirect MITM plus
+# the proxy→AHR tool-event broadcast (`cursor_proto` mock), which pins
+# `agent_archive_dir: None` and skips the M4 archive-existence pre-check.
+EXEMPT_TOOLS: Sequence[tuple[str, str]] = (
+    (
+        "cursor",
+        "client-side tool schema; no wire-logged OpenAI/Anthropic tools request. "
+        "Agreement asserted via ScenarioExpectation + proxy→AHR broadcast "
+        "(session_file_agreement_cursor), not a request archive.",
+    ),
+)
+
 # Match a Nix list literal like `foo = [ "1.2.3" "4.5.6" ];`. The value
 # capture is intentionally non-greedy so we stop at the closing bracket
 # on the same or a later line. Multiline mode lets `.` cross newlines.
@@ -250,6 +273,11 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv if argv is not None else sys.argv[1:])
+
+    # Log the explicit archive-coverage exemptions so the rationale is visible in
+    # lint output (never a silent skip).
+    for slug, reason in EXEMPT_TOOLS:
+        print(f"exempt: {slug} — {reason}", file=sys.stderr)
 
     versions = collect_versions(args.env_file, args.nix_file)
     missing = missing_archives(versions, args.archives_dir)

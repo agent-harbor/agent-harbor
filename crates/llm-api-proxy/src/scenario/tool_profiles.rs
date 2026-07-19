@@ -2937,8 +2937,14 @@ const TOOL_ALIAS_GROUPS: &[&[&str]] = &[
     // Streaming stdin to a running shell process (Codex companion to the
     // shell tool — renamed alongside exec_command → shell_command).
     &["write_stdin", "send_input"],
-    // Whole-file write / create.
-    &["Write", "write_file", "write", "create_file"],
+    // Whole-file write / create. `file_editor` is Cursor's client-side
+    // whole-file write/create tool: the scenario tool-map lowers cursor
+    // `writeFile`/`editFile` to `file_editor`, while the `cursor_proto` mock
+    // broadcasts the SAME served AgentService Write as `write_file` (cursor
+    // rewrites the whole file for both create and edit). Grouping them here
+    // makes the expected native name and the proxy→AHR broadcast canonicalize
+    // to the same capability so the ScenarioExpectation agreement holds.
+    &["Write", "write_file", "write", "create_file", "file_editor"],
     // File read.
     &["Read", "read_file", "read", "view", "cat"],
     // In-place edit / string replacement.
