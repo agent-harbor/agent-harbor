@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+workflow="${root}/.github/workflows/deploy-sites.yml"
+reusable="${root}/.github/workflows/reusable-deploy-site.yml"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log_file="$(mktemp "${log_dir}/production-webui-deploy-workflow.XXXXXX.log")"
+
+fail() {
+  printf 'production WebUI deploy workflow regression failed; log: %s (%s bytes)\n' \
+    "$log_file" "$(wc -c <"$log_file")" >&2
+  exit 1
+}
+
+{
+  printf 'workflow=%s\nreusable=%s\n' "$workflow" "$reusable"
+
+  grep -F "production_webui:" "$workflow"
+  grep -F "deployment_branch: \${{ inputs.production_webui && 'main' || '' }}" "$workflow"
+  grep -F "if: \${{ !inputs.production_webui }}" "$workflow"
+  test "$(grep -Fc "if: \${{ !inputs.production_webui }}" "$workflow")" -eq 3
+  test "$(grep -Fc "deployment_branch:" "$workflow")" -eq 1
+
+  grep -F "deployment_branch:" "$reusable"
+  grep -F "default: ''" "$reusable"
+  grep -F -- "--branch=\${{ inputs.deployment_branch || github.head_ref || github.ref_name }}" "$reusable"
+
+  actionlint -ignore 'label ".+" is unknown' "$workflow" "$reusable"
+} >"$log_file" 2>&1 || fail
+
+printf 'ok: production WebUI deployment remains explicit and WebUI-only\n'

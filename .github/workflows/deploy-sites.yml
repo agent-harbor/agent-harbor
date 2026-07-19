@@ -10,6 +10,12 @@ on:
 
   # Enable option to manually run the action:
   workflow_dispatch:
+    inputs:
+      production_webui:
+        description: Deploy only WebUI to the Cloudflare Pages production branch
+        required: true
+        type: boolean
+        default: false
 
   # Deploy after CI succeeds (ensures packages are built and in Cachix)
   workflow_run:
@@ -25,6 +31,7 @@ jobs:
   # Job 1: Deploy Docs site (runs immediately, no dependency on CI)
   deploy-docs-site:
     name: Deploy Docs site
+    if: ${{ !inputs.production_webui }}
     uses: ./.github/workflows/reusable-deploy-site.yml
     with:
       label: Docs site
@@ -49,6 +56,7 @@ jobs:
       cf_project: agent-harbor-webui
       build_command: just webui-build
       dist_path: webui/app/dist
+      deployment_branch: ${{ inputs.production_webui && 'main' || '' }}
     permissions:
       contents: read
     secrets:
@@ -61,6 +69,7 @@ jobs:
   # Job 3: Deploy WebUI Storybook (runs immediately, no dependency on CI)
   deploy-webui-storybook:
     name: Deploy WebUI Storybook
+    if: ${{ !inputs.production_webui }}
     uses: ./.github/workflows/reusable-deploy-site.yml
     with:
       label: WebUI Storybook
@@ -79,6 +88,7 @@ jobs:
   # Job 4: Deploy Website (runs immediately, no dependency on CI)
   deploy-website:
     name: Deploy Website
+    if: ${{ !inputs.production_webui }}
     uses: ./.github/workflows/reusable-deploy-site.yml
     with:
       label: Website
