@@ -59,6 +59,14 @@ pub struct AmpScenarioTool {
 /// Arguments: `(event_index, served_tool)`.
 pub type ToolEventHook = Arc<dyn Fn(usize, &AmpScenarioTool) + Send + Sync>;
 
+/// Hook fired once with amp's `executor_tools_register` tool array so the host
+/// (`llm-api-proxy`) can funnel it through its single request-capture mechanism
+/// (`RequestRecorder`). amp declares its tools client-side (server-side
+/// inference means it never sends an OpenAI/Anthropic `tools` request the proxy
+/// could log), so this hook is the ONLY source of amp's tool schema for the
+/// agent-archive corpus. The argument is the tools JSON array.
+pub type ToolsRegisterHook = Arc<dyn Fn(&Value) + Send + Sync>;
+
 /// Configuration for the amp protocol server core.
 #[derive(Clone, Debug, Default)]
 pub struct AmpProtoConfig {
@@ -71,11 +79,6 @@ pub struct AmpProtoConfig {
     /// the standalone-POC single Bash-`touch <marker>` lease (preserving the
     /// `amp-poc-backend` binary's existing approval-dialog behavior).
     pub scenario_tools: Vec<AmpScenarioTool>,
-    /// Optional proxy request-log path (`{"type":"request","body":{"tools":…}}`
-    /// jsonl). When set, amp's `executor_tools_register` frame is mirrored here
-    /// once so the agent-archive capture pipeline can canonicalize amp's real
-    /// tool schema into `agent-requests/amp/<version>/tools.json`.
-    pub request_log: Option<PathBuf>,
 }
 
 /// Shared server state for the amp protocol endpoints.
@@ -94,7 +97,10 @@ pub struct AmpState {
     scenario_tools: Arc<Vec<AmpScenarioTool>>,
     /// Optional broadcast hook fired when each scenario tool is served.
     tool_event_hook: Option<ToolEventHook>,
-    /// Guards a one-shot mirror of amp's tool schema into the request log.
+    /// Optional hook fired once with amp's registered tool schema so the host
+    /// records it through the single [`ToolsRegisterHook`] mechanism.
+    tools_register_hook: Option<ToolsRegisterHook>,
+    /// Guards the one-shot fire of [`Self::tools_register_hook`].
     tools_logged: Arc<AtomicBool>,
 }
 
@@ -116,6 +122,7 @@ impl AmpState {
             thread_id: Arc::new(format!("T-{}", uuid::Uuid::new_v4())),
             scenario_tools,
             tool_event_hook: None,
+            tools_register_hook: None,
             tools_logged: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -125,6 +132,14 @@ impl AmpState {
     /// tool activity into the AHR expected-event stream.
     pub fn with_tool_event_hook(mut self, hook: ToolEventHook) -> Self {
         self.tool_event_hook = Some(hook);
+        self
+    }
+
+    /// Attach a hook fired once with amp's `executor_tools_register` tool array
+    /// so the host records amp's tool schema through its single
+    /// request-capture mechanism (see [`ToolsRegisterHook`]).
+    pub fn with_tools_register_hook(mut self, hook: ToolsRegisterHook) -> Self {
+        self.tools_register_hook = Some(hook);
         self
     }
 
@@ -692,13 +707,14 @@ impl Driver {
                 if let Some(id) = &rpc_id {
                     self.rpc_ok(id, json!({}));
                 }
-                // Mirror amp's real executor tool schema into the proxy request
-                // log ONCE so the agent-archive capture pipeline can canonicalize
-                // it into agent-requests/amp/<version>/tools.json. amp declares
-                // its tools client-side (server-side inference means amp never
-                // sends an OpenAI/Anthropic `tools` request the proxy could log),
-                // so this frame is the only place amp's tool schema appears.
-                self.mirror_tools_to_request_log(v);
+                // Hand amp's real executor tool schema to the host ONCE (via the
+                // tools-register hook) so the host's single request-capture
+                // mechanism canonicalizes it into
+                // agent-requests/amp/<version>/tools.json. amp declares its tools
+                // client-side (server-side inference means amp never sends an
+                // OpenAI/Anthropic `tools` request the proxy could log), so this
+                // frame is the only place amp's tool schema appears.
+                self.record_registered_tools(v);
                 self.tools_seen.store(true, Ordering::SeqCst);
                 self.maybe_begin_scenario_turn();
             }
@@ -838,11 +854,13 @@ impl Driver {
         self.send(json!({"type": "agent_state", "state": "idle"}));
     }
 
-    /// Mirror amp's `executor_tools_register` tool schema to the proxy request
-    /// log (once) as a synthetic tool-bearing request so the archive recorder
-    /// can canonicalize amp's real tools into `agent-requests/amp/<ver>/tools.json`.
-    fn mirror_tools_to_request_log(&self, frame: &Value) {
-        let Some(log_path) = self.state.config.request_log.as_ref() else {
+    /// Fire the [`ToolsRegisterHook`] once with amp's `executor_tools_register`
+    /// tool array so the host records amp's real tools through its single
+    /// request-capture mechanism (`RequestRecorder`), which canonicalizes them
+    /// into `agent-requests/amp/<ver>/tools.json`. amp does no writing itself —
+    /// the host owns the one consolidated sink.
+    fn record_registered_tools(&self, frame: &Value) {
+        let Some(hook) = self.state.tools_register_hook.as_ref() else {
             return;
         };
         if self.state.tools_logged.swap(true, Ordering::SeqCst) {
@@ -854,23 +872,7 @@ impl Driver {
             self.state.tools_logged.store(false, Ordering::SeqCst);
             return;
         };
-        let entry = json!({
-            "type": "request",
-            "method": "POST",
-            "path": "/api/thread-actors/tools-register",
-            "client_format": "amp",
-            "body": {"tools": tools}
-        });
-        if let Some(parent) = log_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        match std::fs::OpenOptions::new().create(true).append(true).open(log_path) {
-            Ok(mut f) => {
-                let _ = writeln!(f, "{}", entry);
-                tracing::info!(path = %log_path.display(), "mirrored amp tool schema to request log");
-            }
-            Err(e) => tracing::warn!(error = %e, "failed to mirror amp tool schema to request log"),
-        }
+        hook(&tools);
     }
 
     fn begin_turn_fallback_marker(&self) {

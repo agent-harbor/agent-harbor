@@ -131,6 +131,7 @@ use crate::{
     converters::ApiFormat,
     error::{Error, Result},
     proxy::{ProxyRequest, ProxyResponse},
+    request_recorder::{CapturedRequest, RequestRecorder, WireProtocol},
 };
 use ah_scenario_format::{
     AgentEditsData, AssistantStep, ErrorData, FileEditSpec, ResponseElement, Scenario,
@@ -1082,7 +1083,16 @@ impl ScenarioPlayer {
         self.write_log_entry(&log_path, JsonValue::Object(entry), minimize_logs)
     }
 
-    /// Log complete request with headers and body for debugging and tool changes tracking
+    /// Log a complete request through the single [`RequestRecorder`] mechanism.
+    ///
+    /// This is the chat (HTTP OpenAI/Anthropic/Responses + Codex WebSocket
+    /// warmup) wire adapter: it extracts the declared tool catalogue
+    /// ([`declared_tool_definitions`]) and hands a [`CapturedRequest`] to the
+    /// recorder, which is the ONE place a request dump is written. The amp
+    /// backend feeds the same recorder via a hook; cursor records an empty tool
+    /// set. Debugging metadata (headers / scenario / api_key / path /
+    /// client_format) rides along in [`CapturedRequest::extra`], so the
+    /// consolidated dump is a superset of the per-adapter debug log it replaced.
     async fn log_request(&self, request: &ProxyRequest) -> Result<()> {
         let request_log_template = self.logging_template();
         if request_log_template.as_deref() == Some("none") {
@@ -1104,32 +1114,55 @@ impl ScenarioPlayer {
             .replace("{scenario}", &scenario_name)
             .replace("{key}", &api_key);
 
-        let mut entry = JsonMap::new();
-        entry.insert("timestamp".into(), json!(Utc::now().to_rfc3339()));
-        entry.insert("type".into(), json!("request"));
-        entry.insert("method".into(), json!("POST"));
-        entry.insert(
-            "path".into(),
-            json!(match request.client_format {
-                ApiFormat::OpenAI => "/v1/chat/completions",
-                ApiFormat::OpenAIResponses => "/v1/responses",
-                ApiFormat::Anthropic => "/v1/messages",
-            }),
-        );
-        entry.insert("request_id".into(), json!(request.request_id.clone()));
-        entry.insert("client_format".into(), json!(request.client_format));
-        entry.insert("scenario".into(), json!(scenario_name));
-        entry.insert("api_key".into(), json!(api_key));
+        let path = match request.client_format {
+            ApiFormat::OpenAI => "/v1/chat/completions",
+            ApiFormat::OpenAIResponses => "/v1/responses",
+            ApiFormat::Anthropic => "/v1/messages",
+        };
 
+        let (agent_type, agent_version, minimize_logs) = {
+            let config_guard = self.config.read().await;
+            (
+                config_guard.scenario.agent_type.clone().unwrap_or_else(|| "claude".to_string()),
+                config_guard
+                    .scenario
+                    .agent_version
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_string()),
+                config_guard.scenario.minimize_logs,
+            )
+        };
+
+        let tools = declared_tool_definitions(&request.payload).cloned().unwrap_or_default();
+        let full_body = if log_body {
+            request.payload.clone()
+        } else {
+            JsonValue::Null
+        };
+
+        let mut extra = JsonMap::new();
+        extra.insert("method".into(), json!("POST"));
+        extra.insert("path".into(), json!(path));
+        extra.insert("client_format".into(), json!(request.client_format));
+        extra.insert("scenario".into(), json!(scenario_name));
+        extra.insert("api_key".into(), json!(api_key));
         if log_headers {
-            entry.insert("headers".into(), json!(request.headers.clone()));
-        }
-        if log_body {
-            entry.insert("body".into(), request.payload.clone());
+            extra.insert("headers".into(), json!(request.headers.clone()));
         }
 
-        let minimize_logs = self.config.read().await.scenario.minimize_logs;
-        self.write_log_entry(&log_path, JsonValue::Object(entry), minimize_logs)
+        let mut captured = CapturedRequest::new(
+            agent_type,
+            agent_version,
+            WireProtocol::Chat,
+            tools,
+            full_body,
+            request.request_id.clone(),
+        );
+        captured.extra = extra;
+
+        RequestRecorder::new(Some(log_path))
+            .with_minimize(minimize_logs)
+            .record(&captured)
     }
 
     fn logging_template(&self) -> Option<String> {

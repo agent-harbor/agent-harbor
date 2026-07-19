@@ -44,9 +44,6 @@ struct Args {
     /// single Bash-`touch <marker>` fallback (primarily for protocol recon).
     #[arg(long, env = "AMP_POC_SCENARIO_TOOLS")]
     scenario_tools: Option<String>,
-    /// Optional request-log path amp's tool schema is mirrored into (jsonl).
-    #[arg(long, env = "AMP_POC_REQUEST_LOG")]
-    request_log: Option<PathBuf>,
 }
 
 async fn fallback(method: axum::http::Method, uri: axum::http::Uri) -> impl IntoResponse {
@@ -96,7 +93,6 @@ async fn main() {
         marker: args.marker.clone(),
         framelog: args.framelog.clone(),
         scenario_tools,
-        request_log: args.request_log.clone(),
     });
     // Recon hook: log each served scenario tool to stderr so the standalone
     // binary can validate the served→executed→result round-trip.

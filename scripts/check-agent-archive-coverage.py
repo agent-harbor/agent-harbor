@@ -55,7 +55,6 @@ line per violation with an actionable hint and exits 1.
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import sys
 from pathlib import Path
@@ -168,11 +167,19 @@ def parse_nix_versions(nix_path: Path, key: str) -> list[str]:
 
 
 def canonical_tools(tools_json: Path) -> str:
-    """Canonical (key-sorted) serialisation of a tools.json for comparison.
-    The committed archives are already canonicalised by the recorder; this
-    normalises any incidental whitespace so the compare is content-based."""
-    with tools_json.open(encoding="utf-8") as handle:
-        return json.dumps(json.load(handle), sort_keys=True, separators=(",", ":"))
+    """The committed tools.json content, used to compare consecutive archives.
+
+    Canonicalisation is SINGLE-SOURCED in Rust
+    (``llm_api_proxy::scenario::canonical_tool_definitions``): every committed
+    ``tools.json`` is written by the one corpus-refresh tool
+    (``capture-agent-request-fixtures``), so the on-disk bytes are ALREADY the
+    canonical form (sorted keys, ``cache_control`` stripped, tools sorted by
+    canonical capability name). This gate therefore compares the raw file
+    content byte-wise instead of re-canonicalising with a second (weaker)
+    key-sort here — two byte-identical archives are redundant change points.
+    Run ``capture-agent-request-fixtures canonicalize <file>`` for the Rust
+    canonical form out-of-band."""
+    return tools_json.read_text(encoding="utf-8")
 
 
 def archived_versions(agent_dir: Path) -> set[str]:

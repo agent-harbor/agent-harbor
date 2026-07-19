@@ -1,7 +1,7 @@
 ---
 title: Agent Request Fixtures (Tool-Definition Tracking)
 status: Draft
-last_updated: 2026-06-30
+last_updated: 2026-07-19
 ---
 
 # Agent Request Fixtures (Tool-Definition Tracking)
@@ -100,6 +100,36 @@ watch.
 - **One capture command** (a `just` target) that runs the scenario mock backend in capture
   mode against a recorded/scripted exchange and updates the canonical fixtures. Capturing from
   live agents stays a manual, opt-in step (no provider calls in CI).
+
+### Single request-capture mechanism
+
+Every request the proxy observes — whatever wire protocol carried it — flows through **one**
+capture mechanism in `crates/llm-api-proxy/src/request_recorder.rs`:
+
+- **`CapturedRequest`** `{ agent, version, wire, tools, full_body, timestamp, request_id, extra }`
+  is the single record shape, and **`RequestRecorder::record`** is the ONE writer of the
+  consolidated request-dump sink (JSONL). It replaces the two hand-rolled
+  `{"type":"request","body":…}` writers that used to live in
+  `ScenarioPlayer::log_request` and the amp backend's `mirror_tools_to_request_log`.
+- **Each wire adapter fills only `tools`** — the sole legitimate per-protocol difference. The
+  chat adapter (`log_request`) parses them from the HTTP body (`declared_tool_definitions`,
+  handling the Codex WebSocket warmup's nested `input[].tools`); the amp backend fires a
+  `ToolsRegisterHook` with its `executor_tools_register` array and the proxy records it
+  (`wire = amp`); cursor carries its schema client-side, so it records an empty set and stays
+  corpus-exempt as **data** (via the coverage gate's documented allowlist), not via special
+  cases scattered across scripts.
+- **One corpus-refresh tool** — the `capture-agent-request-fixtures` binary — is the single
+  Rust entry point behind both `just capture-agent-request-fixtures` and
+  `just record-agent-archive`. It absorbs what used to be split across a standalone recorder
+  crate, `scripts/extract-agent-request.py` (now a `from-log` subcommand: the recorder records
+  which record carries tools, so no body re-scan), and the `canon_tools()` change-point walk in
+  `scripts/capture-agent-archives.sh` (now a `change-point` subcommand using the one Rust
+  canonicalization function). `scripts/capture-agent-archives.sh` is reduced to pure orchestration.
+- **One canonicalization function** — `llm_api_proxy::scenario::canonical_tool_definitions` — is the only
+  place tool definitions are canonicalized. The coverage gate no longer re-canonicalizes with
+  its own key-sort: because every committed `tools.json` is already Rust-canonical, it compares
+  the files byte-wise (and a `capture-agent-request-fixtures canonicalize <file>` subcommand
+  exposes the Rust canonical form for out-of-band use).
 - **Commit guidance, stated in the fixture dir's README**: commit a fixture change **only**
   when it represents a real tool-definition change for that agent version; the material-change
   detection guarantees no other diff is produced, so an unexpected diff is itself a signal
@@ -123,12 +153,15 @@ canonical tool definitions collapse to a single archive.
   implements this against the chronological Nix window order. Example: with
   claude-code change points at 2.1.142 and 2.1.152, version 2.1.150 resolves to
   the 2.1.142 archive.
-- **Capture-on-change.** `scripts/capture-agent-archives.sh` walks the versions
-  in `nix/agent-versions.nix` **list order** (authoritative and chronological —
-  NOT a naive semver sort; amp's `0.0.<epoch>-g<sha>` and grok's calendar/opaque
-  tags break naive semver ordering) and keeps an archive for a version only when
-  its canonical `tools.json` differs from the previous kept version's; unchanged
-  versions are logged and skipped.
+- **Capture-on-change.** `scripts/capture-agent-archives.sh` orchestrates a run
+  per version (in `nix/agent-versions.nix` **list order** — authoritative and
+  chronological, NOT a naive semver sort; amp's `0.0.<epoch>-g<sha>` and grok's
+  calendar/opaque tags break naive semver ordering) and hands each run's
+  consolidated request log to the `capture-agent-request-fixtures` binary. A
+  single Rust `change-point` pass then keeps an archive for a version only when
+  its canonical `tools.json` differs from the previous kept version's, pruning
+  the redundant corpus + archive dirs. The dedup uses the one Rust canonicalization function
+  (there is no bash `canon_tools()`).
 - **Coverage gate.** `scripts/check-agent-archive-coverage.py` enforces three
   change-point invariants over the Nix window order plus the committed archives:
   (a) **resolvability** — every in-window version resolves to some archived

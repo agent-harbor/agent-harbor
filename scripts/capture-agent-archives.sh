@@ -4,17 +4,19 @@
 #
 # Capture per-version agent-requests archives for one agent by driving the real
 # per-version binary through the session_file_ahr_agreement scenario against the
-# mock LLM proxy, extracting its first tool-bearing request, and recording the
-# canonical tools.json.
+# mock LLM proxy. This script is PURE ORCHESTRATION: build once, loop versions,
+# run the pre-built test binary with the per-version binary override, and hand
+# each run's consolidated request log to the ONE Rust corpus-refresh tool
+# (`capture-agent-request-fixtures`). All extraction, canonicalisation, and
+# change-point dedup live in Rust — there is no bash canon_tools() and no
+# separate python extractor.
 #
 # KEY DESIGN (per the repo rule "build binaries in the justfile before running
 # tests, never inside the test loop"): the acp-client-runs-scenario test binary
-# and the ah-agent-archive-recorder binary are each built EXACTLY ONCE up front.
-# The per-version loop then only RE-RUNS the pre-built artifacts, changing only
-# the AH_<AGENT>_BINARY runtime env var (which build.rs does NOT list as
-# rerun-if-env-changed, so it never triggers a rebuild). This avoids the
-# feature-unification churn that rebuilt ~48 crates per version when cargo was
-# re-invoked (test profile vs `cargo run --release` recorder) inside the loop.
+# and the capture-agent-request-fixtures binary are each built EXACTLY ONCE up
+# front. The per-version loop then only RE-RUNS the pre-built artifacts, changing
+# only the AH_<AGENT>_BINARY runtime env var (which build.rs does NOT list as
+# rerun-if-env-changed, so it never triggers a rebuild).
 #
 # Usage (run inside `nix develop`, from the repo root):
 #   AH_TEST_RESOURCE_GUARD=1 scripts/capture-agent-archives.sh <agent> [version...]
@@ -29,7 +31,6 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 CORPUS="$ROOT/crates/llm-api-proxy/tests/fixtures/recorded-agent-requests"
 ARCHIVES="$ROOT/agent-requests"
-EXTRACT="$ROOT/scripts/extract-agent-request.py"
 SYS="$(nix eval --raw --impure --expr 'builtins.currentSystem')"
 export AH_TEST_RESOURCE_GUARD=1
 
@@ -107,27 +108,21 @@ PY
 fi
 echo "capturing ${#VERSIONS[@]} ${AGENT} version(s) on ${SYS} (change-point mode)"
 
-# Canonical (key-sorted) serialisation of a tools.json for change detection.
-canon_tools() {
-  python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])),sort_keys=True,separators=(",",":")))' "$1"
-}
-
 # ---- BUILD ONCE (the rule) -------------------------------------------------
-echo "=== build recorder (release) once ==="
-cargo build --release -p ah-agent-archive-recorder --bin ah-agent-archive-recorder || exit 1
-RECORDER="$ROOT/target/release/ah-agent-archive-recorder"
+echo "=== build capture-agent-request-fixtures once ==="
+cargo build -p llm-api-proxy --bin capture-agent-request-fixtures || exit 1
+FIXTURES="$ROOT/target/debug/capture-agent-request-fixtures"
 echo "=== build acp-client-runs-scenario test binary once ==="
 cargo build --tests -p acp-client-runs-scenario || exit 1
 
-# CHANGE-POINT CAPTURE: keep an archive only when a version's canonical
-# tools.json DIFFERS from the previous KEPT version's. Walk versions in Nix list
-# order; the first captured version is always the baseline change point. On an
-# unchanged version, the transiently-recorded archive + corpus entry are removed
-# so only change points remain committed.
+# CAPTURE: run each version and hand its consolidated request log to the Rust
+# extractor, which writes the network-free replay input
+# ($CORPUS/$AGENT/$V/request.json). The change-point dedup happens in a single
+# Rust pass AFTER the loop (project_change_points), which keeps only the versions
+# where the canonical tool schema changes and prunes the redundant corpus +
+# archive dirs.
 fail=0
-LAST_CANON="" # canonical tools of the last KEPT version ("" until baseline)
-LAST_VER=""   # the last KEPT version string
-LAST_NT=0     # tool count of the last KEPT version
+CAPTURED=()
 for V in "${VERSIONS[@]}"; do
   echo "=== [$V] resolve store path ==="
   STORE="$(nix build --no-link --print-out-paths \
@@ -153,39 +148,27 @@ for V in "${VERSIONS[@]}"; do
     fail=1
     continue
   fi
-  python3 "$EXTRACT" "$LOG" "$CORPUS/$AGENT/$V/request.json" ||
-    {
-      echo "!!! [$V] extract failed"
-      fail=1
-      continue
-    }
-  # Record transiently, then decide whether this version is a change point.
-  "$RECORDER" "$AGENT" "$V" --install-dir "$STORE" \
-    --output-dir "$ARCHIVES" --corpus-dir "$CORPUS" >/dev/null ||
-    {
-      echo "!!! [$V] record failed"
-      fail=1
-      continue
-    }
-  TOOLS_JSON="$ARCHIVES/$AGENT/$V/tools.json"
-  NT="$(python3 -c "import json;print(len(json.load(open('$TOOLS_JSON'))))" 2>/dev/null)"
-  CUR_CANON="$(canon_tools "$TOOLS_JSON")"
-  if [ -n "$LAST_CANON" ] && [ "$CUR_CANON" = "$LAST_CANON" ]; then
-    # Unchanged from the last kept schema -> do NOT keep an archive for this
-    # version (it resolves to $LAST_VER at test time). Drop the transient dirs.
-    rm -rf "$ARCHIVES/$AGENT/$V" "$CORPUS/$AGENT/$V"
-    echo "--- [$V] unchanged, no archive (resolves to ${LAST_VER})"
+  if "$FIXTURES" from-log --log "$LOG" --agent "$AGENT" --version "$V" --corpus "$CORPUS"; then
+    CAPTURED+=("$V")
   else
-    if [ -z "$LAST_CANON" ]; then
-      echo ">>> [$V] KEPT (baseline: ${NT} tools)"
-    else
-      echo ">>> [$V] KEPT (schema changed: ${LAST_NT}->${NT} tools)"
-    fi
-    LAST_CANON="$CUR_CANON"
-    LAST_VER="$V"
-    LAST_NT="$NT"
+    echo "!!! [$V] extract failed"
+    fail=1
   fi
 done
+
+# ---- CHANGE-POINT PROJECTION (single Rust pass) ----------------------------
+# Walk the full version order; keep a tools.json only where the canonical tool
+# schema changes, pruning redundant corpus + archive dirs so the committed
+# corpus holds only change points.
+if [ "${#CAPTURED[@]}" -gt 0 ]; then
+  ORDER="$(
+    IFS=,
+    echo "${VERSIONS[*]}"
+  )"
+  echo "=== change-point projection ($AGENT) ==="
+  "$FIXTURES" change-point --agent "$AGENT" --order "$ORDER" \
+    --corpus "$CORPUS" --out "$ARCHIVES" || fail=1
+fi
 
 echo "=== ALL DONE (fail=$fail) ==="
 exit $fail

@@ -1954,6 +1954,14 @@ fn parse_mitm_routes(
     Ok(routes)
 }
 
+// TODO(request-recorder): tee the transparent raw-TLS-MITM request records into
+// `request_recorder::RequestRecorder::record` so the MITM capture path can ALSO
+// refresh the agent-request corpus (closing the two-stacks divergence — see
+// specs/Public/Agent-Request-Fixtures.md "Single request-capture mechanism").
+// Deferred: `MitmCapture` stores only request/response byte COUNTS today, so a
+// tee would first need the MITM stack to parse the request body for `tools`
+// where it currently does not. The scenario-mock capture path (chat + amp) is
+// fully consolidated on the recorder; only this transparent path remains.
 async fn write_capture_log(
     mut rx: broadcast::Receiver<MitmCapture>,
     path: PathBuf,
@@ -2849,9 +2857,35 @@ fn maybe_add_amp_backend(
         marker: std::env::var_os("AMP_POC_MARKER").map(PathBuf::from),
         framelog: std::env::var_os("AMP_POC_FRAMELOG").map(PathBuf::from),
         scenario_tools: scenario_tools.clone(),
-        request_log: request_log.map(std::path::Path::to_path_buf),
     };
     let mut state = amp_poc_backend::amp_proto::AmpState::new(config);
+
+    // Route amp's registered tool schema through the ONE request-capture
+    // mechanism: instead of amp writing its own `{"type":"request",...}` line,
+    // it fires a hook and the proxy records a `CapturedRequest` (wire = amp)
+    // into the same consolidated sink chat requests use. The capture pipeline
+    // then canonicalizes amp's tools into agent-requests/amp/<version>/tools.json.
+    if let Some(log_path) = request_log {
+        let recorder = llm_api_proxy::request_recorder::RequestRecorder::new(Some(
+            log_path.to_string_lossy().to_string(),
+        ));
+        let hook: amp_poc_backend::amp_proto::ToolsRegisterHook =
+            Arc::new(move |tools: &serde_json::Value| {
+                let tool_array = tools.as_array().cloned().unwrap_or_default();
+                let captured = llm_api_proxy::request_recorder::CapturedRequest::new(
+                    "amp",
+                    "",
+                    llm_api_proxy::request_recorder::WireProtocol::Amp,
+                    tool_array,
+                    serde_json::json!({ "tools": tools }),
+                    "",
+                );
+                if let Err(error) = recorder.record(&captured) {
+                    tracing::warn!(error = %error, "failed to record amp tool schema");
+                }
+            });
+        state = state.with_tools_register_hook(hook);
+    }
 
     // Attach the proxy → AHR broadcast hook mirroring cursor's
     // broadcast_cursor_expected_event: each served scenario tool becomes an

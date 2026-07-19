@@ -1245,25 +1245,22 @@ capture-agent-request-fixtures:
         --out "{{root-dir}}/agent-requests"
 
 # Multi-Version-Agent-Compatibility M5: canonicalise the recorded tool
-# definitions of one specific installed agent version into
+# definitions of one specific agent version into
 # agent-requests/<tool>/<version>/tools.json.
 #
-# tool must be one of: claude-code, codex.
-# The recorder verifies <InstallRoot>/<tool>/<version>/ exists (via M2's
-# AH_INSTALLED_{CLAUDE_CODE,CODEX}_VERSIONS env, or the WINDOWS_DIY_INSTALL_ROOT
-# fallback) and then canonicalises the recorded corpus entry at
+# This is a single-fixture replay through the ONE corpus-refresh tool
+# (`capture-agent-request-fixtures`), which canonicalises the recorded corpus
+# entry at
 # crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/<tool>/<version>/
-# request.json into the git-tracked archive with an atomic tempfile+rename.
-# When no request body exists yet, the recorder prints a manual-capture
-# recipe (see docs/contributors/recording-agent-archives.md) and exits
-# non-zero.  Idempotent: two consecutive runs against the same input
-# produce byte-identical output.
-[doc('Record a per-version agent-requests archive: just record-agent-archive <claude-code|codex> <version>')]
+# request.json into the git-tracked archive. Idempotent: two consecutive runs
+# against the same input produce byte-identical output. When no request body
+# exists yet, capture one first (see docs/contributors/recording-agent-archives.md).
+[doc('Record a per-version agent-requests archive: just record-agent-archive <tool> <version>')]
 record-agent-archive tool version:
-    {{CARGO_DEBUG_ENV}} cargo run --release -p ah-agent-archive-recorder --bin ah-agent-archive-recorder -- \
-        "{{tool}}" "{{version}}" \
-        --output-dir "{{root-dir}}/agent-requests" \
-        --corpus-dir "{{root-dir}}/crates/llm-api-proxy/tests/fixtures/recorded-agent-requests"
+    {{CARGO_DEBUG_ENV}} cargo run -p llm-api-proxy --bin capture-agent-request-fixtures -- \
+        --corpus "{{root-dir}}/crates/llm-api-proxy/tests/fixtures/recorded-agent-requests" \
+        --out "{{root-dir}}/agent-requests" \
+        --agent "{{tool}}" --version "{{version}}"
 
 # ── Windows Sandbox Test Targets ──────────────────────────────────────
 # These targets exercise the Windows sandbox stack specifically.
