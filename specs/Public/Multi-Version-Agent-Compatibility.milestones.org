@@ -284,8 +284,9 @@
     - `justfile` gains `record-agent-archive tool version` recipe
       that (a) confirms `<InstallRoot>/<tool>/<version>/` exists (or
       symmetric for Nix), (b) invokes a new recorder binary
-      `crates/ah-agent-archive-recorder/` that spawns the CLI and
-      captures the initial tools.json + any additional per-version
+      `crates/ah-agent-archive-recorder/` (folded into the
+      `capture-agent-request-fixtures` bin in 00f9c9344) that spawns the
+      CLI and captures the initial tools.json + any additional per-version
       fixtures the tests consume.
     - Recorder writes atomically into
       `agent-requests/<tool>/<version>/` (using a tempfile + rename
@@ -784,8 +785,9 @@
       is per-agent integration work (how each agent is spawned / where its
       session file lives) and can only be verified by actually running the
       agents against the mock proxy.
-    - ``crates/ah-agent-archive-recorder/src/lib.rs``: add the new slugs to
-      ``SUPPORTED_TOOLS`` + the env-key match (small).
+    - ``crates/ah-agent-archive-recorder/src/lib.rs`` (folded into the
+      ``capture-agent-request-fixtures`` bin in 00f9c9344): add the new slugs
+      to ``SUPPORTED_TOOLS`` + the env-key match (small).
     - Record ``agent-requests/<agent>/<version>/tools.json`` for every
       populated version via ``just record-agent-archive <agent> <version>``
       (needs the live agent + proxy).
