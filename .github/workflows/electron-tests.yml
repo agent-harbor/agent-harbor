@@ -75,8 +75,28 @@ jobs:
     continue-on-error: true
 
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      # electron-build-webui imports the commercial platform viewmodels, so a
+      # clean ephemeral checkout needs the same short-lived read-only token as
+      # the WebUI and workspace CI jobs.  Without this, the build succeeds only
+      # when a self-hosted runner happens to retain a stale submodule checkout.
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
