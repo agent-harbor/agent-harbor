@@ -498,6 +498,65 @@ mod tests {
     }
 
     #[test]
+    fn push_tui_frame_relays_ansi_event_to_tui_subscribers() {
+        use ah_plugin_protocol::messages::PanelTuiFrameParams;
+        use ah_plugin_protocol::relay::{TUI_FRAME_EVENT, TuiFramePayload};
+
+        let hub = PluginFrameHub::new();
+        let mut rx = hub.subscribe_tui();
+        assert!(hub.push_tui_frame(&PanelTuiFrameParams {
+            contribution_id: "repo-stats:repo-overview".to_string(),
+            viewer: Some("v1".to_string()),
+            ansi: Some("\u{1b}[1mRepository Stats\u{1b}[0m".to_string()),
+            extra: Default::default(),
+        }));
+        let event: SseEvent = rx.try_recv().expect("tui frame delivered");
+        assert_eq!(event.event, TUI_FRAME_EVENT);
+        let payload: TuiFramePayload = serde_json::from_str(&event.data).unwrap();
+        assert_eq!(payload.contribution_id, "repo-stats:repo-overview");
+        assert!(payload.ansi.contains("Repository Stats"));
+    }
+
+    #[test]
+    fn push_slot_frame_relays_slot_event_to_tui_subscribers() {
+        use ah_plugin_protocol::messages::{BoxSize, SlotFrameParams};
+        use ah_plugin_protocol::relay::{SLOT_FRAME_EVENT, SlotFramePayload};
+
+        let hub = PluginFrameHub::new();
+        let mut rx = hub.subscribe_tui();
+        assert!(hub.push_slot_frame(&SlotFrameParams {
+            contribution_id: "repo-stats:badge".to_string(),
+            location: "status-bar".to_string(),
+            web: None,
+            tui: Some("repo-stats: 3 PRs".to_string()),
+            box_size: BoxSize::new(24, 1),
+            extra: Default::default(),
+        }));
+        let event: SseEvent = rx.try_recv().expect("slot frame delivered");
+        assert_eq!(event.event, SLOT_FRAME_EVENT);
+        let payload: SlotFramePayload = serde_json::from_str(&event.data).unwrap();
+        assert_eq!(payload.location, "status-bar");
+        assert_eq!((payload.box_w, payload.box_h), (24, 1));
+        assert_eq!(payload.tui.as_deref(), Some("repo-stats: 3 PRs"));
+    }
+
+    #[test]
+    fn records_and_drains_contribution_resizes() {
+        let hub = PluginFrameHub::new();
+        hub.record_resize(ContributionResizeRecord {
+            contribution_id: "repo-stats:repo-overview".to_string(),
+            surface: Some("tui".to_string()),
+            box_w: 40,
+            box_h: 12,
+        });
+        let drained = hub.drain_resizes();
+        assert_eq!(drained.len(), 1);
+        assert_eq!((drained[0].box_w, drained[0].box_h), (40, 12));
+        assert_eq!(drained[0].surface.as_deref(), Some("tui"));
+        assert!(hub.drain_resizes().is_empty(), "drain clears the buffer");
+    }
+
+    #[test]
     fn event_record_uses_the_runtime_wire_shape() {
         // The browser runtime posts `{contributionId, surface, type, name}`.
         let json = r#"{"contributionId":"repo-stats:repo-overview","surface":"web","type":"action","name":"refresh"}"#;

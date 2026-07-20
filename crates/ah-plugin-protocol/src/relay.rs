@@ -250,3 +250,70 @@ pub fn activity_state_to_sse(feed: &ActivityFeed) -> SseEvent {
         data: serde_json::to_string(&payload).expect("activity snapshot serializes"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::BoxSize;
+
+    /// `tui_frame_to_sse` emits the frozen TUI event name and a `contributionId`-
+    /// keyed payload carrying the raw ANSI byte stream verbatim (X8b relay seam).
+    #[test]
+    fn tui_frame_to_sse_keys_by_contribution_and_carries_ansi() {
+        let params = PanelTuiFrameParams {
+            contribution_id: "repo-stats:repo-overview".to_string(),
+            viewer: Some("v1".to_string()),
+            ansi: Some("\u{1b}[1mRepository Stats\u{1b}[0m".to_string()),
+            extra: Default::default(),
+        };
+        let ev = tui_frame_to_sse(&params);
+        assert_eq!(ev.event, TUI_FRAME_EVENT);
+        let payload: TuiFramePayload = serde_json::from_str(&ev.data).unwrap();
+        assert_eq!(payload.contribution_id, "repo-stats:repo-overview");
+        assert_eq!(payload.ansi, "\u{1b}[1mRepository Stats\u{1b}[0m");
+    }
+
+    /// A `panel/tui/frame` with no `ansi` relays an empty ANSI string (never a
+    /// panic / missing field), so the compositor gets a clean empty frame.
+    #[test]
+    fn tui_frame_to_sse_defaults_absent_ansi_to_empty() {
+        let params = PanelTuiFrameParams {
+            contribution_id: "x:panel".to_string(),
+            viewer: None,
+            ansi: None,
+            extra: Default::default(),
+        };
+        let payload: TuiFramePayload =
+            serde_json::from_str(&tui_frame_to_sse(&params).data).unwrap();
+        assert_eq!(payload.ansi, "");
+    }
+
+    /// `slot_frame_to_sse` emits the frozen slot event name and a payload carrying
+    /// the host-managed location, the requested box size, and the tui/web content
+    /// (with absent web omitted from the wire) — the X8b slot relay seam.
+    #[test]
+    fn slot_frame_to_sse_carries_location_box_and_content() {
+        let params = SlotFrameParams {
+            contribution_id: "repo-stats:badge".to_string(),
+            location: "status-bar".to_string(),
+            web: None,
+            tui: Some("repo-stats: 3 PRs".to_string()),
+            box_size: BoxSize::new(24, 1),
+            extra: Default::default(),
+        };
+        let ev = slot_frame_to_sse(&params);
+        assert_eq!(ev.event, SLOT_FRAME_EVENT);
+        // Absent `web` must be omitted from the serialized payload.
+        assert!(
+            !ev.data.contains("\"web\""),
+            "absent web omitted: {}",
+            ev.data
+        );
+        let payload: SlotFramePayload = serde_json::from_str(&ev.data).unwrap();
+        assert_eq!(payload.contribution_id, "repo-stats:badge");
+        assert_eq!(payload.location, "status-bar");
+        assert_eq!((payload.box_w, payload.box_h), (24, 1));
+        assert_eq!(payload.tui.as_deref(), Some("repo-stats: 3 PRs"));
+        assert_eq!(payload.web, None);
+    }
+}

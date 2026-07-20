@@ -61,6 +61,7 @@ pub mod oauth_token_crypto;
 pub mod plugin_frame_relay;
 pub mod plugin_frames;
 pub mod plugin_host_supervisor;
+pub mod plugin_install;
 pub mod plugin_webhook;
 pub mod quic_recording_ingest;
 pub mod resume_machinery;
