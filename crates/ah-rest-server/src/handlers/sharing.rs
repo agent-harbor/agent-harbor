@@ -53,7 +53,7 @@ use ah_rest_api_contract::sharing::{
 // deserialize them; re-export here to preserve the existing
 // `ah_rest_server::handlers::sharing::{DriveJoinResponse, DriveMessageResponse}`
 // paths. The wire shape is byte-identical (same camelCase fields).
-use ah_rest_api_contract::redaction::RedactionPolicy;
+use ah_rest_api_contract::redaction::{RedactionPolicy, external_share_policy};
 pub use ah_rest_api_contract::sharing::{DriveJoinResponse, DriveMessageResponse};
 use ah_rest_api_contract::{
     ContextInjectionTag, Participant, ParticipantKind, ParticipantOrigin, ParticipantState,
@@ -569,8 +569,9 @@ async fn resolve_token(
 /// fail-closed token authorization the SSE permalink uses (revoked / expired /
 /// session-mismatch all reject). Returns the grant's OWNING tenant context and
 /// the [`RedactionPolicy`] derived from the grant scope, exactly like
-/// [`stream_permalink`]: external scope ⇒ [`RedactionPolicy::SecretsOnly`],
-/// internal ⇒ [`RedactionPolicy::None`].
+/// [`stream_permalink`]: external scope ⇒ [`RedactionPolicy::SecretsOnly`] (or
+/// [`RedactionPolicy::ContentCategory`] when the operator opted extra categories
+/// in via `sharing.redact-categories`), internal ⇒ [`RedactionPolicy::None`].
 ///
 /// The scope decision comes from the grant record (server-side), so a client
 /// cannot pass a param to downgrade redaction. Streaming/replay is a view
@@ -584,11 +585,9 @@ pub(crate) async fn resolve_recording_share_policy(
     let rec = resolve_token(state, session_id, token, ShareMode::View).await?;
     let grant_scope = parse_scope(&rec.scope);
     let grant_tenant = tenant_ctx_for(&rec.tenant_id);
-    let policy = if grant_scope.is_external() {
-        RedactionPolicy::SecretsOnly
-    } else {
-        RedactionPolicy::None
-    };
+    // External ⇒ secrets-only by default, or content-category when the operator
+    // opted in (`sharing.redact-categories`); internal ⇒ None (owner invariant).
+    let policy = external_share_policy(&state.config.sharing, grant_scope.is_external());
     Ok((grant_tenant, policy))
 }
 
@@ -700,12 +699,9 @@ pub async fn stream_permalink(
     // External scopes force redaction server-side; internal (org_members)
     // grantees see the unredacted stream. This scope is decided from the grant
     // record (resolved from the `st` capability token), so a client cannot
-    // downgrade an external share to the owner (`None`) policy.
-    let redact = if grant_scope.is_external() {
-        RedactionPolicy::SecretsOnly
-    } else {
-        RedactionPolicy::None
-    };
+    // downgrade an external share to the owner (`None`) policy. An operator may
+    // extend the external scrub beyond secrets via `sharing.redact-categories`.
+    let redact = external_share_policy(&state.config.sharing, grant_scope.is_external());
 
     // Enforced-SSO + metering seams (M11): gate the grantee login (no-op on OSS)
     // and report the viewer open to the metering seam (no-op on OSS).

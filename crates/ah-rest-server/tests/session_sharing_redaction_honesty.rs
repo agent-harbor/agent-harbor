@@ -124,6 +124,21 @@ async fn spawn_multi_tenant_server() -> (
     MockControlState,
     Arc<StubGranteeResolver>,
 ) {
+    spawn_multi_tenant_server_with_sharing(ah_config_types::sharing::SharingConfig::default()).await
+}
+
+/// Same as [`spawn_multi_tenant_server`] but lets a test set the operator's
+/// `sharing` config (e.g. `redact_categories`) so the external-share redaction
+/// policy the seams derive can be exercised end-to-end.
+async fn spawn_multi_tenant_server_with_sharing(
+    sharing: ah_config_types::sharing::SharingConfig,
+) -> (
+    String,
+    tokio::task::JoinHandle<()>,
+    tempfile::TempDir,
+    MockControlState,
+    Arc<StubGranteeResolver>,
+) {
     let socket_dir = set_unique_socket_dir();
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind to ephemeral port");
@@ -135,6 +150,7 @@ async fn spawn_multi_tenant_server() -> (
         enable_cors: true,
         deployment_mode: DeploymentMode::MultiTenant,
         jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        sharing,
         ..Default::default()
     };
 
@@ -536,4 +552,176 @@ async fn external_share_token_cannot_reach_owner_only_surfaces() {
     );
 
     handle.abort();
+}
+
+/// Collect the raw JSON frames (not just the `message` field) from an SSE
+/// permalink stream, so a test can assert over structural fields like
+/// `file_path`.
+async fn collect_sse_frames(
+    client: &Client,
+    url: &str,
+    bearer: &str,
+    max_events: usize,
+    dur: Duration,
+) -> Vec<Value> {
+    let response = client
+        .get(url)
+        .header("Authorization", format!("Bearer {}", bearer))
+        .send()
+        .await
+        .expect("SSE connection");
+    assert!(
+        response.status().is_success(),
+        "SSE connection should succeed: {url}"
+    );
+    let mut stream = response.bytes_stream();
+    let mut buffer = Vec::new();
+    let mut frames: Vec<Value> = Vec::new();
+
+    let fut = async {
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.expect("chunk");
+            buffer.extend_from_slice(&chunk);
+            while let Some(pos) = buffer.windows(2).position(|w| w == b"\n\n") {
+                let frame: Vec<u8> = buffer.drain(..pos + 2).collect();
+                let text = String::from_utf8_lossy(&frame);
+                let mut data = String::new();
+                for line in text.lines() {
+                    if let Some(d) = line.strip_prefix("data:") {
+                        data = d.trim().to_string();
+                    }
+                }
+                if !data.is_empty() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&data) {
+                        frames.push(v);
+                    }
+                    if frames.len() >= max_events {
+                        return;
+                    }
+                }
+            }
+        }
+    };
+    let _ = timeout(dur, fut).await;
+    frames
+}
+
+/// Redaction milestone **S4** — the operator opt-in `sharing.redact-categories`
+/// extends external-share redaction beyond secrets. With `file_paths = true` an
+/// external permalink stream must replace a `FileEdit` event's `file_path` with
+/// `[FILE_PATH_REDACTED]` (while the owner's own stream keeps the real path);
+/// with the opt-in OFF the external stream stays secrets-only (path visible,
+/// secret still scrubbed).
+///
+/// This exercises the real server wiring:
+/// `stream_permalink` → `external_share_policy(&state.config.sharing, external)`
+/// → `redact_value` on the public event JSON.
+///
+/// @tag session-sharing redaction security e2e
+#[tokio::test]
+#[serial(m9_sse)]
+async fn content_category_file_paths_redacts_external_but_owner_keeps_path() {
+    // A path with a secret embedded, so we can assert (a) the whole path is
+    // category-redacted when opted in, and (b) the secret is scrubbed regardless.
+    const SECRET_PATH: &str = "src/deploy/AKIAIOSFODNN7EXAMPLE/prod.sh";
+
+    // ── Opt-in ON: file_paths category enabled ───────────────────────────────
+    let sharing_on = ah_config_types::sharing::SharingConfig {
+        redact_categories: ah_config_types::sharing::RedactCategories {
+            file_paths: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (base, handle, _sock, mock_control, _stub) =
+        spawn_multi_tenant_server_with_sharing(sharing_on).await;
+    let client = Client::new();
+    let token_a = create_jwt_token(TENANT_A);
+    let token_b = create_jwt_token(TENANT_B);
+
+    let (session_id, tenant_a_key) =
+        create_owned_session(&mock_control, TENANT_A, "content-category redaction");
+    if let Some(mut t) = mock_control.get_tenant_mut(&tenant_a_key) {
+        let ts = Utc::now().timestamp_millis() as u64;
+        t.push_event(
+            &session_id,
+            SessionEvent::file_edit(SECRET_PATH.to_string(), 3, 1, None, ts),
+        );
+    }
+
+    let minted = mint(
+        &client,
+        &base,
+        &token_a,
+        &session_id,
+        json!({ "mode": "view", "scope": "anyone_with_link" }),
+    )
+    .await;
+    let token = minted["token"].as_str().expect("share token").to_string();
+
+    // External permalink: file_path replaced by the category placeholder; the
+    // embedded secret is gone either way.
+    let permalink = format!("{}/s/{}?st={}&after=0", base, session_id, token);
+    let frames =
+        collect_sse_frames(&client, &permalink, &token_b, 20, Duration::from_secs(3)).await;
+    let ext = serde_json::to_string(&frames).unwrap();
+    assert!(
+        ext.contains("[FILE_PATH_REDACTED]"),
+        "external stream MUST category-redact the file_path when opted in; got {ext}"
+    );
+    assert!(
+        !ext.contains(SECRET_PATH) && !ext.contains(AWS_KEY),
+        "external stream MUST NOT leak the path or its embedded secret; got {ext}"
+    );
+
+    // Owner's own stream (their JWT, no share token) is UNREDACTED — the real
+    // path survives (owner invariant: config opt-in only affects external).
+    let owner_url = format!("{}/api/v1/sessions/{}/events?after=0", base, session_id);
+    let owner_frames =
+        collect_sse_frames(&client, &owner_url, &token_a, 20, Duration::from_secs(3)).await;
+    let owner = serde_json::to_string(&owner_frames).unwrap();
+    assert!(
+        owner.contains(SECRET_PATH),
+        "owner's own stream MUST keep the real file_path (None policy); got {owner}"
+    );
+    handle.abort();
+
+    // ── Opt-in OFF: external stays secrets-only (path visible, secret scrubbed) ─
+    let (base2, handle2, _sock2, mc2, _stub2) = spawn_multi_tenant_server().await;
+    let (session_id2, tenant_a_key2) = create_owned_session(&mc2, TENANT_A, "secrets-only default");
+    if let Some(mut t) = mc2.get_tenant_mut(&tenant_a_key2) {
+        let ts = Utc::now().timestamp_millis() as u64;
+        t.push_event(
+            &session_id2,
+            SessionEvent::file_edit(SECRET_PATH.to_string(), 3, 1, None, ts),
+        );
+    }
+    let minted2 = mint(
+        &client,
+        &base2,
+        &token_a,
+        &session_id2,
+        json!({ "mode": "view", "scope": "anyone_with_link" }),
+    )
+    .await;
+    let token2 = minted2["token"].as_str().expect("share token").to_string();
+    let permalink2 = format!("{}/s/{}?st={}&after=0", base2, session_id2, token2);
+    let frames2 =
+        collect_sse_frames(&client, &permalink2, &token_b, 20, Duration::from_secs(3)).await;
+    let ext2 = serde_json::to_string(&frames2).unwrap();
+    assert!(
+        !ext2.contains("[FILE_PATH_REDACTED]"),
+        "with the opt-in OFF the external stream must NOT category-redact; got {ext2}"
+    );
+    // The non-secret portion of the path is still visible (secrets-only)...
+    assert!(
+        ext2.contains("src/deploy/") && ext2.contains("/prod.sh"),
+        "secrets-only external stream should keep the path structure; got {ext2}"
+    );
+    // ...but the embedded secret is scrubbed (the always-on MUST).
+    assert!(
+        !ext2.contains(AWS_KEY),
+        "secrets are ALWAYS scrubbed for an external audience; got {ext2}"
+    );
+    handle2.abort();
 }

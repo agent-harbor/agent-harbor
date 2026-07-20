@@ -539,7 +539,24 @@ top.
   _Anyone with the link_ applies to **view** (and, under policy, **suggest**) only.
 - **Redaction for external scopes.** When scope is broader than `org_members`,
   secret/credential scrubbing is forced on and the owner is shown what will be visible
-  before the link is minted.
+  before the link is minted. This scrub is **secret-scrubbed best-effort, not
+  sanitized**: it is a regex pass over known secret/credential shapes (API keys,
+  tokens, cloud keys, PEM headers, URL-embedded creds), so novel token formats can
+  slip through and benign strings that look secret-shaped may be over-redacted
+  (false positives are accepted for a shared view). It is not a guarantee that a
+  stream is free of sensitive data — only that the known shapes are removed.
+  Operators who want to redact beyond secrets can opt into content-category
+  redaction with `sharing.redact-categories` (default **off**), which additionally
+  replaces the values of file-path, tool-output, and/or file-content fields in an
+  external viewer's stream with category placeholders (`[FILE_PATH_REDACTED]`,
+  `[TOOL_OUTPUT_REDACTED]`, `[FILE_CONTENT_REDACTED]`). Secrets are always scrubbed
+  regardless of this setting. Owner / `org_members` views are never redacted.
+  External redaction is currently wired on the **live SSE stream** and the
+  **recording seek/moments grid**; the diff, snapshot, conversation-export, and
+  file-content builders carry the same redaction plumbing but remain owner-only
+  until externally wired, and **raw recording bytes stay owner-only** (an external
+  seek is grid-only — the base64 PTY byte stream is never scrubbed and never
+  served externally, because byte-level secret scrubbing is not reliable).
 - **Audit.** Minting, opening, viewing, suggesting, driving, approving, downgrading,
   and revoking are recorded (who, which grant, when, from where) in the session /
   server audit log and surfaced in the Manage panel. Every co-driver steering message
