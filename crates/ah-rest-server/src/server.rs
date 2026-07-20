@@ -631,6 +631,12 @@ impl Server {
             // legacy env-setup `/extras/install` installer above, which is untouched.
             // See plugin_install.rs.
             .merge(crate::plugin_install::routes())
+            // Plugin Framework (EXPERIMENTAL) X9b-2: per-tenant enablement control
+            // plane — `POST /plugin/{enable,disable}` scope a plugin to a tenant on
+            // the running host (rewrite the enablement file + reload), so a plugin
+            // enabled for tenant A streams for A only. Both 404 unless
+            // `experimental.plugins` is enabled. See plugin_tenancy.rs.
+            .merge(crate::plugin_tenancy::routes())
             // Marketplace catalog browse (D10) — enumerate a registry's
             // published Extras + their declared-capability audit surface.
             .route(

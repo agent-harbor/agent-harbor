@@ -35,7 +35,7 @@ const pendingQueries = new Map();
 let seq = 0;
 
 async function run() {
-  const { pluginDir, main, pluginId, clock, secrets } = workerData;
+  const { pluginDir, main, pluginId, clock, secrets, tenant, scope } = workerData;
   const ownSecrets = secrets ?? {};
 
   const modUrl = pathToFileURL(join(pluginDir, main)).href;
@@ -49,6 +49,14 @@ async function run() {
     pluginId,
     clock,
     threadId,
+    // X9b-2: the tenancy tier this worker runs in. `scope === 'shared'` is the
+    // ONE tenant-agnostic execution (no `tenant`); `scope === 'tenant'` is a
+    // per-tenant execution bound to `tenant`. A scope-aware plugin emits its
+    // shared-scope contributions in the shared execution and its tenant-scope
+    // contributions per tenant; a plugin that ignores `scope` (the default,
+    // pre-X9b behavior) simply runs per tenant.
+    tenant,
+    scope: scope ?? 'tenant',
     registerPanel(panel) {
       parentPort.postMessage({ type: 'registerPanel', pluginId, panel });
       return `${pluginId}:${panel.id}`;

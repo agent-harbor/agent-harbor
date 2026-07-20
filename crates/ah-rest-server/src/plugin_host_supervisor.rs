@@ -232,11 +232,39 @@ impl Drop for PluginHostSupervisor {
 }
 
 /// A Plugin Protocol envelope streamed from the host on the child's stdout.
+///
+/// X9b-2 adds the **tenancy routing** the host tags each frame with: `scope`
+/// (`"shared"` | `"tenant"`), the producing `tenant` (tenant tier), and — for a
+/// shared-tier frame — the `tenants` it must fan to (every tenant the plugin is
+/// enabled for). Absent tags mean the single-tenant default: [`DEFAULT_TENANT`].
 #[derive(Debug, Deserialize)]
 struct ProtocolEnvelope {
     method: String,
     #[serde(default)]
     params: serde_json::Value,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    tenant: Option<String>,
+    #[serde(default)]
+    tenants: Vec<String>,
+}
+
+impl ProtocolEnvelope {
+    /// The tenants a frame carried by this envelope must be delivered to: the
+    /// explicit `tenants` list for a shared-tier frame, else the single producing
+    /// `tenant`, else the single-tenant [`DEFAULT_TENANT`].
+    fn targets(&self) -> Vec<String> {
+        if self.scope.as_deref() == Some("shared") {
+            self.tenants.clone()
+        } else {
+            vec![
+                self.tenant
+                    .clone()
+                    .unwrap_or_else(|| crate::plugin_frames::DEFAULT_TENANT.to_string()),
+            ]
+        }
+    }
 }
 
 /// Build the host launch command (piped stdio, killed with the parent).
@@ -354,6 +382,9 @@ async fn supervise(
                     for ev in plugin_frame_hub().drain_events() {
                         let line = serde_json::json!({
                             "method": "contribution/event",
+                            // X9b-2: tag the event with its tenant so the host routes
+                            // it to that tenant's live consumer worker.
+                            "tenant": ev.tenant,
                             "params": {
                                 "contributionId": ev.contribution_id,
                                 "surface": ev.surface.clone().unwrap_or_else(|| "web".to_string()),
@@ -461,11 +492,16 @@ async fn pump_stdout<R>(stdout: R, commercial: bool)
 where
     R: tokio::io::AsyncRead + Unpin,
 {
+    use std::collections::HashMap;
+
     let mut lines = BufReader::new(stdout).lines();
-    // The host owns inbox ordering/attribution; we hold the model here and
-    // re-broadcast the ordered snapshot as items stream in.
-    let mut inbox = InboxModel::new();
-    let mut activity: Vec<(String, ActivityItem)> = Vec::new();
+    // The host owns inbox ordering/attribution; we hold ONE model PER TENANT here
+    // (X9b-2) and re-broadcast that tenant's ordered snapshot as its items stream
+    // in — so tenant A's inbox is a distinct model from tenant B's, and a shared
+    // item is applied to every enabled tenant's model. These live per-child, so a
+    // reload (enable/disable) rebuilds them: a disabled plugin's items are gone.
+    let mut inbox: HashMap<String, InboxModel> = HashMap::new();
+    let mut activity: HashMap<String, Vec<(String, ActivityItem)>> = HashMap::new();
     loop {
         let line = match lines.next_line().await {
             Ok(Some(line)) => line,
@@ -479,44 +515,54 @@ where
             Ok(env) => env,
             Err(_) => continue,
         };
+        let targets = envelope.targets();
         match envelope.method.as_str() {
             "panel/web/frame" => {
                 if let Ok(params) = serde_json::from_value::<PanelWebFrameParams>(envelope.params) {
-                    plugin_frame_hub().push_web_frame(&params);
+                    plugin_frame_hub().push_web_frame(&targets, &params);
                 }
             }
             "panel/tui/frame" => {
                 if let Ok(params) = serde_json::from_value::<PanelTuiFrameParams>(envelope.params) {
-                    plugin_frame_hub().push_tui_frame(&params);
+                    plugin_frame_hub().push_tui_frame(&targets, &params);
                 }
             }
             "slot/frame" => {
                 if let Ok(params) = serde_json::from_value::<SlotFrameParams>(envelope.params) {
-                    plugin_frame_hub().push_slot_frame(&params);
+                    plugin_frame_hub().push_slot_frame(&targets, &params);
                 }
             }
             "inbox/upsert" => {
                 if let Ok(params) = serde_json::from_value::<InboxUpsertParams>(envelope.params) {
-                    inbox.upsert(&params.contribution_id, params.item);
-                    plugin_frame_hub().push_inbox(&inbox);
+                    for tenant in &targets {
+                        let model = inbox.entry(tenant.clone()).or_default();
+                        model.upsert(&params.contribution_id, params.item.clone());
+                        plugin_frame_hub().push_inbox(tenant, model);
+                    }
                 }
             }
             "inbox/retract" => {
                 if let Ok(params) = serde_json::from_value::<InboxRetractParams>(envelope.params) {
-                    inbox.retract(&params.contribution_id, &params.item_id);
-                    plugin_frame_hub().push_inbox(&inbox);
+                    for tenant in &targets {
+                        let model = inbox.entry(tenant.clone()).or_default();
+                        model.retract(&params.contribution_id, &params.item_id);
+                        plugin_frame_hub().push_inbox(tenant, model);
+                    }
                 }
             }
             "activity/item" if commercial => {
                 if let Ok(params) = serde_json::from_value::<ActivityItemParams>(envelope.params) {
-                    activity.push((params.contribution_id, params.item));
-                    let snapshot = activity.clone();
-                    if let Some(feed) = build_activity_feed(
-                        DeploymentTier::commercial(),
-                        &ActivityLimits::default(),
-                        || snapshot,
-                    ) {
-                        plugin_frame_hub().push_activity(&feed);
+                    for tenant in &targets {
+                        let items = activity.entry(tenant.clone()).or_default();
+                        items.push((params.contribution_id.clone(), params.item.clone()));
+                        let snapshot = items.clone();
+                        if let Some(feed) = build_activity_feed(
+                            DeploymentTier::commercial(),
+                            &ActivityLimits::default(),
+                            || snapshot,
+                        ) {
+                            plugin_frame_hub().push_activity(tenant, &feed);
+                        }
                     }
                 }
             }
@@ -593,9 +639,11 @@ mod tests {
     #[tokio::test]
     async fn pump_stdout_routes_protocol_lines_to_the_hub() {
         // Subscribe BEFORE pumping (the broadcast does not replay to late joiners).
-        let mut web = plugin_frame_hub().subscribe();
-        let mut tui = plugin_frame_hub().subscribe_tui();
-        let mut inbox = plugin_frame_hub().subscribe_inbox();
+        // Untagged host lines route to the single-tenant default (`t1`).
+        let t = crate::plugin_frames::DEFAULT_TENANT;
+        let mut web = plugin_frame_hub().subscribe(t);
+        let mut tui = plugin_frame_hub().subscribe_tui(t);
+        let mut inbox = plugin_frame_hub().subscribe_inbox(t);
 
         // A realistic host stdout: blank + junk lines interleaved with real frames,
         // both a panel/tui/frame and a slot/frame on the TUI channel.
@@ -635,7 +683,8 @@ mod tests {
     /// commercial; on OSS the pump drops it (the activity channel stays silent).
     #[tokio::test]
     async fn pump_stdout_gates_activity_on_commercial() {
-        let mut activity_oss = plugin_frame_hub().subscribe_activity();
+        let t = crate::plugin_frames::DEFAULT_TENANT;
+        let mut activity_oss = plugin_frame_hub().subscribe_activity(t);
         let line = concat!(
             r#"{"method":"activity/item","params":{"contributionId":"w:act","item":{"kind":"review.performed","sortKey":1,"ts":1,"title":"Reviewed","body":""}}}"#,
             "\n",
@@ -648,7 +697,7 @@ mod tests {
         );
 
         // Commercial: routed as a sanitized snapshot.
-        let mut activity_com = plugin_frame_hub().subscribe_activity();
+        let mut activity_com = plugin_frame_hub().subscribe_activity(t);
         pump_stdout(line.as_bytes(), true).await;
         let ev = activity_com.try_recv().expect("commercial routes the activity item");
         assert_eq!(ev.event, ah_plugin_protocol::relay::ACTIVITY_STATE_EVENT);

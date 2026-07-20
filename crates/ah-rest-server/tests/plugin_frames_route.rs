@@ -86,8 +86,9 @@ async fn serves_web_frame_over_sse_when_enabled() {
     );
     assert!(headers.to_lowercase().contains("text/event-stream"));
 
-    // Now relay a plugin frame; it must arrive on the stream, demuxable.
-    assert!(plugin_frame_hub().push_web_frame(&sample_frame()));
+    // Now relay a plugin frame to the default tenant (the route with no
+    // `X-AH-Tenant` header resolves to `t1`); it must arrive on the stream.
+    assert!(plugin_frame_hub().push_web_frame(&["t1".to_string()], &sample_frame()));
 
     let body = read_until(&mut stream, "Hello, Panel!", Duration::from_secs(5)).await;
     assert!(

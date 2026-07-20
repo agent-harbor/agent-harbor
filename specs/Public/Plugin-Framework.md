@@ -402,6 +402,39 @@ per-tenant context for the tenant units; the shared unit's output is published
 to the shared state namespace and reused by each tenant. Everything stays behind
 the off-by-default `experimental.plugins` gate.
 
+**Deployed path (X9b-2).** In the DEPLOYED supervised host the model above runs
+over real `worker_threads`, per tenant:
+
+- **Per-`(tenant, plugin)` enablement.** Enabling a plugin is scoped to a tenant.
+  The server tracks which plugins are enabled for which tenants and serializes
+  that to the enablement file the supervised host reads on (re)spawn
+  (`AH_PLUGIN_HOST_ENABLEMENT_FILE`); absent ⇒ the single-tenant default (every
+  discovered plugin enabled for the default tenant `t1`). `POST
+/api/v1/plugin/enable` and `.../disable` (`{tenant, plugin}`) mutate it and
+  reload the running host, so a change goes live without a caller-seeded restart.
+  Enabling for tenant A never enables for tenant B — it is a distinct
+  `(tenant, plugin)` row.
+- **Execution.** For each enabled plugin the host runs its **shared-scope**
+  contributions in ONE shared worker (no tenant context) and its **tenant-scope**
+  contributions in one worker **per enabled tenant**. Each emitted frame is
+  tagged: a tenant-tier frame with its tenant, a shared-tier frame with the list
+  of tenants the plugin is enabled for.
+- **Routing.** The `GET /api/v1/plugin/{frames,inbox,activity,tui-frames}` SSE
+  routes resolve their tenant from the `X-AH-Tenant` header (then the `?tenant=`
+  query), defaulting to `t1` when neither is present. The `PluginFrameHub` keeps
+  a **separate broadcast channel per tenant**: a tenant-tier frame is delivered
+  only to its producing tenant's channel, and a shared-tier frame is fanned to
+  exactly the channels of the tenants the plugin is enabled for. A subscriber for
+  tenant B therefore receives B's tenant-tier frames plus the shared-tier frames
+  of plugins enabled for B, and **never** another tenant's tenant-tier frames —
+  the isolation is a routing fact, not a filter the subscriber sets.
+  - REMAINING (follow-up): the authenticated WebUI / `ah-tui` clients do **not**
+    yet send `X-AH-Tenant`, so today they land on the default tenant (`t1`) — the
+    header/query resolution is exercised by the tests and headless callers, but
+    deriving the tenant from the authenticated viewer and having the production
+    clients send it is not yet wired. The routing + isolation machinery is proven;
+    the viewer→tenant client wiring lands as a follow-up.
+
 `scope` is an **additive, optional** manifest field: a plugin that never declares
 it behaves exactly as before (every contribution/service is `tenant`-tier),
 preserving the frozen v1 contract and unknown-field preservation.

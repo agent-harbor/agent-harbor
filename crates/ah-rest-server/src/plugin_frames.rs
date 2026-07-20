@@ -19,6 +19,7 @@
 //!
 //! See `specs/Public/Plugin-Framework.md` §"The Frame Protocol".
 
+use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
@@ -30,7 +31,8 @@ use ah_plugin_protocol::relay::{
 };
 use axum::{
     Json, Router,
-    http::StatusCode,
+    extract::Query,
+    http::{HeaderMap, StatusCode},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
@@ -41,6 +43,31 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
+
+/// The default tenant a single-tenant (pre-X9b) caller resolves to when no tenant
+/// is supplied on the route (header/query) or on an emitted frame. Kept in lockstep
+/// with the host's `DEFAULT_TENANT` (`js-libs/plugin-host/src/serve.ts`) so the
+/// existing single-tenant deployed path is byte-identical: the flag-off product is
+/// unaffected and the X8/X9a callers keep landing on this one tenant's channel.
+pub const DEFAULT_TENANT: &str = "t1";
+
+/// The HTTP header a request may carry to select its tenant on the plugin SSE
+/// routes (X9b-2). In production the tenant is derived from the authenticated
+/// viewer; for tests + headless callers this header (or the `?tenant=` query) picks
+/// it explicitly. Absent ⇒ [`DEFAULT_TENANT`].
+pub const TENANT_HEADER: &str = "X-AH-Tenant";
+
+/// Resolve the tenant a plugin SSE request belongs to: the `X-AH-Tenant` header
+/// first, then the `?tenant=` query, else [`DEFAULT_TENANT`].
+fn resolve_tenant(headers: &HeaderMap, query: &HashMap<String, String>) -> String {
+    headers
+        .get(TENANT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| query.get("tenant").filter(|s| !s.is_empty()).cloned())
+        .unwrap_or_else(|| DEFAULT_TENANT.to_string())
+}
 
 /// A `contribution/event` posted back by the browser runtime (mirrors the JS
 /// `RuntimeEvent` the mini-LiveView client sends for a `data-ah-action` /
@@ -68,6 +95,11 @@ pub struct ContributionEventRecord {
     /// For inbox action clicks (X7b): the action id clicked.
     #[serde(default)]
     pub action_id: Option<String>,
+    /// The tenant this event belongs to (X9b-2). The supervisor forwards it to the
+    /// host so the event lands on the right per-tenant consumer worker; absent ⇒
+    /// the host routes to any live consumer for the plugin (single-tenant default).
+    #[serde(default)]
+    pub tenant: Option<String>,
 }
 
 /// A `contribution/resize` posted back by the `ah-tui` dashboard when a plugin
@@ -88,93 +120,148 @@ pub struct ContributionResizeRecord {
     pub box_h: u16,
 }
 
-/// The process-wide plugin frame fan-out: a broadcast of `panel/web/frame` SSE
-/// events to every subscribed browser, plus a buffer of inbound
+/// The per-tenant SSE channels a subscriber for one tenant reads from. Each tenant
+/// gets its own broadcast fan-out per surface, so a frame is delivered ONLY to the
+/// tenants it was produced/enabled for — tenant B's receiver is a different channel
+/// than tenant A's, so B can never observe A's tenant-tier frames (X9b-2).
+struct TenantChannels {
+    web: broadcast::Sender<SseEvent>,
+    tui: broadcast::Sender<SseEvent>,
+    inbox: broadcast::Sender<SseEvent>,
+    activity: broadcast::Sender<SseEvent>,
+}
+
+impl TenantChannels {
+    fn new() -> Self {
+        let (web, _w) = broadcast::channel(1024);
+        let (tui, _t) = broadcast::channel(1024);
+        let (inbox, _i) = broadcast::channel(1024);
+        let (activity, _a) = broadcast::channel(1024);
+        Self {
+            web,
+            tui,
+            inbox,
+            activity,
+        }
+    }
+}
+
+/// The process-wide plugin frame fan-out, now **partitioned by tenant** (X9b-2): a
+/// per-tenant broadcast of `panel/web/frame` (and TUI/inbox/activity) SSE events to
+/// the browsers subscribed AS that tenant, plus a buffer of inbound
 /// `contribution/event`s. Kept out of `AppState` (which has many construction
-/// sites) as a single shared hub the route and any frame producer reach.
+/// sites) as a single shared hub the routes and the supervisor's frame pump reach.
+///
+/// **Isolation.** A tenant-tier frame produced for tenant A is pushed to tenant A's
+/// channel only; a subscriber for tenant B holds a receiver on B's separate channel
+/// and therefore never receives it. A shared-tier frame is fanned to the channels
+/// of exactly the tenants the plugin is enabled for (the supervisor supplies that
+/// list from the host). Tenant channels are created lazily, on first subscribe or
+/// first push.
 pub struct PluginFrameHub {
-    tx: broadcast::Sender<SseEvent>,
-    tui_tx: broadcast::Sender<SseEvent>,
-    inbox_tx: broadcast::Sender<SseEvent>,
-    activity_tx: broadcast::Sender<SseEvent>,
+    tenants: Mutex<HashMap<String, TenantChannels>>,
     events: Mutex<Vec<ContributionEventRecord>>,
     resizes: Mutex<Vec<ContributionResizeRecord>>,
 }
 
 impl PluginFrameHub {
     fn new() -> Self {
-        let (tx, _rx) = broadcast::channel(256);
-        let (tui_tx, _trx) = broadcast::channel(256);
-        let (inbox_tx, _irx) = broadcast::channel(256);
-        let (activity_tx, _arx) = broadcast::channel(256);
         Self {
-            tx,
-            tui_tx,
-            inbox_tx,
-            activity_tx,
+            tenants: Mutex::new(HashMap::new()),
             events: Mutex::new(Vec::new()),
             resizes: Mutex::new(Vec::new()),
         }
     }
 
-    /// Subscribe a new browser to the frame fan-out.
-    pub fn subscribe(&self) -> broadcast::Receiver<SseEvent> {
-        self.tx.subscribe()
+    /// Run `f` against a tenant's channels, creating them on first use.
+    fn with_tenant<R>(&self, tenant: &str, f: impl FnOnce(&TenantChannels) -> R) -> R {
+        let mut map = self.tenants.lock().expect("plugin frame hub tenants");
+        let ch = map.entry(tenant.to_string()).or_insert_with(TenantChannels::new);
+        f(ch)
     }
 
-    /// Subscribe a new `ah-tui` dashboard to the TUI panel + slot frame fan-out
-    /// (X8b). Carries both `plugin.panel.tui.frame` (ANSI panel frames) and
+    /// Fan one already-built SSE event to a set of target tenants' channels via the
+    /// `select` surface selector. Returns whether at least one channel accepted it.
+    fn fan(
+        &self,
+        targets: &[String],
+        select: impl Fn(&TenantChannels) -> &broadcast::Sender<SseEvent>,
+        event: SseEvent,
+    ) -> bool {
+        let mut map = self.tenants.lock().expect("plugin frame hub tenants");
+        let mut any = false;
+        for tenant in targets {
+            let ch = map.entry(tenant.clone()).or_insert_with(TenantChannels::new);
+            if select(ch).send(event.clone()).is_ok() {
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Subscribe a new browser to `tenant`'s web frame fan-out.
+    pub fn subscribe(&self, tenant: &str) -> broadcast::Receiver<SseEvent> {
+        self.with_tenant(tenant, |c| c.web.subscribe())
+    }
+
+    /// Subscribe a new `ah-tui` dashboard to `tenant`'s TUI panel + slot frame
+    /// fan-out (X8b). Carries both `plugin.panel.tui.frame` (ANSI panel frames) and
     /// `plugin.slot.frame` (host-managed inline slot frames), demuxed by the
     /// dashboard on the SSE `event:` name.
-    pub fn subscribe_tui(&self) -> broadcast::Receiver<SseEvent> {
-        self.tui_tx.subscribe()
+    pub fn subscribe_tui(&self, tenant: &str) -> broadcast::Receiver<SseEvent> {
+        self.with_tenant(tenant, |c| c.tui.subscribe())
     }
 
-    /// Subscribe a new browser to the inbox card snapshot fan-out (X7b).
-    pub fn subscribe_inbox(&self) -> broadcast::Receiver<SseEvent> {
-        self.inbox_tx.subscribe()
+    /// Subscribe a new browser to `tenant`'s inbox card snapshot fan-out (X7b).
+    pub fn subscribe_inbox(&self, tenant: &str) -> broadcast::Receiver<SseEvent> {
+        self.with_tenant(tenant, |c| c.inbox.subscribe())
     }
 
-    /// Subscribe a new browser to the activity card snapshot fan-out (X7b).
-    pub fn subscribe_activity(&self) -> broadcast::Receiver<SseEvent> {
-        self.activity_tx.subscribe()
+    /// Subscribe a new browser to `tenant`'s activity card snapshot fan-out (X7b).
+    pub fn subscribe_activity(&self, tenant: &str) -> broadcast::Receiver<SseEvent> {
+        self.with_tenant(tenant, |c| c.activity.subscribe())
     }
 
-    /// Broadcast a host-ordered inbox card snapshot from the frozen
-    /// [`InboxModel`] to every subscriber. The host owns ordering + the card
-    /// render; the plugin only supplied typed item data.
-    pub fn push_inbox(&self, model: &InboxModel) -> bool {
-        self.inbox_tx.send(inbox_state_to_sse(model)).is_ok()
+    /// Broadcast a host-ordered inbox card snapshot from the frozen [`InboxModel`]
+    /// to `tenant`'s subscribers. The host owns ordering + the card render; the
+    /// plugin only supplied typed item data.
+    pub fn push_inbox(&self, tenant: &str, model: &InboxModel) -> bool {
+        self.with_tenant(tenant, |c| c.inbox.send(inbox_state_to_sse(model)).is_ok())
     }
 
     /// Broadcast a host-ordered, host-sanitized activity snapshot from the frozen
-    /// [`ActivityFeed`] (built commercial-only). Never called on OSS.
-    pub fn push_activity(&self, feed: &ActivityFeed) -> bool {
-        self.activity_tx.send(activity_state_to_sse(feed)).is_ok()
+    /// [`ActivityFeed`] (built commercial-only) to `tenant`'s subscribers. Never
+    /// called on OSS.
+    pub fn push_activity(&self, tenant: &str, feed: &ActivityFeed) -> bool {
+        self.with_tenant(tenant, |c| {
+            c.activity.send(activity_state_to_sse(feed)).is_ok()
+        })
     }
 
-    /// Relay a plugin web frame to every subscriber. Mounts the frozen
-    /// [`crate::plugin_frame_relay`] seam: the frame becomes one SSE event keyed
-    /// by `contributionId`. Returns whether at least one subscriber received it.
-    pub fn push_web_frame(&self, params: &PanelWebFrameParams) -> bool {
+    /// Relay a plugin web frame to the `targets` tenants' channels. Mounts the
+    /// frozen [`crate::plugin_frame_relay`] seam: the frame becomes one SSE event
+    /// keyed by `contributionId`. For a tenant-tier frame `targets` is the single
+    /// producing tenant; for a shared-tier frame it is every enabled tenant, so ONE
+    /// shared execution's frame reaches them all. Returns whether at least one
+    /// tenant channel received it.
+    pub fn push_web_frame(&self, targets: &[String], params: &PanelWebFrameParams) -> bool {
         match crate::plugin_frame_relay::relay_plugin_web_frame(true, params) {
-            Some(event) => self.tx.send(event).is_ok(),
+            Some(event) => self.fan(targets, |c| &c.web, event),
             None => false,
         }
     }
 
-    /// Relay a plugin TUI (ANSI) panel frame to every `ah-tui` subscriber (X8b),
-    /// keyed by `contributionId` on the frozen [`tui_frame_to_sse`] seam. Returns
-    /// whether at least one subscriber received it.
-    pub fn push_tui_frame(&self, params: &PanelTuiFrameParams) -> bool {
-        self.tui_tx.send(tui_frame_to_sse(params)).is_ok()
+    /// Relay a plugin TUI (ANSI) panel frame to the `targets` tenants' channels
+    /// (X8b), keyed by `contributionId` on the frozen [`tui_frame_to_sse`] seam.
+    pub fn push_tui_frame(&self, targets: &[String], params: &PanelTuiFrameParams) -> bool {
+        self.fan(targets, |c| &c.tui, tui_frame_to_sse(params))
     }
 
-    /// Relay a host-managed inline slot frame to every `ah-tui` subscriber (X8b),
-    /// keyed by `contributionId`. The dashboard reconstructs a `SlotFrameParams`
-    /// and places + clamps it via the frozen host slot placer.
-    pub fn push_slot_frame(&self, params: &SlotFrameParams) -> bool {
-        self.tui_tx.send(slot_frame_to_sse(params)).is_ok()
+    /// Relay a host-managed inline slot frame to the `targets` tenants' channels
+    /// (X8b), keyed by `contributionId`. The dashboard reconstructs a
+    /// `SlotFrameParams` and places + clamps it via the frozen host slot placer.
+    pub fn push_slot_frame(&self, targets: &[String], params: &SlotFrameParams) -> bool {
+        self.fan(targets, |c| &c.tui, slot_frame_to_sse(params))
     }
 
     /// Record an inbound `contribution/event` (drained by a frame producer).
@@ -236,12 +323,18 @@ pub(crate) fn plugin_commercial_enabled() -> bool {
 }
 
 /// `GET /api/v1/plugin/frames` — the multiplexed `panel/web/frame` SSE stream the
-/// browser mini-LiveView runtime subscribes to. `404` when the framework is off.
-pub async fn plugin_frames_sse() -> Response {
+/// browser mini-LiveView runtime subscribes to, scoped to the caller's tenant
+/// (`X-AH-Tenant` header / `?tenant=`; [`DEFAULT_TENANT`] when absent). `404` when
+/// the framework is off.
+pub async fn plugin_frames_sse(
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
     if !plugin_frames_enabled() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let rx = plugin_frame_hub().subscribe();
+    let tenant = resolve_tenant(&headers, &query);
+    let rx = plugin_frame_hub().subscribe(&tenant);
     let stream = BroadcastStream::new(rx).filter_map(|result| async move {
         match result {
             Ok(event) => Some(Ok::<Event, std::convert::Infallible>(
@@ -260,11 +353,15 @@ pub async fn plugin_frames_sse() -> Response {
 /// `slot/frame` SSE stream the `ah-tui` dashboard subscribes to (X8b). `404` when
 /// the framework is off (mirrors the X7a web frames route, so the flag-off TUI is
 /// byte-identical: no plugin surface is ever exposed).
-pub async fn plugin_tui_frames_sse() -> Response {
+pub async fn plugin_tui_frames_sse(
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
     if !plugin_frames_enabled() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let rx = plugin_frame_hub().subscribe_tui();
+    let tenant = resolve_tenant(&headers, &query);
+    let rx = plugin_frame_hub().subscribe_tui(&tenant);
     let stream = BroadcastStream::new(rx).filter_map(|result| async move {
         match result {
             Ok(event) => Some(Ok::<Event, std::convert::Infallible>(
@@ -280,11 +377,15 @@ pub async fn plugin_tui_frames_sse() -> Response {
 
 /// `GET /api/v1/plugin/inbox` — the host-ordered inbox card snapshot SSE stream
 /// the browser dashboard subscribes to (X7b). `404` when the framework is off.
-pub async fn plugin_inbox_sse() -> Response {
+pub async fn plugin_inbox_sse(
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
     if !plugin_frames_enabled() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let rx = plugin_frame_hub().subscribe_inbox();
+    let tenant = resolve_tenant(&headers, &query);
+    let rx = plugin_frame_hub().subscribe_inbox(&tenant);
     let stream = BroadcastStream::new(rx).filter_map(|result| async move {
         match result {
             Ok(event) => Some(Ok::<Event, std::convert::Infallible>(
@@ -302,11 +403,15 @@ pub async fn plugin_inbox_sse() -> Response {
 /// snapshot SSE stream (X7b, **commercial-tier**). `404` unless the framework is
 /// on AND the deployment is commercial, so on OSS the activity payload is never
 /// fetched/loaded.
-pub async fn plugin_activity_sse() -> Response {
+pub async fn plugin_activity_sse(
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
     if !plugin_frames_enabled() || !plugin_commercial_enabled() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let rx = plugin_frame_hub().subscribe_activity();
+    let tenant = resolve_tenant(&headers, &query);
+    let rx = plugin_frame_hub().subscribe_activity(&tenant);
     let stream = BroadcastStream::new(rx).filter_map(|result| async move {
         match result {
             Ok(event) => Some(Ok::<Event, std::convert::Infallible>(
@@ -373,8 +478,8 @@ mod tests {
     #[test]
     fn push_web_frame_relays_demuxable_event_to_subscribers() {
         let hub = PluginFrameHub::new();
-        let mut rx = hub.subscribe();
-        assert!(hub.push_web_frame(&sample()));
+        let mut rx = hub.subscribe("t1");
+        assert!(hub.push_web_frame(&["t1".to_string()], &sample()));
         let event: SseEvent = rx.try_recv().expect("frame delivered");
         assert_eq!(event.event, ah_plugin_protocol::relay::WEB_FRAME_EVENT);
         let payload: WebFramePayload = serde_json::from_str(&event.data).unwrap();
@@ -393,6 +498,7 @@ mod tests {
             value: None,
             item_id: None,
             action_id: None,
+            tenant: None,
         });
         let drained = hub.drain_events();
         assert_eq!(drained.len(), 1);
@@ -406,7 +512,7 @@ mod tests {
         use ah_plugin_protocol::relay::{INBOX_STATE_EVENT, InboxSnapshot};
 
         let hub = PluginFrameHub::new();
-        let mut rx = hub.subscribe_inbox();
+        let mut rx = hub.subscribe_inbox("t1");
         let mut model = InboxModel::new();
         // Agent task card + a plugin item at the same urgency band: the host
         // orders agent-before-plugin.
@@ -444,7 +550,7 @@ mod tests {
                 extra: Default::default(),
             },
         );
-        assert!(hub.push_inbox(&model));
+        assert!(hub.push_inbox("t1", &model));
         let event: SseEvent = rx.try_recv().expect("inbox snapshot delivered");
         assert_eq!(event.event, INBOX_STATE_EVENT);
         let snap: InboxSnapshot = serde_json::from_str(&event.data).unwrap();
@@ -465,7 +571,7 @@ mod tests {
         use ah_plugin_protocol::relay::{ACTIVITY_STATE_EVENT, ActivitySnapshot};
 
         let hub = PluginFrameHub::new();
-        let mut rx = hub.subscribe_activity();
+        let mut rx = hub.subscribe_activity("t1");
         let feed = build_activity_feed(
             DeploymentTier::commercial(),
             &ActivityLimits::default(),
@@ -487,7 +593,7 @@ mod tests {
             },
         )
         .expect("commercial builds a feed");
-        assert!(hub.push_activity(&feed));
+        assert!(hub.push_activity("t1", &feed));
         let event: SseEvent = rx.try_recv().expect("activity snapshot delivered");
         assert_eq!(event.event, ACTIVITY_STATE_EVENT);
         let snap: ActivitySnapshot = serde_json::from_str(&event.data).unwrap();
@@ -503,13 +609,16 @@ mod tests {
         use ah_plugin_protocol::relay::{TUI_FRAME_EVENT, TuiFramePayload};
 
         let hub = PluginFrameHub::new();
-        let mut rx = hub.subscribe_tui();
-        assert!(hub.push_tui_frame(&PanelTuiFrameParams {
-            contribution_id: "repo-stats:repo-overview".to_string(),
-            viewer: Some("v1".to_string()),
-            ansi: Some("\u{1b}[1mRepository Stats\u{1b}[0m".to_string()),
-            extra: Default::default(),
-        }));
+        let mut rx = hub.subscribe_tui("t1");
+        assert!(hub.push_tui_frame(
+            &["t1".to_string()],
+            &PanelTuiFrameParams {
+                contribution_id: "repo-stats:repo-overview".to_string(),
+                viewer: Some("v1".to_string()),
+                ansi: Some("\u{1b}[1mRepository Stats\u{1b}[0m".to_string()),
+                extra: Default::default(),
+            }
+        ));
         let event: SseEvent = rx.try_recv().expect("tui frame delivered");
         assert_eq!(event.event, TUI_FRAME_EVENT);
         let payload: TuiFramePayload = serde_json::from_str(&event.data).unwrap();
@@ -523,15 +632,18 @@ mod tests {
         use ah_plugin_protocol::relay::{SLOT_FRAME_EVENT, SlotFramePayload};
 
         let hub = PluginFrameHub::new();
-        let mut rx = hub.subscribe_tui();
-        assert!(hub.push_slot_frame(&SlotFrameParams {
-            contribution_id: "repo-stats:badge".to_string(),
-            location: "status-bar".to_string(),
-            web: None,
-            tui: Some("repo-stats: 3 PRs".to_string()),
-            box_size: BoxSize::new(24, 1),
-            extra: Default::default(),
-        }));
+        let mut rx = hub.subscribe_tui("t1");
+        assert!(hub.push_slot_frame(
+            &["t1".to_string()],
+            &SlotFrameParams {
+                contribution_id: "repo-stats:badge".to_string(),
+                location: "status-bar".to_string(),
+                web: None,
+                tui: Some("repo-stats: 3 PRs".to_string()),
+                box_size: BoxSize::new(24, 1),
+                extra: Default::default(),
+            }
+        ));
         let event: SseEvent = rx.try_recv().expect("slot frame delivered");
         assert_eq!(event.event, SLOT_FRAME_EVENT);
         let payload: SlotFramePayload = serde_json::from_str(&event.data).unwrap();

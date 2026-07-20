@@ -1,0 +1,14 @@
+{
+  "id": "hybrid-beacon",
+  "version": "0.1.0",
+  "experimental": true,
+  "main": "index.mjs",
+  "surfaces": ["web"],
+  "contributes": {
+    "panels": [
+      { "id": "shared-cache", "title": "Shared Cache", "scope": "shared" },
+      { "id": "tenant-view", "title": "Tenant View", "scope": "tenant" }
+    ]
+  },
+  "capabilities": {}
+}

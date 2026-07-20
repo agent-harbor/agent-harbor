@@ -223,7 +223,7 @@ pub fn register_host_supervisor(supervisor: &Arc<PluginHostSupervisor>) {
 }
 
 /// Upgrade the registered supervisor handle, if a host is currently up.
-fn current_supervisor() -> Option<Arc<PluginHostSupervisor>> {
+pub(crate) fn current_supervisor() -> Option<Arc<PluginHostSupervisor>> {
     HOST_SUPERVISOR.read().ok()?.as_ref()?.upgrade()
 }
 

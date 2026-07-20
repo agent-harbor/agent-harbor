@@ -115,7 +115,7 @@ async fn serves_inbox_snapshot_over_sse_when_enabled() {
             vec![action("snooze", "snooze")],
         ),
     );
-    assert!(plugin_frame_hub().push_inbox(&model));
+    assert!(plugin_frame_hub().push_inbox("t1", &model));
 
     let body = read_until(&mut stream, "repo-stats", Duration::from_secs(5)).await;
     assert!(
@@ -191,7 +191,7 @@ async fn serves_activity_snapshot_over_sse_when_commercial() {
         },
     )
     .expect("commercial builds a feed");
-    assert!(plugin_frame_hub().push_activity(&feed));
+    assert!(plugin_frame_hub().push_activity("t1", &feed));
 
     let body = read_until(&mut stream, "review.performed", Duration::from_secs(5)).await;
     assert!(
