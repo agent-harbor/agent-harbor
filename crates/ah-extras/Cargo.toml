@@ -15,6 +15,10 @@ repository.workspace = true
 # server declaration parses identically to the rest of the codebase.
 ah-domain-types = { workspace = true }
 
+# The org-context grant model is owned by the pure `ah-org-context` resolver;
+# this crate wraps it with the legacy string-grant API the publish gate uses.
+ah-org-context = { workspace = true }
+
 # The layered-defaults floor + management service participate in the same
 # config precedence/provenance the CLI and REST server merge, so both consumers
 # share one definition (no duplicated security-critical floor logic).
