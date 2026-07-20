@@ -1,10 +1,10 @@
 ---
 title: Static-Binary Command Interception — macOS strategy
-status: Strategy chosen (tiered); Tier-1 guard implementable now; Tier-4 inject empirically re-validated (see §Empirical validation)
-last_updated: 2026-07-19
+status: Strategy chosen (tiered); Tier-1 guard implementable now; Tier-4 inject empirically re-validated + real-grok re-sign validated (see §Empirical validation, §Follow-up)
+last_updated: 2026-07-20
 ---
 
-<!-- cspell:ignore ptrace seccomp EXC dyld DYLD interpose fishhook entitlement notarize notarizable amfi AMFI SIP posix mach vm thread pid gettask debugserver Mach-O dylib LC dylinker DYLINKER MH svc csrutil xnu KERN codesign codesigned Darwin arm mmap sw uid usleep fptr spawnattr -->
+<!-- cspell:ignore ptrace seccomp EXC dyld DYLD interpose fishhook entitlement notarize notarizable amfi AMFI SIP posix mach vm thread pid gettask debugserver Mach-O dylib LC dylinker DYLINKER MH svc csrutil xnu KERN codesign codesigned Darwin arm mmap sw uid usleep fptr spawnattr otool TeamIdentifier dvvv gta adhoc -->
 
 # Static-Binary Command Interception on macOS
 
@@ -137,6 +137,14 @@ PAC-signed) → `task_resume`, then reads the thread PC / `waitpid`s the child.
 | **none** (unentitled injector)                 | `get-task-allow`                           | full chain `kr=0`; **injected RX executed**                                |
 | `cs.debugger` **+ private `thread-set-state`** | `get-task-allow`                           | **injector killed at launch** (SIGKILL/137, zero output) — AMFI rejects it |
 
+> **Caveat on the hardened+GTA row.** That the injected RX _executes_ under
+> hardened runtime is a property of this **trivial** victim and does **NOT**
+> generalize. On the **real grok binary** (also `flags=0x10002 adhoc,runtime`),
+> the identical inject leaves `task_for_pid` / `thread_set_state` succeeding but
+> the child is **killed (signal 9) on resume** — AMFI's code-signing enforcement
+> refuses the unsigned injected page. See §Follow-up. **Injecting into a real
+> hardened app requires dropping hardened runtime.**
+
 **Validated conclusions (this environment):**
 
 1. The cross-process inject **works with SIP enabled**.
@@ -144,11 +152,14 @@ PAC-signed) → `task_resume`, then reads the thread PC / `waitpid`s the child.
    _or_ with **no entitlement at all**. Adding `com.apple.private.thread-set-state`
    **breaks launch** (AMFI kills an ad-hoc binary carrying a `com.apple.private.*`
    entitlement under SIP-on).
-3. The **sole gate is the target's `com.apple.security.get-task-allow`** — with
-   it the chain succeeds (even a hardened-runtime target); without it
-   `task_for_pid` returns `KERN_FAILURE`.
-4. The injected RX memory **executes** — `thread_set_state` hijacks the PC and,
-   after `task_resume`, the thread runs the injected stub.
+3. The **sole gate for `task_for_pid` is the target's
+   `com.apple.security.get-task-allow`** — with it the port is granted (even for a
+   hardened-runtime target); without it `task_for_pid` returns `KERN_FAILURE`.
+4. Injected RX **executes on a non-hardened target**. On a **hardened-runtime
+   target it is killed** (AMFI code-signing enforcement) — proven on real grok in
+   §Follow-up — so injecting into a hardened app requires re-signing it **without**
+   hardened runtime. (The trivial victim happened to execute injected RX even when
+   hardened-signed; a real hardened app does not — do not rely on the toy row.)
 
 **NOT proven here (explicitly out of scope of this validation):**
 
@@ -158,9 +169,9 @@ PAC-signed) → `task_resume`, then reads the thread PC / `waitpid`s the child.
 - The victim was a trivial **dynamic** C binary — **not a static / Go binary**.
 - Only **SIP-on** was tested, with a **same-uid, self-spawned** child and a
   **pre-`main`** hijack at the suspend point.
-- Whether a **copy of a stock third-party binary re-signed ad-hoc with
-  `get-task-allow`** becomes injectable (and survives library validation /
-  Gatekeeper / the agent's own integrity checks) is **untested**.
+- Whether the injected code can do **useful routing work** (vs a spin-loop) — see
+  §Follow-up: launch + inject on the real grok copy is proven; a full intercepted
+  agent turn is not yet built.
 
 **Separately reported, NOT reproduced here (do not treat as established in this
 document):** the team reports that code injection into **statically-linked Go**
@@ -181,6 +192,61 @@ above is the hard evidence):
   (`AppleMobileFileIntegrity`).
 - System Integrity Protection — Apple Platform Security ("System Integrity
   Protection").
+
+### Follow-up — the real grok binary and re-signing
+
+The primitive above was proven on a **trivial self-built victim**. The remaining
+question is what happens to a **real, closed-source, shipped agent**. Tested here
+on **2026-07-20**, same host (this M3, macOS 26.5.1 / build 25F80, arm64 T6031,
+**SIP enabled**), against `grok 0.2.103 (89c3d36fb6f1)`, the macOS-arm64 build
+installed via `curl -fsSL https://x.ai/cli/install.sh | bash`.
+
+**As shipped, grok is not injectable.** `codesign -dvvv` / `otool` report:
+
+- `Mach-O 64-bit executable arm64`, **dynamically linked** (it links
+  CoreFoundation and friends — unlike the Linux build it is not a static ELF);
+- `flags=0x10000(runtime)` — **hardened runtime**;
+- `TeamIdentifier=5Y6N3AJ54S` with a Developer ID signature, **notarized**;
+- an **empty entitlement set** — in particular **no
+  `com.apple.security.get-task-allow`**.
+
+Because it lacks `get-task-allow`, `task_for_pid` on an as-shipped grok returns
+`KERN_FAILURE` — it is exactly the "hardened, no `get-task-allow`" boundary case
+from the table. The Tier 1 guard therefore correctly routes it to ACP.
+
+**A re-signed copy is injectable — but only with hardened runtime dropped.**
+Re-signing a _copy_ ad-hoc with `get-task-allow`:
+
+- `codesign -f -s - --entitlements gta.plist grok` (a plist granting only
+  `com.apple.security.get-task-allow`) yields `flags=0x2(adhoc)` — **hardened
+  runtime is gone**. The copy still **runs correctly** (`grok --version` prints
+  the identical `grok 0.2.103 (89c3d36fb6f1)`), and the inject smoke now reports
+  `injected RX EXECUTED` against it. So the full launch-suspended → `task_for_pid`
+  → `mach_vm_write` (RX) → `thread_set_state` → resume chain works on a real
+  agent copy.
+- Re-signing **while preserving hardened runtime** (`codesign -f -s - -o runtime
+--entitlements gta.plist`, giving `flags=0x10002(adhoc,runtime)`) still lets
+  `task_for_pid`/`thread_set_state` succeed (`get-task-allow` is present), but the
+  child is **killed by signal 9 on resume** — AMFI code-signing enforcement
+  refuses to execute the injected (unsigned) RX page in a hardened process. This
+  is the same kill observed in the "hardened + `get-task-allow`" table row and is
+  why that row's "inject executes" reading does **not** generalize past a
+  trivial victim.
+
+**Entitlements lost to re-signing.** grok ships with **none**, so re-signing
+loses **no functional entitlement**. What re-signing _does_ strip is the
+**Developer ID identity and Team ID, the notarization ticket, and (necessarily
+for injection) the hardened runtime** — the copy becomes ad-hoc-signed and
+un-notarized. General caveat for other agents: `codesign --entitlements`
+**replaces** the entitlement set rather than merging, so an agent that carries
+_functional_ entitlements must have them dumped (`codesign -d --entitlements -`)
+and re-included, or it will lose them.
+
+**Still not proven here:** a full intercepted agent _turn_ (the injected page so
+far runs our stub, not a command-routing runtime); whether grok performs deeper
+self-integrity checks during a real session (only `--version` was exercised); and
+the product / terms-of-service acceptability of shipping a re-signed copy of a
+notarized third-party binary.
 
 ## Decision — a tiered strategy
 
@@ -220,9 +286,13 @@ agent's file/command I/O to the host:
   **stock SIP-on end-user Macs** — a real first-party path (wider than Tier 2, and
   without source integration), _not_ merely a SIP-off dev experiment as this doc
   previously stated. It still does **not** reach stock notarized third-party
-  agents (they lack `get-task-allow` → `task_for_pid` denied). Caveat: only the
-  primitive is proven so far; a full routing runtime on top of the inject is not
-  yet built, and re-signing a third-party copy with `get-task-allow` is untested.
+  agents **as shipped** (they lack `get-task-allow` → `task_for_pid` denied). A
+  **re-signed copy** can be reached: re-signing a third-party binary ad-hoc with
+  `get-task-allow` is now **validated on real grok** (§Follow-up) — the copy runs
+  and injects — **but only with hardened runtime dropped**; keeping hardened
+  runtime lets `task_for_pid` succeed yet AMFI kills the child (signal 9) when the
+  injected page executes. Caveat: only the primitive is proven so far; a full
+  routing runtime on top of the inject is not yet built.
 
 **Net shipped behavior:** the guard (Tier 1) + ACP fallback for unmodified
 third-party agents; for **first-party** agents, either cooperative link (Tier 2)
