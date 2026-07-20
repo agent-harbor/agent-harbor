@@ -38,6 +38,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -156,6 +157,12 @@ impl CapturedRequest {
 
 /// The one writer of request dumps. Cheap to construct per request (chat
 /// resolves a per-scenario/per-key sink path) or once per session (amp).
+///
+/// Cloning shares the same write-lock (an `Arc<Mutex<()>>`), so a recorder cloned
+/// into several concurrent tasks — the transparent MITM path spawns one task per
+/// HTTP/2 stream — serialises its appends and never interleaves two JSONL
+/// records. The serial mock path is unaffected: it holds a single recorder and
+/// the lock is always uncontended.
 #[derive(Debug, Clone, Default)]
 pub struct RequestRecorder {
     /// Resolved sink path, or `"stdout"`, or `None` (recording disabled).
@@ -163,6 +170,10 @@ pub struct RequestRecorder {
     /// Emit compact single-line JSON instead of pretty (matches the caller's
     /// `minimize_logs` setting).
     minimize: bool,
+    /// Serialises concurrent [`Self::record`] calls so records from separate
+    /// tasks (e.g. HTTP/2 streams) are appended whole, never interleaved. Shared
+    /// across clones because it is an `Arc`.
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl RequestRecorder {
@@ -172,6 +183,7 @@ impl RequestRecorder {
         RequestRecorder {
             sink: sink.map(Into::into),
             minimize: false,
+            write_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -202,6 +214,12 @@ impl RequestRecorder {
             serde_json::to_string_pretty(&record).unwrap_or_else(|_| "{}".to_string())
         };
 
+        // Serialise the whole append so concurrent recorders (one per HTTP/2
+        // stream task on the transparent MITM path) never interleave records. A
+        // poisoned lock still lets us write — the guarded data is unit, so a
+        // panic in another writer left nothing half-written to recover.
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
         if sink == "stdout" {
             let _ = writeln!(std::io::stdout(), "{}", json);
             return Ok(());
@@ -224,6 +242,26 @@ impl RequestRecorder {
         })?;
         Ok(())
     }
+}
+
+/// The consolidated [`RequestRecorder`] plus the CLI-supplied `agent`/`version`
+/// the transparent MITM path cannot infer from the wire.
+///
+/// This is how the REAL raw-TLS-MITM capture path feeds the SAME single
+/// [`RequestRecorder`] the mock path uses (both stacks converge on one
+/// mechanism): the launcher builds one tee and hands a clone to each
+/// per-connection / per-stream MITM context. Because the recorder shares its
+/// write-lock across clones, concurrent HTTP/2 stream tasks record without
+/// interleaving. `agent`/`version` are carried here rather than sniffed from
+/// headers, per the [`CapturedRequest`] contract.
+#[derive(Debug, Clone)]
+pub struct RequestRecordTee {
+    /// The single consolidated request-capture sink, shared with the mock path.
+    pub recorder: RequestRecorder,
+    /// Agent slug for recorded requests (CLI-supplied).
+    pub agent: String,
+    /// Agent version for recorded requests (CLI-supplied; may be empty).
+    pub version: String,
 }
 
 /// Summary of a corpus projection run.
@@ -550,6 +588,52 @@ mod tests {
         assert_eq!(records[0]["wire"], "chat");
         assert_eq!(records[0]["body"]["stream"], true);
         assert_eq!(records[0]["tools"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn concurrent_record_calls_never_interleave_jsonl() {
+        // The transparent MITM path spawns one task per HTTP/2 stream, each
+        // calling `record()` on a CLONE of the shared recorder. Cloning shares
+        // the internal write-lock, so N concurrent appends must produce N whole,
+        // well-formed JSONL records — never a corrupted interleaving.
+        let dir = tempfile::tempdir().unwrap();
+        let sink = dir.path().join("requests.jsonl");
+        let recorder =
+            RequestRecorder::new(Some(sink.to_string_lossy().to_string())).with_minimize(true);
+
+        const WRITERS: usize = 8;
+        const PER_WRITER: usize = 32;
+        let mut handles = Vec::new();
+        for w in 0..WRITERS {
+            let recorder = recorder.clone();
+            let body = canned_body();
+            handles.push(std::thread::spawn(move || {
+                let tools = declared_tool_definitions(&body).cloned().unwrap_or_default();
+                for i in 0..PER_WRITER {
+                    let captured = CapturedRequest::new(
+                        "codex",
+                        "9.9.9",
+                        WireProtocol::Chat,
+                        tools.clone(),
+                        body.clone(),
+                        format!("req-{w}-{i}"),
+                    );
+                    recorder.record(&captured).unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        // Every record parses back cleanly (an interleave would corrupt JSON and
+        // fail the streaming parse) and all N are present.
+        let records = read_records(&sink).unwrap();
+        assert_eq!(records.len(), WRITERS * PER_WRITER);
+        for record in &records {
+            assert_eq!(record["type"], "request");
+            assert_eq!(record["tools"].as_array().unwrap().len(), 3);
+        }
     }
 
     #[test]

@@ -438,6 +438,10 @@ struct Cli {
     command: Commands,
 }
 
+// A clap `Subcommand` parsed exactly once at startup: the size spread between
+// the flag-heavy `RawTlsMitmLaunch` variant and the smaller ones is irrelevant
+// (no hot-path moves), and boxing individual variants fights the derive.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Commands {
     /// Run a proxy server that forwards requests to real LLM APIs
@@ -646,6 +650,24 @@ enum Commands {
         #[arg(long = "shield-patterns", default_value_t = false)]
         shield_patterns: bool,
 
+        /// Agent slug (`claude-code`, `codex`, …) to stamp on records the MITM
+        /// tees into the consolidated `RequestRecorder`. Supplying this enables
+        /// the tee; without it the transparent path records nothing (no-op),
+        /// leaving existing callers unaffected. The wire cannot infer the agent,
+        /// so it is CLI-supplied per the CapturedRequest contract.
+        #[arg(long = "agent", value_name = "SLUG")]
+        agent: Option<String>,
+
+        /// Agent version to stamp on teed request records. Defaults to empty.
+        #[arg(long = "agent-version", value_name = "VERSION")]
+        agent_version: Option<String>,
+
+        /// Consolidated request-log sink path for the MITM tee. Defaults to
+        /// `<out-dir>/requests.jsonl` when `--agent` is set. Consumed downstream
+        /// by `capture-agent-request-fixtures from-log`.
+        #[arg(long = "request-log", value_name = "PATH")]
+        request_log: Option<PathBuf>,
+
         /// Child command and arguments. Use `--` before the child command.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -798,6 +820,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             shield_from,
             shield_env,
             shield_patterns,
+            agent,
+            agent_version,
+            request_log,
             command,
         } => {
             let exit_code = run_raw_tls_mitm_launch(
@@ -825,6 +850,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     env: shield_env,
                     patterns: shield_patterns,
                 },
+                agent,
+                agent_version,
+                request_log,
                 command,
             )
             .await?;
@@ -990,6 +1018,9 @@ async fn run_raw_tls_mitm_launch(
     strip_cmdtrace_skip_guard: bool,
     populate_command_allowlist: bool,
     secret_shielding: SecretShieldingCliArgs,
+    record_agent: Option<String>,
+    record_agent_version: Option<String>,
+    request_log: Option<PathBuf>,
     command: Vec<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     if command.is_empty() {
@@ -1158,6 +1189,23 @@ async fn run_raw_tls_mitm_launch(
     };
     let allowlist_handle = allowlist_service.as_ref().map(|service| service.allowlist.clone());
 
+    // Consolidated request-recorder tee (Agent-Request-Fixtures "single
+    // request-capture mechanism"): when `--agent` is supplied, the transparent
+    // MITM path records each shielded inference request into the SAME
+    // `RequestRecorder` the mock path uses, so it can refresh the change-point
+    // corpus identically. The log defaults to `<out-dir>/requests.jsonl`. Without
+    // `--agent` the tee is `None` and the transparent path records nothing.
+    let request_record_tee = record_agent.as_ref().map(|agent| {
+        let log_path = request_log.clone().unwrap_or_else(|| out_dir.join("requests.jsonl"));
+        llm_api_proxy::request_recorder::RequestRecordTee {
+            recorder: llm_api_proxy::request_recorder::RequestRecorder::new(Some(
+                log_path.to_string_lossy().to_string(),
+            )),
+            agent: agent.clone(),
+            version: record_agent_version.clone().unwrap_or_default(),
+        }
+    });
+
     let proxy = TlsMitmProxy::bind(TlsMitmConfig {
         listen_addr: SocketAddr::new(bind_host, 0),
         ca_cert_path: ca_cert_path.clone(),
@@ -1173,6 +1221,7 @@ async fn run_raw_tls_mitm_launch(
         pattern_event_tx: None,
         allowlist: allowlist_handle,
         plaintext_dir: Some(plaintext_dir.clone()),
+        request_record_tee,
         task_tracker: Some(mitm_connection_tracker.clone()),
     })
     .await?;
@@ -1913,6 +1962,7 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
         pattern_event_tx: None,
         allowlist: None,
         plaintext_dir: None,
+        request_record_tee: None,
         task_tracker: None,
     })
     .await?;
@@ -1962,14 +2012,16 @@ fn parse_mitm_routes(
     Ok(routes)
 }
 
-// TODO(request-recorder): tee the transparent raw-TLS-MITM request records into
-// `request_recorder::RequestRecorder::record` so the MITM capture path can ALSO
-// refresh the agent-request corpus (closing the two-stacks divergence — see
-// specs/Public/Agent-Request-Fixtures.md "Single request-capture mechanism").
-// Deferred: `MitmCapture` stores only request/response byte COUNTS today, so a
-// tee would first need the MITM stack to parse the request body for `tools`
-// where it currently does not. The scenario-mock capture path (chat + amp) is
-// fully consolidated on the recorder; only this transparent path remains.
+// `captures.ndjson` telemetry: byte-count metadata per exchange, independent of
+// the consolidated request-recorder tee. The transparent raw-TLS-MITM path now
+// ALSO tees each shielded inference request into
+// `request_recorder::RequestRecorder::record` (see `request_record_tee` on
+// `TlsMitmConfig` and `tee_request_record` in `mitm.rs`), so the real capture
+// path refreshes the agent-request corpus through the SAME single mechanism the
+// mock path (chat + amp) uses — closing the two-stacks divergence described in
+// specs/Public/Agent-Request-Fixtures.md "Single request-capture mechanism".
+// `MitmCapture` still carries only byte counts here (its `Eq` telemetry role is
+// unchanged); the body-parsing tee lives on the request path, not this sink.
 async fn write_capture_log(
     mut rx: broadcast::Receiver<MitmCapture>,
     path: PathBuf,

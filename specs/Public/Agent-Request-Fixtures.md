@@ -118,6 +118,21 @@ capture mechanism in `crates/llm-api-proxy/src/request_recorder.rs`:
   (`wire = amp`); cursor carries its schema client-side, so it records an empty set and stays
   corpus-exempt as **data** (via the coverage gate's documented allowlist), not via special
   cases scattered across scripts.
+- **Both capture stacks converge on this one recorder.** The scenario-mock backend (chat + amp)
+  and the REAL/transparent raw-TLS-MITM path (`crates/llm-api-proxy/src/mitm.rs`) now feed the
+  SAME `RequestRecorder`, so the transparent path refreshes the change-point corpus identically —
+  there is no second capture stack. A shared `tee_request_record` helper, called from both the
+  HTTP/1.1 and HTTP/2 handlers where the shielded body is in scope (and gated on the same
+  `inference_endpoint` classification as the semantic-event path), parses the body once, extracts
+  tools via the shared `declared_tool_definitions`, picks `wire = cursor` for cursor hosts (whose
+  Connect/protobuf body yields empty tools and stays corpus-exempt as data) or `wire = chat`
+  otherwise, and records a `CapturedRequest`. The tee records the **shielded** body (secret
+  placeholders in place of real values — the correct security posture; tool schemas are not
+  secrets). Because `agent`/`version` cannot be inferred from the wire, the launcher supplies them
+  via `raw-tls-mitm-launch --agent/--agent-version/--request-log`; absent `--agent` the tee is a
+  no-op and existing callers are unaffected. The recorder shares an internal write-lock across
+  clones so the HTTP/2 stream tasks (one per stream) append records concurrently without
+  interleaving.
 - **One corpus-refresh tool** — the `capture-agent-request-fixtures` binary — is the single
   Rust entry point behind both `just capture-agent-request-fixtures` and
   `just record-agent-archive`. It absorbs what used to be split across a standalone recorder
