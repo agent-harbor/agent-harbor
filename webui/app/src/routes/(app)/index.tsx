@@ -94,6 +94,19 @@ export default function Dashboard() {
     return result.items;
   });
 
+  const agentsData = createAsync(async () => {
+    logger.log('[Dashboard CSR] Fetching agent capabilities from API...');
+    return apiClient.listAgents();
+  });
+
+  const availableModels = () =>
+    agentsData()?.items.flatMap(agent =>
+      agent.versions.map(
+        version =>
+          `${agent.type.charAt(0).toUpperCase() + agent.type.slice(1)} ${version.replace(/-/g, ' ')}`,
+      ),
+    ) ?? [];
+
   return (
     <>
       <Title>Agent Harbor — Dashboard</Title>
@@ -101,11 +114,15 @@ export default function Dashboard() {
         name="description"
         content="Create and manage AI agent coding sessions with real-time monitoring"
       />
-      <Show when={tasksData() && sessionsData() && draftsData()} fallback={<DashboardLoading />}>
+      <Show
+        when={tasksData() && sessionsData() && draftsData() && agentsData()}
+        fallback={<DashboardLoading />}
+      >
         <TaskFeed
           initialTasks={tasksData()!}
           initialSessions={sessionsData()!}
           initialDrafts={draftsData()!}
+          availableModels={availableModels()}
           onDraftTaskCreated={taskId => {
             console.log(`Task created: ${taskId}`);
             // Could add announcement here if needed
