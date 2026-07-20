@@ -83,6 +83,41 @@ pub struct AgentSessionDependencies {
     /// terminal bytes and forwarded to the remote agent's PTY. `None` for
     /// read-only / local sessions.
     pub keystroke_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    /// Follower snapshot-moment index sourced from the M13 moment-index RPC
+    /// (Session-Sharing M14). When present, the native viewer's scrubbing
+    /// navigation is backed by an `RpcMomentSource` built from this instead of
+    /// the (empty over a passthrough) local `all_snapshots()`. `None` for the
+    /// leader / local sessions, which keep the local moment source.
+    pub recording_moment_index: Option<ah_rest_api_contract::RecordingMomentIndexResponse>,
+    /// Follower recording RPC seam (Session-Sharing M14). Backs the pre-backlog
+    /// seek: when scrubbing lands on a moment older than the buffered passthrough
+    /// window, the loop performs the M13 seek RPC through this. `None` for the
+    /// leader / local sessions.
+    pub recording_seek_rpc: Option<Arc<dyn crate::view_model::moment_source::RecordingRpc>>,
+    /// Oldest PTY byte offset still held in the follower's local passthrough
+    /// scrollback (Session-Sharing M14). Moments below this predate the buffered
+    /// window and require a seek RPC to render. `0` (leader / everything
+    /// buffered) disables pre-backlog seeking. This is the *initial* floor; the
+    /// live value is raised at runtime from [`Self::backlog_floor_rx`].
+    pub earliest_buffered_byte: u64,
+    /// Live updates to the follower's pre-backlog seek floor (Session-Sharing
+    /// M14). The recorder advertises the recording-byte offset of the earliest
+    /// replayed backlog byte as a `ServerToFollower::BacklogFloor` frame on
+    /// attach; the follower forwards it here and the viewer loop calls
+    /// [`crate::view_model::session_viewer_model::SessionViewerViewModel::set_earliest_buffered_byte`].
+    /// `None` for the leader / mock / local sessions (no follower stream).
+    pub backlog_floor_rx: Option<crossbeam_channel::Receiver<u64>>,
+    /// Live contract-`SessionEvent` stream from a joined **shared** session
+    /// (`ah session join` S3). When present, the agent-session loop folds each
+    /// event into the Agent Activity model via
+    /// `SwitchableSession::feed_session_event`. `None` for every non-share
+    /// session. Events arrive as `ah_core::SessionEvent` (the CLI bridge converts
+    /// the wire contract type via `ah_core::session_event_from_contract`).
+    pub live_session_event_rx: Option<crossbeam_channel::Receiver<ah_core::SessionEvent>>,
+    /// Passive footer banner for a read-only shared-session view (`ah session
+    /// join` S3), e.g. ` viewing shared session · view `. Rendered in the Agent
+    /// Activity footer's passive-label slot (no hit zone). `None` otherwise.
+    pub shared_view_banner: Option<String>,
 }
 
 impl Clone for AgentSessionDependencies {
@@ -107,6 +142,12 @@ impl Clone for AgentSessionDependencies {
             agent_display_name: self.agent_display_name.clone(),
             live_pty_rx: None, // Receivers cannot be cloned, so we set to None
             keystroke_tx: self.keystroke_tx.clone(),
+            recording_moment_index: self.recording_moment_index.clone(),
+            recording_seek_rpc: self.recording_seek_rpc.clone(),
+            earliest_buffered_byte: self.earliest_buffered_byte,
+            backlog_floor_rx: None, // Receivers cannot be cloned, so we set to None
+            live_session_event_rx: None, // Receivers cannot be cloned, so we set to None
+            shared_view_banner: self.shared_view_banner.clone(),
         }
     }
 }
@@ -139,6 +180,12 @@ impl AgentSessionDependencies {
             agent_display_name: None,
             live_pty_rx: None,
             keystroke_tx: None,
+            recording_moment_index: None,
+            recording_seek_rpc: None,
+            earliest_buffered_byte: 0,
+            backlog_floor_rx: None,
+            live_session_event_rx: None,
+            shared_view_banner: None,
         }
     }
 
@@ -172,6 +219,12 @@ impl AgentSessionDependencies {
             agent_display_name: None,
             live_pty_rx: None,
             keystroke_tx: None,
+            recording_moment_index: None,
+            recording_seek_rpc: None,
+            earliest_buffered_byte: 0,
+            backlog_floor_rx: None,
+            live_session_event_rx: None,
+            shared_view_banner: None,
         }
     }
 }

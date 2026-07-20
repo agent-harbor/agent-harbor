@@ -21,7 +21,12 @@
  * ```
  */
 
-import type { FsSnapshot, FsSnapshotProvider, FsProviderStatus } from '@agent-harbor/rest-client';
+import type {
+  FsSnapshot,
+  FsSnapshotProvider,
+  FsProviderStatus,
+  SessionFsSnapshot,
+} from '@agent-harbor/rest-client';
 
 // =============================================================================
 // Tree Node Type
@@ -148,6 +153,60 @@ export function getSnapshotAge(createdAt: string, now?: Date): string {
 
   const diffYear = Math.floor(diffDay / 365);
   return `${diffYear}y ago`;
+}
+
+// =============================================================================
+// Recorded-changes → SnapshotBrowser mapping (Session-Analytics M4 shape →
+// SnapshotBrowser view model)
+// =============================================================================
+
+/**
+ * Map a single session recorded-change (`SessionFsSnapshot`, the SA M2 shape
+ * returned by `GET /sessions/:id/fs-snapshots`) onto the `FsSnapshot` view
+ * model the `SnapshotBrowser` renders.
+ *
+ * Extracted so the authenticated Task Details viewer and the read-only shared
+ * viewer produce identical `snapshots` props (no drift). A change is treated as
+ * a branch point only when it is already used by at least one branch.
+ */
+export function sessionFsSnapshotToBrowserSnapshot(
+  change: SessionFsSnapshot,
+  sessionId: string,
+): FsSnapshot {
+  return {
+    id: change.id,
+    sessionId,
+    label: change.label,
+    provider: change.provider as FsSnapshotProvider,
+    createdAt: change.snapshot.createdAt,
+    size: change.nominalBytes,
+    isBranchPoint: (change.usedInBranches?.length ?? 0) > 0,
+  };
+}
+
+/** Map a list of recorded changes onto the `SnapshotBrowser` `snapshots` prop. */
+export function sessionFsSnapshotsToBrowserSnapshots(
+  changes: readonly SessionFsSnapshot[],
+  sessionId: string,
+): FsSnapshot[] {
+  return changes.map(change => sessionFsSnapshotToBrowserSnapshot(change, sessionId));
+}
+
+/**
+ * Derive the `SnapshotBrowser` `providerStatus` prop from a session's recorded
+ * changes, mirroring the authenticated viewer: the provider is taken from the
+ * first recorded change (defaulting to AgentFS), the surface is reported
+ * available, and the count prefers the footprint's `snapshotCount` when known.
+ */
+export function sessionFsSnapshotsToProviderStatus(
+  changes: readonly SessionFsSnapshot[],
+  snapshotCount?: number,
+): FsProviderStatus {
+  return {
+    provider: changes[0]?.provider ?? 'agentfs',
+    available: true,
+    snapshotCount: snapshotCount ?? changes.length,
+  };
 }
 
 // =============================================================================

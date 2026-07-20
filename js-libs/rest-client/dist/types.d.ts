@@ -2389,6 +2389,19 @@ export interface ProvisionExecutorRequest {
     /** Optional CPU architecture (defaults to the class's default arch) */
     cpuArch?: string;
 }
+/** Request for a short-lived, tenant-scoped BYO executor enrollment token. */
+export interface MintByoExecutorTokenRequest {
+    executor_id: string;
+    project_id?: string;
+    expires_in_seconds?: number;
+}
+/** Single-use enrollment capability returned to the executor setup UI. */
+export interface MintByoExecutorTokenResponse {
+    executor_id: string;
+    bootstrap_token: string;
+    expires_at_unix: number;
+    fleet_url: string;
+}
 /**
  * Organization settings returned by GET /api/v1/orgs/:org_id.
  */

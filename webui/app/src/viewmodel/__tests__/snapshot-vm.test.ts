@@ -9,7 +9,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import type { FsSnapshot, FsProviderStatus } from '@agent-harbor/rest-client';
+import type { FsSnapshot, FsProviderStatus, SessionFsSnapshot } from '@agent-harbor/rest-client';
 import {
   getProviderIcon,
   getProviderLabel,
@@ -18,6 +18,9 @@ import {
   getSnapshotAge,
   buildSnapshotTree,
   calculateStorageUsage,
+  sessionFsSnapshotToBrowserSnapshot,
+  sessionFsSnapshotsToBrowserSnapshots,
+  sessionFsSnapshotsToProviderStatus,
 } from '../snapshot-vm';
 
 // =============================================================================
@@ -323,5 +326,89 @@ describe('calculateStorageUsage', () => {
 
     const result = calculateStorageUsage(status);
     expect(result.percent).toBe(100);
+  });
+});
+
+// =============================================================================
+// Recorded-changes → SnapshotBrowser mapping (Session-Sharing M16 full-tree
+// browser in the read-only shared viewer; shared with the authenticated viewer)
+// =============================================================================
+
+function createRecordedChange(overrides: Partial<SessionFsSnapshot> = {}): SessionFsSnapshot {
+  return {
+    id: 'change-1',
+    ts: 1_700_000_000,
+    label: 'wrote src/main.rs',
+    provider: 'agentfs',
+    snapshot: {
+      id: 'ref-1',
+      contentId: 'content-1',
+      sizeBytes: 4096,
+      createdAt: '2026-04-16T12:00:00Z',
+    },
+    nominalBytes: 4096,
+    reportability: 'reportable',
+    branchable: true,
+    usedInBranches: [],
+    ...overrides,
+  };
+}
+
+describe('sessionFsSnapshotToBrowserSnapshot', () => {
+  it('maps the SA recorded-change shape onto the SnapshotBrowser FsSnapshot view model', () => {
+    const change = createRecordedChange({ id: 'fs-A', nominalBytes: 8192 });
+    const snap = sessionFsSnapshotToBrowserSnapshot(change, 'session-42');
+
+    expect(snap).toEqual({
+      id: 'fs-A',
+      sessionId: 'session-42',
+      label: 'wrote src/main.rs',
+      provider: 'agentfs',
+      createdAt: '2026-04-16T12:00:00Z',
+      size: 8192,
+      isBranchPoint: false,
+    });
+  });
+
+  it('flags a change already used by a branch as a branch point', () => {
+    const change = createRecordedChange({ usedInBranches: ['exp/alt'] });
+    expect(sessionFsSnapshotToBrowserSnapshot(change, 's').isBranchPoint).toBe(true);
+  });
+});
+
+describe('sessionFsSnapshotsToBrowserSnapshots', () => {
+  it('maps a listSessionFsSnapshots response snapshot list, stamping the session id', () => {
+    const changes = [
+      createRecordedChange({ id: 'fs-A' }),
+      createRecordedChange({ id: 'fs-B', usedInBranches: ['b'] }),
+    ];
+    const mapped = sessionFsSnapshotsToBrowserSnapshots(changes, 'shared-1');
+
+    expect(mapped.map(s => s.id)).toEqual(['fs-A', 'fs-B']);
+    expect(mapped.every(s => s.sessionId === 'shared-1')).toBe(true);
+    expect(mapped[1]!.isBranchPoint).toBe(true);
+  });
+
+  it('maps an empty list to an empty array', () => {
+    expect(sessionFsSnapshotsToBrowserSnapshots([], 's')).toEqual([]);
+  });
+});
+
+describe('sessionFsSnapshotsToProviderStatus', () => {
+  it('derives an available provider status, preferring the footprint snapshot count', () => {
+    const changes = [createRecordedChange({ provider: 'zfs' }), createRecordedChange()];
+    expect(sessionFsSnapshotsToProviderStatus(changes, 5)).toEqual({
+      provider: 'zfs',
+      available: true,
+      snapshotCount: 5,
+    });
+  });
+
+  it('falls back to the change count and AgentFS when unknown', () => {
+    expect(sessionFsSnapshotsToProviderStatus([])).toEqual({
+      provider: 'agentfs',
+      available: true,
+      snapshotCount: 0,
+    });
   });
 });

@@ -235,6 +235,16 @@ pub fn render_session_viewer(
     if let Some(modal) = &view_model.changes_modal {
         render_changes_modal(frame, area, modal, theme);
     }
+
+    // The `?` keyboard-shortcut help modal (shared with the Agent Activity view)
+    // renders as the topmost overlay, with key labels sourced from the keymap.
+    if view_model.show_shortcut_help() {
+        // The native SessionViewer resolves keys against the default keymap, so
+        // the help labels are sourced from the same default keymap here.
+        let settings = crate::settings::Settings::default();
+        let entries = crate::view::dialogs::build_session_viewer_shortcuts(&settings);
+        crate::view::dialogs::render_shortcut_help_entries(frame, area, &entries, theme);
+    }
 }
 
 /// Render the recorded-changes management modal
@@ -474,6 +484,33 @@ fn render_terminal_content(
     hit_registry: &mut HitTestRegistry<SessionViewerMouseAction>,
     theme: &Theme,
 ) {
+    // Session-Sharing M14: when scrubbing landed on a moment older than the
+    // follower's buffered passthrough window, the viewer is showing recorded
+    // history fetched via the M13 seek RPC rather than the live grid. Render the
+    // server-provided plain-text grid directly.
+    if let Some(grid) = view_model.scrub_grid() {
+        // Session-Sharing M16: render the follower seek-control timeline scrubber
+        // as a header line above the server-fetched historical grid, so the user
+        // can see where in the moment index the scrubber is landed.
+        let mut lines: Vec<Line<'static>> = Vec::with_capacity(grid.len() + 1);
+        if let Some(scrubber) = view_model.seek_scrubber() {
+            let mut header = format!("⟲ Seek {}", scrubber.label());
+            if let Some(fs_id) = view_model.current_fs_snapshot_id() {
+                header.push_str(&format!("  fs:{fs_id}"));
+            }
+            lines.push(Line::from(Span::styled(
+                header,
+                Style::default().fg(theme.muted).bg(theme.bg),
+            )));
+        }
+        lines.extend(grid.iter().map(|row| Line::from(Span::raw(row.clone()))));
+        let paragraph = Paragraph::new(lines)
+            .style(Style::default().bg(theme.bg))
+            .wrap(Wrap { trim: false });
+        frame.render_widget(paragraph, area);
+        return;
+    }
+
     let recorded_cols = view_model.display_cols();
     let recorded_rows = view_model.display_rows();
     let gutter_width = view_model.gutter_config.width();
@@ -877,123 +914,70 @@ fn render_status_bar(
     hit_registry: &mut HitTestRegistry<SessionViewerMouseAction>,
     theme: &Theme,
 ) {
-    let mut footer_area = area;
-    if area.width >= 4 {
-        let horizontal_chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(2), Constraint::Min(1)])
-            .split(area);
-        footer_area = horizontal_chunks[1];
+    let indicators = view_model.status_bar_indicators();
+
+    // Special state: the exit-confirmation prompt replaces the Context%/affordance
+    // spine with the health metrics + the "ESC again" message (in error color),
+    // preserving today's behavior. The unified bar is the default/base state.
+    if view_model.exit_confirmation_armed {
+        render_exit_confirmation_footer(frame, area, &indicators, view_model, theme);
+        return;
     }
 
     // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a clickable
     // "<key> Switch to AH TUI" segment docked at the far-right edge of the status
-    // bar. Clicking it (or pressing the bound key) flips to the Agent Activity UI
-    // without tearing down the session. The label (with its dynamically-resolved
-    // key hint) is computed by the switchable session loop. Reserve its width
-    // up-front so the health/scroll indicators never overlap it, then draw +
-    // register the hit zone below.
-    let switch_label = view_model.switch_affordance_label.as_str();
-    let switch_width = switch_label.chars().count() as u16;
-    let switch_rect = if view_model.show_switch_affordance && footer_area.width > switch_width + 1 {
-        let rect = Rect {
-            x: footer_area.x + footer_area.width - switch_width,
-            y: footer_area.y,
-            width: switch_width,
-            height: 1,
-        };
-        footer_area.width -= switch_width;
-        Some(rect)
+    // bar. Native sessions never carry a passive ACP label, so the slot is only
+    // ever the interactive switch affordance.
+    let (slot_label, slot_clickable): (&str, bool) = if view_model.show_switch_affordance {
+        (view_model.switch_affordance_label.as_str(), true)
     } else {
-        None
+        ("", false)
     };
 
-    // Health indicators replace the former raw "Scroll / Snapshots" counters
-    // (see specs/Public/ah-agent-record.md §Status Bar Indicators). They are
-    // docked to the LEFT; the scroll indicator (when present) is docked to the
-    // opposite (RIGHT) edge so it never shifts them.
-    let indicators = view_model.status_bar_indicators();
-    let bullet = " • ";
+    let slot_rect = crate::view::status_bar::render_unified_status_bar(
+        frame,
+        area,
+        theme,
+        &indicators,
+        view_model.footer_context_percent(),
+        slot_label,
+        slot_clickable,
+    );
 
-    let mut spans: Vec<Span> = Vec::new();
+    if let Some(rect) = slot_rect {
+        hit_registry.register(rect, SessionViewerMouseAction::SwitchUi);
+    }
+}
 
-    // ⛨ N halts prevented — count in `success`; zero rendered muted.
+/// Render the exit-confirmation footer special state: the session-health
+/// indicators followed by the "Press ESC again to exit" prompt in error color.
+fn render_exit_confirmation_footer(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    indicators: &crate::view_model::session_indicators::SessionIndicatorsViewModel,
+    view_model: &SessionViewerViewModel,
+    theme: &Theme,
+) {
+    let margin = crate::view::status_bar::FOOTER_MARGIN_X as usize;
     let halts_color = if indicators.halts_prevented > 0 {
         theme.success
     } else {
         theme.muted
     };
-    spans.push(Span::styled(
-        indicators.halts_label(),
-        Style::default().fg(halts_color),
-    ));
-
-    spans.push(Span::styled(
-        bullet.to_string(),
-        Style::default().fg(theme.border),
-    ));
-
-    // ◳ N changes recorded · S MB
-    spans.push(Span::styled(
-        indicators.changes_label(),
-        Style::default().fg(theme.text),
-    ));
-
-    spans.push(Span::styled(
-        bullet.to_string(),
-        Style::default().fg(theme.border),
-    ));
-
-    let mode = if view_model.task_entry_visible {
-        ("EDITING", theme.warning)
-    } else if view_model.search_state.is_some() {
-        ("SEARCH", theme.accent)
-    } else {
-        ("NORMAL", theme.text)
-    };
-
-    spans.push(Span::styled(mode.0, Style::default().fg(mode.1)));
-
-    if view_model.exit_confirmation_armed {
-        let msg = view_model
-            .status_bar
-            .exit_confirmation_message
-            .as_deref()
-            .unwrap_or("Press ESC again to exit");
-        spans.push(Span::styled(
-            format!(" • {msg}"),
-            Style::default().fg(theme.error),
-        ));
-    }
-
-    // Dock the scroll indicator to the right edge (opposite the health group)
-    // by inserting a flexible spacer. The spacer collapses to nothing when the
-    // indicator is absent, so the left indicators never move.
-    if let Some(scroll) = indicators.scroll {
-        let left_width = Line::from(spans.clone()).width();
-        let scroll_label = scroll.label();
-        let scroll_width = scroll_label.chars().count();
-        let total_width = footer_area.width as usize;
-        let spacer = total_width.saturating_sub(left_width + scroll_width);
-        if spacer > 0 {
-            spans.push(Span::raw(" ".repeat(spacer)));
-            spans.push(Span::styled(scroll_label, Style::default().fg(theme.muted)));
-        }
-    }
-
+    let msg = view_model
+        .status_bar
+        .exit_confirmation_message
+        .as_deref()
+        .unwrap_or("Press ESC again to exit");
+    let spans = vec![
+        Span::raw(" ".repeat(margin)),
+        Span::styled(indicators.halts_label(), Style::default().fg(halts_color)),
+        Span::styled(" • ".to_string(), Style::default().fg(theme.border)),
+        Span::styled(indicators.changes_label(), Style::default().fg(theme.text)),
+        Span::styled(format!(" • {msg}"), Style::default().fg(theme.error)),
+    ];
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.bg)),
-        footer_area,
+        area,
     );
-
-    if let Some(rect) = switch_rect {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                switch_label,
-                Style::default().fg(theme.accent).bg(theme.bg),
-            ))),
-            rect,
-        );
-        hit_registry.register(rect, SessionViewerMouseAction::SwitchUi);
-    }
 }

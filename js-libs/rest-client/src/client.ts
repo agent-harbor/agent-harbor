@@ -114,6 +114,8 @@ import type {
   LogsResponse,
   MachineClass,
   ManagedExecutor,
+  MintByoExecutorTokenRequest,
+  MintByoExecutorTokenResponse,
   ManagerVoiceDescriptorsResponse,
   MilestoneProgressResponse,
   OrgDeletionJob,
@@ -2183,6 +2185,16 @@ export class ApiClient {
    */
   async listMachineClasses(): Promise<MachineClass[]> {
     return this.requestWithCookies('/catalog/machine-classes');
+  }
+
+  /** Mint a short-lived single-use token for an operator-owned executor. */
+  async mintByoExecutorToken(
+    data: MintByoExecutorTokenRequest,
+  ): Promise<MintByoExecutorTokenResponse> {
+    return this.requestWithCookies('/executors/bootstrap-token', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
   }
 
   /**

@@ -179,6 +179,65 @@ The command resolves the permalink origin from the server's `service-base-url` /
 links under its own domain. `--remote-server <URL>` targets a non-default server as
 with the other `ah session` verbs.
 
+### CLI/TUI — `ah session join`
+
+`ah session join <TARGET>` is the liberal front door for _opening_ a share (the
+receiving counterpart to `ah session share`, see
+[CLI.md](CLI.md#ah-session-join)). It accepts every form a link can take and
+figures out what to do:
+
+- a full WebUI **permalink** — `https://<host>/s/<session_id>?st=<token>` — pasted
+  straight from a browser or chat;
+- an **`agent-harbor://shared/<session_id>?st=<token>[&host=<origin>]`** deep-link
+  (the [URL scheme](Handling-AH-URL-Scheme.md), also the target `ah open`
+  hands off — see below), where the optional `host=` names the origin to reach a
+  cross-machine share at;
+- a **bare local session id or name** (`ah session join my-session`), resolved
+  local-first; and
+- a **bare `<session_id>` with an explicit `--token <tok> --server <URL>`**, for
+  reaching a share whose link you do not have in full.
+
+**Local-first resolution.** A bare id/name with no token is treated as a local
+session and dispatched down the exact same path as `ah session view <ID>` (the
+live in-process follower over the recorder session socket) — joining a local
+session is identical to viewing it. Only a permalink, an `agent-harbor://shared`
+link, or an explicit `--token` routes to the **remote-share** path, which resolves
+the [capability token](#permalink-and-token-model) to its scoped descriptor and
+streams the session's live/replay events over the auth-free `/s/<id>?st=` route.
+
+**Mode → affordance.** The effective capability is the mode the server resolves
+_after_ intersecting the link's granted mode with the joiner's org-context
+authority (see [Access Control](#access-control)); the terminal maps it to an
+affordance:
+
+- **view** — read-only. A passive "viewing …" banner, no composer; the `st` token
+  is the sole authorization for the stream and no identity headers ride the SSE
+  route.
+- **suggest** — the composer is enabled and each composed prompt is **enqueued as a
+  proposal** into the approval queue (`POST .../suggestions`); it is delivered to
+  the agent only after the owner approves (moderated driving, [M9](#access-control)).
+- **drive** — the joiner **registers on the live roster** (a join announcement is
+  emitted) and each composed prompt **steers the agent directly**, attributed
+  `[from: <user> (guest)]` (collaborative driving, [M8](#access-control)).
+
+`--mode <view|suggest|drive>` is only a hint passed to resolution; the resolved
+descriptor is the source of truth and is never overridden upward by the hint.
+`--read-only` may only **downgrade** the effective mode to view — it never
+upgrades.
+
+**Grantee identity.** `--as <user>` sets the `ah_user_id` that attributes every
+steering / proposal action; when omitted the joiner falls back to `$USER`, then a
+generated id. In single-user OSS mode this identity is fully authorized out of the
+box: `DeploymentMode::SingleUser` never populates a JWT principal, so the
+server-side org-context resolver returns the solo default (Owner, every grant) and
+a `drive` link drives immediately. Under hosted multi-tenant, authority is resolved
+from the authenticated principal plus the workspace's `.ah/org/org.toml` by the
+`GranteeResolver` — **not** from any client header — and `effective_capability`
+caps under-authorized grantees at `suggest`/`view`
+([Organizational-Context](Organizational-Context.md)). In every case resolution is
+**executor/broker-side** and the capability **token is the authorization** — a
+`view` join needs no bearer credential at all.
+
 ### TUI — the Share affordance
 
 The [Agent Activity TUI](Agent-Activity-TUI-PRD.md) — the per-session live view —
@@ -271,6 +330,53 @@ banner with the owner's name and the share scope. What a viewer may see is
 specific tool outputs or file paths can be redacted from a shared view without
 affecting the owner's own view (redaction reuses the Delegated-Agent output-filter
 and the platform's secret-scrubbing machinery).
+
+## Following a Session: Leader Fast-Path vs Follower RPCs
+
+A session has exactly one **leader**: the machine where it was started. Everyone
+else who opens it — a **second connection on the leader's own machine**, or a
+**remote shared viewer** — is a **follower**. Leaders and followers reach the
+session's history and moments through two deliberately different paths, so that the
+common case stays fast and only the remote case pays for indirection. This is the
+[Auto-Daemonization](Auto-Daemonization.md) doctrine applied to the session viewer.
+
+**Leader (fast local path).** The agent runs in the user's **real terminal** (not
+spawned by a server), and the local daemon owns the authoritative recording
+(`recording.ahr` + `events.ahr`). The leader's viewer holds the full
+[`TerminalState`](ah-agent-record.md) — the `Data` / `Snapshot` / `Resize` event
+stream replayed as in
+[`crates/ah-tui/src/replay.rs`](../../crates/ah-tui/src/replay.rs) — so
+snapshot-moment scrubbing (`navigate_to_previous/next_snapshot` over
+`all_snapshots()`) is a local scroll with no round-trip. The leader only **reports**
+events to the server; it never asks the server to render its own history.
+
+**Follower (RPC-like path).** A follower does **not** hold the full session history,
+so its history- and moment-oriented operations are **RPCs to the server**, which
+either answers from **its own aggregated worldview** (the recording streamed
+upstream into `AhrEventWriterRegistry`) or **delegates to the session's executor**
+(the leader's daemon) over the session-routing / enrollment channel when the
+authoritative or still-live state lives there. Concretely, for the native
+[`ah session view`](CLI.md#ah-session-view) follower and the read-only viewer:
+
+- The **live terminal** rides the low-latency passthrough follower
+  ([`ah_passthrough_protocol`](../../crates/ah-passthrough-protocol/src/lib.rs)):
+  `PtyData` (live + a backlog window) + `Resize`, forwarded into the grid via
+  `feed_pty_bytes`. This is the fast, byte-accurate live view and the input path.
+- The **snapshot-moment index** and **scrubbing** are RPCs, because the passthrough
+  carries no `Snapshot` frames and a follower may not hold history back to a given
+  moment. The follower lists moments and seeks to one through the existing
+  `get_session_timeline` / `create_session_moment` / `seek_session` surface; the
+  server returns the moment list and the terminal state (or the event range needed
+  to render it) **at** a moment, answering from its recording or delegating to the
+  executor.
+
+The **same follower RPC surface serves a second connection to a local session and a
+remote shared session** — the only difference is whether the server answers from a
+locally-hosted recording or a remote one, and whether it delegates to a co-located
+or remote executor. This keeps "connect to a shared session" identical to "open a
+second view of my own session," while the leader's own terminal stays on the fast
+local path. The [milestones](Session-Sharing.milestones.org) M13–M16 build this
+follower RPC surface and wire the native viewer's scrubbing onto it.
 
 ## Collaborative Driving
 

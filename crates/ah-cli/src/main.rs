@@ -468,7 +468,7 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Health(args)) => args.run(cli.fs_snapshots).await,
         Some(Commands::Onboard(args)) => args.run().await,
-        Some(Commands::Open(args)) => args.run().await,
+        Some(Commands::Open(args)) => args.run(&config_result.config).await,
         Some(Commands::Login(args)) => args.run(&config_result).await,
         Some(Commands::Logout(args)) => args.run(&config_result).await,
         Some(Commands::Credentials(args)) => args.run(&config_result).await,

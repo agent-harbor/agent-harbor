@@ -24,7 +24,7 @@ use ah_core::communication::ChannelRouter;
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_local_db::{Database, RecordingsIndexStore, TenantContext, TenantId};
 use ah_starting_point::branch_maintenance::BranchMaintenanceService;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use std::{
     collections::HashMap,
@@ -156,6 +156,79 @@ impl TaskController for TaskExecutor {
 pub struct DefaultServerDependencies {
     state: AppState,
     executor_abort_handle: Option<tokio::task::AbortHandle>,
+}
+
+/// Construct enrollment state for the selected deployment mode.
+///
+/// Local/OSS servers retain the ephemeral developer identity. A real hosted
+/// server is stricter: no shared CA configuration means the enrollment routes
+/// stay disabled, a partial configuration refuses boot, and a complete
+/// configuration loads one replica-stable issuer plus a token signer derived
+/// from the hosted JWT secret.
+async fn build_enrollment_service(
+    config: &ServerConfig,
+    db: Arc<Database>,
+) -> Result<Option<crate::enrollment::EnrollmentService>> {
+    let real_hosted = matches!(
+        config.deployment_mode,
+        crate::config::DeploymentMode::MultiTenant
+    ) && config.platform.enabled
+        && !config.platform.local_identity_fixtures_enabled
+        && crate::config::is_postgres(&config.database_path);
+
+    if !real_hosted {
+        return Ok(Some(crate::enrollment::EnrollmentService::new_for_tests(
+            db,
+        )));
+    }
+
+    let cert_path = config.platform.executor_svid_ca_cert_path.as_ref();
+    let key_path = config.platform.executor_svid_ca_key_path.as_ref();
+    let trust_domain = config.platform.executor_trust_domain.as_deref();
+    match (cert_path, key_path, trust_domain) {
+        (None, None, None) => {
+            tracing::info!(
+                "hosted executor enrollment disabled: no shared SVID CA/trust domain configured"
+            );
+            Ok(None)
+        }
+        (Some(cert_path), Some(key_path), Some(trust_domain))
+            if !trust_domain.trim().is_empty() =>
+        {
+            let jwt_secret = config.jwt_secret.as_deref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "hosted executor enrollment requires the already-mandatory AH_JWT_SECRET"
+                )
+            })?;
+            let cert_pem = tokio::fs::read_to_string(cert_path).await.with_context(|| {
+                format!(
+                    "read hosted executor CA certificate {}",
+                    cert_path.display()
+                )
+            })?;
+            let key_pem = tokio::fs::read_to_string(key_path)
+                .await
+                .with_context(|| format!("read hosted executor CA key {}", key_path.display()))?;
+            let service = crate::enrollment::EnrollmentService::new_for_hosted(
+                db,
+                jwt_secret.as_bytes(),
+                &cert_pem,
+                &key_pem,
+                trust_domain,
+            )?;
+            tracing::info!(
+                ca_cert = %cert_path.display(),
+                trust_domain,
+                "hosted executor enrollment enabled with replica-stable identity"
+            );
+            Ok(Some(service))
+        }
+        _ => anyhow::bail!(
+            "hosted executor enrollment configuration is partial: set all of \
+             AH_EXECUTOR_SVID_CA_CERT_FILE, AH_EXECUTOR_SVID_CA_KEY_FILE, and \
+             AH_EXECUTOR_TRUST_DOMAIN, or set none to keep enrollment disabled"
+        ),
+    }
 }
 
 impl DefaultServerDependencies {
@@ -472,7 +545,22 @@ impl DefaultServerDependencies {
                 .unwrap_or_default(),
         );
         let github_per_install_concurrency = config.github_per_install_concurrency;
-        let db_for_enrollment = Arc::clone(&db);
+        let enrollment_service = build_enrollment_service(&config, Arc::clone(&db)).await?;
+        let executor_session_router: Option<
+            Arc<dyn crate::executor_routing::ExecutorSessionRouter>,
+        > = config.platform.byo_executor_enabled.then(|| {
+            Arc::new(crate::executor_routing::DurableExecutorRouter::new(
+                db.pool().clone(),
+            )) as Arc<dyn crate::executor_routing::ExecutorSessionRouter>
+        });
+        // Org-Context M3 (Stage 2): the production grantee resolver reads the
+        // authenticated principal + the workspace org.toml + DB chat bindings —
+        // never request headers. Constructed here (before `db` is moved into the
+        // struct) so it shares the same database handle.
+        let grantee_resolver: Arc<dyn crate::grantee_resolver::GranteeResolver> = Arc::new(
+            crate::grantee_resolver::DefaultGranteeResolver::new(db.clone()),
+        );
+
         let state = AppState {
             db,
             config,
@@ -489,9 +577,7 @@ impl DefaultServerDependencies {
             host_registry: Arc::new(
                 crate::fleet_assignment::DynamicHostRegistry::with_standard_hosts(),
             ),
-            enrollment_service: Some(crate::enrollment::EnrollmentService::new_for_tests(
-                db_for_enrollment,
-            )),
+            enrollment_service,
             sandbox_host_capacity: Arc::new(
                 crate::sandbox_defaults::SystemSandboxHostCapacityProvider,
             ),
@@ -688,12 +774,11 @@ impl DefaultServerDependencies {
                     crate::executor_presence::PresenceConfig::production(),
                 ),
             ),
-            // Executor-Enrollment M15 — `None` by default; production
-            // wiring lands alongside the persistent
-            // `sessions.executor_id` column and the QUIC enrollment
-            // pool.  Tests inject a `StaticExecutorRouter` to drive the
-            // routing behavior.
-            executor_session_router: None,
+            // M7-BYO1 uses the durable assignment/command router only when the
+            // hosted deployment explicitly enables BYO placement. Local/OSS
+            // defaults remain unchanged; tests may still inject the static
+            // co-resident router.
+            executor_session_router,
             // Legacy-Retirement-Integration LR1: default to the
             // `NullActivator` so any dispatch path that consults the
             // hook without the platform wiring surfaces a clear
@@ -751,6 +836,7 @@ impl DefaultServerDependencies {
             safety_controller: None,
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
             domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
+            grantee_resolver,
         };
 
         // Best-effort: pick up adapter manifests from
@@ -758,6 +844,13 @@ impl DefaultServerDependencies {
         // external-adapter manifests onto disk without rebuilding.
         if let Err(e) = state.ampa_manifest_store.load_from_env() {
             tracing::warn!(error = %e, "AMPA manifest discovery (env) failed");
+        }
+
+        if state.config.platform.byo_executor_enabled {
+            let recovery_state = state.clone();
+            tokio::spawn(async move {
+                crate::handlers::tasks::recover_hosted_byo_jobs(recovery_state).await;
+            });
         }
 
         Ok(Self {
@@ -796,6 +889,7 @@ fn build_default_task_executor(
         config.config_file.clone(),
         config.execution.agent_env_overrides.clone(),
     )
+    .with_expected_events_bridge(config.execution.expected_events_socket_path.clone())
     .with_provider_native_image_launcher(default_provider_native_image_launcher(
         config.starting_point.as_ref(),
     ))

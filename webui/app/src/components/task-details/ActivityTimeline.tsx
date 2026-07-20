@@ -69,6 +69,11 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
   const renderedCardKeys = new Set<string>();
   // Most recent activity-text card id; a `link_spans` event applies to it.
   let lastActivityCardId: string | null = null;
+  // REST hydration and SSE history replay are independent. A replayed source
+  // map can therefore arrive just before its recent-events activity card.
+  // Preserve those spans until the delayed card is available instead of
+  // dropping a valid click-to-open mapping.
+  const pendingActivityLinkSpans: LinkSpansEvent[] = [];
 
   const triggerUpdate = () => setUpdateTrigger(value => value + 1);
 
@@ -94,6 +99,13 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
     },
   });
 
+  const applyLinkSpansToCard = (cardId: string, event: LinkSpansEvent): boolean => {
+    const card = timelineVM.getCard(cardId);
+    if (!card) return false;
+    timelineVM.updateCard(applyActivitySpansToCard(card, event));
+    return true;
+  };
+
   const addCardIfNew = (card: ReturnType<typeof convertSessionEventToCard>): boolean => {
     if (!card) return false;
     const key = activityCardDedupKey(card, props.sessionId);
@@ -102,6 +114,9 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
     timelineVM.addCard(card);
     if (isActivityTextCard(card)) {
       lastActivityCardId = card.id;
+      for (const event of pendingActivityLinkSpans.splice(0)) {
+        applyLinkSpansToCard(card.id, event);
+      }
     }
     return true;
   };
@@ -109,10 +124,11 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
   // Attach a click-to-open source-map batch to the most recent activity-text
   // card so its detected file paths render as links.
   const applyLinkSpansEvent = (event: LinkSpansEvent): boolean => {
-    if (event.source !== SPAN_ACTIVITY || lastActivityCardId === null) return false;
-    const card = timelineVM.getCard(lastActivityCardId);
-    if (!card) return false;
-    timelineVM.updateCard(applyActivitySpansToCard(card, event));
+    if (event.source !== SPAN_ACTIVITY) return false;
+    if (lastActivityCardId === null || !applyLinkSpansToCard(lastActivityCardId, event)) {
+      pendingActivityLinkSpans.push(event);
+      return false;
+    }
     return true;
   };
 
@@ -249,6 +265,7 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
     setStreamTerminalStatus(null);
     hydratedInitialEventKeys.clear();
     renderedCardKeys.clear();
+    pendingActivityLinkSpans.splice(0);
     timelineVM.clearCards();
     heroVM.clearCard();
     setHeroCardId(null);

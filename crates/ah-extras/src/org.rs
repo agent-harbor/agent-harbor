@@ -1,98 +1,56 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! A minimal, real slice of the **organizational context** grant model
-//! ([`specs/Public/Organizational-Context.md`]) — enough to gate the Extras
-//! Marketplace publish path on the `publication.approve` grant.
+//! The Extras Marketplace's view of the **organizational context** grant model
+//! ([`specs/Public/Organizational-Context.md`]) — enough to gate the publish
+//! path on the `publication.approve` grant.
 //!
-//! This parses the authoritative part of `.ah/org/org.toml` (roles + their
-//! grants, and people + their roles) and resolves a requester's grants as the
-//! union of their roles' grants, honoring the `founder`-style `"*"` wildcard.
-//! It is deliberately a subset of the full spec (no escalation chains, no
-//! project scoping, no spend envelopes): those are not needed to enforce the
-//! publish gate, and the model is structured so they can be added later without
-//! changing this module's callers.
-//!
-//! ```toml
-//! # .ah/org/org.toml (subset consumed here)
-//! [[roles]]
-//! id = "founder"
-//! grants = ["*"]
-//!
-//! [[roles]]
-//! id = "product-owner"
-//! grants = ["publication.approve", "task.create"]
-//!
-//! [[people]]
-//! id = "maria"
-//! roles = ["product-owner"]
-//! ```
+//! The parsing and grant model now live in the pure [`ah_org_context`] crate;
+//! this module is a thin compatibility wrapper that preserves the legacy
+//! string-grant API the Marketplace publish gate calls
+//! ([`OrgContext::roles_of`], [`OrgContext::has_grant`], …). It deliberately uses
+//! a **lenient** parse (no schema-version enforcement) so the existing
+//! subset-`org.toml` documents the publish gate has always accepted keep
+//! working; the schema-checked entry point is [`ah_org_context::parse`], adopted
+//! by the server wiring in a later stage.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+
+pub use ah_org_context::{Person, Role};
 
 /// The wildcard grant token (`"*"`) that a `founder`-class role carries, which
 /// satisfies every request category.
 const GRANT_WILDCARD: &str = "*";
 
-/// A role and the request-category grants it confers.
-#[derive(Debug, Clone, Deserialize)]
-pub struct Role {
-    /// Stable role id (e.g. `founder`, `product-owner`).
-    pub id: String,
-    /// Granted request categories. A single `"*"` entry grants every category.
-    #[serde(default)]
-    pub grants: Vec<String>,
-}
-
-/// A person and the roles they hold.
-#[derive(Debug, Clone, Deserialize)]
-pub struct Person {
-    /// Stable person id (matches the AMPA-bound identity in the full spec).
-    pub id: String,
-    /// The role ids this person holds.
-    #[serde(default)]
-    pub roles: Vec<String>,
-}
-
 /// The parsed org context: the roles and people from `.ah/org/org.toml`.
 ///
-/// Construct it from a workspace ([`OrgContext::load`]), from an inline TOML
-/// document ([`OrgContext::from_toml_str`], the deterministic path tests drive),
-/// or as an unrestricted solo-developer context ([`OrgContext::solo`]).
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct OrgContext {
-    #[serde(default)]
-    roles: Vec<Role>,
-    #[serde(default)]
-    people: Vec<Person>,
-    /// The solo-developer default: no `.ah/org/` exists, so the workspace
-    /// developer implicitly holds every grant (per the spec's "Solo developer"
-    /// process variant). This is a genuine spec-defined mode, not a bypass of
-    /// the gate: [`OrgContext::has_grant`] still runs; it just resolves to true
-    /// because an unrestricted context grants everything.
-    #[serde(skip)]
-    unrestricted: bool,
-}
+/// A thin wrapper over [`ah_org_context::OrgContext`] preserving the legacy
+/// string-grant API. Construct it from a workspace ([`OrgContext::load`]), from an
+/// inline TOML document ([`OrgContext::from_toml_str`], the deterministic path
+/// tests drive), or as an unrestricted solo-developer context
+/// ([`OrgContext::solo`]).
+#[derive(Debug, Clone)]
+pub struct OrgContext(ah_org_context::OrgContext);
 
 impl OrgContext {
     /// The unrestricted **solo-developer** context: every grant is held. Used
     /// when a workspace has no `.ah/org/` directory.
     pub fn solo() -> Self {
-        Self {
-            unrestricted: true,
-            ..Default::default()
-        }
+        Self(ah_org_context::solo())
     }
 
     /// Parse an org context from an `org.toml` document string.
+    ///
+    /// Lenient: the `schema` version is not enforced here (the publish gate has
+    /// always accepted subset documents). Use [`ah_org_context::parse`] for the
+    /// schema-checked path.
     pub fn from_toml_str(toml_str: &str) -> Result<Self> {
-        let ctx: OrgContext =
+        let ctx: ah_org_context::OrgContext =
             toml::from_str(toml_str).context("failed to parse org context (org.toml)")?;
-        Ok(ctx)
+        Ok(Self(ctx))
     }
 
     /// Load the org context for a workspace: read `<repo_root>/.ah/org/org.toml`.
@@ -111,7 +69,8 @@ impl OrgContext {
 
     /// The role ids a person holds (empty when the person is unknown).
     pub fn roles_of(&self, person_id: &str) -> Vec<String> {
-        self.people
+        self.0
+            .people
             .iter()
             .find(|p| p.id == person_id)
             .map(|p| p.roles.clone())
@@ -125,7 +84,7 @@ impl OrgContext {
     pub fn grants_of(&self, person_id: &str) -> BTreeSet<String> {
         let mut grants = BTreeSet::new();
         let roles = self.roles_of(person_id);
-        for role in &self.roles {
+        for role in &self.0.roles {
             if roles.iter().any(|r| r == &role.id) {
                 grants.extend(role.grants.iter().cloned());
             }
@@ -137,7 +96,7 @@ impl OrgContext {
     /// context holds every grant; otherwise a person holds `grant` when any of
     /// their roles grants it directly or carries the `"*"` wildcard.
     pub fn has_grant(&self, person_id: &str, grant: &str) -> bool {
-        if self.unrestricted {
+        if self.0.is_unrestricted() {
             return true;
         }
         let grants = self.grants_of(person_id);

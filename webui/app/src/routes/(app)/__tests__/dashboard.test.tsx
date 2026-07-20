@@ -20,6 +20,7 @@ vi.mock('~/lib/api.js', () => ({
     listTasks: vi.fn(),
     listSessions: vi.fn(),
     listDrafts: vi.fn(),
+    listAgents: vi.fn(),
   },
 }));
 
@@ -110,7 +111,13 @@ describe('Dashboard route', () => {
     createAsyncMock
       .mockReturnValueOnce(() => tasks)
       .mockReturnValueOnce(() => sessions)
-      .mockReturnValueOnce(() => drafts);
+      .mockReturnValueOnce(() => drafts)
+      .mockReturnValueOnce(() => ({
+        items: [
+          { type: 'codex', versions: ['latest'] },
+          { type: 'claude-code', versions: ['latest'] },
+        ],
+      }));
 
     render(() => (
       <MetaProvider>
@@ -125,6 +132,7 @@ describe('Dashboard route', () => {
         initialTasks: tasks,
         initialSessions: sessions,
         initialDrafts: drafts,
+        availableModels: ['Codex latest', 'Claude-code latest'],
       }),
     );
   });

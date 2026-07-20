@@ -165,6 +165,12 @@ async fn main() -> anyhow::Result<()> {
         agent_display_name: None,
         live_pty_rx: None,
         keystroke_tx: None,
+        recording_moment_index: None,
+        recording_seek_rpc: None,
+        earliest_buffered_byte: 0,
+        backlog_floor_rx: None,
+        live_session_event_rx: None,
+        shared_view_banner: None,
     };
 
     run_session_viewer(deps).await

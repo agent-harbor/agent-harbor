@@ -106,6 +106,16 @@ pub enum TaskManagerMessage {
     /// `SessionResumed { Human }` is emitted). Appended last to keep every prior
     /// SSZ union selector stable.
     DeliverQuestionAnswer(Vec<u8>),
+    /// Recorder → follower: the recording-byte offset of the earliest PTY output
+    /// byte still present in the session-socket backlog the follower is about to
+    /// receive (Session-Sharing M14). Sent FIRST on attach, before any replayed
+    /// backlog frame. The value is in the same coordinate as the recording's PTY
+    /// `Data` byte stream (cumulative recorder PTY output bytes), i.e. the same
+    /// coordinate as a moment's `anchor_byte`, so the follower can set its
+    /// pre-backlog seek floor (`earliest_buffered_byte`). `0` means nothing has
+    /// been evicted (the whole session is buffered locally). Appended last to keep
+    /// every prior SSZ union selector stable.
+    BacklogFloor(u64),
 }
 
 /// Payload for the M9 idempotent RegisterSession handshake.
@@ -489,6 +499,16 @@ mod tests {
         passthrough_pong.write_to(&mut a).await.expect("write passthrough pong");
         let decoded = TaskManagerMessage::read_from(&mut b).await.expect("read passthrough pong");
         assert_eq!(decoded, passthrough_pong);
+
+        // Session-Sharing M14: BacklogFloor carries the earliest buffered
+        // recording-byte offset advertised to a follower on attach.
+        for offset in [0u64, 1, 25, u64::MAX] {
+            let floor = TaskManagerMessage::BacklogFloor(offset);
+            let (mut a, mut b) = duplex(1024);
+            floor.write_to(&mut a).await.expect("write backlog floor");
+            let decoded = TaskManagerMessage::read_from(&mut b).await.expect("read backlog floor");
+            assert_eq!(decoded, floor);
+        }
     }
 
     #[cfg(unix)]

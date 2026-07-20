@@ -204,10 +204,11 @@ pub struct AgentSessionViewModel {
     context_sidebar_visible: bool,
     /// List of files currently in context
     context_files: Vec<ContextFileInfo>,
-    /// Total tokens consumed (for tooltip)
-    context_tokens_used: u64,
-    /// Total tokens available
-    context_tokens_total: u64,
+    /// Live LLM token-usage accumulator (fed from real `SessionEvent::TurnComplete`
+    /// events). The footer `Context: N%` metric and the context-sidebar token line
+    /// are both derived from this, so the percentage reflects actual consumption
+    /// rather than a hardcoded default.
+    token_usage: crate::view_model::token_usage::TokenUsageVM,
     /// Prevented-halts count for this session (Session-Analytics M1), surfaced
     /// by the footer "N halts prevented" indicator.
     halts_prevented: usize,
@@ -250,6 +251,12 @@ pub struct AgentSessionViewModel {
     /// `show_switch_affordance` is off (the two are mutually exclusive), and it
     /// registers no hit zone — clicking it does nothing.
     acp_info_label: String,
+
+    /// Whether the `?` keyboard-shortcut help modal is open. The footer no longer
+    /// carries inline shortcut chips (F1/F2/Alt/Ctrl); pressing `?` opens this
+    /// modal listing every session-viewer control, with key labels sourced from
+    /// the live keymap so user overrides show correctly.
+    show_shortcut_help: bool,
 }
 
 /// Mouse actions produced by hit testing in the Agent Activity view.
@@ -328,7 +335,7 @@ impl AgentSessionViewModel {
             settings,
             task_entry,
             theme,
-            context_percent: 45,
+            context_percent: 0,
             search_query: None,
             search_matches: Vec::new(),
             search_cursor: None,
@@ -345,8 +352,7 @@ impl AgentSessionViewModel {
             is_hero_docked: false, // Hero card starts undocked
             context_sidebar_visible: false,
             context_files: Vec::new(),
-            context_tokens_used: 0,
-            context_tokens_total: 0,
+            token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
             halts_prevented: 0,
             snapshot_footprint: ah_rest_api_contract::types::SessionSnapshotFootprint::default(),
             render_now: None,
@@ -355,6 +361,7 @@ impl AgentSessionViewModel {
             show_switch_affordance: false,
             switch_affordance_label: String::new(),
             acp_info_label: String::new(),
+            show_shortcut_help: false,
         }
     }
 
@@ -524,6 +531,20 @@ impl AgentSessionViewModel {
         {
             self.apply_context_files_event(kind, files_json, *total_count);
         }
+        // Accumulate real LLM token usage so the footer `Context: N%` reflects
+        // actual consumption. `TurnComplete` carries the per-turn input/output
+        // token counts sourced from the LLM API response.
+        let mut token_changed = false;
+        if let SessionEvent::TurnComplete {
+            input_tokens,
+            output_tokens,
+            ..
+        } = event
+        {
+            self.token_usage.handle_turn_complete(*input_tokens, *output_tokens);
+            self.refresh_context_percent();
+            token_changed = true;
+        }
         if process_activity_event_with_clock(
             &mut self.activity,
             event,
@@ -545,7 +566,9 @@ impl AgentSessionViewModel {
             }
             return true;
         }
-        false
+        // A token-only update (TurnComplete with no new activity row) still needs
+        // a redraw so the footer `Context: N%` refreshes.
+        token_changed
     }
 
     pub fn scroll_up(&mut self, delta: usize) {
@@ -664,12 +687,50 @@ impl AgentSessionViewModel {
         &self.activity
     }
 
+    /// Current context-window usage percentage (0-100). Derived from the live
+    /// [`TokenUsageVM`] when real `TurnComplete` events have been ingested;
+    /// otherwise reflects any explicit override set via [`set_context_percent`]
+    /// (used by color-threshold tests).
     pub fn context_percent(&self) -> u8 {
         self.context_percent
     }
 
+    /// Context percentage for the footer, or `None` when it should be hidden.
+    ///
+    /// The context-window total is always known (the model's context limit,
+    /// defaulting to [`crate::view_model::token_usage::DEFAULT_MODEL_CONTEXT_LIMIT`]),
+    /// so the metric is always available and honest (0% before any turn
+    /// completes). Kept as an `Option` so the shared footer renderer can uniformly
+    /// support views with no token source (which pass `None`).
+    pub fn context_percent_opt(&self) -> Option<u8> {
+        Some(self.context_percent)
+    }
+
+    /// Explicit override for the context percentage. Real sessions drive this from
+    /// [`TokenUsageVM`] via `TurnComplete` events; tests use it to pin a specific
+    /// value for color-threshold assertions.
     pub fn set_context_percent(&mut self, pct: u8) {
         self.context_percent = pct;
+    }
+
+    /// Whether the `?` shortcut-help modal is open.
+    pub fn show_shortcut_help(&self) -> bool {
+        self.show_shortcut_help
+    }
+
+    /// Open the `?` shortcut-help modal.
+    pub fn open_shortcut_help(&mut self) {
+        self.show_shortcut_help = true;
+    }
+
+    /// Close the `?` shortcut-help modal.
+    pub fn close_shortcut_help(&mut self) {
+        self.show_shortcut_help = false;
+    }
+
+    /// Recompute the stored context percentage from the live token accumulator.
+    fn refresh_context_percent(&mut self) {
+        self.context_percent = self.token_usage.usage_percentage_u8();
     }
 
     pub fn toggle_context_sidebar(&mut self) {
@@ -689,11 +750,18 @@ impl AgentSessionViewModel {
     }
 
     pub fn context_tokens_used(&self) -> u64 {
-        self.context_tokens_used
+        self.token_usage.total_tokens()
     }
 
     pub fn context_tokens_total(&self) -> u64 {
-        self.context_tokens_total
+        self.token_usage.model_context_limit
+    }
+
+    /// Set the model context-window limit used to compute `Context: N%`
+    /// (e.g. from the resolved agent model). Refreshes the derived percentage.
+    pub fn set_context_window_limit(&mut self, limit: u64) {
+        self.token_usage.set_model_context_limit(limit);
+        self.refresh_context_percent();
     }
 
     /// Update context files from a ContextFiles SSE event.
@@ -1515,6 +1583,22 @@ impl AgentSessionViewModel {
         // in-place answer state (choice cursor / selection / free text).
         if self.answering.is_some() {
             return self.handle_question_key(key);
+        }
+
+        // The `?` shortcut-help modal (shared with the native SessionViewer).
+        // While open, any key dismisses it. When closed, `?` opens it — but not
+        // while typing into the task entry (Instructions focus, where `?` is a
+        // literal character) nor during search (where `?` navigates backward).
+        if self.show_shortcut_help {
+            self.show_shortcut_help = false;
+            return Some(AgentSessionMsg::RedrawRequested);
+        }
+        if matches!(key.code, KeyCode::Char('?'))
+            && !self.search_active
+            && self.focus != FocusArea::Instructions
+        {
+            self.show_shortcut_help = true;
+            return Some(AgentSessionMsg::RedrawRequested);
         }
 
         // Handle search mode character input first

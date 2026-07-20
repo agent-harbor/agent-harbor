@@ -42,9 +42,13 @@ use acp_client_runs_scenario::port_allocator::allocate_port;
 use acp_client_runs_scenario::{TestConfig, TestContext, client::TestAcpClient};
 use agent_client_protocol::{self as acp, Agent};
 use ah_agents::opencode_session::OpenCodeSessionWriter;
-use ah_core::AgentSessionWriter;
+use ah_core::{
+    AgentSessionWriter, ObservedEvent, ObservedEventKind, ObservedEventTimeline, SessionMetadata,
+    ToolResult,
+};
 use ah_scenario_format::Scenario;
 use anyhow::{Context, Result};
+use rusqlite::Connection;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -508,13 +512,15 @@ async fn e2e_opencode_tool_execution() -> Result<()> {
 /// This test:
 /// 1. Verifies OpenCodeSessionWriter produces valid session files
 /// 2. Checks session file format matches OpenCode expectations
-/// 3. Verifies tool name mappings are correct
+/// 3. Verifies the synthesized SQLite database is well-formed
 ///
 /// # Verification Requirements
 ///
-/// - Session writer produces JSON format
-/// - Storage pattern matches ~/.local/share/opencode/sessions/
-/// - Tool names map correctly (Bash→shell, Read→read_file, etc.)
+/// - Session writer produces a SQLite `opencode.db` (file extension `db`,
+///   MIME `application/x-sqlite3`, `SQLite format 3\0` magic header)
+/// - Storage pattern matches ~/.local/share/opencode
+/// - The database carries `session` / `message` / `part` tables with the
+///   observed content preserved
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_opencode_session_writer_integration() -> Result<()> {
     init();
@@ -530,11 +536,11 @@ async fn e2e_opencode_session_writer_integration() -> Result<()> {
         "Writer should be for OpenCode agent"
     );
 
-    // Verify file extension
+    // Verify file extension (opencode persists sessions to a SQLite opencode.db)
     assert_eq!(
         writer.file_extension(),
-        "json",
-        "OpenCode uses JSON session files"
+        "db",
+        "OpenCode uses a SQLite opencode.db session store"
     );
 
     // Verify storage pattern
@@ -542,9 +548,89 @@ async fn e2e_opencode_session_writer_integration() -> Result<()> {
     // Use forward-slash normalization for cross-platform comparison
     let pattern_str = storage_pattern.to_string_lossy().replace('\\', "/");
     assert!(
-        pattern_str.contains(".local/share/opencode/sessions"),
-        "Storage pattern should contain OpenCode sessions path, got: {}",
+        pattern_str.ends_with(".local/share/opencode"),
+        "Storage pattern should end with the OpenCode data dir, got: {}",
         pattern_str
+    );
+
+    // Synthesize a session and verify the produced bytes are a valid SQLite
+    // opencode.db with the expected tables and preserved content.
+    let temp_dir = TempDir::new()?;
+    let metadata = SessionMetadata::new(
+        "opencode-writer-integration".to_string(),
+        temp_dir.path().to_path_buf(),
+    )
+    .with_model("gpt-4")
+    .with_provider("openai");
+    let mut timeline = ObservedEventTimeline::new(ah_core::AgentType::OpenCode, metadata);
+    timeline.push_event(ObservedEvent::new(
+        "evt-000".to_string(),
+        ObservedEventKind::UserMessage {
+            content: "List the files".to_string(),
+        },
+        0,
+    ));
+    timeline.push_event(ObservedEvent::new(
+        "evt-001".to_string(),
+        ObservedEventKind::ToolExecution {
+            tool_name: "Bash".to_string(),
+            args: serde_json::json!({ "command": "ls -la" }),
+            result: ToolResult::success("file1.txt\nfile2.txt"),
+            duration_ms: 12,
+        },
+        50,
+    ));
+
+    let content = writer
+        .generate_session_file(&timeline, timeline.len(), &timeline.session)
+        .expect("writer should generate a session file");
+
+    assert_eq!(
+        content.mime_type, "application/x-sqlite3",
+        "OpenCode writer should produce a SQLite MIME type"
+    );
+    assert!(
+        content.verify_checksum(),
+        "session checksum should be valid"
+    );
+    assert!(
+        content.bytes.starts_with(b"SQLite format 3\0"),
+        "OpenCode writer output must be a SQLite database"
+    );
+
+    // Open the synthesized db and check the schema + content preservation.
+    let db_path = temp_dir.path().join("opencode.db");
+    std::fs::write(&db_path, &content.bytes)?;
+    let conn = Connection::open(&db_path)?;
+
+    for table in ["session", "message", "part"] {
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        assert_eq!(exists, 1, "opencode.db should contain a `{table}` table");
+    }
+
+    let session_id: String = conn.query_row("SELECT id FROM session LIMIT 1", [], |r| r.get(0))?;
+    assert_eq!(session_id, "opencode-writer-integration");
+
+    // The user text is stored inline in a `part.data` JSON block.
+    let all_parts: String = {
+        let mut stmt = conn.prepare("SELECT data FROM part")?;
+        let rows: Vec<String> =
+            stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<_, _>>()?;
+        rows.join("\n")
+    };
+    assert!(
+        all_parts.contains("List the files"),
+        "user content should be preserved in the db parts: {all_parts}"
+    );
+    assert!(
+        all_parts.contains("file1.txt"),
+        "tool output should be preserved in the db parts: {all_parts}"
     );
 
     tracing::info!(
@@ -862,6 +948,6 @@ mod unit_tests {
     fn test_opencode_session_writer_config() {
         let writer = OpenCodeSessionWriter::new();
         assert_eq!(writer.agent_type(), ah_core::AgentType::OpenCode);
-        assert_eq!(writer.file_extension(), "json");
+        assert_eq!(writer.file_extension(), "db");
     }
 }

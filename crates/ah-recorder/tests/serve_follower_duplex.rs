@@ -47,13 +47,17 @@ async fn serve_follower_full_session_over_duplex() {
     // emits on the wire), so we frame them with the typed encoder.
     {
         let mut bg = backlog.lock().expect("lock backlog");
-        bg.push(ServerToFollower::PtyData(b"backlog-line\n".to_vec()).to_length_prefixed_bytes());
+        bg.push(
+            ServerToFollower::PtyData(b"backlog-line\n".to_vec()).to_length_prefixed_bytes(),
+            b"backlog-line\n".len(),
+        );
         bg.push(
             ServerToFollower::Resize {
                 cols: 100,
                 rows: 30,
             }
             .to_length_prefixed_bytes(),
+            0,
         );
     }
 
@@ -71,6 +75,22 @@ async fn serve_follower_full_session_over_duplex() {
     // side stays in this task and drives both reads (server→follower) and
     // writes (follower→server).
     let server_task = tokio::spawn(serve_follower(server_side, hub.clone()));
+
+    // 0. Session-Sharing M14: the recorder advertises the backlog floor FIRST,
+    //    before any replayed backlog frame. Nothing was evicted here, so it is 0.
+    let frame = timeout(
+        Duration::from_secs(2),
+        ServerToFollower::read_from(&mut client_side),
+    )
+    .await
+    .expect("backlog floor timeout")
+    .expect("backlog floor read");
+    assert_eq!(
+        frame,
+        ServerToFollower::BacklogFloor {
+            recording_byte_offset: 0
+        }
+    );
 
     // 1. Backlog replay arrives in order.
     let frame = timeout(
@@ -236,9 +256,13 @@ async fn serve_follower_delivers_frames_broadcast_during_backlog_replay() {
     // write yields the runtime and gives the racing broadcast a window in
     // which to run.
     let big = vec![b'A'; 256 * 1024];
+    let big_len = big.len();
     {
         let mut bg = backlog.lock().expect("lock backlog");
-        bg.push(ServerToFollower::PtyData(big).to_length_prefixed_bytes());
+        bg.push(
+            ServerToFollower::PtyData(big).to_length_prefixed_bytes(),
+            big_len,
+        );
     }
 
     let hub = Arc::new(SessionHub {
@@ -268,7 +292,7 @@ async fn serve_follower_delivers_frames_broadcast_during_backlog_replay() {
     let race_framed = ServerToFollower::PtyData(race_payload.clone()).to_length_prefixed_bytes();
     {
         let mut bg = backlog.lock().expect("lock backlog for broadcast");
-        bg.push(race_framed.clone());
+        bg.push(race_framed.clone(), race_payload.len());
         let _ = tx.send(race_framed);
     }
 

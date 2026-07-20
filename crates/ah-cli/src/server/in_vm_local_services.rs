@@ -89,7 +89,7 @@ use ah_recorder::format::{
 };
 use ah_recorder::passthrough_recorder::{
     PassthroughRecorder, PassthroughRecorderConfig, PassthroughRecorderShutdown,
-    default_mitm_proxy_env,
+    RecorderSnapshotMoment, default_mitm_proxy_env,
 };
 use ah_recorder::reader::AhrReader;
 use ah_recorder::writer::now_ns;
@@ -2079,6 +2079,54 @@ fn pick_recordings_dir(session_id: &str) -> PathBuf {
     let fallback = std::env::temp_dir().join("ah-recordings").join(safe_component);
     let _ = std::fs::create_dir_all(&fallback);
     fallback
+}
+
+/// Session-Sharing M15: resolve the executor's on-disk recording path for a
+/// session, rejecting unsafe session ids at the RPC boundary (defense in depth
+/// on top of `pick_recordings_dir`'s own sanitisation). The in-VM
+/// `PassthroughRecorder` writes its PTY recording to `events.ahr` under
+/// `pick_recordings_dir(session_id)`, so that is the file the shared M13
+/// renderer must read on this node.
+fn in_vm_recording_path(session_id: &str) -> Result<PathBuf, PullRpcError> {
+    if !is_safe_session_id_component(session_id) {
+        return Err(PullRpcError::bad_request(format!(
+            "recording rpc: session_id '{session_id}' is not a safe path component"
+        )));
+    }
+    Ok(pick_recordings_dir(session_id).join("events.ahr"))
+}
+
+/// Run a blocking M13 render closure off the async runtime and normalise its
+/// result: `Ok(Some(_))` is the rendered response, `Ok(None)` (recording not
+/// held on this executor) maps to a `not_found` envelope, and a render
+/// `ServerError` maps to `internal`.
+async fn render_recording_off_thread<T, F>(render: F) -> Result<T, PullRpcError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> ah_rest_server::ServerResult<Option<T>> + Send + 'static,
+{
+    tokio::task::spawn_blocking(render)
+        .await
+        .map_err(|e| PullRpcError::internal(format!("recording render task panicked: {e}")))?
+        .map_err(|e| PullRpcError::internal(format!("recording render failed: {e}")))?
+        .ok_or_else(|| {
+            PullRpcError::not_found("recording is not held on this executor".to_string())
+        })
+}
+
+/// Serialize a rendered M13 recording response into a `RecordingRpcPayload` for
+/// the front door to relay verbatim.
+fn recording_payload<T: serde::Serialize>(
+    session_id: &str,
+    rendered: &T,
+) -> Result<ah_executor_control_proto::RecordingRpcPayload, PullRpcError> {
+    let body_json = serde_json::to_string(rendered).map_err(|e| {
+        PullRpcError::internal(format!("failed to encode rendered recording body: {e}"))
+    })?;
+    Ok(ah_executor_control_proto::RecordingRpcPayload {
+        session_id: session_id.to_string(),
+        body_json,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4200,6 +4248,79 @@ impl LocalServices for InVmLocalServices {
         })
     }
 
+    /// Session-Sharing M15: render the terminal snapshot-moment index for a
+    /// session whose recording this executor holds on disk. Runs the SAME M13
+    /// read+replay+render path the front-door REST handler uses
+    /// (`ah_rest_server::handlers::recording_rpc`), pointed at the executor's
+    /// on-disk recording under `pick_recordings_dir(session_id)/events.ahr` —
+    /// the file the in-VM `PassthroughRecorder` writes (see [`Self::execute_agent`]).
+    async fn get_recording_moments(
+        &self,
+        session_id: &str,
+    ) -> Result<ah_executor_control_proto::RecordingRpcPayload, PullRpcError> {
+        let path = in_vm_recording_path(session_id)?;
+        let session_id_owned = session_id.to_string();
+        let rendered = render_recording_off_thread(move || {
+            ah_rest_server::handlers::recording_rpc::render_moment_index_from_file(
+                &path,
+                &session_id_owned,
+            )
+        })
+        .await?;
+        recording_payload(session_id, &rendered)
+    }
+
+    /// Session-Sharing M15: seek-at-moment against the executor-held recording.
+    /// `request_json` is a serialized [`ah_rest_api_contract::RecordingSeekRequest`].
+    async fn recording_seek(
+        &self,
+        session_id: &str,
+        request_json: &str,
+    ) -> Result<ah_executor_control_proto::RecordingRpcPayload, PullRpcError> {
+        let request: ah_rest_api_contract::RecordingSeekRequest =
+            serde_json::from_str(request_json).map_err(|e| {
+                PullRpcError::bad_request(format!("recording_seek: undecodable request json: {e}"))
+            })?;
+        let path = in_vm_recording_path(session_id)?;
+        let session_id_owned = session_id.to_string();
+        let rendered = render_recording_off_thread(move || {
+            ah_rest_server::handlers::recording_rpc::render_seek_from_file(
+                &path,
+                &session_id_owned,
+                &request,
+            )
+        })
+        .await?;
+        recording_payload(session_id, &rendered)
+    }
+
+    /// Session-Sharing M15: bounded history range from the executor-held
+    /// recording. `query_json` is a serialized
+    /// [`ah_rest_api_contract::RecordingHistoryQuery`].
+    async fn get_recording_history(
+        &self,
+        session_id: &str,
+        query_json: &str,
+    ) -> Result<ah_executor_control_proto::RecordingRpcPayload, PullRpcError> {
+        let query: ah_rest_api_contract::RecordingHistoryQuery = serde_json::from_str(query_json)
+            .map_err(|e| {
+            PullRpcError::bad_request(format!(
+                "get_recording_history: undecodable query json: {e}"
+            ))
+        })?;
+        let path = in_vm_recording_path(session_id)?;
+        let session_id_owned = session_id.to_string();
+        let rendered = render_recording_off_thread(move || {
+            ah_rest_server::handlers::recording_rpc::render_history_from_file(
+                &path,
+                &session_id_owned,
+                &query,
+            )
+        })
+        .await?;
+        recording_payload(session_id, &rendered)
+    }
+
     async fn execute_agent(
         &self,
         request: ExecuteAgentRequest<'_>,
@@ -4509,6 +4630,15 @@ impl LocalServices for InVmLocalServices {
             recordings_dir.join("cmdtrace.sock")
         });
         let sidecar_ahr_path = recordings_dir.join("cmdtrace.ahr");
+        // Session-Sharing M16: a channel from the AgentFS snapshot trigger to the
+        // in-VM `PassthroughRecorder`. Created up-front (before both the trigger
+        // and the recorder, which is spawned later on a dedicated thread) so the
+        // trigger can hold the sender while the recorder consumes the receiver.
+        // Each AgentFS snapshot the trigger captures emits one correlated
+        // terminal `RecSnapshot` into the MAIN `events.ahr`, making the in-VM
+        // (M15-delegated) moment index non-empty and FS-correlated.
+        let (snapshot_moment_tx, snapshot_moment_rx) =
+            tokio::sync::mpsc::unbounded_channel::<RecorderSnapshotMoment>();
         // SC31: if the session is backed by an AgentFS branch, build a
         // `SnapshotTrigger` over its provider + workspace so each
         // shim `FileWrite` event captures a CoW snapshot (the
@@ -4527,6 +4657,7 @@ impl LocalServices for InVmLocalServices {
                 Some(Arc::new(AgentFsSnapshotTrigger {
                     provider,
                     workspace,
+                    moment_sink: Some(snapshot_moment_tx.clone()),
                 }))
             } else {
                 None
@@ -4784,6 +4915,10 @@ impl LocalServices for InVmLocalServices {
         let binary_for_thread = binary.clone();
         let session_id_for_thread = session_id.clone();
         let ahr_path_for_thread = ahr_path.clone();
+        // Session-Sharing M16: hand the AgentFS-snapshot → terminal-moment
+        // receiver to the recorder thread so the recorder writes correlated
+        // `RecSnapshot` records into the MAIN recording.
+        let mut snapshot_moment_rx = Some(snapshot_moment_rx);
         let recorder_join = std::thread::spawn(move || -> Result<i32, String> {
             let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => rt,
@@ -4798,6 +4933,9 @@ impl LocalServices for InVmLocalServices {
                         binary_for_thread
                     )
                 })?;
+                if let Some(rx) = snapshot_moment_rx.take() {
+                    recorder.set_snapshot_receiver(rx);
+                }
                 install_recorder_shutdown_handle(&shutdown_state, recorder.shutdown_handle());
                 debug!(
                     component = "in-vm-local-services",
@@ -5799,6 +5937,13 @@ pub trait SnapshotTrigger: Send + Sync {
 pub struct AgentFsSnapshotTrigger {
     pub provider: Arc<dyn FsSnapshotProvider>,
     pub workspace: Arc<PreparedWorkspace>,
+    /// Session-Sharing M16: when set, each successful AgentFS snapshot also
+    /// emits a correlated terminal snapshot-moment into the in-VM
+    /// `PassthroughRecorder`'s MAIN recording (`events.ahr`). This is what makes
+    /// the in-VM (M15-delegated) moment index non-empty AND carries each
+    /// moment's AgentFS snapshot id, closing the M15 recorder-side gap. `None`
+    /// keeps the SC31 snapshot-only behavior (e.g. in unit tests).
+    pub moment_sink: Option<tokio::sync::mpsc::UnboundedSender<RecorderSnapshotMoment>>,
 }
 
 impl SnapshotTrigger for AgentFsSnapshotTrigger {
@@ -5812,6 +5957,28 @@ impl SnapshotTrigger for AgentFsSnapshotTrigger {
                     label = %label,
                     "SC31: AgentFS snapshot captured from shim FileWrite"
                 );
+                // Session-Sharing M16: emit one correlated terminal moment per
+                // AgentFS snapshot (same gating as the SC31 snapshot itself, so
+                // we do not flood the recording beyond the existing snapshot
+                // cadence). The AgentFS snapshot id rides on the encoded label
+                // so the M13 renderer can decode the correlation.
+                if let Some(sink) = self.moment_sink.as_ref() {
+                    let moment_label = ah_rest_api_contract::encode_fs_snapshot_moment_label(
+                        &snap.id,
+                        Some(&label),
+                    );
+                    if let Err(err) = sink.send(RecorderSnapshotMoment {
+                        label: moment_label,
+                        ts_ns: None,
+                    }) {
+                        debug!(
+                            component = "in-vm-local-services",
+                            error = %err,
+                            "M16: recorder snapshot-moment channel closed; \
+                             terminal moment not emitted"
+                        );
+                    }
+                }
             }
             Err(err) => {
                 warn!(
@@ -8692,6 +8859,327 @@ mod tests {
             "dir = {}",
             dir.display()
         );
+    }
+
+    /// Session-Sharing M16 (part A): when an AgentFS filesystem snapshot is
+    /// captured, `AgentFsSnapshotTrigger::on_file_written` emits a correlated
+    /// terminal snapshot-moment to the recorder's channel, with the AgentFS
+    /// snapshot id encoded in the moment label. This is the trigger→recorder
+    /// wiring that (together with the recorder's channel handling) makes the
+    /// in-VM moment index non-empty and FS-correlated.
+    #[test]
+    fn agentfs_snapshot_trigger_emits_correlated_terminal_moment() {
+        use ah_fs_snapshots_traits::{Result as FsResult, SnapshotRef};
+
+        // Minimal provider stub: only `snapshot_now` is meaningful; it returns a
+        // known snapshot id that must ride onto the correlated terminal moment.
+        struct StubProvider;
+        impl FsSnapshotProvider for StubProvider {
+            fn kind(&self) -> SnapshotProviderKind {
+                SnapshotProviderKind::AgentFs
+            }
+            fn detect_capabilities(
+                &self,
+                _repo: &Path,
+            ) -> ah_fs_snapshots_traits::ProviderCapabilities {
+                unimplemented!()
+            }
+            fn prepare_writable_workspace(
+                &self,
+                _repo: &Path,
+                _mode: WorkingCopyMode,
+            ) -> FsResult<PreparedWorkspace> {
+                unimplemented!()
+            }
+            fn snapshot_now(
+                &self,
+                _ws: &PreparedWorkspace,
+                label: Option<&str>,
+            ) -> FsResult<SnapshotRef> {
+                Ok(SnapshotRef {
+                    id: "agentfs-snap-777".to_string(),
+                    label: label.map(|s| s.to_string()),
+                    provider: SnapshotProviderKind::AgentFs,
+                    meta: std::collections::HashMap::new(),
+                })
+            }
+            fn mount_readonly(&self, _snap: &SnapshotRef) -> FsResult<PathBuf> {
+                unimplemented!()
+            }
+            fn branch_from_snapshot(
+                &self,
+                _snap: &SnapshotRef,
+                _mode: WorkingCopyMode,
+            ) -> FsResult<PreparedWorkspace> {
+                unimplemented!()
+            }
+            fn list_snapshots(
+                &self,
+                _directory: &Path,
+            ) -> FsResult<Vec<ah_fs_snapshots_traits::SnapshotInfo>> {
+                unimplemented!()
+            }
+            fn cleanup(&self, _token: &str) -> FsResult<()> {
+                unimplemented!()
+            }
+            fn release_cleanup_ownership(&self, _token: &str) -> FsResult<()> {
+                unimplemented!()
+            }
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RecorderSnapshotMoment>();
+        let trigger = AgentFsSnapshotTrigger {
+            provider: Arc::new(StubProvider),
+            workspace: Arc::new(PreparedWorkspace {
+                exec_path: PathBuf::from("/workspace"),
+                working_copy: WorkingCopyMode::CowOverlay,
+                provider: SnapshotProviderKind::AgentFs,
+                cleanup_token: "tok".to_string(),
+            }),
+            moment_sink: Some(tx),
+        };
+
+        trigger.on_file_written(Path::new("/workspace/out.txt"), 12);
+
+        let moment = rx.try_recv().expect("trigger emitted a terminal snapshot-moment");
+        let (fs_id, human) = ah_rest_api_contract::decode_fs_snapshot_moment_label(&moment.label);
+        assert_eq!(
+            fs_id.as_deref(),
+            Some("agentfs-snap-777"),
+            "the AgentFS snapshot id is encoded into the correlated moment label"
+        );
+        assert!(
+            human.is_some_and(|h| h.contains("/workspace/out.txt")),
+            "the human-readable file-write label is preserved"
+        );
+    }
+
+    /// Session-Sharing M15 executor-side render (end-to-end, real production
+    /// path). This drives the SAME `pull_rpc_dispatcher::dispatch` entry the
+    /// enrollment QUIC channel calls on delegation, against the REAL
+    /// [`InVmLocalServices`] impl, backed by a REAL on-disk recording in the
+    /// exact in-VM layout the recorder writes (`events.ahr` under
+    /// `pick_recordings_dir(session_id)`, PTY `Data` + `Resize` records, no
+    /// `Snapshot` records — see the module's crux note).
+    ///
+    /// It asserts the executor renders REAL content from its recording:
+    /// - history returns the recording's real `Data` bytes at real offsets;
+    /// - seek renders a real terminal grid (real rendered cells) matching a
+    ///   local `TerminalState` replay oracle — NOT a stub echo, NOT empty.
+    ///
+    /// Session-Sharing M16 (part A): the in-VM `PassthroughRecorder` now emits a
+    /// terminal `RecSnapshot` correlated with each AgentFS filesystem snapshot,
+    /// so the moment index for an in-VM session is NON-empty and each moment
+    /// carries its AgentFS snapshot id — closing the M15 recorder-side gap. This
+    /// test writes the recording exactly as the recorder now does (a correlated
+    /// `RecSnapshot`, fs id encoded in the label) and asserts the delegated
+    /// moment-index RPC returns the correlated moment.
+    #[tokio::test]
+    async fn m15_dispatch_renders_recording_rpcs_from_in_vm_events_ahr() {
+        use crate::server::pull_rpc_dispatcher::dispatch;
+        use ah_executor_control_proto::{PullRpcRequest, PullRpcResponse};
+        use ah_recorder::format::{RecData, RecResize, RecSnapshot, Record};
+        use ah_recorder::writer::{AhrWriter, WriterConfig};
+        use ah_recorder::{InMemoryLineIndex, TerminalState};
+        use ah_rest_api_contract::{
+            RecordingHistoryQuery, RecordingHistoryResponse, RecordingMomentIndexResponse,
+            RecordingSeekRequest, RecordingSeekResponse,
+        };
+
+        // Unique, safe session id so parallel/repeat runs never collide under
+        // the shared recordings root.
+        let session_id = format!(
+            "m15-e2e-render-{}-{}",
+            std::process::id(),
+            ah_recorder::writer::now_ns()
+        );
+
+        // Build a REAL recording in the in-VM layout: the exact file the in-VM
+        // recorder writes, at the exact path the production method reads.
+        let recordings_dir = pick_recordings_dir(&session_id);
+        let ahr_path = recordings_dir.join("events.ahr");
+        let chunks: Vec<(u64, &[u8])> = vec![
+            (0, b"line one\r\n"),    // cumulative 10
+            (10, b"line two\r\n"),   // cumulative 20
+            (20, b"line three\r\n"), // cumulative 32
+        ];
+        {
+            let mut writer =
+                AhrWriter::create(&ahr_path, WriterConfig::default()).expect("create events.ahr");
+            writer
+                .append_record(Record::Resize(RecResize::new(1, 80, 24)))
+                .expect("write resize");
+            let mut ts = 2u64;
+            for (off, bytes) in &chunks {
+                writer
+                    .append_record(Record::Data(RecData::new(ts, *off, bytes.to_vec())))
+                    .expect("write data");
+                ts += 1;
+            }
+            // Session-Sharing M16 (part A): a correlated terminal snapshot-moment
+            // anchored at the end of the stream (byte 32), fs id encoded in the
+            // label — exactly what the in-VM recorder now writes when an AgentFS
+            // snapshot fires.
+            let moment_label =
+                ah_rest_api_contract::encode_fs_snapshot_moment_label("agentfs-snap-xyz", None);
+            writer
+                .append_record(Record::Snapshot(RecSnapshot::new_without_events(
+                    99,
+                    1,
+                    32,
+                    moment_label,
+                )))
+                .expect("write correlated snapshot");
+            writer.finalize().expect("finalize events.ahr");
+        }
+
+        let services = InVmLocalServices::new();
+
+        // ---- history: real Data bytes, real offsets, chronological order ----
+        let history_resp = dispatch(
+            &services,
+            PullRpcRequest::GetRecordingHistory {
+                session_id: session_id.clone(),
+                query_json: serde_json::to_string(&RecordingHistoryQuery::default()).unwrap(),
+            },
+        )
+        .await;
+        let history_payload = match history_resp {
+            PullRpcResponse::RecordingHistory(p) => p,
+            other => panic!("expected RecordingHistory, got {other:?}"),
+        };
+        assert_eq!(history_payload.session_id, session_id);
+        let history: RecordingHistoryResponse =
+            serde_json::from_str(&history_payload.body_json).expect("decode history body");
+        assert_eq!(history.from_byte, 0);
+        assert_eq!(
+            history.to_byte, 32,
+            "total PTY bytes read from the real file"
+        );
+        let kinds: Vec<&str> = history.events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec!["resize", "data", "data", "data"],
+            "the executor returned the recording's real event stream"
+        );
+        let data_offsets: Vec<Option<u64>> = history
+            .events
+            .iter()
+            .filter(|e| e.kind == "data")
+            .map(|e| e.start_byte_off)
+            .collect();
+        assert_eq!(data_offsets, vec![Some(0), Some(10), Some(20)]);
+        // The payload of the middle Data record must be the real bytes.
+        let second_data = history.events.iter().find(|e| e.start_byte_off == Some(10)).unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(second_data.data_base64.as_ref().expect("data payload"))
+            .expect("decode base64");
+        assert_eq!(
+            decoded, b"line two\r\n",
+            "real Data bytes rendered from disk"
+        );
+
+        // ---- seek by byte anchor: real rendered grid matching a local oracle ----
+        let seek_request = RecordingSeekRequest {
+            anchor_byte: Some(10),
+            include_grid: Some(true),
+            ..Default::default()
+        };
+        let seek_resp = dispatch(
+            &services,
+            PullRpcRequest::RecordingSeek {
+                session_id: session_id.clone(),
+                request_json: serde_json::to_string(&seek_request).unwrap(),
+            },
+        )
+        .await;
+        let seek_payload = match seek_resp {
+            PullRpcResponse::RecordingSeek(p) => p,
+            other => panic!("expected RecordingSeek, got {other:?}"),
+        };
+        let seek: RecordingSeekResponse =
+            serde_json::from_str(&seek_payload.body_json).expect("decode seek body");
+        assert_eq!(seek.cols, 80);
+        assert_eq!(seek.rows, 24);
+        let grid = seek.grid.as_ref().expect("grid requested");
+
+        // Local oracle: replay Data up to (exclusive of) byte offset 10 through
+        // the public TerminalState API — exactly the leader's local render.
+        let oracle_grid: Vec<String> = {
+            let mut terminal = TerminalState::new_with_scrollback(24, 80, 1_000_000);
+            for (off, bytes) in &chunks {
+                if *off >= 10 {
+                    break;
+                }
+                terminal.process_data(bytes);
+            }
+            let total = terminal.total_output_lines_in_memory();
+            (0..total).map(|line| terminal.line_content(InMemoryLineIndex(line))).collect()
+        };
+        assert_eq!(
+            grid, &oracle_grid,
+            "executor-rendered grid must match a local TerminalState replay"
+        );
+        let joined = grid.join("\n");
+        assert!(joined.contains("line one"), "grid: {joined:?}");
+        assert!(
+            !joined.contains("line two") && !joined.contains("line three"),
+            "seek at byte 10 must not include later content: {joined:?}"
+        );
+
+        // ---- moment index: real byte accounting; empty moments is the known
+        //      in-VM recorder gap (Snapshot records are never written), NOT a
+        //      success criterion. ----
+        let moments_resp = dispatch(
+            &services,
+            PullRpcRequest::GetRecordingMoments {
+                session_id: session_id.clone(),
+            },
+        )
+        .await;
+        let moments_payload = match moments_resp {
+            PullRpcResponse::RecordingMoments(p) => p,
+            other => panic!("expected RecordingMoments, got {other:?}"),
+        };
+        let moments: RecordingMomentIndexResponse =
+            serde_json::from_str(&moments_payload.body_json).expect("decode moments body");
+        assert_eq!(
+            moments.total_bytes, 32,
+            "real byte count read from the file"
+        );
+        assert_eq!(moments.initial_cols, 80);
+        assert_eq!(moments.initial_rows, 24);
+        // Session-Sharing M16 (part A): the in-VM moment index is now NON-empty
+        // and each moment carries its correlated AgentFS snapshot id — the M15
+        // recorder-side gap is closed.
+        assert_eq!(
+            moments.moments.len(),
+            1,
+            "the in-VM recorder now emits a correlated terminal snapshot-moment"
+        );
+        let moment = &moments.moments[0];
+        assert_eq!(moment.anchor_byte, 32, "moment anchored at the PTY tail");
+        assert_eq!(
+            moment.fs_snapshot_id.as_deref(),
+            Some("agentfs-snap-xyz"),
+            "the moment carries its correlated AgentFS snapshot id"
+        );
+
+        // A session with no on-disk recording maps to not_found, not a fake
+        // empty answer.
+        let missing = dispatch(
+            &services,
+            PullRpcRequest::GetRecordingMoments {
+                session_id: "m15-e2e-does-not-exist".to_string(),
+            },
+        )
+        .await;
+        match missing {
+            PullRpcResponse::Error(e) => assert_eq!(e.code, "not_found"),
+            other => panic!("missing recording must be not_found, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&recordings_dir);
     }
 
     /// Regression test for a defense-in-depth gap in the in-VM recorder path:

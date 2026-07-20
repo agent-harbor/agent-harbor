@@ -40,6 +40,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=AH_INSTALLED_CLAUDE_CODE_VERSIONS");
     println!("cargo:rerun-if-env-changed=AH_INSTALLED_CODEX_VERSIONS");
     println!("cargo:rerun-if-env-changed=AH_INSTALLED_OPENCODE_VERSIONS");
+    println!("cargo:rerun-if-env-changed=AH_INSTALLED_GOOSE_VERSIONS");
+    println!("cargo:rerun-if-env-changed=AH_INSTALLED_GEMINI_VERSIONS");
+    println!("cargo:rerun-if-env-changed=AH_INSTALLED_QWEN_VERSIONS");
+    println!("cargo:rerun-if-env-changed=AH_INSTALLED_COPILOT_VERSIONS");
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set by cargo"));
 
@@ -48,6 +52,10 @@ fn main() {
     let claude_code_installs = parse_installs("AH_INSTALLED_CLAUDE_CODE_VERSIONS", "claude-code");
     let codex_installs = parse_installs("AH_INSTALLED_CODEX_VERSIONS", "codex");
     let opencode_installs = parse_installs("AH_INSTALLED_OPENCODE_VERSIONS", "opencode");
+    let goose_installs = parse_installs("AH_INSTALLED_GOOSE_VERSIONS", "goose");
+    let gemini_installs = parse_installs("AH_INSTALLED_GEMINI_VERSIONS", "gemini");
+    let qwen_installs = parse_installs("AH_INSTALLED_QWEN_VERSIONS", "qwen");
+    let copilot_installs = parse_installs("AH_INSTALLED_COPILOT_VERSIONS", "copilot");
 
     // M4 record arm.
     write_matrix(
@@ -89,6 +97,58 @@ fn main() {
         },
     );
 
+    write_matrix(
+        &out_dir,
+        "goose_agreement_matrix.rs",
+        Matrix {
+            tool_ident: "goose",
+            env_var: "AH_INSTALLED_GOOSE_VERSIONS",
+            per_install_fn: "run_goose_agreement_for_install",
+            fallback_fn: "run_goose_agreement_via_which",
+            top_level_test_prefix: "session_file_agreement_goose",
+            installs: &goose_installs,
+        },
+    );
+
+    write_matrix(
+        &out_dir,
+        "gemini_agreement_matrix.rs",
+        Matrix {
+            tool_ident: "gemini",
+            env_var: "AH_INSTALLED_GEMINI_VERSIONS",
+            per_install_fn: "run_gemini_agreement_for_install",
+            fallback_fn: "run_gemini_agreement_via_which",
+            top_level_test_prefix: "session_file_agreement_gemini",
+            installs: &gemini_installs,
+        },
+    );
+
+    write_matrix(
+        &out_dir,
+        "qwen_agreement_matrix.rs",
+        Matrix {
+            tool_ident: "qwen",
+            env_var: "AH_INSTALLED_QWEN_VERSIONS",
+            per_install_fn: "run_qwen_agreement_for_install",
+            fallback_fn: "run_qwen_agreement_via_which",
+            top_level_test_prefix: "session_file_agreement_qwen",
+            installs: &qwen_installs,
+        },
+    );
+
+    write_matrix(
+        &out_dir,
+        "copilot_agreement_matrix.rs",
+        Matrix {
+            tool_ident: "copilot",
+            env_var: "AH_INSTALLED_COPILOT_VERSIONS",
+            per_install_fn: "run_copilot_agreement_for_install",
+            fallback_fn: "run_copilot_agreement_via_which",
+            top_level_test_prefix: "session_file_agreement_copilot",
+            installs: &copilot_installs,
+        },
+    );
+
     // M7 resume arm — same discovery, different test bodies.
     write_matrix(
         &out_dir,
@@ -115,6 +175,118 @@ fn main() {
             installs: &codex_installs,
         },
     );
+
+    // Agent-Session-Scheme-Support SW1 — goose resume arm. Goose synthesizes a
+    // native SQLite `sessions.db` from an AHR via `GooseSessionWriter` and a real
+    // goose binary resumes from it (one sub-test per installed version, mirroring
+    // the claude/codex resume arms).
+    write_matrix(
+        &out_dir,
+        "goose_resume_matrix.rs",
+        Matrix {
+            tool_ident: "goose",
+            env_var: "AH_INSTALLED_GOOSE_VERSIONS",
+            per_install_fn: "run_resume_from_ahr_goose_for_install",
+            fallback_fn: "run_resume_from_ahr_goose_via_which",
+            top_level_test_prefix: "resume_from_ahr_goose",
+            installs: &goose_installs,
+        },
+    );
+
+    // Agent-Session-Scheme-Support SW2 — opencode resume arm. OpenCode
+    // synthesizes a native SQLite `opencode.db` from an AHR via
+    // `OpenCodeSessionWriter` (schema-templated off the exact installed binary)
+    // and a real opencode binary resumes from it (one sub-test per installed
+    // version, mirroring the goose/claude/codex resume arms).
+    write_matrix(
+        &out_dir,
+        "opencode_resume_matrix.rs",
+        Matrix {
+            tool_ident: "opencode",
+            env_var: "AH_INSTALLED_OPENCODE_VERSIONS",
+            per_install_fn: "run_resume_from_ahr_opencode_for_install",
+            fallback_fn: "run_resume_from_ahr_opencode_via_which",
+            top_level_test_prefix: "resume_from_ahr_opencode",
+            installs: &opencode_installs,
+        },
+    );
+
+    // Agent-Session-Scheme-Support SW3 — gemini resume arm. Gemini synthesizes a
+    // native auto-session (`ConversationRecord` JSONL) from an AHR via
+    // `GeminiSessionWriter` and a real gemini binary resumes from it
+    // non-interactively via `--session-file` (one sub-test per installed version,
+    // mirroring the goose/opencode resume arms). Replaces the M8
+    // `resume_from_ahr_gemini_gap`.
+    write_matrix(
+        &out_dir,
+        "gemini_resume_matrix.rs",
+        Matrix {
+            tool_ident: "gemini",
+            env_var: "AH_INSTALLED_GEMINI_VERSIONS",
+            per_install_fn: "run_resume_from_ahr_gemini_for_install",
+            fallback_fn: "run_resume_from_ahr_gemini_via_which",
+            top_level_test_prefix: "resume_from_ahr_gemini",
+            installs: &gemini_installs,
+        },
+    );
+
+    // Agent-Session-Scheme-Support SW4 — qwen resume arm. STEP-0 empirically
+    // found qwen (a Gemini CLI fork) DIVERGED from gemini: it persists a
+    // claude-code-style parentUuid JSONL at
+    // `~/.qwen/projects/<sanitize(cwd)>/chats/<sessionId>.jsonl` and resumes BY
+    // SESSION ID via `qwen -r <sessionId>` (NOT gemini's `--session-file`).
+    // `QwenSessionWriter` synthesizes that record log from an AHR and a real qwen
+    // binary resumes from it (one sub-test per installed version, mirroring the
+    // goose/opencode/gemini resume arms). Replaces the M8
+    // `resume_from_ahr_qwen_gap`.
+    write_matrix(
+        &out_dir,
+        "qwen_resume_matrix.rs",
+        Matrix {
+            tool_ident: "qwen",
+            env_var: "AH_INSTALLED_QWEN_VERSIONS",
+            per_install_fn: "run_resume_from_ahr_qwen_for_install",
+            fallback_fn: "run_resume_from_ahr_qwen_via_which",
+            top_level_test_prefix: "resume_from_ahr_qwen",
+            installs: &qwen_installs,
+        },
+    );
+
+    // Agent-Test-Matrix-Completion M8 — native-TUI question matrix, LATEST
+    // installed version only. Unlike the record/resume arms (one sub-test per
+    // version), the native-TUI arm is expensive (real agent under a PTY), so it
+    // covers only the newest installed version of each agent it applies to. Each
+    // generated sub-test resolves the newest install (by semver) and drives the
+    // native-TUI question round-trip pinned to that exact binary. When the env
+    // var is unset it falls back to `which::which` (recorded as a soft ci_skip
+    // note, like the record/resume fallbacks). Agents without a structured
+    // native-TUI question surface record an explicit applicability gap in the
+    // test body — never a silent skip.
+    for (slug, env_var, installs) in [
+        ("gemini", "AH_INSTALLED_GEMINI_VERSIONS", &gemini_installs),
+        ("qwen", "AH_INSTALLED_QWEN_VERSIONS", &qwen_installs),
+        ("goose", "AH_INSTALLED_GOOSE_VERSIONS", &goose_installs),
+        (
+            "opencode",
+            "AH_INSTALLED_OPENCODE_VERSIONS",
+            &opencode_installs,
+        ),
+        (
+            "copilot",
+            "AH_INSTALLED_COPILOT_VERSIONS",
+            &copilot_installs,
+        ),
+    ] {
+        write_native_tui_matrix(
+            &out_dir,
+            &format!("{slug}_native_tui_matrix.rs"),
+            NativeTuiMatrix {
+                agent_slug: slug,
+                env_var,
+                installs,
+            },
+        );
+    }
 }
 
 /// A single installed agent version discovered via the corresponding
@@ -211,6 +383,90 @@ fn render_matrix(matrix: &Matrix<'_>) -> String {
     }
 
     out
+}
+
+/// Shape of one generated native-TUI latest-version matrix (M8). Unlike
+/// [`Matrix`], only the NEWEST install (by semver) is emitted.
+struct NativeTuiMatrix<'a> {
+    /// Archive/agent slug (`gemini`, `qwen`, `goose`, `opencode`, `copilot`).
+    agent_slug: &'a str,
+    /// Env var whose absence triggers the `which::which` fallback branch.
+    env_var: &'a str,
+    /// Discovered per-version install directories.
+    installs: &'a [Install],
+}
+
+fn write_native_tui_matrix(out_dir: &Path, file_name: &str, matrix: NativeTuiMatrix<'_>) {
+    fs::write(out_dir.join(file_name), render_native_tui_matrix(&matrix))
+        .unwrap_or_else(|err| panic!("write {file_name}: {err}"));
+}
+
+/// Render a native-TUI latest-version matrix: a single `v<latest>` sub-test
+/// pinned to the newest installed binary, or a `fallback` sub-test resolving the
+/// binary via `which::which` when the env var is unset at build time.
+fn render_native_tui_matrix(matrix: &NativeTuiMatrix<'_>) -> String {
+    let mut out = String::new();
+    out.push_str("// Auto-generated by build.rs — do NOT edit by hand.\n");
+    out.push_str("// Source: tests/e2e-tests/acp-client-runs-scenario/build.rs\n\n");
+
+    match latest_install(matrix.installs) {
+        Some(install) => {
+            let sanitized = sanitize_version_identifier(&install.version);
+            out.push_str(&format!(
+                "/// {slug} {ver} (newest of {count} installed) discovered via {env_var} = {dir}\n\
+                 #[tokio::test(flavor = \"multi_thread\")]\n\
+                 async fn v{sanitized}() -> anyhow::Result<()> {{\n    \
+                     super::run_native_tui_question_latest_for_install(\n        \
+                         \"{slug}\",\n        \
+                         \"{ver}\",\n        \
+                         r#\"{dir}\"#,\n    \
+                     ).await\n\
+                 }}\n",
+                slug = matrix.agent_slug,
+                ver = install.version,
+                count = matrix.installs.len(),
+                dir = install.install_dir,
+                env_var = matrix.env_var,
+                sanitized = sanitized,
+            ));
+        }
+        None => {
+            out.push_str(&format!(
+                "/// {env_var} was empty or unset at build time. Fall back to the\n\
+                 /// `which::which(\"{slug}\")` binary and record the degraded matrix\n\
+                 /// state in the CI skip tracker (mirrors the record/resume arms).\n\
+                 #[tokio::test(flavor = \"multi_thread\")]\n\
+                 async fn fallback() -> anyhow::Result<()> {{\n    \
+                     super::run_native_tui_question_latest_via_which(\"{env_var}\", \"{slug}\").await\n\
+                 }}\n",
+                env_var = matrix.env_var,
+                slug = matrix.agent_slug,
+            ));
+        }
+    }
+
+    out
+}
+
+/// Pick the newest install by semver. Compares dotted numeric cores
+/// (`0.50.0` > `0.43.0`), ignoring any `-pre`/`+build` suffix; ties or
+/// non-numeric versions fall back to a lexical comparison so selection is always
+/// deterministic.
+fn latest_install(installs: &[Install]) -> Option<&Install> {
+    installs.iter().max_by(|a, b| {
+        version_sort_key(&a.version)
+            .cmp(&version_sort_key(&b.version))
+            .then_with(|| a.version.cmp(&b.version))
+    })
+}
+
+/// Numeric sort key for a version string: the dotted components of the core
+/// (before any `-`/`+`), each parsed as a `u64` (unparseable components sort as
+/// 0). `"v0.50.0"` -> `[0, 50, 0]`.
+fn version_sort_key(version: &str) -> Vec<u64> {
+    let core = version.strip_prefix('v').unwrap_or(version);
+    let core = core.split(['-', '+']).next().unwrap_or(core);
+    core.split('.').map(|part| part.parse::<u64>().unwrap_or(0)).collect()
 }
 
 /// Turn `"2.1.143"` into `"2_1_143"` and `"v0.16.1-acp"` into `"0_16_1_acp"`

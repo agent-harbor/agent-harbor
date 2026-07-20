@@ -363,6 +363,18 @@ const server = http.createServer((req, res) => {
       // Dashboard reads `data.tasks.length` — an untyped `{mock:true}` fallback
       // makes that throw and short-circuits the whole Electron WebUI mount.
       res.end(JSON.stringify({ tasks: [], total: 0 }));
+    } else if (pathname === '/api/v1/agents') {
+      // The dashboard uses this catalog to populate the draft model selector.
+      // Keep the integration server aligned with the production capability
+      // endpoint instead of returning the untyped default mock object.
+      res.end(
+        JSON.stringify({
+          items: [
+            { type: 'codex', versions: ['latest'] },
+            { type: 'claude-code', versions: ['latest'] },
+          ],
+        }),
+      );
     } else {
       // Default mock response for other endpoints
       res.end(JSON.stringify({ mock: true, endpoint: pathname }));

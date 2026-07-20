@@ -39,6 +39,7 @@ use ah_local_db::{
     FsSnapshotStore, RecordingsIndexStore, TaskId, TaskLaunchParamsRecord, TaskLaunchParamsStore,
     TaskStore, TenantContext,
 };
+use ah_rest_api_contract::redaction::{RedactionPolicy, redact_value};
 use ah_rest_api_contract::*;
 use axum::{
     Extension, Json,
@@ -3683,12 +3684,44 @@ pub async fn download_session_recording(
 /// executor's presence is `Lost`/`Reaped` it returns
 /// `503 Service Unavailable` with the structured `executor_unreachable`
 /// body.
+/// Serialize a value into a JSON response, applying `policy` to its string
+/// leaves (Redaction milestone **S2**). Under [`RedactionPolicy::None`] the
+/// value is serialized directly — byte-identical to
+/// `Json(value).into_response()`, with no traversal — so the owner path pays
+/// zero redaction cost. This is the single seam every response-building
+/// handler routes through so a viewer scope can be redacted uniformly.
+pub(crate) fn redacted_json_response<T: serde::Serialize>(
+    value: T,
+    policy: RedactionPolicy,
+) -> Response {
+    if policy == RedactionPolicy::None {
+        return Json(value).into_response();
+    }
+    let mut json = serde_json::to_value(value).unwrap_or_else(|_| json!({}));
+    redact_value(&mut json, policy);
+    Json(json).into_response()
+}
+
 pub async fn get_session_diff(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Response> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    // S2: owner scope — no redaction. The redacting seam is `..._scoped`.
+    get_session_diff_scoped(&tenant_ctx, &state, session_id, RedactionPolicy::None).await
+}
+
+/// Redaction milestone **S2**: the internal, policy-aware diff builder. The
+/// public [`get_session_diff`] handler passes [`RedactionPolicy::None`] so
+/// behavior is unchanged this stage; an external viewer scope will be wired to
+/// a redacting policy in a later stage. See [`redacted_json_response`].
+async fn get_session_diff_scoped(
+    tenant_ctx: &TenantContext,
+    state: &AppState,
+    session_id: String,
+    policy: RedactionPolicy,
+) -> ServerResult<Response> {
+    require_tenant_session(state, tenant_ctx, &session_id).await?;
 
     // M15 executor-routing path. The router returning `None` (no opinion)
     // or `Some(Local)` both fall through to the existing local-only
@@ -3696,13 +3729,15 @@ pub async fn get_session_diff(
     // surfaces the `executor_unreachable` 503.
     if let Some(router) = state.executor_session_router.as_ref() {
         if let Some(route) = router.route_session(&session_id).await {
-            if let Some(response) = try_dispatch_session_diff(&state, &session_id, &route).await? {
+            if let Some(response) =
+                try_dispatch_session_diff(state, &session_id, &route, policy).await?
+            {
                 return Ok(response);
             }
         }
     }
 
-    Ok(local_session_diff(&state, &tenant_ctx, session_id).await?.into_response())
+    local_session_diff(state, tenant_ctx, session_id, policy).await
 }
 
 /// Internal: dispatch the M15 pull-RPC and translate the result into the
@@ -3712,6 +3747,7 @@ async fn try_dispatch_session_diff(
     state: &AppState,
     session_id: &str,
     route: &crate::executor_routing::ExecutorRoute,
+    policy: RedactionPolicy,
 ) -> ServerResult<Option<Response>> {
     use crate::executor_routing::{
         DispatchDecision, current_presence, ensure_executor_available, resolve_executor_dispatch,
@@ -3800,7 +3836,7 @@ async fn try_dispatch_session_diff(
                     .filter_map(|v| serde_json::from_value::<SnapshotDiffFileStat>(v).ok())
                     .collect(),
             };
-            Ok(Some(Json(resp).into_response()))
+            Ok(Some(redacted_json_response(resp, policy)))
         }
     }
 }
@@ -3852,7 +3888,8 @@ async fn local_session_diff(
     state: &AppState,
     tenant_ctx: &TenantContext,
     session_id: String,
-) -> ServerResult<Json<SessionDiffResponse>> {
+    policy: RedactionPolicy,
+) -> ServerResult<Response> {
     let branches = state
         .agentfs_snapshots
         .list_branches_for_tenant(
@@ -3872,20 +3909,23 @@ async fn local_session_diff(
             .then_with(|| left.id.cmp(&right.id))
     }) {
         let diff = state.agentfs_snapshots.diff_branch(&branch.id)?;
-        return Ok(Json(SessionDiffResponse {
-            subject: SessionReference {
-                kind: "session".to_string(),
-                id: session_id,
+        return Ok(redacted_json_response(
+            SessionDiffResponse {
+                subject: SessionReference {
+                    kind: "session".to_string(),
+                    id: session_id,
+                },
+                from: diff.from,
+                to: diff.to,
+                diff: diff.diff,
+                stat: diff.stat,
+                files_changed: diff.files_changed,
+                lines_added: diff.lines_added,
+                lines_removed: diff.lines_removed,
+                files: diff.files,
             },
-            from: diff.from,
-            to: diff.to,
-            diff: diff.diff,
-            stat: diff.stat,
-            files_changed: diff.files_changed,
-            lines_added: diff.lines_added,
-            lines_removed: diff.lines_removed,
-            files: diff.files,
-        }));
+            policy,
+        ));
     }
 
     let snapshots = state
@@ -3903,38 +3943,44 @@ async fn local_session_diff(
     let Some(first) = snapshots.first() else {
         let internal_session = require_tenant_session(state, tenant_ctx, &session_id).await?;
         let git_diff = git_worktree_session_diff(&internal_session.session)?;
-        return Ok(Json(SessionDiffResponse {
-            subject: SessionReference {
-                kind: "session".to_string(),
-                id: session_id,
+        return Ok(redacted_json_response(
+            SessionDiffResponse {
+                subject: SessionReference {
+                    kind: "session".to_string(),
+                    id: session_id,
+                },
+                from: git_diff.base_snapshot,
+                to: git_diff.snapshot,
+                diff: git_diff.diff,
+                stat: git_diff.stat,
+                files_changed: git_diff.files.len(),
+                lines_added: git_diff.files.iter().map(|file| file.lines_added).sum(),
+                lines_removed: git_diff.files.iter().map(|file| file.lines_removed).sum(),
+                files: git_diff.files,
             },
-            from: git_diff.base_snapshot,
-            to: git_diff.snapshot,
-            diff: git_diff.diff,
-            stat: git_diff.stat,
-            files_changed: git_diff.files.len(),
-            lines_added: git_diff.files.iter().map(|file| file.lines_added).sum(),
-            lines_removed: git_diff.files.iter().map(|file| file.lines_removed).sum(),
-            files: git_diff.files,
-        }));
+            policy,
+        ));
     };
     let last = snapshots.last().unwrap_or(first);
     let diff = state.agentfs_snapshots.diff_snapshots(&last.id, &first.id)?;
 
-    Ok(Json(SessionDiffResponse {
-        subject: SessionReference {
-            kind: "session".to_string(),
-            id: session_id,
+    Ok(redacted_json_response(
+        SessionDiffResponse {
+            subject: SessionReference {
+                kind: "session".to_string(),
+                id: session_id,
+            },
+            from: diff.from,
+            to: diff.to,
+            diff: diff.diff,
+            stat: diff.stat,
+            files_changed: diff.files_changed,
+            lines_added: diff.lines_added,
+            lines_removed: diff.lines_removed,
+            files: diff.files,
         },
-        from: diff.from,
-        to: diff.to,
-        diff: diff.diff,
-        stat: diff.stat,
-        files_changed: diff.files_changed,
-        lines_added: diff.lines_added,
-        lines_removed: diff.lines_removed,
-        files: diff.files,
-    }))
+        policy,
+    ))
 }
 
 const SESSION_FILE_DEFAULT_PER_PAGE: usize = 50;
@@ -4000,32 +4046,51 @@ pub async fn list_session_files(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(query): Query<ListSessionFilesQuery>,
-) -> ServerResult<Json<ListSessionFilesResponse>> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+) -> ServerResult<Response> {
+    // S2: owner scope — no redaction. The redacting seam is `..._scoped`.
+    list_session_files_scoped(
+        &tenant_ctx,
+        &state,
+        session_id,
+        query,
+        RedactionPolicy::None,
+    )
+    .await
+}
+
+/// Redaction milestone **S2**: policy-aware `list_session_files` builder. The
+/// public handler passes [`RedactionPolicy::None`] (behavior unchanged this
+/// stage); a later stage wires an external viewer scope to a redacting policy
+/// so file bodies/paths are scrubbed. See [`redacted_json_response`].
+async fn list_session_files_scoped(
+    tenant_ctx: &TenantContext,
+    state: &AppState,
+    session_id: String,
+    query: ListSessionFilesQuery,
+    policy: RedactionPolicy,
+) -> ServerResult<Response> {
+    require_tenant_session(state, tenant_ctx, &session_id).await?;
     if query.snapshot_id.is_none() {
         if let Some(router) = state.executor_session_router.as_ref() {
             if let Some(route) = router.route_session(&session_id).await {
                 if let Some(response) =
-                    try_dispatch_session_files(&state, &session_id, &route, &query).await?
+                    try_dispatch_session_files(state, &session_id, &route, &query).await?
                 {
-                    return Ok(Json(response));
+                    return Ok(redacted_json_response(response, policy));
                 }
             }
         }
     }
 
-    let context = resolve_session_file_context(
-        &state,
-        &tenant_ctx,
-        &session_id,
-        query.snapshot_id.as_deref(),
-    )
-    .await;
+    let context =
+        resolve_session_file_context(state, tenant_ctx, &session_id, query.snapshot_id.as_deref())
+            .await;
     let context = match context {
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
-            let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-            return list_git_worktree_session_files(&internal_session.session, query).map(Json);
+            let internal_session = require_tenant_session(state, tenant_ctx, &session_id).await?;
+            return list_git_worktree_session_files(&internal_session.session, query)
+                .map(|response| redacted_json_response(response, policy));
         }
         Err(err) => return Err(err),
     };
@@ -4052,7 +4117,7 @@ pub async fn list_session_files(
                         .is_some_and(|old_path| path_matches_filter(old_path, filter))
             })
         })
-        .map(|file| session_file_metadata(&state, &context, file))
+        .map(|file| session_file_metadata(state, &context, file))
         .collect::<ServerResult<Vec<_>>>()?;
     items.sort_by(|left, right| left.path.cmp(&right.path));
 
@@ -4067,15 +4132,18 @@ pub async fn list_session_files(
     let next_page = (end < total).then_some(page + 1);
     let paged_items = items[start..end].to_vec();
 
-    Ok(Json(ListSessionFilesResponse {
-        items: paged_items,
-        total,
-        page,
-        per_page,
-        next_page,
-        base_snapshot: context.base_snapshot,
-        snapshot: context.snapshot,
-    }))
+    Ok(redacted_json_response(
+        ListSessionFilesResponse {
+            items: paged_items,
+            total,
+            page,
+            per_page,
+            next_page,
+            base_snapshot: context.base_snapshot,
+            snapshot: context.snapshot,
+        },
+        policy,
+    ))
 }
 
 async fn try_dispatch_session_files(
@@ -4471,13 +4539,60 @@ pub async fn read_session_file_content(
     Query(query): Query<SessionFileQuery>,
     headers: HeaderMap,
 ) -> ServerResult<Response> {
+    // S2: owner scope — no redaction. The redacting seam is `..._scoped`.
+    read_session_file_content_scoped(
+        &tenant_ctx,
+        &state,
+        session_id,
+        path,
+        query,
+        headers,
+        RedactionPolicy::None,
+    )
+    .await
+}
+
+/// Redact a raw file body under `policy`, adjusting the reported size. Binary
+/// (non-UTF-8) content and the [`RedactionPolicy::None`] owner path are returned
+/// untouched (zero-overhead). Redaction milestone **S2**.
+fn maybe_redact_file_bytes(bytes: Vec<u8>, policy: RedactionPolicy) -> Vec<u8> {
+    if policy == RedactionPolicy::None {
+        return bytes;
+    }
+    match std::str::from_utf8(&bytes) {
+        Ok(text) => match ah_rest_api_contract::redaction::redact_text(text, policy) {
+            std::borrow::Cow::Borrowed(_) => bytes,
+            std::borrow::Cow::Owned(scrubbed) => scrubbed.into_bytes(),
+        },
+        // Binary content: no text redaction applies.
+        Err(_) => bytes,
+    }
+}
+
+/// Redaction milestone **S2**: policy-aware raw file-content builder. The public
+/// handler passes [`RedactionPolicy::None`] (behavior unchanged this stage); a
+/// later stage wires an external viewer scope to a redacting policy so file
+/// bodies are scrubbed. See [`maybe_redact_file_bytes`].
+#[allow(clippy::too_many_arguments)]
+async fn read_session_file_content_scoped(
+    tenant_ctx: &TenantContext,
+    state: &AppState,
+    session_id: String,
+    path: String,
+    query: SessionFileQuery,
+    headers: HeaderMap,
+    policy: RedactionPolicy,
+) -> ServerResult<Response> {
     let requested_path = normalize_session_request_path(&path)?;
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session(state, tenant_ctx, &session_id).await?;
     if query.snapshot_id.is_none() {
         if let Some(router) = state.executor_session_router.as_ref() {
             if let Some(route) = router.route_session(&session_id).await {
+                // S2 note: the executor-dispatched raw body is an opaque
+                // `Response`; wiring its redaction is deferred with the rest of
+                // the external-scope wiring. This stage only passes `None`.
                 if let Some(response) = try_dispatch_session_file_content(
-                    &state,
+                    state,
                     &session_id,
                     &requested_path,
                     &route,
@@ -4491,17 +4606,15 @@ pub async fn read_session_file_content(
         }
     }
 
-    let context = resolve_session_file_context(
-        &state,
-        &tenant_ctx,
-        &session_id,
-        query.snapshot_id.as_deref(),
-    )
-    .await;
+    let context =
+        resolve_session_file_context(state, tenant_ctx, &session_id, query.snapshot_id.as_deref())
+            .await;
     let context = match context {
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
-            let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+            let internal_session = require_tenant_session(state, tenant_ctx, &session_id).await?;
+            // S2 note: git-worktree fallback returns a `Response`; its redaction
+            // is deferred with the external-scope wiring (this stage passes None).
             return read_git_worktree_session_file_content(
                 &internal_session.session,
                 &requested_path,
@@ -4514,11 +4627,21 @@ pub async fn read_session_file_content(
         .agentfs_snapshots
         .read_snapshot_file(&context.snapshot.id, &requested_path)?;
 
+    // Owner path (`None`) is byte-identical to pre-change: same bytes, same
+    // reported size. Only a redacting policy re-derives the size from the
+    // scrubbed body.
+    let (bytes, size_bytes) = if policy == RedactionPolicy::None {
+        (file.bytes, file.size_bytes)
+    } else {
+        let scrubbed = maybe_redact_file_bytes(file.bytes, policy);
+        let len = scrubbed.len() as u64;
+        (scrubbed, len)
+    };
     raw_file_response(
         &headers,
-        file.bytes,
+        bytes,
         &file.content_type,
-        file.size_bytes,
+        size_bytes,
         &[
             ("x-ah-session-id", session_id),
             ("x-ah-snapshot-id", file.snapshot_id),
@@ -4533,14 +4656,38 @@ pub async fn get_session_file_diff(
     State(state): State<AppState>,
     Path((session_id, path)): Path<(String, String)>,
     Query(query): Query<SessionFileDiffQuery>,
-) -> ServerResult<Json<SessionFileDiffResponse>> {
+) -> ServerResult<Response> {
+    // S2: owner scope — no redaction. The redacting seam is `..._scoped`.
+    get_session_file_diff_scoped(
+        &tenant_ctx,
+        &state,
+        session_id,
+        path,
+        query,
+        RedactionPolicy::None,
+    )
+    .await
+}
+
+/// Redaction milestone **S2**: policy-aware `get_session_file_diff` builder.
+/// The public handler passes [`RedactionPolicy::None`] (behavior unchanged this
+/// stage); a later stage wires an external viewer scope to a redacting policy
+/// so the diff hunk / paths are scrubbed. See [`redacted_json_response`].
+async fn get_session_file_diff_scoped(
+    tenant_ctx: &TenantContext,
+    state: &AppState,
+    session_id: String,
+    path: String,
+    query: SessionFileDiffQuery,
+    policy: RedactionPolicy,
+) -> ServerResult<Response> {
     let requested_path = normalize_session_request_path(&path)?;
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session(state, tenant_ctx, &session_id).await?;
     if query.snapshot_id.is_none() {
         if let Some(router) = state.executor_session_router.as_ref() {
             if let Some(route) = router.route_session(&session_id).await {
                 if let Some(diff) = try_dispatch_session_file_diff(
-                    &state,
+                    state,
                     &session_id,
                     &requested_path,
                     &route,
@@ -4548,29 +4695,25 @@ pub async fn get_session_file_diff(
                 )
                 .await?
                 {
-                    return Ok(Json(diff));
+                    return Ok(redacted_json_response(diff, policy));
                 }
             }
         }
     }
 
-    let context = resolve_session_file_context(
-        &state,
-        &tenant_ctx,
-        &session_id,
-        query.snapshot_id.as_deref(),
-    )
-    .await;
+    let context =
+        resolve_session_file_context(state, tenant_ctx, &session_id, query.snapshot_id.as_deref())
+            .await;
     let context = match context {
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
-            let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+            let internal_session = require_tenant_session(state, tenant_ctx, &session_id).await?;
             return get_git_worktree_session_file_diff(
                 &internal_session.session,
                 &requested_path,
                 query,
             )
-            .map(Json);
+            .map(|diff| redacted_json_response(diff, policy));
         }
         Err(err) => return Err(err),
     };
@@ -4590,22 +4733,25 @@ pub async fn get_session_file_diff(
         ))
     })?;
 
-    Ok(Json(SessionFileDiffResponse {
-        path: stat.path.clone(),
-        old_path: stat.old_path.clone(),
-        status: stat.status.clone(),
-        diff: chunk,
-        lines_added: stat.lines_added,
-        lines_removed: stat.lines_removed,
-        binary: stat.binary,
-        context_lines: query
-            .context
-            .unwrap_or(SESSION_FILE_DEFAULT_CONTEXT)
-            .min(SESSION_FILE_MAX_CONTEXT),
-        session_id,
-        base_snapshot: context.base_snapshot,
-        snapshot: context.snapshot,
-    }))
+    Ok(redacted_json_response(
+        SessionFileDiffResponse {
+            path: stat.path.clone(),
+            old_path: stat.old_path.clone(),
+            status: stat.status.clone(),
+            diff: chunk,
+            lines_added: stat.lines_added,
+            lines_removed: stat.lines_removed,
+            binary: stat.binary,
+            context_lines: query
+                .context
+                .unwrap_or(SESSION_FILE_DEFAULT_CONTEXT)
+                .min(SESSION_FILE_MAX_CONTEXT),
+            session_id,
+            base_snapshot: context.base_snapshot,
+            snapshot: context.snapshot,
+        },
+        policy,
+    ))
 }
 
 async fn resolve_session_file_context(
@@ -7325,8 +7471,8 @@ pub async fn stream_session_events(
     // grantee via the `/s/<id>` permalink route (see `handlers::sharing`); here
     // the scope is still selected explicitly so the owner timeline and any
     // authenticated caller can exercise the redaction path directly.
-    let redact = viewer_scope_redacts(&query);
-    build_session_event_sse(&state, &session_id, after, redact).await
+    let policy = viewer_scope_redacts(&query);
+    build_session_event_sse(&state, &session_id, after, policy).await
 }
 
 /// Build the session-events SSE stream (history replay from the durable cursor
@@ -7342,7 +7488,7 @@ pub(crate) async fn build_session_event_sse(
     state: &AppState,
     session_id: &str,
     after: usize,
-    redact: bool,
+    redact: RedactionPolicy,
 ) -> ServerResult<Sse<SessionSseStream>> {
     // IMPORTANT: Subscribe to the live broadcaster BEFORE fetching history.
     // This closes the race where events are broadcast after we fetch history
@@ -7734,7 +7880,7 @@ fn legacy_ahr_tail_stream(
     events_path: PathBuf,
     session_id: String,
     next_cursor: usize,
-    redact: bool,
+    redact: RedactionPolicy,
 ) -> SessionSseStream {
     Box::pin(stream::unfold(
         (events_path, session_id, next_cursor, false),
@@ -7789,14 +7935,14 @@ fn session_event_is_terminal(event: &SessionEvent) -> bool {
     }
 }
 
-fn session_event_to_sse(event: SessionEvent, redact: bool) -> Result<Event, Infallible> {
+fn session_event_to_sse(event: SessionEvent, redact: RedactionPolicy) -> Result<Event, Infallible> {
     session_event_to_sse_inner(None, event, redact)
 }
 
 pub(crate) fn session_event_to_sse_with_id(
     cursor: usize,
     event: SessionEvent,
-    redact: bool,
+    redact: RedactionPolicy,
 ) -> Result<Event, Infallible> {
     session_event_to_sse_inner(Some(cursor), event, redact)
 }
@@ -7804,7 +7950,7 @@ pub(crate) fn session_event_to_sse_with_id(
 fn session_event_to_sse_inner(
     cursor: Option<usize>,
     event: SessionEvent,
-    redact: bool,
+    redact: RedactionPolicy,
 ) -> Result<Event, Infallible> {
     let payload = public_session_event_json_scoped(&event, redact).to_string();
     let event = Event::default().event("session").data(payload);
@@ -7820,12 +7966,16 @@ fn session_event_to_sse_inner(
 /// the owner's own timeline sends neither and sees the unredacted stream. The
 /// M6 capability-token resolution will set this scope server-side for a grantee
 /// so it can never be downgraded by the client.
-fn viewer_scope_redacts(query: &HashMap<String, String>) -> bool {
+fn viewer_scope_redacts(query: &HashMap<String, String>) -> RedactionPolicy {
     let view_shared = query.get("view").is_some_and(|v| v.eq_ignore_ascii_case("shared"));
     let redact_secrets = query
         .get("redact")
         .is_some_and(|v| v.eq_ignore_ascii_case("secrets") || v.eq_ignore_ascii_case("true"));
-    view_shared || redact_secrets
+    if view_shared || redact_secrets {
+        RedactionPolicy::SecretsOnly
+    } else {
+        RedactionPolicy::None
+    }
 }
 
 /// Session-Sharing M4: render the public event JSON for a viewer scope. When
@@ -7835,12 +7985,10 @@ fn viewer_scope_redacts(query: &HashMap<String, String>) -> bool {
 /// untouched. See `ah_rest_api_contract::redaction`.
 pub(crate) fn public_session_event_json_scoped(
     event: &SessionEvent,
-    redact: bool,
+    redact: RedactionPolicy,
 ) -> serde_json::Value {
     let mut value = public_session_event_json(event);
-    if redact {
-        ah_rest_api_contract::redaction::redact_json_in_place(&mut value);
-    }
+    redact_value(&mut value, redact);
     value
 }
 
@@ -7963,11 +8111,16 @@ pub async fn get_session_events_history(
     let oldest_timestamp = page.first().map(|e| e.timestamp()).unwrap_or(0);
 
     // Session-Sharing M4: a shared/grantee history view is redaction-filtered.
-    let redact = query.view.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("shared"))
+    let redact = if query.view.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("shared"))
         || query
             .redact
             .as_deref()
-            .is_some_and(|v| v.eq_ignore_ascii_case("secrets") || v.eq_ignore_ascii_case("true"));
+            .is_some_and(|v| v.eq_ignore_ascii_case("secrets") || v.eq_ignore_ascii_case("true"))
+    {
+        RedactionPolicy::SecretsOnly
+    } else {
+        RedactionPolicy::None
+    };
 
     // Serialize events in reverse chronological order (newest first)
     let events_json: Vec<serde_json::Value> =
@@ -8077,15 +8230,55 @@ pub async fn export_conversation(
     Path(session_id): Path<String>,
     Query(query): Query<ConversationExportQuery>,
 ) -> ServerResult<Response> {
+    // S2: owner scope — no redaction. The redacting seam is `..._scoped`.
+    export_conversation_scoped(
+        &tenant_ctx,
+        &state,
+        session_id,
+        query,
+        RedactionPolicy::None,
+    )
+    .await
+}
+
+/// Apply `policy` to a rendered conversation-export string. Under
+/// [`RedactionPolicy::None`] the input is returned untouched (owner path);
+/// otherwise secrets are scrubbed from the rendered output.
+///
+/// S4 note: this scrubs the *rendered* export (the coarser fallback documented
+/// for the conversation builder) rather than per-event JSON. The renderer
+/// consumes typed [`SessionEvent`] fields (not the public JSON the SSE path
+/// redacts), so output-level scrubbing is the pragmatic S2 seam and also covers
+/// the session header/prompt; moving to per-event parity is an S4 follow-up.
+fn redact_rendered_export(rendered: String, policy: RedactionPolicy) -> String {
+    match ah_rest_api_contract::redaction::redact_text(&rendered, policy) {
+        std::borrow::Cow::Borrowed(_) => rendered,
+        std::borrow::Cow::Owned(scrubbed) => scrubbed,
+    }
+}
+
+/// Redaction milestone **S2**: policy-aware conversation-export builder. The
+/// public handler passes [`RedactionPolicy::None`] (behavior unchanged this
+/// stage); a later stage wires an external viewer scope to a redacting policy.
+async fn export_conversation_scoped(
+    tenant_ctx: &TenantContext,
+    state: &AppState,
+    session_id: String,
+    query: ConversationExportQuery,
+    policy: RedactionPolicy,
+) -> ServerResult<Response> {
     let format = query.format.unwrap_or_else(|| "markdown".to_string()).to_ascii_lowercase();
-    let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let internal_session = require_tenant_session(state, tenant_ctx, &session_id).await?;
 
     let session = &internal_session.session;
-    let events = load_conversation_export_events(&state, &session_id).await;
+    let events = load_conversation_export_events(state, &session_id).await;
 
     match format.as_str() {
         "markdown" => {
-            let content = conversation_export::render_markdown(session, &events);
+            let content = redact_rendered_export(
+                conversation_export::render_markdown(session, &events),
+                policy,
+            );
             Ok(Json(ConversationExportResponse {
                 format,
                 content,
@@ -8094,7 +8287,8 @@ pub async fn export_conversation(
             .into_response())
         }
         "html" => {
-            let html = conversation_export::render_html(session, &events);
+            let html =
+                redact_rendered_export(conversation_export::render_html(session, &events), policy);
             Ok(raw_export_response(
                 StatusCode::OK,
                 "text/html; charset=utf-8",
@@ -8110,7 +8304,8 @@ pub async fn export_conversation(
                     "conversation PDF export renderer is not configured".to_string(),
                 ));
             };
-            let html = conversation_export::render_html(session, &events);
+            let html =
+                redact_rendered_export(conversation_export::render_html(session, &events), policy);
             let pdf = renderer
                 .render_pdf(&html)
                 .await
@@ -8664,7 +8859,12 @@ mod tests {
         registry.write_event(session_id, &running, 0).expect("seed initial AHR event");
 
         let events_path = crate::ahr_events::events_ahr_path(tmp.path(), session_id);
-        let mut tail = legacy_ahr_tail_stream(events_path, session_id.to_string(), 1, false);
+        let mut tail = legacy_ahr_tail_stream(
+            events_path,
+            session_id.to_string(),
+            1,
+            RedactionPolicy::None,
+        );
         let appended = SessionEvent::log(
             SessionLogLevel::Info,
             "recording-backed live event".to_string(),
@@ -9007,5 +9207,123 @@ mod tests {
             "traversal components must fail validation; log={}",
             log_path.display()
         );
+    }
+
+    // ── Redaction milestone S2 — builder seam redaction ──────────────────────
+    //
+    // These lock in that the builder-level redaction seams (`redacted_json_response`
+    // for the diff/snapshot/files JSON, `maybe_redact_file_bytes` for raw file
+    // bodies, `redact_rendered_export` for the conversation export) scrub planted
+    // secrets under `SecretsOnly` and leave the owner (`None`) path byte-identical.
+    // Reuses the same secret shapes as the contract redaction tests.
+
+    const S2_AWS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
+    const S2_GITHUB_TOKEN: &str = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+    async fn response_body_string(resp: Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read response body");
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[tokio::test]
+    async fn redacted_json_response_scrubs_diff_hunk_under_secrets_only() {
+        // A diff-hunk-shaped payload with a secret planted in the hunk text.
+        let value = json!({
+            "diff": format!("@@ -1 +1 @@\n-old\n+deploy with {S2_AWS_KEY}"),
+            "files": [{ "path": "src/deploy.sh" }],
+        });
+
+        let redacted = response_body_string(redacted_json_response(
+            value.clone(),
+            RedactionPolicy::SecretsOnly,
+        ))
+        .await;
+        assert!(
+            !redacted.contains(S2_AWS_KEY),
+            "SecretsOnly must scrub the planted key from the diff hunk; body={redacted}"
+        );
+
+        // Owner path: byte-identical to a plain `Json(value)` response and the
+        // secret survives (no traversal).
+        let owner =
+            response_body_string(redacted_json_response(value.clone(), RedactionPolicy::None))
+                .await;
+        let plain = response_body_string(Json(value).into_response()).await;
+        assert_eq!(owner, plain, "None must be byte-identical to Json(value)");
+        assert!(
+            owner.contains(S2_AWS_KEY),
+            "None must leave the secret untouched; body={owner}"
+        );
+    }
+
+    #[tokio::test]
+    async fn redacted_json_response_scrubs_snapshot_label_under_secrets_only() {
+        // A snapshot-list-shaped payload with a secret in a snapshot label.
+        let value = json!({
+            "snapshots": [
+                { "id": "s1", "label": format!("checkpoint before {S2_GITHUB_TOKEN}") },
+                { "id": "s2", "label": "benign label" },
+            ],
+        });
+
+        let redacted = response_body_string(redacted_json_response(
+            value.clone(),
+            RedactionPolicy::SecretsOnly,
+        ))
+        .await;
+        assert!(
+            !redacted.contains(S2_GITHUB_TOKEN),
+            "SecretsOnly must scrub the planted token from the snapshot label; body={redacted}"
+        );
+        assert!(
+            redacted.contains("benign label"),
+            "benign labels survive redaction; body={redacted}"
+        );
+
+        let owner =
+            response_body_string(redacted_json_response(value, RedactionPolicy::None)).await;
+        assert!(
+            owner.contains(S2_GITHUB_TOKEN),
+            "None must leave the snapshot label untouched; body={owner}"
+        );
+    }
+
+    #[test]
+    fn maybe_redact_file_bytes_scrubs_body_under_secrets_only() {
+        let body =
+            format!("export TOKEN={S2_GITHUB_TOKEN}\nexport AWS={S2_AWS_KEY}\n").into_bytes();
+
+        let redacted = maybe_redact_file_bytes(body.clone(), RedactionPolicy::SecretsOnly);
+        let text = String::from_utf8_lossy(&redacted);
+        assert!(
+            !text.contains(S2_GITHUB_TOKEN) && !text.contains(S2_AWS_KEY),
+            "SecretsOnly must scrub secrets from the file body; body={text}"
+        );
+
+        // Owner path: bytes returned unchanged (same allocation content).
+        let owner = maybe_redact_file_bytes(body.clone(), RedactionPolicy::None);
+        assert_eq!(owner, body, "None must return the file bytes unchanged");
+    }
+
+    #[test]
+    fn redact_rendered_export_scrubs_conversation_message_under_secrets_only() {
+        let rendered = format!(
+            "## Tool Result: Bash (ok)\n\n```\nran deploy using {S2_AWS_KEY}\n```\n\nbenign line\n"
+        );
+
+        let redacted = redact_rendered_export(rendered.clone(), RedactionPolicy::SecretsOnly);
+        assert!(
+            !redacted.contains(S2_AWS_KEY),
+            "SecretsOnly must scrub the planted key from the conversation export; body={redacted}"
+        );
+        assert!(
+            redacted.contains("benign line"),
+            "benign content survives; body={redacted}"
+        );
+
+        let owner = redact_rendered_export(rendered.clone(), RedactionPolicy::None);
+        assert_eq!(owner, rendered, "None must leave the export unchanged");
     }
 }

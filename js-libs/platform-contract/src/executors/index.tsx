@@ -28,6 +28,8 @@ export type { ExecutorApi };
 export interface ExecutorsPageProps {
   api: ExecutorApi;
   orgId: string;
+  managedExecutorsEnabled?: boolean;
+  byoExecutorsEnabled?: boolean;
 }
 
 export function ExecutorsPage(_props: ExecutorsPageProps): JSX.Element {

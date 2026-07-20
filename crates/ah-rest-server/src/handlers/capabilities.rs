@@ -47,6 +47,10 @@ pub struct ExecutorsListResponse {
 pub async fn list_agents() -> ServerResult<Json<AgentsListResponse>> {
     let agents = vec![
         AgentCapability {
+            agent_type: "codex".to_string(),
+            versions: vec!["latest".to_string()],
+        },
+        AgentCapability {
             agent_type: "claude-code".to_string(),
             versions: vec!["latest".to_string()],
         },
@@ -195,4 +199,20 @@ async fn list_executors_legacy(
         page,
         per_page,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn agent_catalog_includes_codex_for_webui_byo_tasks() {
+        let Json(response) = list_agents().await.expect("list agent capabilities");
+        assert!(
+            response.items.iter().any(|agent| {
+                agent.agent_type == "codex" && agent.versions.iter().any(|v| v == "latest")
+            }),
+            "the WebUI catalog must expose Codex latest for an enrolled BYO executor"
+        );
+    }
 }

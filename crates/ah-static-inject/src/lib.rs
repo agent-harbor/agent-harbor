@@ -127,8 +127,15 @@ pub use elf_loader::{LoadedImage, RelocStats, inject_runtime, spawn_and_inject};
 
 /// SBI-M4a external ptrace execve-supervisor: stay attached as the tracer of a
 /// static (LD_PRELOAD-immune) target and rewrite `execve`/`execveat` to a
-/// substitute image per a pluggable policy.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+/// substitute image per a pluggable policy. Arch-agnostic supervise loop over
+/// the arch-mapped register file / syscall numbers: x86_64 (reference, `rax ==
+/// -ENOSYS` entry heuristic) and aarch64 (`PTRACE_GETREGSET`/`NT_PRSTATUS`
+/// registers, execve=221/execveat=281, `PTRACE_GET_SYSCALL_INFO` entry/exit
+/// disambiguation) both compile this module.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub mod supervisor;
 
 /// SBI-H4b exec-chain follower: spawn a wrapped agent (grok's `bin/grok → bwrap
@@ -149,7 +156,10 @@ pub mod exec_follow;
 ))]
 pub use exec_follow::{FollowedExec, spawn_and_follow_to_terminal_exec};
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub use supervisor::{ExecDecision, ExecEvent, ExecPolicy, ExecSupervisor, SuperviseOutcome};
 
 /// SBI-H1 hybrid-mode primary interception: driver-side orchestration of scan +

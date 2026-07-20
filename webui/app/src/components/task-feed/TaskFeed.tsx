@@ -23,6 +23,7 @@ type TaskFeedProps = {
   initialSessions?: SessionsResponse;
   initialTasks?: TasksResponse;
   initialDrafts?: DraftTask[];
+  availableModels?: string[];
 };
 
 function initialSessionsKey(data: SessionsResponse | undefined): string | undefined {
@@ -184,7 +185,7 @@ export const TaskFeed = (props: TaskFeedProps) => {
         }}
       >
         <div class="p-4">
-          <TaskFeedDraftsSection />
+          <TaskFeedDraftsSection availableModels={props.availableModels ?? []} />
 
           <Show
             when={(props.initialTasks?.tasks.length ?? 0) > 0}

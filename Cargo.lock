@@ -1800,6 +1800,7 @@ name = "ah-extras"
 version = "0.4.0"
 dependencies = [
  "ah-domain-types",
+ "ah-org-context",
  "ah-vault-crypto",
  "anyhow",
  "blake3",
@@ -2393,6 +2394,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-org-context"
+version = "0.4.0"
+dependencies = [
+ "ah-rest-api-contract",
+ "serde",
+ "thiserror 1.0.69",
+ "toml 0.8.2",
+]
+
+[[package]]
 name = "ah-output-guard"
 version = "0.4.0"
 dependencies = [
@@ -2749,6 +2760,7 @@ dependencies = [
  "ah-logging",
  "ah-manager-agent",
  "ah-notification-routing",
+ "ah-org-context",
  "ah-platform-api",
  "ah-recorder",
  "ah-repo",
@@ -2787,6 +2799,7 @@ dependencies = [
  "ethereum_ssz",
  "fuser",
  "futures",
+ "hex",
  "httpdate",
  "hyper 1.10.1",
  "jsonwebtoken 10.4.0",

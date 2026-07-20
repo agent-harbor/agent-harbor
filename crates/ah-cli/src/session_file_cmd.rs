@@ -9,13 +9,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ah_agents::session_watchers::{
-    ClaudeCodeSessionWatcher, CodexSessionWatcher, GooseSessionWatcher, GrokSessionWatcher,
-    OpenCodeSessionWatcher, SessionFileEvent, SessionFileWatcher, create_watcher_for_path,
-    infer_agent_type_from_path,
+    ClaudeCodeSessionWatcher, CodexSessionWatcher, GeminiSessionWatcher, GooseSessionWatcher,
+    GrokSessionWatcher, OpenCodeSessionWatcher, QwenSessionWatcher, SessionFileEvent,
+    SessionFileWatcher, create_watcher_for_path, infer_agent_type_from_path,
 };
 use ah_agents::{
-    ClaudeCodeSessionWriter, CodexSessionWriter, GooseSessionWriter, GrokSessionWriter,
-    OpenCodeSessionWriter,
+    ClaudeCodeSessionWriter, CodexSessionWriter, GeminiSessionWriter, GooseSessionWriter,
+    GrokSessionWriter, OpenCodeSessionWriter, QwenSessionWriter,
 };
 use ah_core::{
     AgentSessionWriter, AgentType, FileModificationType, ObservedEvent, ObservedEventKind,
@@ -128,6 +128,8 @@ pub enum SessionFileAgent {
     Goose,
     Opencode,
     Grok,
+    Gemini,
+    Qwen,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -893,6 +895,8 @@ async fn create_watcher(
             SessionFileAgent::Goose => Box::new(GooseSessionWatcher::new(path.to_path_buf())),
             SessionFileAgent::Opencode => Box::new(OpenCodeSessionWatcher::new(path.to_path_buf())),
             SessionFileAgent::Grok => Box::new(GrokSessionWatcher::new(path.to_path_buf())),
+            SessionFileAgent::Gemini => Box::new(GeminiSessionWatcher::new(path.to_path_buf())),
+            SessionFileAgent::Qwen => Box::new(QwenSessionWatcher::new(path.to_path_buf())),
         };
         return Ok((watcher, agent));
     }
@@ -1055,6 +1059,10 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
             file_name == "opencode-stable.db" || extension == "json" || extension == "db"
         }
         SessionFileAgent::Grok => file_name == "chat_history.jsonl",
+        SessionFileAgent::Gemini => file_name.starts_with("session-") && extension == "jsonl",
+        // Qwen names its session file `<sessionId>.jsonl` (a UUID); accept any
+        // `.jsonl` under a qwen chats dir. See QwenSessionWriter STEP-0 notes.
+        SessionFileAgent::Qwen => extension == "jsonl",
     }
 }
 
@@ -1072,6 +1080,8 @@ fn writer_for_agent(
         SessionFileAgent::Goose => Box::new(GooseSessionWriter::new()),
         SessionFileAgent::Opencode => Box::new(OpenCodeSessionWriter::new()),
         SessionFileAgent::Grok => Box::new(GrokSessionWriter::new()),
+        SessionFileAgent::Gemini => Box::new(GeminiSessionWriter::new()),
+        SessionFileAgent::Qwen => Box::new(QwenSessionWriter::new()),
     }
 }
 
@@ -1410,8 +1420,10 @@ impl SessionFileAgent {
             "goose" => Ok(Self::Goose),
             "opencode" => Ok(Self::Opencode),
             "grok" => Ok(Self::Grok),
+            "gemini" => Ok(Self::Gemini),
+            "qwen" => Ok(Self::Qwen),
             _ => bail!(
-                "unsupported session export format `{format}`; expected claude-code, codex, opencode, goose, or grok"
+                "unsupported session export format `{format}`; expected claude-code, codex, opencode, goose, grok, gemini, or qwen"
             ),
         }
     }
@@ -1423,6 +1435,8 @@ impl SessionFileAgent {
             SessionFileAgent::Goose => "goose",
             SessionFileAgent::Opencode => "opencode",
             SessionFileAgent::Grok => "grok",
+            SessionFileAgent::Gemini => "gemini",
+            SessionFileAgent::Qwen => "qwen",
         }
     }
 
@@ -1433,6 +1447,8 @@ impl SessionFileAgent {
             SessionFileAgent::Goose => "jsonl",
             SessionFileAgent::Opencode => "json",
             SessionFileAgent::Grok => "jsonl",
+            SessionFileAgent::Gemini => "jsonl",
+            SessionFileAgent::Qwen => "jsonl",
         }
     }
 
@@ -1443,6 +1459,8 @@ impl SessionFileAgent {
             SessionFileAgent::Goose => AgentType::Goose,
             SessionFileAgent::Opencode => AgentType::OpenCode,
             SessionFileAgent::Grok => AgentType::Grok,
+            SessionFileAgent::Gemini => AgentType::Gemini,
+            SessionFileAgent::Qwen => AgentType::Qwen,
         }
     }
 
@@ -1453,6 +1471,8 @@ impl SessionFileAgent {
             AgentType::Goose => Some(SessionFileAgent::Goose),
             AgentType::OpenCode => Some(SessionFileAgent::Opencode),
             AgentType::Grok => Some(SessionFileAgent::Grok),
+            AgentType::Gemini => Some(SessionFileAgent::Gemini),
+            AgentType::Qwen => Some(SessionFileAgent::Qwen),
             AgentType::MockAgent | AgentType::Unknown(_) => None,
         }
     }

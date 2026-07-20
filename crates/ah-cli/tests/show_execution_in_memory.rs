@@ -42,7 +42,10 @@ async fn full_session_over_duplex() {
     // Pre-seed backlog so a late-joining client sees prior output.
     {
         let mut bg = backlog.lock().expect("lock");
-        bg.push(ServerToFollower::PtyData(b"backlog-bytes\n".to_vec()).to_length_prefixed_bytes());
+        bg.push(
+            ServerToFollower::PtyData(b"backlog-bytes\n".to_vec()).to_length_prefixed_bytes(),
+            b"backlog-bytes\n".len(),
+        );
     }
 
     let hub = Arc::new(SessionHub {
@@ -205,6 +208,7 @@ async fn predictive_echo_renders_before_delayed_server_echo_and_reconciles() {
                 prediction_transport: PredictionTransport::RemoteViaDaemon,
                 prediction_threshold: Duration::from_millis(15),
                 prediction_rtt_timeout: Duration::from_secs(1),
+                backlog_floor_tx: None,
             },
         )
         .await

@@ -411,10 +411,31 @@ pub fn default_mitm_proxy_env(listen_addr: SocketAddr) -> HashMap<String, String
 ///
 /// Stores already-length-prefixed `TaskManagerMessage` byte frames so they
 /// can be replayed verbatim to late-joining followers without re-encoding.
+///
+/// # Recording-byte offset accounting (Session-Sharing M14)
+///
+/// Alongside the wire-framed bytes, the backlog tracks each frame's *raw PTY
+/// output byte count* (`data.len()` for `PtyData`, `0` for control frames like
+/// resize/exit). Summing raw counts reproduces the recording's `global_byte_off`
+/// coordinate — the same coordinate a moment's `anchor_byte` lives in — because
+/// every `PtyData` frame carries exactly the bytes appended to the recording as
+/// a `RecData`. From this the backlog derives:
+///
+/// - [`Self::total_raw_bytes`]: cumulative raw PTY bytes ever pushed (monotonic).
+/// - [`Self::earliest_raw_offset`]: absolute recording-byte offset of the
+///   earliest surviving byte, advanced by each evicted frame's raw count. This
+///   is the value advertised to a freshly-attached follower as its
+///   `earliest_buffered_byte` seek floor.
 #[derive(Default)]
 pub struct SessionBacklog {
-    frames: VecDeque<(Vec<u8>, usize)>,
+    /// `(wire-framed bytes, framed len, raw PTY byte count)` per frame.
+    frames: VecDeque<(Vec<u8>, usize, usize)>,
     total_bytes: usize,
+    /// Cumulative raw PTY output bytes evicted from the front of the ring; this
+    /// equals the recording-byte offset of the earliest surviving byte.
+    earliest_raw_offset: u64,
+    /// Cumulative raw PTY output bytes ever appended (== recording `global_byte_off`).
+    total_raw_bytes: u64,
     max_frames: usize,
     max_bytes: usize,
 }
@@ -425,30 +446,53 @@ impl SessionBacklog {
         Self {
             frames: VecDeque::new(),
             total_bytes: 0,
+            earliest_raw_offset: 0,
+            total_raw_bytes: 0,
             max_frames,
             max_bytes,
         }
     }
 
-    /// Append a fully-framed (length-prefixed) byte sequence to the
-    /// backlog, evicting oldest entries to satisfy the retention limits.
-    pub fn push(&mut self, frame: Vec<u8>) {
+    /// Append a fully-framed (length-prefixed) byte sequence to the backlog,
+    /// evicting oldest entries to satisfy the retention limits.
+    ///
+    /// `raw_bytes` is the number of raw PTY output bytes this frame represents in
+    /// the recording's `Data` coordinate — `data.len()` for a `PtyData` frame,
+    /// `0` for control frames (resize/exit). Passing the wrong value would skew
+    /// the advertised [`Self::earliest_raw_offset`] floor.
+    pub fn push(&mut self, frame: Vec<u8>, raw_bytes: usize) {
         let len = frame.len();
-        self.frames.push_back((frame, len));
+        self.frames.push_back((frame, len, raw_bytes));
         self.total_bytes = self.total_bytes.saturating_add(len);
+        self.total_raw_bytes = self.total_raw_bytes.saturating_add(raw_bytes as u64);
         self.evict();
     }
 
     /// Return a clone of all currently retained frames, in arrival order.
     /// Used by `serve_follower` to replay the backlog to a new follower.
     pub fn snapshot(&self) -> Vec<Vec<u8>> {
-        self.frames.iter().map(|(f, _)| f.clone()).collect()
+        self.frames.iter().map(|(f, _, _)| f.clone()).collect()
+    }
+
+    /// The recording-byte offset of the earliest PTY output byte still present
+    /// in the backlog (Session-Sharing M14). Advertised to a freshly-attached
+    /// follower as its pre-backlog seek floor. `0` until eviction begins.
+    pub fn earliest_raw_offset(&self) -> u64 {
+        self.earliest_raw_offset
+    }
+
+    /// Cumulative raw PTY output bytes ever appended — equals the recording's
+    /// `global_byte_off` and the live tail's `anchor_byte` coordinate.
+    pub fn total_raw_bytes(&self) -> u64 {
+        self.total_raw_bytes
     }
 
     fn evict(&mut self) {
         while self.frames.len() > self.max_frames || self.total_bytes > self.max_bytes {
-            if let Some((_, len)) = self.frames.pop_front() {
+            if let Some((_, len, raw_bytes)) = self.frames.pop_front() {
                 self.total_bytes = self.total_bytes.saturating_sub(len);
+                self.earliest_raw_offset =
+                    self.earliest_raw_offset.saturating_add(raw_bytes as u64);
             } else {
                 break;
             }
@@ -565,6 +609,10 @@ impl SessionSocket {
 
     /// Broadcast PTY data to all connected followers
     fn broadcast_data(&self, data: Vec<u8>) {
+        // Raw PTY byte count for the backlog's recording-byte-offset accounting
+        // (Session-Sharing M14): this is exactly what the recording appends as a
+        // `RecData`, so it advances `global_byte_off` / `anchor_byte` in lockstep.
+        let raw_bytes = data.len();
         let msg = TaskManagerMessage::PtyData(data);
         let framed = msg.to_length_prefixed_bytes();
         // Hold the backlog lock across both the push and the tx.send. A
@@ -575,7 +623,7 @@ impl SessionSocket {
         // where a frame broadcast between a follower's snapshot and
         // subscribe is silently lost.
         if let Ok(mut bg) = self.backlog.lock() {
-            bg.push(framed.clone());
+            bg.push(framed.clone(), raw_bytes);
             match self.tx.send(framed) {
                 Ok(n) => {
                     trace!("Broadcast sent to {} receivers", n);
@@ -593,7 +641,8 @@ impl SessionSocket {
         let msg = TaskManagerMessage::PtyResize((cols, rows));
         let framed = msg.to_length_prefixed_bytes();
         if let Ok(mut bg) = self.backlog.lock() {
-            bg.push(framed.clone());
+            // Control frame — carries no raw PTY output bytes.
+            bg.push(framed.clone(), 0);
             let _ = self.tx.send(framed);
         }
     }
@@ -608,7 +657,8 @@ impl SessionSocket {
         let msg = TaskManagerMessage::PtyExit(code);
         let framed = msg.to_length_prefixed_bytes();
         if let Ok(mut bg) = self.backlog.lock() {
-            bg.push(framed.clone());
+            // Control frame — carries no raw PTY output bytes.
+            bg.push(framed.clone(), 0);
             let _ = self.tx.send(framed);
         }
     }
@@ -794,18 +844,38 @@ async fn serve_follower_inner<S>(
     // already-length-prefixed `TaskManagerMessage` bytes, which is exactly
     // the [`ServerToFollower`] wire encoding, so we can write them as-is
     // without re-encoding.
-    let (frames, mut rx) = match backlog.lock() {
+    let (backlog_floor, frames, mut rx) = match backlog.lock() {
         Ok(bg) => {
             let rx = tx.subscribe();
+            let floor = bg.earliest_raw_offset();
             let frames = bg.snapshot();
-            (frames, rx)
+            (floor, frames, rx)
         }
         Err(_) => {
             warn!("Session backlog mutex poisoned; dropping follower");
             return;
         }
     };
-    debug!("Sending {} backlog frames to new follower", frames.len());
+
+    // Session-Sharing M14: advertise the recording-byte offset of the earliest
+    // byte in the backlog snapshot BEFORE the backlog frames. The follower sets
+    // this as its `earliest_buffered_byte` pre-backlog seek floor. Sending it
+    // first keeps the invariant "floor describes the bytes that follow". Older
+    // followers surface it as `ServerToFollower::Other` and ignore it.
+    let floor_frame = ServerToFollower::BacklogFloor {
+        recording_byte_offset: backlog_floor,
+    }
+    .to_length_prefixed_bytes();
+    if writer.write_all(&floor_frame).await.is_err() {
+        warn!("Failed to send backlog floor to follower, disconnecting");
+        return;
+    }
+
+    debug!(
+        backlog_floor,
+        "Sending {} backlog frames to new follower",
+        frames.len()
+    );
     for frame in frames {
         if writer.write_all(&frame).await.is_err() {
             warn!("Failed to send backlog frame to follower, disconnecting");
@@ -871,7 +941,8 @@ async fn serve_follower_inner<S>(
                 // backlog lock across both push and `tx.send`.
                 let frame = ServerToFollower::Resize { cols, rows }.to_length_prefixed_bytes();
                 if let Ok(mut bg) = backlog.lock() {
-                    bg.push(frame.clone());
+                    // Control frame — carries no raw PTY output bytes.
+                    bg.push(frame.clone(), 0);
                     let _ = tx.send(frame);
                 }
                 let _ = resize_tx.send((cols, rows));
@@ -990,6 +1061,26 @@ impl portable_pty::ChildKiller for NoopChildKiller {
     }
 }
 
+/// Session-Sharing M16: a terminal snapshot-moment injected into the recorder
+/// from outside the PTY event loop (the in-VM `AgentFsSnapshotTrigger`).
+///
+/// When an AgentFS filesystem snapshot is captured, the trigger sends one of
+/// these so the recorder writes a correlated terminal `RecSnapshot` into the
+/// MAIN recording (`events.ahr`) at the current PTY byte anchor. The `label`
+/// carries the AgentFS snapshot id encoded via
+/// `ah_rest_api_contract::encode_fs_snapshot_moment_label`, so the M13
+/// moment-index renderer can decode the correlation back out. Keeping this type
+/// contract-agnostic (a plain label string) avoids a dependency edge from the
+/// recorder onto the label convention.
+#[derive(Debug, Clone)]
+pub struct RecorderSnapshotMoment {
+    /// The terminal moment label (carries the encoded AgentFS snapshot id).
+    pub label: String,
+    /// Snapshot timestamp in nanoseconds since the UNIX epoch. `None` lets the
+    /// recorder stamp it at write time.
+    pub ts_ns: Option<u64>,
+}
+
 /// Passthrough recorder for PTY command execution with session socket support
 pub struct PassthroughRecorder {
     #[allow(dead_code)]
@@ -998,6 +1089,12 @@ pub struct PassthroughRecorder {
     pty_source: Option<PtySource>,
     inject_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     resize_rx: mpsc::UnboundedReceiver<(u16, u16)>,
+    /// Session-Sharing M16: externally-injected terminal snapshot-moments
+    /// (in-VM AgentFS-snapshot correlation). `None` until a caller installs a
+    /// receiver via [`PassthroughRecorder::set_snapshot_receiver`] before
+    /// [`PassthroughRecorder::run`]; the host/leader recorder leaves it unset so
+    /// its existing snapshot behavior is unchanged.
+    snapshot_rx: Option<mpsc::UnboundedReceiver<RecorderSnapshotMoment>>,
     running: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
 }
@@ -1122,9 +1219,21 @@ impl PassthroughRecorder {
             pty_source: Some(PtySource::Spawned(recording_session)),
             inject_rx,
             resize_rx,
+            snapshot_rx: None,
             running,
             shutdown_notify,
         })
+    }
+
+    /// Session-Sharing M16: install a receiver of externally-injected terminal
+    /// snapshot-moments (in-VM AgentFS-snapshot correlation). Call this after
+    /// [`PassthroughRecorder::start`] and before [`PassthroughRecorder::run`].
+    /// Each received [`RecorderSnapshotMoment`] causes the recorder to write a
+    /// correlated `RecSnapshot` into the main recording at the current PTY byte
+    /// anchor. Only the spawned-command event loop (`run_spawned`, the in-VM
+    /// path) consumes it.
+    pub fn set_snapshot_receiver(&mut self, rx: mpsc::UnboundedReceiver<RecorderSnapshotMoment>) {
+        self.snapshot_rx = Some(rx);
     }
 
     /// Return a sendable handle that can stop this recorder from another task
@@ -1363,6 +1472,7 @@ impl PassthroughRecorder {
             pty_source: Some(PtySource::External { reader, writer }),
             inject_rx,
             resize_rx,
+            snapshot_rx: None,
             running,
             shutdown_notify,
         })
@@ -1538,6 +1648,7 @@ impl PassthroughRecorder {
             }),
             inject_rx,
             resize_rx,
+            snapshot_rx: None,
             running,
             shutdown_notify,
         })
@@ -1597,6 +1708,13 @@ impl PassthroughRecorder {
         let mut stats = RecordingStats::new();
         let mut inject_rx_open = true;
         let mut resize_rx_open = true;
+        // Session-Sharing M16: externally-injected terminal snapshot-moments
+        // (in-VM AgentFS-snapshot correlation). Taken out of `self` so the
+        // select loop can borrow it mutably; `None` for the host/leader path.
+        let mut snapshot_rx = self.snapshot_rx.take();
+        // AHR-local monotonic snapshot id for the RecSnapshot records this loop
+        // writes; the AgentFS snapshot id it correlates with rides on the label.
+        let mut next_correlated_snapshot_id: u64 = 1;
 
         // Main event loop - process PTY events, injected input, and resize events
         loop {
@@ -1646,6 +1764,47 @@ impl PassthroughRecorder {
                         None => {
                             resize_rx_open = false;
                             debug!("Follower resize channel closed; disabling resize branch");
+                        }
+                    }
+                }
+
+                // Session-Sharing M16: externally-injected terminal
+                // snapshot-moments (in-VM AgentFS-snapshot correlation). Write a
+                // correlated `RecSnapshot` into the MAIN recording at the current
+                // PTY byte anchor so the M13 moment index is non-empty for in-VM
+                // sessions and each moment carries its AgentFS snapshot id.
+                maybe_moment = async {
+                    match snapshot_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending::<Option<RecorderSnapshotMoment>>().await,
+                    }
+                } => {
+                    match maybe_moment {
+                        Some(moment) => {
+                            let ts = moment.ts_ns.unwrap_or_else(crate::writer::now_ns);
+                            match session.process_snapshot_event_with_correlation(
+                                next_correlated_snapshot_id,
+                                Some(&moment.label),
+                                ts,
+                                None,
+                                0,
+                            ) {
+                                Ok(()) => {
+                                    debug!(
+                                        snapshot_id = next_correlated_snapshot_id,
+                                        label = %moment.label,
+                                        "Wrote correlated terminal snapshot-moment (M16)"
+                                    );
+                                    next_correlated_snapshot_id += 1;
+                                }
+                                Err(e) => {
+                                    error!(error = %e, "Failed to write correlated snapshot moment");
+                                }
+                            }
+                        }
+                        None => {
+                            debug!("Snapshot-moment channel closed; disabling snapshot branch");
+                            snapshot_rx = None;
                         }
                     }
                 }
@@ -2052,13 +2211,16 @@ mod tests {
     async fn test_session_backlog() {
         let mut backlog = SessionBacklog::new(10, 1024);
 
-        // Add some frames
+        // Add some frames (raw byte count == framed len here for simplicity).
         for i in 0..5 {
-            backlog.push(vec![i; 10]);
+            backlog.push(vec![i; 10], 10);
         }
 
         assert_eq!(backlog.frames.len(), 5);
         assert_eq!(backlog.total_bytes, 50);
+        assert_eq!(backlog.total_raw_bytes(), 50);
+        // Nothing evicted yet ⇒ the floor is still 0 (fully buffered).
+        assert_eq!(backlog.earliest_raw_offset(), 0);
 
         // Snapshot should return all frames
         let snapshot = backlog.snapshot();
@@ -2072,11 +2234,42 @@ mod tests {
 
         // Add more frames than max_frames
         for i in 0..10 {
-            backlog.push(vec![i; 5]);
+            backlog.push(vec![i; 5], 5);
         }
 
         // Should be capped at max_frames
         assert!(backlog.frames.len() <= 3);
+    }
+
+    /// Session-Sharing M14: the backlog advertises the recording-byte offset of
+    /// the earliest surviving byte, advancing it as frames are evicted. Control
+    /// frames (raw = 0) do not move the floor; the floor equals the sum of raw
+    /// bytes evicted and matches `total_raw_bytes - surviving_raw`.
+    #[tokio::test]
+    async fn test_session_backlog_earliest_raw_offset_tracks_eviction() {
+        // A tight byte budget forces eviction of the earliest data frames.
+        let mut backlog = SessionBacklog::new(1024, 40);
+
+        // Two PtyData frames of raw 10 and 15, then a control frame (raw 0),
+        // then a large PtyData frame that forces the earlier ones out.
+        backlog.push(vec![0u8; 10], 10); // absolute [0, 10)
+        backlog.push(vec![1u8; 15], 15); // absolute [10, 25)
+        backlog.push(vec![2u8; 6], 0); // control frame, no raw bytes
+        assert_eq!(backlog.earliest_raw_offset(), 0, "no eviction yet");
+        assert_eq!(backlog.total_raw_bytes(), 25);
+
+        // Push a big frame so the ring exceeds 40 framed bytes and evicts the
+        // two earliest data frames (raw 10 + 15 = 25) and the control frame.
+        backlog.push(vec![3u8; 30], 30); // absolute [25, 55)
+
+        // The earliest surviving byte is now at recording-byte offset 25 — the
+        // sum of the evicted data frames' raw counts (the control frame added 0).
+        assert_eq!(
+            backlog.earliest_raw_offset(),
+            25,
+            "floor = sum of evicted raw PTY bytes"
+        );
+        assert_eq!(backlog.total_raw_bytes(), 55);
     }
 
     #[test]
@@ -2185,6 +2378,106 @@ mod tests {
             elapsed < Duration::from_secs(8),
             "recorder shutdown should beat the child command's natural 30s exit; elapsed={elapsed:?}"
         );
+    }
+
+    /// Session-Sharing M16 (part A): an externally-injected terminal
+    /// snapshot-moment (the in-VM `AgentFsSnapshotTrigger` path) is written into
+    /// the MAIN recording as a `RecSnapshot`, correlated with its AgentFS
+    /// snapshot id via the encoded label and anchored at the current PTY byte
+    /// offset. This is the recorder-side wiring that makes the in-VM (M15
+    /// delegated) moment index non-empty — proving the recorder emits the
+    /// snapshot, not just that a hand-written AHR can be re-read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn passthrough_recorder_writes_correlated_snapshot_moment() {
+        use crate::{AhrEvent, AhrReader};
+
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let ahr = tmp.path().join("events.ahr");
+        let fs_id = "agentfs-snap-abc-123";
+        let human = "shim-file-write:/workspace/out.txt:12";
+        let label = ah_rest_api_contract::encode_fs_snapshot_moment_label(fs_id, Some(human));
+
+        let config = PassthroughRecorderConfig {
+            command: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "printf 'line one\\r\\n'; sleep 30".to_string(),
+            ],
+            out_file: Some(ahr.clone()),
+            session_socket_grace_period_ms: 0,
+            pty_cols: 80,
+            pty_rows: 24,
+            ..Default::default()
+        };
+
+        let local = tokio::task::LocalSet::new();
+        let injected_label = label.clone();
+        local
+            .run_until(async move {
+                let mut recorder =
+                    PassthroughRecorder::start(config).await.expect("start recorder");
+                let (tx, rx) = mpsc::unbounded_channel();
+                recorder.set_snapshot_receiver(rx);
+                let shutdown = recorder.shutdown_handle();
+                let task = tokio::task::spawn_local(async move { recorder.run().await });
+
+                // Let the `printf` output flow through the pipeline so the moment
+                // anchors past byte 0 (deterministic: the command sleeps 30s).
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                tx.send(RecorderSnapshotMoment {
+                    label: injected_label,
+                    ts_ns: Some(123_456),
+                })
+                .expect("send snapshot moment");
+                // Give the select loop time to write the RecSnapshot, then end
+                // the recording via the shutdown handle (kills the sleeping child).
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                shutdown.shutdown();
+
+                tokio::time::timeout(Duration::from_secs(8), task)
+                    .await
+                    .expect("recorder finished before timeout")
+                    .expect("recorder task did not panic")
+                    .expect("recorder finalized");
+            })
+            .await;
+
+        // Read the recording back and assert a correlated snapshot moment exists.
+        let mut reader = AhrReader::new(&ahr).expect("open events.ahr");
+        let events = reader.read_all_events().expect("read events");
+        let snapshots: Vec<&crate::AhrSnapshot> = events
+            .iter()
+            .filter_map(|e| match e {
+                AhrEvent::Snapshot(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            snapshots.len(),
+            1,
+            "exactly one correlated terminal snapshot-moment was written to the MAIN recording"
+        );
+        let snap = snapshots[0];
+        assert_eq!(
+            snap.label.as_deref(),
+            Some(label.as_str()),
+            "the encoded AgentFS-correlation label survives into the AHR"
+        );
+        let (decoded_fs, decoded_human) =
+            ah_rest_api_contract::decode_fs_snapshot_moment_label(snap.label.as_deref().unwrap());
+        assert_eq!(
+            decoded_fs.as_deref(),
+            Some(fs_id),
+            "the AgentFS snapshot id decodes back out of the moment label"
+        );
+        assert_eq!(decoded_human.as_deref(), Some(human));
+        assert!(
+            snap.pty_byte_offset.unwrap_or(0) >= b"line one\r\n".len() as u64,
+            "the moment is anchored at/after the emitted PTY data: {:?}",
+            snap.pty_byte_offset
+        );
+        assert_eq!(snap.ts_ns, 123_456, "the supplied timestamp is preserved");
     }
 
     /// Verifies RecordingStats tracks output bytes and line counts correctly.
@@ -2784,6 +3077,7 @@ mod tests {
             pty_source: Some(PtySource::External { reader, writer }),
             inject_rx,
             resize_rx,
+            snapshot_rx: None,
             running,
             shutdown_notify: Arc::new(Notify::new()),
         };

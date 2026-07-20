@@ -9,12 +9,16 @@
 //!
 //! # Goose Session Format
 //!
-//! Goose stores sessions as JSONL files at:
+//! Current Goose (1.2x+) persists every session into a single SQLite database
+//! at:
 //! ```text
-//! ~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl
+//! ~/.local/share/goose/sessions/sessions.db
 //! ```
 //!
-//! The first line is a header containing session metadata, followed by message entries.
+//! [`GooseSessionWriter`] synthesizes a resumable `sessions.db` (schema v15)
+//! from an observed event timeline; see [`session_writer`] for the schema and
+//! `content_json` block shapes. Older per-session `*.jsonl` files are a legacy
+//! import format still parsed by the read watcher for backwards compatibility.
 //!
 //! # Line 1 - Header
 //!
@@ -81,6 +85,7 @@ use crate::session::{export_directory, import_directory};
 use crate::traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
 };
+use crate::{binary_resolver, binary_resolver::ResolvedBinarySource};
 use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
 use regex::Regex;
@@ -91,7 +96,10 @@ use tracing::{debug, info};
 
 mod session_writer;
 
-pub use session_writer::{GooseContentBlock, GooseHeader, GooseMessage, GooseSessionWriter};
+pub use session_writer::{
+    GOOSE_SCHEMA_VERSION, GooseContentBlock, GooseHeader, GooseMessage, GooseSessionWriter,
+    goose_session_id,
+};
 
 const DEFAULT_OPENAI_BASE_PATH: &str = "v1/chat/completions";
 const DEFAULT_OPENAI_MODEL: &str = "gpt-4o";
@@ -110,10 +118,18 @@ struct OpenAiEndpoint {
 
 impl GooseAgent {
     pub fn new() -> Self {
-        let binary_path = which::which("goose")
-            .ok()
-            .and_then(|p| p.to_str().map(ToOwned::to_owned))
-            .unwrap_or_else(|| "goose".to_string());
+        // Honor the AH_GOOSE_BINARY override first (the multi-version test
+        // matrix pins a specific installed build this way, exactly like
+        // claude/codex/opencode/grok). Only when nothing is resolved do we fall
+        // back to a plain `goose` PATH lookup.
+        let resolved = binary_resolver::resolve_preferred_binary("goose", "AH_GOOSE_BINARY");
+        let binary_path = match resolved.source {
+            ResolvedBinarySource::Fallback => which::which("goose")
+                .ok()
+                .and_then(|p| p.to_str().map(ToOwned::to_owned))
+                .unwrap_or(resolved.path),
+            _ => resolved.path,
+        };
 
         Self { binary_path }
     }
@@ -185,6 +201,20 @@ impl GooseAgent {
 
     fn config_or_process_env(config: &AgentLaunchConfig, key: &str) -> Option<String> {
         Self::config_env(config, key).or_else(|| Self::process_env(key))
+    }
+
+    /// Whether the caller asked Goose to keep its native session store on disk
+    /// (via `AH_PRESERVE_NATIVE_SESSION_FILES`). Used by the AHR session-file
+    /// agreement harness so a non-interactive run still writes `sessions.db`.
+    fn preserve_native_session_files_requested(config: &AgentLaunchConfig) -> bool {
+        Self::config_or_process_env(config, "AH_PRESERVE_NATIVE_SESSION_FILES")
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            .unwrap_or(false)
     }
 
     fn api_key(config: &AgentLaunchConfig) -> Option<String> {
@@ -409,7 +439,21 @@ impl AgentExecutor for GooseAgent {
             cmd.arg("--with-builtin").arg("developer");
 
             if non_interactive {
-                cmd.arg("--no-session");
+                // By default a non-interactive `goose run` is executed with
+                // `--no-session` so automated runs leave no persisted session
+                // store behind. The AHR session-file agreement harness, however,
+                // needs Goose's native `sessions.db` to compare against the AHR
+                // event stream, so it requests preservation via
+                // `AH_PRESERVE_NATIVE_SESSION_FILES`. When that is set we keep the
+                // session persisted (omit `--no-session`) so the SQLite session
+                // store is written to `<home>/.local/share/goose/sessions/`.
+                if Self::preserve_native_session_files_requested(&config) {
+                    debug!(
+                        "Goose: AH_PRESERVE_NATIVE_SESSION_FILES set — persisting native session store"
+                    );
+                } else {
+                    cmd.arg("--no-session");
+                }
             } else {
                 cmd.arg("--interactive");
             }

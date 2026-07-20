@@ -410,6 +410,7 @@ impl Server {
         config: &ServerConfig,
         hosted_cell: Option<ah_platform_api::hosted_cell::HostedCell>,
     ) -> Router {
+        let hosted_request_pool = hosted_cell.as_ref().map(|cell| cell.state.pool.clone());
         // Build auth config for tenant middleware
         let auth_config = AuthConfig {
             api_key: config.api_key.clone(),
@@ -427,6 +428,7 @@ impl Server {
             deployment_mode: config.deployment_mode,
             auth_config,
             hosted_platform: Some(state.hosted_platform.clone()),
+            hosted_request_pool: hosted_request_pool.clone(),
             sdk_tokens: Some(state.sdk_tokens.clone()),
         };
         let novnc_tenant_config = tenant_config.clone();
@@ -1106,6 +1108,22 @@ impl Server {
                 "/sessions/:id/recording/finalize",
                 post(handlers::recording::finalize_recording),
             )
+            // Session-Sharing M13 — follower recording RPCs (moment index,
+            // seek-at-moment, history range) answered from the locally-held
+            // `recording.ahr`. Executor delegation for not-locally-held
+            // recordings is M15.
+            .route(
+                "/sessions/:id/recording/moments",
+                get(handlers::recording_rpc::recording_moments),
+            )
+            .route(
+                "/sessions/:id/recording/seek",
+                post(handlers::recording_rpc::recording_seek),
+            )
+            .route(
+                "/sessions/:id/recording/history",
+                get(handlers::recording_rpc::recording_history),
+            )
             // Capability discovery
             .route("/agents", get(handlers::capabilities::list_agents))
             .route("/runtimes", get(handlers::capabilities::list_runtimes))
@@ -1127,6 +1145,14 @@ impl Server {
             // Cloud-VM enrollment (M13).  Token-or-IID → SVID and the
             // second-stage bootstrap-payload pickup.  See
             // `handlers::executor_enrollment` and `crate::enrollment`.
+            .route(
+                "/executors/bootstrap-token",
+                post(handlers::executor_enrollment::mint_bootstrap_token),
+            )
+            .route(
+                "/executors/:id/revoke",
+                post(handlers::executor_enrollment::revoke_executor),
+            )
             .route(
                 "/executors/enroll",
                 post(handlers::executor_enrollment::enroll),
@@ -1870,7 +1896,8 @@ impl Server {
         // because the sub-router is fully-stated (`Router<()>`) and
         // axum's `nest` requires identical state types.  See
         // `crate::notification_routes` for the wiring rationale.
-        let nr_router_opt = crate::notification_routes::build_nested_router(&state, config);
+        let nr_router_opt =
+            crate::notification_routes::build_nested_router(&state, config, hosted_request_pool);
 
         // Add mock control routes if available (E2E testing)
         if let Some(mock_state) = &state.mock_control_state {
@@ -2505,6 +2532,45 @@ fn validate_security_config(config: &ServerConfig) -> ServerResult<()> {
                 return Err(ServerError::Internal(
                     "hosted multi-tenant deployments require a 32-byte enterprise-SSO KEK \
                      (set SSO_SECRETS_KEK to a hex/base64 32-byte key); refusing to start"
+                        .to_string(),
+                ));
+            }
+        }
+        if config.platform.byo_executor_enabled {
+            if config.platform.executor_svid_ca_cert_path.is_none()
+                || config.platform.executor_svid_ca_key_path.is_none()
+                || config.platform.executor_trust_domain.as_deref().is_none_or(str::is_empty)
+            {
+                return Err(ServerError::Internal(
+                    "hosted BYO execution requires AH_EXECUTOR_SVID_CA_CERT_FILE, \
+                     AH_EXECUTOR_SVID_CA_KEY_FILE, and AH_EXECUTOR_TRUST_DOMAIN"
+                        .to_string(),
+                ));
+            }
+            let gateway_url = config.platform.executor_gateway_url.as_deref().ok_or_else(|| {
+                ServerError::Internal(
+                    "hosted BYO execution requires AH_EXECUTOR_GATEWAY_URL".to_string(),
+                )
+            })?;
+            let parsed = url::Url::parse(gateway_url).map_err(|error| {
+                ServerError::Internal(format!("AH_EXECUTOR_GATEWAY_URL is invalid: {error}"))
+            })?;
+            if parsed.scheme() != "https" || parsed.host_str().is_none() {
+                return Err(ServerError::Internal(
+                    "AH_EXECUTOR_GATEWAY_URL must be an https:// host URL".to_string(),
+                ));
+            }
+            let canonical_origin = config
+                .platform
+                .canonical_origin
+                .as_deref()
+                .unwrap_or(ah_platform_api::front_door::DEFAULT_CANONICAL_ORIGIN);
+            let canonical = url::Url::parse(canonical_origin).map_err(|error| {
+                ServerError::Internal(format!("AH_CANONICAL_ORIGIN is invalid: {error}"))
+            })?;
+            if parsed.host_str() == canonical.host_str() {
+                return Err(ServerError::Internal(
+                    "AH_EXECUTOR_GATEWAY_URL must use a hostname separate from the browser/API origin"
                         .to_string(),
                 ));
             }
@@ -3203,6 +3269,47 @@ mod tests {
         let mut short_kek = valid_real_hosted_config();
         short_kek.platform.sso_secrets_kek = Some((vec![0u8; 16], "short".to_string()));
         validate_security_config(&short_kek).expect_err("a non-32-byte SSO KEK must be refused");
+    }
+
+    #[test]
+    fn hosted_byo_requires_separate_https_gateway_origin() {
+        let mut config = valid_real_hosted_config();
+        config.platform.byo_executor_enabled = true;
+        config.platform.executor_svid_ca_cert_path = Some("/run/ah/executor-ca.pem".into());
+        config.platform.executor_svid_ca_key_path = Some("/run/ah/executor-ca-key.pem".into());
+        config.platform.executor_trust_domain = Some("agent-harbor.com".to_string());
+        assert!(
+            validate_security_config(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("AH_EXECUTOR_GATEWAY_URL")
+        );
+
+        config.platform.executor_gateway_url = Some("http://exec.example.test".to_string());
+        assert!(validate_security_config(&config).unwrap_err().to_string().contains("https://"));
+
+        config.platform.executor_gateway_url = Some("https://agent-harbor.com:443".to_string());
+        assert!(
+            validate_security_config(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("hostname separate")
+        );
+
+        config.platform.executor_gateway_url =
+            Some("https://exec.agent-harbor.com:443".to_string());
+        validate_security_config(&config).expect("separate HTTPS gateway URL must validate");
+    }
+
+    #[test]
+    fn hosted_byo_refuses_missing_shared_ca_identity() {
+        let mut config = valid_real_hosted_config();
+        config.platform.byo_executor_enabled = true;
+        config.platform.executor_gateway_url =
+            Some("https://exec.agent-harbor.com:443".to_string());
+
+        let error = validate_security_config(&config).expect_err("missing CA must fail closed");
+        assert!(error.to_string().contains("AH_EXECUTOR_SVID_CA_CERT_FILE"));
     }
 
     #[test]

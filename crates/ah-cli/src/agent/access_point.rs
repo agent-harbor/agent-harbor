@@ -29,7 +29,7 @@ use ah_core::task_manager::SessionEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentSoftware, SessionState};
 use ah_identity_provider::spiffe_provider::SpiffeIdentityProvider;
 use ah_identity_provider::{FilesIdentityProvider, IdentityProvider, PeerPolicy, TlsMaterials};
-use ah_local_db::{Database, ExecutorFeaturesStore, PoolConfig};
+use ah_local_db::{Database, DatabaseBackend, ExecutorFeaturesStore, PoolConfig};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use chrono::Utc;
@@ -837,7 +837,7 @@ impl EnrolledExecutor {
 
 /// Thread-safe registry tracking all enrolled executors.
 ///
-/// The registry provides methods to add, remove, list, and query executors.
+/// The registry provides methods to add, conditionally remove, list, and query executors.
 /// It is designed for concurrent access from multiple tasks handling QUIC
 /// connections and command dispatch.
 ///
@@ -872,12 +872,23 @@ impl ExecutorRegistry {
         executors.insert(executor_id, Arc::new(RwLock::new(executor)));
     }
 
-    /// Remove an executor from the registry by ID.
-    ///
-    /// Returns the removed executor if it existed.
-    async fn remove(&self, executor_id: &str) -> Option<Arc<RwLock<EnrolledExecutor>>> {
+    /// Remove only the entry backed by `expected`. A same-node reconnect can
+    /// replace the map entry before the stale connection finishes teardown.
+    async fn remove_if_connection_matches(
+        &self,
+        executor_id: &str,
+        expected: &quinn::Connection,
+    ) -> Option<Arc<RwLock<EnrolledExecutor>>> {
+        let current = self.get(executor_id).await?;
+        if current.read().await.connection.stable_id() != expected.stable_id() {
+            return None;
+        }
         let mut executors = self.executors.write().await;
-        executors.remove(executor_id)
+        if executors.get(executor_id).is_some_and(|entry| Arc::ptr_eq(entry, &current)) {
+            executors.remove(executor_id)
+        } else {
+            None
+        }
     }
 
     /// Get an executor by ID.
@@ -1382,7 +1393,7 @@ fn derive_executor_spiffe_prefix(server_id: &str) -> Option<String> {
     let rest = server_id.strip_prefix("spiffe://")?;
     let mut parts = rest.splitn(2, '/');
     let trust_domain = parts.next()?;
-    Some(format!("spiffe://{trust_domain}/ah/agent/*"))
+    Some(format!("spiffe://{trust_domain}/ah/executor/*"))
 }
 
 #[derive(Debug, Clone, Args)]
@@ -1431,6 +1442,18 @@ pub struct AccessPointArgs {
     /// existing ACP-only deployments unaffected by M8.e.
     #[arg(long = "db-path")]
     pub db_path: Option<PathBuf>,
+
+    /// Shared database URL used by a production executor-gateway pool.
+    ///
+    /// Unlike `--db-path`, this accepts PostgreSQL and can coordinate durable
+    /// gateway ownership and commands across replicas. Also read from
+    /// `AH_GATEWAY_DATABASE_URL`.
+    #[arg(
+        long = "db-url",
+        env = "AH_GATEWAY_DATABASE_URL",
+        conflicts_with = "db_path"
+    )]
+    pub db_url: Option<String>,
 
     // --- HTTP CONNECT tunnel flags ---
     /// Address to listen for HTTP CONNECT requests (e.g., "0.0.0.0:8443").
@@ -1564,6 +1587,87 @@ impl AccessPointArgs {
             bail!("fleet CONNECT bearer token must not be empty");
         }
         Ok(token)
+    }
+
+    /// Run the dedicated production executor-gateway role.
+    ///
+    /// Production gateways are deliberately stricter than the workstation
+    /// `server start` path: they require shared PostgreSQL state, a stable node
+    /// id, and operator-managed TLS identity, and they never expose browser/API
+    /// HTTP traffic.
+    pub async fn run_executor_gateway(mut self) -> Result<()> {
+        let database_url = self
+            .db_url
+            .as_deref()
+            .context("ah server executor-gateway requires --db-url or AH_GATEWAY_DATABASE_URL")?;
+        if !database_url.starts_with("postgres://") && !database_url.starts_with("postgresql://") {
+            bail!("ah server executor-gateway requires a PostgreSQL --db-url");
+        }
+        self.fleet_listen
+            .as_ref()
+            .context("ah server executor-gateway requires --fleet-listen")?;
+        let node_id = std::env::var("AH_NODE_ID")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .context("ah server executor-gateway requires a stable AH_NODE_ID")?;
+        if matches!(self.fleet_identity.mode, FleetServerIdentityMode::Dev) {
+            bail!(
+                "ah server executor-gateway refuses --server-identity dev; configure files or spiffe identity"
+            );
+        }
+        if matches!(self.fleet_identity.mode, FleetServerIdentityMode::Files)
+            && (self.fleet_identity.server_cert.is_none()
+                || self.fleet_identity.server_key.is_none()
+                || self.fleet_identity.server_ca.is_none())
+        {
+            bail!(
+                "ah server executor-gateway with files identity requires --server-cert, --server-key, and --server-ca"
+            );
+        }
+
+        self.no_rest = true;
+        self.no_access_point_loop = true;
+        info!(%node_id, "starting dedicated production executor-gateway role");
+        self.run().await
+    }
+
+    async fn open_fleet_database(&self) -> Result<Option<Arc<Database>>> {
+        match (&self.db_url, &self.db_path) {
+            (Some(url), None) => {
+                let db = Database::connect_existing_postgres(url, &PoolConfig::default())
+                    .await
+                    .context("connect to already-migrated shared fleet database")?;
+                for statement in [
+                    "SELECT node_id FROM server_nodes WHERE 1 = 0",
+                    "SELECT tenant_id, svid_serial FROM executor_gateways WHERE 1 = 0",
+                    "SELECT serial_hex, tenant, revoked_at FROM issued_svids WHERE 1 = 0",
+                    "SELECT command_id, org_id, state FROM commands WHERE 1 = 0",
+                ] {
+                    sqlx::query(statement)
+                        .execute(db.pool())
+                        .await
+                        .context("shared fleet database schema/permissions are not ready")?;
+                }
+                info!(backend = ?db.backend(), "Shared fleet database opened");
+                Ok(Some(Arc::new(db)))
+            }
+            (None, Some(path)) => {
+                let url = format!("sqlite:{}", path.display());
+                let db = Database::open(&url, &PoolConfig::default())
+                    .await
+                    .with_context(|| format!("open access-point database at {}", path.display()))?;
+                info!(
+                    db_path = %path.display(),
+                    "Access-point database opened (local fleet persistence)"
+                );
+                Ok(Some(Arc::new(db)))
+            }
+            (None, None) => {
+                info!("No fleet database supplied; durable fleet state is disabled");
+                Ok(None)
+            }
+            (Some(_), Some(_)) => bail!("--db-url and --db-path are mutually exclusive"),
+        }
     }
 
     pub async fn run(self) -> Result<()> {
@@ -1738,30 +1842,9 @@ impl AccessPointArgs {
             let pid_file_path = unified_config.pid_file_path.clone();
             let unified_future = crate::daemon::runtime::run_unified_server(unified_config);
 
-            // Open the persistence DB if a path was provided (M8.d /
-            // M8.e: feature inventory + hash mismatch / health diff).
-            // When `db_path` is None we run without persistence, see
-            // the field doc on `AccessPointArgs::db_path`.
-            let database = match &self.db_path {
-                Some(path) => {
-                    let url = format!("sqlite:{}", path.display());
-                    let db =
-                        Database::open(&url, &PoolConfig::default()).await.with_context(|| {
-                            format!("open access-point database at {}", path.display())
-                        })?;
-                    info!(
-                        db_path = %path.display(),
-                        "Access-point database opened (executor features persisted)"
-                    );
-                    Some(Arc::new(db))
-                }
-                None => {
-                    info!(
-                        "No --db-path supplied; access point will not persist executor features (M8.d/M8.e off)"
-                    );
-                    None
-                }
-            };
+            // Open either the local SQLite developer store or the shared
+            // PostgreSQL production store used by a gateway pool.
+            let database = self.open_fleet_database().await?;
 
             let fleet_future = self.run_fleet_service(
                 fleet_listen_addr.clone(),
@@ -2034,25 +2117,7 @@ impl AccessPointArgs {
         let pid_file_path = unified_config.pid_file_path.clone();
         let unified_future = crate::daemon::runtime::run_unified_server(unified_config);
 
-        let database = match &self.db_path {
-            Some(path) => {
-                let url = format!("sqlite:{}", path.display());
-                let db = Database::open(&url, &PoolConfig::default())
-                    .await
-                    .with_context(|| format!("open access-point database at {}", path.display()))?;
-                info!(
-                    db_path = %path.display(),
-                    "Access-point database opened (executor features persisted)"
-                );
-                Some(Arc::new(db))
-            }
-            None => {
-                info!(
-                    "No --db-path supplied; access point will not persist executor features (M8.d/M8.e off)"
-                );
-                None
-            }
-        };
+        let database = self.open_fleet_database().await?;
 
         let fleet_future = self.run_fleet_service(
             fleet_listen_addr,
@@ -2230,6 +2295,40 @@ impl AccessPointArgs {
             "Fleet QUIC service listening"
         );
         Self::publish_fleet_endpoint_to_pid_file_with_retry(&pid_file_path, local_addr).await?;
+
+        // Every gateway runs the leaderless durable command worker. It only
+        // claims commands for executor connections present in this replica's
+        // registry, and those connections are published only after the fenced
+        // gateway-ownership claim succeeds.
+        if let Some(db) = database.as_deref() {
+            let node_id = gateway_node_id();
+            ah_local_db::ServerNodeStore::new(db.pool())
+                .register(&node_id, env!("CARGO_PKG_VERSION"), &local_addr.to_string())
+                .await
+                .context("register executor-gateway node in durable state")?;
+            let heartbeat_pool = db.pool().clone();
+            let heartbeat_node = node_id.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(5));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    interval.tick().await;
+                    if let Err(error) = ah_local_db::ServerNodeStore::new(&heartbeat_pool)
+                        .heartbeat(&heartbeat_node)
+                        .await
+                    {
+                        warn!(node_id = %heartbeat_node, error = %error, "executor-gateway node heartbeat failed");
+                    }
+                }
+            });
+            crate::agent::command_dispatch_worker::spawn_command_dispatch_worker(
+                db.pool().clone(),
+                executor_presence.clone(),
+                node_id,
+                Duration::from_millis(250),
+                None,
+            );
+        }
 
         // Accept incoming QUIC connections in a loop
         while let Some(connecting) = endpoint.accept().await {
@@ -3140,11 +3239,10 @@ async fn bridge_streams(
     Ok(())
 }
 
-/// Durable-Execution-State-and-HA M5 (§4): the DB-time lease TTL a gateway holds
-/// on an `executor_gateways` entry. The owner renews it by heartbeat (here, by
-/// holding the live connection); on owner death a peer treats it as claimable
-/// once it expires.
-const GATEWAY_LEASE_TTL_SECS: i64 = 300;
+/// DB-time gateway lease. The live owner renews every five seconds; after a
+/// process/network death a peer can take over in at most fifteen seconds.
+const GATEWAY_LEASE_TTL_SECS: i64 = 15;
+const GATEWAY_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Durable-Execution-State-and-HA M5: this replica's gateway node id, used as the
 /// `owner_node` of the `executor_gateways` entries it claims. Matches the
@@ -3185,6 +3283,10 @@ pub struct ExecutorCertIdentity {
     pub trust_domain: String,
     /// Full SPIFFE ID URI, retained for logging / diagnostics.
     pub spiffe_id: String,
+    /// Lowercase, separator-free X.509 serial. The hosted gateway resolves
+    /// this exact issuance row in PostgreSQL to enforce tenant scope and
+    /// revocation before accepting `Hello`.
+    pub serial_hex: String,
 }
 
 /// Extract the executor's authoritative identity from the verified peer
@@ -3235,10 +3337,12 @@ fn executor_identity_from_peer_cert(
         .context("peer certificate has no spiffe:// URI SAN")?;
 
     let (trust_domain, vm_id) = parse_executor_spiffe_id(&spiffe_id)?;
+    let serial_hex = cert.raw_serial_as_string().to_ascii_lowercase().replace(':', "");
     Ok(ExecutorCertIdentity {
         vm_id,
         trust_domain,
         spiffe_id,
+        serial_hex,
     })
 }
 
@@ -3267,6 +3371,45 @@ fn parse_executor_spiffe_id(spiffe_id: &str) -> Result<(String, String)> {
             format!("SPIFFE ID '{spiffe_id}' has an empty trailing path segment")
         })?;
     Ok((trust_domain.to_string(), vm_id.to_string()))
+}
+
+/// Resolve the tenant authorized by the exact presented SVID issuance row.
+///
+/// Hosted gateways use PostgreSQL as the authority and reject unknown,
+/// revoked, expired, or identity-mismatched serials. SQLite/no-database modes
+/// retain the single-fleet tenant fallback for local development and existing
+/// workstation tests.
+async fn authoritative_executor_tenant(
+    database: Option<&Database>,
+    cert: &ExecutorCertIdentity,
+    local_fallback_tenant: &str,
+) -> Result<String> {
+    let Some(database) = database else {
+        return Ok(local_fallback_tenant.to_string());
+    };
+    if database.backend() != DatabaseBackend::Postgres {
+        return Ok(local_fallback_tenant.to_string());
+    }
+
+    let row = ah_local_db::IssuedSvidStore::new(database.pool())
+        .get_by_serial(&cert.serial_hex)
+        .await
+        .context("look up presented executor SVID serial")?
+        .with_context(|| format!("executor SVID serial {} is not registered", cert.serial_hex))?;
+    anyhow::ensure!(row.revoked_at.is_none(), "executor SVID has been revoked");
+    anyhow::ensure!(
+        row.expires_at > Utc::now().timestamp(),
+        "executor SVID issuance row has expired"
+    );
+    anyhow::ensure!(
+        row.vm_id == cert.vm_id,
+        "executor SVID issuance vm_id does not match certificate"
+    );
+    anyhow::ensure!(
+        row.spiffe_id == cert.spiffe_id,
+        "executor SVID issuance SPIFFE ID does not match certificate"
+    );
+    Ok(row.tenant)
 }
 
 /// Handle a single executor QUIC connection.
@@ -3376,11 +3519,38 @@ pub async fn handle_executor_connection(
         );
     }
 
+    let authoritative_tenant_id = match authoritative_executor_tenant(
+        database.as_deref(),
+        &cert_identity,
+        expected_tenant_id,
+    )
+    .await
+    {
+        Ok(tenant_id) => tenant_id,
+        Err(err) => {
+            warn!(
+                remote = %remote_addr,
+                executor_id = %hello_data.executor_id,
+                serial = %cert_identity.serial_hex,
+                error = %err,
+                "rejecting executor connection: SVID is not active in the hosted issuance store"
+            );
+            let nack = HelloAck {
+                tenant_id: hello_data.authz_context.tenant_id.clone(),
+                authorized: false,
+                message: Some("executor SVID is unknown, expired, or revoked".to_string()),
+                authorized_at: Utc::now(),
+            };
+            let _ = send_control_message(&mut send, &ControlMessage::HelloAck(nack)).await;
+            return Err(err);
+        }
+    };
+
     // Validate tenant_id (additional guard; the cert SAN is the primary
     // authority for *identity*, while the expected-tenant check binds the
     // connection to the fleet's tenant). The cert's trust domain governs
     // the tenant namespace.
-    if let Err(err) = hello_data.validate_tenant(expected_tenant_id) {
+    if let Err(err) = hello_data.validate_tenant(&authoritative_tenant_id) {
         warn!(
             remote = %remote_addr,
             executor_id = %hello_data.executor_id,
@@ -3401,7 +3571,7 @@ pub async fn handle_executor_connection(
     // Create enrolled executor entry. The tenant stored is the
     // server-side authoritative value, never the cleartext Hello claim.
     let executor =
-        EnrolledExecutor::from_hello(&hello_data, expected_tenant_id, connection.clone());
+        EnrolledExecutor::from_hello(&hello_data, &authoritative_tenant_id, connection.clone());
     let executor_id = executor.executor_id.clone();
 
     info!(
@@ -3441,9 +3611,68 @@ pub async fn handle_executor_connection(
         }
     }
 
+    // Claim durable ownership BEFORE acknowledging or publishing the live
+    // connection. A gateway that cannot prove ownership must not dispatch work
+    // or appear available: the executor reconnects to another replica (or
+    // retries after the short lease expires).
+    let gateway_claim: Option<(Arc<Database>, String, i64)> = match database.as_ref() {
+        Some(db) => {
+            let node_id = gateway_node_id();
+            let store = ah_local_db::ExecutorGatewayStore::new(db.pool());
+            match store
+                .claim_authorized(
+                    ah_local_db::DEFAULT_CELL_ID,
+                    &executor_id,
+                    &node_id,
+                    GATEWAY_LEASE_TTL_SECS,
+                    &authoritative_tenant_id,
+                    &cert_identity.serial_hex,
+                )
+                .await
+            {
+                Ok(claim) if claim.claimed => {
+                    info!(
+                        executor_id = %executor_id,
+                        owner_node = %node_id,
+                        epoch = claim.epoch,
+                        "claimed executor-gateway ownership before HelloAck"
+                    );
+                    Some((db.clone(), node_id, claim.epoch))
+                }
+                Ok(claim) => {
+                    let nack = HelloAck {
+                        tenant_id: authoritative_tenant_id.clone(),
+                        authorized: false,
+                        message: Some(
+                            "executor connection is owned by another gateway".to_string(),
+                        ),
+                        authorized_at: Utc::now(),
+                    };
+                    let _ = send_control_message(&mut send, &ControlMessage::HelloAck(nack)).await;
+                    bail!(
+                        "executor gateway ownership is held by {:?} at epoch {}",
+                        claim.owner_node,
+                        claim.epoch
+                    );
+                }
+                Err(err) => {
+                    let nack = HelloAck {
+                        tenant_id: authoritative_tenant_id.clone(),
+                        authorized: false,
+                        message: Some("executor gateway ownership is unavailable".to_string()),
+                        authorized_at: Utc::now(),
+                    };
+                    let _ = send_control_message(&mut send, &ControlMessage::HelloAck(nack)).await;
+                    return Err(err).context("claim durable executor-gateway ownership");
+                }
+            }
+        }
+        None => None,
+    };
+
     // Send HelloAck
     let ack = HelloAck {
-        tenant_id: expected_tenant_id.to_string(),
+        tenant_id: authoritative_tenant_id.clone(),
         authorized: true,
         message: Some("Welcome to the fleet".to_string()),
         authorized_at: Utc::now(),
@@ -3475,68 +3704,14 @@ pub async fn handle_executor_connection(
         // (notably `POST /api/v1/vm-sessions/launch`) can dispatch
         // pull-RPC calls (e.g. `ExecuteAgent`) into the in-VM daemon
         // without having to re-establish a QUIC connection.
-        presence_registry.set_connection(&executor_id, connection.clone()).await;
+        presence_registry
+            .set_authorized_connection(&executor_id, &authoritative_tenant_id, connection.clone())
+            .await;
         debug!(
             executor_id = %executor_id,
             "Mirrored executor into REST ExecutorPresenceRegistry (with connection)"
         );
     }
-
-    // Durable-Execution-State-and-HA M5 (§4, axis 2): claim GATEWAY OWNERSHIP of
-    // this executor's connection. Ownership is committed ONLY AFTER a successful
-    // executor auth + Hello (we are past the HelloAck here), never during the
-    // bare QUIC handshake. The claim is leaderless + DB-time fenced: this
-    // replica becomes the single gateway that owns `executor_id`'s connection,
-    // so the command-dispatch worker on this replica is the one that drains the
-    // executor's `commands` queue. On a peer's death the executor RECONNECTS
-    // here and we claim its (now-expired) gateway entry — failover is reconnect
-    // + reassignment, never connection adoption. We hold the claimed epoch so
-    // the disconnect path can release fenced on (owner, epoch).
-    let gateway_claim: Option<(Arc<Database>, String, i64)> = match database.as_ref() {
-        Some(db) => {
-            let node_id = gateway_node_id();
-            let store = ah_local_db::ExecutorGatewayStore::new(db.pool());
-            match store
-                .claim(
-                    ah_local_db::DEFAULT_CELL_ID,
-                    &executor_id,
-                    &node_id,
-                    GATEWAY_LEASE_TTL_SECS,
-                )
-                .await
-            {
-                Ok(claim) if claim.claimed => {
-                    info!(
-                        executor_id = %executor_id,
-                        owner_node = %node_id,
-                        epoch = claim.epoch,
-                        "M5: claimed executor-gateway ownership (connection owned by this replica)"
-                    );
-                    Some((db.clone(), node_id, claim.epoch))
-                }
-                Ok(claim) => {
-                    // A peer still holds a live lease (rare: a previous
-                    // connection has not yet expired). We still serve the live
-                    // connection we physically terminate; the gateway row will
-                    // become claimable when the stale lease expires. Record the
-                    // current epoch so a later release is a no-op rather than
-                    // stealing a peer's row.
-                    warn!(
-                        executor_id = %executor_id,
-                        owner = ?claim.owner_node,
-                        epoch = claim.epoch,
-                        "M5: executor-gateway entry still owned by a peer's live lease; serving connection without ownership"
-                    );
-                    None
-                }
-                Err(err) => {
-                    warn!(executor_id = %executor_id, error = %err, "M5: executor-gateway claim failed; serving connection without durable ownership");
-                    None
-                }
-            }
-        }
-        None => None,
-    };
 
     // SC3 / LR4: the in-VM daemon's first Hello already EOF-finished
     // the bidi recv side (per `send_control_message`'s one-shot-stream
@@ -3552,6 +3727,8 @@ pub async fn handle_executor_connection(
     drop(send);
     drop(recv);
 
+    let mut gateway_renewal = tokio::time::interval(GATEWAY_LEASE_RENEW_INTERVAL);
+    gateway_renewal.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             biased;
@@ -3561,6 +3738,48 @@ pub async fn handle_executor_connection(
                     "QUIC connection closed by peer"
                 );
                 break;
+            }
+            _ = gateway_renewal.tick() => {
+                if let Some((db, node_id, epoch)) = gateway_claim.as_ref() {
+                    if let Err(err) = authoritative_executor_tenant(
+                        Some(db.as_ref()),
+                        &cert_identity,
+                        &authoritative_tenant_id,
+                    )
+                    .await
+                    {
+                        warn!(
+                            executor_id = %executor_id,
+                            serial = %cert_identity.serial_hex,
+                            error = %err,
+                            "executor SVID is no longer active; closing connection fail-closed"
+                        );
+                        break;
+                    }
+                    let store = ah_local_db::ExecutorGatewayStore::new(db.pool());
+                    match store
+                        .renew(
+                            ah_local_db::DEFAULT_CELL_ID,
+                            &executor_id,
+                            node_id,
+                            *epoch,
+                            GATEWAY_LEASE_TTL_SECS,
+                        )
+                        .await
+                    {
+                        Ok(true) => {
+                            debug!(executor_id = %executor_id, epoch, "renewed executor-gateway lease");
+                        }
+                        Ok(false) => {
+                            warn!(executor_id = %executor_id, epoch, "lost executor-gateway lease; closing connection");
+                            break;
+                        }
+                        Err(err) => {
+                            warn!(executor_id = %executor_id, error = %err, "executor-gateway lease renewal failed; closing connection fail-closed");
+                            break;
+                        }
+                    }
+                }
             }
             uni = connection.accept_uni() => {
                 match uni {
@@ -3613,7 +3832,7 @@ pub async fn handle_executor_connection(
                         // dispatch.
                         match read_control_message(&mut bi_recv).await {
                             Ok(ControlMessage::Heartbeat(hb)) => {
-                                if hb.validate_tenant(expected_tenant_id).is_ok() {
+                                if hb.validate_tenant(&authoritative_tenant_id).is_ok() {
                                     if let Some(exec_lock) =
                                         registry.get(&executor_id).await
                                     {
@@ -3690,7 +3909,7 @@ pub async fn handle_executor_connection(
     }
 
     // Remove executor from registry on disconnect
-    registry.remove(&executor_id).await;
+    registry.remove_if_connection_matches(&executor_id, &connection).await;
 
     // SC3 / LR4: drop the row from the REST presence registry too so
     // a stale `Available` entry doesn't survive the QUIC tear-down.
@@ -3698,12 +3917,12 @@ pub async fn handle_executor_connection(
     // clean disconnect (Goodbye / stream closed) we want the row gone
     // immediately.
     if let Some(presence_registry) = presence.as_ref() {
-        presence_registry.forget(&executor_id).await;
-        // SC7: also forget the live QUIC connection. The connection
-        // itself has already torn down by the time we get here, but
-        // we still want to drop the registry's reference so subsequent
-        // `get_connection` calls return `None`.
-        presence_registry.forget_connection(&executor_id).await;
+        // Only the exact connection being torn down may remove the binding and
+        // presence row. A newer same-node reconnect may already own a higher
+        // durable epoch under the same executor id.
+        if presence_registry.forget_connection_if_matches(&executor_id, &connection).await {
+            presence_registry.forget(&executor_id).await;
+        }
     }
 
     // M8.d wire-up: clear the executor's persisted feature inventory
@@ -4911,6 +5130,7 @@ mod tests {
             fleet_name: None,
             fleet_config: None,
             db_path: None,
+            db_url: None,
             fleet_connect_listen: None,
             fleet_connect_token: None,
             fleet_connect_token_file: None,
@@ -4952,6 +5172,7 @@ mod tests {
             fleet_name: None,
             fleet_config: Some(PathBuf::from("/nonexistent/config.yaml")),
             db_path: None,
+            db_url: None,
             fleet_connect_listen: None,
             fleet_connect_token: None,
             fleet_connect_token_file: None,

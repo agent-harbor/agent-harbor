@@ -48,6 +48,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PassthroughPong(_) => "PassthroughPong",
         TaskManagerMessage::RegisterRunner(_) => "RegisterRunner",
         TaskManagerMessage::DeliverQuestionAnswer(_) => "DeliverQuestionAnswer",
+        TaskManagerMessage::BacklogFloor(_) => "BacklogFloor",
     }
 }
 
@@ -2727,6 +2728,15 @@ impl GenericLocalTaskManager {
                     tracing::trace!(
                         session_id = %session_id,
                         "Ignoring DeliverQuestionAnswer frame on local task manager event stream"
+                    );
+                }
+                Ok(TaskManagerMessage::BacklogFloor(_)) => {
+                    // Session-Sharing M14: the backlog-floor frame is a recorder →
+                    // follower session-socket control frame consumed by the follower
+                    // (ah-cli show_execution), not by the task-manager event stream.
+                    tracing::trace!(
+                        session_id = %session_id,
+                        "Ignoring BacklogFloor frame on local task manager event stream"
                     );
                 }
                 Err(_) => {

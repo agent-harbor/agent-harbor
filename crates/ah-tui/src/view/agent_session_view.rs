@@ -617,16 +617,6 @@ fn width_of(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
-fn context_color(pct: u8, theme: &Theme) -> Color {
-    if pct >= 95 {
-        theme.error
-    } else if pct >= 80 {
-        theme.warning
-    } else {
-        theme.text
-    }
-}
-
 /// Shell operators that separate commands in a pipeline or compound statement.
 ///
 /// These operators are rendered with warning color (bold) and trigger the next
@@ -1828,23 +1818,20 @@ pub fn render_agent_session(
 
     // Footer with left/right segments
     // When search is active, show search input box instead of normal footer
-    let mut footer_area = layout[4];
+    let footer_area = layout[4];
     if vm.search_active() {
         render_search_footer(frame, footer_area, vm, theme);
     } else {
-        // Right-side footer slot docked at the far-right edge. Two
-        // mutually-exclusive occupants:
+        // The unified footer spine (shared with the native SessionViewer): the
+        // health indicators on the left, `Context: N%` + the switch-affordance
+        // slot on the right. The right-side slot has two mutually-exclusive
+        // occupants:
         //  (a) the interactive runtime UI-switch affordance
         //      (Session-Viewer-UI-Extensions M2) — a clickable
-        //      "<key> Switch to <Agent> TUI" segment, drawn WITH a `SwitchUi` hit
+        //      "<key> Switch to <Agent> TUI" segment drawn WITH a `SwitchUi` hit
         //      zone (record/replay sessions that have a native view); or
-        //  (b) a passive ` <Agent> (ACP) ` label naming the bridged ACP agent —
-        //      drawn WITHOUT any hit zone (structured-only ACP sessions with no
-        //      native view; informational only, clicking it does nothing).
-        // Both labels are computed by the switchable session loop. Either way we
-        // reserve the slot's width so the target/context status never overlaps it,
-        // then draw (and, only for the switch affordance, register the hit zone)
-        // below.
+        //  (b) a passive ` <Agent> (ACP) ` label naming the bridged ACP agent,
+        //      drawn WITHOUT any hit zone (structured-only ACP sessions).
         let (slot_label, slot_clickable): (&str, bool) = if vm.show_switch_affordance() {
             (vm.switch_affordance_label(), true)
         } else if !vm.acp_info_label().is_empty() {
@@ -1852,105 +1839,23 @@ pub fn render_agent_session(
         } else {
             ("", false)
         };
-        let slot_width = slot_label.chars().count() as u16;
-        let switch_rect =
-            if !slot_label.is_empty() && footer_area.width > slot_width + CONTENT_MARGIN_X + 1 {
-                let rect = Rect {
-                    x: footer_area.x + footer_area.width - slot_width - CONTENT_MARGIN_X,
-                    y: footer_area.y,
-                    width: slot_width,
-                    height: 1,
-                };
-                footer_area.width -= slot_width;
-                Some(rect)
-            } else {
-                None
-            };
-        let footer_width = footer_area.width as usize;
-        let full_left =
-            "F1 Dashboard   F2 Context   Alt+\u{2191}\u{2193} Select   Ctrl+\u{2191}\u{2193} Fork";
-        let compact_left = "F1 Dash  F2 Ctx  Alt+\u{2191}\u{2193} Sel  Ctrl+\u{2191}\u{2193} Fork";
-        let context_pct = vm.context_percent();
-        let file_count = vm.context_file_count();
-        let right_text = if vm.context_sidebar_visible() || file_count == 0 {
-            format!("Target: main   Context: {context_pct}%")
-        } else {
-            format!("Target: main   Context: {context_pct}% | \u{1F4C4} {file_count}")
-        };
-        let right_width = width_of(&right_text);
-        // Pick a left label that fits alongside the right text within the footer.
-        let left_text = if width_of(full_left) + right_width < footer_width {
-            full_left
-        } else {
-            compact_left
-        };
-        let left_width = width_of(left_text);
-        let spacer = footer_width.saturating_sub(left_width + right_width + 1);
 
-        // Session-health indicators (Agent-Activity-TUI-PRD.md §Footer): the
-        // prevented-halts count and the recorded-changes count + disk. They are
-        // placed in the gap between the shortcut hints and the target/context
-        // status, but only when the terminal is wide enough to hold them without
-        // displacing either — otherwise the footer degrades gracefully.
         let indicators = vm.footer_indicators();
-        let health = format!(
-            "{}   {}",
-            indicators.halts_label(),
-            indicators.changes_label()
+        let slot_rect = crate::view::status_bar::render_unified_status_bar(
+            frame,
+            footer_area,
+            theme,
+            &indicators,
+            vm.context_percent_opt(),
+            slot_label,
+            slot_clickable,
         );
-        let health_width = width_of(&health);
-        let mut spans = vec![
-            Span::raw(" ".repeat(CONTENT_MARGIN_X as usize)),
-            Span::styled(left_text, Style::default().fg(theme.muted)),
-        ];
-        if spacer >= health_width + 4 {
-            // Health group fits: left gap, health, remaining gap, then status.
-            let remaining = spacer - health_width - 2;
-            spans.push(Span::raw("  "));
-            let halts_color = if indicators.halts_prevented > 0 {
-                theme.success
-            } else {
-                theme.muted
-            };
-            spans.push(Span::styled(
-                indicators.halts_label(),
-                Style::default().fg(halts_color),
-            ));
-            spans.push(Span::styled("   ", Style::default().fg(theme.muted)));
-            spans.push(Span::styled(
-                indicators.changes_label(),
-                Style::default().fg(theme.text),
-            ));
-            spans.push(Span::raw(" ".repeat(remaining.max(1))));
-        } else {
-            spans.push(Span::raw(" ".repeat(spacer.max(1))));
-        }
-        spans.push(Span::styled(
-            right_text,
-            Style::default().fg(context_color(context_pct, theme)),
-        ));
-        spans.push(Span::raw(" ".repeat(CONTENT_MARGIN_X as usize)));
-        let footer = Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.bg));
-        frame.render_widget(footer, footer_area);
 
-        if let Some(rect) = switch_rect {
-            // The interactive switch affordance uses the accent color; the passive
-            // ACP label is muted so it reads as informational, not clickable.
-            let style = if slot_clickable {
-                Style::default().fg(theme.accent).bg(theme.bg)
-            } else {
-                Style::default().fg(theme.muted).bg(theme.bg)
-            };
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(slot_label, style))),
-                rect,
-            );
-            // Only the interactive switch affordance registers a hit zone; the
-            // passive ACP label is never clickable.
-            if slot_clickable {
-                if let Some(h) = hits.as_deref_mut() {
-                    h.register(rect, AgentSessionMouseAction::SwitchUi);
-                }
+        // Only the interactive switch affordance registers a hit zone; the passive
+        // ACP label is never clickable (the renderer returns `None` for it).
+        if let Some(rect) = slot_rect {
+            if let Some(h) = hits.as_deref_mut() {
+                h.register(rect, AgentSessionMouseAction::SwitchUi);
             }
         }
     }
@@ -2034,6 +1939,14 @@ pub fn render_agent_session(
     // `share-session` operation (default Ctrl+Alt+S).
     if let Some(share_vm) = vm.share_modal() {
         crate::view::share_view::render_share_popup(frame, share_vm, area, theme);
+    }
+
+    // The `?` keyboard-shortcut help modal (shared with the native SessionViewer),
+    // topmost. Lists the session-viewer controls with key labels sourced from the
+    // live keymap so user overrides show correctly.
+    if vm.show_shortcut_help() {
+        let entries = crate::view::dialogs::build_session_viewer_shortcuts(vm.settings());
+        crate::view::dialogs::render_shortcut_help_entries(frame, area, &entries, theme);
     }
 }
 

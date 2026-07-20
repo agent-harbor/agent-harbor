@@ -8357,6 +8357,225 @@ pub struct SessionRecordingResponse {
     pub moments: Vec<SessionMoment>,
 }
 
+// ===========================================================================
+// Session-Sharing M13 — Follower recording RPCs.
+//
+// A follower viewer does not hold the full session history; it scrubs the
+// terminal snapshot-moments recorded in the session's `recording.ahr` through
+// these RPCs, which the server answers from a locally-held recording (or, from
+// M15 on, by delegating to the session's executor). These types are distinct
+// from the `/timeline` + `/moments` AgentFS filesystem-snapshot surface: they
+// carry the terminal byte-anchors and scrollback line indices a viewer's
+// `all_snapshots()` needs, which the filesystem-oriented `SessionMoment`
+// deliberately does not model.
+// ===========================================================================
+
+/// A terminal snapshot-moment read from a session's `recording.ahr`
+/// (Session-Sharing M13 follower moment-index RPC).
+///
+/// Mirrors the `ah_recorder::Snapshot` a local viewer's `all_snapshots()`
+/// produces after replaying the same AHR through a `TerminalState`, plus the
+/// AHR-level `snapshot_id` / PTY byte anchor a follower needs to align the
+/// moment against the low-latency passthrough byte stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingMoment {
+    /// Stable moment id (the AHR snapshot id, rendered as a string).
+    pub id: String,
+    /// Zero-based ordinal of this moment within the recording's snapshot list.
+    pub index: usize,
+    /// Human-readable label, when the snapshot carried one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Snapshot timestamp in nanoseconds since the UNIX epoch.
+    pub ts_ns: u64,
+    /// PTY byte offset anchor at snapshot time (aligns to the passthrough stream).
+    pub anchor_byte: u64,
+    /// Absolute terminal line index (including scrollback) where the snapshot
+    /// was taken — matches `ah_recorder::Snapshot::line`.
+    pub terminal_line: usize,
+    /// Cursor column at snapshot time — matches `ah_recorder::Snapshot::column`.
+    pub column: usize,
+    /// Session-Sharing M16: the AgentFS filesystem-snapshot id this terminal
+    /// moment is correlated with, when the recorder captured an AgentFS snapshot
+    /// at this PTY byte anchor (in-VM path). A follower seeking this moment can
+    /// browse the tree or diff at that moment via the `/sessions/{id}/snapshots`
+    /// and `/diff` endpoints against this id. It is `None` for moments without
+    /// an FS correlation (e.g. host/leader terminal-only snapshots); the
+    /// follower then resolves the nearest by timestamp/anchor. Backward
+    /// compatible: older recordings and older servers simply omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_snapshot_id: Option<String>,
+}
+
+/// Session-Sharing M16: label convention that carries an AgentFS
+/// filesystem-snapshot id on a terminal `RecSnapshot` moment.
+///
+/// The recorder's `RecSnapshot` record only has a numeric `snapshot_id` (an
+/// AHR-local counter) and a free-form `label` string — it has no dedicated slot
+/// for the AgentFS snapshot id (which is a provider string, e.g. a hash or
+/// UUID). So the in-VM emission path (`AgentFsSnapshotTrigger` →
+/// `PassthroughRecorder`) encodes the AgentFS snapshot id into the terminal
+/// moment's label with this prefix, and the M13 moment-index renderer decodes it
+/// back into [`RecordingMoment::fs_snapshot_id`].
+pub const FS_SNAPSHOT_MOMENT_LABEL_PREFIX: &str = "agentfs-snapshot:";
+
+/// Build the terminal-moment label that carries an AgentFS snapshot id
+/// (Session-Sharing M16). The optional `human` label (e.g. the shim
+/// file-write description) is preserved after a `|` separator so the moment
+/// keeps a readable label too.
+pub fn encode_fs_snapshot_moment_label(fs_snapshot_id: &str, human: Option<&str>) -> String {
+    match human {
+        Some(h) if !h.is_empty() => {
+            format!("{FS_SNAPSHOT_MOMENT_LABEL_PREFIX}{fs_snapshot_id}|{h}")
+        }
+        _ => format!("{FS_SNAPSHOT_MOMENT_LABEL_PREFIX}{fs_snapshot_id}"),
+    }
+}
+
+/// Decode a terminal-moment label into `(fs_snapshot_id, human_label)`
+/// (Session-Sharing M16). A label without the
+/// [`FS_SNAPSHOT_MOMENT_LABEL_PREFIX`] carries no FS correlation, so the whole
+/// label is returned as the human part.
+pub fn decode_fs_snapshot_moment_label(label: &str) -> (Option<String>, Option<String>) {
+    if let Some(rest) = label.strip_prefix(FS_SNAPSHOT_MOMENT_LABEL_PREFIX) {
+        match rest.split_once('|') {
+            Some((id, human)) => (
+                Some(id.to_string()),
+                (!human.is_empty()).then(|| human.to_string()),
+            ),
+            None => (Some(rest.to_string()), None),
+        }
+    } else if label.is_empty() {
+        (None, None)
+    } else {
+        (None, Some(label.to_string()))
+    }
+}
+
+/// Response for `GET /api/v1/sessions/{id}/recording/moments`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingMomentIndexResponse {
+    pub session_id: String,
+    /// Initial terminal dimensions used to replay the recording.
+    pub initial_cols: u16,
+    pub initial_rows: u16,
+    /// Total PTY bytes in the recording.
+    pub total_bytes: u64,
+    /// Ordered terminal snapshot-moments.
+    #[serde(default)]
+    pub moments: Vec<RecordingMoment>,
+}
+
+/// A single AHR `Data`/`Resize` event exposed by the follower history and
+/// seek RPCs so a viewer without local history can render or extend scrollback.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingHistoryEvent {
+    /// Event kind: `data` or `resize`.
+    pub kind: String,
+    /// Event timestamp in nanoseconds since the UNIX epoch.
+    pub ts_ns: u64,
+    /// PTY byte offset for `data` events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_byte_off: Option<u64>,
+    /// Base64-encoded PTY bytes for `data` events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
+    /// Columns for `resize` events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    /// Rows for `resize` events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+}
+
+/// Request body for `POST /api/v1/sessions/{id}/recording/seek`.
+///
+/// Selects a moment by (in priority order) `momentId`, `momentIndex`,
+/// `anchorByte`, or `tsNs`. When none are supplied the seek resolves to the
+/// end of the recording.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingSeekRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moment_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_byte: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts_ns: Option<u64>,
+    /// Include the rendered plain-text terminal grid (default `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_grid: Option<bool>,
+    /// Include the minimal AHR `Data`/`Resize` event range needed to render the
+    /// state locally (default `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_events: Option<bool>,
+}
+
+/// Response for `POST /api/v1/sessions/{id}/recording/seek`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingSeekResponse {
+    pub session_id: String,
+    /// The resolved moment, when the seek targeted a recorded snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moment: Option<RecordingMoment>,
+    /// PTY byte offset the terminal state was replayed up to.
+    pub anchor_byte: u64,
+    /// Terminal dimensions of the rendered state.
+    pub cols: u16,
+    pub rows: u16,
+    /// Rendered plain-text grid lines (scrollback + screen), when requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid: Option<Vec<String>>,
+    /// Minimal AHR `Data`/`Resize` event range needed to render the state,
+    /// when requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<RecordingHistoryEvent>>,
+}
+
+/// Query parameters for `GET /api/v1/sessions/{id}/recording/history`.
+///
+/// When `fromTs`/`toTs` are supplied the range filters on event timestamp;
+/// otherwise `from`/`to` filter on PTY byte offset. Bounds are half-open
+/// `[from, to)`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingHistoryQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_ts: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_ts: Option<u64>,
+}
+
+/// Response for `GET /api/v1/sessions/{id}/recording/history`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingHistoryResponse {
+    pub session_id: String,
+    /// Inclusive lower byte bound actually applied.
+    pub from_byte: u64,
+    /// Exclusive upper byte bound actually applied (total bytes when unbounded).
+    pub to_byte: u64,
+    #[serde(default)]
+    pub events: Vec<RecordingHistoryEvent>,
+}
+
 /// AgentFS branch reference used in branch-derived responses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

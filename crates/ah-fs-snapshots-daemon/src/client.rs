@@ -681,6 +681,23 @@ impl DaemonClient {
             )),
         }
     }
+
+    /// Request the privileged daemon recover a WEDGED AgentFS FSKit stack:
+    /// `killall AgentFSKitExtension`, force-unmount live `AgentHarborFS` mounts
+    /// + detach devices, then reset `fskitd`. macOS-only. This is the escalation
+    /// for the deadlock case `reset_fskitd` refuses (a live — actually wedged —
+    /// mount is present). Returns the daemon's human-readable step summary.
+    pub fn recover_agentfs_wedge(&self) -> Result<String, DaemonError> {
+        match self.send_request(Request::recover_agentfs_wedge())? {
+            Response::Success(msg) => Ok(String::from_utf8_lossy(&msg).to_string()),
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to RecoverAgentfsWedge".to_string(),
+            )),
+        }
+    }
 }
 
 impl Default for DaemonClient {
@@ -765,5 +782,8 @@ mod tests {
 
         let validate_req = Request::validate_zfs_dataset("pool/work".to_string());
         assert!(matches!(validate_req, Request::ValidateZfsDataset(_)));
+
+        let recover_req = Request::recover_agentfs_wedge();
+        assert!(matches!(recover_req, Request::RecoverAgentfsWedge(_)));
     }
 }

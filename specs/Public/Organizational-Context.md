@@ -1,7 +1,7 @@
 ---
 title: Organizational Context
 status: Draft
-last_updated: 2026-07-09
+last_updated: 2026-07-20
 ---
 
 # Organizational Context
@@ -113,9 +113,16 @@ grants = ["task.create", "task.steer", "feedback.answer"]
 id = "zahary"
 name = "Zahary Karadjov"
 roles = ["founder"]
+# Direct account -> person mapping: the JWT `sub` (authenticated
+# principal id) of every AH account this person signs in with. This is
+# the primary, most robust identity match — checked before chat
+# bindings — because it does not depend on a resolved chat platform id.
+ah_user_ids = ["11111111-1111-1111-1111-111111111111"]
 # External identities resolved through AMPA user bindings; listing
 # them here lets humans audit the mapping in one place. The binding
-# tables remain the runtime source of truth.
+# tables remain the runtime source of truth. Prefer canonical platform
+# ids (e.g. Slack `U…`) over `@handle`s — see the Implementation note
+# on the Telegram-handle caveat.
 chat = { telegram = "@zahary", slack = "U01234567" }
 
 [[people]]
@@ -194,6 +201,12 @@ resolution chain is:
 platform_user_id ──(chat_user_bindings)──▶ AH user ──(org.toml)──▶ person, roles, grants
 ```
 
+The implemented server resolver checks a direct account match
+(`[[people]].ah_user_ids`) **first** and uses this chat-binding lookup
+as the fallback — see [Implementation §Identity-resolution
+chain](#identity-resolution-chain) for the full order and the
+Telegram-handle caveat.
+
 Messages from identities that do not resolve to a bound person are
 **untrusted input**: agents may converse, but no request category is
 granted, and nothing such a message asserts about its sender's
@@ -268,6 +281,112 @@ Security considerations:
    person, their role, and the grant that authorized the action in the
    session record, so "who asked for this and why was it allowed" is
    answerable after the fact.
+
+## Implementation
+
+The RBAC core of this spec — `org.toml` parsing, identity matching, and
+grant resolution — is implemented and consumed by the server. The
+authority model described above is no longer a framework fed by client
+headers; it resolves from the authenticated principal plus the
+workspace's `.ah/org/org.toml`.
+
+### The `ah-org-context` crate
+
+`crates/ah-org-context` is the pure, unit-tested foundation: it parses
+`.ah/org/org.toml`, enforces the `ah.org-context.v1` schema tag, and
+resolves a person's project-scoped request-category grants. It carries
+no server, DB, or async dependencies — everything is a deterministic
+function of the parsed document plus a caller-supplied identity. Key
+entry points:
+
+- `OrgContext::parse` / `load_for_workspace` — schema-checked parser.
+- `OrgContext::person_for_account` — the primary identity match (see
+  the identity chain below).
+- `OrgContext::person_for_bindings` — the chat-binding fallback match.
+- `OrgContext::resolve` — project-scoped grant resolution, returning
+  the resolved grant set plus the mint-authority `WorkspaceRole`.
+
+The request-category vocabulary is the `RequestCategory` enum in
+`ah-rest-api-contract::org` (`crates/ah-rest-api-contract/src/org.rs`),
+the shared typed spelling of the eight categories tabled above
+(`task.create`, `task.steer`, `feedback.answer`, `product.decision`,
+`requirements.change`, `publication.approve`, `spend.approve`,
+`org.change`). The `"*"` wildcard is a resolver concept, not a
+`RequestCategory` value.
+
+### The server-side `GranteeResolver` seam
+
+The server resolves an authenticated principal to an org-context
+authority through `GranteeResolver` (the production
+`DefaultGranteeResolver` in `crates/ah-rest-server/src/grantee_resolver.rs`).
+This resolver replaced the earlier client-supplied `x-ah-*` header seam:
+in production, request headers no longer grant any authority. Share
+minting, drive-vs-suggest capability, the suggester capability and
+auto-approval authority, and the cross-agent message-policy granted
+category set all read from the resolved principal, not from a header.
+
+Default behaviors:
+
+- **Solo / out-of-box (single-user default tenant, no principal).** The
+  developer implicitly holds every grant (Owner + all categories) — the
+  drive/mint behavior of Agent Harbor today, unchanged. In OSS
+  single-user (`DeploymentMode::SingleUser`) JWT `Claims` are never
+  populated, so the resolver always returns this solo default locally;
+  real org-context RBAC engages only under hosted multi-tenant + a
+  Bearer JWT.
+- **Real tenant, no authenticated principal.** Fail closed to Viewer.
+- **Authenticated principal.** Resolve against the workspace's
+  `.ah/org/org.toml`; a broken or unreadable `org.toml` fails closed to
+  Viewer rather than opening access.
+
+### Identity-resolution chain
+
+The server maps an authenticated principal to a person in this order —
+the account match is primary and most robust, the chat binding is the
+fallback:
+
+```
+principal (JWT Claims.sub)
+  ─(1)─▶ person_for_account(sub)          # [[people]].ah_user_ids exact match
+  ─(2)─▶ ChatBindingStore::list_for_user  # fallback: AMPA chat bindings
+          ──▶ (channel, platform_id) pairs
+          ──▶ person_for_bindings          # match against [[people]].chat
+  ──▶ org roles ──▶ project-scoped grants (OrgContext::resolve)
+```
+
+An unresolved principal yields the unknown-person Viewer / unbound
+authority (may at most suggest), matching the untrusted-input posture of
+the Messaging and presence section.
+
+**Known fragility — Telegram handles.** `person_for_bindings` is exact
+string equality over the `chat` table. A real Telegram binding carries a
+**numeric** `platform_user_id`, so a `(telegram, "<numeric-id>")` pair
+will **miss** a `chat.telegram = "@handle"` entry. Slack canonical `U…`
+ids match directly. Until binding canonicalization lands, author
+`org.toml` chat handles as canonical platform ids, and prefer the
+`ah_user_ids` account match, which does not depend on chat resolution.
+
+### Mint authority (`task.steer` ⇒ mint)
+
+The mint-authority `WorkspaceRole` derives from the resolved grants:
+
+- solo / unrestricted ⇒ `Owner`;
+- a bound person whose grants include `task.steer` (or `"*"`) ⇒
+  `Operator` — may mint shares and drive;
+- a bound person **without** `task.steer` ⇒ `Viewer` — may not mint;
+- an unknown / unbound principal ⇒ `Viewer`.
+
+`WorkspaceRole::can_mint_share` is `>= Operator`. This is the same
+`task.steer`-gates-drive rule the [Session Sharing](Session-Sharing.md)
+spec applies to share grantees.
+
+### Parsed-but-not-yet-consumed
+
+The `[escalation]` and `[spend]` blocks are parsed and schema-checked
+(so they round-trip and are auditable), but the resolver does not yet
+consume them: escalation-chain routing and per-role spend envelopes are
+future work. The people-prose `people/<id>.md` injection is likewise not
+yet wired into agent prompts.
 
 ## Cross-References
 

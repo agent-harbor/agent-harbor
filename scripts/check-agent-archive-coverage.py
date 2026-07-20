@@ -76,6 +76,19 @@ TOOLS: Sequence[tuple[str, str, str]] = (
     # key is absent (parse_env_versions returns []) and the version list comes
     # solely from the `opencode` attr in nix/agent-versions.nix.
     ("DIY_OPENCODE_VERSIONS", "opencode", "opencode"),
+    # goose is likewise a Nix-only agent (no Windows DIY sync); its version list
+    # comes solely from the `goose` attr in nix/agent-versions.nix.
+    ("DIY_GOOSE_VERSIONS", "goose", "goose"),
+    # gemini is likewise a Nix-only agent (no Windows DIY sync); its version list
+    # comes solely from the `gemini` attr in nix/agent-versions.nix.
+    ("DIY_GEMINI_VERSIONS", "gemini", "gemini"),
+    # qwen (a Gemini CLI fork) is likewise a Nix-only agent (no Windows DIY sync);
+    # its version list comes solely from the `qwen` attr in nix/agent-versions.nix.
+    ("DIY_QWEN_VERSIONS", "qwen", "qwen"),
+    # copilot (GitHub Copilot CLI) is likewise a Nix-only agent (no Windows DIY
+    # sync); its version list comes solely from the `copilot` attr in
+    # nix/agent-versions.nix.
+    ("DIY_COPILOT_VERSIONS", "copilot", "copilot"),
 )
 
 # Match a Nix list literal like `foo = [ "1.2.3" "4.5.6" ];`. The value

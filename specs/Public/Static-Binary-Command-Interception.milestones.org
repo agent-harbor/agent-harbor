@@ -319,6 +319,45 @@
       agent un-intercepted. HONEST scope: the DEFAULT-method (supervisor)
       native-TUI grok cell remains x86_64-only (the ~ExecSupervisor~ is not
       ported); the HYBRID path is the aarch64 one that is green.
+    - SBI-A (DEFAULT-method ExecSupervisor NOW PORTED, GREEN on aarch64 HW):
+      the ptrace exec-supervisor (~src/supervisor.rs~) — the SHIPPED DEFAULT
+      method — is now aarch64-live, closing the scope gap noted in the previous
+      bullet. The port is additive + arch-gated: every x86_64-active statement
+      is unchanged (only wrapped in ~cfg(target_arch="x86_64")~; a new
+      ~cont_syscall~ helper's x86_64 arm is byte-identical to the inline
+      ~ptrace::syscall(...).map_err(classify)~ it replaces), with aarch64
+      alternatives cfg-stripped on x86_64. aarch64 specifics: registers via
+      ~PTRACE_GETREGSET~/~SETREGSET~ over ~NT_PRSTATUS~ (no nix ~getregs~ on
+      ARM), execve=221/execveat=281, exec arg registers ~x0/x1/x2~, ~svc #0~
+      syscall injection (nr ~x8~, args ~x0..x5~), and — since aarch64 has NO
+      ~rax==-ENOSYS at entry~ heuristic — entry/exit disambiguation via
+      ~PTRACE_GET_SYSCALL_INFO~ (req ~0x420e~, ~op==ENTRY~). MULTI-THREAD FIX:
+      injecting a per-thread ~svc~ at a freshly-cloned thread's first SIGSTOP
+      raced glibc's concurrent per-thread rseq registration ("Fatal glibc
+      error: rseq registration failed", or, at real-grok's ~30-thread scale, a
+      whole-process deadlock); the aarch64 path therefore does NOT inject at new
+      threads/forks — clone-threads share the VM and forks COW-inherit it, so
+      the child inherits the root/parent's scratch base at the same vaddr
+      (propagated at both the SIGSTOP and the CLONE/FORK/VFORK event). Per-task
+      ptrace ops (~get_regs~/~syscall_is_entry~/the ~PTRACE_SYSCALL~ continues)
+      are ESRCH-tolerant: a task zapped by a sibling's ~execve~ de-threading /
+      group-exit is skipped (its death is reaped by the loop's ~waitpid~), never
+      aborting the run and never silently dropping a live execve rewrite (only
+      already-gone tasks are skipped). The CLI wrapper
+      ~crates/ah-cli/src/agent/static_supervise.rs~ cfg gates were WIDENED
+      x86_64 → ~any(x86_64, aarch64)~ (x86_64 codegen byte-identical). The
+      ~tests/exec_supervisor.rs~ suite was cfg-widened with an aarch64
+      freestanding ~svc~-based PREAMBLE making the SAME assertions as x86_64
+      (route substitutes the exec / ORIGINAL never runs; multi-exec re-caught;
+      forker; loud permission classification) — no ~#[ignore]~, no weakened
+      asserts; all 5 cells pass on aarch64. BOTH native-TUI grok cells now pass
+      on aarch64 with the REAL grok binary:
+      ~remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs~ (default
+      supervisor) AND ~..._hybrid~ (2 passed; 0 failed) — the execve is caught +
+      rewritten by the supervisor and the marker + daemon nonce land on the real
+      remote FS. Full ~cargo test -p ah-static-inject~ green in the ~sbi-arm~ VM
+      (incl. the aarch64 ~exec_supervisor~ route/local/multi-exec tests), 0
+      failed. This brings the DEFAULT method to full aarch64 parity with x86_64.
     - Hand-off: point an agent on an ARM64 Linux host at this milestone; sequence mirrors x86_64 (H1→H2→H3→H4; F1/F2/F3 are mostly arch-agnostic once GETREGSET lands). ARM64 infra exists (an aarch64-linux portable daemon is bundled).
 
 ** M6: SBI-FU1 notifier-side redirect for missed write and connect
@@ -426,8 +465,15 @@
    [[file:Static-Binary-Command-Interception.macOS.md]] (tiered: (1) static-binary
    GUARD, shipped default; (2) cooperative compile-time link for first-party
    agents; (3) EndpointSecurity ~AUTH_EXEC~ observe/deny, gated on the Apple
-   ~com.apple.developer.endpoint-security.client~ entitlement; (4) cross-process
-   inject, dev-only SIP-off + the private ~com.apple.private.thread-set-state~).
+   ~com.apple.developer.endpoint-security.client~ entitlement — which (researched
+   2026-07-20) is MANAGED/restricted, NOT self-serve like FsKit: it needs a
+   manually-reviewed Apple request (dev + distribution are separate reviews,
+   Developer ID only, no MAS/enterprise path); the only no-approval route is local
+   SIP-off testing — see the strategy doc Tier 3; (4) cross-process
+   inject — empirically re-validated SIP-ON with NO private entitlement, sole gate
+   is the target's ~get-task-allow~; reaches first-party ~get-task-allow~ agents,
+   or a re-signed third-party copy with hardened runtime dropped — see the
+   strategy doc §Empirical-validation + §Follow-up).
    Honest bound: no macOS mechanism transparently REWRITES an unmodified hardened
    third-party agent's commands and ships SIP-on — a platform limitation.
 *** Deliverables
@@ -447,8 +493,50 @@
     - [ ] Tier 2 (cooperative link) / Tier 3 (ES observer) / Tier 4 (inject):
       gated on build control / the Apple ES entitlement / a SIP-off host — see
       the strategy doc's Acceptance.
+    - [ ] Tier 3 ES observer PROTOTYPE on a SIP-off host with SELF-SIGNED
+      signatures (does NOT wait on the Apple grant). Researched 2026-07-20 as
+      viable: on a SIP-disabled Mac a bare root command-line ES ~AUTH_EXEC~ daemon,
+      ad-hoc-signed with ~com.apple.developer.endpoint-security.client~ EMBEDDED
+      (~codesign --sign - --entitlements es.plist~), run as root, with Full Disk
+      Access granted (TCC, independent of SIP) → ~es_new_client()~ succeeds with NO
+      provisioning profile. Only ~csrutil disable~ needed for a CLI daemon (a
+      ~.systemextension~ additionally needs AMFI off + ~systemextensionsctl
+      developer on~ → prefer the daemon). Build the observer that authorizes each
+      exec against the same allowlist the Linux path uses and DENIES a disallowed
+      exec. NOT CI-runnable (SIP/AMFI/boot-args are machine-global, need a Recovery
+      reboot). Host can be a **Tart VM, not dedicated hardware** (researched
+      2026-07-20): an Apple-Silicon Virtualization.framework guest has its own
+      INDEPENDENT SIP state — ~tart run <vm> --recovery~ → ~csrutil disable~ →
+      reboot → ~nvram boot-args="amfi_get_out_of_my_way=0x1"~ →
+      ~systemextensionsctl developer on~; a self-signed ES client / FSKit ext are
+      USERSPACE system extensions so the only hard VF limit (loading unsigned
+      KEXTs) does not apply. Host SIP stays on. We already run such a guest
+      (~macos-tahoe-base~, macOS 26). Go/no-go still needs empirical confirmation
+      on macOS 26 (that ~es_new_client()~ succeeds post-~csrutil disable~ and the
+      AMFI boot-arg survives reboot). This is the recommended way to iterate on
+      Tier 3 while the production entitlement request is in Apple's queue — see the
+      strategy doc Tier 3 "SIP-off self-signed dev path" + "Where to run it".
 *** Verification
     - [X] ~macho_sniff~ flags a real static / hardened Mach-O as immune and a
       normal dynamic Mach-O as not-immune (native tests on Apple-Silicon).
-    - [ ] The guard fires (loud fallback, no host leak) for a DYLD-immune macOS
-      agent on the SSH-remote macOS-target path (SSH-Remote-Sessions M5).
+    - [X] The guard fires (loud fallback, no host leak) for a DYLD-immune macOS
+      agent — proven NATIVELY on Apple-Silicon against a REAL hardened-runtime
+      (~codesign -o runtime~, verified present via ~codesign -dvvv~) Mach-O
+      fixture, with a plain dynamic ad-hoc-signed control that classifies
+      not-immune and gets NO guard (~crates/ah-agents/tests/agentfs_static_guard_macos.rs~;
+      no VM, no entitlement, SIP-on). Mirrors the Linux static-pie guard cell.
+    - [ ] The guard fires on the full SSH-remote macOS-target path end-to-end
+      (mac runner + macOS daemon + macOS guest VM) (SSH-Remote-Sessions M5).
+    - [ ] SIP-OFF status matrix: re-run the entire macOS inject validation on a
+      SIP-disabled host and record the deltas (all six §Empirical-validation
+      cases; whether the hardened-runtime AMFI kill of the injected page relaxes;
+      whether ~task_for_pid~ on as-shipped grok succeeds; the MCR-claimed
+      DYLD/library-validation/~mach_vm_remap~ blocks; and reproducing the team's
+      static-Go SIP-off inject). Same evidence detail as §Empirical validation;
+      fold superseding results back into the table + tier decisions. See the
+      strategy doc's §Outstanding. Not runnable on the SIP-on dev host directly,
+      but the SIP-off environment can be a **Tart VM** (independent per-guest SIP:
+      ~tart run --recovery~ → ~csrutil disable~ → reboot), not dedicated hardware —
+      no sacrificial physical Mac needed. (Injecting into a guest process to test
+      the inject matrix is fine; unsigned-KEXT loading is the only VF limit and is
+      not exercised here.)

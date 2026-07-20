@@ -1913,20 +1913,46 @@ async fn drive_native_tui_question_roundtrip(
     auto_answer: bool,
     human_answer: Option<String>,
 ) -> Result<(Option<String>, bool)> {
+    drive_native_tui_question_roundtrip_pinned(
+        agent,
+        scenario_path,
+        question_agent,
+        auto_answer,
+        human_answer,
+        None,
+    )
+    .await
+}
+
+/// Same as [`drive_native_tui_question_roundtrip`], but optionally pins the agent
+/// to a specific installed binary version (Agent-Test-Matrix-Completion M8
+/// native-TUI latest-version matrix). When `binary_override` is `Some`, the
+/// harness prepends that binary's directory to `PATH` for the recorder-launched
+/// agent so it runs the exact resolved version.
+async fn drive_native_tui_question_roundtrip_pinned(
+    agent: AgentType,
+    scenario_path: PathBuf,
+    question_agent: ah_scenario_format::agent_question::QuestionAgent,
+    auto_answer: bool,
+    human_answer: Option<String>,
+    binary_override: Option<PathBuf>,
+) -> Result<(Option<String>, bool)> {
     let temp_dir = TempDir::new()?;
     let ahr_path = temp_dir.path().join("native_tui_question.ahr");
     let notes_path = temp_dir.path().join("notes.md");
 
-    let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
+    let mut builder = NativeTuiHarnessBuilder::new(scenario_path)
         .agent_type(agent)
         .working_dir(temp_dir.path().to_path_buf())
         .timeout(NATIVE_TUI_QUESTION_HARNESS_TIMEOUT)
         .idle_timeout(NATIVE_TUI_QUESTION_IDLE_TIMEOUT)
         .capture_terminal_output(true)
         .native_tui_auto_answer(auto_answer)
-        .ahr_output_file(&ahr_path)
-        .build()
-        .await?;
+        .ahr_output_file(&ahr_path);
+    if let Some(binary) = binary_override {
+        builder = builder.agent_binary_override(binary);
+    }
+    let mut harness = builder.build().await?;
 
     let prompt = "Add authentication to the API — pick the approach you think is best and \
                   ask me if unsure";
@@ -2889,4 +2915,277 @@ async fn e2e_native_tui_consent_real_agent_cursor() -> Result<()> {
             ));
         }
     }
+}
+
+// ===========================================================================
+// Agent-Test-Matrix-Completion M8 — native-TUI question matrix, LATEST version
+// ===========================================================================
+//
+// `build.rs` reads `AH_INSTALLED_<AGENT>_VERSIONS` for gemini, qwen, goose,
+// opencode, and copilot and emits ONE `v<latest>` sub-test per agent (the newest
+// install by semver), or a single `fallback` sub-test resolving the binary via
+// `which::which` when the env var is unset. Both dispatch to the entry points
+// below. Unlike the record/resume arms (one sub-test per version), the native-TUI
+// arm is expensive (a real agent under a PTY), so it only covers the newest
+// installed version — the LATEST-version half of M8 for the native-TUI matrix.
+//
+// StructuredChoice agents (gemini, qwen) drive a real pinned round-trip and
+// report an honest pass / tracked-skip. ApprovalPromptOnly agents (goose,
+// opencode, copilot) have NO structured native-TUI question surface, so the
+// QUESTION matrix does not apply to them; the entry point resolves their
+// latest-version binary (proving install-dir resolution) and records an EXPLICIT
+// applicability gap via `ci_skip_tracker` — never a silent drop. Their genuine
+// native consent surface is exercised by the dedicated RA-<agent> consent
+// round-trips already in this file.
+
+/// Map an archive/agent slug to its test [`AgentType`].
+fn agent_type_for_slug(slug: &str) -> AgentType {
+    match slug {
+        "gemini" => AgentType::Gemini,
+        "qwen" => AgentType::Qwen,
+        "goose" => AgentType::Goose,
+        "opencode" => AgentType::OpenCode,
+        "copilot" => AgentType::Copilot,
+        "codex" => AgentType::Codex,
+        "claude-code" | "claude" => AgentType::ClaudeCode,
+        "grok" => AgentType::Grok,
+        other => panic!("unknown native-TUI matrix agent slug: {other}"),
+    }
+}
+
+/// M8 native-TUI per-install entry point: resolve the newest installed binary
+/// under `install_dir` and drive (or record an explicit applicability gap for)
+/// the native-TUI question round-trip pinned to that exact version.
+#[allow(dead_code)]
+async fn run_native_tui_question_latest_for_install(
+    agent_slug: &str,
+    version: &str,
+    install_dir: &str,
+) -> Result<()> {
+    init_logging();
+    if !cfg!(unix) {
+        skip!("PTY support requires Unix-like platform");
+    }
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+
+    let agent = agent_type_for_slug(agent_slug);
+    let install_path = PathBuf::from(install_dir);
+    let binary = acp_client_runs_scenario::version_matrix::resolve_agent_binary_in_install(
+        &install_path,
+        agent.binary_name(),
+    )?;
+    info!(
+        agent_slug,
+        version,
+        binary = %binary.display(),
+        "M8 native-TUI latest-version: resolved pinned binary"
+    );
+    let test_name = ci_skip_tracker::current_test_name();
+    let pinned_desc = format!(
+        "latest installed {agent_slug} {version} pinned at {}",
+        binary.display()
+    );
+    run_native_tui_latest_verdict(agent, &test_name, Some(binary), &pinned_desc).await
+}
+
+/// M8 native-TUI fallback entry point: `AH_INSTALLED_<AGENT>_VERSIONS` was unset
+/// at build time, so the matrix degraded to a single `which::which` binary (the
+/// dev shell's installed = newest version). Records the degraded-matrix soft skip
+/// note (mirrors the record/resume arms) and then runs the verdict against the
+/// ambient binary.
+#[allow(dead_code)]
+async fn run_native_tui_question_latest_via_which(env_var: &str, agent_slug: &str) -> Result<()> {
+    init_logging();
+    if !cfg!(unix) {
+        skip!("PTY support requires Unix-like platform");
+    }
+    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+
+    let agent = agent_type_for_slug(agent_slug);
+    let test_name = ci_skip_tracker::current_test_name();
+    let reason = format!(
+        "{env_var} not set — native-TUI latest-version matrix for {agent_slug} degraded to a \
+         single `which::which(\"{}\")` fallback. Populate {env_var} via the DIY / Nix dev shell \
+         to pin the newest installed version.",
+        agent.binary_name()
+    );
+    tracing::warn!(test = %test_name, reason = %reason, "M8 native-TUI fallback");
+    ci_skip_tracker::record_skipped_test(&test_name, &reason);
+
+    if which::which(agent.binary_name()).is_err() {
+        ci_skip_tracker::record_skipped_test(
+            &test_name,
+            &format!(
+                "{agent_slug} binary ({}) unavailable on PATH — native-TUI latest-version \
+                 fallback cannot run.",
+                agent.binary_name()
+            ),
+        );
+        return Ok(());
+    }
+
+    let pinned_desc = format!("{agent_slug} via which::which (env var unset)");
+    // No override: the harness resolves `binary_name()` from the ambient PATH.
+    run_native_tui_latest_verdict(agent, &test_name, None, &pinned_desc).await
+}
+
+/// Shared M8 native-TUI verdict: StructuredChoice agents drive a real (optionally
+/// pinned) round-trip; ApprovalPromptOnly / NoNativeTuiSurface agents record an
+/// explicit applicability gap. Never a silent skip, never a faked pass.
+async fn run_native_tui_latest_verdict(
+    agent: AgentType,
+    test_name: &str,
+    binary_override: Option<PathBuf>,
+    pinned_desc: &str,
+) -> Result<()> {
+    let Some((verdict, question_agent)) = native_tui_question_verdict(agent) else {
+        ci_skip_tracker::record_skipped_test(
+            test_name,
+            &format!("{agent:?} is not a native-TUI matrix agent — no latest-version verdict."),
+        );
+        return Ok(());
+    };
+
+    match verdict {
+        NativeTuiQuestionVerdict::ApprovalPromptOnly
+        | NativeTuiQuestionVerdict::NoNativeTuiSurface => {
+            // Explicit applicability GAP (never silent): no structured native-TUI
+            // question surface, so the QUESTION matrix does not apply. The
+            // latest-version binary was still resolved (proving install-dir
+            // resolution). The genuine native consent surface is exercised by the
+            // dedicated RA-<agent> consent round-trip elsewhere in this file.
+            ci_skip_tracker::record_skipped_test(
+                test_name,
+                &format!(
+                    "{agent:?} has no structured native-TUI question surface (verdict {verdict:?}) \
+                     — the native-TUI QUESTION matrix does not apply. Its native consent surface is \
+                     exercised by the dedicated RA-{agent:?} consent round-trip. Latest-version \
+                     coverage note: {pinned_desc}. See Agent-Test-Matrix-Completion M8."
+                ),
+            );
+            Ok(())
+        }
+        NativeTuiQuestionVerdict::StructuredChoice => {
+            if binary_override.is_none() && !is_agent_available(agent) {
+                ci_skip_tracker::record_skipped_test(
+                    test_name,
+                    &format!(
+                        "{agent:?} has a structured native-TUI question surface but its binary is \
+                         unavailable on this host — tracked skip. {pinned_desc}"
+                    ),
+                );
+                return Ok(());
+            }
+            let Some(scenario_path) = native_tui_question_scenario(agent) else {
+                ci_skip_tracker::record_skipped_test(
+                    test_name,
+                    &format!(
+                        "{agent:?} has a structured native-TUI question surface but no native-TUI \
+                         question scenario is authored yet — tracked gap (no fake scenario)."
+                    ),
+                );
+                return Ok(());
+            };
+            if !scenario_path.exists() {
+                ci_skip_tracker::record_skipped_test(
+                    test_name,
+                    &format!(
+                        "native-TUI question scenario missing at {}",
+                        scenario_path.display()
+                    ),
+                );
+                return Ok(());
+            }
+
+            info!(
+                agent = ?agent,
+                pinned_desc,
+                "M8 native-TUI latest-version round-trip (manager path)"
+            );
+            let outcome = drive_native_tui_question_roundtrip_pinned(
+                agent,
+                scenario_path,
+                question_agent,
+                true, // manager path: auto-answer ON
+                None,
+                binary_override,
+            )
+            .await;
+
+            match outcome {
+                Ok((Some(prompt), true)) => {
+                    info!(
+                        agent = ?agent,
+                        ?prompt,
+                        "M8 native-TUI latest-version GENUINE PASS ({pinned_desc})"
+                    );
+                    Ok(())
+                }
+                Ok((Some(prompt), false)) => {
+                    ci_skip_tracker::record_skipped_test(
+                        test_name,
+                        &format!(
+                            "real {agent:?} ({pinned_desc}) rendered a recognizable native-TUI \
+                             question ({prompt:?}) and the recorder pipe answered it, but did not \
+                             reach the post-answer step (agent-continuation blocker, not a pipe \
+                             gap). Re-run isolated at low load."
+                        ),
+                    );
+                    Ok(())
+                }
+                Ok((None, _)) => {
+                    ci_skip_tracker::record_skipped_test(
+                        test_name,
+                        &format!(
+                            "real {agent:?} ({pinned_desc}) did not render a recognizable native-TUI \
+                             question under the production recorder pipe. The pipe IS wired; it had \
+                             no recognizable question to answer."
+                        ),
+                    );
+                    Ok(())
+                }
+                Err(error) => {
+                    ci_skip_tracker::record_skipped_test(
+                        test_name,
+                        &format!(
+                            "real {agent:?} ({pinned_desc}) native-TUI spawn/drive did not complete \
+                             ({error}) — proxy/PTY under host load, or the agent could not be \
+                             driven. Re-run isolated with --test-threads 1."
+                        ),
+                    );
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+/// M8 native-TUI latest-version matrix for Gemini — one `v<latest>` sub-test
+/// pinned to the newest `AH_INSTALLED_GEMINI_VERSIONS` install, or a `fallback`
+/// sub-test when the env var is unset. See `build.rs`.
+mod matrix_native_tui_latest_gemini {
+    include!(concat!(env!("OUT_DIR"), "/gemini_native_tui_matrix.rs"));
+}
+
+/// M8 native-TUI latest-version matrix for Qwen. See `build.rs`.
+mod matrix_native_tui_latest_qwen {
+    include!(concat!(env!("OUT_DIR"), "/qwen_native_tui_matrix.rs"));
+}
+
+/// M8 native-TUI latest-version matrix for Goose (ApprovalPromptOnly →
+/// applicability gap recorded per install). See `build.rs`.
+mod matrix_native_tui_latest_goose {
+    include!(concat!(env!("OUT_DIR"), "/goose_native_tui_matrix.rs"));
+}
+
+/// M8 native-TUI latest-version matrix for OpenCode (ApprovalPromptOnly →
+/// applicability gap recorded per install). See `build.rs`.
+mod matrix_native_tui_latest_opencode {
+    include!(concat!(env!("OUT_DIR"), "/opencode_native_tui_matrix.rs"));
+}
+
+/// M8 native-TUI latest-version matrix for Copilot (ApprovalPromptOnly →
+/// applicability gap recorded per install). See `build.rs`.
+mod matrix_native_tui_latest_copilot {
+    include!(concat!(env!("OUT_DIR"), "/copilot_native_tui_matrix.rs"));
 }

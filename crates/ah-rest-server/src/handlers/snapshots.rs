@@ -15,22 +15,40 @@ use crate::{
     state::AppState,
 };
 use ah_local_db::{RepoStore, SessionStore as DbSessionStore, TenantContext};
+use ah_rest_api_contract::redaction::RedactionPolicy;
 use ah_rest_api_contract::{
     CreateSnapshotRequest, DeleteSnapshotResponse, FilterQuery, ListSnapshotsQuery,
-    ListSnapshotsResponse, SnapshotDiffQuery, SnapshotDiffResponse, SnapshotMetadata,
+    SnapshotDiffQuery, SnapshotMetadata,
 };
 use axum::{
     Json,
     extract::{Path, Query, State},
     http::StatusCode,
+    response::Response,
 };
+
+use crate::handlers::sessions::redacted_json_response;
 use std::path::Path as FsPath;
 
 pub async fn list_snapshots(
     axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Query(query): Query<ListSnapshotsQuery>,
-) -> ServerResult<Json<ListSnapshotsResponse>> {
+) -> ServerResult<Response> {
+    // S2: owner scope — no redaction. The redacting seam is `..._scoped`.
+    list_snapshots_scoped(&tenant_ctx, &state, query, RedactionPolicy::None).await
+}
+
+/// Redaction milestone **S2**: policy-aware `list_snapshots` builder. The public
+/// handler passes [`RedactionPolicy::None`] (behavior unchanged this stage); a
+/// later stage wires an external viewer scope to a redacting policy so snapshot
+/// labels are scrubbed. See [`redacted_json_response`].
+async fn list_snapshots_scoped(
+    tenant_ctx: &TenantContext,
+    state: &AppState,
+    query: ListSnapshotsQuery,
+    policy: RedactionPolicy,
+) -> ServerResult<Response> {
     if let Some(workspace_path) = query.workspace_path.as_deref() {
         validate_workspace_path(workspace_path, &state.config.execution)
             .map_err(|err| ServerError::BadRequest(format!("Invalid workspace path: {}", err)))?;
@@ -38,10 +56,10 @@ pub async fn list_snapshots(
 
     let response = state.agentfs_snapshots.list_snapshots_for_tenant(
         &query,
-        &tenant_id_string(&tenant_ctx),
-        allow_unscoped_agentfs(&state),
+        &tenant_id_string(tenant_ctx),
+        allow_unscoped_agentfs(state),
     )?;
-    Ok(Json(response))
+    Ok(redacted_json_response(response, policy))
 }
 
 pub async fn create_snapshot(
@@ -68,9 +86,24 @@ pub async fn get_snapshot(
     axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> ServerResult<Json<SnapshotMetadata>> {
-    require_agentfs_snapshot_access(&state, &tenant_ctx, &id)?;
-    Ok(Json(state.agentfs_snapshots.get_snapshot(&id)?))
+) -> ServerResult<Response> {
+    // S2: owner scope — no redaction. The redacting seam is `..._scoped`.
+    get_snapshot_scoped(&tenant_ctx, &state, id, RedactionPolicy::None).await
+}
+
+/// Redaction milestone **S2**: policy-aware `get_snapshot` builder. The public
+/// handler passes [`RedactionPolicy::None`]. See [`redacted_json_response`].
+async fn get_snapshot_scoped(
+    tenant_ctx: &TenantContext,
+    state: &AppState,
+    id: String,
+    policy: RedactionPolicy,
+) -> ServerResult<Response> {
+    require_agentfs_snapshot_access(state, tenant_ctx, &id)?;
+    Ok(redacted_json_response(
+        state.agentfs_snapshots.get_snapshot(&id)?,
+        policy,
+    ))
 }
 
 pub async fn delete_snapshot(
@@ -87,11 +120,27 @@ pub async fn diff_snapshots(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<SnapshotDiffQuery>,
-) -> ServerResult<Json<SnapshotDiffResponse>> {
-    require_agentfs_snapshot_access(&state, &tenant_ctx, &id)?;
-    require_agentfs_snapshot_access(&state, &tenant_ctx, &query.against)?;
-    Ok(Json(
+) -> ServerResult<Response> {
+    // S2: owner scope — no redaction. The redacting seam is `..._scoped`.
+    diff_snapshots_scoped(&tenant_ctx, &state, id, query, RedactionPolicy::None).await
+}
+
+/// Redaction milestone **S2**: policy-aware `diff_snapshots` builder. The public
+/// handler passes [`RedactionPolicy::None`] (behavior unchanged this stage); a
+/// later stage wires an external viewer scope to a redacting policy so the diff
+/// content is scrubbed. See [`redacted_json_response`].
+async fn diff_snapshots_scoped(
+    tenant_ctx: &TenantContext,
+    state: &AppState,
+    id: String,
+    query: SnapshotDiffQuery,
+    policy: RedactionPolicy,
+) -> ServerResult<Response> {
+    require_agentfs_snapshot_access(state, tenant_ctx, &id)?;
+    require_agentfs_snapshot_access(state, tenant_ctx, &query.against)?;
+    Ok(redacted_json_response(
         state.agentfs_snapshots.diff_snapshots(&id, &query.against)?,
+        policy,
     ))
 }
 

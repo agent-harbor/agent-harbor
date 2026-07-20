@@ -47,6 +47,7 @@ impl SessionEventStream {
         let mut builder = ClientBuilder::for_url(url.as_str())
             .map_err(|e| RestClientError::Sse(e.to_string()))?;
 
+        // The generic session-event route authenticates via headers.
         let headers = auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
         for (name, value) in headers.iter() {
             if let Ok(val) = value.to_str() {
@@ -56,8 +57,42 @@ impl SessionEventStream {
             }
         }
 
-        let client = builder.build();
+        Ok(Self::spawn_stream(builder.build()))
+    }
 
+    /// Create a new SSE stream for a **shared permalink** — the stable
+    /// `<base>/s/<session_id>?st=<token>[&after=N]` route (Session-Sharing M6).
+    ///
+    /// Unlike [`Self::connect_after`], this **omits** the `auth.headers()` loop:
+    /// the `st` capability token is the sole authorization for a permalink, so no
+    /// bearer/tenant headers are attached. The event-decode path is identical
+    /// (`event_type == "session"`).
+    pub async fn connect_permalink(
+        base_url: &url::Url,
+        session_id: &str,
+        token: &str,
+        after: Option<usize>,
+    ) -> RestClientResult<Self> {
+        let mut url =
+            base_url.join(&format!("/s/{}", session_id)).map_err(RestClientError::from)?;
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("st", token);
+            if let Some(after) = after {
+                qp.append_pair("after", &after.to_string());
+            }
+        }
+
+        let builder = ClientBuilder::for_url(url.as_str())
+            .map_err(|e| RestClientError::Sse(e.to_string()))?;
+
+        // No `auth.headers()`: the `st` token in the query is the authorization.
+        Ok(Self::spawn_stream(builder.build()))
+    }
+
+    /// Spawn the background task that decodes `session` SSE frames from a built
+    /// eventsource client into the channel backing this stream.
+    fn spawn_stream(client: impl Client + 'static) -> Self {
         let (tx, rx) = mpsc::channel(32);
         let handle = tokio::spawn(async move {
             let mut stream = client.stream();
@@ -92,10 +127,10 @@ impl SessionEventStream {
             }
         });
 
-        Ok(SessionEventStream {
+        SessionEventStream {
             receiver: rx,
             _handle: handle,
-        })
+        }
     }
 }
 

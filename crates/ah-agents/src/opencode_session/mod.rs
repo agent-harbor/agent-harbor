@@ -4,52 +4,29 @@
 //! OpenCode session file format support.
 //!
 //! This module provides:
-//! - [`OpenCodeSessionWriter`] for generating, trimming, and modifying session files
+//! - [`OpenCodeSessionWriter`] for synthesizing a resumable OpenCode
+//!   `opencode.db` SQLite database from an observed event timeline.
 //!
 //! # OpenCode Session Format
 //!
-//! OpenCode stores sessions as JSON files at:
+//! Every in-window OpenCode release (1.14.x .. 1.17.x) persists sessions into a
+//! single SQLite database at:
 //! ```text
-//! ~/.local/share/opencode/sessions/<session-id>.json
+//! ~/.local/share/opencode/opencode.db
 //! ```
 //!
-//! Unlike Goose and Claude Code which use JSONL, OpenCode uses a single JSON object
-//! containing the entire session structure.
+//! Sessions live across three tables — `session`, `message`, and `part` — where
+//! each `message`/`part` row keeps its identifiers in columns and its payload in
+//! a JSON `data` column. The older pre-1.2 multi-file JSON layout
+//! (`storage/{session,message,part}/*.json`) is migrated into `opencode.db` on
+//! first launch and is not produced by any in-window release, so the writer
+//! targets only the SQLite format. See [`session_writer`] for the exact `data`
+//! JSON shapes and the version-exact schema-template strategy.
 //!
-//! # Session Structure
-//!
-//! ```json
-//! {
-//!   "session_id": "abc123-def456-ghi789",
-//!   "created_at": "2025-09-09T23:36:16.000Z",
-//!   "updated_at": "2025-09-10T00:15:32.000Z",
-//!   "model": "openai/gpt-4",
-//!   "messages": [
-//!     {"role": "user", "content": "Create a file", "timestamp": "2025-09-09T23:36:20.000Z"},
-//!     {"role": "assistant", "content": "I'll create the file.", "timestamp": "2025-09-09T23:36:22.000Z", "tool_calls": [
-//!       {"id": "call_abc123", "type": "function", "function": {"name": "write_file", "arguments": "{\"path\":\"test.txt\",\"content\":\"hello\"}"}}
-//!     ]},
-//!     {"role": "tool", "tool_call_id": "call_abc123", "content": "File created successfully"}
-//!   ],
-//!   "metadata": {"cwd": "/home/user/projects", "agent": "default", "provider": "openai"}
-//! }
-//! ```
-//!
-//! # Message Types
-//!
-//! - `user`: User messages with content and optional timestamp
-//! - `assistant`: Assistant messages with content and optional tool_calls array
-//! - `tool`: Tool execution results with tool_call_id and content
-//!
-//! # Tool Name Mapping
-//!
-//! Agent Harbor tools are mapped to OpenCode-specific tool names:
-//! - Bash -> shell
-//! - Read -> read_file
-//! - Write -> write_file
-//! - Edit -> edit_file
-//! - Grep -> search
-//! - Glob -> find
+//! The [`OpenCodeSession`] / [`OpenCodeMessage`] / [`OpenCodeToolCall`] /
+//! [`OpenCodeFunction`] / [`OpenCodeMetadata`] types describe the legacy
+//! pre-1.1.x single-JSON layout and are retained for the read watcher's
+//! backwards-compatibility fixtures; the SQLite writer does not use them.
 //!
 //! # Example
 //!
@@ -59,21 +36,20 @@
 //! use std::path::PathBuf;
 //!
 //! let writer = OpenCodeSessionWriter::new();
-//! let metadata = SessionMetadata::new("session-123".to_string(), PathBuf::from("/workspace"));
+//! let metadata = SessionMetadata::new("ses_123".to_string(), PathBuf::from("/workspace"));
 //! let timeline = ObservedEventTimeline::new(AgentType::OpenCode, metadata.clone());
 //!
 //! let content = writer.generate_session_file(&timeline, timeline.len(), &metadata)?;
-//! println!("Generated {} bytes of JSON", content.len());
+//! println!("Generated {} bytes of opencode.db", content.len());
 //! ```
 //!
 //! # References
 //!
-//! - OpenCode project: https://github.com/opencode-ai/opencode
-//! - Session format based on reverse engineering of OpenCode session files
+//! - OpenCode project: https://github.com/sst/opencode
 
 mod session_writer;
 
 pub use session_writer::{
     OpenCodeFunction, OpenCodeMessage, OpenCodeMetadata, OpenCodeSession, OpenCodeSessionWriter,
-    OpenCodeToolCall,
+    OpenCodeToolCall, map_tool_name_to_opencode,
 };

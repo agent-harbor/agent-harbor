@@ -12,6 +12,7 @@ pub mod domain;
 pub mod error;
 pub mod fleet;
 pub mod link_map;
+pub mod org;
 pub mod recording;
 pub mod redaction;
 pub mod sharing;
