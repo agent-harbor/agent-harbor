@@ -1,80 +1,53 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! E2E Structural Validation Tests for OpenCodeSessionWriter (M8)
+//! E2E Structural Validation Tests for OpenCodeSessionWriter (SW2)
 //!
-//! This module provides comprehensive structural validation tests that verify
-//! OpenCodeSessionWriter produces valid OpenCode session files conforming to the JSON
-//! format used by the OpenCode project.
+//! These tests verify that [`OpenCodeSessionWriter`] produces a valid, resumable
+//! OpenCode `opencode.db` SQLite database.
 //!
-//! # Test Coverage
+//! # OpenCode session format (empirically determined, 2026-07)
 //!
-//! 1. **Root Object Structure**: Validates session_id, created_at, updated_at, model, messages, metadata
-//! 2. **Message Format**: Verifies role (user/assistant/tool), content, tool_calls, tool_call_id, timestamp
-//! 3. **Tool Call Structure**: Tests id, type ("function"), function.name, function.arguments
-//! 4. **Tool Call ID Format**: Validates call_ prefix and uniqueness
-//! 5. **Timestamp Format**: ISO 8601 format (YYYY-MM-DDTHH:MM:SS.mmmZ)
-//! 6. **Metadata Structure**: Validates cwd, agent, provider fields
-//! 7. **Storage Path Pattern**: ~/.local/share/opencode/sessions/<session-id>.json
-//! 8. **Trim and Inject Functionality**: Session modification operations
+//! Every in-window opencode release (1.14.x .. 1.17.x) persists sessions to a
+//! single SQLite database at `<XDG_DATA_HOME>/opencode/opencode.db`. Sessions
+//! span three tables:
 //!
-//! # OpenCode Session File Format Reference
+//! - `session(id, project_id, slug, directory, title, version, time_created,
+//!   time_updated, …)`
+//! - `message(id, session_id, time_created, time_updated, data)` — `data` is a
+//!   JSON `MessageV2.Info` (role + timing; ids in columns).
+//! - `part(id, message_id, session_id, time_created, time_updated, data)` —
+//!   `data` is a JSON `MessageV2.Part` (`text` / `tool`; ids in columns).
 //!
-//! OpenCode session files are single JSON objects with the following structure:
+//! The writer groups a user turn into a standalone `user` message (a single
+//! `text` part) and the following assistant turn into one `assistant` message
+//! carrying ordered `text` and completed/error `tool` parts. Tool names map to
+//! opencode's native lower-case tools (`bash`, `read`, `write`, `edit`, `grep`,
+//! `glob`, `list`).
 //!
-//! ```json
-//! {
-//!   "session_id": "abc123-def456-ghi789",
-//!   "created_at": "2025-09-09T23:36:16.000Z",
-//!   "updated_at": "2025-09-10T00:15:32.000Z",
-//!   "model": "openai/gpt-4",
-//!   "messages": [
-//!     {
-//!       "role": "user",
-//!       "content": "Hello",
-//!       "timestamp": "2025-09-09T23:36:16.000Z"
-//!     },
-//!     {
-//!       "role": "assistant",
-//!       "content": null,
-//!       "timestamp": "2025-09-09T23:36:17.000Z",
-//!       "tool_calls": [
-//!         {
-//!           "id": "call_abc123",
-//!           "type": "function",
-//!           "function": { "name": "shell", "arguments": "{\"command\":\"ls\"}" }
-//!         }
-//!       ]
-//!     },
-//!     {
-//!       "role": "tool",
-//!       "content": "file1.txt\nfile2.txt",
-//!       "tool_call_id": "call_abc123"
-//!     }
-//!   ],
-//!   "metadata": {
-//!     "cwd": "/home/user/project",
-//!     "agent": "default",
-//!     "provider": "openai"
-//!   }
-//! }
-//! ```
+//! # Test coverage
+//!
+//! Root SQLite structure, session id, message roles, tool parts + callID
+//! uniqueness, tool-name mapping, storage path, file extension, thinking
+//! exclusion, trim/inject, empty/out-of-bounds handling, error tool result,
+//! and a write->read round trip through the production `OpenCodeSessionWatcher`.
 //!
 //! # References
 //!
-//! - OpenCode project: https://github.com/opencode-ai/opencode
-//! - OpenCodeSessionWriter implementation: crates/ah-agents/src/opencode_session/session_writer.rs
+//! - OpenCode project: https://github.com/sst/opencode
+//! - OpenCodeSessionWriter: crates/ah-agents/src/opencode_session/session_writer.rs
 
 use ah_agents::opencode_session::OpenCodeSessionWriter;
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEvent, ObservedEventKind, ObservedEventTimeline,
     SessionMetadata, ToolResult,
 };
-use chrono::DateTime;
-use serde::{Deserialize, Serialize};
+use rusqlite::Connection;
 use std::collections::HashSet;
 use std::path::Path;
 use tempfile::TempDir;
+
+const SQLITE_MIME_TYPE: &str = "application/x-sqlite3";
 
 /// Initialize logging for tests with environment filter support.
 fn init_logging() {
@@ -88,75 +61,78 @@ fn init_logging() {
 }
 
 // ============================================================================
-// Test Data Structures for Parsing OpenCode Session Format
+// SQLite parsing utilities
 // ============================================================================
 
-/// Parsed OpenCode session for structural validation.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ParsedOpenCodeSession {
-    /// Unique session identifier
-    pub session_id: String,
-    /// Session creation timestamp (ISO 8601)
-    pub created_at: String,
-    /// Last update timestamp (ISO 8601)
-    pub updated_at: String,
-    /// Model identifier
-    pub model: String,
-    /// Array of messages in the session
-    pub messages: Vec<ParsedOpenCodeMessage>,
-    /// Session metadata
-    pub metadata: ParsedOpenCodeMetadata,
+/// A message read back from an `opencode.db`: its role plus its ordered part
+/// `data` JSON blocks.
+#[derive(Debug, Clone)]
+struct ParsedMessage {
+    role: String,
+    parts: Vec<serde_json::Value>,
 }
 
-/// Parsed OpenCode message for structural validation.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ParsedOpenCodeMessage {
-    /// Message role: "user", "assistant", or "tool"
-    pub role: String,
-    /// Message content (optional)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
-    /// Timestamp (ISO 8601, optional)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub timestamp: Option<String>,
-    /// Tool calls (optional, for assistant messages)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_calls: Option<Vec<ParsedToolCall>>,
-    /// Tool call ID (optional, for tool messages)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_call_id: Option<String>,
+/// Open an `opencode.db` from raw bytes. The returned `TempDir` must outlive the
+/// connection.
+fn open_db(content: &[u8]) -> (Connection, TempDir) {
+    assert!(
+        content.starts_with(b"SQLite format 3\0"),
+        "OpenCode writer output must be a SQLite database"
+    );
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("opencode.db");
+    std::fs::write(&path, content).expect("write db bytes");
+    let conn = Connection::open(&path).expect("open opencode.db");
+    (conn, dir)
 }
 
-/// Parsed tool call structure.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ParsedToolCall {
-    /// Unique identifier for this tool call
-    pub id: String,
-    /// Type of call (always "function")
-    #[serde(rename = "type")]
-    pub call_type: String,
-    /// Function details
-    pub function: ParsedFunction,
+/// Read `(session_id, directory, messages)` from an `opencode.db`.
+fn read_session(content: &[u8]) -> (String, String, Vec<ParsedMessage>) {
+    let (conn, _dir) = open_db(content);
+    let (session_id, directory): (String, String) = conn
+        .query_row(
+            "SELECT id, directory FROM session ORDER BY time_created LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("session row");
+
+    let mut msg_stmt = conn
+        .prepare("SELECT id, data FROM message WHERE session_id = ?1 ORDER BY time_created, id")
+        .expect("prepare message read");
+    let msgs: Vec<(String, String)> = msg_stmt
+        .query_map([&session_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .expect("query messages")
+        .map(|r| r.expect("message row"))
+        .collect();
+
+    let mut out = Vec::new();
+    for (message_id, data) in msgs {
+        let mv: serde_json::Value = serde_json::from_str(&data).expect("message.data JSON");
+        let role = mv["role"].as_str().unwrap_or_default().to_string();
+        let mut part_stmt = conn
+            .prepare("SELECT data FROM part WHERE message_id = ?1 ORDER BY time_created, id")
+            .expect("prepare part read");
+        let parts: Vec<serde_json::Value> = part_stmt
+            .query_map([&message_id], |r| r.get::<_, String>(0))
+            .expect("query parts")
+            .map(|r| serde_json::from_str(&r.expect("part row")).expect("part.data JSON"))
+            .collect();
+        out.push(ParsedMessage { role, parts });
+    }
+    (session_id, directory, out)
 }
 
-/// Parsed function details within a tool call.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ParsedFunction {
-    /// Function/tool name
-    pub name: String,
-    /// JSON-encoded arguments string
-    pub arguments: String,
-}
-
-/// Parsed OpenCode metadata.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ParsedOpenCodeMetadata {
-    /// Current working directory
-    pub cwd: String,
-    /// Agent identifier
-    pub agent: String,
-    /// Provider identifier
-    pub provider: String,
+/// Collect every `tool` part across all messages.
+fn tool_parts(messages: &[ParsedMessage]) -> Vec<serde_json::Value> {
+    messages
+        .iter()
+        .flat_map(|m| m.parts.iter())
+        .filter(|p| p["type"] == "tool")
+        .cloned()
+        .collect()
 }
 
 // ============================================================================
@@ -175,7 +151,6 @@ fn create_comprehensive_opencode_timeline(workspace_path: &Path) -> ObservedEven
 
     let mut timeline = ObservedEventTimeline::new(AgentType::OpenCode, metadata);
 
-    // Event 0: Assistant message - greeting
     timeline.push_event(ObservedEvent::new(
         "evt-001".to_string(),
         ObservedEventKind::AgentMessage {
@@ -184,36 +159,28 @@ fn create_comprehensive_opencode_timeline(workspace_path: &Path) -> ObservedEven
         },
         0,
     ));
-
-    // Event 1: Bash tool execution (maps to shell)
     timeline.push_event(ObservedEvent::new(
         "evt-002".to_string(),
         ObservedEventKind::ToolExecution {
             tool_name: "Bash".to_string(),
-            args: serde_json::json!({
-                "command": "ls -la src/"
-            }),
+            args: serde_json::json!({ "command": "ls -la src/" }),
             result: ToolResult::success("total 24\n-rw-r--r-- 1 user user 1234 main.rs"),
             duration_ms: 42,
         },
         100,
     ));
-
-    // Event 2: Read tool execution (maps to read_file)
     timeline.push_event(ObservedEvent::new(
         "evt-003".to_string(),
         ObservedEventKind::ToolExecution {
             tool_name: "Read".to_string(),
             args: serde_json::json!({
-                "file_path": workspace_path.join("src/main.rs").to_string_lossy()
+                "filePath": workspace_path.join("src/main.rs").to_string_lossy()
             }),
             result: ToolResult::success("fn main() {\n    println!(\"Hello!\");\n}"),
             duration_ms: 15,
         },
         200,
     ));
-
-    // Event 3: Assistant message - analysis
     timeline.push_event(ObservedEvent::new(
         "evt-004".to_string(),
         ObservedEventKind::AgentMessage {
@@ -222,22 +189,16 @@ fn create_comprehensive_opencode_timeline(workspace_path: &Path) -> ObservedEven
         },
         300,
     ));
-
-    // Event 4: Tool execution with error result
     timeline.push_event(ObservedEvent::new(
         "evt-005".to_string(),
         ObservedEventKind::ToolExecution {
             tool_name: "bash".to_string(), // lowercase to test case-insensitivity
-            args: serde_json::json!({
-                "command": "cat /nonexistent/file.txt"
-            }),
+            args: serde_json::json!({ "command": "cat /nonexistent/file.txt" }),
             result: ToolResult::error("cat: /nonexistent/file.txt: No such file or directory"),
             duration_ms: 5,
         },
         400,
     ));
-
-    // Event 5: Final assistant message
     timeline.push_event(ObservedEvent::new(
         "evt-006".to_string(),
         ObservedEventKind::AgentMessage {
@@ -260,8 +221,6 @@ fn create_opencode_timeline_with_thinking(workspace_path: &Path) -> ObservedEven
     .with_provider("openai");
 
     let mut timeline = ObservedEventTimeline::new(AgentType::OpenCode, metadata);
-
-    // Thinking message (should be excluded)
     timeline.push_event(ObservedEvent::new(
         "evt-thinking-1".to_string(),
         ObservedEventKind::AgentMessage {
@@ -270,8 +229,6 @@ fn create_opencode_timeline_with_thinking(workspace_path: &Path) -> ObservedEven
         },
         0,
     ));
-
-    // Regular message (should be included)
     timeline.push_event(ObservedEvent::new(
         "evt-regular-1".to_string(),
         ObservedEventKind::AgentMessage {
@@ -280,8 +237,6 @@ fn create_opencode_timeline_with_thinking(workspace_path: &Path) -> ObservedEven
         },
         100,
     ));
-
-    // Tool execution
     timeline.push_event(ObservedEvent::new(
         "evt-tool-1".to_string(),
         ObservedEventKind::ToolExecution {
@@ -306,19 +261,19 @@ fn create_multi_tool_opencode_timeline(workspace_path: &Path) -> ObservedEventTi
 
     let mut timeline = ObservedEventTimeline::new(AgentType::OpenCode, metadata);
 
-    // Each tool should map to its OpenCode equivalent
+    // Each Agent Harbor tool maps to an opencode native tool name.
     let tools = [
-        ("Bash", "shell"),
-        ("Read", "read_file"),
-        ("Write", "write_file"),
-        ("Edit", "edit_file"),
-        ("Grep", "search"),
-        ("Glob", "find"),
+        ("Bash", "bash"),
+        ("Read", "read"),
+        ("Write", "write"),
+        ("Edit", "edit"),
+        ("Grep", "grep"),
+        ("Glob", "glob"),
     ];
 
     for (i, (tool_name, _)) in tools.iter().enumerate() {
         timeline.push_event(ObservedEvent::new(
-            format!("evt-tool-{}", i),
+            format!("evt-tool-{i}"),
             ObservedEventKind::ToolExecution {
                 tool_name: tool_name.to_string(),
                 args: serde_json::json!({ "path": "test.txt" }),
@@ -333,1191 +288,469 @@ fn create_multi_tool_opencode_timeline(workspace_path: &Path) -> ObservedEventTi
 }
 
 // ============================================================================
-// Parsing Utilities
+// Tests
 // ============================================================================
 
-/// Parse a JSON session file into a ParsedOpenCodeSession.
-fn parse_opencode_session(content: &[u8]) -> anyhow::Result<ParsedOpenCodeSession> {
-    let session: ParsedOpenCodeSession = serde_json::from_slice(content)
-        .map_err(|e| anyhow::anyhow!("Failed to parse session JSON: {}", e))?;
-    Ok(session)
-}
-
-/// Extract tool call IDs from messages.
-fn extract_tool_call_ids(messages: &[ParsedOpenCodeMessage]) -> Vec<String> {
-    messages
-        .iter()
-        .filter_map(|m| m.tool_calls.as_ref())
-        .flat_map(|calls| calls.iter().map(|c| c.id.clone()))
-        .collect()
-}
-
-/// Extract tool_call_id references from tool messages.
-fn extract_tool_result_refs(messages: &[ParsedOpenCodeMessage]) -> Vec<String> {
-    messages
-        .iter()
-        .filter(|m| m.role == "tool")
-        .filter_map(|m| m.tool_call_id.clone())
-        .collect()
-}
-
-// ============================================================================
-// E2E Test: Root Object Structure Validation
-// ============================================================================
-
-/// Validates OpenCode session root object structure.
-///
-/// Verification requirements:
-/// - Root is a valid JSON object
-/// - session_id, created_at, updated_at, model fields present
-/// - messages array present
-/// - metadata object present with required fields
+/// Root structure: the writer emits a SQLite `opencode.db` with a `session` row
+/// carrying the caller's id and directory.
 #[test]
 fn e2e_opencode_session_root_structure() {
     init_logging();
-    tracing::info!("Test: e2e_opencode_session_root_structure");
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp = TempDir::new().unwrap();
+    let timeline = create_comprehensive_opencode_timeline(temp.path());
     let writer = OpenCodeSessionWriter::new();
-    let timeline = create_comprehensive_opencode_timeline(temp_dir.path());
-
     let content = writer
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
+        .expect("generate");
 
-    // Verify MIME type
-    assert_eq!(
-        content.mime_type, "application/json",
-        "MIME type should be application/json"
-    );
+    assert_eq!(content.mime_type, SQLITE_MIME_TYPE);
+    assert!(content.verify_checksum());
 
-    // Parse and validate structure
-    let session = parse_opencode_session(&content.bytes).expect("Failed to parse session");
-
-    // Verify session_id
-    assert_eq!(
-        session.session_id, "opencode-e2e-test-session-001",
-        "session_id should match"
-    );
-
-    // Verify model
-    assert_eq!(session.model, "openai/gpt-4", "model should match");
-
-    // Verify messages array exists
-    assert!(!session.messages.is_empty(), "messages should not be empty");
-
-    // Verify metadata structure
-    assert_eq!(
-        session.metadata.cwd,
-        temp_dir.path().to_string_lossy().to_string(),
-        "metadata.cwd should match"
-    );
-    assert_eq!(
-        session.metadata.agent, "default",
-        "metadata.agent should be 'default'"
-    );
-    assert_eq!(
-        session.metadata.provider, "openai",
-        "metadata.provider should match"
-    );
-
-    tracing::info!(
-        "Root structure validated: session_id={}",
-        session.session_id
-    );
+    let (session_id, directory, messages) = read_session(&content.bytes);
+    assert_eq!(session_id, "opencode-e2e-test-session-001");
+    assert_eq!(directory, temp.path().to_string_lossy());
+    assert!(!messages.is_empty(), "session should have messages");
 }
 
-/// Validates session_id format.
+/// The session id is the caller-provided id verbatim.
 #[test]
 fn e2e_opencode_session_id_format() {
     init_logging();
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = OpenCodeSessionWriter::new();
-    let timeline = create_comprehensive_opencode_timeline(temp_dir.path());
-
-    let content = writer
+    let temp = TempDir::new().unwrap();
+    let timeline = create_comprehensive_opencode_timeline(temp.path());
+    let content = OpenCodeSessionWriter::new()
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
-
-    let session = parse_opencode_session(&content.bytes).expect("Failed to parse session");
-
-    // session_id should be non-empty
-    assert!(
-        !session.session_id.is_empty(),
-        "session_id should not be empty"
-    );
-
-    tracing::info!("Session ID format validated: {}", session.session_id);
+        .expect("generate");
+    let (session_id, _, _) = read_session(&content.bytes);
+    assert_eq!(session_id, "opencode-e2e-test-session-001");
 }
 
-// ============================================================================
-// E2E Test: Timestamp Format Validation
-// ============================================================================
-
-/// Validates created_at and updated_at are ISO 8601 format.
-#[test]
-fn e2e_opencode_timestamp_format() {
-    init_logging();
-    tracing::info!("Test: e2e_opencode_timestamp_format");
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = OpenCodeSessionWriter::new();
-    let timeline = create_comprehensive_opencode_timeline(temp_dir.path());
-
-    let content = writer
-        .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
-
-    let session = parse_opencode_session(&content.bytes).expect("Failed to parse session");
-
-    // Verify created_at is ISO 8601
-    assert!(
-        session.created_at.contains("T"),
-        "created_at should contain 'T' separator"
-    );
-    assert!(
-        session.created_at.ends_with("Z"),
-        "created_at should end with 'Z' for UTC"
-    );
-
-    // Parse to verify it's valid RFC 3339
-    let parsed_created = DateTime::parse_from_rfc3339(&session.created_at);
-    assert!(
-        parsed_created.is_ok(),
-        "created_at should be valid RFC 3339: {}",
-        session.created_at
-    );
-
-    // Verify updated_at is ISO 8601
-    assert!(
-        session.updated_at.contains("T"),
-        "updated_at should contain 'T' separator"
-    );
-    assert!(
-        session.updated_at.ends_with("Z"),
-        "updated_at should end with 'Z' for UTC"
-    );
-
-    let parsed_updated = DateTime::parse_from_rfc3339(&session.updated_at);
-    assert!(
-        parsed_updated.is_ok(),
-        "updated_at should be valid RFC 3339: {}",
-        session.updated_at
-    );
-
-    tracing::info!(
-        "Timestamp format validated: created_at={}, updated_at={}",
-        session.created_at,
-        session.updated_at
-    );
-}
-
-/// Validates message timestamps are ISO 8601 format.
+/// Message `data` carries integer millisecond timestamps under `time.created`.
 #[test]
 fn e2e_opencode_message_timestamp_format() {
     init_logging();
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = OpenCodeSessionWriter::new();
-    let timeline = create_comprehensive_opencode_timeline(temp_dir.path());
-
-    let content = writer
+    let temp = TempDir::new().unwrap();
+    let timeline = create_comprehensive_opencode_timeline(temp.path());
+    let content = OpenCodeSessionWriter::new()
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
-
-    let session = parse_opencode_session(&content.bytes).expect("Failed to parse session");
-
-    for (i, msg) in session.messages.iter().enumerate() {
-        if let Some(ts) = &msg.timestamp {
-            assert!(
-                ts.contains("T"),
-                "Message {} timestamp should contain 'T': {}",
-                i,
-                ts
-            );
-            assert!(
-                ts.ends_with("Z"),
-                "Message {} timestamp should end with 'Z': {}",
-                i,
-                ts
-            );
-
-            let parsed = DateTime::parse_from_rfc3339(ts);
-            assert!(
-                parsed.is_ok(),
-                "Message {} timestamp should be valid RFC 3339: {}",
-                i,
-                ts
-            );
-        }
-    }
-
-    tracing::info!("Message timestamps validated");
+        .expect("generate");
+    let (conn, _dir) = open_db(&content.bytes);
+    let data: String = conn
+        .query_row(
+            "SELECT data FROM message ORDER BY time_created LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("first message data");
+    let mv: serde_json::Value = serde_json::from_str(&data).unwrap();
+    assert!(
+        mv["time"]["created"].as_i64().is_some(),
+        "message.data.time.created should be an integer ms timestamp: {mv}"
+    );
 }
 
-// ============================================================================
-// E2E Test: Message Role Validation
-// ============================================================================
-
-/// Validates message roles are correctly set.
+/// Message roles are the canonical user/assistant, and tool executions are
+/// grouped into an assistant turn as tool parts.
 #[test]
 fn e2e_opencode_message_roles() {
     init_logging();
-    tracing::info!("Test: e2e_opencode_message_roles");
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = OpenCodeSessionWriter::new();
-    let timeline = create_comprehensive_opencode_timeline(temp_dir.path());
-
-    let content = writer
+    let temp = TempDir::new().unwrap();
+    let timeline = create_comprehensive_opencode_timeline(temp.path());
+    let content = OpenCodeSessionWriter::new()
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
-
-    let session = parse_opencode_session(&content.bytes).expect("Failed to parse session");
-
-    // Count roles
-    let mut user_count = 0;
-    let mut assistant_count = 0;
-    let mut tool_count = 0;
-
-    for msg in &session.messages {
-        match msg.role.as_str() {
-            "user" => user_count += 1,
-            "assistant" => assistant_count += 1,
-            "tool" => tool_count += 1,
-            other => panic!("Invalid message role: '{}'", other),
-        }
+        .expect("generate");
+    let (_, _, messages) = read_session(&content.bytes);
+    for m in &messages {
+        assert!(
+            m.role == "user" || m.role == "assistant",
+            "unexpected role: {}",
+            m.role
+        );
     }
-
-    // We should have assistant messages from agent messages
-    assert!(assistant_count > 0, "Should have assistant messages");
-
-    // We should have tool messages from tool results
-    assert!(tool_count > 0, "Should have tool messages");
-
-    tracing::info!(
-        "Message roles validated: user={}, assistant={}, tool={}",
-        user_count,
-        assistant_count,
-        tool_count
+    // The comprehensive timeline is assistant-led (no leading user message), so
+    // its text + tools collapse into a single assistant message.
+    assert!(messages.iter().any(|m| m.role == "assistant"));
+    assert!(
+        messages.iter().any(|m| !tool_parts(std::slice::from_ref(m)).is_empty()),
+        "an assistant message should carry tool parts"
     );
 }
 
-/// Validates assistant messages with tool_calls have correct structure.
+/// Assistant tool parts are completed/error `tool` parts with a callID, input,
+/// and output.
 #[test]
 fn e2e_opencode_assistant_with_tool_calls() {
     init_logging();
-    tracing::info!("Test: e2e_opencode_assistant_with_tool_calls");
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = OpenCodeSessionWriter::new();
-    let timeline = create_comprehensive_opencode_timeline(temp_dir.path());
-
-    let content = writer
+    let temp = TempDir::new().unwrap();
+    let timeline = create_comprehensive_opencode_timeline(temp.path());
+    let content = OpenCodeSessionWriter::new()
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
-
-    let session = parse_opencode_session(&content.bytes).expect("Failed to parse session");
-
-    // Find assistant messages with tool_calls
-    let assistant_with_tools: Vec<_> = session
-        .messages
-        .iter()
-        .filter(|m| m.role == "assistant" && m.tool_calls.is_some())
-        .collect();
-
-    assert!(
-        !assistant_with_tools.is_empty(),
-        "Should have assistant messages with tool_calls"
-    );
-
-    for msg in assistant_with_tools {
-        let tool_calls = msg.tool_calls.as_ref().unwrap();
-        assert!(!tool_calls.is_empty(), "tool_calls should not be empty");
-
-        for call in tool_calls {
-            // Verify call ID format
-            assert!(
-                call.id.starts_with("call_"),
-                "Tool call ID should start with 'call_': {}",
-                call.id
-            );
-
-            // Verify type is "function"
-            assert_eq!(
-                call.call_type, "function",
-                "Tool call type should be 'function'"
-            );
-
-            // Verify function structure
-            assert!(
-                !call.function.name.is_empty(),
-                "Function name should not be empty"
-            );
-            // Arguments should be valid JSON string
-            let _: serde_json::Value = serde_json::from_str(&call.function.arguments)
-                .expect("Function arguments should be valid JSON");
-        }
-    }
-
-    tracing::info!("Assistant with tool_calls validated");
+        .expect("generate");
+    let (_, _, messages) = read_session(&content.bytes);
+    let tools = tool_parts(&messages);
+    assert!(!tools.is_empty(), "should have tool parts");
+    let first = &tools[0];
+    assert_eq!(first["tool"], "bash");
+    assert!(first["callID"].as_str().is_some());
+    assert_eq!(first["state"]["status"], "completed");
+    assert_eq!(first["state"]["input"]["command"], "ls -la src/");
+    assert!(first["state"]["output"].as_str().unwrap().contains("main.rs"));
 }
 
-/// Validates tool messages have tool_call_id reference.
+/// Every `tool` part carries a self-contained completed/error state and output.
 #[test]
 fn e2e_opencode_tool_message_structure() {
     init_logging();
-    tracing::info!("Test: e2e_opencode_tool_message_structure");
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = OpenCodeSessionWriter::new();
-    let timeline = create_comprehensive_opencode_timeline(temp_dir.path());
-
-    let content = writer
+    let temp = TempDir::new().unwrap();
+    let timeline = create_comprehensive_opencode_timeline(temp.path());
+    let content = OpenCodeSessionWriter::new()
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
-
-    let session = parse_opencode_session(&content.bytes).expect("Failed to parse session");
-
-    // Find tool messages
-    let tool_messages: Vec<_> = session.messages.iter().filter(|m| m.role == "tool").collect();
-
-    assert!(!tool_messages.is_empty(), "Should have tool messages");
-
-    for msg in tool_messages {
-        // tool_call_id must be present
+        .expect("generate");
+    let (_, _, messages) = read_session(&content.bytes);
+    for part in tool_parts(&messages) {
+        let status = part["state"]["status"].as_str().unwrap_or_default();
         assert!(
-            msg.tool_call_id.is_some(),
-            "Tool message must have tool_call_id"
+            status == "completed" || status == "error",
+            "tool state should be completed/error, got {status}"
         );
-
-        let tool_call_id = msg.tool_call_id.as_ref().unwrap();
-        assert!(
-            tool_call_id.starts_with("call_"),
-            "tool_call_id should start with 'call_': {}",
-            tool_call_id
-        );
-
-        // content should be present for tool results
-        assert!(msg.content.is_some(), "Tool message should have content");
+        assert!(part["state"]["output"].as_str().is_some());
     }
-
-    tracing::info!("Tool message structure validated");
 }
 
-// ============================================================================
-// E2E Test: Tool Call ID Pairing Validation
-// ============================================================================
-
-/// Validates that tool_call_id references match tool call IDs.
-#[test]
-fn e2e_opencode_tool_call_id_pairing() {
-    init_logging();
-    tracing::info!("Test: e2e_opencode_tool_call_id_pairing");
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = OpenCodeSessionWriter::new();
-    let timeline = create_comprehensive_opencode_timeline(temp_dir.path());
-
-    let content = writer
-        .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
-
-    let session = parse_opencode_session(&content.bytes).expect("Failed to parse session");
-
-    let call_ids = extract_tool_call_ids(&session.messages);
-    let ref_ids = extract_tool_result_refs(&session.messages);
-
-    // Number of calls and references should match
-    assert_eq!(
-        call_ids.len(),
-        ref_ids.len(),
-        "Number of tool calls and tool results should match"
-    );
-
-    // Each reference should have a matching call
-    let call_id_set: HashSet<_> = call_ids.iter().collect();
-    for ref_id in &ref_ids {
-        assert!(
-            call_id_set.contains(ref_id),
-            "Tool result references unknown call ID: {}",
-            ref_id
-        );
-    }
-
-    tracing::info!("Tool call ID pairing validated: {} pairs", call_ids.len());
-}
-
-/// Validates that all tool call IDs are unique.
+/// Each tool part references a callID; callIDs are unique across the session.
 #[test]
 fn e2e_opencode_tool_call_id_uniqueness() {
     init_logging();
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = OpenCodeSessionWriter::new();
-    let timeline = create_comprehensive_opencode_timeline(temp_dir.path());
-
-    let content = writer
+    let temp = TempDir::new().unwrap();
+    let timeline = create_comprehensive_opencode_timeline(temp.path());
+    let content = OpenCodeSessionWriter::new()
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
-
-    let session = parse_opencode_session(&content.bytes).expect("Failed to parse session");
-
-    let call_ids = extract_tool_call_ids(&session.messages);
-    let unique_ids: HashSet<_> = call_ids.iter().collect();
-
-    assert_eq!(
-        call_ids.len(),
-        unique_ids.len(),
-        "All tool call IDs should be unique"
-    );
-
-    tracing::info!(
-        "Tool call ID uniqueness validated: {} unique IDs",
-        unique_ids.len()
-    );
+        .expect("generate");
+    let (_, _, messages) = read_session(&content.bytes);
+    let mut seen: HashSet<String> = HashSet::new();
+    for part in tool_parts(&messages) {
+        let id = part["callID"].as_str().expect("callID").to_string();
+        assert!(
+            id.starts_with("call_"),
+            "callID should start with call_: {id}"
+        );
+        assert!(seen.insert(id.clone()), "callID should be unique: {id}");
+    }
 }
 
-// ============================================================================
-// E2E Test: Tool Name Mapping Validation
-// ============================================================================
-
-/// Validates Bash tool maps to "shell".
+/// Bash maps to opencode's `bash` tool (case-insensitive).
 #[test]
-fn e2e_opencode_bash_to_shell_mapping() {
+fn e2e_opencode_bash_to_bash_mapping() {
     init_logging();
-    tracing::info!("Test: e2e_opencode_bash_to_shell_mapping");
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = OpenCodeSessionWriter::new();
-    let timeline = create_comprehensive_opencode_timeline(temp_dir.path());
-
-    let content = writer
+    let temp = TempDir::new().unwrap();
+    let timeline = create_comprehensive_opencode_timeline(temp.path());
+    let content = OpenCodeSessionWriter::new()
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
-
-    let session = parse_opencode_session(&content.bytes).expect("Failed to parse session");
-
-    // Find shell calls
-    let shell_calls: Vec<_> = session
-        .messages
+        .expect("generate");
+    let (_, _, messages) = read_session(&content.bytes);
+    let names: Vec<String> = tool_parts(&messages)
         .iter()
-        .filter_map(|m| m.tool_calls.as_ref())
-        .flat_map(|calls| calls.iter())
-        .filter(|c| c.function.name == "shell")
+        .filter_map(|p| p["tool"].as_str().map(str::to_string))
         .collect();
-
-    // We have 2 Bash executions in the timeline
-    assert!(shell_calls.len() >= 2, "Should have at least 2 shell calls");
-
-    tracing::info!("Bash to shell mapping validated");
+    // The comprehensive timeline has "Bash", "Read", "bash": both Bash spellings
+    // map to opencode's `bash`, and Read maps to `read`.
+    assert_eq!(
+        names.iter().filter(|n| *n == "bash").count(),
+        2,
+        "names: {names:?}"
+    );
+    assert!(names.contains(&"read".to_string()), "names: {names:?}");
 }
 
-/// Validates all tool name mappings.
+/// Full tool-name mapping table (Agent Harbor -> opencode native tools).
 #[test]
 fn e2e_opencode_tool_name_mappings() {
     init_logging();
-    tracing::info!("Test: e2e_opencode_tool_name_mappings");
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = OpenCodeSessionWriter::new();
-    let timeline = create_multi_tool_opencode_timeline(temp_dir.path());
-
-    let content = writer
+    let temp = TempDir::new().unwrap();
+    let timeline = create_multi_tool_opencode_timeline(temp.path());
+    let content = OpenCodeSessionWriter::new()
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
-
-    let session = parse_opencode_session(&content.bytes).expect("Failed to parse session");
-
-    // Collect all tool names
-    let tool_names: Vec<_> = session
-        .messages
+        .expect("generate");
+    let (_, _, messages) = read_session(&content.bytes);
+    let names: Vec<String> = tool_parts(&messages)
         .iter()
-        .filter_map(|m| m.tool_calls.as_ref())
-        .flat_map(|calls| calls.iter())
-        .map(|c| c.function.name.clone())
+        .filter_map(|p| p["tool"].as_str().map(str::to_string))
         .collect();
-
-    // Expected mappings: Bash->shell, Read->read_file, Write->write_file, Edit->edit_file, Grep->search, Glob->find
-    let expected = vec![
-        "shell",
-        "read_file",
-        "write_file",
-        "edit_file",
-        "search",
-        "find",
-    ];
-
-    for expected_name in &expected {
+    for expected in ["bash", "read", "write", "edit", "grep", "glob"] {
         assert!(
-            tool_names.contains(&expected_name.to_string()),
-            "Should have tool named '{}', got: {:?}",
-            expected_name,
-            tool_names
+            names.contains(&expected.to_string()),
+            "expected mapped tool '{expected}', got: {names:?}"
         );
     }
-
-    tracing::info!("Tool name mappings validated: {:?}", tool_names);
 }
 
-// ============================================================================
-// E2E Test: Metadata Validation
-// ============================================================================
-
-/// Validates metadata structure and content.
+/// The session row records the workspace directory (metadata cwd).
 #[test]
 fn e2e_opencode_metadata_structure() {
     init_logging();
-    tracing::info!("Test: e2e_opencode_metadata_structure");
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = OpenCodeSessionWriter::new();
-    let timeline = create_comprehensive_opencode_timeline(temp_dir.path());
-
-    let content = writer
+    let temp = TempDir::new().unwrap();
+    let timeline = create_comprehensive_opencode_timeline(temp.path());
+    let content = OpenCodeSessionWriter::new()
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
-
-    let session = parse_opencode_session(&content.bytes).expect("Failed to parse session");
-
-    // Verify cwd
-    assert_eq!(
-        session.metadata.cwd,
-        temp_dir.path().to_string_lossy().to_string(),
-        "metadata.cwd should match working directory"
-    );
-
-    // Verify agent
-    assert_eq!(
-        session.metadata.agent, "default",
-        "metadata.agent should be 'default'"
-    );
-
-    // Verify provider
-    assert_eq!(
-        session.metadata.provider, "openai",
-        "metadata.provider should match"
-    );
-
-    tracing::info!(
-        "Metadata validated: cwd={}, agent={}, provider={}",
-        session.metadata.cwd,
-        session.metadata.agent,
-        session.metadata.provider
-    );
+        .expect("generate");
+    let (_, directory, _) = read_session(&content.bytes);
+    assert_eq!(directory, temp.path().to_string_lossy());
 }
 
-/// Validates provider inference from model name.
-#[test]
-fn e2e_opencode_provider_inference() {
-    init_logging();
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = OpenCodeSessionWriter::new();
-
-    // Test OpenAI model
-    let metadata_openai =
-        SessionMetadata::new("test-openai".to_string(), temp_dir.path().to_path_buf())
-            .with_model("gpt-4-turbo");
-
-    let timeline_openai = ObservedEventTimeline::new(AgentType::OpenCode, metadata_openai.clone());
-    let content = writer
-        .generate_session_file(&timeline_openai, 0, &timeline_openai.session)
-        .expect("Failed to generate session");
-    let session: ParsedOpenCodeSession = serde_json::from_slice(&content.bytes).unwrap();
-    assert_eq!(
-        session.metadata.provider, "openai",
-        "GPT model should infer openai provider"
-    );
-
-    // Test Anthropic model
-    let metadata_anthropic =
-        SessionMetadata::new("test-anthropic".to_string(), temp_dir.path().to_path_buf())
-            .with_model("claude-3-opus");
-
-    let timeline_anthropic =
-        ObservedEventTimeline::new(AgentType::OpenCode, metadata_anthropic.clone());
-    let content = writer
-        .generate_session_file(&timeline_anthropic, 0, &timeline_anthropic.session)
-        .expect("Failed to generate session");
-    let session: ParsedOpenCodeSession = serde_json::from_slice(&content.bytes).unwrap();
-    assert_eq!(
-        session.metadata.provider, "anthropic",
-        "Claude model should infer anthropic provider"
-    );
-
-    tracing::info!("Provider inference validated");
-}
-
-// ============================================================================
-// E2E Test: Storage Path Pattern
-// ============================================================================
-
-/// Validates storage path pattern matches ~/.local/share/opencode/sessions/.
+/// Storage pattern points at the opencode data dir that holds `opencode.db`.
 #[test]
 fn e2e_opencode_storage_path_pattern() {
     init_logging();
-    tracing::info!("Test: e2e_opencode_storage_path_pattern");
-
     let writer = OpenCodeSessionWriter::new();
-
     let pattern = writer.storage_pattern(Path::new("/home/user/project"));
-    // Use forward-slash normalization for cross-platform comparison
     let pattern_str = pattern.to_string_lossy().replace('\\', "/");
-
     assert!(
-        pattern_str.ends_with(".local/share/opencode/sessions"),
-        "Storage pattern should end with '.local/share/opencode/sessions', got: {}",
-        pattern_str
+        pattern_str.ends_with(".local/share/opencode"),
+        "storage pattern should end with .local/share/opencode, got: {pattern_str}"
     );
-
-    // Verify file extension
-    assert_eq!(
-        writer.file_extension(),
-        "json",
-        "File extension should be 'json'"
-    );
-
-    // Verify agent type
-    assert_eq!(
-        writer.agent_type(),
-        AgentType::OpenCode,
-        "Agent type should be OpenCode"
-    );
-
-    tracing::info!("Storage path pattern validated");
+    assert_eq!(writer.file_extension(), "db");
 }
 
-// ============================================================================
-// E2E Test: Thinking Messages Exclusion
-// ============================================================================
-
-/// Validates that thinking messages are not included in the output.
+/// Thinking messages are excluded from the synthesized session.
 #[test]
 fn e2e_opencode_thinking_messages_excluded() {
     init_logging();
-    tracing::info!("Test: e2e_opencode_thinking_messages_excluded");
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = OpenCodeSessionWriter::new();
-    let timeline = create_opencode_timeline_with_thinking(temp_dir.path());
-
-    let content = writer
+    let temp = TempDir::new().unwrap();
+    let timeline = create_opencode_timeline_with_thinking(temp.path());
+    let content = OpenCodeSessionWriter::new()
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session file");
-
-    let session = parse_opencode_session(&content.bytes).expect("Failed to parse session");
-
-    // Verify thinking message content is not present
-    for msg in &session.messages {
-        if let Some(text) = &msg.content {
-            assert!(
-                !text.contains("step by step"),
-                "Thinking content should not be present"
-            );
-        }
-    }
-
-    // Verify regular message IS present
-    let has_regular = session
-        .messages
+        .expect("generate");
+    let (_, _, messages) = read_session(&content.bytes);
+    let all_text: String = messages
         .iter()
-        .any(|m| m.content.as_ref().map(|t| t.contains("I understand")).unwrap_or(false));
-    assert!(has_regular, "Regular message should be present");
-
-    // Timeline has 3 events: 1 thinking (excluded) + 1 regular + 1 tool (->2 messages)
-    // Expected: 1 + 2 = 3 messages
-    assert_eq!(
-        session.messages.len(),
-        3,
-        "Should have 3 messages (thinking excluded)"
+        .flat_map(|m| m.parts.iter())
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !all_text.contains("step by step"),
+        "thinking content should be excluded"
     );
-
-    tracing::info!("Thinking exclusion validated");
+    assert!(all_text.contains("I understand what you need."));
 }
 
-// ============================================================================
-// E2E Test: Trim Functionality
-// ============================================================================
-
-/// Validates trim_session_file correctly truncates a session.
+/// Trimming keeps only the messages up to the requested boundary.
 #[test]
 fn e2e_opencode_trim_session_file() {
     init_logging();
-    tracing::info!("Test: e2e_opencode_trim_session_file");
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp = TempDir::new().unwrap();
+    let timeline = create_comprehensive_opencode_timeline(temp.path());
     let writer = OpenCodeSessionWriter::new();
-    let timeline = create_comprehensive_opencode_timeline(temp_dir.path());
-
-    // Generate full session
-    let full_content = writer
+    let full = writer
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate full session");
+        .expect("generate");
 
-    let full_session =
-        parse_opencode_session(&full_content.bytes).expect("Failed to parse full session");
+    let path = temp.path().join("opencode.db");
+    std::fs::write(&path, &full.bytes).unwrap();
 
-    // Write to temp file
-    let session_file = temp_dir.path().join("session.json");
-    std::fs::write(&session_file, &full_content.bytes).expect("Failed to write session file");
-
-    // Trim to first 3 messages
-    let trimmed = writer
-        .trim_session_file(&session_file, 3, &timeline)
-        .expect("Failed to trim session");
-
-    let trimmed_session =
-        parse_opencode_session(&trimmed.bytes).expect("Failed to parse trimmed session");
-
-    // Verify message count
-    assert_eq!(
-        trimmed_session.messages.len(),
-        3,
-        "Trimmed session should have 3 messages"
-    );
-
-    // Verify first 3 messages match
-    for i in 0..3 {
-        assert_eq!(
-            trimmed_session.messages[i].role, full_session.messages[i].role,
-            "Message {} role should match",
-            i
-        );
-    }
-
-    // Verify checksum
-    assert!(
-        trimmed.verify_checksum(),
-        "Trimmed checksum should be valid"
-    );
-
-    // Verify updated_at was updated
-    // (Can't assert exact value, but it should be valid ISO 8601)
-    assert!(
-        trimmed_session.updated_at.contains("T"),
-        "updated_at should be ISO 8601"
-    );
-
-    tracing::info!(
-        "Trim session validated: {} -> {} messages",
-        full_session.messages.len(),
-        trimmed_session.messages.len()
-    );
+    let full_count = read_session(&full.bytes).2.len();
+    let trimmed = writer.trim_session_file(&path, 1, &timeline).expect("trim");
+    let trimmed_count = read_session(&trimmed.bytes).2.len();
+    assert_eq!(trimmed_count, 1);
+    assert!(trimmed_count <= full_count);
+    assert!(trimmed.verify_checksum());
 }
 
-/// Validates trimming with more entries than available gracefully handles the case.
+/// Trimming to more messages than exist keeps them all.
 #[test]
 fn e2e_opencode_trim_fewer_than_requested() {
     init_logging();
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp = TempDir::new().unwrap();
+    let timeline = create_comprehensive_opencode_timeline(temp.path());
     let writer = OpenCodeSessionWriter::new();
-    let timeline = create_comprehensive_opencode_timeline(temp_dir.path());
+    let full = writer
+        .generate_session_file(&timeline, timeline.len(), &timeline.session)
+        .expect("generate");
+    let path = temp.path().join("opencode.db");
+    std::fs::write(&path, &full.bytes).unwrap();
 
-    // Generate session with only 2 events
-    let partial = writer
-        .generate_session_file(&timeline, 2, &timeline.session)
-        .expect("Failed to generate partial session");
-
-    let session_file = temp_dir.path().join("session.json");
-    std::fs::write(&session_file, &partial.bytes).expect("Failed to write session file");
-
-    // Request trim to 10 (more than available)
-    let trimmed = writer
-        .trim_session_file(&session_file, 10, &timeline)
-        .expect("Should handle gracefully");
-
-    let trimmed_session =
-        parse_opencode_session(&trimmed.bytes).expect("Failed to parse trimmed session");
-
-    // Should return what's available, not error
-    assert!(
-        trimmed_session.messages.len() <= 10,
-        "Should have at most 10 messages"
-    );
+    let full_count = read_session(&full.bytes).2.len();
+    let trimmed = writer.trim_session_file(&path, 1000, &timeline).expect("trim");
+    assert_eq!(read_session(&trimmed.bytes).2.len(), full_count);
 }
 
-// ============================================================================
-// E2E Test: Inject Message Functionality
-// ============================================================================
-
-/// Validates inject_message correctly appends a user message.
+/// Injecting a user message appends a trailing user turn.
 #[test]
 fn e2e_opencode_inject_user_message() {
     init_logging();
-    tracing::info!("Test: e2e_opencode_inject_user_message");
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp = TempDir::new().unwrap();
+    let timeline = create_comprehensive_opencode_timeline(temp.path());
     let writer = OpenCodeSessionWriter::new();
-    let timeline = create_comprehensive_opencode_timeline(temp_dir.path());
-
     let mut content = writer
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session");
+        .expect("generate");
+    let before = read_session(&content.bytes).2.len();
 
-    let original_session =
-        parse_opencode_session(&content.bytes).expect("Failed to parse original session");
-    let original_len = original_session.messages.len();
-    let original_checksum = content.checksum.clone();
+    writer.inject_message(&mut content, "Please continue.").expect("inject");
+    assert!(content.verify_checksum());
 
-    // Inject user message
-    let injected_text = "Please continue with the analysis.";
-    writer
-        .inject_message(&mut content, injected_text)
-        .expect("Failed to inject message");
-
-    // Verify checksum changed
-    assert_ne!(
-        content.checksum, original_checksum,
-        "Checksum should change"
-    );
-    assert!(content.verify_checksum(), "New checksum should be valid");
-
-    let new_session =
-        parse_opencode_session(&content.bytes).expect("Failed to parse updated session");
-
-    // Verify message count increased
-    assert_eq!(
-        new_session.messages.len(),
-        original_len + 1,
-        "Should have one more message"
-    );
-
-    // Verify injected message
-    let injected = new_session.messages.last().unwrap();
-    assert_eq!(
-        injected.role, "user",
-        "Injected message should have role 'user'"
-    );
-    assert_eq!(
-        injected.content.as_ref().unwrap(),
-        injected_text,
-        "Injected content should match"
-    );
-
-    // Verify timestamp is present
-    assert!(
-        injected.timestamp.is_some(),
-        "Injected message should have timestamp"
-    );
-
-    tracing::info!("Inject message validated");
+    let (_, _, messages) = read_session(&content.bytes);
+    assert_eq!(messages.len(), before + 1);
+    let last = messages.last().unwrap();
+    assert_eq!(last.role, "user");
+    assert_eq!(last.parts[0]["text"], "Please continue.");
 }
 
-/// Validates multiple message injections.
+/// Injecting multiple messages appends multiple user turns in order.
 #[test]
 fn e2e_opencode_inject_multiple_messages() {
     init_logging();
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp = TempDir::new().unwrap();
+    let timeline = create_comprehensive_opencode_timeline(temp.path());
     let writer = OpenCodeSessionWriter::new();
-    let timeline = create_comprehensive_opencode_timeline(temp_dir.path());
-
     let mut content = writer
-        .generate_session_file(&timeline, 1, &timeline.session)
-        .expect("Failed to generate session");
+        .generate_session_file(&timeline, timeline.len(), &timeline.session)
+        .expect("generate");
+    let before = read_session(&content.bytes).2.len();
 
-    let messages = vec!["First follow-up", "Second follow-up", "Third follow-up"];
+    writer.inject_message(&mut content, "First follow-up.").expect("inject 1");
+    writer.inject_message(&mut content, "Second follow-up.").expect("inject 2");
 
-    for msg in &messages {
-        writer.inject_message(&mut content, msg).expect("Failed to inject");
-    }
-
-    let result_session = parse_opencode_session(&content.bytes).expect("Failed to parse session");
-
-    // Should have: 1 original + 3 injected = 4 messages
-    assert_eq!(result_session.messages.len(), 4, "Should have 4 messages");
-
-    // Verify injected messages are user messages
-    for i in 1..4 {
-        assert_eq!(
-            result_session.messages[i].role, "user",
-            "Injected message {} should be user",
-            i
-        );
-    }
+    let (_, _, messages) = read_session(&content.bytes);
+    assert_eq!(messages.len(), before + 2);
+    assert_eq!(
+        messages[messages.len() - 2].parts[0]["text"],
+        "First follow-up."
+    );
+    assert_eq!(
+        messages[messages.len() - 1].parts[0]["text"],
+        "Second follow-up."
+    );
 }
 
-// ============================================================================
-// E2E Test: Empty Session
-// ============================================================================
-
-/// Validates generating an empty session.
+/// An empty timeline yields a valid db with a session row and no messages.
 #[test]
 fn e2e_opencode_empty_session() {
     init_logging();
-    tracing::info!("Test: e2e_opencode_empty_session");
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = OpenCodeSessionWriter::new();
-    let timeline = create_comprehensive_opencode_timeline(temp_dir.path());
-
-    let content = writer
+    let temp = TempDir::new().unwrap();
+    let timeline = create_comprehensive_opencode_timeline(temp.path());
+    let content = OpenCodeSessionWriter::new()
         .generate_session_file(&timeline, 0, &timeline.session)
-        .expect("Failed to generate empty session");
-
-    let session = parse_opencode_session(&content.bytes).expect("Failed to parse session");
-
-    // Messages array should be empty
-    assert!(
-        session.messages.is_empty(),
-        "Empty session should have no messages"
-    );
-
-    // But session structure should still be valid
-    assert!(
-        !session.session_id.is_empty(),
-        "session_id should still be present"
-    );
-    assert!(
-        !session.created_at.is_empty(),
-        "created_at should still be present"
-    );
-    assert!(
-        !session.metadata.cwd.is_empty(),
-        "metadata.cwd should still be present"
-    );
-
-    assert!(content.verify_checksum(), "Checksum should be valid");
-
-    tracing::info!("Empty session validated");
+        .expect("generate empty");
+    let (session_id, _, messages) = read_session(&content.bytes);
+    assert_eq!(session_id, "opencode-e2e-test-session-001");
+    assert!(messages.is_empty());
 }
 
-// ============================================================================
-// E2E Test: Out of Bounds Error
-// ============================================================================
-
-/// Validates that out-of-bounds event index returns an error.
+/// Out-of-bounds event index is rejected.
 #[test]
 fn e2e_opencode_out_of_bounds_error() {
     init_logging();
-    tracing::info!("Test: e2e_opencode_out_of_bounds_error");
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = OpenCodeSessionWriter::new();
-    let timeline = create_comprehensive_opencode_timeline(temp_dir.path());
-
-    let result = writer.generate_session_file(&timeline, 100, &timeline.session);
-
-    assert!(result.is_err(), "Should error on out-of-bounds index");
-    let err = result.unwrap_err();
-    assert!(
-        err.to_string().contains("out of bounds"),
-        "Error should mention 'out of bounds'"
-    );
-
-    tracing::info!("Out of bounds error validated");
+    let temp = TempDir::new().unwrap();
+    let timeline = create_comprehensive_opencode_timeline(temp.path());
+    let err = OpenCodeSessionWriter::new()
+        .generate_session_file(&timeline, 1000, &timeline.session)
+        .unwrap_err();
+    assert!(err.to_string().contains("out of bounds"));
 }
 
-/// Validates trim with nonexistent file returns an error.
+/// Trimming a non-existent file errors.
 #[test]
 fn e2e_opencode_trim_nonexistent_file_error() {
     init_logging();
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = OpenCodeSessionWriter::new();
-    let timeline = create_comprehensive_opencode_timeline(temp_dir.path());
-
-    let result =
-        writer.trim_session_file(Path::new("/nonexistent/path/session.json"), 5, &timeline);
-
-    assert!(result.is_err(), "Should error for nonexistent file");
+    let temp = TempDir::new().unwrap();
+    let timeline = create_comprehensive_opencode_timeline(temp.path());
+    let result = OpenCodeSessionWriter::new().trim_session_file(
+        Path::new("/nonexistent/path/opencode.db"),
+        5,
+        &timeline,
+    );
+    assert!(result.is_err());
 }
 
-// ============================================================================
-// E2E Test: Round-Trip Validation
-// ============================================================================
-
-/// Validates that generated session can be written, read, and parsed identically.
-#[test]
-fn e2e_opencode_round_trip() {
-    init_logging();
-    tracing::info!("Test: e2e_opencode_round_trip");
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = OpenCodeSessionWriter::new();
-    let timeline = create_comprehensive_opencode_timeline(temp_dir.path());
-
-    // Generate session
-    let original = writer
-        .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session");
-
-    // Write to file
-    let session_file = temp_dir.path().join("round_trip.json");
-    std::fs::write(&session_file, &original.bytes).expect("Failed to write file");
-
-    // Read back
-    let read_bytes = std::fs::read(&session_file).expect("Failed to read file");
-
-    // Parse both
-    let orig_session = parse_opencode_session(&original.bytes).expect("Failed to parse original");
-    let read_session = parse_opencode_session(&read_bytes).expect("Failed to parse read");
-
-    // Compare key fields
-    assert_eq!(
-        orig_session.session_id, read_session.session_id,
-        "session_id should match"
-    );
-    assert_eq!(orig_session.model, read_session.model, "model should match");
-    assert_eq!(
-        orig_session.messages.len(),
-        read_session.messages.len(),
-        "Message count should match"
-    );
-
-    for (i, (orig, read)) in
-        orig_session.messages.iter().zip(read_session.messages.iter()).enumerate()
-    {
-        assert_eq!(orig.role, read.role, "Message {} role should match", i);
-    }
-
-    tracing::info!(
-        "Round-trip validated for {} messages",
-        orig_session.messages.len()
-    );
-}
-
-// ============================================================================
-// E2E Test: Error Tool Results
-// ============================================================================
-
-/// Validates that error tool results are correctly represented.
+/// An error tool result is recorded as an `error` tool part.
 #[test]
 fn e2e_opencode_error_tool_result() {
     init_logging();
-    tracing::info!("Test: e2e_opencode_error_tool_result");
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = OpenCodeSessionWriter::new();
-    let timeline = create_comprehensive_opencode_timeline(temp_dir.path());
-
-    let content = writer
+    let temp = TempDir::new().unwrap();
+    let timeline = create_comprehensive_opencode_timeline(temp.path());
+    let content = OpenCodeSessionWriter::new()
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session");
-
-    let session = parse_opencode_session(&content.bytes).expect("Failed to parse session");
-
-    // Find the error tool message (from "cat /nonexistent/file.txt")
-    let error_tool = session
-        .messages
-        .iter()
-        .filter(|m| m.role == "tool")
-        .find(|m| m.content.as_ref().map(|c| c.contains("No such file")).unwrap_or(false));
-
-    assert!(error_tool.is_some(), "Should have error tool message");
-    let error_content = error_tool.unwrap().content.as_ref().unwrap();
-    assert!(
-        error_content.contains("No such file or directory"),
-        "Error content should be preserved"
-    );
-
-    tracing::info!("Error tool result validated");
+        .expect("generate");
+    let (_, _, messages) = read_session(&content.bytes);
+    let has_error = tool_parts(&messages).iter().any(|p| {
+        p["state"]["status"] == "error"
+            && p["state"]["output"]
+                .as_str()
+                .map(|o| o.contains("No such file or directory"))
+                .unwrap_or(false)
+    });
+    assert!(has_error, "error tool result should be preserved");
 }
 
-// ============================================================================
-// E2E Test: Default and Clone Implementations
-// ============================================================================
-
-/// Validates Default implementation.
+/// Default and Clone yield equivalent writers.
 #[test]
 fn e2e_opencode_session_writer_default() {
-    let writer: OpenCodeSessionWriter = Default::default();
+    init_logging();
+    let writer = OpenCodeSessionWriter::default();
+    assert_eq!(writer.file_extension(), "db");
     assert_eq!(writer.agent_type(), AgentType::OpenCode);
-    assert_eq!(writer.file_extension(), "json");
 }
 
-/// Validates Clone implementation.
 #[test]
 fn e2e_opencode_session_writer_clone() {
+    init_logging();
     let writer1 = OpenCodeSessionWriter::new();
     let writer2 = writer1.clone();
-
-    assert_eq!(writer1.agent_type(), writer2.agent_type());
     assert_eq!(writer1.file_extension(), writer2.file_extension());
+    assert_eq!(writer1.agent_type(), writer2.agent_type());
 }
 
-// ============================================================================
-// E2E Test: JSON Pretty Printing
-// ============================================================================
+/// Write -> read through the production OpenCode read watcher (SQLite path).
+/// opencode records a completed tool part as a single `ToolResult`, so the
+/// comprehensive assistant turn replays as agent/tool/tool events.
+#[tokio::test]
+async fn e2e_opencode_round_trip_via_watcher() {
+    use ah_agents::session_watchers::{
+        OpenCodeSessionWatcher, SessionEntryType, SessionFileWatcher,
+    };
+    use tokio::time::{Duration, timeout};
 
-/// Validates that output is pretty-printed JSON.
-#[test]
-fn e2e_opencode_json_pretty_printed() {
     init_logging();
-    tracing::info!("Test: e2e_opencode_json_pretty_printed");
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = OpenCodeSessionWriter::new();
-    let timeline = create_comprehensive_opencode_timeline(temp_dir.path());
-
-    let content = writer
+    let temp = TempDir::new().unwrap();
+    let timeline = create_comprehensive_opencode_timeline(temp.path());
+    let content = OpenCodeSessionWriter::new()
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session");
+        .expect("generate");
 
-    let content_str = content.as_str().expect("Content should be valid UTF-8");
+    let db_path = temp.path().join("opencode.db");
+    std::fs::write(&db_path, &content.bytes).unwrap();
 
-    // Pretty-printed JSON should have multiple lines
-    let line_count = content_str.lines().count();
-    assert!(
-        line_count > 10,
-        "Pretty-printed JSON should have many lines, got {}",
-        line_count
-    );
+    let mut watcher = OpenCodeSessionWatcher::new(db_path.clone());
+    let mut rx = watcher.start(false).await.expect("start watcher");
 
-    // Should have indentation
-    assert!(
-        content_str.contains("  "),
-        "Pretty-printed JSON should have indentation"
-    );
-
-    tracing::info!("JSON pretty printing validated: {} lines", line_count);
-}
-
-// ============================================================================
-// E2E Test: Message Sequence Validation
-// ============================================================================
-
-/// Validates the correct sequence of messages: assistant, assistant(tool), tool, ...
-#[test]
-fn e2e_opencode_message_sequence() {
-    init_logging();
-    tracing::info!("Test: e2e_opencode_message_sequence");
-
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let writer = OpenCodeSessionWriter::new();
-    let timeline = create_comprehensive_opencode_timeline(temp_dir.path());
-
-    let content = writer
-        .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate session");
-
-    let session = parse_opencode_session(&content.bytes).expect("Failed to parse session");
-
-    // Verify tool messages follow assistant messages with tool_calls
-    for i in 0..session.messages.len() {
-        let msg = &session.messages[i];
-
-        if msg.role == "tool" {
-            // Tool message should follow an assistant message with matching tool_call
-            assert!(i > 0, "Tool message cannot be first");
-
-            let prev = &session.messages[i - 1];
-            assert_eq!(
-                prev.role, "assistant",
-                "Tool message at index {} should follow assistant, found {}",
-                i, prev.role
-            );
-
-            // Previous assistant should have tool_calls
-            assert!(
-                prev.tool_calls.is_some(),
-                "Previous assistant message should have tool_calls"
-            );
+    let mut kinds = Vec::new();
+    for _ in 0..8 {
+        match timeout(Duration::from_secs(5), rx.recv()).await {
+            Ok(Some(ev)) => kinds.push(ev.entry_type),
+            _ => break,
         }
     }
+    watcher.stop().await.expect("stop watcher");
 
-    tracing::info!("Message sequence validated");
+    // At least: agent text, two tool results (bash ok + bash error), agent text.
+    assert!(
+        kinds.iter().any(|k| matches!(k, SessionEntryType::AgentMessage { .. })),
+        "expected an AgentMessage event"
+    );
+    let tool_results = kinds
+        .iter()
+        .filter(|k| matches!(k, SessionEntryType::ToolResult { .. }))
+        .count();
+    assert!(
+        tool_results >= 2,
+        "expected >= 2 ToolResult events, got {tool_results}"
+    );
+    assert!(
+        kinds.iter().any(|k| matches!(
+            k,
+            SessionEntryType::ToolResult { is_error, .. } if *is_error
+        )),
+        "expected an error ToolResult event"
+    );
 }

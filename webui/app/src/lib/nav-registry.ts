@@ -22,6 +22,8 @@ export interface NavItem {
   exact?: boolean;
   /** If set, this item is only shown when the given capability is true. */
   requires?: keyof PlatformCapabilities;
+  /** Show when at least one listed capability is enabled. */
+  requiresAny?: (keyof PlatformCapabilities)[];
 }
 
 /**
@@ -33,6 +35,8 @@ export interface NavSection {
   items: NavItem[];
   /** If set, the entire section is only shown when the given capability is true. */
   requires?: keyof PlatformCapabilities;
+  /** Show when at least one listed capability is enabled. */
+  requiresAny?: (keyof PlatformCapabilities)[];
 }
 
 // =============================================================================
@@ -121,12 +125,18 @@ const PORTAL_BILLING_SECTION: NavSection = {
       exact: true,
       requires: 'billing',
     },
+  ],
+};
+
+const PORTAL_EXECUTORS_SECTION: NavSection = {
+  title: 'Compute',
+  requiresAny: ['byoExecutors', 'managedExecutors'],
+  items: [
     {
       name: 'Executors',
       href: '/portal/executors',
-      icon: 'M5 12h14M5 12a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v4a2 2 0 01-2 2M5 12a2 2 0 00-2 2v4a2 2 0 002 2h14a2 2 0 002-2v-4a2 2 0 00-2-2m-2-4h.01M17 16h.01',
+      icon: 'M5 12h14M5 12a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v4a2 2 0 01-2 2M5 12a2 2 0 00-2 2v4a2 2 0 002 2h14a2 2 0 00-2-2m-2-4h.01M17 16h.01',
       exact: true,
-      requires: 'managedExecutors',
     },
   ],
 };
@@ -136,7 +146,12 @@ const PORTAL_BILLING_SECTION: NavSection = {
  */
 export function getPortalNavSections(capabilities: PlatformCapabilities): NavSection[] {
   return filterSections(
-    [PORTAL_CORE_SECTION, PORTAL_ORGANIZATION_SECTION, PORTAL_BILLING_SECTION],
+    [
+      PORTAL_CORE_SECTION,
+      PORTAL_ORGANIZATION_SECTION,
+      PORTAL_EXECUTORS_SECTION,
+      PORTAL_BILLING_SECTION,
+    ],
     capabilities,
   );
 }
@@ -222,10 +237,20 @@ export function getAdminNavSections(capabilities: PlatformCapabilities): NavSect
  */
 function filterSections(sections: NavSection[], capabilities: PlatformCapabilities): NavSection[] {
   return sections
-    .filter(section => !section.requires || capabilities[section.requires] === true)
+    .filter(
+      section =>
+        (!section.requires || capabilities[section.requires] === true) &&
+        (!section.requiresAny ||
+          section.requiresAny.some(capability => capabilities[capability] === true)),
+    )
     .map(section => ({
       ...section,
-      items: section.items.filter(item => !item.requires || capabilities[item.requires] === true),
+      items: section.items.filter(
+        item =>
+          (!item.requires || capabilities[item.requires] === true) &&
+          (!item.requiresAny ||
+            item.requiresAny.some(capability => capabilities[capability] === true)),
+      ),
     }))
     .filter(section => section.items.length > 0);
 }

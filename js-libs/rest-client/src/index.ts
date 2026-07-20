@@ -225,6 +225,8 @@ export type {
   // Managed executor types (M11)
   MachineClass,
   ManagedExecutor,
+  MintByoExecutorTokenRequest,
+  MintByoExecutorTokenResponse,
   ProvisionExecutorRequest,
   // Executor types (M12)
   OsExecutorCount,

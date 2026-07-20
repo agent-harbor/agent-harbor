@@ -91,7 +91,11 @@ pub fn build_inner_router(state: &AppState) -> Option<Router> {
 /// outer `.layer(middleware_stack)` call — see `server.rs` for the
 /// rationale (`nest` requires identical state types; we lift the
 /// router AFTER the parent has been collapsed to `Router<()>`).
-pub fn build_nested_router(state: &AppState, config: &ServerConfig) -> Option<Router> {
+pub fn build_nested_router(
+    state: &AppState,
+    config: &ServerConfig,
+    hosted_request_pool: Option<sqlx::AnyPool>,
+) -> Option<Router> {
     let inner = build_inner_router(state)?;
     let nested: Router = Router::new().nest("/api/v1", inner);
 
@@ -107,6 +111,7 @@ pub fn build_nested_router(state: &AppState, config: &ServerConfig) -> Option<Ro
             jwt_audiences: config.jwt_audiences.clone(),
         },
         hosted_platform: Some(state.hosted_platform.clone()),
+        hosted_request_pool,
         sdk_tokens: Some(state.sdk_tokens.clone()),
     };
     Some(nested.layer(axum::middleware::from_fn_with_state(

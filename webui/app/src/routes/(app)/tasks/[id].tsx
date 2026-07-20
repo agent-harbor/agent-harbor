@@ -52,6 +52,10 @@ import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { isLinkSpansEvent } from '@agent-harbor/rest-client';
 import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
 import { SPAN_TERMINAL, type LinkSpan } from '@agent-harbor/webui-shared/lib/hit-test';
+import {
+  sessionFsSnapshotsToBrowserSnapshots,
+  sessionFsSnapshotsToProviderStatus,
+} from '@agent-harbor/webui-shared/viewmodel/snapshot-vm';
 import { subscribeToSession } from '../../../lib/sse-manager.js';
 
 import { useBreadcrumbs } from '../../../contexts/BreadcrumbContext';
@@ -130,7 +134,6 @@ import type {
   SessionTimelineResponse,
   SessionFsSnapshot,
   SessionSnapshotFootprint,
-  FsSnapshotProvider,
   SessionStatus,
   TaskSessionsResponse,
 } from '../../../lib/api';
@@ -2354,21 +2357,15 @@ export default function TaskDetailsPage() {
                 </button>
               </div>
               <SnapshotBrowser
-                snapshots={recordedChanges().map(change => ({
-                  id: change.id,
-                  sessionId: focusedSessionId() ?? '',
-                  label: change.label,
-                  provider: change.provider as FsSnapshotProvider,
-                  createdAt: change.snapshot.createdAt,
-                  size: change.nominalBytes,
-                  isBranchPoint: (change.usedInBranches?.length ?? 0) > 0,
-                }))}
+                snapshots={sessionFsSnapshotsToBrowserSnapshots(
+                  recordedChanges(),
+                  focusedSessionId() ?? '',
+                )}
                 branches={[]}
-                providerStatus={{
-                  provider: recordedChanges()[0]?.provider ?? 'agentfs',
-                  available: true,
-                  snapshotCount: sessionFootprint()?.snapshotCount ?? recordedChanges().length,
-                }}
+                providerStatus={sessionFsSnapshotsToProviderStatus(
+                  recordedChanges(),
+                  sessionFootprint()?.snapshotCount,
+                )}
                 recordedChanges={recordedChanges()}
                 {...(sessionFootprint() ? { footprint: sessionFootprint()! } : {})}
                 onReclaim={handleReclaimSnapshots}

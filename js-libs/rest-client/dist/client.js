@@ -1703,6 +1703,13 @@ export class ApiClient {
     async listMachineClasses() {
         return this.requestWithCookies('/catalog/machine-classes');
     }
+    /** Mint a short-lived single-use token for an operator-owned executor. */
+    async mintByoExecutorToken(data) {
+        return this.requestWithCookies('/executors/bootstrap-token', {
+            method: 'POST',
+            body: JSON.stringify(data),
+        });
+    }
     /**
      * Lists managed executors for an organization.
      *

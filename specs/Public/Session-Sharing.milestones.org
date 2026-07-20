@@ -1259,14 +1259,58 @@
       description: Part A trigger proof — AgentFsSnapshotTrigger::on_file_written emits a correlated terminal snapshot-moment to the recorder channel with the AgentFS snapshot id encoded in the label.
       status: passing
       file: crates/ah-cli/src/server/in_vm_local_services.rs
+    - test_name: test_webui_recording_moments_map_to_scrubber_timeline
+      description: WebUI parity (Option B bindings) — the hand-written recording-RPC bindings fetch the M13 moment index and map it onto the generic SessionTimelineScrubber timeline model carrying the fsSnapshotId correlation; moment→AgentFS-snapshot resolution mirrors the native viewer (exact PTY anchor first, else nearest by anchor/timestamp), and folding a seek response yields the seeked grid plus the resolved FS snapshot (and its diff base) to browse.
+      status: passing
+      file: webui/shared/src/viewmodel/recording-seek-vm.test.ts
+    - test_name: test_webui_follower_scrubs_and_browses_fs_moment
+      description: WebUI read-only follower interaction — scrubbing the SharedSessionTimeline to a moment issues the seek RPC (mocked at the boundary) and renders the returned terminal grid; for a moment correlated with an AgentFS filesystem snapshot the viewer exposes a browse/diff affordance targeting the correct snapshot id and diffs it (against the previous correlation) through the shared DiffViewer.
+      status: passing
+      file: webui/app/src/components/task-details/__tests__/SharedSessionTimeline.test.tsx
 
 *** Outstanding Tasks
-    - The seek control and the moment↔FS correlation are delivered for the
-      **native follower viewer** (=SessionViewerViewModel=). The read-only WebUI
-      viewer does not yet expose the same timeline scrubber / FS-moment browse;
-      the model-side seam (=fs_snapshot_id= on the M13 contract + the viewer
-      resolution helpers) is in place for it, so the WebUI affordance is a
-      front-end follow-up.
+    - RESOLVED (webui-follower-seek-control): the seek control and the moment↔FS
+      correlation are now delivered for the **read-only WebUI viewer** at parity
+      with the native follower. =SharedSessionTimeline= (webui/app) feeds the M13
+      moment index into the reused =SessionTimelineScrubber=; a moment click
+      raises the seek RPC and renders the returned grid; a moment correlated with
+      (or resolved to the nearest) AgentFS snapshot exposes a browse/diff
+      affordance that reuses the existing =/snapshots/{id}/diff= consumption via
+      =DiffViewer=. Because the M13 recording RPCs are deliberately absent from
+      the published OpenAPI schema (a cross-repo publication boundary), the WebUI
+      binds them with hand-written typed fetch bindings
+      (=webui/shared/src/lib/recording-api.ts=, mirror types incl.
+      =fsSnapshotId=) plus a pure seek/resolution ViewModel
+      (=webui/shared/src/viewmodel/recording-seek-vm.ts=) rather than
+      regenerating the sibling public-repo client. The nearest-by-anchor/timestamp
+      resolution mirrors =resolve_fs_snapshot_for_moment=.
+    - RESOLVED (webui-shared-snapshot-browser): the final slice — the **full-tree
+      =SnapshotBrowser= in the read-only WebUI viewer** — is delivered.
+      =SharedSessionTimeline= now also fetches the session-wide fs-snapshot list
+      (=apiClient.listSessionFsSnapshots= via a new =fetchFsSnapshots= boundary on
+      =SharedSessionRecordingBoundary=, wired in =shared/[id].tsx=), maps it onto
+      the =SnapshotBrowser= =snapshots= prop with the extracted, drift-free
+      =sessionFsSnapshotsToBrowserSnapshots= / =sessionFsSnapshotsToProviderStatus=
+      helpers (=webui/shared/src/viewmodel/snapshot-vm.ts=, now also consumed by
+      the authenticated Task Details viewer in =tasks/[id].tsx= so both viewers
+      map identically), and mounts the full-tree browser at the scrubbed moment
+      with =currentSnapshotId= bound to that moment's resolved =fsSnapshotId= — so
+      scrubbing highlights the snapshot as the "Current" tree node. It
+      *complements* (does not replace) the single-moment =DiffViewer=: the tree
+      gives whole-session context, the diff gives the file changes. Strictly
+      read-only — the browser is mounted =readOnly= (a new prop that suppresses
+      the per-snapshot "Create Branch" button while keeping the branch-point badge
+      for context) with no =onCreateBranch=/=onReclaim=/=onFootprintChange= and no
+      =recordedChanges=/=footprint= data, so the reclamation surface never renders
+      and the shared viewer gains no write action. Covered by
+      =snapshot-vm.test.ts= (mapping/VM) and =SharedSessionTimeline.test.tsx=
+      (scrub → tree renders with the correct snapshot active and no create-branch
+      /reclaim affordance reachable). Minor additive follow-up: the shared browser
+      is mounted with =branches={[]}= (=listSessionFsSnapshots= returns no named-branch
+      list), so it renders no branch side-panel — branch *points* still badge from
+      =usedInBranches=. This is at exact parity with the authenticated Task Details
+      viewer, which also passes =branches={[]}=; populating a real branch side-panel
+      is a shared, pre-existing enhancement for both viewers, not an M16 gap.
     - The correlated terminal moment carries the AgentFS snapshot id via the
       moment **label** (the =RecSnapshot= binary record has no dedicated string
       slot); =encode/decode_fs_snapshot_moment_label= own that convention. If a

@@ -18,6 +18,11 @@ on:
       dist_path:
         type: string
         required: true
+      deployment_branch:
+        description: Optional Cloudflare Pages branch override for an explicitly reviewed production dispatch
+        type: string
+        required: false
+        default: ''
     secrets:
       CLOUDFLARE_API_TOKEN:
         required: true
@@ -71,4 +76,4 @@ jobs:
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy ${{ inputs.dist_path }} --project-name=${{ inputs.cf_project }} --branch=${{ github.head_ref || github.ref_name }} --commit-hash=${{ github.sha }}
+          command: pages deploy ${{ inputs.dist_path }} --project-name=${{ inputs.cf_project }} --branch=${{ inputs.deployment_branch || github.head_ref || github.ref_name }} --commit-hash=${{ github.sha }}

@@ -2972,6 +2972,10 @@ test-webui-embedded-assets-release: webui-build-csr
     @echo "Running embedded assets smoke test..."
     AH_BINARY=target/release/ah ./scripts/test-webui-embedded-assets.sh
 
+# Validate the explicit, WebUI-only Cloudflare Pages production dispatch.
+test-production-webui-deploy-workflow:
+    @"{{root-dir}}/tests/production-webui-deploy-workflow-test"
+
 # Run all Electron GUI checks (lint, type-check)
 electron-check:
     just electron-lint
@@ -3331,7 +3335,7 @@ deploy-fskit-extension-dev:
     @echo "📋 FSKit Extension Deployment Complete!"
     @echo ""
     @echo "🔄 Restarting fskitd to clear extension blacklist..."
-    ./scripts/fskitd-kickstart.sh
+    ./scripts/restart-fskitd.sh
     @sleep 2
     @echo "🔧 Enabling FSKit extension..."
     cargo run -p ah-cli --bin ah -- system enable-extensions
@@ -3358,7 +3362,7 @@ deploy-fskit-extension:
     @echo "📋 FSKit Extension Deployment Complete!"
     @echo ""
     @echo "🔄 Restarting fskitd to clear extension blacklist..."
-    ./scripts/fskitd-kickstart.sh
+    ./scripts/restart-fskitd.sh
     @sleep 2
     @echo "🚀 Launching Agent Harbor..."
     open "/Applications/Agent Harbor.app"
@@ -4518,6 +4522,12 @@ test-durable-ha-pg *args:
         cargo nextest run \
             -E '(package(ah-local-db) & binary(/durable_execution_|test_postgres|scheduled_tasks_integration|executor_features|test_channel_messages|test_tenant/)) | (package(ah-cli) & binary(/durable_execution_|local_refresh_m8|remote_refresh_m9/))' \
             {{args}}
+
+# Credential-free hosted BYO executor gate: shared enrollment authority,
+# tenant-bound gateway placement, durable reconnect/failover, and real-PG
+# enrollment stores. This target deliberately strips cloud credentials.
+test-hosted-byo-executor-m7:
+    ./scripts/test-hosted-byo-executor-m7.sh
 
 # Run manual test of M12 basic execution environment
 # See scripts/test-m12-basic-execution.sh for details

@@ -1,0 +1,668 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Gemini CLI session writer implementation.
+//!
+//! See the [module docs][crate::gemini_session] for the on-disk format and the
+//! STEP-0 empirical rationale for targeting the auto-session `session-*.jsonl`
+//! (`ConversationRecord`) rather than the interactive-only named checkpoint.
+
+use ah_core::{
+    AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
+    SessionFileContent, SessionMetadata,
+};
+use chrono::{DateTime, Utc};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+/// MIME type for the JSONL session record.
+const JSONL_MIME_TYPE: &str = "application/jsonl";
+
+/// File extension for the Gemini native auto-session store.
+const FILE_EXTENSION: &str = "jsonl";
+
+/// Map an Agent Harbor tool name to the Gemini CLI native tool name.
+///
+/// Gemini's built-in tools are snake_case (`run_shell_command`, `read_file`,
+/// `write_file`, `replace`, `search_file_content`, `glob`, `list_directory`, …).
+pub fn map_tool_name_to_gemini(tool_name: &str) -> String {
+    match tool_name {
+        "Bash" | "bash" | "runCmd" | "run_shell_command" | "shell" => {
+            "run_shell_command".to_string()
+        }
+        "Read" | "read" | "readFile" | "read_file" => "read_file".to_string(),
+        "Write" | "write" | "writeFile" | "write_file" => "write_file".to_string(),
+        "Edit" | "edit" | "editFile" | "replace" => "replace".to_string(),
+        "Grep" | "grep" | "search_file_content" => "search_file_content".to_string(),
+        "Glob" | "glob" => "glob".to_string(),
+        "listDir" | "list" | "ls" | "list_directory" => "list_directory".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Get the user's home directory (falls back to /tmp).
+fn dirs_home() -> PathBuf {
+    std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+}
+
+/// Generate a gemini-style message id.
+fn message_id() -> String {
+    format!("msg_{}", Uuid::new_v4().as_simple())
+}
+
+/// Generate a gemini-style tool `callID`.
+fn tool_call_id() -> String {
+    let hex = Uuid::new_v4().as_simple().to_string();
+    format!("call_{}", &hex[..12])
+}
+
+/// A synthesized tool call within a gemini message.
+#[derive(Debug, Clone)]
+struct ToolCallRec {
+    id: String,
+    name: String,
+    args: serde_json::Value,
+    result: String,
+    is_error: bool,
+}
+
+/// One message destined for a `MessageRecord` line.
+#[derive(Debug, Clone)]
+struct GemMessage {
+    /// "user" or "gemini".
+    role: &'static str,
+    /// Concatenated text content.
+    text: String,
+    /// Tool calls attached to a `gemini` turn.
+    tool_calls: Vec<ToolCallRec>,
+}
+
+/// Gemini session writer that synthesizes a resumable auto-session
+/// (`ConversationRecord`) JSONL from an observed event timeline.
+///
+/// # Example
+///
+/// ```rust
+/// use ah_agents::gemini_session::GeminiSessionWriter;
+/// use ah_core::AgentType;
+///
+/// let writer = GeminiSessionWriter::new();
+/// assert_eq!(writer.agent_type(), AgentType::Gemini);
+/// assert_eq!(writer.file_extension(), "jsonl");
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct GeminiSessionWriter {}
+
+impl GeminiSessionWriter {
+    /// Create a new Gemini session writer.
+    pub fn new() -> Self {
+        Self {}
+    }
+
+    /// Resolve the gemini session id: prefer a caller-provided
+    /// [`SessionMetadata::session_id`], otherwise generate one.
+    fn resolve_session_id(session_metadata: &SessionMetadata) -> String {
+        let candidate = session_metadata.session_id.trim();
+        if candidate.is_empty() {
+            Uuid::new_v4().to_string()
+        } else {
+            candidate.to_string()
+        }
+    }
+
+    /// A stable hex string for the metadata `projectHash`. Gemini overrides this
+    /// on load (`resolveSessionId` recomputes it), so any string suffices; we
+    /// derive a deterministic hex from the cwd for fidelity.
+    fn project_hash(cwd: &str) -> String {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut a = DefaultHasher::new();
+        cwd.hash(&mut a);
+        let mut b = DefaultHasher::new();
+        (cwd, "salt").hash(&mut b);
+        format!("{:016x}{:016x}", a.finish(), b.finish())
+    }
+
+    /// Fold observed events into ordered gemini messages. Consecutive assistant
+    /// text and tool executions are grouped into a single `gemini` message (its
+    /// `content` text + `toolCalls[]`), and each user message is standalone —
+    /// the turn shape a real gemini session records and resumes from.
+    fn events_to_messages(
+        &self,
+        timeline: &ObservedEventTimeline,
+        up_to_event_index: usize,
+    ) -> Vec<GemMessage> {
+        let mut messages: Vec<GemMessage> = Vec::new();
+
+        fn ensure_gemini(messages: &mut Vec<GemMessage>) -> &mut GemMessage {
+            if !matches!(messages.last(), Some(m) if m.role == "gemini") {
+                messages.push(GemMessage {
+                    role: "gemini",
+                    text: String::new(),
+                    tool_calls: Vec::new(),
+                });
+            }
+            messages.last_mut().expect("gemini message just ensured")
+        }
+
+        for event in timeline.events.iter().take(up_to_event_index) {
+            match &event.kind {
+                ObservedEventKind::UserMessage { content } => {
+                    messages.push(GemMessage {
+                        role: "user",
+                        text: content.clone(),
+                        tool_calls: Vec::new(),
+                    });
+                }
+                ObservedEventKind::AgentMessage {
+                    content,
+                    is_thinking,
+                } => {
+                    if *is_thinking {
+                        continue;
+                    }
+                    let msg = ensure_gemini(&mut messages);
+                    if !msg.text.is_empty() {
+                        msg.text.push('\n');
+                    }
+                    msg.text.push_str(content);
+                }
+                ObservedEventKind::ToolExecution {
+                    tool_name,
+                    args,
+                    result,
+                    ..
+                } => {
+                    let call = ToolCallRec {
+                        id: tool_call_id(),
+                        name: map_tool_name_to_gemini(tool_name),
+                        args: args.clone(),
+                        result: result.content.clone(),
+                        is_error: result.is_error,
+                    };
+                    ensure_gemini(&mut messages).tool_calls.push(call);
+                }
+                ObservedEventKind::FileModification { .. }
+                | ObservedEventKind::TerminalCommand { .. }
+                | ObservedEventKind::SessionInfo { .. }
+                | ObservedEventKind::SubAgentStart { .. }
+                | ObservedEventKind::SubAgentEnd { .. }
+                | ObservedEventKind::LlmRequest { .. } => continue,
+            }
+        }
+
+        messages
+    }
+
+    /// Serialize `(metadata, messages)` into the `ConversationRecord` JSONL bytes.
+    fn build_jsonl(
+        session_id: &str,
+        cwd: &str,
+        started_at: DateTime<Utc>,
+        messages: &[GemMessage],
+    ) -> AhResult<Vec<u8>> {
+        let start_iso = started_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let metadata = serde_json::json!({
+            "sessionId": session_id,
+            "projectHash": Self::project_hash(cwd),
+            "startTime": start_iso,
+            "lastUpdated": start_iso,
+            "kind": "main",
+        });
+
+        let mut lines: Vec<String> = Vec::with_capacity(messages.len() + 1);
+        lines.push(serde_json::to_string(&metadata).map_err(|e| {
+            ah_core::Error::generic(format!("serialize gemini session metadata: {e}"))
+        })?);
+
+        let mut clock = started_at;
+        for message in messages {
+            clock += chrono::Duration::seconds(1);
+            let ts = clock.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+            let record = if message.role == "user" {
+                serde_json::json!({
+                    "id": message_id(),
+                    "type": "user",
+                    "content": message.text,
+                    "timestamp": ts,
+                })
+            } else {
+                let tool_calls: Vec<serde_json::Value> = message
+                    .tool_calls
+                    .iter()
+                    .map(|call| {
+                        serde_json::json!({
+                            "id": call.id,
+                            "name": call.name,
+                            "args": call.args,
+                            "result": call.result,
+                            "status": if call.is_error { "error" } else { "success" },
+                            "timestamp": ts,
+                        })
+                    })
+                    .collect();
+                let mut record = serde_json::json!({
+                    "id": message_id(),
+                    "type": "gemini",
+                    "content": message.text,
+                    "timestamp": ts,
+                    "model": "gemini-2.5-pro",
+                });
+                if !tool_calls.is_empty() {
+                    record["toolCalls"] = serde_json::Value::Array(tool_calls);
+                }
+                record
+            };
+
+            lines.push(serde_json::to_string(&record).map_err(|e| {
+                ah_core::Error::generic(format!("serialize gemini message record: {e}"))
+            })?);
+        }
+
+        let mut out = lines.join("\n");
+        out.push('\n');
+        Ok(out.into_bytes())
+    }
+
+    /// Parse a `ConversationRecord` JSONL back into `(session_id, cwd, messages)`.
+    /// Used by [`Self::trim_session_file`] and [`Self::inject_message`].
+    fn read_jsonl(bytes: &[u8]) -> AhResult<(String, String, Vec<GemMessage>)> {
+        let text = String::from_utf8_lossy(bytes);
+        let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+
+        let metadata_line = lines
+            .next()
+            .ok_or_else(|| ah_core::Error::generic("empty gemini session file".to_string()))?;
+        let metadata: serde_json::Value = serde_json::from_str(metadata_line)
+            .map_err(|e| ah_core::Error::generic(format!("parse gemini metadata: {e}")))?;
+        let session_id = metadata
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let cwd = metadata
+            .get("cwd")
+            .or_else(|| metadata.get("projectRoot"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+
+        let mut messages = Vec::new();
+        for line in lines {
+            let value: serde_json::Value = serde_json::from_str(line)
+                .map_err(|e| ah_core::Error::generic(format!("parse gemini message: {e}")))?;
+            let role = match value.get("type").and_then(|t| t.as_str()) {
+                Some("user") => "user",
+                Some("gemini") => "gemini",
+                _ => continue,
+            };
+            let text = value
+                .get("content")
+                .map(crate::session_watchers::gemini::part_list_to_text)
+                .unwrap_or_default();
+            let mut tool_calls = Vec::new();
+            if let Some(calls) = value.get("toolCalls").and_then(|c| c.as_array()) {
+                for call in calls {
+                    let status = call.get("status").and_then(|s| s.as_str()).unwrap_or_default();
+                    tool_calls.push(ToolCallRec {
+                        id: call.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                        name: call
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        args: call.get("args").cloned().unwrap_or_else(|| serde_json::json!({})),
+                        result: call
+                            .get("result")
+                            .map(|r| match r {
+                                serde_json::Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            })
+                            .unwrap_or_default(),
+                        is_error: status.eq_ignore_ascii_case("error"),
+                    });
+                }
+            }
+            messages.push(GemMessage {
+                role,
+                text,
+                tool_calls,
+            });
+        }
+
+        Ok((session_id, cwd, messages))
+    }
+}
+
+impl AgentSessionWriter for GeminiSessionWriter {
+    fn agent_type(&self) -> AgentType {
+        AgentType::Gemini
+    }
+
+    fn generate_session_file(
+        &self,
+        timeline: &ObservedEventTimeline,
+        up_to_event_index: usize,
+        session_metadata: &SessionMetadata,
+    ) -> AhResult<SessionFileContent> {
+        if up_to_event_index > timeline.len() {
+            return Err(ah_core::Error::generic(format!(
+                "Event index {} is out of bounds (timeline has {} events)",
+                up_to_event_index,
+                timeline.len()
+            )));
+        }
+
+        let session_id = Self::resolve_session_id(session_metadata);
+        let cwd = session_metadata.cwd.to_string_lossy().to_string();
+        let messages = self.events_to_messages(timeline, up_to_event_index);
+        let bytes = Self::build_jsonl(&session_id, &cwd, session_metadata.started_at, &messages)?;
+        Ok(SessionFileContent::with_auto_checksum(
+            bytes,
+            JSONL_MIME_TYPE,
+        ))
+    }
+
+    fn trim_session_file(
+        &self,
+        original_path: &Path,
+        up_to_event_index: usize,
+        _timeline: &ObservedEventTimeline,
+    ) -> AhResult<SessionFileContent> {
+        let bytes = std::fs::read(original_path).map_err(|e| {
+            ah_core::Error::generic(format!(
+                "Failed to read session file '{}': {}",
+                original_path.display(),
+                e
+            ))
+        })?;
+        let (session_id, cwd, messages) = Self::read_jsonl(&bytes)?;
+        let keep = std::cmp::min(up_to_event_index, messages.len());
+        let trimmed = &messages[..keep];
+        let out = Self::build_jsonl(&session_id, &cwd, Utc::now(), trimmed)?;
+        Ok(SessionFileContent::with_auto_checksum(out, JSONL_MIME_TYPE))
+    }
+
+    fn inject_message(
+        &self,
+        session_content: &mut SessionFileContent,
+        message: &str,
+    ) -> AhResult<()> {
+        let (session_id, cwd, mut messages) = Self::read_jsonl(&session_content.bytes)?;
+        messages.push(GemMessage {
+            role: "user",
+            text: message.to_string(),
+            tool_calls: Vec::new(),
+        });
+        let out = Self::build_jsonl(&session_id, &cwd, Utc::now(), &messages)?;
+        session_content.bytes = out;
+        session_content.checksum = SessionFileContent::compute_checksum(&session_content.bytes);
+        Ok(())
+    }
+
+    fn file_extension(&self) -> &'static str {
+        FILE_EXTENSION
+    }
+
+    fn storage_pattern(&self, _project_path: &Path) -> PathBuf {
+        // Gemini keeps its auto-session under ~/.gemini/tmp/<projId>/chats/. The
+        // per-project id is computed by gemini at runtime; production forking
+        // returns the global temp dir root (best effort). The resume harness
+        // instead loads the synthesized file via `gemini --session-file <path>`,
+        // which reads from any path.
+        dirs_home().join(".gemini").join("tmp")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_core::{ObservedEvent, ObservedEventKind, ToolResult as AhToolResult};
+    use std::path::PathBuf;
+
+    fn create_test_timeline() -> ObservedEventTimeline {
+        let metadata = SessionMetadata::new(
+            "sess-test-1".to_string(),
+            PathBuf::from("/home/user/project"),
+        )
+        .with_model("gemini-2.5-pro")
+        .with_provider("google");
+        let mut timeline = ObservedEventTimeline::new(AgentType::Gemini, metadata);
+
+        timeline.push_event(ObservedEvent::new(
+            "e0".to_string(),
+            ObservedEventKind::UserMessage {
+                content: "List files and read main".to_string(),
+            },
+            0,
+        ));
+        timeline.push_event(ObservedEvent::new(
+            "e1".to_string(),
+            ObservedEventKind::AgentMessage {
+                content: "I'll help you with that task.".to_string(),
+                is_thinking: false,
+            },
+            50,
+        ));
+        timeline.push_event(ObservedEvent::new(
+            "e2".to_string(),
+            ObservedEventKind::ToolExecution {
+                tool_name: "Bash".to_string(),
+                args: serde_json::json!({ "command": "ls -la" }),
+                result: AhToolResult::success("file1.txt\nfile2.txt"),
+                duration_ms: 15,
+            },
+            100,
+        ));
+        timeline.push_event(ObservedEvent::new(
+            "e3".to_string(),
+            ObservedEventKind::ToolExecution {
+                tool_name: "Read".to_string(),
+                args: serde_json::json!({ "absolute_path": "/home/user/project/src/main.rs" }),
+                result: AhToolResult::success("fn main() {}"),
+                duration_ms: 10,
+            },
+            200,
+        ));
+
+        timeline
+    }
+
+    fn parse_lines(bytes: &[u8]) -> Vec<serde_json::Value> {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("valid json line"))
+            .collect()
+    }
+
+    #[test]
+    fn test_agent_type_and_extension() {
+        let w = GeminiSessionWriter::new();
+        assert_eq!(w.agent_type(), AgentType::Gemini);
+        assert_eq!(w.file_extension(), "jsonl");
+    }
+
+    #[test]
+    fn test_tool_name_mapping() {
+        assert_eq!(map_tool_name_to_gemini("Bash"), "run_shell_command");
+        assert_eq!(map_tool_name_to_gemini("Read"), "read_file");
+        assert_eq!(map_tool_name_to_gemini("writeFile"), "write_file");
+        assert_eq!(map_tool_name_to_gemini("editFile"), "replace");
+        assert_eq!(map_tool_name_to_gemini("Grep"), "search_file_content");
+        assert_eq!(map_tool_name_to_gemini("listDir"), "list_directory");
+    }
+
+    #[test]
+    fn test_generated_record_shapes() {
+        let w = GeminiSessionWriter::new();
+        let timeline = create_test_timeline();
+        let content = w
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+        assert_eq!(content.mime_type, JSONL_MIME_TYPE);
+        assert!(content.verify_checksum());
+
+        let lines = parse_lines(&content.bytes);
+        // metadata + user + one grouped gemini message
+        assert_eq!(lines.len(), 3, "lines: {lines:#?}");
+        assert_eq!(lines[0]["sessionId"], "sess-test-1");
+        assert_eq!(lines[1]["type"], "user");
+        assert_eq!(lines[1]["content"], "List files and read main");
+        assert_eq!(lines[2]["type"], "gemini");
+        assert_eq!(lines[2]["content"], "I'll help you with that task.");
+        let calls = lines[2]["toolCalls"].as_array().expect("toolCalls");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["name"], "run_shell_command");
+        assert_eq!(calls[0]["args"]["command"], "ls -la");
+        assert_eq!(calls[0]["result"], "file1.txt\nfile2.txt");
+        assert_eq!(calls[0]["status"], "success");
+        assert_eq!(calls[1]["name"], "read_file");
+    }
+
+    #[test]
+    fn test_error_tool_status() {
+        let metadata = SessionMetadata::new("s".to_string(), PathBuf::from("/ws"));
+        let mut timeline = ObservedEventTimeline::new(AgentType::Gemini, metadata);
+        timeline.push_event(ObservedEvent::new(
+            "e0".to_string(),
+            ObservedEventKind::ToolExecution {
+                tool_name: "Bash".to_string(),
+                args: serde_json::json!({ "command": "cat /nope" }),
+                result: AhToolResult::error("No such file"),
+                duration_ms: 1,
+            },
+            0,
+        ));
+        let content = GeminiSessionWriter::new()
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+        let lines = parse_lines(&content.bytes);
+        let calls = lines[1]["toolCalls"].as_array().unwrap();
+        assert_eq!(calls[0]["status"], "error");
+        assert_eq!(calls[0]["result"], "No such file");
+    }
+
+    #[test]
+    fn test_thinking_skipped() {
+        let metadata = SessionMetadata::new("s".to_string(), PathBuf::from("/ws"));
+        let mut timeline = ObservedEventTimeline::new(AgentType::Gemini, metadata);
+        timeline.push_event(ObservedEvent::new(
+            "e0".to_string(),
+            ObservedEventKind::AgentMessage {
+                content: "thinking...".to_string(),
+                is_thinking: true,
+            },
+            0,
+        ));
+        timeline.push_event(ObservedEvent::new(
+            "e1".to_string(),
+            ObservedEventKind::AgentMessage {
+                content: "the answer".to_string(),
+                is_thinking: false,
+            },
+            1,
+        ));
+        let content = GeminiSessionWriter::new()
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+        let lines = parse_lines(&content.bytes);
+        assert_eq!(lines.len(), 2); // metadata + one gemini message
+        assert_eq!(lines[1]["content"], "the answer");
+    }
+
+    #[test]
+    fn test_out_of_bounds() {
+        let w = GeminiSessionWriter::new();
+        let timeline = create_test_timeline();
+        assert!(
+            w.generate_session_file(&timeline, 100, &timeline.session)
+                .unwrap_err()
+                .to_string()
+                .contains("out of bounds")
+        );
+    }
+
+    #[test]
+    fn test_trim_and_inject() {
+        let w = GeminiSessionWriter::new();
+        let timeline = create_test_timeline();
+        let full = w
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session-1.jsonl");
+        std::fs::write(&path, &full.bytes).unwrap();
+
+        // Keep only the first message (the user turn).
+        let trimmed = w.trim_session_file(&path, 1, &timeline).expect("trim");
+        let lines = parse_lines(&trimmed.bytes);
+        assert_eq!(lines.len(), 2); // metadata + user
+        assert_eq!(lines[1]["type"], "user");
+
+        // Inject appends a user turn.
+        let mut content = full;
+        let before = parse_lines(&content.bytes).len();
+        w.inject_message(&mut content, "Please continue.").expect("inject");
+        let after = parse_lines(&content.bytes);
+        assert_eq!(after.len(), before + 1);
+        assert_eq!(after.last().unwrap()["type"], "user");
+        assert_eq!(after.last().unwrap()["content"], "Please continue.");
+        assert!(content.verify_checksum());
+    }
+
+    /// Write -> read via the production Gemini read watcher yields the same
+    /// observed events (write->read identity).
+    #[tokio::test]
+    async fn test_write_read_round_trip_via_watcher() {
+        use crate::session_watchers::{GeminiSessionWatcher, SessionEntryType, SessionFileWatcher};
+        use tokio::time::{Duration, timeout};
+
+        let w = GeminiSessionWriter::new();
+        let timeline = create_test_timeline();
+        let content = w
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session-xyz.jsonl");
+        std::fs::write(&path, &content.bytes).unwrap();
+
+        let mut watcher = GeminiSessionWatcher::new(path.clone());
+        let mut rx = watcher.start(false).await.expect("start watcher");
+
+        let mut entries = Vec::new();
+        // header + user + agent + tooluse + toolresult + tooluse + toolresult = 7
+        for _ in 0..7 {
+            match timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(ev)) => entries.push(ev.entry_type),
+                _ => break,
+            }
+        }
+        watcher.stop().await.expect("stop");
+
+        assert_eq!(entries.len(), 7, "entries: {entries:#?}");
+        assert!(matches!(
+            &entries[0],
+            SessionEntryType::SessionHeader { .. }
+        ));
+        assert!(
+            matches!(&entries[1], SessionEntryType::UserMessage { content } if content == "List files and read main")
+        );
+        assert!(matches!(&entries[2], SessionEntryType::AgentMessage { .. }));
+        assert!(matches!(
+            &entries[3],
+            SessionEntryType::ToolUse { tool_name, .. } if tool_name == "run_shell_command"
+        ));
+        assert!(matches!(&entries[4], SessionEntryType::ToolResult { is_error, .. } if !*is_error));
+        assert!(matches!(
+            &entries[5],
+            SessionEntryType::ToolUse { tool_name, .. } if tool_name == "read_file"
+        ));
+        assert!(matches!(&entries[6], SessionEntryType::ToolResult { .. }));
+    }
+}

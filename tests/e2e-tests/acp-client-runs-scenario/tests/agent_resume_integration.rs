@@ -53,6 +53,7 @@ use ah_scenario_format::{
 };
 use anyhow::Result;
 use ci_skip_tracker::{current_test_name, record_skipped_test};
+use rusqlite::Connection;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -132,14 +133,16 @@ impl AgentTestConfig {
                 test_type: agent_types::AgentType::Goose,
                 scenario_filename: "goose_resume.yaml",
                 display_name: "Goose",
-                file_extension: "jsonl",
+                // Goose (SW1) persists sessions to a SQLite sessions.db.
+                file_extension: "db",
             },
             Self {
                 core_type: CoreAgentType::OpenCode,
                 test_type: agent_types::AgentType::OpenCode,
                 scenario_filename: "opencode_resume.yaml",
                 display_name: "OpenCode",
-                file_extension: "json",
+                // OpenCode (SW2) persists sessions to a SQLite opencode.db.
+                file_extension: "db",
             },
         ]
     }
@@ -504,19 +507,30 @@ fn test_all_agents_session_file_generation() {
             config.display_name
         );
 
-        // Verify content is valid UTF-8
-        let content =
-            String::from_utf8(session_bytes.clone()).expect("Session file should be valid UTF-8");
+        // SQLite-backed writers (Goose, OpenCode) produce binary databases, not
+        // UTF-8 text. Use a lossy view for logging and let the per-agent
+        // validator inspect the raw bytes as appropriate for its format.
+        let content = String::from_utf8_lossy(&session_bytes).into_owned();
 
         tracing::info!(
             "{} session file: {} bytes",
             config.display_name,
-            content.len()
+            session_bytes.len()
         );
 
         // Validate format based on agent type
         validate_session_file_format(&config, &content, &session_bytes);
     }
+}
+
+/// Write SQLite `bytes` to a temp file named `file_name` and open it. The
+/// returned `TempDir` must outlive the connection.
+fn open_sqlite_from_bytes(bytes: &[u8], file_name: &str) -> (Connection, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("temp dir for sqlite db");
+    let path = dir.path().join(file_name);
+    std::fs::write(&path, bytes).expect("write sqlite db bytes");
+    let conn = Connection::open(&path).expect("open sqlite db");
+    (conn, dir)
 }
 
 /// Validate the format of a generated session file based on agent type.
@@ -581,41 +595,51 @@ fn validate_session_file_format(config: &AgentTestConfig, content: &str, bytes: 
             }
         }
         CoreAgentType::Goose => {
-            // Goose uses JSONL format
-            let line_count = content.lines().filter(|l| !l.trim().is_empty()).count();
+            // Goose (SW1) persists sessions to a SQLite sessions.db (schema v15).
             assert!(
-                line_count > 0,
-                "Goose session file should have at least one entry"
+                bytes.starts_with(b"SQLite format 3\0"),
+                "Goose session file should be a SQLite database"
             );
-
-            for (i, line) in content.lines().enumerate() {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let _parsed: serde_json::Value = serde_json::from_str(line)
-                    .unwrap_or_else(|e| panic!("Line {} is not valid JSON: {}", i + 1, e));
-            }
+            let (conn, _db_dir) = open_sqlite_from_bytes(bytes, "sessions.db");
+            let version: i32 = conn
+                .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+                .expect("goose schema_version");
+            assert_eq!(version, 15, "Goose schema version should be 15");
+            let session_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+                .expect("goose sessions count");
+            assert!(session_count >= 1, "Goose db should have a session row");
+            let message_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+                .expect("goose messages count");
+            assert!(message_count >= 1, "Goose db should have message rows");
         }
         CoreAgentType::OpenCode => {
-            // OpenCode uses single JSON object (not JSONL)
-            let parsed: serde_json::Value =
-                serde_json::from_slice(bytes).expect("Should be valid JSON");
-
+            // OpenCode (SW2) persists sessions to a SQLite opencode.db with
+            // session/message/part tables.
             assert!(
-                parsed.get("session_id").is_some(),
-                "Should have session_id field"
+                bytes.starts_with(b"SQLite format 3\0"),
+                "OpenCode session file should be a SQLite database"
             );
-            assert!(
-                parsed.get("messages").is_some(),
-                "Should have messages field"
-            );
-            assert!(
-                parsed.get("metadata").is_some(),
-                "Should have metadata field"
-            );
-
-            let messages = parsed.get("messages").unwrap();
-            assert!(messages.is_array(), "messages should be an array");
+            let (conn, _db_dir) = open_sqlite_from_bytes(bytes, "opencode.db");
+            for table in ["session", "message", "part"] {
+                let exists: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                        [table],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                assert_eq!(exists, 1, "OpenCode db should contain a `{table}` table");
+            }
+            let session_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM session", [], |r| r.get(0))
+                .expect("opencode session count");
+            assert!(session_count >= 1, "OpenCode db should have a session row");
+            let message_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM message", [], |r| r.get(0))
+                .expect("opencode message count");
+            assert!(message_count >= 1, "OpenCode db should have message rows");
         }
         CoreAgentType::Grok => {
             let parsed_entries = ah_agents::grok_session::GrokSessionWriter::parse_jsonl(bytes)
@@ -1129,8 +1153,9 @@ fn test_session_writer_file_extensions() {
     let test_cases = [
         (CoreAgentType::ClaudeCode, "jsonl"),
         (CoreAgentType::Codex, "rollout.jsonl"),
-        (CoreAgentType::Goose, "jsonl"),
-        (CoreAgentType::OpenCode, "json"),
+        // Goose (SW1) and OpenCode (SW2) persist sessions to SQLite databases.
+        (CoreAgentType::Goose, "db"),
+        (CoreAgentType::OpenCode, "db"),
         (CoreAgentType::Grok, "jsonl"),
     ];
 

@@ -29,8 +29,11 @@ export interface SessionSubscriptionManagerOptions {
 interface SubscriptionInfo {
   eventSource: EventSource;
   callbacks: Set<EventCallback>;
+  replay: SessionEvent[];
   closeTimer: ReturnType<typeof setTimeout> | undefined;
 }
+
+const MAX_REPLAY_EVENTS = 256;
 
 /**
  * Creates a de-duplicating browser EventSource subscription manager around a
@@ -55,6 +58,10 @@ export function createSessionSubscriptionManager(
       const eventSource = apiClient.subscribeToSessionEvents(sessionId, event => {
         const sub = activeConnections.get(sessionId);
         if (sub) {
+          sub.replay.push(event);
+          if (sub.replay.length > MAX_REPLAY_EVENTS) {
+            sub.replay.splice(0, sub.replay.length - MAX_REPLAY_EVENTS);
+          }
           sub.callbacks.forEach(cb => cb(event));
         }
       });
@@ -62,6 +69,7 @@ export function createSessionSubscriptionManager(
       subscription = {
         eventSource,
         callbacks: new Set(),
+        replay: [],
         closeTimer: undefined,
       };
 
@@ -75,6 +83,13 @@ export function createSessionSubscriptionManager(
     }
 
     subscription.callbacks.add(callback);
+    // Multiple consumers share one EventSource. A consumer mounted after the
+    // connection's history replay must still observe the events that arrived
+    // before it joined (for example, activity link spans when a route-level
+    // terminal subscriber opens the stream first).
+    for (const event of subscription.replay) {
+      callback(event);
+    }
     logger?.log(
       `[SSEManager] Session ${sessionId} now has ${subscription.callbacks.size} subscribers`,
     );

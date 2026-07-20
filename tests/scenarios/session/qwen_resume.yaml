@@ -1,0 +1,109 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Qwen Session Resume Test Scenario
+#
+# This scenario provides the LIVE continuation the LLM proxy serves after a real
+# qwen binary resumes from an AH-synthesized native session (a claude-code-style
+# parentUuid JSONL record log at
+# `~/.qwen/projects/<sanitize(cwd)>/chats/<sessionId>.jsonl`) via
+# `qwen -r <sessionId>`. The resume arm's real assertion is that qwen's first
+# resumed LLM request carries the migrated AHR history (verified from the proxy
+# `--request-log`), so the live continuation below only needs to be a valid turn
+# the proxy can answer. Unlike gemini (native `generateContent`), qwen speaks the
+# OpenAI chat-completions wire, so the proxy serves it via the OpenAI handler.
+
+name: qwen_resume_test
+description: 'Qwen resume test - validates session resume with historical context'
+tags:
+  - session
+  - resume
+  - qwen
+  - integration
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  # ========================================================================
+  # HISTORICAL EVENTS - context mirrored for the proxy's expectations
+  # ========================================================================
+
+  - initialize:
+      protocolVersion: 1
+      clientCapabilities:
+        fs:
+          readTextFile: true
+          writeTextFile: true
+        terminal: true
+
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create a new Python file called hello.py with a simple greeting'
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll create a hello.py file with a simple greeting function."
+
+  - agentToolUse:
+      toolName: writeFile
+      args:
+        file_path: 'hello.py'
+        content: |
+          def greet(name: str) -> str:
+              """Return a greeting message for the given name."""
+              return f"Hello, {name}!"
+
+          if __name__ == "__main__":
+              print(greet("World"))
+      result: 'Successfully wrote 156 bytes to hello.py'
+      status: success
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 500
+            content: |
+              I've created hello.py with a greet() function and a main block.
+
+  # ========================================================================
+  # SESSION BOUNDARY
+  # ========================================================================
+
+  - sessionStart:
+      sessionId: 'qwen-resume-test-001'
+      expectedPromptResponse:
+        sessionId: 'qwen-resume-test-001'
+        stopReason: end_turn
+
+  # ========================================================================
+  # LIVE EVENTS - served by the proxy after resume
+  # ========================================================================
+
+  - userInputs:
+      - relativeTime: 0
+        input: 'Run the hello.py file and show me the output'
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll run the hello.py file to show you the output."
+
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: 'python hello.py'
+      result: 'Hello, World!'
+      status: success
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 400
+            content: |
+              The output is:
+              ```
+              Hello, World!
+              ```
+
+  - complete: true

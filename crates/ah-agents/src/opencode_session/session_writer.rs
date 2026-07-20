@@ -3,205 +3,146 @@
 
 //! OpenCode session writer implementation.
 //!
-//! This module provides [`OpenCodeSessionWriter`] that generates session files
-//! in the JSON format used by OpenCode. Unlike JSONL-based formats, OpenCode uses
-//! a single JSON object containing the entire session with messages array.
+//! This module provides [`OpenCodeSessionWriter`], which synthesizes an OpenCode
+//! `opencode.db` SQLite database from an observed event timeline so a real
+//! opencode binary can RESUME from it.
 //!
-//! # Session File Structure
+//! # On-disk format (empirically determined, 2026-07)
 //!
-//! OpenCode session files are stored at:
+//! Every in-window opencode release (1.14.x .. 1.17.x) persists sessions into a
+//! single SQLite database at:
+//!
 //! ```text
-//! ~/.local/share/opencode/sessions/<session-id>.json
+//! <XDG_DATA_HOME>/opencode/opencode.db   (Linux: ~/.local/share/opencode/opencode.db)
 //! ```
 //!
-//! # Message Types
+//! The pre-1.2 multi-file JSON layout (`storage/{session,message,part}/*.json`)
+//! is NOT used by any in-window release — opencode migrates it into `opencode.db`
+//! on first launch ("Performing one time database migration"). The read watcher
+//! ([`crate::session_watchers::OpenCodeSessionWatcher`]) still understands both,
+//! but the writer only targets the SQLite format the installed range resumes
+//! from.
 //!
-//! - **User**: User messages with content and timestamp
-//! - **Assistant**: Assistant messages with content and optional tool_calls
-//! - **Tool**: Tool execution results with tool_call_id linking to the request
+//! ## Schema tables that matter for resume
+//!
+//! - `project(id, worktree, …)` — one row, `id = "global"`.
+//! - `session(id, project_id, slug, directory, title, version, time_created,
+//!   time_updated, …)`.
+//! - `message(id, session_id, time_created, time_updated, data)` — `data` is a
+//!   JSON `MessageV2.Info` (role + timing; the id/sessionID live in columns).
+//! - `part(id, message_id, session_id, time_created, time_updated, data)` —
+//!   `data` is a JSON `MessageV2.Part` (text / tool; ids live in columns).
+//!
+//! ## `data` JSON shapes (captured from a real opencode session)
+//!
+//! - user message:  `{"role":"user","time":{"created":<ms>}, …}`
+//! - assistant msg:  `{"role":"assistant","parentID":"<user msg id>", …,
+//!                     "time":{"created":<ms>,"completed":<ms>}}`
+//! - text part:      `{"type":"text","text":"…"}`
+//! - tool part:      `{"type":"tool","tool":"bash","callID":"…",
+//!                     "state":{"status":"completed","input":{…},
+//!                              "output":"…","time":{"start":…,"end":…}}}`
+//!
+//! # Version-exact schema via template
+//!
+//! The migration bookkeeping and auxiliary tables DIFFER across the range
+//! (1.14.x records applied migrations in `__drizzle_migrations`; 1.17.x uses a
+//! `migration` table plus new `session_input` / `session_context_epoch` /
+//! `project_directory` tables). Hand-maintaining every generation's DDL would be
+//! brittle, so the resume harness supplies a *schema template*: a real,
+//! freshly-migrated (but empty) `opencode.db` produced by the exact opencode
+//! binary under test. [`OpenCodeSessionWriter::with_schema_template`] copies that
+//! template, cascade-deletes any stale session rows, and re-inserts the
+//! synthesized `session` / `message` / `part` rows — so the migration
+//! bookkeeping and every runtime table are always correct for the installed
+//! version.
+//!
+//! When no template is supplied ([`OpenCodeSessionWriter::new`]), the writer
+//! falls back to a minimal `session`/`message`/`part` schema. That is sufficient
+//! for the read watcher round-trip and for production session forking, but a real
+//! opencode binary resumes only from a template-backed database.
 //!
 //! # References
 //!
-//! - OpenCode project: https://github.com/opencode-ai/opencode
-//! - Session format based on reverse engineering of OpenCode session files
+//! - OpenCode project: https://github.com/sst/opencode
 
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
     SessionFileContent, SessionMetadata,
 };
-use chrono::{DateTime, Utc};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-/// MIME type for JSON files.
-const JSON_MIME_TYPE: &str = "application/json";
+/// MIME type for the SQLite session database.
+const SQLITE_MIME_TYPE: &str = "application/x-sqlite3";
 
-/// File extension for OpenCode session files.
-const FILE_EXTENSION: &str = "json";
+/// File extension for the OpenCode native session store.
+const FILE_EXTENSION: &str = "db";
 
-/// Default provider for OpenCode sessions.
+/// Default provider embedded in synthesized messages.
 const DEFAULT_PROVIDER: &str = "openai";
 
-/// Default agent identifier.
-const DEFAULT_AGENT: &str = "default";
+/// Default model embedded when the session metadata does not carry one.
+const DEFAULT_MODEL: &str = "gpt-4";
 
 // ============================================================================
-// Data Structures for OpenCode Session Format
+// Legacy (pre-1.1.x) JSON structures — retained ONLY for the read watcher and
+// its backwards-compatibility unit tests. The SQLite writer below does not use
+// them.
 // ============================================================================
 
-/// OpenCode session structure (entire JSON file).
-///
-/// Contains the full session including metadata, messages, and session info.
-///
-/// # Example JSON
-///
-/// ```json
-/// {
-///   "session_id": "abc123-def456-ghi789",
-///   "created_at": "2025-09-09T23:36:16.000Z",
-///   "updated_at": "2025-09-10T00:15:32.000Z",
-///   "model": "openai/gpt-4",
-///   "messages": [...],
-///   "metadata": {...}
-/// }
-/// ```
+/// Legacy OpenCode session (pre-1.1.x single-JSON format).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OpenCodeSession {
-    /// Unique session identifier
+    /// Unique session identifier.
     pub session_id: String,
-    /// Session creation timestamp (ISO 8601)
+    /// Session creation timestamp (ISO 8601).
     pub created_at: String,
-    /// Last update timestamp (ISO 8601)
+    /// Last update timestamp (ISO 8601).
     pub updated_at: String,
-    /// Model identifier (e.g., "openai/gpt-4", "anthropic/claude-3-opus")
+    /// Model identifier.
     pub model: String,
-    /// Array of messages in the session
+    /// Array of messages in the session.
     pub messages: Vec<OpenCodeMessage>,
-    /// Session metadata
+    /// Session metadata.
     pub metadata: OpenCodeMetadata,
 }
 
-/// OpenCode message entry.
-///
-/// Represents a user, assistant, or tool message in the session.
-///
-/// # Message Roles
-///
-/// - `user`: User input messages
-/// - `assistant`: Assistant responses (may include tool_calls)
-/// - `tool`: Tool execution results (links to assistant's tool_call via tool_call_id)
+/// Legacy OpenCode message (pre-1.1.x single-JSON format).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OpenCodeMessage {
-    /// Message role: "user", "assistant", or "tool"
+    /// Message role: "user", "assistant", or "tool".
     pub role: String,
-    /// Message content (optional for tool messages that only have tool_call_id)
+    /// Message content.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
-    /// Timestamp of the message (ISO 8601)
+    /// Timestamp of the message (ISO 8601).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,
-    /// Tool calls requested by the assistant (only for assistant messages)
+    /// Tool calls requested by the assistant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<OpenCodeToolCall>>,
-    /// ID of the tool call this message responds to (only for tool messages)
+    /// ID of the tool call this message responds to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
 }
 
-impl OpenCodeMessage {
-    /// Create a new user message.
-    ///
-    /// # Arguments
-    ///
-    /// * `content` - The user's message text
-    /// * `timestamp` - When the message was created
-    pub fn user(content: String, timestamp: DateTime<Utc>) -> Self {
-        Self {
-            role: "user".to_string(),
-            content: Some(content),
-            timestamp: Some(format_timestamp(timestamp)),
-            tool_calls: None,
-            tool_call_id: None,
-        }
-    }
-
-    /// Create a new assistant message with text content.
-    ///
-    /// # Arguments
-    ///
-    /// * `content` - The assistant's message text
-    /// * `timestamp` - When the message was created
-    pub fn assistant_text(content: String, timestamp: DateTime<Utc>) -> Self {
-        Self {
-            role: "assistant".to_string(),
-            content: Some(content),
-            timestamp: Some(format_timestamp(timestamp)),
-            tool_calls: None,
-            tool_call_id: None,
-        }
-    }
-
-    /// Create an assistant message with tool calls.
-    ///
-    /// # Arguments
-    ///
-    /// * `content` - Optional assistant text before the tool call
-    /// * `tool_calls` - Array of tool calls requested
-    /// * `timestamp` - When the message was created
-    pub fn assistant_with_tools(
-        content: Option<String>,
-        tool_calls: Vec<OpenCodeToolCall>,
-        timestamp: DateTime<Utc>,
-    ) -> Self {
-        Self {
-            role: "assistant".to_string(),
-            content,
-            timestamp: Some(format_timestamp(timestamp)),
-            tool_calls: Some(tool_calls),
-            tool_call_id: None,
-        }
-    }
-
-    /// Create a tool result message.
-    ///
-    /// # Arguments
-    ///
-    /// * `tool_call_id` - ID of the tool call this responds to
-    /// * `content` - Tool execution result
-    pub fn tool_result(tool_call_id: String, content: String) -> Self {
-        Self {
-            role: "tool".to_string(),
-            content: Some(content),
-            timestamp: None,
-            tool_calls: None,
-            tool_call_id: Some(tool_call_id),
-        }
-    }
-}
-
-/// OpenCode tool call structure.
-///
-/// Represents a function call requested by the assistant.
+/// Legacy OpenCode tool call.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OpenCodeToolCall {
-    /// Unique identifier for this tool call
+    /// Unique identifier for this tool call.
     pub id: String,
-    /// Type of call (always "function" for tool calls)
+    /// Type of call (always "function").
     #[serde(rename = "type")]
     pub call_type: String,
-    /// Function details
+    /// Function details.
     pub function: OpenCodeFunction,
 }
 
 impl OpenCodeToolCall {
-    /// Create a new tool call.
-    ///
-    /// # Arguments
-    ///
-    /// * `id` - Unique identifier for this call
-    /// * `name` - Function/tool name
-    /// * `arguments` - JSON-encoded arguments string
+    /// Create a new legacy tool call.
     pub fn new(id: String, name: String, arguments: String) -> Self {
         Self {
             id,
@@ -211,91 +152,116 @@ impl OpenCodeToolCall {
     }
 }
 
-/// OpenCode function details within a tool call.
+/// Legacy OpenCode function.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OpenCodeFunction {
-    /// Function/tool name
+    /// Function/tool name.
     pub name: String,
-    /// JSON-encoded arguments string
+    /// JSON-encoded arguments string.
     pub arguments: String,
 }
 
-/// OpenCode session metadata.
+/// Legacy OpenCode metadata.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OpenCodeMetadata {
-    /// Current working directory
+    /// Current working directory.
     pub cwd: String,
-    /// Agent identifier
+    /// Agent identifier.
     pub agent: String,
-    /// Provider identifier
+    /// Provider identifier.
     pub provider: String,
 }
 
 // ============================================================================
-// Helper Functions
+// Helpers
 // ============================================================================
 
-/// Format a DateTime<Utc> as an ISO 8601 timestamp string with millisecond precision.
-fn format_timestamp(dt: DateTime<Utc>) -> String {
-    dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
-}
-
-/// Map Agent Harbor tool names to OpenCode tool names.
-///
-/// OpenCode uses simpler tool names without the "developer__" prefix.
-///
-/// # Tool Name Mapping
-///
-/// | Agent Harbor Tool | OpenCode Tool |
-/// |-------------------|---------------|
-/// | Bash              | shell         |
-/// | Read              | read_file     |
-/// | Write             | write_file    |
-/// | Edit              | edit_file     |
-/// | Grep              | search        |
-/// | Glob              | find          |
-fn map_tool_name_to_opencode(tool_name: &str) -> String {
-    match tool_name {
-        "Bash" | "bash" => "shell".to_string(),
-        "Read" | "read" => "read_file".to_string(),
-        "Write" | "write" => "write_file".to_string(),
-        "Edit" | "edit" => "edit_file".to_string(),
-        "Grep" | "grep" => "search".to_string(),
-        "Glob" | "glob" => "find".to_string(),
-        other => other.to_lowercase(),
-    }
-}
-
-/// Generate a unique tool call ID in the OpenCode format.
-///
-/// OpenCode uses IDs in the format "call_<alphanumeric>".
-fn generate_call_id() -> String {
-    let uuid = Uuid::new_v4();
-    let hex = uuid.as_simple().to_string();
-    format!("call_{}", &hex[..24])
-}
-
-/// Get the user's home directory.
-///
-/// Falls back to /tmp if home directory cannot be determined.
+/// Get the user's home directory (falls back to /tmp).
 fn dirs_home() -> PathBuf {
     std::env::var("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/tmp"))
 }
 
+/// Generate an opencode-style id with the given prefix (`ses`/`msg`/`prt`).
+fn opencode_id(prefix: &str) -> String {
+    let hex = Uuid::new_v4().as_simple().to_string();
+    format!("{prefix}_{}", &hex[..24])
+}
+
+/// Generate a tool `callID` (`call_<hex>`), matching the id shape opencode's
+/// providers emit.
+fn generate_call_id() -> String {
+    let hex = Uuid::new_v4().as_simple().to_string();
+    format!("call_{}", &hex[..24])
+}
+
+/// Map an Agent Harbor tool name to the opencode native tool name.
+///
+/// opencode's built-in tools are lower-case (`bash`, `read`, `write`, `edit`,
+/// `grep`, `glob`, `list`, …).
+pub fn map_tool_name_to_opencode(tool_name: &str) -> String {
+    match tool_name {
+        "Bash" | "bash" | "runCmd" => "bash".to_string(),
+        "Read" | "read" | "readFile" => "read".to_string(),
+        "Write" | "write" | "writeFile" => "write".to_string(),
+        "Edit" | "edit" | "editFile" => "edit".to_string(),
+        "Grep" | "grep" => "grep".to_string(),
+        "Glob" | "glob" => "glob".to_string(),
+        "listDir" | "list" | "ls" => "list".to_string(),
+        other => other.to_lowercase(),
+    }
+}
+
+// ============================================================================
+// Internal message/part model
+// ============================================================================
+
+/// One message destined for the `message` table plus its ordered `part` rows.
+#[derive(Debug, Clone)]
+struct OcMessage {
+    /// "user" or "assistant".
+    role: &'static str,
+    /// Ordered `part.data` JSON blocks for this message.
+    parts: Vec<serde_json::Value>,
+}
+
+/// Build a `text` part block.
+fn text_part(text: &str) -> serde_json::Value {
+    serde_json::json!({ "type": "text", "text": text })
+}
+
+/// Build a completed `tool` part block in opencode's shape.
+fn tool_part(
+    call_id: &str,
+    tool_name: &str,
+    input: &serde_json::Value,
+    output: &str,
+    is_error: bool,
+    start_ms: i64,
+    end_ms: i64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "type": "tool",
+        "tool": tool_name,
+        "callID": call_id,
+        "state": {
+            "status": if is_error { "error" } else { "completed" },
+            "input": input,
+            "output": output,
+            "metadata": {},
+            "title": "",
+            "time": { "start": start_ms, "end": end_ms },
+        },
+    })
+}
+
 // ============================================================================
 // OpenCode Session Writer Implementation
 // ============================================================================
 
-/// OpenCode session writer implementation.
-///
-/// This writer generates session files in the JSON format used by OpenCode,
-/// with a single JSON object containing the session structure and messages array.
-///
-/// # Thread Safety
-///
-/// This type is `Send + Sync` and can be safely shared across threads.
+/// OpenCode session writer that synthesizes a resumable `opencode.db` SQLite
+/// database from an observed event timeline.
 ///
 /// # Example
 ///
@@ -305,198 +271,436 @@ fn dirs_home() -> PathBuf {
 ///
 /// let writer = OpenCodeSessionWriter::new();
 /// assert_eq!(writer.agent_type(), AgentType::OpenCode);
-/// assert_eq!(writer.file_extension(), "json");
+/// assert_eq!(writer.file_extension(), "db");
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct OpenCodeSessionWriter {
-    // No additional state needed for now.
+    /// A real, freshly-migrated (empty) `opencode.db` produced by the exact
+    /// opencode binary under test. When present, the writer clones it so the
+    /// synthesized database carries the version-correct schema and migration
+    /// bookkeeping; when absent, a minimal fallback schema is built.
+    schema_template: Option<Vec<u8>>,
 }
 
 impl OpenCodeSessionWriter {
-    /// Create a new OpenCode session writer.
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// use ah_agents::opencode_session::OpenCodeSessionWriter;
-    ///
-    /// let writer = OpenCodeSessionWriter::new();
-    /// ```
+    /// Create a new OpenCode session writer with the minimal fallback schema.
     pub fn new() -> Self {
-        Self {}
-    }
-
-    /// Parse a JSON session file.
-    ///
-    /// # Arguments
-    ///
-    /// * `content` - The JSON content as a byte slice
-    ///
-    /// # Returns
-    ///
-    /// The parsed OpenCodeSession.
-    fn parse_session(&self, content: &[u8]) -> std::result::Result<OpenCodeSession, anyhow::Error> {
-        let session: OpenCodeSession = serde_json::from_slice(content)
-            .map_err(|e| anyhow::anyhow!("Failed to parse session JSON: {}", e))?;
-        Ok(session)
-    }
-
-    /// Create the session structure from metadata and messages.
-    ///
-    /// # Arguments
-    ///
-    /// * `session_metadata` - Session metadata
-    /// * `messages` - Array of messages
-    ///
-    /// # Returns
-    ///
-    /// An [`OpenCodeSession`] containing the full session data.
-    fn create_session(
-        &self,
-        session_metadata: &SessionMetadata,
-        messages: Vec<OpenCodeMessage>,
-    ) -> OpenCodeSession {
-        // Determine provider from model string if possible
-        let provider = session_metadata.provider.clone().unwrap_or_else(|| {
-            if let Some(model) = &session_metadata.model {
-                if model.contains("gpt") || model.contains("openai") {
-                    "openai".to_string()
-                } else if model.contains("claude") || model.contains("anthropic") {
-                    "anthropic".to_string()
-                } else {
-                    DEFAULT_PROVIDER.to_string()
-                }
-            } else {
-                DEFAULT_PROVIDER.to_string()
-            }
-        });
-
-        OpenCodeSession {
-            session_id: session_metadata.session_id.clone(),
-            created_at: format_timestamp(session_metadata.started_at),
-            updated_at: format_timestamp(Utc::now()),
-            model: session_metadata.model.clone().unwrap_or_else(|| "openai/gpt-4".to_string()),
-            messages,
-            metadata: OpenCodeMetadata {
-                cwd: session_metadata.cwd.to_string_lossy().to_string(),
-                agent: DEFAULT_AGENT.to_string(),
-                provider,
-            },
+        Self {
+            schema_template: None,
         }
     }
 
-    /// Convert observed events to OpenCode messages.
-    ///
-    /// This method handles the conversion of observed events to OpenCode message
-    /// format:
-    /// - `AgentMessage` (non-thinking) -> Assistant message with content
-    /// - `ToolExecution` -> Assistant message with tool_calls + Tool message with result
-    ///
-    /// # Arguments
-    ///
-    /// * `timeline` - The event timeline to convert
-    /// * `up_to_event_index` - Convert events up to (but not including) this index
-    ///
-    /// # Returns
-    ///
-    /// A vector of OpenCode messages.
+    /// Create a writer that clones `template_db_bytes` (a real migrated-empty
+    /// `opencode.db` from the exact installed opencode version) as the schema
+    /// base. This is how the resume harness guarantees a version-exact,
+    /// resumable database without hand-maintaining per-version DDL.
+    pub fn with_schema_template(template_db_bytes: Vec<u8>) -> Self {
+        Self {
+            schema_template: Some(template_db_bytes),
+        }
+    }
+
+    /// Resolve the opencode session id: prefer a caller-provided
+    /// [`SessionMetadata::session_id`] (the resume harness passes the same id to
+    /// `opencode run --session <id>`), otherwise generate a `ses_…` id.
+    fn resolve_session_id(session_metadata: &SessionMetadata) -> String {
+        let candidate = session_metadata.session_id.trim();
+        if candidate.is_empty() {
+            opencode_id("ses")
+        } else {
+            candidate.to_string()
+        }
+    }
+
+    /// Fold observed events into ordered opencode messages. Consecutive
+    /// assistant text and tool executions are grouped into a single assistant
+    /// message (opencode attaches tool parts to an assistant turn); each user
+    /// message is standalone.
     fn events_to_messages(
         &self,
         timeline: &ObservedEventTimeline,
         up_to_event_index: usize,
-    ) -> Vec<OpenCodeMessage> {
-        let mut messages: Vec<OpenCodeMessage> = Vec::new();
+        base_ms: i64,
+    ) -> Vec<OcMessage> {
+        let mut messages: Vec<OcMessage> = Vec::new();
+        let mut tool_clock = base_ms;
+
+        // Ensure the last message is an assistant message we can append to.
+        fn ensure_assistant(messages: &mut Vec<OcMessage>) -> &mut OcMessage {
+            if !matches!(messages.last(), Some(m) if m.role == "assistant") {
+                messages.push(OcMessage {
+                    role: "assistant",
+                    parts: Vec::new(),
+                });
+            }
+            messages.last_mut().expect("assistant message just ensured")
+        }
 
         for event in timeline.events.iter().take(up_to_event_index) {
             match &event.kind {
+                ObservedEventKind::UserMessage { content } => {
+                    messages.push(OcMessage {
+                        role: "user",
+                        parts: vec![text_part(content)],
+                    });
+                }
                 ObservedEventKind::AgentMessage {
                     content,
                     is_thinking,
                 } => {
-                    // Skip thinking messages (OpenCode doesn't have a thinking message type)
                     if *is_thinking {
                         continue;
                     }
-
-                    let message =
-                        OpenCodeMessage::assistant_text(content.clone(), event.started_at);
-                    messages.push(message);
+                    ensure_assistant(&mut messages).parts.push(text_part(content));
                 }
-
                 ObservedEventKind::ToolExecution {
                     tool_name,
                     args,
                     result,
-                    ..
+                    duration_ms,
                 } => {
                     let call_id = generate_call_id();
-                    let opencode_tool_name = map_tool_name_to_opencode(tool_name);
-
-                    // Serialize arguments to JSON string
-                    let arguments =
-                        serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string());
-
-                    // Create tool call
-                    let tool_call =
-                        OpenCodeToolCall::new(call_id.clone(), opencode_tool_name, arguments);
-
-                    // Create assistant message with tool call
-                    let assistant_message = OpenCodeMessage::assistant_with_tools(
-                        None, // No text content before tool call
-                        vec![tool_call],
-                        event.started_at,
-                    );
-                    messages.push(assistant_message);
-
-                    // Create tool result message
-                    let tool_message =
-                        OpenCodeMessage::tool_result(call_id, result.content.clone());
-                    messages.push(tool_message);
+                    let oc_tool = map_tool_name_to_opencode(tool_name);
+                    let start = tool_clock;
+                    let end = tool_clock + (*duration_ms as i64).max(0);
+                    tool_clock = end + 1;
+                    ensure_assistant(&mut messages).parts.push(tool_part(
+                        &call_id,
+                        &oc_tool,
+                        args,
+                        &result.content,
+                        result.is_error,
+                        start,
+                        end,
+                    ));
                 }
-
                 ObservedEventKind::FileModification { .. }
                 | ObservedEventKind::TerminalCommand { .. }
-                | ObservedEventKind::UserMessage { .. }
                 | ObservedEventKind::SessionInfo { .. }
                 | ObservedEventKind::SubAgentStart { .. }
                 | ObservedEventKind::SubAgentEnd { .. }
-                | ObservedEventKind::LlmRequest { .. } => {
-                    // These event types don't directly map to OpenCode messages
-                    continue;
-                }
+                | ObservedEventKind::LlmRequest { .. } => continue,
             }
-        }
-
-        // Synthesize error results for dangling tool calls.
-        // A tool call is "dangling" if an assistant message has a tool_calls
-        // entry whose call_id has no matching tool result message.
-        let dangling_call_ids = Self::find_dangling_tool_call_ids(&messages);
-        for call_id in dangling_call_ids {
-            let tool_message =
-                OpenCodeMessage::tool_result(call_id, "Tool execution was interrupted".to_string());
-            messages.push(tool_message);
         }
 
         messages
     }
 
-    /// Find tool call IDs that have no matching tool result message.
-    fn find_dangling_tool_call_ids(messages: &[OpenCodeMessage]) -> Vec<String> {
-        let mut call_ids: Vec<String> = Vec::new();
-        let mut result_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    /// Build `message.data` JSON for the given role.
+    fn message_data(
+        role: &str,
+        parent_id: Option<&str>,
+        directory: &str,
+        model: &str,
+        created_ms: i64,
+    ) -> serde_json::Value {
+        if role == "user" {
+            serde_json::json!({
+                "role": "user",
+                "agent": "build",
+                "model": { "providerID": DEFAULT_PROVIDER, "modelID": model },
+                "time": { "created": created_ms },
+            })
+        } else {
+            serde_json::json!({
+                "role": "assistant",
+                "parentID": parent_id.unwrap_or_default(),
+                "mode": "build",
+                "agent": "build",
+                "path": { "cwd": directory, "root": directory },
+                "cost": 0,
+                "tokens": {
+                    "input": 0, "output": 0, "reasoning": 0,
+                    "cache": { "read": 0, "write": 0 },
+                },
+                "modelID": model,
+                "providerID": DEFAULT_PROVIDER,
+                "time": { "created": created_ms, "completed": created_ms },
+                "finish": "stop",
+            })
+        }
+    }
 
-        for msg in messages {
-            if let Some(tool_calls) = &msg.tool_calls {
-                for tc in tool_calls {
-                    call_ids.push(tc.id.clone());
-                }
+    /// Create the minimal fallback schema (`session`/`message`/`part`) that the
+    /// read watcher round-trips. Used only when no schema template is supplied.
+    fn create_minimal_schema(conn: &Connection) -> AhResult<()> {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS project (
+                id TEXT PRIMARY KEY,
+                worktree TEXT NOT NULL,
+                time_created INTEGER NOT NULL DEFAULT 0,
+                time_updated INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS session (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL DEFAULT 'global',
+                slug TEXT NOT NULL DEFAULT '',
+                directory TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                version TEXT NOT NULL DEFAULT '',
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL DEFAULT 0,
+                data TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS part (
+                id TEXT PRIMARY KEY,
+                message_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL DEFAULT 0,
+                data TEXT NOT NULL
+            );
+            "#,
+        )
+        .map_err(|e| ah_core::Error::generic(format!("Failed to create opencode schema: {e}")))
+    }
+
+    /// Populate `project`/`session`/`message`/`part` rows for the session.
+    fn insert_session(
+        conn: &Connection,
+        session_id: &str,
+        directory: &str,
+        version: &str,
+        model: &str,
+        base_ms: i64,
+        messages: &[OcMessage],
+    ) -> AhResult<()> {
+        let map_err =
+            |ctx: &str, e: rusqlite::Error| ah_core::Error::generic(format!("{ctx}: {e}"));
+
+        // Resolve the project row the session will reference (session.project_id
+        // FK). A real template already carries opencode's own project row (with
+        // all its version-specific NOT NULL columns populated); reuse its id and
+        // realign the worktree to this session's directory. On the minimal
+        // fallback schema no project exists yet, so create the `global` one.
+        let project_id: String = match conn.query_row(
+            "SELECT id FROM project ORDER BY time_created LIMIT 1",
+            [],
+            |row| row.get::<_, String>(0),
+        ) {
+            Ok(id) => id,
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                conn.execute(
+                    "INSERT INTO project (id, worktree, time_created, time_updated) \
+                     VALUES ('global', ?1, ?2, ?2)",
+                    params![directory, base_ms],
+                )
+                .map_err(|e| map_err("insert opencode project row", e))?;
+                "global".to_string()
             }
-            if let Some(ref tcid) = msg.tool_call_id {
-                result_ids.insert(tcid.clone());
+            Err(e) => return Err(map_err("read opencode project row", e)),
+        };
+        conn.execute(
+            "UPDATE project SET worktree = ?1 WHERE id = ?2",
+            params![directory, project_id],
+        )
+        .map_err(|e| map_err("update opencode project worktree", e))?;
+
+        conn.execute(
+            "INSERT INTO session (id, project_id, slug, directory, title, version, \
+             time_created, time_updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![
+                session_id,
+                project_id,
+                "ah-resume",
+                directory,
+                "ah-resume",
+                version,
+                base_ms,
+            ],
+        )
+        .map_err(|e| map_err("insert opencode session row", e))?;
+
+        let mut clock = base_ms + 1;
+        let mut last_user_id: Option<String> = None;
+
+        for message in messages {
+            let message_id = opencode_id("msg");
+            let created = clock;
+            clock += 1;
+
+            let data = Self::message_data(
+                message.role,
+                last_user_id.as_deref(),
+                directory,
+                model,
+                created,
+            );
+            conn.execute(
+                "INSERT INTO message (id, session_id, time_created, time_updated, data) \
+                 VALUES (?1, ?2, ?3, ?3, ?4)",
+                params![
+                    message_id,
+                    session_id,
+                    created,
+                    serde_json::to_string(&data).map_err(|e| ah_core::Error::generic(format!(
+                        "serialize opencode message.data: {e}"
+                    )))?,
+                ],
+            )
+            .map_err(|e| map_err("insert opencode message row", e))?;
+
+            if message.role == "user" {
+                last_user_id = Some(message_id.clone());
+            }
+
+            for part in &message.parts {
+                let part_id = opencode_id("prt");
+                let created = clock;
+                clock += 1;
+                conn.execute(
+                    "INSERT INTO part (id, message_id, session_id, time_created, \
+                     time_updated, data) VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+                    params![
+                        part_id,
+                        message_id,
+                        session_id,
+                        created,
+                        serde_json::to_string(part).map_err(|e| ah_core::Error::generic(
+                            format!("serialize opencode part.data: {e}")
+                        ))?,
+                    ],
+                )
+                .map_err(|e| map_err("insert opencode part row", e))?;
             }
         }
 
-        call_ids.into_iter().filter(|id| !result_ids.contains(id)).collect()
+        Ok(())
+    }
+
+    /// Build a complete `opencode.db` (bytes) for one session.
+    fn build_database(
+        &self,
+        session_id: &str,
+        directory: &str,
+        version: &str,
+        model: &str,
+        base_ms: i64,
+        messages: &[OcMessage],
+    ) -> AhResult<Vec<u8>> {
+        let temp_dir = tempfile::tempdir().map_err(|e| {
+            ah_core::Error::generic(format!("Failed to create temp dir for opencode db: {e}"))
+        })?;
+        let db_path = temp_dir.path().join("opencode.db");
+
+        if let Some(template) = &self.schema_template {
+            std::fs::write(&db_path, template).map_err(|e| {
+                ah_core::Error::generic(format!("Failed to stage opencode schema template: {e}"))
+            })?;
+        }
+
+        {
+            let conn = Connection::open(&db_path)
+                .map_err(|e| ah_core::Error::generic(format!("Failed to open opencode.db: {e}")))?;
+            conn.pragma_update(None, "foreign_keys", true).map_err(|e| {
+                ah_core::Error::generic(format!("Failed to enable opencode FKs: {e}"))
+            })?;
+
+            if self.schema_template.is_some() {
+                // Clean any stale session rows so only the synthesized history
+                // remains; the version-exact schema + migration bookkeeping from
+                // the template are preserved. Delete children first (the minimal
+                // fallback schema declares no cascade FKs), then the session row
+                // (which cascade-clears the remaining session-scoped tables in a
+                // real template).
+                for table in ["part", "message", "session"] {
+                    conn.execute(&format!("DELETE FROM {table}"), []).map_err(|e| {
+                        ah_core::Error::generic(format!("Failed to clean opencode {table}: {e}"))
+                    })?;
+                }
+            } else {
+                Self::create_minimal_schema(&conn)?;
+            }
+
+            Self::insert_session(
+                &conn, session_id, directory, version, model, base_ms, messages,
+            )?;
+            // Collapse the WAL so the returned bytes are a single self-contained
+            // file the harness can drop in place.
+            let _ = conn.pragma_update(None, "wal_checkpoint", "TRUNCATE");
+        }
+
+        std::fs::read(&db_path).map_err(|e| {
+            ah_core::Error::generic(format!("Failed to read synthesized opencode.db: {e}"))
+        })
+    }
+
+    /// Read `(session_id, directory, version, Vec<OcMessage>)` back out of an
+    /// `opencode.db`. Used by [`Self::trim_session_file`] and
+    /// [`Self::inject_message`] to rebuild from an existing database while
+    /// preserving its (version-exact) schema.
+    fn read_database(db_bytes: &[u8]) -> AhResult<(String, String, String, Vec<OcMessage>)> {
+        let temp_dir = tempfile::tempdir().map_err(|e| {
+            ah_core::Error::generic(format!("Failed to create temp dir for opencode read: {e}"))
+        })?;
+        let db_path = temp_dir.path().join("opencode.db");
+        std::fs::write(&db_path, db_bytes).map_err(|e| {
+            ah_core::Error::generic(format!("Failed to stage opencode db for read: {e}"))
+        })?;
+
+        let conn = Connection::open(&db_path).map_err(|e| {
+            ah_core::Error::generic(format!("Failed to open opencode.db for read: {e}"))
+        })?;
+
+        let (session_id, directory, version): (String, String, String) = conn
+            .query_row(
+                "SELECT id, directory, version FROM session \
+                 ORDER BY time_updated DESC, time_created DESC, id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|e| {
+                ah_core::Error::generic(format!("No opencode session row to read: {e}"))
+            })?;
+
+        let mut msg_stmt = conn
+            .prepare("SELECT id, data FROM message WHERE session_id = ?1 ORDER BY time_created, id")
+            .map_err(|e| ah_core::Error::generic(format!("prepare opencode message read: {e}")))?;
+        let msg_rows = msg_stmt
+            .query_map([&session_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| ah_core::Error::generic(format!("query opencode messages: {e}")))?;
+
+        let mut messages = Vec::new();
+        for row in msg_rows {
+            let (message_id, data) =
+                row.map_err(|e| ah_core::Error::generic(format!("read opencode message: {e}")))?;
+            let role_json: serde_json::Value = serde_json::from_str(&data).map_err(|e| {
+                ah_core::Error::generic(format!("parse opencode message.data: {e}"))
+            })?;
+            let role: &'static str = if role_json["role"].as_str() == Some("user") {
+                "user"
+            } else {
+                "assistant"
+            };
+
+            let mut part_stmt = conn
+                .prepare("SELECT data FROM part WHERE message_id = ?1 ORDER BY time_created, id")
+                .map_err(|e| ah_core::Error::generic(format!("prepare opencode part read: {e}")))?;
+            let part_rows = part_stmt
+                .query_map([&message_id], |row| row.get::<_, String>(0))
+                .map_err(|e| ah_core::Error::generic(format!("query opencode parts: {e}")))?;
+            let mut parts = Vec::new();
+            for p in part_rows {
+                let data =
+                    p.map_err(|e| ah_core::Error::generic(format!("read opencode part: {e}")))?;
+                parts.push(serde_json::from_str(&data).map_err(|e| {
+                    ah_core::Error::generic(format!("parse opencode part.data: {e}"))
+                })?);
+            }
+
+            messages.push(OcMessage { role, parts });
+        }
+
+        Ok((session_id, directory, version, messages))
     }
 }
 
@@ -511,7 +715,6 @@ impl AgentSessionWriter for OpenCodeSessionWriter {
         up_to_event_index: usize,
         session_metadata: &SessionMetadata,
     ) -> AhResult<SessionFileContent> {
-        // Validate the event index
         if up_to_event_index > timeline.len() {
             return Err(ah_core::Error::generic(format!(
                 "Event index {} is out of bounds (timeline has {} events)",
@@ -520,19 +723,18 @@ impl AgentSessionWriter for OpenCodeSessionWriter {
             )));
         }
 
-        // Convert observed events to messages
-        let messages = self.events_to_messages(timeline, up_to_event_index);
+        let session_id = Self::resolve_session_id(session_metadata);
+        let directory = session_metadata.cwd.to_string_lossy().to_string();
+        let model = session_metadata.model.clone().unwrap_or_else(|| DEFAULT_MODEL.to_string());
+        let version = "0.0.0";
+        let base_ms = session_metadata.started_at.timestamp_millis().max(0);
+        let messages = self.events_to_messages(timeline, up_to_event_index, base_ms);
 
-        // Create session structure
-        let session = self.create_session(session_metadata, messages);
-
-        // Serialize to JSON with pretty printing for readability
-        let bytes = serde_json::to_vec_pretty(&session)
-            .map_err(|e| ah_core::Error::generic(format!("Failed to serialize session: {}", e)))?;
-
+        let bytes =
+            self.build_database(&session_id, &directory, version, &model, base_ms, &messages)?;
         Ok(SessionFileContent::with_auto_checksum(
             bytes,
-            JSON_MIME_TYPE,
+            SQLITE_MIME_TYPE,
         ))
     }
 
@@ -540,10 +742,9 @@ impl AgentSessionWriter for OpenCodeSessionWriter {
         &self,
         original_path: &Path,
         up_to_event_index: usize,
-        timeline: &ObservedEventTimeline,
+        _timeline: &ObservedEventTimeline,
     ) -> AhResult<SessionFileContent> {
-        // Read the original file
-        let content = std::fs::read(original_path).map_err(|e| {
+        let db_bytes = std::fs::read(original_path).map_err(|e| {
             ah_core::Error::generic(format!(
                 "Failed to read session file '{}': {}",
                 original_path.display(),
@@ -551,33 +752,18 @@ impl AgentSessionWriter for OpenCodeSessionWriter {
             ))
         })?;
 
-        // Parse the JSON content
-        let mut session = self.parse_session(&content).map_err(|e| {
-            ah_core::Error::generic(format!(
-                "Failed to parse session file '{}': {}",
-                original_path.display(),
-                e
-            ))
-        })?;
+        let (session_id, directory, version, messages) = Self::read_database(&db_bytes)?;
+        let keep = std::cmp::min(up_to_event_index, messages.len());
+        let trimmed = &messages[..keep];
 
-        // Calculate how many messages to keep
-        let message_count = std::cmp::min(up_to_event_index, session.messages.len());
-        let actual_count = std::cmp::min(message_count, timeline.len());
-
-        // Trim messages
-        session.messages.truncate(actual_count);
-
-        // Update the updated_at timestamp
-        session.updated_at = format_timestamp(Utc::now());
-
-        // Serialize back to JSON
-        let bytes = serde_json::to_vec_pretty(&session).map_err(|e| {
-            ah_core::Error::generic(format!("Failed to serialize trimmed session: {}", e))
-        })?;
-
+        // Reuse the original database as the schema template so trimming
+        // preserves the version-exact schema.
+        let writer = OpenCodeSessionWriter::with_schema_template(db_bytes);
+        let bytes =
+            writer.build_database(&session_id, &directory, &version, DEFAULT_MODEL, 0, trimmed)?;
         Ok(SessionFileContent::with_auto_checksum(
             bytes,
-            JSON_MIME_TYPE,
+            SQLITE_MIME_TYPE,
         ))
     }
 
@@ -586,26 +772,24 @@ impl AgentSessionWriter for OpenCodeSessionWriter {
         session_content: &mut SessionFileContent,
         message: &str,
     ) -> AhResult<()> {
-        // Parse the existing session
-        let mut session = self.parse_session(&session_content.bytes).map_err(|e| {
-            ah_core::Error::generic(format!("Failed to parse session content: {}", e))
-        })?;
+        let (session_id, directory, version, mut messages) =
+            Self::read_database(&session_content.bytes)?;
+        messages.push(OcMessage {
+            role: "user",
+            parts: vec![text_part(message)],
+        });
 
-        // Add user message
-        let user_message = OpenCodeMessage::user(message.to_string(), Utc::now());
-        session.messages.push(user_message);
-
-        // Update the updated_at timestamp
-        session.updated_at = format_timestamp(Utc::now());
-
-        // Serialize back to JSON
-        let bytes = serde_json::to_vec_pretty(&session)
-            .map_err(|e| ah_core::Error::generic(format!("Failed to serialize session: {}", e)))?;
-
-        // Update the content
+        let writer = OpenCodeSessionWriter::with_schema_template(session_content.bytes.clone());
+        let bytes = writer.build_database(
+            &session_id,
+            &directory,
+            &version,
+            DEFAULT_MODEL,
+            0,
+            &messages,
+        )?;
         session_content.bytes = bytes;
         session_content.checksum = SessionFileContent::compute_checksum(&session_content.bytes);
-
         Ok(())
     }
 
@@ -614,9 +798,9 @@ impl AgentSessionWriter for OpenCodeSessionWriter {
     }
 
     fn storage_pattern(&self, _project_path: &Path) -> PathBuf {
-        // OpenCode stores sessions at: ~/.local/share/opencode/sessions/
-        let home = dirs_home();
-        home.join(".local").join("share").join("opencode").join("sessions")
+        // OpenCode stores its SQLite session store at
+        // ~/.local/share/opencode/opencode.db
+        dirs_home().join(".local").join("share").join("opencode")
     }
 }
 
@@ -626,61 +810,52 @@ mod tests {
     use ah_core::{ObservedEvent, ObservedEventKind, ToolResult as AhToolResult};
     use std::path::PathBuf;
 
-    // ========================================================================
-    // Test Helpers
-    // ========================================================================
-
-    /// Helper to create a test timeline with sample events.
     fn create_test_timeline() -> ObservedEventTimeline {
         let metadata = SessionMetadata::new(
-            "test-session-001".to_string(),
+            "ses_test001".to_string(),
             PathBuf::from("/home/user/project"),
         )
         .with_git_branch("main")
-        .with_model("openai/gpt-4")
+        .with_model("gpt-4")
         .with_provider("openai");
 
         let mut timeline = ObservedEventTimeline::new(AgentType::OpenCode, metadata);
 
-        // Add an agent message event
+        timeline.push_event(ObservedEvent::new(
+            "event-000".to_string(),
+            ObservedEventKind::UserMessage {
+                content: "List files and read main".to_string(),
+            },
+            0,
+        ));
         timeline.push_event(ObservedEvent::new(
             "event-001".to_string(),
             ObservedEventKind::AgentMessage {
                 content: "I'll help you with that task.".to_string(),
                 is_thinking: false,
             },
-            0,
+            50,
         ));
-
-        // Add a Bash tool execution event
         timeline.push_event(ObservedEvent::new(
             "event-002".to_string(),
             ObservedEventKind::ToolExecution {
                 tool_name: "Bash".to_string(),
-                args: serde_json::json!({
-                    "command": "ls -la"
-                }),
+                args: serde_json::json!({ "command": "ls -la" }),
                 result: AhToolResult::success("file1.txt\nfile2.txt"),
                 duration_ms: 15,
             },
             100,
         ));
-
-        // Add a Read tool execution event
         timeline.push_event(ObservedEvent::new(
             "event-003".to_string(),
             ObservedEventKind::ToolExecution {
                 tool_name: "Read".to_string(),
-                args: serde_json::json!({
-                    "file_path": "/home/user/project/src/main.rs"
-                }),
-                result: AhToolResult::success("fn main() {\n    println!(\"Hello, world!\");\n}"),
+                args: serde_json::json!({ "filePath": "/home/user/project/src/main.rs" }),
+                result: AhToolResult::success("fn main() {}"),
                 duration_ms: 10,
             },
             200,
         ));
-
-        // Add another agent message
         timeline.push_event(ObservedEvent::new(
             "event-004".to_string(),
             ObservedEventKind::AgentMessage {
@@ -693,647 +868,295 @@ mod tests {
         timeline
     }
 
-    // ========================================================================
-    // Verification Tests (Required by M8 spec)
-    // ========================================================================
-
-    /// Test that JSON structure is correct.
-    ///
-    /// Verification requirement: test_opencode_session_format
-    #[test]
-    fn test_opencode_session_format() {
-        let writer = OpenCodeSessionWriter::new();
-        let timeline = create_test_timeline();
-
-        let content = writer
-            .generate_session_file(&timeline, timeline.len(), &timeline.session)
-            .expect("Failed to generate session file");
-
-        // Parse the JSON
-        let session: OpenCodeSession =
-            serde_json::from_slice(&content.bytes).expect("Failed to parse session JSON");
-
-        // Verify session structure
-        assert_eq!(session.session_id, "test-session-001");
-        assert!(!session.created_at.is_empty());
-        assert!(!session.updated_at.is_empty());
-        assert_eq!(session.model, "openai/gpt-4");
-
-        // Verify metadata
-        assert_eq!(session.metadata.cwd, "/home/user/project");
-        assert_eq!(session.metadata.agent, "default");
-        assert_eq!(session.metadata.provider, "openai");
-
-        // Verify we have messages
-        // 1 text + 2 bash (call+result) + 2 read (call+result) + 1 text = 6
-        assert_eq!(session.messages.len(), 6);
-
-        // Verify timestamp format (ISO 8601)
-        assert!(session.created_at.contains("T"));
-        assert!(session.created_at.ends_with("Z"));
+    /// Read back `(session_id, Vec<(role, parts)>)` from the SQLite bytes.
+    fn read_back(bytes: &[u8]) -> (String, Vec<(&'static str, Vec<serde_json::Value>)>) {
+        let (session_id, _dir, _ver, messages) =
+            OpenCodeSessionWriter::read_database(bytes).expect("read back synthesized db");
+        let mapped = messages.into_iter().map(|m| (m.role, m.parts)).collect();
+        (session_id, mapped)
     }
 
-    /// Test that tool_calls array is correct.
-    ///
-    /// Verification requirement: test_opencode_tool_calls_format
-    #[test]
-    fn test_opencode_tool_calls_format() {
-        let writer = OpenCodeSessionWriter::new();
-        let timeline = create_test_timeline();
-
-        let content = writer
-            .generate_session_file(&timeline, timeline.len(), &timeline.session)
-            .expect("Failed to generate session file");
-
-        let session: OpenCodeSession =
-            serde_json::from_slice(&content.bytes).expect("Failed to parse");
-
-        // Find the assistant message with tool calls (should be index 1)
-        let tool_call_msg = &session.messages[1];
-        assert_eq!(tool_call_msg.role, "assistant");
-        assert!(tool_call_msg.tool_calls.is_some());
-
-        let tool_calls = tool_call_msg.tool_calls.as_ref().unwrap();
-        assert_eq!(tool_calls.len(), 1);
-
-        let tool_call = &tool_calls[0];
-        assert!(
-            tool_call.id.starts_with("call_"),
-            "ID should start with 'call_'"
-        );
-        assert_eq!(tool_call.call_type, "function");
-        assert_eq!(tool_call.function.name, "shell", "Bash should map to shell");
-        assert!(tool_call.function.arguments.contains("command"));
-
-        // Find the tool result message (should be index 2)
-        let tool_result_msg = &session.messages[2];
-        assert_eq!(tool_result_msg.role, "tool");
-        assert!(tool_result_msg.tool_call_id.is_some());
-        assert_eq!(
-            tool_result_msg.tool_call_id.as_ref().unwrap(),
-            &tool_call.id
-        );
-        assert!(tool_result_msg.content.as_ref().unwrap().contains("file1.txt"));
-
-        // Verify Read tool maps to read_file
-        let read_call_msg = &session.messages[3];
-        let read_calls = read_call_msg.tool_calls.as_ref().unwrap();
-        assert_eq!(
-            read_calls[0].function.name, "read_file",
-            "Read should map to read_file"
-        );
-    }
-
-    /// Test for full session generation.
-    ///
-    /// Verification requirement: test_opencode_session_generation
-    #[test]
-    fn test_opencode_session_generation() {
-        let writer = OpenCodeSessionWriter::new();
-        let timeline = create_test_timeline();
-
-        // Generate session file with all events
-        let content = writer
-            .generate_session_file(&timeline, timeline.len(), &timeline.session)
-            .expect("Failed to generate session file");
-
-        // Verify MIME type
-        assert_eq!(content.mime_type, "application/json");
-
-        // Verify content is not empty
-        assert!(!content.is_empty());
-
-        // Verify checksum is valid
-        assert!(content.verify_checksum());
-
-        // Verify it's valid JSON
-        let _: OpenCodeSession =
-            serde_json::from_slice(&content.bytes).expect("Should be valid JSON");
-    }
-
-    /// Test for trimming sessions.
-    ///
-    /// Verification requirement: test_opencode_session_trim
-    #[test]
-    fn test_opencode_session_trim() {
-        let writer = OpenCodeSessionWriter::new();
-        let timeline = create_test_timeline();
-
-        // Generate full session first
-        let full_content = writer
-            .generate_session_file(&timeline, timeline.len(), &timeline.session)
-            .expect("Failed to generate full session file");
-
-        // Write to a temp file
-        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
-        let temp_file = temp_dir.path().join("session.json");
-        std::fs::write(&temp_file, &full_content.bytes).expect("Failed to write temp file");
-
-        // Trim to first 3 messages
-        let trimmed = writer
-            .trim_session_file(&temp_file, 3, &timeline)
-            .expect("Failed to trim session file");
-
-        // Verify trimmed content
-        let session: OpenCodeSession =
-            serde_json::from_slice(&trimmed.bytes).expect("Failed to parse trimmed session");
-
-        assert_eq!(session.messages.len(), 3);
-
-        // Verify checksum is valid
-        assert!(trimmed.verify_checksum());
-    }
-
-    // ========================================================================
-    // Additional Tests
-    // ========================================================================
-
-    /// Test generating partial session file.
-    #[test]
-    fn test_generate_partial_session() {
-        let writer = OpenCodeSessionWriter::new();
-        let timeline = create_test_timeline();
-
-        // Generate session with only first event (agent message)
-        let content = writer
-            .generate_session_file(&timeline, 1, &timeline.session)
-            .expect("Failed to generate partial session file");
-
-        let session: OpenCodeSession =
-            serde_json::from_slice(&content.bytes).expect("Failed to parse");
-
-        assert_eq!(session.messages.len(), 1);
-        assert_eq!(session.messages[0].role, "assistant");
-    }
-
-    /// Test generating empty session.
-    #[test]
-    fn test_generate_empty_session() {
-        let writer = OpenCodeSessionWriter::new();
-        let timeline = create_test_timeline();
-
-        // Generate session with no events
-        let content = writer
-            .generate_session_file(&timeline, 0, &timeline.session)
-            .expect("Failed to generate empty session file");
-
-        let session: OpenCodeSession =
-            serde_json::from_slice(&content.bytes).expect("Failed to parse");
-
-        assert!(session.messages.is_empty());
-    }
-
-    /// Test error handling for out-of-bounds event index.
-    #[test]
-    fn test_generate_session_out_of_bounds() {
-        let writer = OpenCodeSessionWriter::new();
-        let timeline = create_test_timeline();
-
-        // Try to generate with index beyond timeline length
-        let result = writer.generate_session_file(&timeline, 100, &timeline.session);
-
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(err.to_string().contains("out of bounds"));
-    }
-
-    /// Test message injection.
-    #[test]
-    fn test_inject_message() {
-        let writer = OpenCodeSessionWriter::new();
-        let timeline = create_test_timeline();
-
-        let mut content = writer
-            .generate_session_file(&timeline, timeline.len(), &timeline.session)
-            .expect("Failed to generate session file");
-
-        let original_checksum = content.checksum.clone();
-
-        // Inject a user message
-        writer
-            .inject_message(&mut content, "Please continue with the analysis.")
-            .expect("Failed to inject message");
-
-        // Verify checksum changed
-        assert_ne!(content.checksum, original_checksum);
-
-        // Verify new checksum is valid
-        assert!(content.verify_checksum());
-
-        // Parse and verify the injected message
-        let session: OpenCodeSession =
-            serde_json::from_slice(&content.bytes).expect("Failed to parse");
-
-        assert_eq!(session.messages.len(), 7); // Original 6 + 1 injected
-
-        let last_message = &session.messages[6];
-        assert_eq!(last_message.role, "user");
-        assert_eq!(
-            last_message.content.as_ref().unwrap(),
-            "Please continue with the analysis."
-        );
-    }
-
-    /// Test file extension.
-    #[test]
-    fn test_file_extension() {
-        let writer = OpenCodeSessionWriter::new();
-        assert_eq!(writer.file_extension(), "json");
-    }
-
-    /// Test storage pattern.
-    #[test]
-    fn test_storage_pattern() {
-        let writer = OpenCodeSessionWriter::new();
-        let pattern = writer.storage_pattern(Path::new("/home/user/project"));
-
-        // Should end with .local/share/opencode/sessions
-        // Use forward-slash normalization for cross-platform comparison
-        let pattern_str = pattern.to_string_lossy().replace('\\', "/");
-        assert!(
-            pattern_str.ends_with(".local/share/opencode/sessions"),
-            "Expected pattern ending with .local/share/opencode/sessions, got: {}",
-            pattern_str,
-        );
-    }
-
-    /// Test agent type.
     #[test]
     fn test_agent_type() {
-        let writer = OpenCodeSessionWriter::new();
-        assert_eq!(writer.agent_type(), AgentType::OpenCode);
-    }
-
-    /// Test Default implementation.
-    #[test]
-    fn test_default() {
-        let writer: OpenCodeSessionWriter = Default::default();
-        assert_eq!(writer.agent_type(), AgentType::OpenCode);
-    }
-
-    /// Test Clone implementation.
-    #[test]
-    fn test_clone() {
-        let writer1 = OpenCodeSessionWriter::new();
-        let writer2 = writer1.clone();
-        assert_eq!(writer1.agent_type(), writer2.agent_type());
-    }
-
-    /// Test thinking messages are skipped.
-    #[test]
-    fn test_thinking_messages_skipped() {
-        let writer = OpenCodeSessionWriter::new();
-
-        let metadata =
-            SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
-        let mut timeline = ObservedEventTimeline::new(AgentType::OpenCode, metadata);
-
-        // Add a thinking message (should be skipped)
-        timeline.push_event(ObservedEvent::new(
-            "event-001".to_string(),
-            ObservedEventKind::AgentMessage {
-                content: "Let me think about this...".to_string(),
-                is_thinking: true,
-            },
-            0,
-        ));
-
-        // Add a regular message (should be included)
-        timeline.push_event(ObservedEvent::new(
-            "event-002".to_string(),
-            ObservedEventKind::AgentMessage {
-                content: "Here is my response.".to_string(),
-                is_thinking: false,
-            },
-            100,
-        ));
-
-        let content = writer
-            .generate_session_file(&timeline, timeline.len(), &timeline.session)
-            .expect("Failed to generate session file");
-
-        let session: OpenCodeSession =
-            serde_json::from_slice(&content.bytes).expect("Failed to parse");
-
-        // Only one message (the non-thinking one)
-        assert_eq!(session.messages.len(), 1);
         assert_eq!(
-            session.messages[0].content.as_ref().unwrap(),
-            "Here is my response."
+            OpenCodeSessionWriter::new().agent_type(),
+            AgentType::OpenCode
         );
     }
 
-    /// Test tool name mapping.
+    #[test]
+    fn test_file_extension_is_db() {
+        assert_eq!(OpenCodeSessionWriter::new().file_extension(), "db");
+    }
+
+    #[test]
+    fn test_default_and_clone() {
+        let writer: OpenCodeSessionWriter = Default::default();
+        let clone = writer.clone();
+        assert_eq!(writer.agent_type(), clone.agent_type());
+    }
+
+    #[test]
+    fn test_storage_pattern_points_at_opencode_db_dir() {
+        let writer = OpenCodeSessionWriter::new();
+        let pattern = writer.storage_pattern(Path::new("/home/user/project"));
+        let pattern_str = pattern.to_string_lossy().replace('\\', "/");
+        assert!(
+            pattern_str.ends_with(".local/share/opencode"),
+            "unexpected storage pattern: {pattern_str}"
+        );
+    }
+
     #[test]
     fn test_tool_name_mapping() {
-        assert_eq!(map_tool_name_to_opencode("Bash"), "shell");
-        assert_eq!(map_tool_name_to_opencode("bash"), "shell");
-        assert_eq!(map_tool_name_to_opencode("Read"), "read_file");
-        assert_eq!(map_tool_name_to_opencode("Write"), "write_file");
-        assert_eq!(map_tool_name_to_opencode("Edit"), "edit_file");
-        assert_eq!(map_tool_name_to_opencode("Grep"), "search");
-        assert_eq!(map_tool_name_to_opencode("Glob"), "find");
+        assert_eq!(map_tool_name_to_opencode("Bash"), "bash");
+        assert_eq!(map_tool_name_to_opencode("runCmd"), "bash");
+        assert_eq!(map_tool_name_to_opencode("Read"), "read");
+        assert_eq!(map_tool_name_to_opencode("writeFile"), "write");
+        assert_eq!(map_tool_name_to_opencode("editFile"), "edit");
+        assert_eq!(map_tool_name_to_opencode("listDir"), "list");
         assert_eq!(map_tool_name_to_opencode("CustomTool"), "customtool");
     }
 
-    /// Test generate_call_id format.
     #[test]
-    fn test_generate_call_id_format() {
-        let id1 = generate_call_id();
-        let id2 = generate_call_id();
+    fn test_generated_db_message_and_part_shapes() {
+        let writer = OpenCodeSessionWriter::new();
+        let timeline = create_test_timeline();
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+        assert_eq!(content.mime_type, SQLITE_MIME_TYPE);
+        assert!(content.verify_checksum());
 
-        assert!(
-            id1.starts_with("call_"),
-            "Call ID should start with 'call_'"
-        );
-        assert!(id1.len() > 5, "Call ID should have content after prefix");
-        assert_ne!(id1, id2, "Generated call IDs should be unique");
+        let (session_id, messages) = read_back(&content.bytes);
+        assert_eq!(session_id, "ses_test001");
+
+        // user message + one assistant message grouping text+tool+tool+text.
+        assert_eq!(messages.len(), 2, "messages: {messages:#?}");
+        assert_eq!(messages[0].0, "user");
+        assert_eq!(messages[0].1[0]["type"], "text");
+        assert_eq!(messages[0].1[0]["text"], "List files and read main");
+
+        assert_eq!(messages[1].0, "assistant");
+        let parts = &messages[1].1;
+        // text, tool(bash), tool(read), text
+        assert_eq!(parts.len(), 4, "parts: {parts:#?}");
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[1]["type"], "tool");
+        assert_eq!(parts[1]["tool"], "bash");
+        assert_eq!(parts[1]["state"]["status"], "completed");
+        assert_eq!(parts[1]["state"]["input"]["command"], "ls -la");
+        assert_eq!(parts[1]["state"]["output"], "file1.txt\nfile2.txt");
+        assert_eq!(parts[2]["tool"], "read");
+        assert_eq!(parts[3]["type"], "text");
     }
 
-    /// Test error tool result.
     #[test]
-    fn test_error_tool_result() {
-        let writer = OpenCodeSessionWriter::new();
-
-        let metadata =
-            SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
+    fn test_error_tool_result_marks_error_state() {
+        let metadata = SessionMetadata::new("ses_x".to_string(), PathBuf::from("/workspace"));
         let mut timeline = ObservedEventTimeline::new(AgentType::OpenCode, metadata);
-
-        // Add a tool execution with error result
         timeline.push_event(ObservedEvent::new(
-            "event-001".to_string(),
+            "e0".to_string(),
             ObservedEventKind::ToolExecution {
                 tool_name: "Bash".to_string(),
-                args: serde_json::json!({"command": "cat /nonexistent/file.txt"}),
+                args: serde_json::json!({ "command": "cat /nope" }),
                 result: AhToolResult::error("No such file or directory"),
                 duration_ms: 5,
             },
             0,
         ));
 
+        let writer = OpenCodeSessionWriter::new();
         let content = writer
             .generate_session_file(&timeline, timeline.len(), &timeline.session)
-            .expect("Failed to generate session file");
-
-        let session: OpenCodeSession =
-            serde_json::from_slice(&content.bytes).expect("Failed to parse");
-
-        // Should have assistant with tool call and tool result
-        assert_eq!(session.messages.len(), 2);
-
-        // Check tool result contains error
-        assert_eq!(session.messages[1].role, "tool");
-        assert!(
-            session.messages[1]
-                .content
-                .as_ref()
-                .unwrap()
-                .contains("No such file or directory")
-        );
+            .expect("generate");
+        let (_, messages) = read_back(&content.bytes);
+        assert_eq!(messages.len(), 1);
+        let part = &messages[0].1[0];
+        assert_eq!(part["type"], "tool");
+        assert_eq!(part["state"]["status"], "error");
+        assert_eq!(part["state"]["output"], "No such file or directory");
     }
 
-    /// Test trimming nonexistent file.
+    #[test]
+    fn test_thinking_messages_skipped() {
+        let metadata = SessionMetadata::new("ses_t".to_string(), PathBuf::from("/workspace"));
+        let mut timeline = ObservedEventTimeline::new(AgentType::OpenCode, metadata);
+        timeline.push_event(ObservedEvent::new(
+            "e0".to_string(),
+            ObservedEventKind::AgentMessage {
+                content: "let me think".to_string(),
+                is_thinking: true,
+            },
+            0,
+        ));
+        timeline.push_event(ObservedEvent::new(
+            "e1".to_string(),
+            ObservedEventKind::AgentMessage {
+                content: "here is my response".to_string(),
+                is_thinking: false,
+            },
+            10,
+        ));
+
+        let writer = OpenCodeSessionWriter::new();
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+        let (_, messages) = read_back(&content.bytes);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].0, "assistant");
+        assert_eq!(messages[0].1.len(), 1);
+        assert_eq!(messages[0].1[0]["text"], "here is my response");
+    }
+
+    #[test]
+    fn test_generate_partial_and_empty() {
+        let writer = OpenCodeSessionWriter::new();
+        let timeline = create_test_timeline();
+
+        // Only the first event (user message) -> 1 message.
+        let partial =
+            writer.generate_session_file(&timeline, 1, &timeline.session).expect("partial");
+        let (_, msgs) = read_back(&partial.bytes);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].0, "user");
+
+        // Zero events -> valid db with a session row but no messages.
+        let empty = writer.generate_session_file(&timeline, 0, &timeline.session).expect("empty");
+        let (session_id, msgs) = read_back(&empty.bytes);
+        assert_eq!(session_id, "ses_test001");
+        assert_eq!(msgs.len(), 0);
+    }
+
+    #[test]
+    fn test_generate_out_of_bounds() {
+        let writer = OpenCodeSessionWriter::new();
+        let timeline = create_test_timeline();
+        let err = writer.generate_session_file(&timeline, 100, &timeline.session).unwrap_err();
+        assert!(err.to_string().contains("out of bounds"));
+    }
+
+    #[test]
+    fn test_session_id_generated_when_metadata_blank() {
+        let metadata = SessionMetadata::new(String::new(), PathBuf::from("/ws"));
+        let id = OpenCodeSessionWriter::resolve_session_id(&metadata);
+        assert!(id.starts_with("ses_"));
+    }
+
+    #[test]
+    fn test_trim_session_file() {
+        let writer = OpenCodeSessionWriter::new();
+        let timeline = create_test_timeline();
+        let full = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate full");
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("opencode.db");
+        std::fs::write(&path, &full.bytes).unwrap();
+
+        // Keep only the first message (the user turn).
+        let trimmed = writer.trim_session_file(&path, 1, &timeline).expect("trim");
+        let (_, msgs) = read_back(&trimmed.bytes);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].0, "user");
+        assert!(trimmed.verify_checksum());
+    }
+
     #[test]
     fn test_trim_nonexistent_file() {
         let writer = OpenCodeSessionWriter::new();
         let timeline = create_test_timeline();
-
-        let result =
-            writer.trim_session_file(Path::new("/nonexistent/path/session.json"), 5, &timeline);
-
-        assert!(result.is_err());
-    }
-
-    /// Test OpenCodeMessage constructors.
-    #[test]
-    fn test_opencode_message_constructors() {
-        let timestamp = chrono::Utc::now();
-
-        // Test user
-        let user_msg = OpenCodeMessage::user("Hello".to_string(), timestamp);
-        assert_eq!(user_msg.role, "user");
-        assert_eq!(user_msg.content, Some("Hello".to_string()));
-        assert!(user_msg.timestamp.is_some());
-        assert!(user_msg.tool_calls.is_none());
-        assert!(user_msg.tool_call_id.is_none());
-
-        // Test assistant_text
-        let assistant_msg = OpenCodeMessage::assistant_text("Hi there".to_string(), timestamp);
-        assert_eq!(assistant_msg.role, "assistant");
-        assert!(assistant_msg.tool_calls.is_none());
-
-        // Test assistant_with_tools
-        let tool_call = OpenCodeToolCall::new(
-            "call_123".to_string(),
-            "shell".to_string(),
-            r#"{"command":"ls"}"#.to_string(),
+        assert!(
+            writer
+                .trim_session_file(Path::new("/nonexistent/opencode.db"), 5, &timeline)
+                .is_err()
         );
-        let tools_msg = OpenCodeMessage::assistant_with_tools(None, vec![tool_call], timestamp);
-        assert_eq!(tools_msg.role, "assistant");
-        assert!(tools_msg.tool_calls.is_some());
-        assert_eq!(tools_msg.tool_calls.as_ref().unwrap().len(), 1);
-
-        // Test tool_result
-        let tool_result_msg =
-            OpenCodeMessage::tool_result("call_123".to_string(), "output".to_string());
-        assert_eq!(tool_result_msg.role, "tool");
-        assert_eq!(tool_result_msg.tool_call_id, Some("call_123".to_string()));
-        assert_eq!(tool_result_msg.content, Some("output".to_string()));
     }
 
-    /// Test OpenCodeToolCall constructor.
     #[test]
-    fn test_opencode_tool_call_constructor() {
-        let tool_call = OpenCodeToolCall::new(
-            "call_abc".to_string(),
-            "shell".to_string(),
-            r#"{"command":"ls -la"}"#.to_string(),
-        );
-
-        assert_eq!(tool_call.id, "call_abc");
-        assert_eq!(tool_call.call_type, "function");
-        assert_eq!(tool_call.function.name, "shell");
-        assert!(tool_call.function.arguments.contains("command"));
-    }
-
-    /// Test OpenCodeSession serialization roundtrip.
-    #[test]
-    fn test_opencode_session_serialization() {
-        let session = OpenCodeSession {
-            session_id: "test-123".to_string(),
-            created_at: "2025-01-01T12:00:00.000Z".to_string(),
-            updated_at: "2025-01-01T12:30:00.000Z".to_string(),
-            model: "openai/gpt-4".to_string(),
-            messages: vec![
-                OpenCodeMessage::user("Hello".to_string(), Utc::now()),
-                OpenCodeMessage::assistant_text("Hi".to_string(), Utc::now()),
-            ],
-            metadata: OpenCodeMetadata {
-                cwd: "/workspace".to_string(),
-                agent: "default".to_string(),
-                provider: "openai".to_string(),
-            },
-        };
-
-        let json = serde_json::to_string(&session).expect("Failed to serialize");
-        let deserialized: OpenCodeSession =
-            serde_json::from_str(&json).expect("Failed to deserialize");
-
-        assert_eq!(session.session_id, deserialized.session_id);
-        assert_eq!(session.model, deserialized.model);
-        assert_eq!(session.messages.len(), deserialized.messages.len());
-    }
-
-    /// Test provider inference from model name.
-    #[test]
-    fn test_provider_inference() {
-        let writer = OpenCodeSessionWriter::new();
-
-        // Test OpenAI model
-        let metadata = SessionMetadata::new("test".to_string(), PathBuf::from("/workspace"))
-            .with_model("gpt-4-turbo");
-        let _timeline = ObservedEventTimeline::new(AgentType::OpenCode, metadata.clone());
-        let session = writer.create_session(&metadata, vec![]);
-        assert_eq!(session.metadata.provider, "openai");
-
-        // Test Anthropic model
-        let metadata = SessionMetadata::new("test".to_string(), PathBuf::from("/workspace"))
-            .with_model("claude-3-opus");
-        let session = writer.create_session(&metadata, vec![]);
-        assert_eq!(session.metadata.provider, "anthropic");
-
-        // Test explicit provider overrides inference
-        let metadata = SessionMetadata::new("test".to_string(), PathBuf::from("/workspace"))
-            .with_model("gpt-4")
-            .with_provider("custom-provider");
-        let session = writer.create_session(&metadata, vec![]);
-        assert_eq!(session.metadata.provider, "custom-provider");
-    }
-
-    /// Test trimming with fewer entries than requested.
-    #[test]
-    fn test_trim_with_fewer_entries() {
+    fn test_inject_message_appends_user_turn() {
         let writer = OpenCodeSessionWriter::new();
         let timeline = create_test_timeline();
+        let mut content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
 
-        // Create a file with only 1 message
-        let partial = writer
-            .generate_session_file(&timeline, 1, &timeline.session)
-            .expect("Failed to generate partial session");
+        let before = read_back(&content.bytes).1.len();
+        let original_checksum = content.checksum.clone();
 
-        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
-        let temp_file = temp_dir.path().join("session.json");
-        std::fs::write(&temp_file, &partial.bytes).expect("Failed to write temp file");
+        writer
+            .inject_message(&mut content, "Please continue with the analysis.")
+            .expect("inject");
 
-        // Request trimming to 10 events (more than available)
-        let trimmed = writer
-            .trim_session_file(&temp_file, 10, &timeline)
-            .expect("Should handle fewer entries gracefully");
+        assert_ne!(content.checksum, original_checksum);
+        assert!(content.verify_checksum());
 
-        let session: OpenCodeSession =
-            serde_json::from_slice(&trimmed.bytes).expect("Failed to parse");
-
-        // Should have 1 message (minimum of file messages, requested, and timeline)
-        assert_eq!(session.messages.len(), 1);
+        let (_, msgs) = read_back(&content.bytes);
+        assert_eq!(msgs.len(), before + 1);
+        let last = msgs.last().unwrap();
+        assert_eq!(last.0, "user");
+        assert_eq!(last.1[0]["text"], "Please continue with the analysis.");
     }
 
-    /// Test format_timestamp produces valid ISO 8601.
-    #[test]
-    fn test_format_timestamp() {
-        let now = Utc::now();
-        let formatted = format_timestamp(now);
+    /// Write -> read via the production OpenCode read watcher (SQLite path)
+    /// yields the observed events. opencode records a completed tool part as a
+    /// single `ToolResult` (the watcher folds call+result into one event), so a
+    /// user turn + an assistant turn of text/tool/tool/text replays as
+    /// UserMessage, AgentMessage, ToolResult, ToolResult, AgentMessage.
+    #[tokio::test]
+    async fn test_write_read_round_trip_via_watcher() {
+        use crate::session_watchers::{
+            OpenCodeSessionWatcher, SessionEntryType, SessionFileWatcher,
+        };
+        use tokio::time::{Duration, timeout};
 
-        // Should match pattern: YYYY-MM-DDTHH:MM:SS.mmmZ
-        assert!(formatted.len() > 20);
-        assert!(formatted.contains("T"));
-        assert!(formatted.ends_with("Z"));
+        let writer = OpenCodeSessionWriter::new();
+        let timeline = create_test_timeline();
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
 
-        // Should be parseable back
-        let parsed = chrono::DateTime::parse_from_rfc3339(&formatted);
-        assert!(
-            parsed.is_ok(),
-            "Timestamp should be valid RFC 3339: {}",
-            formatted
-        );
-    }
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("opencode.db");
+        std::fs::write(&db_path, &content.bytes).unwrap();
 
-    /// Test that find_dangling_tool_call_ids detects unmatched tool calls.
-    #[test]
-    fn test_find_dangling_tool_call_ids() {
-        let messages = vec![OpenCodeMessage::assistant_with_tools(
-            None,
-            vec![OpenCodeToolCall::new(
-                "call_dangling123".to_string(),
-                "shell".to_string(),
-                r#"{"command":"ls"}"#.to_string(),
-            )],
-            Utc::now(),
-        )];
+        let mut watcher = OpenCodeSessionWatcher::new(db_path.clone());
+        let mut rx = watcher.start(false).await.expect("start watcher");
 
-        let dangling = OpenCodeSessionWriter::find_dangling_tool_call_ids(&messages);
-        assert_eq!(dangling.len(), 1);
-        assert_eq!(dangling[0], "call_dangling123");
-    }
-
-    /// Test that matched tool_call/tool_result pairs are not dangling.
-    #[test]
-    fn test_find_dangling_tool_call_ids_matched() {
-        let messages = vec![
-            OpenCodeMessage::assistant_with_tools(
-                None,
-                vec![OpenCodeToolCall::new(
-                    "call_matched456".to_string(),
-                    "shell".to_string(),
-                    r#"{"command":"ls"}"#.to_string(),
-                )],
-                Utc::now(),
-            ),
-            OpenCodeMessage::tool_result("call_matched456".to_string(), "output".to_string()),
-        ];
-
-        let dangling = OpenCodeSessionWriter::find_dangling_tool_call_ids(&messages);
-        assert!(dangling.is_empty());
-    }
-
-    /// Test that dangling tool call gets a synthetic error result.
-    #[test]
-    fn test_dangling_tool_call_synthesizes_error_result() {
-        let mut messages = vec![OpenCodeMessage::assistant_with_tools(
-            None,
-            vec![OpenCodeToolCall::new(
-                "call_interrupted789".to_string(),
-                "shell".to_string(),
-                r#"{"command":"ls"}"#.to_string(),
-            )],
-            Utc::now(),
-        )];
-
-        // Simulate the synthesis logic
-        let dangling = OpenCodeSessionWriter::find_dangling_tool_call_ids(&messages);
-        assert_eq!(dangling.len(), 1);
-
-        for call_id in &dangling {
-            messages.push(OpenCodeMessage::tool_result(
-                call_id.clone(),
-                "Tool execution was interrupted".to_string(),
-            ));
+        let mut entries = Vec::new();
+        for _ in 0..5 {
+            match timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(ev)) => entries.push(ev.entry_type),
+                Ok(None) => break,
+                Err(_) => break,
+            }
         }
+        watcher.stop().await.expect("stop watcher");
 
-        // Verify the synthetic result
-        assert_eq!(messages.len(), 2);
-        let synthetic = &messages[1];
-        assert_eq!(synthetic.role, "tool");
-        assert_eq!(
-            synthetic.tool_call_id.as_ref().unwrap(),
-            "call_interrupted789"
+        assert_eq!(entries.len(), 5, "entries: {entries:#?}");
+        assert!(
+            matches!(&entries[0], SessionEntryType::UserMessage { content } if content == "List files and read main")
         );
-        assert_eq!(
-            synthetic.content.as_ref().unwrap(),
-            "Tool execution was interrupted"
-        );
+        assert!(matches!(&entries[1], SessionEntryType::AgentMessage { .. }));
+        assert!(matches!(
+            &entries[2],
+            SessionEntryType::ToolResult { tool_id, is_error, .. } if tool_id.starts_with("bash:") && !*is_error
+        ));
+        assert!(matches!(
+            &entries[3],
+            SessionEntryType::ToolResult { tool_id, .. } if tool_id.starts_with("read:")
+        ));
+        assert!(matches!(&entries[4], SessionEntryType::AgentMessage { .. }));
+    }
 
-        // Verify no more dangling
-        let dangling_after = OpenCodeSessionWriter::find_dangling_tool_call_ids(&messages);
-        assert!(dangling_after.is_empty());
+    #[test]
+    fn test_legacy_types_still_serialize() {
+        // The read watcher and its fixtures still depend on these types.
+        let call = OpenCodeToolCall::new("id".into(), "shell".into(), "{}".into());
+        assert_eq!(call.call_type, "function");
+        let json = serde_json::to_string(&call).unwrap();
+        assert!(json.contains("\"type\":\"function\""));
     }
 }

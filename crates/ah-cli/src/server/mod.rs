@@ -77,6 +77,9 @@ pub struct ServerArgs {
 pub enum ServerCommands {
     /// Start the Agent Harbor access-point server (default invocation).
     Start(AccessPointArgs),
+    /// Start only the fail-closed production executor-gateway role.
+    #[command(name = "executor-gateway")]
+    ExecutorGateway(AccessPointArgs),
     /// Run the per-host enrollment-daemon (M9 skeleton).
     ///
     /// Reads `$STATE/agent-harbor/enrollment-daemon/enrollments.toml`
@@ -135,6 +138,7 @@ impl ServerArgs {
     pub async fn run(self) -> Result<()> {
         match self.command {
             Some(ServerCommands::Start(args)) => apply_server_start_defaults(args).run().await,
+            Some(ServerCommands::ExecutorGateway(args)) => args.run_executor_gateway().await,
             Some(ServerCommands::EnrollmentAgent(args)) => args.run().await,
             Some(ServerCommands::BootstrapFromCarrier(args)) => args.run().await,
             #[cfg(unix)]

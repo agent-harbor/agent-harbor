@@ -27,6 +27,10 @@ import { For, Show, createSignal } from 'solid-js';
 import { ActivityTimeline, type ActivityTimelineProps } from './ActivityTimeline';
 import { ModifiedFiles } from './ModifiedFiles';
 import { FileDiff } from './FileDiff';
+import {
+  SharedSessionTimeline,
+  type SharedSessionRecordingBoundary,
+} from './SharedSessionTimeline';
 import type { ModifiedFile } from '@agent-harbor/webui-shared/components/task-details/file-types';
 
 /**
@@ -66,6 +70,16 @@ export interface SharedSessionViewProps {
   modifiedFiles?: ModifiedFile[];
   /** Resolve the unified diff text for a file path. */
   diffFor?: (path: string) => string;
+
+  // -- Session-Sharing M16: follower seek control + FS-moment browse/diff --
+  /**
+   * The M13 recording RPC + snapshot-diff boundary. When provided, the read-only
+   * viewer renders the timeline scrubber (seek-by-moment) beneath the reused
+   * timeline and, for a scrubbed moment correlated with an AgentFS filesystem
+   * snapshot, an affordance to browse/diff that snapshot. Omitted in drive-mode
+   * or when the session has no recording.
+   */
+  recording?: SharedSessionRecordingBoundary;
 
   // -- Session-Sharing M8: Collaborative Driving --
   /**
@@ -198,6 +212,13 @@ export function SharedSessionView(props: SharedSessionViewProps) {
               ? { subscribeToSessionEvents: props.subscribeToSessionEvents }
               : {})}
           />
+
+          {/* Follower seek control (Session-Sharing M16): timeline scrubber +
+              moment↔AgentFS-snapshot browse/diff. Only mounted when the route
+              wires the recording boundary. */}
+          <Show when={props.recording}>
+            <SharedSessionTimeline sessionId={props.sessionId} recording={props.recording!} />
+          </Show>
 
           {/* Co-driver InstructionsCard (Session-Sharing M8) — only when the
               link is a drive grant. In view mode the shell stays read-only and

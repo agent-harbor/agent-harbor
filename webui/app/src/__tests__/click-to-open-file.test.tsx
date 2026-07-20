@@ -70,6 +70,29 @@ function linkSpansEvent(
 }
 
 describe('M6 WebUI click-to-open-file', () => {
+  it('test_webui_preserves_replayed_link_spans_until_recent_activity_hydrates', async () => {
+    const sessionId = 'session-replayed-before-hydration';
+    const thought = 'Reviewed src/foo.rs after reconnecting.';
+    const pathStart = thought.indexOf('src/foo.rs');
+    const pathEnd = pathStart + 'src/foo.rs'.length;
+
+    render(() => (
+      <ActivityTimeline
+        sessionId={sessionId}
+        subscribeToSessionEvents={noopSubscribe}
+        // SSE history can win the race with the REST recent-events response.
+        initialEvents={[
+          linkSpansEvent([{ start: pathStart, end: pathEnd, targets: [{ path: 'src/foo.rs' }] }]),
+          thinkingEvent(sessionId, thought),
+        ]}
+      />
+    ));
+
+    const link = await screen.findByTestId('activity-file-link');
+    expect(link.textContent).toBe('src/foo.rs');
+    expect(link.getAttribute('data-file-path')).toBe('src/foo.rs');
+  });
+
   it('test_webui_linkifies_detected_paths_in_activity_text', async () => {
     const sessionId = 'session-linkify';
     const thought = 'Patched src/foo.rs, see https://example.com and pass --verbose next.';

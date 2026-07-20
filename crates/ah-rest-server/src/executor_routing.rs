@@ -35,10 +35,10 @@
 //!
 //! - The long-lived `StreamSessionEvents` RPC: deferred — see
 //!   `Executor-Enrollment.plan.org §M15 Outstanding Tasks`.
-//! - A persistent `sessions.executor_id` column: M15's wiring goes through
-//!   the in-memory [`ExecutorSessionRouter`] trait. Persisting the
-//!   association across server restarts is a follow-up to land alongside
-//!   the production placement layer.
+//!
+//! Hosted BYO placement uses [`DurableExecutorRouter`], backed by
+//! `hosted_executor_assignments` plus the durable command queue. The static
+//! router remains for co-resident development and tests.
 
 use std::sync::Arc;
 
@@ -51,6 +51,11 @@ use ah_executor_control_proto::{
 use async_trait::async_trait;
 use thiserror::Error;
 use tokio::sync::RwLock;
+
+use ah_local_db::{
+    AnyPool, CommandState, CommandStore, DEFAULT_CELL_ID, EnqueueCommand, HostedExecutorAssignment,
+    HostedExecutorAssignmentStore, shard_id_for,
+};
 
 use crate::executor_presence::{ExecutorPresence, ExecutorPresenceRegistry};
 
@@ -264,6 +269,174 @@ impl From<PullRpcError> for PullClientError {
 pub trait ExecutorPullClient: Send + Sync {
     /// Issue one unary RPC against the executor.
     async fn call(&self, request: PullRpcRequest) -> Result<PullRpcResponse, PullClientError>;
+}
+
+/// Production router for the split hosted HTTP/gateway topology.
+///
+/// A route lookup is a database read; an RPC is a durable command enqueue plus
+/// bounded result wait. The executor may reconnect to another gateway while a
+/// caller is waiting without invalidating the route or duplicating the command.
+pub struct DurableExecutorRouter {
+    pool: AnyPool,
+    command_timeout: std::time::Duration,
+    execution_timeout: std::time::Duration,
+}
+
+impl DurableExecutorRouter {
+    pub fn new(pool: AnyPool) -> Self {
+        Self {
+            pool,
+            command_timeout: std::time::Duration::from_secs(120),
+            execution_timeout: std::time::Duration::from_secs(24 * 60 * 60),
+        }
+    }
+
+    pub fn with_command_timeout(mut self, command_timeout: std::time::Duration) -> Self {
+        self.command_timeout = command_timeout;
+        self
+    }
+
+    pub fn with_execution_timeout(mut self, execution_timeout: std::time::Duration) -> Self {
+        self.execution_timeout = execution_timeout;
+        self
+    }
+}
+
+struct DurableExecutorPullClient {
+    pool: AnyPool,
+    assignment: HostedExecutorAssignment,
+    command_timeout: std::time::Duration,
+    execution_timeout: std::time::Duration,
+}
+
+#[async_trait]
+impl ExecutorPullClient for DurableExecutorPullClient {
+    async fn call(&self, request: PullRpcRequest) -> Result<PullRpcResponse, PullClientError> {
+        let execute_agent = matches!(&request, PullRpcRequest::ExecuteAgent { .. });
+        let timeout = if execute_agent {
+            self.execution_timeout
+        } else {
+            self.command_timeout
+        };
+        let command_id = if execute_agent {
+            // One durable non-idempotent launch identity is allocated together
+            // with the hosted assignment. Re-entering this call after an HTTP
+            // replica restart observes/enqueues the same command rather than
+            // executing the agent twice.
+            self.assignment.command_id.clone()
+        } else {
+            uuid::Uuid::new_v4().to_string()
+        };
+        let idempotent = !execute_agent;
+        let verb = request.method_name().to_string();
+        let payload = serde_json::json!({ "request": request }).to_string();
+        let store = CommandStore::new(&self.pool);
+        store
+            .enqueue(&EnqueueCommand {
+                command_id: command_id.clone(),
+                executor_id: self.assignment.executor_id.clone(),
+                cell_id: DEFAULT_CELL_ID.to_string(),
+                shard_id: shard_id_for(
+                    &self.assignment.tenant_id,
+                    "session",
+                    &self.assignment.session_id,
+                ),
+                org_id: self.assignment.tenant_id.clone(),
+                // A session id is immutable and receives exactly one workflow
+                // owner in this first BYO release. The executor persists the
+                // accepted epoch and therefore fences any older redelivery.
+                shard_epoch: 1,
+                verb,
+                payload: Some(payload),
+                idempotent,
+                priority: 0,
+                expires_in_secs: Some(timeout.as_secs() as i64),
+            })
+            .await
+            .map_err(|err| PullClientError::Transport(err.to_string()))?;
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let state = store
+                .state_of(&command_id)
+                .await
+                .map_err(|err| PullClientError::Transport(err.to_string()))?;
+            match state {
+                Some(CommandState::Succeeded) => {
+                    let result = store
+                        .result_of(&command_id)
+                        .await
+                        .map_err(|err| PullClientError::Transport(err.to_string()))?
+                        .ok_or_else(|| {
+                            PullClientError::Transport(
+                                "durable executor command succeeded without a result".to_string(),
+                            )
+                        })?;
+                    return serde_json::from_str(&result).map_err(|err| {
+                        PullClientError::Transport(format!(
+                            "decode durable executor command result: {err}"
+                        ))
+                    });
+                }
+                Some(state) if state.is_terminal() => {
+                    let detail = store
+                        .result_of(&command_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| state.as_str().to_string());
+                    return Err(PullClientError::Responder {
+                        code: state.as_str().to_string(),
+                        message: detail,
+                    });
+                }
+                None => {
+                    return Err(PullClientError::Transport(
+                        "durable executor command disappeared".to_string(),
+                    ));
+                }
+                _ => {}
+            }
+
+            if tokio::time::Instant::now() >= deadline {
+                return Err(PullClientError::Transport(format!(
+                    "durable executor command timed out after {} seconds",
+                    timeout.as_secs()
+                )));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+}
+
+#[async_trait]
+impl ExecutorSessionRouter for DurableExecutorRouter {
+    async fn route_session(&self, session_id: &str) -> Option<ExecutorRoute> {
+        let assignment = HostedExecutorAssignmentStore::new(&self.pool)
+            .get(session_id)
+            .await
+            .ok()
+            .flatten()?;
+        Some(ExecutorRoute::Executor {
+            executor_id: assignment.executor_id.clone(),
+            executor_session_id: assignment.executor_session_id.clone(),
+            client: Arc::new(DurableExecutorPullClient {
+                pool: self.pool.clone(),
+                assignment,
+                command_timeout: self.command_timeout,
+                execution_timeout: self.execution_timeout,
+            }),
+        })
+    }
+
+    async fn route_tenant_id(&self, id: &str) -> Option<String> {
+        HostedExecutorAssignmentStore::new(&self.pool)
+            .get(id)
+            .await
+            .ok()
+            .flatten()
+            .map(|assignment| assignment.tenant_id)
+    }
 }
 
 /// Typed wrapper around [`ExecutorPullClient::call`] for callers that
@@ -974,7 +1147,8 @@ impl std::fmt::Debug for ExecutorRoute {
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
-    use ah_executor_control_proto::SessionDiffPayload;
+    use ah_executor_control_proto::{AgentExitPayload, SessionDiffPayload};
+    use ah_local_db::{Database, SessionRecord, SessionStore, TenantContext};
 
     struct StubClient {
         diff: SessionDiffPayload,
@@ -1012,6 +1186,123 @@ mod tests {
         let typed = TypedPullClient::new(client.as_ref());
         let payload = typed.session_diff("s".into()).await.expect("session diff");
         assert_eq!(payload.session_id, "s");
+    }
+
+    #[tokio::test]
+    async fn durable_router_reuses_stable_execute_command_across_replica_reentry() {
+        let db = Database::open_in_memory().await.expect("database");
+        let tenant = TenantContext::default();
+        SessionStore::new(db.pool(), &tenant)
+            .insert(&SessionRecord {
+                id: "hosted-session".to_string(),
+                task_id: None,
+                role: None,
+                project_id: None,
+                repo_id: None,
+                workspace_id: None,
+                agent_id: None,
+                runtime_id: None,
+                multiplexer_kind: None,
+                mux_session: None,
+                mux_window: None,
+                pane_left: None,
+                pane_right: None,
+                pid_agent: None,
+                status: "queued".to_string(),
+                log_path: None,
+                workspace_path: Some("/workspace".to_string()),
+                started_at: "2026-07-19T00:00:00Z".to_string(),
+                ended_at: None,
+                agent_config: None,
+                runtime_config: None,
+                parent_session_ids: None,
+                continues_from: None,
+                forked_from_session_id: None,
+                forked_from_moment_id: None,
+                forked_from_snapshot_id: None,
+                agentfs_branch_id: None,
+                base_snapshot_id: None,
+                head_snapshot_id: None,
+                starting_point_selection_kind: None,
+                starting_point_artifact_identity: None,
+                starting_point_fallback_reason: None,
+            })
+            .await
+            .expect("session");
+        HostedExecutorAssignmentStore::new(db.pool())
+            .assign(
+                "hosted-session",
+                tenant.tenant_id().as_ref(),
+                "executor-a",
+                "hosted-session",
+                "stable-execute-command",
+                r#"{"method":"execute_agent"}"#,
+            )
+            .await
+            .expect("assignment");
+
+        let router = DurableExecutorRouter::new(db.pool().clone())
+            .with_execution_timeout(std::time::Duration::from_secs(5));
+        let Some(ExecutorRoute::Executor { client, .. }) =
+            router.route_session("hosted-session").await
+        else {
+            panic!("durable route missing");
+        };
+        let request = PullRpcRequest::ExecuteAgent {
+            session_id: Some("hosted-session".to_string()),
+            agent: "codex".to_string(),
+            prompt: Some("ship it".to_string()),
+            cwd: Some("/workspace".to_string()),
+            model: None,
+            acp_agent_cmd: None,
+            non_interactive: true,
+            fs_snapshots: None,
+            credential_files: Vec::new(),
+            credential_env: Vec::new(),
+            output_files: Vec::new(),
+        };
+        let first_client = client.clone();
+        let first_request = request.clone();
+        let first = tokio::spawn(async move { first_client.call(first_request).await });
+
+        let commands = CommandStore::new(db.pool());
+        let claimed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Some(claimed) = commands
+                    .claim_next_for("gateway-a", &["executor-a".to_string()], 60)
+                    .await
+                    .expect("claim")
+                {
+                    break claimed;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("command enqueued");
+        assert_eq!(claimed.command_id, "stable-execute-command");
+        commands.mark_sent(&claimed.command_id, "gateway-a").await.expect("mark sent");
+        let response = PullRpcResponse::AgentExited(AgentExitPayload {
+            exit_code: 0,
+            stdout: "completed once".to_string(),
+            stderr: String::new(),
+            output_files: Vec::new(),
+        });
+        commands
+            .mark_succeeded(
+                &claimed.command_id,
+                Some(&serde_json::to_string(&response).unwrap()),
+                "gateway-a",
+            )
+            .await
+            .expect("mark succeeded");
+
+        assert_eq!(first.await.unwrap().unwrap(), response);
+        assert_eq!(
+            client.call(request).await.expect("replica reentry result"),
+            response,
+            "a restarted HTTP workflow must observe the stored result instead of allocating another execution identity"
+        );
     }
 
     #[tokio::test]

@@ -1,0 +1,223 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Durable hosted-session placement for the M7 BYO executor path.
+//!
+//! HTTP replicas write these rows after tenant-scoped placement.  Any HTTP
+//! replica can subsequently reconstruct the executor route, while the separate
+//! gateway pool consumes the referenced durable command.  No live connection
+//! or load-balancer affinity is stored here.
+
+use sqlx::{AnyPool, Row};
+
+use crate::db_time::db_now;
+use crate::dialect::portable;
+use crate::{Error, Result};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedExecutorAssignment {
+    pub session_id: String,
+    pub tenant_id: String,
+    pub executor_id: String,
+    pub executor_session_id: String,
+    pub command_id: String,
+    pub request_payload: String,
+    pub status: String,
+    pub assigned_at: String,
+    pub updated_at: String,
+}
+
+pub struct HostedExecutorAssignmentStore<'a> {
+    pool: &'a AnyPool,
+}
+
+impl<'a> HostedExecutorAssignmentStore<'a> {
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
+    }
+
+    pub async fn assign(
+        &self,
+        session_id: &str,
+        tenant_id: &str,
+        executor_id: &str,
+        executor_session_id: &str,
+        command_id: &str,
+        request_payload: &str,
+    ) -> Result<()> {
+        let now = db_now(self.pool).await.map_err(Error::Database)?;
+        let sql = portable(
+            self.pool,
+            r#"
+            INSERT INTO hosted_executor_assignments (
+                session_id, tenant_id, executor_id, executor_session_id,
+                command_id, request_payload, status, assigned_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'assigned', ?, ?)
+            "#,
+        )
+        .await
+        .map_err(Error::Database)?;
+        sqlx::query(&sql)
+            .bind(session_id)
+            .bind(tenant_id)
+            .bind(executor_id)
+            .bind(executor_session_id)
+            .bind(command_id)
+            .bind(request_payload)
+            .bind(&now)
+            .bind(&now)
+            .execute(self.pool)
+            .await
+            .map_err(Error::Database)?;
+        Ok(())
+    }
+
+    pub async fn get(&self, session_id: &str) -> Result<Option<HostedExecutorAssignment>> {
+        let sql = portable(
+            self.pool,
+            r#"
+            SELECT session_id, tenant_id, executor_id, executor_session_id,
+                   command_id, request_payload, status, assigned_at, updated_at
+              FROM hosted_executor_assignments
+             WHERE session_id = ?
+            "#,
+        )
+        .await
+        .map_err(Error::Database)?;
+        sqlx::query(&sql)
+            .bind(session_id)
+            .fetch_optional(self.pool)
+            .await
+            .map_err(Error::Database)?
+            .map(|row| row_to_assignment(&row))
+            .transpose()
+    }
+
+    pub async fn list_incomplete(&self) -> Result<Vec<HostedExecutorAssignment>> {
+        let sql = portable(
+            self.pool,
+            r#"
+            SELECT session_id, tenant_id, executor_id, executor_session_id,
+                   command_id, request_payload, status, assigned_at, updated_at
+              FROM hosted_executor_assignments
+             WHERE status IN ('assigned', 'running')
+             ORDER BY assigned_at, session_id
+            "#,
+        )
+        .await
+        .map_err(Error::Database)?;
+        sqlx::query(&sql)
+            .fetch_all(self.pool)
+            .await
+            .map_err(Error::Database)?
+            .iter()
+            .map(row_to_assignment)
+            .collect()
+    }
+
+    pub async fn set_status(&self, session_id: &str, status: &str) -> Result<bool> {
+        let now = db_now(self.pool).await.map_err(Error::Database)?;
+        let sql = portable(
+            self.pool,
+            r#"
+            UPDATE hosted_executor_assignments
+               SET status = ?, updated_at = ?
+             WHERE session_id = ?
+            "#,
+        )
+        .await
+        .map_err(Error::Database)?;
+        let affected = sqlx::query(&sql)
+            .bind(status)
+            .bind(&now)
+            .bind(session_id)
+            .execute(self.pool)
+            .await
+            .map_err(Error::Database)?
+            .rows_affected();
+        Ok(affected > 0)
+    }
+}
+
+fn row_to_assignment(row: &sqlx::any::AnyRow) -> Result<HostedExecutorAssignment> {
+    Ok(HostedExecutorAssignment {
+        session_id: row.try_get("session_id").map_err(Error::Database)?,
+        tenant_id: row.try_get("tenant_id").map_err(Error::Database)?,
+        executor_id: row.try_get("executor_id").map_err(Error::Database)?,
+        executor_session_id: row.try_get("executor_session_id").map_err(Error::Database)?,
+        command_id: row.try_get("command_id").map_err(Error::Database)?,
+        request_payload: row.try_get("request_payload").map_err(Error::Database)?,
+        status: row.try_get("status").map_err(Error::Database)?,
+        assigned_at: row.try_get("assigned_at").map_err(Error::Database)?,
+        updated_at: row.try_get("updated_at").map_err(Error::Database)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Database, SessionRecord, SessionStore, TenantContext};
+
+    #[tokio::test]
+    async fn assignment_roundtrips_and_status_is_durable() {
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant = TenantContext::default();
+        SessionStore::new(db.pool(), &tenant)
+            .insert(&SessionRecord {
+                id: "session-a".to_string(),
+                task_id: None,
+                role: None,
+                project_id: None,
+                repo_id: None,
+                workspace_id: None,
+                agent_id: None,
+                runtime_id: None,
+                multiplexer_kind: None,
+                mux_session: None,
+                mux_window: None,
+                pane_left: None,
+                pane_right: None,
+                pid_agent: None,
+                status: "queued".to_string(),
+                log_path: None,
+                workspace_path: None,
+                started_at: "2026-07-19T00:00:00Z".to_string(),
+                ended_at: None,
+                agent_config: None,
+                runtime_config: None,
+                parent_session_ids: None,
+                continues_from: None,
+                forked_from_session_id: None,
+                forked_from_moment_id: None,
+                forked_from_snapshot_id: None,
+                agentfs_branch_id: None,
+                base_snapshot_id: None,
+                head_snapshot_id: None,
+                starting_point_selection_kind: None,
+                starting_point_artifact_identity: None,
+                starting_point_fallback_reason: None,
+            })
+            .await
+            .unwrap();
+
+        let store = HostedExecutorAssignmentStore::new(db.pool());
+        store
+            .assign(
+                "session-a",
+                tenant.tenant_id().as_ref(),
+                "exec-a",
+                "session-a",
+                "cmd-a",
+                r#"{"method":"heartbeat","executor_id":"exec-a"}"#,
+            )
+            .await
+            .unwrap();
+        assert!(store.set_status("session-a", "succeeded").await.unwrap());
+        let row = store.get("session-a").await.unwrap().unwrap();
+        assert_eq!(row.tenant_id, tenant.tenant_id().as_ref());
+        assert_eq!(row.executor_id, "exec-a");
+        assert_eq!(row.command_id, "cmd-a");
+        assert!(row.request_payload.contains("heartbeat"));
+        assert_eq!(row.status, "succeeded");
+    }
+}

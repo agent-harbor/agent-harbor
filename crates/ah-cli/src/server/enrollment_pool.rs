@@ -1466,6 +1466,18 @@ pub mod production_connector {
                             format!("LR4: redeem bootstrap JWT for enrollment '{}'", entry.name)
                         })?;
                     }
+                    // A crash after the SVID rename but before bootstrap-token
+                    // scrubbing leaves a valid identity and a consumed secret.
+                    // Every reconnect repairs that narrow window before loading
+                    // the certificate, so the token cannot persist indefinitely.
+                    remove_consumed_bootstrap_token_if_present(bootstrap_source)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "LR4: scrub consumed bootstrap token for enrollment '{}'",
+                                entry.name
+                            )
+                        })?;
                     let provider = FilesIdentityProvider::new(
                         cert_path.clone(),
                         key_path.clone(),
@@ -1693,6 +1705,84 @@ pub mod production_connector {
         Ok(parent.join("enrollment-daemon").join(enrollment_name))
     }
 
+    async fn persist_authoritative_bootstrap_identity(
+        bootstrap_path: &std::path::Path,
+        original: &serde_json::Value,
+        tenant_id: &str,
+        project_id: Option<&str>,
+        retain_token: bool,
+    ) -> Result<()> {
+        let mut updated = original.clone();
+        let root = updated.as_object_mut().context("bootstrap.json root must be an object")?;
+        root.insert(
+            "tenant_id".to_string(),
+            serde_json::Value::String(tenant_id.to_string()),
+        );
+        match project_id {
+            Some(project_id) => {
+                root.insert(
+                    "project_id".to_string(),
+                    serde_json::Value::String(project_id.to_string()),
+                );
+            }
+            None => {
+                root.remove("project_id");
+            }
+        }
+        if !retain_token {
+            if let Some(enrollment) =
+                root.get_mut("enrollment").and_then(serde_json::Value::as_object_mut)
+            {
+                enrollment.remove("token");
+            }
+        }
+
+        let tmp = bootstrap_path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+        let mut encoded = serde_json::to_vec(&updated).context("serialize bootstrap identity")?;
+        encoded.push(b'\n');
+        tokio::fs::write(&tmp, encoded)
+            .await
+            .with_context(|| format!("write {}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+                .await
+                .with_context(|| format!("chmod 0600 {}", tmp.display()))?;
+        }
+        tokio::fs::rename(&tmp, bootstrap_path)
+            .await
+            .with_context(|| format!("rename {} -> {}", tmp.display(), bootstrap_path.display()))?;
+        Ok(())
+    }
+
+    async fn remove_consumed_bootstrap_token_if_present(
+        bootstrap_path: &std::path::Path,
+    ) -> Result<()> {
+        let raw = tokio::fs::read_to_string(bootstrap_path)
+            .await
+            .with_context(|| format!("read {}", bootstrap_path.display()))?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw)
+            .with_context(|| format!("parse {}", bootstrap_path.display()))?;
+        if parsed.pointer("/enrollment/token").is_none() {
+            return Ok(());
+        }
+        let tenant_id = parsed
+            .get("tenant_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .context("cannot remove bootstrap token before authoritative tenant is persisted")?;
+        let project_id = parsed.get("project_id").and_then(serde_json::Value::as_str);
+        persist_authoritative_bootstrap_identity(
+            bootstrap_path,
+            &parsed,
+            tenant_id,
+            project_id,
+            false,
+        )
+        .await
+    }
+
     /// LR4 JWT redemption: read the BI2-staged bootstrap payload,
     /// POST its JWT to the access point's
     /// `/api/v1/executors/enroll` endpoint, and persist the returned
@@ -1774,6 +1864,37 @@ pub mod production_connector {
             .get("ca_cert_pem")
             .and_then(|v| v.as_str())
             .context("enrollment response missing ca_cert_pem")?;
+        let tenant_id = body
+            .get("tenant_id")
+            .and_then(|v| v.as_str())
+            .filter(|value| !value.is_empty())
+            .context("enrollment response missing tenant_id")?
+            .to_string();
+        let response_vm_id = body
+            .get("vm_id")
+            .and_then(|v| v.as_str())
+            .context("enrollment response missing vm_id")?;
+        if response_vm_id != vm_id {
+            anyhow::bail!(
+                "enrollment response vm_id mismatch: requested `{vm_id}`, got `{response_vm_id}`"
+            );
+        }
+        let project_id =
+            body.get("project_id").and_then(|value| value.as_str()).map(str::to_string);
+
+        // Persist the server-authoritative tenant before making the SVID live.
+        // The gateway validates this Hello claim against the exact certificate
+        // serial, so a cleartext or operator-supplied tenant can never authorize
+        // a connection.
+        persist_authoritative_bootstrap_identity(
+            bootstrap_path,
+            &parsed,
+            &tenant_id,
+            project_id.as_deref(),
+            true,
+        )
+        .await
+        .context("persist authoritative executor identity")?;
 
         tokio::fs::create_dir_all(identity_dir)
             .await
@@ -1808,6 +1929,15 @@ pub mod production_connector {
         tokio::fs::rename(&tmp_ca, ca_path)
             .await
             .with_context(|| format!("rename {} -> {}", tmp_ca.display(), ca_path.display()))?;
+        persist_authoritative_bootstrap_identity(
+            bootstrap_path,
+            &parsed,
+            &tenant_id,
+            project_id.as_deref(),
+            false,
+        )
+        .await
+        .context("remove consumed bootstrap token")?;
         tracing::info!(
             cert_path = %cert_path.display(),
             "LR4: redeemed bootstrap JWT and persisted SVID"
@@ -1819,7 +1949,10 @@ pub mod production_connector {
     mod tests {
         use std::path::Path;
 
-        use super::identity_dir_for_bootstrap_source;
+        use super::{
+            identity_dir_for_bootstrap_source, persist_authoritative_bootstrap_identity,
+            remove_consumed_bootstrap_token_if_present,
+        };
 
         #[test]
         fn bootstrap_redeemed_identity_dir_uses_enrollment_state_tree() {
@@ -1834,6 +1967,53 @@ pub mod production_connector {
             )
             .expect("custom identity dir");
             assert_eq!(custom, Path::new("/tmp/ah/enrollment-daemon/vm-2"));
+        }
+
+        #[tokio::test]
+        async fn redeemed_bootstrap_uses_authoritative_identity_and_drops_token() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let path = tmp.path().join("bootstrap.json");
+            let original = serde_json::json!({
+                "vm_id": "byo-physical-id",
+                "enrollment": { "token": "single-use-secret" }
+            });
+            tokio::fs::write(&path, serde_json::to_vec(&original).unwrap()).await.unwrap();
+
+            persist_authoritative_bootstrap_identity(
+                &path,
+                &original,
+                "tenant-from-server",
+                Some("project-from-server"),
+                true,
+            )
+            .await
+            .expect("persist identity");
+
+            remove_consumed_bootstrap_token_if_present(&path)
+                .await
+                .expect("scrub consumed token after identity is durable");
+
+            let persisted: serde_json::Value = serde_json::from_slice(
+                &tokio::fs::read(&path).await.expect("read persisted bootstrap"),
+            )
+            .expect("parse persisted bootstrap");
+            assert_eq!(persisted["tenant_id"], "tenant-from-server");
+            assert_eq!(persisted["project_id"], "project-from-server");
+            assert!(persisted["enrollment"].get("token").is_none());
+
+            // Idempotent reconnect repair: a post-SVID/pre-scrub crash can run
+            // cleanup again without changing the authoritative identity.
+            remove_consumed_bootstrap_token_if_present(&path)
+                .await
+                .expect("idempotent token cleanup");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    tokio::fs::metadata(&path).await.unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
         }
     }
 }

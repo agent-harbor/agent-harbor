@@ -98,10 +98,10 @@ pub fn decode_sso_kek(raw: &str) -> Option<Vec<u8>> {
 /// Platform feature configuration for commercial/hosted deployments.
 ///
 /// When `enabled` is false (the default), the server operates in local/OSS mode
-/// with no platform-specific features (auth, billing, teams, managed executors).
+/// with no platform-specific features (auth, billing, teams, or executors).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlatformConfig {
-    /// Enable platform features (auth, billing, teams, managed executors).
+    /// Enable platform features (auth, billing, and teams).
     /// Defaults to `false` for local/OSS deployments.
     pub enabled: bool,
 
@@ -114,6 +114,11 @@ pub struct PlatformConfig {
     /// URL of the billing service (e.g., Stripe integration proxy).
     /// Only used when `enabled` is true.
     pub billing_service_url: Option<String>,
+
+    /// Advertise and enable managed executor provisioning. This is independent
+    /// from BYO executors and remains false unless a real provisioning backend
+    /// and capacity have been explicitly deployed.
+    pub managed_executor_enabled: bool,
 
     /// The request-role serving PostgreSQL DSN (`ah_request`) the real hosted
     /// platform plane runs traffic through, so forced-RLS genuinely binds against
@@ -142,6 +147,31 @@ pub struct PlatformConfig {
     /// to (default `https://get.agent-harbor.com/`). Sourced from
     /// `AH_MARKETING_ROOT`.
     pub marketing_root: Option<String>,
+
+    /// PEM-encoded CA certificate used to issue hosted executor SVIDs. The
+    /// real-hosted plane enables `/api/v1/executors/enroll` only when this and
+    /// [`Self::executor_svid_ca_key_path`] are both configured. All HTTP
+    /// replicas must mount the same materials so enrollment identity survives
+    /// process restarts and replica changes.
+    pub executor_svid_ca_cert_path: Option<PathBuf>,
+
+    /// PEM-encoded private key matching [`Self::executor_svid_ca_cert_path`].
+    /// This is secret material and should be mounted from the deployment's
+    /// secret manager rather than embedded in TOML or Nix source.
+    pub executor_svid_ca_key_path: Option<PathBuf>,
+
+    /// SPIFFE trust domain used for hosted executor identities. Required when
+    /// the shared executor CA is configured (for example `agent-harbor.com`).
+    pub executor_trust_domain: Option<String>,
+
+    /// Public QUIC URL operator executors dial after HTTP enrollment.
+    /// This is separate from the browser/API origin in hosted deployments.
+    pub executor_gateway_url: Option<String>,
+
+    /// Route hosted native sessions to connected operator-supplied executors.
+    /// Disabled by default and enabled only after the separate gateway and
+    /// shared-identity deployment gates have closed.
+    pub byo_executor_enabled: bool,
 }
 
 /// Server configuration
@@ -1017,6 +1047,9 @@ pub struct TomlPlatformConfig {
     /// Billing service URL
     pub billing_service_url: Option<String>,
 
+    /// Enable managed executor provisioning.
+    pub managed_executor_enabled: Option<bool>,
+
     /// The request-role serving PostgreSQL DSN (`ah_request`) for the real hosted
     /// plane. The KEK is deliberately NOT a TOML field (it is a secret sourced only
     /// from the environment); the serving DSN / origin / marketing root are
@@ -1030,6 +1063,21 @@ pub struct TomlPlatformConfig {
     /// The marketing root a logged-out navigation is redirected to (default
     /// `https://get.agent-harbor.com/`).
     pub marketing_root: Option<String>,
+
+    /// Non-secret path to the mounted hosted executor CA certificate.
+    pub executor_svid_ca_cert_path: Option<PathBuf>,
+
+    /// Path to the secret hosted executor CA private key.
+    pub executor_svid_ca_key_path: Option<PathBuf>,
+
+    /// SPIFFE trust domain used for hosted executor identities.
+    pub executor_trust_domain: Option<String>,
+
+    /// Public QUIC URL for the separate executor gateway pool.
+    pub executor_gateway_url: Option<String>,
+
+    /// Enable durable hosted placement on operator-supplied executors.
+    pub byo_executor_enabled: Option<bool>,
 }
 
 /// Rendezvous section of TOML config
@@ -1220,6 +1268,30 @@ impl ServerConfig {
 
         if let Some(root) = &toml.platform.marketing_root {
             config.platform.marketing_root = Some(root.clone());
+        }
+
+        if let Some(path) = &toml.platform.executor_svid_ca_cert_path {
+            config.platform.executor_svid_ca_cert_path = Some(path.clone());
+        }
+
+        if let Some(path) = &toml.platform.executor_svid_ca_key_path {
+            config.platform.executor_svid_ca_key_path = Some(path.clone());
+        }
+
+        if let Some(domain) = &toml.platform.executor_trust_domain {
+            config.platform.executor_trust_domain = Some(domain.clone());
+        }
+
+        if let Some(url) = &toml.platform.executor_gateway_url {
+            config.platform.executor_gateway_url = Some(url.clone());
+        }
+
+        if let Some(enabled) = toml.platform.byo_executor_enabled {
+            config.platform.byo_executor_enabled = enabled;
+        }
+
+        if let Some(enabled) = toml.platform.managed_executor_enabled {
+            config.platform.managed_executor_enabled = enabled;
         }
 
         if let Some(url) = &toml.rendezvous.url {

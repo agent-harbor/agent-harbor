@@ -54,6 +54,13 @@ export interface SnapshotBrowserProps {
   currentSnapshotId?: string;
   /** Called when "Create Branch" is clicked on a snapshot */
   onCreateBranch?: (snapshotId: string, branchName: string) => void;
+  /**
+   * Render as a strictly read-only tree (Session-Sharing M16 shared viewer):
+   * suppresses every mutating affordance — the per-snapshot "Create Branch"
+   * button — while preserving the branch-point badge for context. The
+   * reclamation surface is independently gated on its own callbacks/data.
+   */
+  readOnly?: boolean;
 
   // ---------------------------------------------------------------------------
   // Recorded-changes reclamation (Session-Analytics M4)
@@ -231,7 +238,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
                     {formatSnapshotSize(node.snapshot.size)}
                   </span>
                 </Show>
-                <Show when={node.snapshot.isBranchPoint}>
+                <Show when={node.snapshot.isBranchPoint && !props.readOnly}>
                   <button
                     type="button"
                     class="rounded px-2 py-0.5 text-xs text-brand-primary transition-colors hover:bg-brand-primary/10"
