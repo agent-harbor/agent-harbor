@@ -793,8 +793,8 @@ impl TerminalState {
     /// - `● Create/Edit <path> +N [-M]` and `● <command> (shell)` —
     ///   GitHub Copilot CLI tool rows
     /// - `✓ WriteFile ...` / `✓ Edit ...` and related Gemini CLI tool rows
-    /// - `developer__*:` and `─── <tool> | developer ...` — Goose developer
-    ///   tool rows
+    /// - `developer__*:`, `─── <tool> | developer ...`, and
+    ///   `▸ <tool> developer` — Goose developer tool rows
     ///
     /// Extend this function to support additional agent patterns.
     pub fn is_tool_marker(line: &str) -> bool {
@@ -1782,21 +1782,39 @@ impl TerminalState {
         !tool_name.is_empty() && tool_name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
     }
 
-    pub fn is_goose_text_tool_header_marker(line: &str) -> bool {
+    /// Extract the tool name from a completed Goose developer-tool header.
+    ///
+    /// This accepts both the legacy `─── <tool> | developer` rendering and the
+    /// current `▸ <tool> developer` rendering while rejecting surrounding prose.
+    /// The current rendering must contain exactly those two label tokens; the
+    /// legacy rendering may retain its decorative separator tail.
+    pub fn goose_text_tool_header_tool_name(line: &str) -> Option<&str> {
         let trimmed = line.trim_start();
-        let Some(rest) = trimmed.strip_prefix("─── ") else {
-            return false;
-        };
-        let Some((tool_name, extension_and_rest)) = rest.split_once(" | ") else {
-            return false;
+        let valid_tool_name = |tool_name: &str| {
+            !tool_name.is_empty()
+                && tool_name.chars().all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '-')
         };
 
-        let tool_name = tool_name.trim();
-        let extension = extension_and_rest.split_whitespace().next().unwrap_or("");
+        if let Some(rest) = trimmed.strip_prefix("─── ") {
+            let (tool_name, extension_and_rest) = rest.split_once(" | ")?;
+            let tool_name = tool_name.trim();
+            let extension = extension_and_rest.split_whitespace().next().unwrap_or("");
+            return (extension == "developer" && valid_tool_name(tool_name)).then_some(tool_name);
+        }
 
-        extension == "developer"
-            && !tool_name.is_empty()
-            && tool_name.chars().all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '-')
+        // Goose 1.28 renders completed tool blocks as `▸ <tool> developer`.
+        // Require the complete two-token label so ordinary output containing
+        // the same words cannot become a snapshot boundary.
+        let rest = trimmed.strip_prefix("▸ ")?;
+        let mut parts = rest.split_whitespace();
+        let tool_name = parts.next().unwrap_or("");
+        let extension = parts.next().unwrap_or("");
+        (extension == "developer" && parts.next().is_none() && valid_tool_name(tool_name))
+            .then_some(tool_name)
+    }
+
+    pub fn is_goose_text_tool_header_marker(line: &str) -> bool {
+        Self::goose_text_tool_header_tool_name(line).is_some()
     }
 
     /// Snap snapshot indicators to the blank line before the next tool marker.
@@ -4461,14 +4479,35 @@ mod tests {
     /// prefix.
     #[test]
     fn test_goose_developer_tool_marker_patterns() {
+        let mut log = TestLog::new("goose_developer_tool_marker_patterns");
         for marker in [
             "developer__shell: ls -la",
             "developer__text_editor: {\"command\":\"write\"}",
             "  developer__custom_tool_2: args",
             "─── shell | developer ──────────────────────────",
             "─── text_editor | developer ───────────────────",
+            "▸ shell developer",
+            "  ▸ tree developer",
+            "▸ write developer",
+            "▸ edit developer",
         ] {
+            log.record(&format!("accepted marker: {marker:?}"));
             assert!(TerminalState::is_tool_marker(marker), "{marker:?}");
+        }
+
+        for (marker, expected_tool_name) in [
+            ("▸ shell developer", "shell"),
+            ("  ▸ tree developer", "tree"),
+            (
+                "─── text_editor | developer ───────────────────",
+                "text_editor",
+            ),
+        ] {
+            let parsed = TerminalState::goose_text_tool_header_tool_name(marker);
+            log.record(&format!(
+                "parsed header: {marker:?} -> {parsed:?} (expected {expected_tool_name:?})"
+            ));
+            assert_eq!(parsed, Some(expected_tool_name), "{marker:?}");
         }
 
         for non_marker in [
@@ -4478,8 +4517,18 @@ mod tests {
             "Output mentions developer__shell: but is not a marker",
             "─── shell | browser ──────────────────────────",
             "prefix ─── shell | developer ───────────────",
+            "▸ shell browser",
+            "prefix ▸ shell developer",
+            "▸ shell developer trailing",
+            "▸ developer",
+            "▸ bad/tool developer",
         ] {
+            log.record(&format!("rejected marker: {non_marker:?}"));
             assert!(!TerminalState::is_tool_marker(non_marker), "{non_marker:?}");
+            assert!(
+                TerminalState::goose_text_tool_header_tool_name(non_marker).is_none(),
+                "{non_marker:?}"
+            );
         }
     }
 

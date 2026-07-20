@@ -3123,6 +3123,17 @@ fn expected_tool_snapshot_has_copilot_file_action(expected: &ExpectedToolSnapsho
         .any(|action| expected_tool_snapshot_matches_copilot_file_action(expected, action))
 }
 
+fn expected_tool_snapshot_matches_goose_header(
+    expected: &ExpectedToolSnapshot,
+    marker_line: &str,
+) -> bool {
+    let Some(rendered_tool_name) = TerminalState::goose_text_tool_header_tool_name(marker_line)
+    else {
+        return false;
+    };
+    expected.tool_name.strip_prefix("developer__") == Some(rendered_tool_name)
+}
+
 fn should_defer_tool_result_to_copilot_terminal_marker(tool_name: &str, tool_use_id: &str) -> bool {
     let expected = ExpectedToolSnapshot {
         tool_name: tool_name.to_string(),
@@ -3143,7 +3154,9 @@ fn terminal_marker_matches_expected_tool_snapshot(
                 expected_tool_snapshot_matches_copilot_file_action(expected, action)
             })
         }
-        TerminalToolMarkerKind::GooseDeveloperToolBlock => true,
+        TerminalToolMarkerKind::GooseDeveloperToolBlock => {
+            expected_tool_snapshot_matches_goose_header(expected, marker_line)
+        }
     }
 }
 
@@ -6889,7 +6902,25 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                     {
                                         let accepted_pending_remaining =
                                             with_snapshot_trace_log_lock(|| {
-                                                if let Some(pending_remaining) =
+                                                if let Some(reason) =
+                                                    terminal_marker_expected_mismatch_reason(
+                                                        &pending_expected_tool_snapshots,
+                                                        marker_kind,
+                                                        &marker_line,
+                                                    )
+                                                {
+                                                    append_snapshot_trace_line_unlocked(
+                                                        terminal_marker_trace_path.as_deref(),
+                                                        "terminal-marker",
+                                                        &format!(
+                                                            "{} line={:?} REJECTED({})",
+                                                            marker_kind.trace_name(),
+                                                            marker_line,
+                                                            reason
+                                                        ),
+                                                    );
+                                                    None
+                                                } else if let Some(pending_remaining) =
                                                     try_consume_pending_expected_event(
                                                         &pending_expected_events,
                                                     )
@@ -8274,7 +8305,8 @@ mod shim_snapshot_gate_tests {
         ShimSnapshotGateDecision, TerminalToolMarkerKind, pop_expected_tool_snapshot,
         push_expected_tool_snapshot, scan_dir_for_shim_lib,
         should_defer_tool_result_to_copilot_terminal_marker,
-        terminal_marker_matches_expected_tool_snapshot, tool_result_snapshot_execution_id,
+        terminal_marker_expected_mismatch_reason, terminal_marker_matches_expected_tool_snapshot,
+        tool_result_snapshot_execution_id,
     };
     use ah_recorder::TerminalState;
     use std::collections::VecDeque;
@@ -8586,6 +8618,59 @@ mod shim_snapshot_gate_tests {
             "apply_patch",
             "call_opaque",
         ));
+    }
+
+    #[test]
+    fn goose_terminal_markers_match_the_queued_tool_name() {
+        let mut log = TestLog::new("goose_terminal_markers_match_the_queued_tool_name");
+        let shell_expected = ExpectedToolSnapshot {
+            tool_name: "developer__shell".to_string(),
+            tool_use_id: "goose-shell-test".to_string(),
+            event_index: 0,
+        };
+        let text_editor_expected = ExpectedToolSnapshot {
+            tool_name: "developer__text_editor".to_string(),
+            tool_use_id: "goose-text-editor-test".to_string(),
+            event_index: 1,
+        };
+
+        assert!(terminal_marker_matches_expected_tool_snapshot(
+            TerminalToolMarkerKind::GooseDeveloperToolBlock,
+            "▸ shell developer",
+            &shell_expected,
+        ));
+        assert!(terminal_marker_matches_expected_tool_snapshot(
+            TerminalToolMarkerKind::GooseDeveloperToolBlock,
+            "─── shell | developer ──────────────────────────",
+            &shell_expected,
+        ));
+        assert!(terminal_marker_matches_expected_tool_snapshot(
+            TerminalToolMarkerKind::GooseDeveloperToolBlock,
+            "─── text_editor | developer ───────────────────",
+            &text_editor_expected,
+        ));
+        assert!(!terminal_marker_matches_expected_tool_snapshot(
+            TerminalToolMarkerKind::GooseDeveloperToolBlock,
+            "▸ edit developer",
+            &shell_expected,
+        ));
+
+        let queue = Arc::new(Mutex::new(VecDeque::from([shell_expected])));
+        let mismatch = terminal_marker_expected_mismatch_reason(
+            &queue,
+            TerminalToolMarkerKind::GooseDeveloperToolBlock,
+            "▸ edit developer",
+        );
+        let queued_after_mismatch = queue.lock().expect("lock queue").len();
+        let _ = writeln!(
+            log.file,
+            "mismatch={mismatch:?} queued_after_mismatch={queued_after_mismatch}"
+        );
+        assert_eq!(
+            mismatch.as_deref(),
+            Some("mismatched_expected tool=developer__shell id=goose-shell-test")
+        );
+        assert_eq!(queued_after_mismatch, 1);
     }
 
     #[test]
