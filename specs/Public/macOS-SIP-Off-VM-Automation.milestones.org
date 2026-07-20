@@ -52,7 +52,7 @@ Key facts established by research (2026-07-20; see the strategy doc for citation
 
 ** M1: Guest-readiness doctor (SIP / AMFI / developer-mode state + ES-readiness decision)
    :PROPERTIES:
-   :status: planned
+   :status: done
    :feasible: NOW — pure parsing + decision logic, fully unit-testable on the SIP-on dev host.
    :END:
 
@@ -61,27 +61,34 @@ Key facts established by research (2026-07-20; see the strategy doc for citation
    orchestration (M2) and the go/no-go (M4) build on.
 
 *** Deliverables
-    - [ ] A parser for ~csrutil status~ → a `SipState` (enabled / disabled /
+    - [X] A parser for ~csrutil status~ → a `SipState` (enabled / disabled /
       custom, with the individual protections when present).
-    - [ ] A parser for ~nvram boot-args~ → an `AmfiState` extracting the AMFI
+      (`crates/ah-vm-provision/src/guest_readiness.rs`: `parse_sip_status`.)
+    - [X] A parser for ~nvram boot-args~ → an `AmfiState` extracting the AMFI
       flags (~amfi_get_out_of_my_way~, ~amfi_allow_any_signature~,
-      ~amfi_allow_unsigned_code~; accept ~=1~ and ~=0x1~ forms).
-    - [ ] A parser for ~systemextensionsctl developer~ status → `DevMode { on/off }`.
-    - [ ] A decision fn `es_client_ready(sip, amfi, devmode, packaging)` where
+      ~amfi_allow_unsigned_code~; accept ~=1~ and ~=0x1~ forms). The "variable
+      not found" error form is parsed as a valid "no flags" state.
+      (`parse_boot_args`.)
+    - [X] A parser for ~systemextensionsctl developer~ status → `DevMode { On, Off }`
+      (`parse_developer_mode`). NOTE: on a SIP-on host the tool refuses with
+      "…cannot be used if System Integrity Protection is enabled." (captured
+      live) — the parser returns `None` (indeterminate) for that, and parses the
+      real `Developer mode is on|off` state lines (format confirmed via the
+      systemextensionsctl(8) man page; capturable only on a SIP-off host).
+    - [X] A decision fn `es_client_ready(sip, amfi, devmode, packaging)` where
       `packaging ∈ { Daemon, SystemExtension }`, encoding the research: a Daemon
       needs SIP disabled; a SystemExtension additionally needs an AMFI-disabling
       boot-arg AND developer mode on. Returns `Ready` or `Missing([...])` naming
       each unmet prerequisite. (Root + Full Disk Access are runtime/TCC gates, out
-      of scope for a static posture check — document them as such.)
-    - [ ] Home: a module in an existing macOS/VM crate (recommended
-      `ah-vm-provision`) or a new small crate — impl agent picks the
-      least-disruptive home consistent with workspace conventions and justifies it.
+      of scope for a static posture check — documented as such in the module.)
+    - [X] Home: module `guest_readiness` in the existing `ah-vm-provision` crate.
 *** Verification
-    - [ ] Unit tests over **captured real-world output strings**: SIP enabled vs
+    - [X] Unit tests over **captured real-world output strings**: SIP enabled vs
       disabled vs custom; boot-args with/without each AMFI flag and both `=1`/`=0x1`
       spellings; devmode on/off; and the full `es_client_ready` truth table for
       both packagings (including the exact `Missing` set each case yields).
-    - [ ] Builds + tests green in the normal workspace run; no new clippy/fmt
+      (32 tests in `guest_readiness::tests`; live-vs-constructed fixtures cited.)
+    - [X] Builds + tests green in the normal workspace run; no new clippy/fmt
       findings on the touched files; no regression elsewhere.
 
 ** M2: Tart SIP-off guest orchestration (clone → boot → apply AMFI/devmode → doctor)

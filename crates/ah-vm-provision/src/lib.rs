@@ -141,6 +141,7 @@
 
 pub mod config;
 pub mod error;
+pub mod guest_readiness;
 pub mod plan;
 pub mod step;
 pub mod steps;
@@ -152,6 +153,10 @@ pub use config::{
     ZfsSetupConfig,
 };
 pub use error::{ProvisionError, Result};
+pub use guest_readiness::{
+    AmfiState, DevMode, EsReadiness, Packaging, Prerequisite, SipProtection, SipState,
+    es_client_ready, parse_boot_args, parse_developer_mode, parse_sip_status,
+};
 pub use plan::{PlanPhase, PlanProgressEvent, PlanSummary, ProvisionPlan};
 pub use step::{ProvisionStep, StepPhase, StepProgressEvent, StepResult, StepStatus};
 
