@@ -31,6 +31,8 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { join } from 'node:path';
 import { CapabilityBroker } from './capabilities.js';
+import { deploymentAdmitsPlugin } from './extension-points.js';
+import type { PluginManifest } from './host.js';
 import { LiveServiceHost, type CollectedFrame } from './live-services.js';
 import type { ContributionEvent } from './plugin-api.js';
 import { parseConsumes, parseProvides } from './services.js';
@@ -83,11 +85,23 @@ async function main(): Promise<void> {
     process.exit(1);
   }
   const commercial = process.env['AH_PLUGIN_COMMERCIAL'] === '1';
+  const deployment: 'oss' | 'commercial' = commercial ? 'commercial' : 'oss';
 
   const discovered = discover(pluginsDir);
   if (discovered.length === 0) {
     logErr(`no plugin packages found under ${pluginsDir}`);
   }
+
+  // Tier gate (X3): drop commercial-tier plugins on an OSS deployment BEFORE any
+  // worker is spawned — a commercial plugin (one targeting the `activity-feed`
+  // point) is never loaded, fetched, or rendered on OSS. On the commercial
+  // platform every discovered plugin is admitted. This mirrors the frozen
+  // `ah_plugin_protocol::extensions` tier catalog.
+  const admitted = discovered.filter(d => {
+    const ok = deploymentAdmitsPlugin(deployment, d.manifest as unknown as PluginManifest);
+    if (!ok) logErr(`tier-gated: dropping commercial plugin ${d.id} on OSS deployment`);
+    return ok;
+  });
 
   // Install every discovered plugin for the tenant + wire a placeholder value for
   // each secret its manifest declares. Provider workers authenticate their
@@ -140,7 +154,7 @@ async function main(): Promise<void> {
     },
   });
 
-  for (const d of discovered) {
+  for (const d of admitted) {
     const capabilities = (d.manifest['capabilities'] as unknown) ?? {};
     caps.installFromManifest(TENANT, d.id, capabilities);
     const secrets = (capabilities as { secrets?: unknown }).secrets;
@@ -152,8 +166,12 @@ async function main(): Promise<void> {
   }
 
   // Providers first so a consumer resolving providers mid-activation sees them.
-  const providers = discovered.filter(d => d.provides);
-  const consumers = discovered.filter(d => d.consumes && !d.provides);
+  const providers = admitted.filter(d => d.provides);
+  // Every non-provider plugin runs as a consumer-role worker — including a
+  // standalone contributor (e.g. a commercial `work-activity` plugin) that only
+  // pushes activity/inbox items and consumes no service. For fixtures where every
+  // non-provider also consumes a service this set is identical to before.
+  const consumers = admitted.filter(d => !d.provides);
   for (const p of providers) {
     try {
       await host.startProvider(p.dir, TENANT);
@@ -173,7 +191,7 @@ async function main(): Promise<void> {
 
   // Announce readiness AFTER activation, so the parent knows the initial frame /
   // inbox / activity state has been streamed.
-  emit('ready', { plugins: discovered.map(d => d.id), consumers: consumerIds });
+  emit('ready', { plugins: admitted.map(d => d.id), consumers: consumerIds });
 
   // Inbound `contribution/event`s from the parent (the LiveView round-trip): route
   // each to the consumer named by the contribution id's `{pluginId}:...` prefix.

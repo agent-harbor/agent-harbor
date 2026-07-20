@@ -1,0 +1,9 @@
+{
+  "id": "work-activity",
+  "version": "0.1.0",
+  "experimental": true,
+  "main": "index.mjs",
+  "surfaces": ["web"],
+  "contributes": { "activityFeed": [{ "id": "user-activity", "kinds": ["review.performed", "issue.created"] }] },
+  "capabilities": {}
+}

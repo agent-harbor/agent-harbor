@@ -108,6 +108,17 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     // server address configured) so the dashboard is byte-identical.
     let plugin_feed = resolve_plugin_feed();
 
+    // Experimental Plugin Framework (X9a): a gated integration-test seam that opens
+    // the Analytics screen at startup so the live plugin surface auto-populates
+    // under a PTY harness where crossterm key delivery is unavailable (see the
+    // `#[ignore]`d input-driven dashboard PTY tests: `crossterm::event::read()`
+    // does not deliver keystrokes through the basic test PTY). It fires ONLY when
+    // the plugin feed is active (so `experimental.plugins` is on AND a host address
+    // is configured) AND `AH_TUI_OPEN_ANALYTICS_ON_START` is explicitly set — a var
+    // no real deployment sets — so the default product is byte-identical. Once
+    // open, the loop's normal tick arm pumps the SAME live feed with NO changes.
+    maybe_open_analytics_on_start(&mut view_model, &plugin_feed);
+
     // Create channels for event handling
     let (tx_ev, rx_ev) = chan::unbounded::<Event>();
 
@@ -659,6 +670,38 @@ fn resolve_plugin_feed() -> Option<PluginSurfaceFeed> {
     let addr = std::env::var("AH_PLUGIN_TUI_FRAMES_ADDR").ok()?;
     let addr: std::net::SocketAddr = addr.parse().ok()?;
     Some(PluginSurfaceFeed::connect(addr))
+}
+
+/// Open the Analytics screen at startup and attach the live plugin surface — a
+/// gated integration-test seam (X9a). No-op unless the live plugin feed is active
+/// (`experimental.plugins` on + a host address configured) AND the explicit
+/// `AH_TUI_OPEN_ANALYTICS_ON_START` env var is set, so the default product is
+/// byte-identical. Lets a real `run_dashboard` loop be driven under a PTY where
+/// keystroke delivery (Ctrl+G) is unavailable; the loop's normal tick arm then
+/// pumps the same live feed unchanged.
+fn maybe_open_analytics_on_start(
+    view_model: &mut ViewModel,
+    plugin_feed: &Option<PluginSurfaceFeed>,
+) {
+    let Some(feed) = plugin_feed else {
+        return;
+    };
+    let requested = std::env::var("AH_TUI_OPEN_ANALYTICS_ON_START")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if !requested {
+        return;
+    }
+    let screen = crate::view_model::AnalyticsViewModel::from_rollup(
+        &ah_analytics::AnalyticsStore::new(),
+        None,
+        None,
+        ah_analytics::SnapshotFootprintInput::default(),
+    );
+    view_model.open_analytics(screen);
+    if let Some(scr) = view_model.analytics_screen.as_mut() {
+        feed.apply_pending(scr);
+    }
 }
 
 /// Map a crossterm key to the string the plugin panel container's `handle_key`
