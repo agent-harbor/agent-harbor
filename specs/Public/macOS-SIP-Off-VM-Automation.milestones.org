@@ -1,0 +1,196 @@
+#+TITLE: macOS SIP-Off VM Automation + Tier-3 EndpointSecurity Observer — Milestones
+
+* Document
+  :PROPERTIES:
+  :status: draft
+  :owner: SBI / macOS
+  :next_steps: Implement M1 (guest-readiness doctor — pure logic, unit-testable now), then M2 (Tart orchestration; live ops integration-gated), then M3 (ES observer daemon; allowlist logic unit-tested + build/sign now, live es_new_client gated). M4/M5 are gated on a running SIP-off Tart guest and the Computer-Use macOS substrate respectively.
+  :END:
+
+** Introduction
+
+This initiative makes the **SIP-off macOS environment reproducible inside a
+Tart / Virtualization.framework VM** (no dedicated physical Mac) and builds the
+**Tier-3 EndpointSecurity `AUTH_EXEC` observer** prototype on top of it, so the
+macOS command-interception strategy's SIP-off work (the Tier-3 observer and the
+SIP-off inject matrix) can proceed while the production ES entitlement request is
+in Apple's queue.
+
+The strategy, research, and evidence live in
+[[file:Static-Binary-Command-Interception.macOS.md]] — specifically its Tier 3
+"Provisioning cost" + "SIP-off self-signed dev path" + "Where to run it" notes,
+its §Empirical-validation, §Follow-up, and §Outstanding sections. The recovery-mode
+automation (M5) dogfoods [[file:Computer-Use/Computer-Use.md]] (`ah desktop`).
+
+Key facts established by research (2026-07-20; see the strategy doc for citations):
+- A self-signed ES `AUTH_EXEC` client runs on a **SIP-disabled** host with **no
+  Apple grant**: entitlement embedded in the ad-hoc signature, run as root, Full
+  Disk Access granted. A bare CLI daemon needs only `csrutil disable`; a
+  `.systemextension` also needs AMFI off + `systemextensionsctl developer on`.
+- A Tart / Virtualization.framework guest has its **own independent** SIP state
+  (host SIP stays on). SIP/AMFI/boot-policy live in the per-VM `nvram.bin`
+  (`VZMacAuxiliaryStorage`) — an opaque, Apple-signed blob; `tart set` exposes no
+  knob for it and it is not reliably host-editable. Therefore SIP-off is **baked
+  into a base image** (recovery → `csrutil disable`, once) and selected per run by
+  `tart clone` (APFS copy-on-write); AMFI boot-args + developer mode are applied
+  **in-guest** via `tart exec` after boot.
+
+** Guiding rules (non-negotiable)
+
+- Host-gate everything; NEVER regress non-macOS or the existing suite. New
+  macOS-only code compiles to a no-op / is `cfg`-gated off other platforms.
+- No fake greens. A milestone's ~:status: done~ must be TRUE for exactly what it
+  claims. Unit tests are the real test where the logic is pure; live VM / SIP-off
+  behavior that cannot run on the SIP-on dev host is **host/env-gated and SKIPS
+  (never fails)** — and a milestone that depends on it is NOT marked done on unit
+  tests alone; it stays ~:status: blocked~ with the precise gate named.
+- Reuse, don't reinvent: the ES observer authorizes each exec against the **same
+  allowlist the SBI/Linux path uses** (`AH_CMDTRACE_ALLOWLIST_SOCKET` /
+  command-trace allowlist), not a parallel policy.
+
+* Milestones
+
+** M1: Guest-readiness doctor (SIP / AMFI / developer-mode state + ES-readiness decision)
+   :PROPERTIES:
+   :status: planned
+   :feasible: NOW — pure parsing + decision logic, fully unit-testable on the SIP-on dev host.
+   :END:
+
+   Pure library: parse the macOS security-posture command outputs and decide
+   whether a guest can host a self-signed ES client. This is the foundation the
+   orchestration (M2) and the go/no-go (M4) build on.
+
+*** Deliverables
+    - [ ] A parser for ~csrutil status~ → a `SipState` (enabled / disabled /
+      custom, with the individual protections when present).
+    - [ ] A parser for ~nvram boot-args~ → an `AmfiState` extracting the AMFI
+      flags (~amfi_get_out_of_my_way~, ~amfi_allow_any_signature~,
+      ~amfi_allow_unsigned_code~; accept ~=1~ and ~=0x1~ forms).
+    - [ ] A parser for ~systemextensionsctl developer~ status → `DevMode { on/off }`.
+    - [ ] A decision fn `es_client_ready(sip, amfi, devmode, packaging)` where
+      `packaging ∈ { Daemon, SystemExtension }`, encoding the research: a Daemon
+      needs SIP disabled; a SystemExtension additionally needs an AMFI-disabling
+      boot-arg AND developer mode on. Returns `Ready` or `Missing([...])` naming
+      each unmet prerequisite. (Root + Full Disk Access are runtime/TCC gates, out
+      of scope for a static posture check — document them as such.)
+    - [ ] Home: a module in an existing macOS/VM crate (recommended
+      `ah-vm-provision`) or a new small crate — impl agent picks the
+      least-disruptive home consistent with workspace conventions and justifies it.
+*** Verification
+    - [ ] Unit tests over **captured real-world output strings**: SIP enabled vs
+      disabled vs custom; boot-args with/without each AMFI flag and both `=1`/`=0x1`
+      spellings; devmode on/off; and the full `es_client_ready` truth table for
+      both packagings (including the exact `Missing` set each case yields).
+    - [ ] Builds + tests green in the normal workspace run; no new clippy/fmt
+      findings on the touched files; no regression elsewhere.
+
+** M2: Tart SIP-off guest orchestration (clone → boot → apply AMFI/devmode → doctor)
+   :PROPERTIES:
+   :status: planned
+   :feasible: PARTIAL — command assembly + config logic unit-testable NOW; the live `tart`/guest ops are integration-gated (SKIP without `tart` + a base image).
+   :END:
+
+   Orchestrate a per-run SIP-off guest from a pre-baked base image and report its
+   readiness via the M1 doctor.
+
+*** Deliverables
+    - [ ] `tart clone <base> <ephemeral>` of a chosen base image (CoW), boot, and
+      `tart exec` to apply the in-guest config: `sudo nvram
+      boot-args="amfi_get_out_of_my_way=0x1"` and `systemextensionsctl developer
+      on` (only meaningful once the base is already SIP-off — see M4).
+    - [ ] Run the M1 doctor over `tart exec csrutil status` / `nvram boot-args` /
+      `systemextensionsctl developer status` and surface a single readiness verdict.
+    - [ ] A `--json` doctor/report mode (mirrors the Computer-Use `doctor --json`
+      convention) for machine consumption.
+    - [ ] Idempotent + safe: never mutates a base image in place (only clones);
+      names ephemerals distinctly; cleans up on request.
+*** Verification
+    - [ ] Unit tests for command assembly (exact `tart`/`nvram`/`systemextensionsctl`
+      argv for each step) and for readiness aggregation from parsed outputs.
+    - [ ] Integration test that clones a base, boots, applies config, and asserts
+      the doctor verdict — **host-gated** on `tart` present + a base image env var;
+      SKIPS (never fails) otherwise. Prints a precise SKIP reason.
+    - [ ] No regression to `ah-harness-vm` / `ah-vm-provision` builds.
+
+** M3: EndpointSecurity `AUTH_EXEC` observer daemon (build + self-sign + allowlist)
+   :PROPERTIES:
+   :status: planned
+   :feasible: PARTIAL — the allowlist decision logic is unit-testable NOW and the daemon builds + ad-hoc-signs on the SIP-on host; the live `es_new_client()` connect + real AUTH_EXEC interception is SIP-off-gated (runs in the M4 guest).
+   :END:
+
+   The Tier-3 observer: subscribe to `ES_EVENT_TYPE_AUTH_EXEC`, evaluate each exec
+   against the SBI allowlist, and **deny** a disallowed exec (it cannot rewrite it).
+
+*** Deliverables
+    - [ ] ES client (C or Swift) that creates an ES client, subscribes to
+      `ES_EVENT_TYPE_AUTH_EXEC`, and responds `ES_AUTH_RESULT_ALLOW`/`_DENY`.
+    - [ ] Allowlist decision reused from the SBI/command-trace path
+      (`AH_CMDTRACE_ALLOWLIST_SOCKET` / the existing allowlist type) — a pure
+      `authorize(exec_path, argv) -> Allow | Deny` seam, NOT a parallel policy.
+    - [ ] A build + ad-hoc self-sign step: `codesign --sign - --entitlements
+      es.plist` embedding `com.apple.developer.endpoint-security.client`; packaged
+      as a **bare root daemon** (the simpler path — no sysext, no AMFI, no devmode).
+    - [ ] Clear failure surfacing for each `es_new_client` result
+      (`ERR_NOT_PRIVILEGED` → not root; `ERR_NOT_ENTITLED` → SIP/entitlement;
+      `ERR_NOT_PERMITTED` → Full Disk Access missing).
+*** Verification
+    - [ ] Unit tests for the `authorize()` decision seam (allow/deny truth table,
+      shared with or mirroring the Linux allowlist tests — no weaker duplicate).
+    - [ ] The daemon COMPILES and ad-hoc-signs on the dev host (a build/sign test
+      that asserts the entitlement is embedded via `codesign -d --entitlements`).
+    - [ ] Live `es_new_client()` success + an actual disallowed-exec DENY — a
+      **SIP-off-gated** integration test that SKIPS on the SIP-on host and runs in
+      the M4 guest. Not required for M3 `done`; M3 `done` = code + unit tests +
+      build/sign proven; the live proof belongs to M4.
+
+** M4: One-time SIP-off base bake + empirical ES go/no-go in the guest
+   :PROPERTIES:
+   :status: blocked
+   :blocked_by: Requires a running Tart macOS guest and a recovery-mode `csrutil disable` (heavy, stateful, empirical). Not runnable in the sub-agent loop on this host without the actual VM.
+   :END:
+
+   Produce the SIP-off base image and prove the whole path end to end.
+
+*** Deliverables
+    - [ ] Bake `macos-<ver>-sip-off` base: `tart run <vm> --recovery` → `csrutil
+      disable` → reboot; verify `csrutil status` = disabled in a fresh clone. (M5
+      automates the recovery interaction; until then this step is MANUAL and
+      documented.)
+    - [ ] Deploy the M3 daemon into a SIP-off clone (via M2), run as root with Full
+      Disk Access, and record: does `es_new_client()` return SUCCESS (the
+      go/no-go), and does the daemon actually DENY a disallowed exec?
+    - [ ] Confirm the AMFI boot-arg set by M2 survives a guest reboot.
+*** Verification
+    - [ ] Evidence captured with the same rigor as §Empirical-validation in the
+      strategy doc (host build, exact command outputs / `es_new_client` result /
+      the observed allow+deny). Fold the go/no-go back into the strategy doc's
+      Tier 3 "Where to run it" note.
+
+** M5: Automate the recovery `csrutil disable` step via `ah desktop` visual mode
+   :PROPERTIES:
+   :status: blocked
+   :blocked_by: Computer-Use macOS substrate (Computer-Use.milestones M0.c/M0.d are `planned`) AND a desktop-session backend that attaches to a VM's VNC framebuffer (guest recoveryOS has no accessibility tree → visual mode only). Cross-feature dependency.
+   :END:
+
+   Remove the last manual seam by dogfooding `ah desktop`.
+
+*** Deliverables
+    - [ ] A desktop-session backend/source that attaches to the Tart guest's VNC
+      surface (Tart `--vnc-experimental` is available in recovery), reusing the
+      repo's noVNC/wayvnc/remote-view plumbing.
+    - [ ] An `ah desktop` visual-mode script that drives recoveryOS: `desktop_screenshot`
+      → `desktop_ocr` (locate "Utilities" → "Terminal" / "Startup Security Utility")
+      → `desktop_click` → `desktop_type "csrutil disable"` → confirm, reboot.
+    - [ ] Wire it into M4's bake step so producing a SIP-off base is fully
+      unattended.
+*** Verification
+    - [ ] Unattended bake reproduces a SIP-off base whose fresh clone reports
+      `csrutil status = disabled` — gated on the Computer-Use macOS substrate +
+      the VNC session backend; documents what remains until those land.
+
+* Cross-references
+  - [[file:Static-Binary-Command-Interception.macOS.md]] — strategy, research,
+    citations (Tier 3, §Empirical-validation, §Follow-up, §Outstanding).
+  - [[file:Static-Binary-Command-Interception.milestones.org]] — SBI M8 (macOS),
+    which this initiative unblocks (Tier-3 observer + SIP-off matrix).
+  - [[file:Computer-Use/Computer-Use.md]] — `ah desktop` (M5 dependency).
