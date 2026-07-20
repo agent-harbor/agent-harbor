@@ -334,6 +334,10 @@ jobs:
 
       - name: Upload performance metrics
         if: always()
+        # The performance command above is the gate. Diagnostic retention must
+        # not turn a passing test red when the repository artifact quota is
+        # temporarily exhausted or still being recalculated by GitHub.
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: performance-metrics
