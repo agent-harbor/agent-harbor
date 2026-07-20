@@ -148,6 +148,12 @@ pub enum SystemCommands {
         #[arg(long)]
         force: bool,
     },
+    /// macOS-only: recover a WEDGED AgentFS FSKit stack via the privileged
+    /// daemon — the escalation for the case `reset-fskitd` refuses (a live, but
+    /// actually deadlocked/unkillable, `AgentHarborFS` mount). Kills the hung
+    /// `AgentFSKitExtension`, force-unmounts live mounts + detaches devices,
+    /// then resets `fskitd`. No `sudo` needed (the daemon runs as root).
+    RecoverAgentfsWedge,
 }
 
 impl SystemCommands {
@@ -176,6 +182,7 @@ impl SystemCommands {
             } => configure_fskit_backstore(mount_point, capacity_mb, block_size).await,
             SystemCommands::CheckFusePassthrough => check_fuse_passthrough().await,
             SystemCommands::ResetFskitd { force } => reset_fskitd(force).await,
+            SystemCommands::RecoverAgentfsWedge => recover_agentfs_wedge().await,
         }
     }
 }
@@ -209,6 +216,35 @@ async fn reset_fskitd(force: bool) -> Result<()> {
 #[cfg(not(target_os = "macos"))]
 async fn reset_fskitd(_force: bool) -> Result<()> {
     anyhow::bail!("ah system reset-fskitd is only supported on macOS");
+}
+
+/// Ask the privileged daemon to recover a wedged AgentFS FSKit stack (kill the
+/// hung extension, force-unmount live mounts, reset fskitd). Prints the daemon's
+/// step summary. macOS-only.
+#[cfg(target_os = "macos")]
+async fn recover_agentfs_wedge() -> Result<()> {
+    use ah_fs_snapshots_daemon::client::DaemonClient;
+
+    let client = DaemonClient::new();
+    let outcome: std::result::Result<String, ah_fs_snapshots_daemon::client::DaemonError> =
+        tokio::task::spawn_blocking(move || client.recover_agentfs_wedge())
+            .await
+            .map_err(|e| anyhow::anyhow!("recover-agentfs-wedge task failed to join: {e}"))?;
+
+    match outcome {
+        Ok(message) => {
+            println!("{message}");
+            Ok(())
+        }
+        Err(err) => {
+            anyhow::bail!("AgentFS wedge recovery failed: {err}");
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn recover_agentfs_wedge() -> Result<()> {
+    anyhow::bail!("ah system recover-agentfs-wedge is only supported on macOS");
 }
 
 /// Result of one prerequisite check.  `ok` is true when the check passed
