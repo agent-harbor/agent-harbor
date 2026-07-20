@@ -716,6 +716,7 @@ test.describe('TOM Select Components', () => {
                 addOption: (opt: { value: string; text: string }) => void;
                 refreshOptions: (triggerDropdown?: boolean) => void;
                 open: () => void;
+                getOption: (value: string) => HTMLElement | null;
                 setActiveOption: (option: Element) => void;
               };
             }
@@ -723,7 +724,10 @@ test.describe('TOM Select Components', () => {
           ts?.addOption({ value: 'repo-webui', text: 'agent-harbor-webui' });
           ts?.refreshOptions(false);
           ts?.open();
-          const opt = document.querySelector('.ts-dropdown-content [role="option"]');
+          // The production draft selector contains the repository-free option,
+          // so target the option this test seeded instead of whichever option
+          // happens to sort first.
+          const opt = ts?.getOption('repo-webui');
           if (opt) ts?.setActiveOption(opt);
         });
 
