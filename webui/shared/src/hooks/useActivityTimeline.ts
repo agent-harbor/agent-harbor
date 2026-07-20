@@ -811,17 +811,18 @@ export function planActivityLinkSpansHydration(
   events: readonly SessionEvent[],
 ): ActivityLinkSpansHydrationPlan {
   const activityEvents: SessionEvent[] = [];
-  const assignments: HydratedActivityLinkSpansAssignment[] = [];
-  const unassigned: LinkSpansEvent[] = [];
+  const orderedAssignments: Array<HydratedActivityLinkSpansAssignment & { eventOrder: number }> =
+    [];
+  const unassigned: Array<{ event: LinkSpansEvent; eventOrder: number }> = [];
   let latestActivityCardId: string | null = null;
 
-  for (const event of events) {
+  for (const [eventOrder, event] of events.entries()) {
     if (isLinkSpansEvent(event)) {
       if (event.source !== SPAN_ACTIVITY) continue;
       if (latestActivityCardId === null) {
-        unassigned.push(event);
+        unassigned.push({ event, eventOrder });
       } else {
-        assignments.push({ event, targetCardId: latestActivityCardId });
+        orderedAssignments.push({ event, targetCardId: latestActivityCardId, eventOrder });
       }
       continue;
     }
@@ -832,11 +833,23 @@ export function planActivityLinkSpansHydration(
     activityEvents.push(event);
   }
 
-  for (const event of unassigned) {
+  for (const { event, eventOrder } of unassigned) {
     const targetEvent = activityEventForLinkSpans(activityEvents, event);
     const targetCard = targetEvent === null ? null : convertSessionEventToCard(targetEvent);
-    if (targetCard !== null) assignments.push({ event, targetCardId: targetCard.id });
+    if (targetCard !== null) {
+      orderedAssignments.push({ event, targetCardId: targetCard.id, eventOrder });
+    }
   }
+
+  // Fallback correlation is resolved after scanning the complete batch, but
+  // source maps must still be applied in their serialized order. Otherwise an
+  // older map that arrived before its card would be appended here and could
+  // overwrite a newer map already assigned by position.
+  orderedAssignments.sort((left, right) => left.eventOrder - right.eventOrder);
+  const assignments = orderedAssignments.map(({ event, targetCardId }) => ({
+    event,
+    targetCardId,
+  }));
 
   return { activityEvents, assignments, latestActivityCardId };
 }

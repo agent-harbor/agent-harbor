@@ -1499,6 +1499,55 @@ describe('useActivityTimeline - Integration Scenarios', () => {
     });
   });
 
+  it('test_out_of_order_historical_span_fallback_preserves_newer_source_map', async () => {
+    const logPath = writeTestLog(
+      'use-activity-timeline-out-of-order-rest-span-fallback',
+      [
+        'rest_order=older spans, activity, newer spans',
+        'timestamp_order=activity, older spans, newer spans',
+        'expected=fallback applies the older map first so the newer map remains authoritative',
+      ].join('\n'),
+    );
+    const activity = {
+      type: 'thinking',
+      sessionId: 'test-session',
+      thought: 'Edited src/new.rs after src/old.rs.',
+      ts: '1784203650000000100',
+    } satisfies ThinkingEvent;
+    const olderSpans = createActivityLinkSpansEvent('src/old.rs', '1784203650000000200');
+    const newerSpans = createActivityLinkSpansEvent('src/new.rs', '1784203650000000300');
+
+    await new Promise<void>((resolve, reject) => {
+      createRoot(dispose => {
+        const result = useActivityTimeline(() => 'test-session', {
+          autoSubscribe: false,
+          initialEvents: [olderSpans, activity, newerSpans],
+        });
+
+        queueMicrotask(() => {
+          try {
+            const content = result.timeline().getCardAt(0)?.content as
+              | (ThoughtContent & { linkSpans?: Array<{ targets: Array<{ path: string }> }> })
+              | undefined;
+            const linkTarget = content?.linkSpans?.[0]?.targets[0]?.path;
+            appendTestLog(logPath, [
+              `card_count=${result.timeline().cardCount}`,
+              `link_target=${linkTarget ?? 'missing'}`,
+            ]);
+
+            expect(result.timeline().cardCount, `log: ${logPath}`).toBe(1);
+            expect(linkTarget, `log: ${logPath}`).toBe('src/new.rs');
+            dispose();
+            resolve();
+          } catch (error) {
+            dispose();
+            reject(error);
+          }
+        });
+      });
+    });
+  });
+
   it('test_pending_spans_preserve_nanosecond_order_within_one_millisecond', async () => {
     const logPath = writeTestLog(
       'use-activity-timeline-nanosecond-span-correlation',
