@@ -190,7 +190,16 @@ impl TenantAnalytics {
             })?;
         broker.authorize(ctx, &Capability::DataRead(scope_kind))?;
 
-        let Some(store) = self.store(&ctx.tenant) else {
+        // `data.read` is tenant-scoped, so `authorize` denied any shared context:
+        // a context reaching here always carries a tenant, and it resolves only
+        // that tenant's partition of the substrate.
+        let Some(tenant) = ctx.tenant() else {
+            return Ok(AnalyticsRollup {
+                counters: Vec::new(),
+                samples: Vec::new(),
+            });
+        };
+        let Some(store) = self.store(tenant) else {
             return Ok(AnalyticsRollup {
                 counters: Vec::new(),
                 samples: Vec::new(),
@@ -264,9 +273,10 @@ impl TenantAnalytics {
             })?;
         broker.authorize(ctx, &Capability::DataRead(scope_kind))?;
 
+        // Tenant-scoped: a shared context was already denied by `authorize`.
         let mut samples: Vec<DataSamplePoint> = Vec::new();
         if let (Some(store), Some(scope)) = (
-            self.store(&ctx.tenant),
+            ctx.tenant().and_then(|t| self.store(t)),
             Self::resolve_scope(&params.scope, params.id.as_deref()),
         ) {
             let want: Vec<Metric> =

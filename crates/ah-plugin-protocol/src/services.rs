@@ -36,7 +36,7 @@
 //! preserved** on the `service/invoke` / `service/result` wire structs rather than
 //! rejected, so a provider built against a newer minor keeps working.
 
-use crate::capabilities::{CallContext, CapabilityBroker, PluginId, TenantId};
+use crate::capabilities::{CallContext, CapabilityBroker, PluginId, TenancyScope, TenantId};
 use crate::secrets::SecretStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -258,6 +258,74 @@ pub fn parse_provides(manifest: &Value) -> Vec<ProvideDeclaration> {
             Some(ProvideDeclaration {
                 interface,
                 impl_name,
+            })
+        })
+        .collect()
+}
+
+/// A `provides` declaration together with its declared **tenancy scope** (X9b).
+/// The scope decides which tier the service implementation runs in: `shared`
+/// (once, tenant-agnostic) or `tenant` (per-tenant, the default).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedProvide {
+    pub decl: ProvideDeclaration,
+    pub scope: TenancyScope,
+}
+
+/// A `consumes` requirement together with its declared **tenancy scope** (X9b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedConsume {
+    pub req: ConsumeRequirement,
+    pub scope: TenancyScope,
+}
+
+/// Parse `provides` entries with their optional per-service `scope` field
+/// (`"shared"` | `"tenant"`; default `tenant`). Additive over [`parse_provides`]:
+/// a manifest that never sets `scope` yields every service at `TenancyScope::Tenant`,
+/// exactly as before.
+pub fn parse_provides_scoped(manifest: &Value) -> Vec<ScopedProvide> {
+    let Some(arr) = manifest.get("provides").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|e| {
+            let name = e.get("interface")?.as_str()?;
+            let version = e.get("version").and_then(Value::as_str).unwrap_or("1.0");
+            let interface = ServiceInterface::parse(&format!("{name}@{version}"))?;
+            let impl_name = e.get("impl").and_then(Value::as_str).unwrap_or(name).to_string();
+            Some(ScopedProvide {
+                decl: ProvideDeclaration {
+                    interface,
+                    impl_name,
+                },
+                scope: TenancyScope::from_manifest(e),
+            })
+        })
+        .collect()
+}
+
+/// Parse `consumes` entries with their optional per-service `scope` field
+/// (`"shared"` | `"tenant"`; default `tenant`). Additive over [`parse_consumes`].
+pub fn parse_consumes_scoped(manifest: &Value) -> Vec<ScopedConsume> {
+    let Some(arr) = manifest.get("consumes").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|e| {
+            let interface = e.get("interface")?.as_str()?.to_string();
+            let req = VersionReq::parse(e.get("version").and_then(Value::as_str).unwrap_or("^1"))?;
+            let cardinality = e
+                .get("cardinality")
+                .and_then(Value::as_str)
+                .and_then(Cardinality::parse)
+                .unwrap_or(Cardinality::Many);
+            Some(ScopedConsume {
+                req: ConsumeRequirement {
+                    interface,
+                    req,
+                    cardinality,
+                },
+                scope: TenancyScope::from_manifest(e),
             })
         })
         .collect()
@@ -524,7 +592,10 @@ impl ServiceHost {
     /// `None` when the consumer is not enabled for its tenant or did not declare
     /// consuming the interface — no handle, no reach.
     pub fn resolve(&self, consumer: &CallContext, interface: &str) -> Option<RegistryHandle<'_>> {
-        if !self.caps.is_enabled(&consumer.tenant, &consumer.plugin) {
+        // Service composition is tenant-tier (X4); a shared-tier consumer gets no
+        // registry handle (deployed shared-service brokering is X9b-2).
+        let tenant = consumer.tenant()?;
+        if !self.caps.is_enabled(tenant, &consumer.plugin) {
             return None;
         }
         let binding = self
@@ -544,6 +615,9 @@ impl ServiceHost {
     /// dynamically from the registry, so registering another provider makes it
     /// appear here with no change to the consumer.
     fn matching_providers(&self, consumer: &CallContext, interface: &str) -> Vec<ProviderRef> {
+        let Some(tenant) = consumer.tenant() else {
+            return Vec::new();
+        };
         let Some(binding) = self
             .bindings
             .iter()
@@ -553,7 +627,7 @@ impl ServiceHost {
         };
         self.registrations
             .iter()
-            .filter(|r| r.provider.tenant == consumer.tenant && r.interface.name == interface)
+            .filter(|r| r.provider.tenant() == Some(tenant) && r.interface.name == interface)
             .filter_map(|r| {
                 let negotiated = negotiate(&binding.req.req, r.interface.version)?;
                 Some(ProviderRef {
@@ -589,12 +663,22 @@ impl ServiceHost {
         args: &Value,
         now: u64,
     ) -> Result<Value, ServiceError> {
+        // 0. Service composition is tenant-tier (X4/X9b): a shared-tier consumer
+        //    (no tenant) cannot broker tenant-scoped service calls in X9b-1;
+        //    deployed shared-service brokering is X9b-2. Treat it as not-enabled.
+        let Some(tenant) = consumer.tenant() else {
+            return Err(ServiceError::ConsumerNotEnabled {
+                tenant: TenantId::new("<shared>"),
+                consumer: consumer.plugin.clone(),
+            });
+        };
+
         // 1. Structural tenant isolation (X2): the consumer must be enabled for its
         //    tenant. A cross-tenant / uninstalled consumer is refused before any
         //    provider is even located.
-        if !self.caps.is_enabled(&consumer.tenant, &consumer.plugin) {
+        if !self.caps.is_enabled(tenant, &consumer.plugin) {
             self.record(BrokeredCall {
-                tenant: consumer.tenant.clone(),
+                tenant: tenant.clone(),
                 consumer: consumer.plugin.clone(),
                 provider: provider_id.to_string(),
                 interface: String::new(),
@@ -602,7 +686,7 @@ impl ServiceHost {
                 outcome: CallOutcome::DeniedNotEnabled,
             });
             return Err(ServiceError::ConsumerNotEnabled {
-                tenant: consumer.tenant.clone(),
+                tenant: tenant.clone(),
                 consumer: consumer.plugin.clone(),
             });
         }
@@ -611,10 +695,10 @@ impl ServiceHost {
         let reg = self
             .registrations
             .iter()
-            .find(|r| r.provider.plugin == provider_id && r.provider.tenant == consumer.tenant);
+            .find(|r| r.provider.plugin == provider_id && r.provider.tenant() == Some(tenant));
         let Some(reg) = reg else {
             self.record(BrokeredCall {
-                tenant: consumer.tenant.clone(),
+                tenant: tenant.clone(),
                 consumer: consumer.plugin.clone(),
                 provider: provider_id.to_string(),
                 interface: String::new(),
@@ -632,13 +716,13 @@ impl ServiceHost {
         //    this interface, and the versions must negotiate (same major).
         let binding = self.bindings.iter().find(|b| {
             b.consumer.plugin == consumer.plugin
-                && b.consumer.tenant == consumer.tenant
+                && b.consumer.tenant() == Some(tenant)
                 && b.req.interface == interface_name
         });
         let negotiated = binding.and_then(|b| negotiate(&b.req.req, reg.interface.version));
         let Some(negotiated) = negotiated else {
             self.record(BrokeredCall {
-                tenant: consumer.tenant.clone(),
+                tenant: tenant.clone(),
                 consumer: consumer.plugin.clone(),
                 provider: provider_id.to_string(),
                 interface: interface_name.clone(),
@@ -655,7 +739,7 @@ impl ServiceHost {
         // 4. Rate limit at the boundary (fixed window, deterministic `now`).
         {
             let key = (
-                consumer.tenant.clone(),
+                tenant.clone(),
                 consumer.plugin.clone(),
                 interface_name.clone(),
             );
@@ -671,7 +755,7 @@ impl ServiceHost {
                 }
                 if w.count >= limit.max_calls {
                     st.log.push(BrokeredCall {
-                        tenant: consumer.tenant.clone(),
+                        tenant: tenant.clone(),
                         consumer: consumer.plugin.clone(),
                         provider: provider_id.to_string(),
                         interface: negotiated_str.clone(),
@@ -704,7 +788,7 @@ impl ServiceHost {
         match outcome {
             Ok(value) => {
                 self.record(BrokeredCall {
-                    tenant: consumer.tenant.clone(),
+                    tenant: tenant.clone(),
                     consumer: consumer.plugin.clone(),
                     provider: provider_id.to_string(),
                     interface: negotiated_str,
@@ -715,7 +799,7 @@ impl ServiceHost {
             }
             Err(e) => {
                 self.record(BrokeredCall {
-                    tenant: consumer.tenant.clone(),
+                    tenant: tenant.clone(),
                     consumer: consumer.plugin.clone(),
                     provider: provider_id.to_string(),
                     interface: negotiated_str,
@@ -773,7 +857,7 @@ impl<'h> RegistryHandle<'h> {
             .registrations
             .iter()
             .filter(|r| {
-                r.provider.tenant == self.consumer.tenant && r.interface.name == self.interface
+                r.provider.tenant() == self.consumer.tenant() && r.interface.name == self.interface
             })
             .filter(|r| r.supports_repo.as_ref().map(|f| f(repo)).unwrap_or(true))
             .filter_map(|r| bound.iter().find(|p| p.plugin == r.provider.plugin).cloned())

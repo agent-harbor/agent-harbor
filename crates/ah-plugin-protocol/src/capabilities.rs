@@ -78,6 +78,81 @@ impl ScopeKind {
     }
 }
 
+/// The **tenancy tier** a contribution or service declares it runs in (X9b — the
+/// hybrid multi-tenant execution/state model, `Plugin-Framework.md` §"Shared and
+/// Tenant Tiers").
+///
+/// - [`TenancyScope::Tenant`] (the default, safest) — work that touches tenant
+///   secrets/data/config. It runs with a per-tenant [`CallContext`] and its state
+///   is tenant-namespaced (the X2 `(tenant, plugin, …)` keying). Its output
+///   belongs to that tenant only.
+/// - [`TenancyScope::Shared`] — tenant-agnostic work (a forge's public-metadata
+///   cache, connection/rate pools, static compute). It runs **once**, in a shared
+///   execution with **no tenant `CallContext`**, so it structurally cannot be
+///   granted or read tenant secrets/data. Its output is reusable across every
+///   tenant.
+///
+/// Absent or unrecognized `scope` defaults to `Tenant` — the additive, safe
+/// default that preserves the frozen-v1 contract.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum TenancyScope {
+    /// Tenant-agnostic; runs once with no tenant context; output shared.
+    Shared,
+    /// Tenant-scoped (default); runs per tenant with a tenant context.
+    #[default]
+    Tenant,
+}
+
+impl TenancyScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TenancyScope::Shared => "shared",
+            TenancyScope::Tenant => "tenant",
+        }
+    }
+
+    /// Parse a scope string (`shared`/`tenant`).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "shared" => Some(TenancyScope::Shared),
+            "tenant" => Some(TenancyScope::Tenant),
+            _ => None,
+        }
+    }
+
+    /// Read an optional `scope` field from a manifest contribution/service entry.
+    /// Missing or unrecognized ⇒ [`TenancyScope::Tenant`] (the safe default), so a
+    /// plugin that never declares `scope` behaves exactly as it did pre-X9b.
+    pub fn from_manifest(entry: &Value) -> Self {
+        entry
+            .get("scope")
+            .and_then(Value::as_str)
+            .and_then(Self::parse)
+            .unwrap_or_default()
+    }
+
+    pub fn is_shared(self) -> bool {
+        matches!(self, TenancyScope::Shared)
+    }
+}
+
+/// The namespace host-owned state is stored under, derived from a [`CallContext`].
+///
+/// Shared-tier state lives under [`StateNamespace::Shared`] — **not** tenant-keyed,
+/// so one shared computation's output is common to every tenant. Tenant-tier state
+/// lives under [`StateNamespace::Tenant`] — the X2 per-tenant keying, so tenant A's
+/// state is structurally invisible to tenant B.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StateNamespace {
+    /// The shared, tenant-agnostic namespace (one, common to all tenants).
+    Shared,
+    /// A single tenant's namespace.
+    Tenant(TenantId),
+}
+
 /// The capability grants a plugin was installed with, parsed from its manifest
 /// `capabilities` object. This is the immutable snapshot the broker took **at
 /// install**; every call-time check re-validates against it.
@@ -169,6 +244,32 @@ pub enum Capability {
     Poll,
 }
 
+impl Capability {
+    /// Whether this capability's backing resource is **tenant-keyed** — i.e. it
+    /// resolves `(tenant, plugin, …)` state and therefore requires a tenant to
+    /// key by. Every capability is tenant-scoped except [`Capability::Network`]
+    /// (allow-listed egress carries no tenant credential, so a shared, tenant-
+    /// agnostic execution may still reach public hosts).
+    ///
+    /// A shared-tier [`CallContext`] has no tenant, so the broker denies it every
+    /// tenant-scoped capability structurally: there is simply nothing to key by.
+    pub fn is_tenant_scoped(&self) -> bool {
+        !matches!(self, Capability::Network(_))
+    }
+
+    /// A stable grant-prompt / diagnostic label for this capability.
+    pub fn label(&self) -> String {
+        match self {
+            Capability::DataRead(scope) => format!("data.read:{}", scope.as_str()),
+            Capability::Timeseries => "timeseries".to_string(),
+            Capability::Secret(name) => format!("secrets:{name}"),
+            Capability::Network(host) => format!("network:{host}"),
+            Capability::Webhook => "webhook".to_string(),
+            Capability::Poll => "poll".to_string(),
+        }
+    }
+}
+
 /// Why a capability check was denied.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CapabilityError {
@@ -189,22 +290,82 @@ pub enum CapabilityError {
         plugin: PluginId,
         scope: &'static str,
     },
+    /// A **shared-tier** context tried to reach a tenant-scoped resource. A shared
+    /// execution has no tenant, so it cannot resolve tenant-keyed state — the
+    /// denial is structural (X9b), not a policy that could be forgotten. This is
+    /// what guarantees a shared tier can never be granted or read tenant
+    /// secrets/data/tenant-timeseries.
+    #[error(
+        "shared-tier plugin `{plugin}` cannot access tenant-scoped resource `{capability}` \
+         (a shared execution has no tenant to key by)"
+    )]
+    SharedContextDeniedTenantResource {
+        plugin: PluginId,
+        capability: String,
+    },
+    /// No shared install exists for this plugin — it is not enabled in the shared
+    /// tier. The shared-tier analog of [`CapabilityError::NotEnabledForTenant`].
+    #[error("plugin `{plugin}` is not enabled in the shared tier")]
+    SharedPluginNotEnabled { plugin: PluginId },
 }
 
-/// A resolved call context: which tenant's viewer is asking, on behalf of which
-/// plugin. Every capability-backed operation takes one of these; it is the
-/// single object that binds a request to a tenant.
+/// A resolved call context binding a request to a **tier** and a plugin. Every
+/// capability-backed operation takes one of these.
+///
+/// There are two tiers (X9b):
+///
+/// - **Tenant tier** ([`CallContext::new`]) — bound to one tenant. This is the X2
+///   context: it can resolve that tenant's grants and tenant-namespaced state.
+/// - **Shared tier** ([`CallContext::shared`]) — bound to **no** tenant. A shared
+///   context structurally cannot resolve tenant-keyed state, so the broker denies
+///   it every tenant-scoped capability. It exists to run tenant-agnostic work once
+///   and reuse the result across all tenants.
+///
+/// The `tenant` is private precisely so that "shared has no tenant" is a fact of
+/// the type, not a convention: there is no tenant field to read on a shared
+/// context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallContext {
-    pub tenant: TenantId,
+    tenant: Option<TenantId>,
     pub plugin: PluginId,
 }
 
 impl CallContext {
+    /// A **tenant-tier** context bound to `tenant` (the X2 constructor).
     pub fn new(tenant: TenantId, plugin: impl Into<PluginId>) -> Self {
         Self {
-            tenant,
+            tenant: Some(tenant),
             plugin: plugin.into(),
+        }
+    }
+
+    /// A **shared-tier** context with **no** tenant. The broker denies it every
+    /// tenant-scoped resource (secrets, `data.read`, tenant timeseries, …) because
+    /// there is no tenant to key by; only tenant-agnostic egress (`network`) and
+    /// shared-namespaced state are reachable.
+    pub fn shared(plugin: impl Into<PluginId>) -> Self {
+        Self {
+            tenant: None,
+            plugin: plugin.into(),
+        }
+    }
+
+    /// The bound tenant, or `None` for a shared-tier context.
+    pub fn tenant(&self) -> Option<&TenantId> {
+        self.tenant.as_ref()
+    }
+
+    /// Whether this is a shared-tier (tenant-agnostic) context.
+    pub fn is_shared(&self) -> bool {
+        self.tenant.is_none()
+    }
+
+    /// The state namespace this context reads/writes: the shared namespace for a
+    /// shared context, or the bound tenant's namespace for a tenant context.
+    pub fn namespace(&self) -> StateNamespace {
+        match &self.tenant {
+            Some(t) => StateNamespace::Tenant(t.clone()),
+            None => StateNamespace::Shared,
         }
     }
 }
@@ -219,6 +380,10 @@ impl CallContext {
 #[derive(Debug, Default, Clone)]
 pub struct CapabilityBroker {
     installs: BTreeMap<(TenantId, PluginId), CapabilityGrants>,
+    /// Shared-tier installs, keyed by plugin **only** — there is no tenant in the
+    /// shared tier, so a shared install is common to the one shared execution and
+    /// never resolves any tenant's state (X9b).
+    shared_installs: BTreeMap<PluginId, CapabilityGrants>,
 }
 
 impl CapabilityBroker {
@@ -252,6 +417,35 @@ impl CapabilityBroker {
         );
     }
 
+    /// Install a plugin's **shared-tier** grants (keyed by plugin only, no
+    /// tenant). Even a shared install carrying `secrets`/`data` grants can never
+    /// exercise them: [`Self::authorize`] denies every tenant-scoped capability to
+    /// a shared context regardless of what its grants say — the shared tier's
+    /// tenant-blindness is structural, not grant-driven.
+    pub fn install_shared(&mut self, plugin: impl Into<PluginId>, grants: CapabilityGrants) {
+        self.shared_installs.insert(plugin.into(), grants);
+    }
+
+    /// Convenience: install shared-tier grants straight from a manifest
+    /// `capabilities` object.
+    pub fn install_shared_from_manifest(
+        &mut self,
+        plugin: impl Into<PluginId>,
+        capabilities: &Value,
+    ) {
+        self.install_shared(plugin, CapabilityGrants::from_manifest(capabilities));
+    }
+
+    /// Whether `plugin` is enabled in the shared tier.
+    pub fn is_shared_enabled(&self, plugin: &str) -> bool {
+        self.shared_installs.contains_key(plugin)
+    }
+
+    /// Uninstall a plugin's shared-tier install. Returns whether a row was removed.
+    pub fn remove_shared(&mut self, plugin: &str) -> bool {
+        self.shared_installs.remove(plugin).is_some()
+    }
+
     /// Whether `plugin` is enabled (installed) for `tenant`.
     pub fn is_enabled(&self, tenant: &TenantId, plugin: &str) -> bool {
         self.installs.contains_key(&(tenant.clone(), plugin.to_string()))
@@ -276,23 +470,45 @@ impl CapabilityBroker {
             .collect()
     }
 
-    /// Look up the grants for an install, or `None` if the plugin is not enabled
-    /// for the tenant.
+    /// Look up the grants for a context. For a tenant context this is the
+    /// `(tenant, plugin)` install; for a shared context it is the shared install
+    /// keyed by plugin only. `None` when the plugin is not enabled in that tier.
     pub fn grants(&self, ctx: &CallContext) -> Option<&CapabilityGrants> {
-        self.installs.get(&(ctx.tenant.clone(), ctx.plugin.clone()))
+        match ctx.tenant() {
+            Some(tenant) => self.installs.get(&(tenant.clone(), ctx.plugin.clone())),
+            None => self.shared_installs.get(&ctx.plugin),
+        }
     }
 
     /// The single authorization choke point: re-check a capability at call time
     /// against the install's grants. Returns the resolved grants on success so a
     /// caller can proceed without a second lookup.
+    ///
+    /// **Shared-tier structural denial (X9b):** a shared context (no tenant) is
+    /// refused every tenant-scoped capability *before* any grant is consulted —
+    /// there is no tenant to key the resource by. Only tenant-agnostic egress
+    /// (`network`) is reachable from a shared context. A tenant context keeps the
+    /// exact X2 behavior.
     pub fn authorize(
         &self,
         ctx: &CallContext,
         capability: &Capability,
     ) -> Result<&CapabilityGrants, CapabilityError> {
-        let grants = self.grants(ctx).ok_or_else(|| CapabilityError::NotEnabledForTenant {
-            tenant: ctx.tenant.clone(),
-            plugin: ctx.plugin.clone(),
+        if ctx.is_shared() && capability.is_tenant_scoped() {
+            return Err(CapabilityError::SharedContextDeniedTenantResource {
+                plugin: ctx.plugin.clone(),
+                capability: capability.label(),
+            });
+        }
+
+        let grants = self.grants(ctx).ok_or_else(|| match ctx.tenant() {
+            Some(tenant) => CapabilityError::NotEnabledForTenant {
+                tenant: tenant.clone(),
+                plugin: ctx.plugin.clone(),
+            },
+            None => CapabilityError::SharedPluginNotEnabled {
+                plugin: ctx.plugin.clone(),
+            },
         })?;
 
         match capability {

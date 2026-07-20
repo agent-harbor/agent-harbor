@@ -41,7 +41,13 @@ impl SecretStore {
         name: &str,
     ) -> Result<Option<&str>, CapabilityError> {
         broker.authorize(ctx, &Capability::Secret(name.to_string()))?;
-        Ok(self.secrets.get(&(ctx.tenant.clone(), name.to_string())).map(String::as_str))
+        // `authorize` denies a shared context every tenant-scoped capability, so a
+        // context that reaches here always carries a tenant. Secrets are inherently
+        // tenant-scoped — there is no shared secret store.
+        let Some(tenant) = ctx.tenant() else {
+            return Ok(None);
+        };
+        Ok(self.secrets.get(&(tenant.clone(), name.to_string())).map(String::as_str))
     }
 }
 

@@ -105,11 +105,12 @@ impl TimeseriesStore {
         params: &TimeseriesAppendParams,
     ) -> Result<usize, CapabilityError> {
         broker.authorize(ctx, &Capability::Timeseries)?;
-        let key = (
-            ctx.tenant.clone(),
-            ctx.plugin.clone(),
-            params.series.clone(),
-        );
+        // Timeseries is a tenant-scoped resource, so `authorize` has already denied
+        // any shared context: a context reaching here always carries a tenant.
+        let Some(tenant) = ctx.tenant() else {
+            return Ok(0);
+        };
+        let key = (tenant.clone(), ctx.plugin.clone(), params.series.clone());
         let bucket = self.series.entry(key).or_default();
         let n = params.points.len();
         for p in &params.points {
@@ -130,11 +131,17 @@ impl TimeseriesStore {
     ) -> Result<TimeseriesResult, CapabilityError> {
         broker.authorize(ctx, &Capability::Timeseries)?;
         let scope_kind = ScopeKind::parse(&params.scope).unwrap_or(ScopeKind::Global);
-        let key = (
-            ctx.tenant.clone(),
-            ctx.plugin.clone(),
-            params.series.clone(),
-        );
+        // Tenant-scoped: a shared context was already denied by `authorize`.
+        let Some(tenant) = ctx.tenant() else {
+            return Ok(TimeseriesResult {
+                series: params.series.clone(),
+                scope: params.scope.clone(),
+                points: Vec::new(),
+                aggregate: 0.0,
+                rollup: params.rollup.clone().unwrap_or_else(|| "sum".to_string()),
+            });
+        };
+        let key = (tenant.clone(), ctx.plugin.clone(), params.series.clone());
 
         let mut selected: Vec<&StoredPoint> = self
             .series

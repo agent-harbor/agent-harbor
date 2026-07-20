@@ -27,7 +27,12 @@
  * `service/invoke` / `service/result` wire are preserved, not rejected.
  */
 
-import { CapabilityBroker, type CallContext } from './capabilities.js';
+import {
+  CapabilityBroker,
+  type CallContext,
+  type TenancyScope,
+  tenancyScopeFromManifest,
+} from './capabilities.js';
 import { validateMessage, type Message } from './protocol.js';
 
 // ---------------------------------------------------------------------------
@@ -157,6 +162,59 @@ export function parseProvides(manifest: unknown): ProvideDeclaration[] {
   return out;
 }
 
+/** A `provides`/`consumes` entry paired with its declared tenancy scope (X9b). */
+export interface ScopedProvide {
+  decl: ProvideDeclaration;
+  scope: TenancyScope;
+}
+export interface ScopedConsume {
+  req: ConsumeRequirement;
+  scope: TenancyScope;
+}
+
+/**
+ * Parse `provides` entries with their optional per-service `scope` field
+ * (`'shared'` | `'tenant'`; default `'tenant'`). Additive over
+ * {@link parseProvides}: a manifest that never sets `scope` yields every service
+ * at `'tenant'`, exactly as before.
+ */
+export function parseProvidesScoped(manifest: unknown): ScopedProvide[] {
+  const provides = (manifest as Record<string, unknown>)?.['provides'];
+  if (!Array.isArray(provides)) return [];
+  const out: ScopedProvide[] = [];
+  for (const raw of provides) {
+    const e = raw as Record<string, unknown>;
+    const name = typeof e['interface'] === 'string' ? (e['interface'] as string) : undefined;
+    if (!name) continue;
+    const version = typeof e['version'] === 'string' ? (e['version'] as string) : '1.0';
+    const iface = parseServiceInterface(`${name}@${version}`);
+    if (!iface) continue;
+    const implName = typeof e['impl'] === 'string' ? (e['impl'] as string) : name;
+    out.push({ decl: { interface: iface, implName }, scope: tenancyScopeFromManifest(raw) });
+  }
+  return out;
+}
+
+/** Parse `consumes` entries with their optional per-service `scope`. */
+export function parseConsumesScoped(manifest: unknown): ScopedConsume[] {
+  const consumes = (manifest as Record<string, unknown>)?.['consumes'];
+  if (!Array.isArray(consumes)) return [];
+  const out: ScopedConsume[] = [];
+  for (const raw of consumes) {
+    const e = raw as Record<string, unknown>;
+    const iface = typeof e['interface'] === 'string' ? (e['interface'] as string) : undefined;
+    if (!iface) continue;
+    const req = parseVersionReq(typeof e['version'] === 'string' ? (e['version'] as string) : '^1');
+    if (!req) continue;
+    const card = e['cardinality'] === 'one' ? 'one' : 'many';
+    out.push({
+      req: { interface: iface, req, cardinality: card },
+      scope: tenancyScopeFromManifest(raw),
+    });
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // A minimal secret store (mirrors the Rust X2 SecretStore) so JS provider
 // handlers can hold and read their own credential, and the broker can prove a
@@ -179,6 +237,9 @@ export class SecretStore {
   ): { ok: true; value?: string } | { ok: false; reason: string } {
     const auth = broker.authorize(ctx, { kind: 'secret', name });
     if (!auth.ok) return { ok: false, reason: auth.reason };
+    // Secrets are tenant-scoped; `authorize` denies a shared context, so a context
+    // reaching here always carries a tenant.
+    if (ctx.tenant === undefined) return { ok: true };
     const value = this.secrets.get(this.key(ctx.tenant, name));
     return value === undefined ? { ok: true } : { ok: true, value };
   }
@@ -313,6 +374,9 @@ export class ServiceHost {
 
   /** Resolve a consumer to a registry handle for an interface it consumes. */
   resolve(consumer: CallContext, iface: string): RegistryHandle | undefined {
+    // Service composition is tenant-tier (X4/X9b); a shared-tier consumer gets no
+    // registry handle (deployed shared-service brokering is X9b-2).
+    if (consumer.tenant === undefined) return undefined;
     if (!this.caps.isEnabled(consumer.tenant, consumer.plugin)) return undefined;
     const binding = this.bindings.find(
       b => ctxEq(b.consumer, consumer) && b.req.interface === iface,
@@ -323,6 +387,7 @@ export class ServiceHost {
 
   /** The registered providers of `iface` a consumer is bound to (negotiated). */
   matchingProviders(consumer: CallContext, iface: string): ProviderRef[] {
+    if (consumer.tenant === undefined) return [];
     const binding = this.bindings.find(
       b => ctxEq(b.consumer, consumer) && b.req.interface === iface,
     );
@@ -363,10 +428,20 @@ export class ServiceHost {
     args: unknown,
     now: number,
   ): InvokeResult {
+    // 0. Service composition is tenant-tier (X4/X9b): a shared-tier consumer (no
+    //    tenant) cannot broker tenant-scoped service calls in X9b-1.
+    const tenant = consumer.tenant;
+    if (tenant === undefined) {
+      return {
+        ok: false,
+        reason: 'denied-not-enabled',
+        detail: `shared-tier consumer ${consumer.plugin} cannot broker tenant-scoped service calls`,
+      };
+    }
     // 1. Structural tenant isolation (X2): consumer must be enabled.
-    if (!this.caps.isEnabled(consumer.tenant, consumer.plugin)) {
+    if (!this.caps.isEnabled(tenant, consumer.plugin)) {
       this.log.push({
-        tenant: consumer.tenant,
+        tenant,
         consumer: consumer.plugin,
         provider: providerId,
         interface: '',
@@ -376,16 +451,16 @@ export class ServiceHost {
       return {
         ok: false,
         reason: 'denied-not-enabled',
-        detail: `consumer ${consumer.plugin} not enabled for tenant ${consumer.tenant}`,
+        detail: `consumer ${consumer.plugin} not enabled for tenant ${tenant}`,
       };
     }
     // 2. Locate a provider under this tenant.
     const reg = this.registrations.find(
-      r => r.provider.plugin === providerId && r.provider.tenant === consumer.tenant,
+      r => r.provider.plugin === providerId && r.provider.tenant === tenant,
     );
     if (!reg) {
       this.log.push({
-        tenant: consumer.tenant,
+        tenant: tenant,
         consumer: consumer.plugin,
         provider: providerId,
         interface: '',
@@ -399,13 +474,13 @@ export class ServiceHost {
     const binding = this.bindings.find(
       b =>
         b.consumer.plugin === consumer.plugin &&
-        b.consumer.tenant === consumer.tenant &&
+        b.consumer.tenant === tenant &&
         b.req.interface === ifaceName,
     );
     const neg = binding ? negotiateInterface(binding.req.req, reg.interface.version) : undefined;
     if (!neg) {
       this.log.push({
-        tenant: consumer.tenant,
+        tenant: tenant,
         consumer: consumer.plugin,
         provider: providerId,
         interface: ifaceName,
@@ -420,7 +495,7 @@ export class ServiceHost {
     }
     const negStr = `${ifaceName}@${versionString(neg)}`;
     // 4. Rate limit (fixed window, deterministic `now`).
-    const key = limitKey(consumer.tenant, consumer.plugin, ifaceName);
+    const key = limitKey(tenant, consumer.plugin, ifaceName);
     const limit = this.limits.get(key);
     if (limit) {
       let w = this.windows.get(key);
@@ -434,7 +509,7 @@ export class ServiceHost {
       }
       if (w.count >= limit.maxCalls) {
         this.log.push({
-          tenant: consumer.tenant,
+          tenant: tenant,
           consumer: consumer.plugin,
           provider: providerId,
           interface: negStr,
@@ -453,7 +528,7 @@ export class ServiceHost {
         args,
       );
       this.log.push({
-        tenant: consumer.tenant,
+        tenant: tenant,
         consumer: consumer.plugin,
         provider: providerId,
         interface: negStr,
@@ -463,7 +538,7 @@ export class ServiceHost {
       return { ok: true, value };
     } catch (e) {
       this.log.push({
-        tenant: consumer.tenant,
+        tenant: tenant,
         consumer: consumer.plugin,
         provider: providerId,
         interface: negStr,

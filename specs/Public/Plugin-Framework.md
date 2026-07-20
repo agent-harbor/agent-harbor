@@ -358,6 +358,54 @@ The `timeseries` capability is the one that makes "time series for X" cheap for
 _every_ plugin: a plugin computes and stores a view, it does not reinvent
 collection, storage, retention, or rollup.
 
+## Shared and Tenant Tiers (EXPERIMENTAL)
+
+A plugin declares, per contribution and per service, an optional
+`scope: "shared" | "tenant"` (default `"tenant"` — the safest). This partitions
+its work into two host **execution tiers**:
+
+- **Shared tier** — tenant-agnostic work: a forge's public-metadata cache,
+  connection/rate pools, static compute. It runs **once**, in a single shared
+  execution with **no tenant `CallContext`**, so it structurally _cannot_ be
+  granted or read tenant secrets/data. Its output is reusable across every
+  tenant.
+- **Tenant tier** — work that touches tenant secrets/data/config. It runs with a
+  per-tenant `CallContext{tenant}` and its state is **tenant-namespaced** (the
+  same `(tenant, plugin, …)` keying the capability layer already uses). Its
+  output belongs to that tenant only.
+
+The tier is a property of the `CallContext`, not a convention: a shared context
+(`CallContext::shared(plugin)`) has **no** tenant field to read, while a tenant
+context (`CallContext::new(tenant, plugin)`) carries one. The capability broker
+uses this fact to make the shared tier's tenant-blindness **structural**:
+
+- **Broker denial.** For a shared context, the broker denies every _tenant-scoped_
+  capability — `secrets`, `data.read`, `timeseries`, and every other capability
+  whose backing state is tenant-keyed — _before any grant is consulted_. A shared
+  execution has no tenant, so there is nothing to key the resource by; the denial
+  is not a policy that could be forgotten. Only tenant-agnostic egress
+  (`network`, which carries no tenant credential) is reachable from the shared
+  tier, so it can still do useful public work. Even a shared install that was
+  _granted_ `secrets`/`data` can never exercise them.
+- **State partitioning.** Host-owned plugin state is keyed by a state namespace:
+  the one **shared** namespace (not tenant-keyed, common to all tenants) or a
+  per-**tenant** namespace (isolated, the tenant-tier keying). A tenant read
+  layers its own namespace over the common shared namespace (shared is read-only
+  from a tenant context); a shared read sees only shared state. So one shared
+  computation serves every tenant, while tenant A's state remains invisible to
+  tenant B — isolation is in the key, not a filter.
+
+**Host wiring.** The host runs a plugin's shared-scope contributions/services in
+one shared execution (no tenant) and its tenant-scope work per tenant. The
+simplest correct model: a shared context (no tenant) for the shared units and a
+per-tenant context for the tenant units; the shared unit's output is published
+to the shared state namespace and reused by each tenant. Everything stays behind
+the off-by-default `experimental.plugins` gate.
+
+`scope` is an **additive, optional** manifest field: a plugin that never declares
+it behaves exactly as before (every contribution/service is `tenant`-tier),
+preserving the frozen v1 contract and unknown-field preservation.
+
 ## Manifest
 
 A static declaration, VS Code-style. (Packaging format — a `package.json` field

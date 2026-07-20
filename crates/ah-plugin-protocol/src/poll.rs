@@ -96,7 +96,11 @@ impl<S: CursorStore> PollScheduler<S> {
         items: &[PollItem],
     ) -> Result<Vec<PollItem>, CapabilityError> {
         broker.authorize(ctx, &Capability::Poll)?;
-        let key = Self::cursor_key(&ctx.tenant, &ctx.plugin, source_name);
+        // Poll cursors are tenant-keyed, so `authorize` denied any shared context.
+        let Some(tenant) = ctx.tenant() else {
+            return Ok(Vec::new());
+        };
+        let key = Self::cursor_key(tenant, &ctx.plugin, source_name);
         let cursor = self.store.load(&key).unwrap_or_default();
 
         let mut fresh: Vec<PollItem> =
@@ -117,7 +121,10 @@ impl<S: CursorStore> PollScheduler<S> {
 
     /// The current durable watermark for a source (diagnostics/tests).
     pub fn watermark(&self, ctx: &CallContext, source_name: &str) -> u64 {
-        let key = Self::cursor_key(&ctx.tenant, &ctx.plugin, source_name);
+        let Some(tenant) = ctx.tenant() else {
+            return 0;
+        };
+        let key = Self::cursor_key(tenant, &ctx.plugin, source_name);
         self.store.load(&key).unwrap_or_default().watermark
     }
 }

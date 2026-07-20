@@ -38,6 +38,7 @@ pub mod sanitize;
 pub mod schema;
 pub mod secrets;
 pub mod services;
+pub mod shared;
 pub mod slot;
 pub mod timeseries;
 pub mod webhook;
@@ -47,7 +48,7 @@ pub use activity::{
 };
 pub use capabilities::{
     CallContext, Capability, CapabilityBroker, CapabilityError, CapabilityGrants, PluginId,
-    ScopeKind, TenantId,
+    ScopeKind, StateNamespace, TenancyScope, TenantId,
 };
 pub use conformance::{
     BreakKind, BreakingChange, CONTRACT_MAJOR, CONTRACT_MINOR, Compatibility, ConformanceReport,
@@ -56,7 +57,9 @@ pub use conformance::{
     run_conformance,
 };
 pub use container::{PanelContainer, Scope};
-pub use extensions::{DeploymentTier, ExtensionPoint, PluginTargets, Tier};
+pub use extensions::{
+    DeploymentTier, ExtensionPoint, PluginTargets, ScopedContribution, Tier, scoped_contributions,
+};
 pub use host_data::{AnalyticsRollup, RollupCounter, RollupSample, TenantAnalytics};
 pub use inbox::{
     ActionOutcome, HeldItem, InboxActionKind, InboxItemState, InboxModel, ItemSource, Urgency,
@@ -90,9 +93,12 @@ pub use secrets::SecretStore;
 pub use services::{
     BrokeredCall, CallOutcome, Cardinality, ConsumeRequirement, InterfaceVersion,
     ProvideDeclaration, ProviderContext, ProviderHandler, ProviderRef, RateLimit, RegistryHandle,
-    RepoRef, ServiceError, ServiceHost, ServiceInterface, ServiceInvokeParams, ServiceResultParams,
-    SupportsRepo, VersionReq, negotiate as negotiate_interface, parse_consumes, parse_provides,
+    RepoRef, ScopedConsume, ScopedProvide, ServiceError, ServiceHost, ServiceInterface,
+    ServiceInvokeParams, ServiceResultParams, SupportsRepo, VersionReq,
+    negotiate as negotiate_interface, parse_consumes, parse_consumes_scoped, parse_provides,
+    parse_provides_scoped,
 };
+pub use shared::HostStateStore;
 pub use slot::{PlacedSlot, SlotLocation, clamp_frame_text, place_slot};
 pub use timeseries::{QueriedPoint, StoredPoint, TimeseriesResult, TimeseriesStore};
 pub use webhook::{WEBHOOK_SIGNATURE_HEADER, WebhookError, verify_webhook};

@@ -19,6 +19,7 @@ export * from './extension-points.js';
 export * from './inbox.js';
 export * from './activity.js';
 export * from './services.js';
+export * from './scope.js';
 export * from './live-services.js';
 export * from './conformance.js';
 export * from './marketplace.js';

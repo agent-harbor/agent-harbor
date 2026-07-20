@@ -106,7 +106,7 @@
     },
     "PluginManifest": {
       "type": "object",
-      "description": "The static manifest for one loaded plugin. additionalProperties is true so newer-minor manifest fields survive round-trips unmodified.",
+      "description": "The static manifest for one loaded plugin. additionalProperties is true so newer-minor manifest fields survive round-trips unmodified. Contributions (under `contributes`) and services (under `provides`/`consumes`) may each carry an optional `scope` (see TenancyScope) selecting the shared or tenant execution tier; absent means `tenant`.",
       "required": ["id", "version"],
       "properties": {
         "id": { "type": "string" },
@@ -126,9 +126,16 @@
       "properties": {
         "id": { "type": "string" },
         "title": { "type": "string" },
-        "minSize": { "$ref": "#/$defs/Size" }
+        "minSize": { "$ref": "#/$defs/Size" },
+        "scope": { "$ref": "#/$defs/TenancyScope" }
       },
       "additionalProperties": true
+    },
+    "TenancyScope": {
+      "description": "The tenancy tier a contribution or service runs in (X9b, additive & optional; default \"tenant\"). \"tenant\": work touches tenant secrets/data/config, runs per-tenant with a tenant CallContext, and its state is tenant-namespaced. \"shared\": tenant-agnostic work that runs once in a shared execution with no tenant context and whose output is reusable across every tenant. Any manifest contribution or provides/consumes entry may carry this optional field.",
+      "type": "string",
+      "enum": ["shared", "tenant"],
+      "default": "tenant"
     },
     "Size": {
       "type": "object",

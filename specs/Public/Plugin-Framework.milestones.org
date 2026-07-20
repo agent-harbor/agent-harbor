@@ -348,3 +348,45 @@
       file: crates/ah-rest-server/tests/plugin_activity_autofeed.rs
       description: X9a — closes the X8 commercial-activity residual. Adds a real commercial =work-activity= plugin fixture (js-libs/plugin-host/tests/fixtures/plugins-live-activity, targeting the commercial activity-feed extension point and pushing informational activity/item s) and drives it end-to-end through the X8a PluginHostSupervisor + the real serve.ts host + the X7b/X8 activity relay. With experimental.plugins + the commercial capability ON, the supervised host loads the plugin in a real worker_thread, streams each activity/item up its stdout, and the supervisor feeds them through the frozen host-ordered + host-sanitized build_activity_feed into the shared PluginFrameHub, so a live SSE client reads the activity cards off GET /api/v1/plugin/activity with NO test push — host-ordered (the sortKey=1 review item leads the sortKey=2 issue item pushed first) and sanitized (no ANSI). A companion case proves that on OSS (commercial off) the activity route is 404 (never fetched) AND the supervised host tier-gates the commercial plugin out before spawning any worker (deploymentAdmitsPlugin in serve.ts), so nothing is ever emitted.
       status: passing
+
+** X9: Multi-Tenant Execution/State Model
+   :PROPERTIES:
+   :status: in_progress
+   :external_prereqs: X8
+   :END:
+
+   Two follow-ups on top of the deployed system. X9a (completed) closed the two
+   X8 residuals — the crossterm-PTY dashboard loop and the commercial-activity
+   auto-feed (see the X8 Verification entries =test_real_dashboard_loop_composites_live_plugin_panel_under_pty=
+   and =test_commercial_activity_autofeeds_from_supervised_host=). X9b introduces
+   the **hybrid multi-tenant execution/state model**: a plugin declares, per
+   contribution and per service, a =scope: "shared" | "tenant"= (default
+   =tenant=, the safest). The host runs two tiers — a **shared tier**
+   (tenant-agnostic work that runs ONCE with no tenant =CallContext=, so it
+   structurally cannot be granted or read tenant secrets/data, and whose output is
+   reusable across every tenant) and a **tenant tier** (work touching tenant
+   secrets/data/config that runs per-tenant with a tenant =CallContext= and
+   tenant-namespaced state — the X2 keying). X9b-1 (this pass) is the
+   host-model/contract level; X9b-2 is the deployed tenant-aware wiring.
+
+*** Deliverables
+    - [X] X9b-1 Scope model + shared/tenant tiers (host-model/contract level).
+      - [X] =scope= in the manifest/contract: an optional =scope: "shared" | "tenant"= (default =tenant=) parsed on contributions and services. Added to the Rust types (=TenancyScope=, =scoped_contributions=, =parse_provides_scoped= / =parse_consumes_scoped=), the shared JSON Schema (a =TenancyScope= =$def= + an optional =scope= on =PanelContribution=, additive), and the JS mirror (=tenancyScopeFromManifest=, =parseProvidesScoped= / =parseConsumesScoped=, =scopedUnits=). Frozen-v1 additive discipline preserved — =scope= is a new optional field, unknown-field preservation intact; the v1 baseline was deliberately re-blessed for the additive schema =$def= (only =schema_sha256= changed) and the X6 freeze/conformance tests still pass.
+      - [X] Shared-tier execution context: =CallContext::shared(plugin)= (no tenant) alongside the existing tenant =CallContext::new(tenant, plugin)=. The =CapabilityBroker= DENIES every tenant-scoped resource (secrets, =data.read=, timeseries, and every other tenant-keyed capability) to a shared context structurally — a shared call has no tenant, so it cannot resolve tenant-keyed state (new =CapabilityError::SharedContextDeniedTenantResource=); only tenant-agnostic egress (=network=) is reachable. A tenant-tier call keeps the exact X2 behavior. Shared installs are keyed by plugin only (=install_shared=).
+      - [X] Shared vs tenant state partitioning: a tier-partitioned =HostStateStore= keyed by =StateNamespace= (=Shared= | =Tenant(tenant)=, derived from the =CallContext=). Shared-tier state lives under one shared namespace (common to all tenants); tenant-tier state stays tenant-namespaced (X2 isolation). A tenant read layers its own namespace over the common shared namespace (shared is read-only from a tenant context); a shared read sees only shared state.
+      - [X] Host wiring (model level): =planExecutions= turns a plugin's declared scopes + a tenant set into the concrete executions — ONE shared execution (no tenant) for all shared-scope units, and one per-tenant execution for the tenant-scope units; the simplest correct model (a shared context with no tenant for shared units, a per-tenant context for tenant units). Everything stays behind =experimental.plugins=. Deployed tenant-aware worker wiring is X9b-2.
+    - [ ] X9b-2 Deployed tenant-aware path: wire the shared/tenant tiers into the deployed supervised host (=serve.ts= / =live-services=) so a real deployment runs a plugin's shared-scope work in one shared worker and its tenant-scope work per tenant, plus the runtime per-tenant enablement isolation test (a plugin enabled for tenant A never executes/streams for tenant B on the live path).
+
+*** Verification
+    - test_name: test_shared_scope_runs_once_without_tenant_context
+      file: crates/ah-plugin-protocol/tests/scope_model.rs
+      description: A shared-scope service (parsed from a manifest with =scope: "shared"=) runs in a SINGLE shared execution with no tenant =CallContext=; a computation counter proves it executes exactly once, and its one result (written to the shared state namespace) is read back identically by tenant A and tenant B — one computation serves every tenant, not two separate runs. The JS mirror (=js-libs/plugin-host/tests/scope.test.ts=) additionally asserts =planExecutions= produces exactly one shared (no-tenant) execution across a two-tenant set.
+      status: passing
+    - test_name: test_shared_tier_cannot_read_tenant_secrets_or_data
+      file: crates/ah-plugin-protocol/tests/scope_model.rs
+      description: A shared =CallContext= is DENIED tenant secrets, =data.read=, and tenant timeseries at the =CapabilityBroker= (=SharedContextDeniedTenantResource=) — proven with real denied =SecretStore::get= / =TenantAnalytics::query= / =TimeseriesStore::append=/=query= attempts AND direct =authorize= checks, even when the shared install was GRANTED those caps (the denial is structural, not grant-driven). A tenant =CallContext= reads its own secret/data/timeseries successfully, and a shared context may still reach an allow-listed public host (=network=). Mirrored in the JS host.
+      status: passing
+    - test_name: test_tenant_scope_state_isolated_across_tenants
+      file: crates/ah-plugin-protocol/tests/scope_model.rs
+      description: Tenant-tier state written under tenant A (both a timeseries append and a =HostStateStore= write) is invisible to tenant B — B's query returns empty and there is no =(tenant-b, …)= namespace at all (isolation is in the key, extending X2 to the scoped model). Shared-tier state written once (no tenant) is common to both A and B via the tenant-over-shared read fallback, and a tenant write cannot mutate the shared partition. Mirrored in the JS host.
+      status: passing

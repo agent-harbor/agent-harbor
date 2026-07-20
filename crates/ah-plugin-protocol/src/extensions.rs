@@ -20,6 +20,7 @@
 //! absent. A commercial contribution on OSS is therefore never loaded, fetched, or
 //! rendered — not merely hidden.
 
+use crate::capabilities::TenancyScope;
 use serde_json::Value;
 
 /// The tier a surface (and thus a contribution targeting it) belongs to.
@@ -149,6 +150,46 @@ impl PluginTargets {
     pub fn is_commercial(&self) -> bool {
         self.points().iter().any(|p| p.tier() == Tier::Commercial)
     }
+}
+
+/// One parsed contribution entry with its extension point and declared
+/// **tenancy scope** (X9b). The scope decides which tier the host runs the
+/// contribution in: `shared` (once, tenant-agnostic, its rendered/computed output
+/// reused across tenants) or `tenant` (per-tenant, the default).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedContribution {
+    /// The extension point this entry targets.
+    pub point: ExtensionPoint,
+    /// The contribution `id`, if the entry carried one.
+    pub id: Option<String>,
+    /// The declared tenancy scope (default [`TenancyScope::Tenant`]).
+    pub scope: TenancyScope,
+}
+
+/// Parse every contribution in a manifest's `contributes` object, pairing each
+/// with its declared `scope` (`"shared"` | `"tenant"`; default `tenant`).
+///
+/// Additive and forward-compatible: an entry that never sets `scope` is reported
+/// at [`TenancyScope::Tenant`], preserving pre-X9b behavior. Entries under unknown
+/// `contributes` keys are ignored.
+pub fn scoped_contributions(manifest: &Value) -> Vec<ScopedContribution> {
+    let Some(contributes) = manifest.get("contributes").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for point in ExtensionPoint::all() {
+        let Some(entries) = contributes.get(point.manifest_key()).and_then(Value::as_array) else {
+            continue;
+        };
+        for entry in entries {
+            out.push(ScopedContribution {
+                point,
+                id: entry.get("id").and_then(Value::as_str).map(str::to_string),
+                scope: TenancyScope::from_manifest(entry),
+            });
+        }
+    }
+    out
 }
 
 /// The tier of the running deployment: OSS core, or the commercial platform.
