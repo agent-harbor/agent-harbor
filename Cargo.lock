@@ -978,6 +978,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -1746,6 +1747,15 @@ dependencies = [
  "thiserror 1.0.69",
  "toml 0.8.2",
  "tracing",
+]
+
+[[package]]
+name = "ah-es-observer"
+version = "0.4.0"
+dependencies = [
+ "ah-cmdtrace-allowlist",
+ "ah-command-trace-proto",
+ "cc",
 ]
 
 [[package]]
