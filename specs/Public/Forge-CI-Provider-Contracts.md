@@ -327,6 +327,28 @@ Recorded API-response fixtures follow the framework's data-management rules:
 prefer a small generator where the shape is regular; keep normalized-model
 goldens (text, diffable) in-repo; annex only large raw captures.
 
+### Reference implementations (X9c)
+
+Real, live-API-capable provider plugins implementing these frozen contracts live
+under `js-libs/plugin-host/tests/fixtures/plugins-live-x9c/`:
+
+- `github` / `gitlab` — real `forge.provider@1` plugins that make genuine GitHub
+  REST and GitLab REST (v4) calls (authenticated with the
+  provider-owned `github_token` / `gitlab_token` secret), following Link-header /
+  `X-Next-Page` pagination and respecting `X-RateLimit-*` / `Retry-After` /
+  `429` backoff, then normalizing actual API response JSON into the model above.
+- `github-actions` — a real `ci.provider@1` plugin: runs/jobs with durations,
+  current status per workflow, and `fetchMetrics` that downloads and unzips a run
+  artifact to ingest `.ah/metrics/*.jsonl` into `MetricRecord` per-file series.
+
+Each provider uses an **injectable HTTP transport seam** (`http.mjs`): production
+uses real `fetch`; tests replay recorded API responses (matched by method + URL,
+sequencing paginated follows and rate-limit retries) so conformance is verified
+deterministically with no live network. The `github` and `gitlab` providers
+normalize to the identical frozen shape, and the platform-agnostic `repo-stats`
+aggregator composes over all three **unchanged** — the concrete proof that adding
+a forge/CI system is a new provider package and no aggregator change.
+
 ## Open questions
 
 Decisions locked during design review:

@@ -1,0 +1,69 @@
+[
+  {
+    "method": "GET",
+    "url": "https://gitlab.com/api/v4/projects?membership=true&per_page=100&order_by=path&sort=asc",
+    "status": 200,
+    "headers": { "content-type": "application/json", "x-next-page": "" },
+    "body": [
+      { "id": 42, "path": "infra", "name": "infra", "path_with_namespace": "acme/infra", "namespace": { "path": "acme", "full_path": "acme" } }
+    ]
+  },
+  {
+    "method": "GET",
+    "url": "https://gitlab.com/api/v4/projects/42/repository/commits?per_page=2",
+    "status": 200,
+    "headers": { "content-type": "application/json", "x-next-page": "2", "x-page": "1", "ratelimit-remaining": "590" },
+    "body": [
+      { "id": "g1", "short_id": "g1", "title": "Wire pipeline", "author_name": "Erin", "author_email": "erin@acme.dev", "created_at": "2026-07-12T09:00:00Z" },
+      { "id": "g2", "short_id": "g2", "title": "Add lint job", "author_name": "Frank", "author_email": "frank@acme.dev", "created_at": "2026-07-13T09:00:00Z" }
+    ]
+  },
+  {
+    "method": "GET",
+    "url": "https://gitlab.com/api/v4/projects/42/repository/commits?per_page=2&page=2",
+    "status": 200,
+    "headers": { "content-type": "application/json", "x-next-page": "", "x-page": "2" },
+    "body": [
+      { "id": "g3", "short_id": "g3", "title": "Pin runners", "author_name": "Erin", "author_email": "erin@acme.dev", "created_at": "2026-07-14T09:00:00Z" }
+    ]
+  },
+  {
+    "method": "GET",
+    "url": "https://gitlab.com/api/v4/projects/42/merge_requests?scope=all&per_page=100",
+    "status": 429,
+    "headers": { "content-type": "application/json", "retry-after": "1", "ratelimit-remaining": "0", "ratelimit-reset": "1752570000" },
+    "body": { "message": "429 Too Many Requests" }
+  },
+  {
+    "method": "GET",
+    "url": "https://gitlab.com/api/v4/projects/42/merge_requests?scope=all&per_page=100",
+    "status": 200,
+    "headers": { "content-type": "application/json", "x-next-page": "" },
+    "body": [
+      {
+        "iid": 5,
+        "title": "Wire pipeline",
+        "web_url": "https://gitlab.com/acme/infra/-/merge_requests/5",
+        "state": "merged",
+        "author": { "username": "erin", "name": "Erin", "state": "active" },
+        "created_at": "2026-07-12T10:00:00Z",
+        "updated_at": "2026-07-12T14:00:00Z",
+        "merged_at": "2026-07-12T14:00:00Z",
+        "closed_at": null,
+        "merged_by": { "username": "maria", "name": "Maria" },
+        "reviewers": [{ "username": "grace", "name": "Grace" }]
+      }
+    ]
+  },
+  {
+    "method": "GET",
+    "url": "https://gitlab.com/api/v4/projects/42/merge_requests/5/notes?sort=asc&order_by=created_at&per_page=100",
+    "status": 200,
+    "headers": { "content-type": "application/json", "x-next-page": "" },
+    "body": [
+      { "id": 300, "system": true, "body": "requested review from @grace", "author": { "username": "erin", "name": "Erin" }, "created_at": "2026-07-12T10:05:00Z" },
+      { "id": 301, "system": true, "body": "approved this merge request", "author": { "username": "grace", "name": "Grace" }, "created_at": "2026-07-12T11:00:00Z" },
+      { "id": 302, "system": false, "body": "LGTM, nice work", "author": { "username": "grace", "name": "Grace" }, "created_at": "2026-07-12T11:01:00Z" }
+    ]
+  }
+]

@@ -403,3 +403,45 @@
       file: crates/ah-rest-server/tests/plugin_tenancy_isolation.rs
       description: The Q2 hybrid-tier test on the live deployed path. A =hybrid-beacon= plugin declares a =scope:"shared"= panel AND a =scope:"tenant"= panel; it is enabled for tenants A and B. The REAL supervised host runs the shared contribution in ONE shared worker (no tenant) that mints a per-execution nonce, and the tenant contribution once per tenant. The test asserts BOTH A's and B's live SSE feeds receive the shared panel carrying the SAME nonce (proving a single shared execution served both, not one run per tenant), while A's tenant-tier panel names tenant-a and never appears on B's feed and vice-versa (tenant-tier isolation) — the hybrid shared/tenant model running on the live path.
       status: passing
+
+** X9c: Real Live-API Forge/CI Provider Plugins
+   :PROPERTIES:
+   :status: in_progress
+   :external_prereqs: X5, X9b
+   :END:
+
+   The X5 =github= / =gitlab= / =ci-x= providers were TEST FIXTURES that returned
+   hardcoded normalized data. X9c ships **real, production-shaped** provider
+   plugin packages that implement the frozen =forge.provider@1= / =ci.provider@1=
+   contracts by making genuine GitHub / GitLab / GitHub-Actions REST calls: auth
+   with the provider-owned secret, Link-header / =X-Next-Page= pagination,
+   =X-RateLimit-*= / =Retry-After= backoff, and normalization of ACTUAL API
+   response JSON into the common model. They are live-API-capable (would work
+   against the live services given real credentials) and verified deterministically
+   against RECORDED API-response fixtures replayed through an injectable HTTP
+   transport seam — production uses real =fetch=; tests supply recorded responses,
+   so NO live network is touched. Everything stays behind =experimental.plugins=;
+   these are plugin packages, not core. A live smoke test against the real APIs is
+   the only remaining step and needs real credentials (none in this environment).
+
+*** Deliverables
+    - [X] Real =github= forge provider (=tests/fixtures/plugins-live-x9c/github/=): =ah-plugin.json= (=provides: forge.provider@1=, =capabilities: {secrets:[github_token], network:[api.github.com], webhook:true}=, =scope:"tenant"=). =client.mjs= makes real GitHub REST calls — =/user/repos=, =/repos/:o/:n/commits= (Link-header pagination), =/pulls=, per-PR =/reviews= + =/issues/:n/timeline= — with =Authorization: Bearer <github_token>= on every request and transparent =X-RateLimit-Remaining:0= / =Retry-After= backoff+retry. =normalize.mjs= turns the raw JSON into the frozen =Commit= / =PullRequest= / =Review= / =RepoRef= model (human-vs-bot via =type:"Bot"= / =[bot]= login; =reviewRequestedAt= from the timeline, =firstReviewAt= from the first human review).
+    - [X] Real =gitlab= forge provider (=tests/fixtures/plugins-live-x9c/gitlab/=): same contract, GitLab REST (v4) shapes — =/projects=, =/repository/commits= (=X-Next-Page= pagination), =/merge_requests= (=429= + =Retry-After= backoff), MR system =notes= to reconstruct review-request + approval timing. Different raw field names (=iid=, =web_url=, =author.username=, approval notes) collapse to the IDENTICAL normalized shape as =github=, so the aggregator needs no per-forge code.
+    - [X] Real =github-actions= CI provider (=tests/fixtures/plugins-live-x9c/github-actions/=) implementing =ci.provider@1=: =currentStatus= (latest run per workflow), =listRuns= / =listJobs= with real durations, and =fetchMetrics= that downloads the run's artifact ZIP (=/actions/artifacts/:id/zip=), unzips it (a real minimal deflate ZIP reader, =zip.mjs=), and ingests every =.ah/metrics/*.jsonl= file into =MetricRecord= per-file series.
+    - [X] Injectable HTTP transport seam (=http.mjs=, one per package): =realTransport()= (real =fetch= + =setTimeout= backoff) for production; =replayTransport(recordings)= for tests (ordered recorded responses matched by method+URL, sequencing paginated follows and rate-limit retries, logging every request's headers + every backoff); =selectTransport(pluginId)= picks replay when the host exported =AH_PLUGIN_HTTP_FIXTURES= (a directory of =<pluginId>.json= recordings), else the live transport. The provider client NEVER calls =globalThis.fetch= directly — the seam is the whole reason tests need no network.
+    - [X] The UNCHANGED X5 =repo-stats= aggregator composes over these real providers (zero platform code; addresses providers only by the registry). Recorded-response fixtures, normalized-model goldens, a frozen-model JSON Schema (=forge-ci-model.schema.json=), and a ZIP-artifact generator (=tools/make-ci-fixture.mjs=) are all in-repo.
+    - REMAINING (honest deferral): a real live smoke test against api.github.com / gitlab.com / GitHub Actions needs real =github_token= / =gitlab_token= credentials (none exist in this environment); the user wires those to exercise the live =fetch= path. Live webhook/event push (=events=) is declared =false= (poll-only) in X9c; the =subscribe= live path is a follow-up.
+
+*** Verification
+    - test_name: x9c github/gitlab producer golden + pagination + rate-limit + auth (fixture-driven, no network)
+      file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
+      description: Drives the REAL provider client code over the replay transport against RECORDED GitHub/GitLab API JSON. Asserts: recorded responses → normalized golden model (=goldens/github-forge.json=, =goldens/gitlab-forge.json=); a MULTI-PAGE commit list is fully collected (github Link header → 3 commits over 2 requested pages; gitlab =X-Next-Page= → 3 commits); a rate-limit response triggers a real backoff (github =403 X-RateLimit-Remaining:0 Retry-After= and gitlab =429 Retry-After= each produce exactly one =sleep(>0)= then a successful retry); human-vs-bot reviewer distinction (=carol= human, =dependabot[bot]= bot, bot excluded from the PR decision); the token is sent in the =Authorization: Bearer <token>= header on EVERY request and never appears in normalized output; github + gitlab both validate against the frozen =forge.provider@1= schema (T0) with the same required-key shape.
+      status: passing
+    - test_name: x9c github-actions CI golden + per-file metrics from a real ZIP artifact (T0)
+      file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
+      description: Recorded GitHub Actions runs/jobs + a real deflate ZIP artifact (built by =tools/make-ci-fixture.mjs=, round-tripped through the provider's own =zip.mjs= reader) → normalized =CiStatus= / =CiRun= / =CiJob= / =MetricRecord= golden (=goldens/ci.json=). Asserts per-job durations (test job 300000ms), current status per workflow (CI failure, WebUI success), and =.ah/metrics= ingestion into per-file series keyed by =(project, file, metric)= (=src/router.rs= coverage as a 2-point series, the bundle as a 1-point series). Every CI item validates against the frozen =ci.provider@1= schema.
+      status: passing
+    - test_name: x9c unchanged repo-stats composes the real providers over live worker_threads (no network)
+      file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
+      description: The byte-identical X5 =repo-stats= aggregator runs over the REAL X9c providers through the =LiveServiceHost= broker across real worker threads, with each worker's transport replaying recordings via =AH_PLUGIN_HTTP_FIXTURES= (still zero live network). Asserts the panel derived from real normalized data (=merged commits: 3=, =merged PRs: 1=, =carol: 1=, no =dependabot=, =ci metrics: 3= from the zip artifact), the inbox (=ci.broken= + =pr.review-requested=), that adding the real =gitlab= provider grows the SAME panel with NO aggregator change (=merged commits: 6=, =grace: 1=), that every provider hop is a brokered host-mediated =delivered= call (never peer-to-peer), providers run on distinct non-main worker threads, and the provider-owned token never leaks into any artifact handed to the aggregator.
+      status: passing
