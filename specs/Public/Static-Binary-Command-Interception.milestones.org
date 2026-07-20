@@ -465,7 +465,11 @@
    [[file:Static-Binary-Command-Interception.macOS.md]] (tiered: (1) static-binary
    GUARD, shipped default; (2) cooperative compile-time link for first-party
    agents; (3) EndpointSecurity ~AUTH_EXEC~ observe/deny, gated on the Apple
-   ~com.apple.developer.endpoint-security.client~ entitlement; (4) cross-process
+   ~com.apple.developer.endpoint-security.client~ entitlement — which (researched
+   2026-07-20) is MANAGED/restricted, NOT self-serve like FsKit: it needs a
+   manually-reviewed Apple request (dev + distribution are separate reviews,
+   Developer ID only, no MAS/enterprise path); the only no-approval route is local
+   SIP-off testing — see the strategy doc Tier 3; (4) cross-process
    inject — empirically re-validated SIP-ON with NO private entitlement, sole gate
    is the target's ~get-task-allow~; reaches first-party ~get-task-allow~ agents,
    or a re-signed third-party copy with hardened runtime dropped — see the

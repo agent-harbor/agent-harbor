@@ -4,7 +4,7 @@ status: Strategy chosen (tiered); Tier-1 guard implementable now; Tier-4 inject 
 last_updated: 2026-07-20
 ---
 
-<!-- cspell:ignore ptrace seccomp EXC dyld DYLD interpose fishhook entitlement notarize notarizable amfi AMFI SIP posix mach vm thread pid gettask debugserver Mach-O dylib LC dylinker DYLINKER MH svc csrutil xnu KERN codesign codesigned Darwin arm mmap sw uid usleep fptr spawnattr otool TeamIdentifier dvvv gta adhoc -->
+<!-- cspell:ignore ptrace seccomp EXC dyld DYLD interpose fishhook entitlement notarize notarizable amfi AMFI SIP posix mach vm thread pid gettask debugserver Mach-O dylib LC dylinker DYLINKER MH svc csrutil xnu KERN codesign codesigned Darwin arm mmap sw uid usleep fptr spawnattr otool TeamIdentifier dvvv gta adhoc FsKit -->
 
 # Static-Binary Command Interception on macOS
 
@@ -308,6 +308,27 @@ agent's file/command I/O to the host:
   **denies** a disallowed exec (it cannot rewrite it). Requires the
   Apple-granted `com.apple.developer.endpoint-security.client` entitlement.
   Documented as a **separate effort**; not on the default path.
+
+  **Provisioning cost (researched 2026-07-20).** Unlike the FsKit / File-Provider
+  capabilities we already enable self-serve, the ES client entitlement is a
+  **managed / restricted** entitlement: it is **not** a self-serve checkbox. Apple
+  requires a **manually reviewed request** via the System Extension / Endpoint
+  Security request form (`developer.apple.com/contact/request/system-extension/`);
+  the "Additional Capabilities → Endpoint Security" toggle in the developer portal
+  only appears **after** Apple approves the team, so the checkbox is the _result_
+  of the grant, not a substitute for it. **Development and distribution are
+  separate reviews** — a dev grant does not imply a distribution grant, ES clients
+  are **Developer ID only** (not Mac App Store, no macOS enterprise-distribution
+  path), and turnaround is variable with no published SLA. The only no-approval
+  route is **local testing with SIP disabled** (ad-hoc signing, no entitlement).
+  (Sources: Apple's entitlement doc
+  `developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.endpoint-security.client`
+  and "Signing a daemon with a restricted entitlement"; corroborated by Apple DTS
+  statements in the Apple Developer Forums, e.g. threads 133494, 700725, 750408, 759149. Apple's JS-rendered doc pages did not extract cleanly for archival, so
+  the process detail leans on the authoritative first-party DTS forum posts.)
+  Net: Tier 3 carries a real **Apple-gated lead time and approval risk** — plan
+  for it, do not assume a click-through like FsKit.
+
 - **Tier 4 — cross-process inject (for `get-task-allow` targets; works SIP-on).**
   The (c) mechanism. **Empirically re-validated (§Empirical validation):** the
   inject+execute primitive works with **SIP enabled and no private entitlement**;
