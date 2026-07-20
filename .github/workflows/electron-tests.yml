@@ -87,6 +87,7 @@ jobs:
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: |
+            agent-harbor
             agent-harbor-public
             platform
           permission-contents: read
