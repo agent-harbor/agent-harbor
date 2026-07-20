@@ -5,8 +5,8 @@
   :status: draft
   :owner: SBI / macOS
   :last_updated: 2026-07-20
-  :current_milestone: M3
-  :next_steps: M1 (guest-readiness doctor) and M2 (Tart orchestration) are done and landed. M3 (ES observer daemon) is partially_completed — the `authorize` seam + ES C client compile/link/sign and their unit + build/sign tests are green on this SIP-on host (`crates/ah-es-observer`); the live `es_new_client()` SUCCESS + real DENY is SIP-off-gated and belongs to M4. M4/M5 are gated on a running SIP-off Tart guest and the Computer-Use macOS substrate respectively.
+  :current_milestone: M4
+  :next_steps: The feasible tier is complete and landed — M1 (guest-readiness doctor, done), M2 (Tart orchestration, partially_completed), M3 (ES observer daemon, partially_completed). All code + unit/build/sign tests are green on the SIP-on dev host. The remaining work is BLOCKED on environment, not on this host: M4 needs a running SIP-off Tart guest (one-time recovery `csrutil disable` bake, then deploy the M3 daemon and record the live `es_new_client()`+DENY go/no-go) — this is an empirical VM operation, not sub-agent-automatable here; M5 needs the Computer-Use `ah desktop` macOS substrate (Computer-Use.milestones M0.c/M0.d, planned) plus a VM-VNC session backend before the recovery step can be automated. Awaiting a SIP-off Tart guest (M4) / the Computer-Use substrate (M5).
   :END:
 
 * Introduction
