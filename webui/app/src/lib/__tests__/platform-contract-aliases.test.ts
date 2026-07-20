@@ -18,8 +18,7 @@ describe('createPlatformContractAliases', () => {
     const aliases = createPlatformContractAliases('/platform/src', path => {
       const posix = toPosix(path);
       return (
-        !posix.endsWith('/marketplace/index.ts') &&
-        !posix.endsWith('/viewmodel/marketplace-vm.ts')
+        !posix.endsWith('/marketplace/index.ts') && !posix.endsWith('/viewmodel/marketplace-vm.ts')
       );
     });
     const aliasedImports = aliases.map(alias => alias.find);

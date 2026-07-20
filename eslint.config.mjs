@@ -1,4 +1,5 @@
 import { defineConfig, globalIgnores } from 'eslint/config';
+import { fileURLToPath } from 'node:url';
 import js from '@eslint/js';
 import globals from 'globals';
 import tseslint from 'typescript-eslint';
@@ -94,6 +95,21 @@ export default defineConfig(
         createTypeScriptImportResolver({
           alwaysTryTypes: true,
           noWarnOnMultipleProjects: true,
+          // Workspace package manifests intentionally publish generated
+          // `dist` entry points, but a clean checkout has no ignored build
+          // output yet. Keep lint strict without making it depend on a prior
+          // build by falling back to the corresponding source entry points.
+          fallback: {
+            '@agent-harbor/milestones-file$': [
+              fileURLToPath(new URL('./js-libs/milestones-file/src/index.ts', import.meta.url)),
+            ],
+            '@agent-harbor/rest-client$': [
+              fileURLToPath(new URL('./js-libs/rest-client/src/index.ts', import.meta.url)),
+            ],
+            '@agent-harbor/sse-client$': [
+              fileURLToPath(new URL('./js-libs/sse-client/src/index.ts', import.meta.url)),
+            ],
+          },
           project: [
             'docs/*/tsconfig*.json',
             'webui/**/tsconfig*.json',
