@@ -92,5 +92,9 @@ const DraftTaskCardContent = (props: {
     return vm.viewProps;
   });
 
-  return <DraftTaskCardView {...viewProps()} />;
+  // Keep the stateful suggestions object explicit instead of relying solely on
+  // a reactive object spread. Solid's optimized CSR build can briefly expose
+  // the newly recomputed spread without this nested property, which crashes
+  // the dashboard before first paint when DraftTaskCardView reads it.
+  return <DraftTaskCardView {...viewProps()} specSuggestions={state.specSuggestionsProps()} />;
 };

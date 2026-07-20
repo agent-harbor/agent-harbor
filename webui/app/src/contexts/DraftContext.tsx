@@ -27,6 +27,7 @@ import type { SpecSuggestionsProps } from '~/viewmodel/draft-card-vm';
 import {
   agentToAgentSelection,
   buildBranchUpdate,
+  buildDraftTaskRequest,
   buildRepositoryUpdate,
   countAgents,
   selectionsToAgents,
@@ -377,7 +378,7 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
     Boolean(
       autoSave.prompt().trim() &&
         selectedRepository() &&
-        selectedBranch() &&
+        (selectedRepository()?.mode === 'none' || selectedBranch()) &&
         countAgents(AgentSelections()) > 0,
     ),
   );
@@ -389,37 +390,16 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
     try {
       const selections = AgentSelections();
       const agents = selections.length > 0 ? selectionsToAgents(selections) : draft().agents;
-      const primaryAgent = agents?.[0];
-      if (!primaryAgent) {
-        throw new Error('No agent selected');
-      }
-
       const repository = selectedRepository();
-      if (!repository?.url) {
+      if (!repository) {
         throw new Error('No repository selected');
       }
-
-      const taskData: CreateTaskRequest = {
+      const taskData = buildDraftTaskRequest({
         prompt: autoSave.prompt(),
-        repo: {
-          mode: 'git' as const,
-          url: repository.url,
-          branch: selectedBranch(),
-        },
-        runtime: {
-          type: 'devcontainer' as const,
-        },
-        agents: [
-          {
-            type: primaryAgent.type,
-            version: primaryAgent.version,
-          },
-        ],
-        output: {
-          format: 'text',
-          flavor: 'native',
-        },
-      };
+        repository,
+        branch: selectedBranch(),
+        agents,
+      });
 
       // Include selected spec file paths as context files
       const contextFiles = specSuggestionsVm.selectedFilePaths;
