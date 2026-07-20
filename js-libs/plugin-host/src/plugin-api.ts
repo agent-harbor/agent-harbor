@@ -64,6 +64,12 @@ export interface PluginContext {
   /** Push a static/streamed ANSI terminal frame to a contribution's TUI box. */
   pushTuiFrame(contributionId: string, ansi: string): void;
   /**
+   * Push a tiny typed frame to a host-managed inline **slot** location (the
+   * status bar, a task-card badge, an indicator). The host owns placement and a
+   * hard size cap per location; the plugin supplies a small web/TUI frame.
+   */
+  pushSlotFrame(contributionId: string, slot: SlotFrame): void;
+  /**
    * React to interactions the container forwards (action/input/key/scope/
    * timeRange/theme). The handler runs **in the worker** — never in the browser
    * — and typically updates state and pushes a new frame (the LiveView loop).
@@ -105,6 +111,18 @@ export interface PluginContext {
   pushActivity(contributionId: string, item: unknown): void;
 }
 
+/** A tiny typed frame for a host-managed inline slot location. */
+export interface SlotFrame {
+  /** `status-bar` | `task-card-badge` | `indicator`. */
+  location: string;
+  /** The web (HTML) content, if the plugin targets web. */
+  web?: string;
+  /** The TUI (ANSI) content, if the plugin targets the TUI. */
+  tui?: string;
+  /** The requested content size (the host clamps to the location max). */
+  box: { w: number; h: number };
+}
+
 /** A plugin module exports `activate(ctx)`. */
 export interface PluginModule {
   activate(ctx: PluginContext): void | Promise<void>;
@@ -115,6 +133,14 @@ export type WorkerToHost =
   | { type: 'registerPanel'; pluginId: string; panel: PanelContribution }
   | { type: 'webFrame'; contributionId: string; html: string; morph: 'outer' | 'inner' }
   | { type: 'tuiFrame'; contributionId: string; ansi: string }
+  | {
+      type: 'slotFrame';
+      contributionId: string;
+      location: string;
+      web?: string;
+      tui?: string;
+      box: { w: number; h: number };
+    }
   | { type: 'ready' }
   | { type: 'error'; message: string }
   // X5 — services & composition:

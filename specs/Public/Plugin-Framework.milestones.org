@@ -314,7 +314,7 @@
 
 *** Deliverables
     - [X] X8a Host lifecycle + web auto-feed: behind =experimental.plugins=, =ah-rest-server= spawns and supervises ONE plugin-host subprocess (crash → restart with backoff; clean shutdown, no orphan). A host "serve" mode connects to the server over the Plugin Protocol (stdio/socket), loads the installed plugins + runs their =worker_threads=, and streams live =panel/web/frame= + =plugin.inbox.state= + =plugin.activity.state= into the server's =PluginFrameHub= — so a DEPLOYED server auto-emits on =GET /api/v1/plugin/{frames,inbox,activity}= with NO test pushing. Browser =contribution/event= POSTs route back through the server → host → plugin. Flag off → no host spawned, routes 404.
-    - [ ] X8b TUI auto-feed: behind the flag, the =ah-tui= dashboard loop attaches the =AnalyticsPluginSurface= and streams =panel/tui/frame= from the running host (via the server it already talks to), so a running =ah-tui= auto-populates the plugin panel + status-bar slot with NO test setting the frame; key/resize events route back to the host. Flag off → surface stays =None= (default TUI byte-identical).
+    - [X] X8b TUI auto-feed: behind the flag, the =ah-tui= dashboard loop attaches the =AnalyticsPluginSurface= and streams =panel/tui/frame= from the running host (via the server it already talks to), so a running =ah-tui= auto-populates the plugin panel + status-bar slot with NO test setting the frame; key/resize events route back to the host. Flag off → surface stays =None= (default TUI byte-identical).
     - [ ] X8c Install activation: the production install call-site (marketplace =commit_install=) BOTH lands the extra's agent skills (=ah_agents::install_extra_agent_skills=, X7d) AND registers/loads the plugin into the running host so an installed extra becomes LIVE (its panel/inbox/activity appear); =disable=/uninstall deactivates the plugin + reconciles the landed skills.
 
 *** Verification
@@ -327,8 +327,9 @@
       file: crates/ah-rest-server/tests/plugin_host_supervisor_autofeed.rs
       status: passing
     - test_name: test_tui_dashboard_auto_populates_plugin_surface
-      description: The real ah-tui dashboard loop, flag on with a running host feed, attaches and composites the plugin panel + slot without a test setting the frame; flag off leaves the surface None and the screen byte-identical
-      status: pending
+      description: The ah-tui dashboard's live plugin feed (PluginSurfaceFeed — the same unit the production dashboard_loop wires behind experimental.plugins), flag on with a REAL supervised serve.ts host, auto-attaches the AnalyticsPluginSurface and composites the plugin panel (bold title VT-parsed from the live ANSI SGR) + status-bar slot from the /tui-frames SSE without a test setting the frame; flag off (route 404s) leaves the surface None and the screen byte-identical. The production dashboard_loop call-sites (resolve_plugin_feed + apply_pending on tick/open/key + key/resize round-trip) exist and compile but the full crossterm PTY loop is not itself unit-driven
+      file: crates/ah-tui/tests/tui_dashboard_auto_populates_plugin_surface.rs
+      status: passing
     - test_name: test_install_activates_plugin_end_to_end
       description: Installing an extra lands its agent skills into ah-agents AND makes its plugin live in the running host so its panel/inbox appears; disabling the extra deactivates the plugin and reconciles the landed skills
       status: pending

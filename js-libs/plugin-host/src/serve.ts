@@ -104,6 +104,26 @@ async function main(): Promise<void> {
         morph: 'outer',
       });
     },
+    onConsumerTuiFrame: (_pluginId, frame: CollectedFrame) => {
+      // The X8b TUI auto-feed: stream the ANSI panel frame up to the server so the
+      // ah-tui dashboard composites it through the frozen VT compositor.
+      emit('panel/tui/frame', {
+        contributionId: frame.contributionId,
+        viewer: 'fixed-viewer',
+        ansi: frame.ansi ?? '',
+      });
+    },
+    onConsumerSlotFrame: (_pluginId, slot) => {
+      // The X8b host-managed status-bar slot: stream the tiny typed slot frame up
+      // to the server; the consuming surface places + clamps it.
+      emit('slot/frame', {
+        contributionId: slot.contributionId,
+        location: slot.location,
+        ...(slot.web !== undefined ? { web: slot.web } : {}),
+        ...(slot.tui !== undefined ? { tui: slot.tui } : {}),
+        box: slot.box,
+      });
+    },
     onConsumerInbox: (_pluginId, up) => {
       emit('inbox/upsert', { contributionId: up.contributionId, item: up.item });
     },
@@ -167,7 +187,12 @@ async function main(): Promise<void> {
     } catch {
       return;
     }
-    if (msg.method !== 'contribution/event' || !msg.params) return;
+    if (
+      (msg.method !== 'contribution/event' && msg.method !== 'contribution/resize') ||
+      !msg.params
+    ) {
+      return;
+    }
     const p = msg.params;
     const contributionId =
       typeof p['contributionId'] === 'string' ? p['contributionId'] : undefined;
@@ -176,14 +201,28 @@ async function main(): Promise<void> {
       ? contributionId.slice(0, contributionId.indexOf(':'))
       : contributionId;
     if (!consumerIds.includes(pluginId)) return;
-    const ev = (p['event'] as Record<string, unknown> | undefined) ?? p;
-    const event: ContributionEvent = {
-      contributionId,
-      surface: 'web',
-      type: typeof ev['type'] === 'string' ? (ev['type'] as string) : 'action',
-      ...(typeof ev['name'] === 'string' ? { name: ev['name'] as string } : {}),
-      ...(ev['value'] !== undefined ? { value: ev['value'] } : {}),
-    };
+    const surface = typeof p['surface'] === 'string' && p['surface'] === 'tui' ? 'tui' : 'web';
+    let event: ContributionEvent;
+    if (msg.method === 'contribution/resize') {
+      // The X8b TUI resize round-trip: the plugin's panel box changed size. Deliver
+      // it to the still-live consumer worker as a typed `resize` contribution event
+      // carrying the new box so the plugin can re-render.
+      event = {
+        contributionId,
+        surface,
+        type: 'resize',
+        value: p['box'],
+      };
+    } else {
+      const ev = (p['event'] as Record<string, unknown> | undefined) ?? p;
+      event = {
+        contributionId,
+        surface,
+        type: typeof ev['type'] === 'string' ? (ev['type'] as string) : 'action',
+        ...(typeof ev['name'] === 'string' ? { name: ev['name'] as string } : {}),
+        ...(ev['value'] !== undefined ? { value: ev['value'] } : {}),
+      };
+    }
     try {
       host.sendConsumerEvent(pluginId, event);
     } catch (err) {

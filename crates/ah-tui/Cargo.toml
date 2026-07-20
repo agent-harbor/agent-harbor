@@ -96,6 +96,7 @@ ah-ipc = { workspace = true }
 ah-rest-mock-client = { workspace = true }
 ah-rest-server = { workspace = true }
 ah-test-scenarios = { workspace = true }
+axum = "0.7"
 ci-skip-tracker = { workspace = true }
 expectrl = "0.3"
 insta = { version = "1.40", features = ["json"] }

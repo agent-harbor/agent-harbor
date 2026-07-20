@@ -34,7 +34,8 @@ use ah_plugin_protocol::activity::{ActivityLimits, build_activity_feed};
 use ah_plugin_protocol::extensions::DeploymentTier;
 use ah_plugin_protocol::inbox::InboxModel;
 use ah_plugin_protocol::messages::{
-    ActivityItem, ActivityItemParams, InboxRetractParams, InboxUpsertParams, PanelWebFrameParams,
+    ActivityItem, ActivityItemParams, InboxRetractParams, InboxUpsertParams, PanelTuiFrameParams,
+    PanelWebFrameParams, SlotFrameParams,
 };
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -292,6 +293,7 @@ async fn supervise(
                     }
                 }
                 _ = ev_interval.tick() => {
+                    let mut child_gone = false;
                     for ev in plugin_frame_hub().drain_events() {
                         let line = serde_json::json!({
                             "method": "contribution/event",
@@ -311,9 +313,30 @@ async fn supervise(
                         bytes.push('\n');
                         if stdin.write_all(bytes.as_bytes()).await.is_err() {
                             // The child is gone; the wait() branch will fire next.
+                            child_gone = true;
                             break;
                         }
                         let _ = stdin.flush().await;
+                    }
+                    // Forward buffered `contribution/resize`s from the ah-tui dashboard
+                    // (X8b) to the host so the plugin can re-render to the new box.
+                    if !child_gone {
+                        for rz in plugin_frame_hub().drain_resizes() {
+                            let line = serde_json::json!({
+                                "method": "contribution/resize",
+                                "params": {
+                                    "contributionId": rz.contribution_id,
+                                    "surface": rz.surface.clone().unwrap_or_else(|| "tui".to_string()),
+                                    "box": { "w": rz.box_w, "h": rz.box_h },
+                                },
+                            });
+                            let mut bytes = line.to_string();
+                            bytes.push('\n');
+                            if stdin.write_all(bytes.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            let _ = stdin.flush().await;
+                        }
                     }
                 }
             }
@@ -387,6 +410,16 @@ async fn pump_stdout(stdout: ChildStdout, commercial: bool) {
             "panel/web/frame" => {
                 if let Ok(params) = serde_json::from_value::<PanelWebFrameParams>(envelope.params) {
                     plugin_frame_hub().push_web_frame(&params);
+                }
+            }
+            "panel/tui/frame" => {
+                if let Ok(params) = serde_json::from_value::<PanelTuiFrameParams>(envelope.params) {
+                    plugin_frame_hub().push_tui_frame(&params);
+                }
+            }
+            "slot/frame" => {
+                if let Ok(params) = serde_json::from_value::<SlotFrameParams>(envelope.params) {
+                    plugin_frame_hub().push_slot_frame(&params);
                 }
             }
             "inbox/upsert" => {

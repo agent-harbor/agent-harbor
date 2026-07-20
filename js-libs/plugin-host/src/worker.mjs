@@ -59,6 +59,16 @@ async function run() {
     pushTuiFrame(contributionId, ansi) {
       parentPort.postMessage({ type: 'tuiFrame', contributionId, ansi });
     },
+    pushSlotFrame(contributionId, slot) {
+      parentPort.postMessage({
+        type: 'slotFrame',
+        contributionId,
+        location: slot.location,
+        web: slot.web,
+        tui: slot.tui,
+        box: slot.box,
+      });
+    },
     onEvent(handler) {
       eventHandler = handler;
     },

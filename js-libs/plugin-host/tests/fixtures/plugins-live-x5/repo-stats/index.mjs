@@ -89,14 +89,15 @@ export async function activate(ctx) {
   // `refresh` contribution/event bumps a counter WITHOUT re-composing providers,
   // so the LiveView round-trip is proven end-to-end (host → worker onEvent →
   // new frame → host) without re-authenticating any provider.
+  const sortedRepos = repos.slice().sort();
   let refreshCount = 0;
-  const render = () =>
+  const renderWeb = () =>
     ctx.pushWebFrame(
       'repo-stats:repo-overview',
       `<section data-ah-panel="repo-overview">` +
         `<h3>Repository Stats</h3>` +
         `<p class="providers">providers: ${providerList.join(', ')}</p>` +
-        `<p class="repos">repos: ${repos.sort().join(', ')}</p>` +
+        `<p class="repos">repos: ${sortedRepos.join(', ')}</p>` +
         `<ul class="counts"><li>merged commits: ${mergedCommits}</li><li>merged PRs: ${mergedPrs}</li></ul>` +
         `<ul class="reviewers">${reviewerList}</ul>` +
         `<p class="metrics">ci metrics: ${ciMetricCount}</p>` +
@@ -106,10 +107,39 @@ export async function activate(ctx) {
         `</section>`,
       'outer',
     );
+  // The X8b TUI panel frame: an ANSI terminal render of the SAME composed data.
+  // The bold title (SGR 1) proves the cells came through the VT compositor; CRLFs
+  // reset each row to column 0. `refreshed:` bumps on a `refresh` round-trip.
+  const renderTui = () =>
+    ctx.pushTuiFrame(
+      'repo-stats:repo-overview',
+      `\u001b[1mRepository Stats\u001b[0m\r\n` +
+        `providers: ${providerList.join(', ')}\r\n` +
+        `merged commits: ${mergedCommits}  merged PRs: ${mergedPrs}\r\n` +
+        `refreshed: ${refreshCount}`,
+    );
+  // The X8b host-managed status-bar slot: a tiny task-badge-style summary.
+  const renderSlot = () =>
+    ctx.pushSlotFrame('repo-stats:badge', {
+      location: 'status-bar',
+      tui: `repo-stats: ${mergedPrs} PRs`,
+      box: { w: 24, h: 1 },
+    });
+  const render = () => {
+    renderWeb();
+    renderTui();
+    renderSlot();
+  };
   render();
 
   ctx.onEvent(event => {
-    if (event.type === 'action' && event.name === 'refresh') {
+    // A web `Refresh` button click OR a TUI `r`/`Enter` key (the X8b key
+    // round-trip) bumps the counter WITHOUT re-composing providers and pushes a
+    // fresh frame — proving host → worker onEvent → new frame → host end-to-end.
+    const isRefreshAction = event.type === 'action' && event.name === 'refresh';
+    const isRefreshKey =
+      event.type === 'key' && (event.name === 'r' || event.name === 'R' || event.name === 'Enter');
+    if (isRefreshAction || isRefreshKey) {
       refreshCount += 1;
       render();
     }

@@ -23,7 +23,9 @@ use tracing::{debug, error, warn};
 
 use crate::{
     Theme, ViewCache, terminal,
-    view::{self, HitTestRegistry, TuiDependencies, header, modals},
+    view::{
+        self, HitTestRegistry, TuiDependencies, header, modals, plugin_feed::PluginSurfaceFeed,
+    },
     view_model::{MouseAction, Msg as ViewModelMsg, ViewModel, input::InputState},
 };
 
@@ -97,6 +99,14 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     // This is idempotent — if nothing is orphaned the calls are harmless no-ops.
     ViewModel::best_effort_kill_all_ah_tmux_windows();
     ViewModel::best_effort_kill_all_ah_tmux_sessions();
+
+    // Experimental Plugin Framework (X8b): behind `experimental.plugins`, subscribe
+    // to the running plugin host's live TUI panel + slot feed (served by the
+    // ah-rest-server the dashboard already talks to on `/api/v1/plugin/tui-frames`;
+    // X8a spawns + supervises that host). As frames arrive the Analytics screen's
+    // plugin surface auto-populates. `None` on the default product (flag off or no
+    // server address configured) so the dashboard is byte-identical.
+    let plugin_feed = resolve_plugin_feed();
 
     // Create channels for event handling
     let (tx_ev, rx_ev) = chan::unbounded::<Event>();
@@ -244,7 +254,25 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                         // scope tabs). Ctrl+G opens it from the dashboard
                         // (the header "Analytics" action).
                         if view_model.analytics_open() {
+                            // X8b: route the focused key to the live plugin panel
+                            // (contribution/event, surface tui) before the Analytics
+                            // screen consumes it for tab-switch/close.
+                            if let Some(feed) = &plugin_feed {
+                                if let Some(key_str) = keycode_to_feed_key(processed_key.code) {
+                                    if let Some(scr) = view_model.analytics_screen.as_ref() {
+                                        feed.route_key(scr, &key_str);
+                                    }
+                                }
+                            }
                             view_model.handle_analytics_key(processed_key.code);
+                            // X8b: drain any frames the key round-trip produced.
+                            if let Some(feed) = &plugin_feed {
+                                if let Some(scr) = view_model.analytics_screen.as_mut() {
+                                    if feed.apply_pending(scr) {
+                                        view_model.needs_redraw = true;
+                                    }
+                                }
+                            }
                             refresh_ui(
                                 &mut view_model,
                                 &mut terminal,
@@ -266,6 +294,14 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                                 ah_analytics::SnapshotFootprintInput::default(),
                             );
                             view_model.open_analytics(screen);
+                            // X8b: attach + populate the plugin surface from the live
+                            // host feed (behind the flag). The surface stays `None`
+                            // until a real frame arrives — never a test-set frame.
+                            if let Some(feed) = &plugin_feed {
+                                if let Some(scr) = view_model.analytics_screen.as_mut() {
+                                    feed.apply_pending(scr);
+                                }
+                            }
                             refresh_ui(
                                 &mut view_model,
                                 &mut terminal,
@@ -423,6 +459,19 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                     }
                     Event::Resize(_width, _height) => {
                         let _ = terminal.autoresize();
+                        // X8b: route the panel resize back to the host (contribution/
+                        // resize) so the plugin re-renders to the new box.
+                        if let Some(feed) = &plugin_feed {
+                            if view_model.analytics_open() {
+                                let area = terminal
+                                    .size()
+                                    .map(|s| ratatui::layout::Rect::new(0, 0, s.width, s.height))
+                                    .unwrap_or_default();
+                                if let Some(scr) = view_model.analytics_screen.as_mut() {
+                                    feed.route_resize(scr, area);
+                                }
+                            }
+                        }
                         // Force full terminal clear on resize: layout changes can leave
                         // stale cells in regions no longer covered by any widget.
                         view_model.needs_full_clear = true;
@@ -466,6 +515,19 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                     view_model.settings.mouse_enabled(),
                 ) {
                     error!("Failed to sync mouse capture setting: {}", error);
+                }
+
+                // X8b: pump the live plugin feed into the open Analytics screen so a
+                // running dashboard auto-populates its plugin surface as frames arrive.
+                if let Some(feed) = &plugin_feed {
+                    let changed = view_model
+                        .analytics_screen
+                        .as_mut()
+                        .map(|scr| feed.apply_pending(scr))
+                        .unwrap_or(false);
+                    if changed {
+                        view_model.needs_redraw = true;
+                    }
                 }
 
                 if view_model.take_exit_request() {
@@ -576,6 +638,45 @@ fn refresh_ui(
     }
 
     Ok(())
+}
+
+/// Resolve the experimental plugin surface feed (X8b). Returns `Some` only when
+/// `experimental.plugins` is on AND a plugin-host server address is configured, so
+/// the default product (and any deployment without the flag) never attaches a
+/// plugin surface and renders byte-identically.
+///
+/// The gate mirrors `ah-rest-server`'s `plugin_frames_enabled`: the
+/// `AH_EXPERIMENTAL_PLUGINS` env override is authoritative. The server address is
+/// read from `AH_PLUGIN_TUI_FRAMES_ADDR` (`host:port`) — the deployed launcher
+/// points this at the same `ah-rest-server` the TUI already talks to.
+fn resolve_plugin_feed() -> Option<PluginSurfaceFeed> {
+    let enabled = std::env::var("AH_EXPERIMENTAL_PLUGINS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if !enabled {
+        return None;
+    }
+    let addr = std::env::var("AH_PLUGIN_TUI_FRAMES_ADDR").ok()?;
+    let addr: std::net::SocketAddr = addr.parse().ok()?;
+    Some(PluginSurfaceFeed::connect(addr))
+}
+
+/// Map a crossterm key to the string the plugin panel container's `handle_key`
+/// forwards to the focused contribution (X8b key round-trip). `None` for keys the
+/// Analytics screen reserves for itself (Esc/close).
+fn keycode_to_feed_key(code: KeyCode) -> Option<String> {
+    match code {
+        KeyCode::Esc => None,
+        KeyCode::Enter => Some("Enter".to_string()),
+        KeyCode::Tab => Some("Tab".to_string()),
+        KeyCode::BackTab => Some("BackTab".to_string()),
+        KeyCode::Up => Some("Up".to_string()),
+        KeyCode::Down => Some("Down".to_string()),
+        KeyCode::Left => Some("Left".to_string()),
+        KeyCode::Right => Some("Right".to_string()),
+        KeyCode::Char(c) => Some(c.to_string()),
+        _ => None,
+    }
 }
 
 fn sync_mouse_capture_setting(

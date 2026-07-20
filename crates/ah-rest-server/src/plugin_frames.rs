@@ -24,8 +24,10 @@ use std::time::Duration;
 
 use ah_plugin_protocol::activity::ActivityFeed;
 use ah_plugin_protocol::inbox::InboxModel;
-use ah_plugin_protocol::messages::PanelWebFrameParams;
-use ah_plugin_protocol::relay::{SseEvent, activity_state_to_sse, inbox_state_to_sse};
+use ah_plugin_protocol::messages::{PanelTuiFrameParams, PanelWebFrameParams, SlotFrameParams};
+use ah_plugin_protocol::relay::{
+    SseEvent, activity_state_to_sse, inbox_state_to_sse, slot_frame_to_sse, tui_frame_to_sse,
+};
 use axum::{
     Json, Router,
     http::StatusCode,
@@ -68,33 +70,64 @@ pub struct ContributionEventRecord {
     pub action_id: Option<String>,
 }
 
+/// A `contribution/resize` posted back by the `ah-tui` dashboard when a plugin
+/// panel's host-allocated box changes size (X8b). The server buffers it and the
+/// supervisor forwards it to the host as a `contribution/resize` so the plugin can
+/// re-render to the new box.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContributionResizeRecord {
+    /// The contribution whose box changed.
+    pub contribution_id: String,
+    /// The originating surface (`tui`).
+    #[serde(default)]
+    pub surface: Option<String>,
+    /// The new box width, in cells.
+    pub box_w: u16,
+    /// The new box height, in cells.
+    pub box_h: u16,
+}
+
 /// The process-wide plugin frame fan-out: a broadcast of `panel/web/frame` SSE
 /// events to every subscribed browser, plus a buffer of inbound
 /// `contribution/event`s. Kept out of `AppState` (which has many construction
 /// sites) as a single shared hub the route and any frame producer reach.
 pub struct PluginFrameHub {
     tx: broadcast::Sender<SseEvent>,
+    tui_tx: broadcast::Sender<SseEvent>,
     inbox_tx: broadcast::Sender<SseEvent>,
     activity_tx: broadcast::Sender<SseEvent>,
     events: Mutex<Vec<ContributionEventRecord>>,
+    resizes: Mutex<Vec<ContributionResizeRecord>>,
 }
 
 impl PluginFrameHub {
     fn new() -> Self {
         let (tx, _rx) = broadcast::channel(256);
+        let (tui_tx, _trx) = broadcast::channel(256);
         let (inbox_tx, _irx) = broadcast::channel(256);
         let (activity_tx, _arx) = broadcast::channel(256);
         Self {
             tx,
+            tui_tx,
             inbox_tx,
             activity_tx,
             events: Mutex::new(Vec::new()),
+            resizes: Mutex::new(Vec::new()),
         }
     }
 
     /// Subscribe a new browser to the frame fan-out.
     pub fn subscribe(&self) -> broadcast::Receiver<SseEvent> {
         self.tx.subscribe()
+    }
+
+    /// Subscribe a new `ah-tui` dashboard to the TUI panel + slot frame fan-out
+    /// (X8b). Carries both `plugin.panel.tui.frame` (ANSI panel frames) and
+    /// `plugin.slot.frame` (host-managed inline slot frames), demuxed by the
+    /// dashboard on the SSE `event:` name.
+    pub fn subscribe_tui(&self) -> broadcast::Receiver<SseEvent> {
+        self.tui_tx.subscribe()
     }
 
     /// Subscribe a new browser to the inbox card snapshot fan-out (X7b).
@@ -130,6 +163,20 @@ impl PluginFrameHub {
         }
     }
 
+    /// Relay a plugin TUI (ANSI) panel frame to every `ah-tui` subscriber (X8b),
+    /// keyed by `contributionId` on the frozen [`tui_frame_to_sse`] seam. Returns
+    /// whether at least one subscriber received it.
+    pub fn push_tui_frame(&self, params: &PanelTuiFrameParams) -> bool {
+        self.tui_tx.send(tui_frame_to_sse(params)).is_ok()
+    }
+
+    /// Relay a host-managed inline slot frame to every `ah-tui` subscriber (X8b),
+    /// keyed by `contributionId`. The dashboard reconstructs a `SlotFrameParams`
+    /// and places + clamps it via the frozen host slot placer.
+    pub fn push_slot_frame(&self, params: &SlotFrameParams) -> bool {
+        self.tui_tx.send(slot_frame_to_sse(params)).is_ok()
+    }
+
     /// Record an inbound `contribution/event` (drained by a frame producer).
     pub fn record_event(&self, event: ContributionEventRecord) {
         self.events.lock().expect("plugin event buffer").push(event);
@@ -138,6 +185,17 @@ impl PluginFrameHub {
     /// Take and clear the buffered `contribution/event`s.
     pub fn drain_events(&self) -> Vec<ContributionEventRecord> {
         std::mem::take(&mut *self.events.lock().expect("plugin event buffer"))
+    }
+
+    /// Record an inbound `contribution/resize` (drained by the supervisor and
+    /// forwarded to the host stdin) — the X8b TUI resize round-trip.
+    pub fn record_resize(&self, resize: ContributionResizeRecord) {
+        self.resizes.lock().expect("plugin resize buffer").push(resize);
+    }
+
+    /// Take and clear the buffered `contribution/resize`s.
+    pub fn drain_resizes(&self) -> Vec<ContributionResizeRecord> {
+        std::mem::take(&mut *self.resizes.lock().expect("plugin resize buffer"))
     }
 }
 
@@ -198,6 +256,28 @@ pub async fn plugin_frames_sse() -> Response {
         .into_response()
 }
 
+/// `GET /api/v1/plugin/tui-frames` — the multiplexed `panel/tui/frame` +
+/// `slot/frame` SSE stream the `ah-tui` dashboard subscribes to (X8b). `404` when
+/// the framework is off (mirrors the X7a web frames route, so the flag-off TUI is
+/// byte-identical: no plugin surface is ever exposed).
+pub async fn plugin_tui_frames_sse() -> Response {
+    if !plugin_frames_enabled() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let rx = plugin_frame_hub().subscribe_tui();
+    let stream = BroadcastStream::new(rx).filter_map(|result| async move {
+        match result {
+            Ok(event) => Some(Ok::<Event, std::convert::Infallible>(
+                Event::default().event(event.event).data(event.data),
+            )),
+            Err(_) => None,
+        }
+    });
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
+        .into_response()
+}
+
 /// `GET /api/v1/plugin/inbox` — the host-ordered inbox card snapshot SSE stream
 /// the browser dashboard subscribes to (X7b). `404` when the framework is off.
 pub async fn plugin_inbox_sse() -> Response {
@@ -250,6 +330,17 @@ pub async fn post_plugin_event(Json(event): Json<ContributionEventRecord>) -> Re
     StatusCode::ACCEPTED.into_response()
 }
 
+/// `POST /api/v1/plugin/resize` — a `contribution/resize` from the `ah-tui`
+/// dashboard (X8b): the plugin panel's host-allocated box changed size. `404`
+/// when the framework is off.
+pub async fn post_plugin_resize(Json(resize): Json<ContributionResizeRecord>) -> Response {
+    if !plugin_frames_enabled() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    plugin_frame_hub().record_resize(resize);
+    StatusCode::ACCEPTED.into_response()
+}
+
 /// The plugin frame routes, mounted under `/api/v1` by the main router.
 pub fn routes<S>() -> Router<S>
 where
@@ -257,9 +348,11 @@ where
 {
     Router::new()
         .route("/plugin/frames", get(plugin_frames_sse))
+        .route("/plugin/tui-frames", get(plugin_tui_frames_sse))
         .route("/plugin/inbox", get(plugin_inbox_sse))
         .route("/plugin/activity", get(plugin_activity_sse))
         .route("/plugin/events", post(post_plugin_event))
+        .route("/plugin/resize", post(post_plugin_resize))
 }
 
 #[cfg(test)]

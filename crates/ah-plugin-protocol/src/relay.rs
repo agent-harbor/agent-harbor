@@ -12,11 +12,21 @@
 
 use crate::activity::ActivityFeed;
 use crate::inbox::{InboxActionKind, InboxModel};
-use crate::messages::PanelWebFrameParams;
+use crate::messages::{PanelTuiFrameParams, PanelWebFrameParams, SlotFrameParams};
 use serde::{Deserialize, Serialize};
 
 /// The SSE event name used for plugin web frames on the shared fan-out.
 pub const WEB_FRAME_EVENT: &str = "plugin.panel.web.frame";
+
+/// The SSE event name used for plugin **TUI** (ANSI) panel frames on the shared
+/// fan-out — the `ah-tui` dashboard demuxes these by `contributionId` and
+/// re-composites each through the frozen VT compositor (X8b).
+pub const TUI_FRAME_EVENT: &str = "plugin.panel.tui.frame";
+
+/// The SSE event name used for host-managed inline **slot** frames on the shared
+/// fan-out — the consuming surface (`ah-tui`) places + clamps each via
+/// [`crate::slot::place_slot`] into its host-managed status-bar location (X8b).
+pub const SLOT_FRAME_EVENT: &str = "plugin.slot.frame";
 
 /// The SSE event name carrying a host-ordered inbox card **snapshot** (X7b). The
 /// browser renders the cards in the given order — the host owns ordering + the
@@ -58,6 +68,71 @@ pub fn web_frame_to_sse(params: &PanelWebFrameParams) -> SseEvent {
     SseEvent {
         event: WEB_FRAME_EVENT.to_string(),
         data: serde_json::to_string(&payload).expect("web frame payload serializes"),
+    }
+}
+
+/// The demux payload carried by a [`TUI_FRAME_EVENT`]: an ANSI terminal frame
+/// keyed by `contributionId` (the `ah-tui` dashboard re-composites it through
+/// the frozen VT compositor).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TuiFramePayload {
+    /// The contribution whose box this frame targets (the demux key).
+    pub contribution_id: String,
+    /// The raw ANSI terminal byte stream to composite into that box.
+    pub ansi: String,
+}
+
+/// Relay a `panel/tui/frame` into an SSE event for the shared fan-out. The frame
+/// is keyed by `contributionId` so the `ah-tui` dashboard demuxes the stream and
+/// routes each ANSI frame to the right panel box.
+pub fn tui_frame_to_sse(params: &PanelTuiFrameParams) -> SseEvent {
+    let payload = TuiFramePayload {
+        contribution_id: params.contribution_id.clone(),
+        ansi: params.ansi.clone().unwrap_or_default(),
+    };
+    SseEvent {
+        event: TUI_FRAME_EVENT.to_string(),
+        data: serde_json::to_string(&payload).expect("tui frame payload serializes"),
+    }
+}
+
+/// The demux payload carried by a [`SLOT_FRAME_EVENT`]: a host-managed inline
+/// slot frame the consuming surface places + clamps via [`crate::slot::place_slot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotFramePayload {
+    /// The contribution the slot belongs to (the demux key).
+    pub contribution_id: String,
+    /// The host-managed inline location (`status-bar` / `task-card-badge` / …).
+    pub location: String,
+    /// The requested box width, in cells (clamped to the location's max by the host).
+    pub box_w: u16,
+    /// The requested box height, in cells.
+    pub box_h: u16,
+    /// The TUI (ANSI/plain-text) slot content, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tui: Option<String>,
+    /// The web (HTML) slot content, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web: Option<String>,
+}
+
+/// Relay a `slot/frame` into an SSE event for the shared fan-out. The consuming
+/// surface reconstructs a [`SlotFrameParams`] and calls [`crate::slot::place_slot`]
+/// to clamp + sanitize it into its host-managed location.
+pub fn slot_frame_to_sse(params: &SlotFrameParams) -> SseEvent {
+    let payload = SlotFramePayload {
+        contribution_id: params.contribution_id.clone(),
+        location: params.location.clone(),
+        box_w: params.box_size.w,
+        box_h: params.box_size.h,
+        tui: params.tui.clone(),
+        web: params.web.clone(),
+    };
+    SseEvent {
+        event: SLOT_FRAME_EVENT.to_string(),
+        data: serde_json::to_string(&payload).expect("slot frame payload serializes"),
     }
 }
 
