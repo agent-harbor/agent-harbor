@@ -1,0 +1,474 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The experimental Plugin Host **supervisor** (Plugin-Framework X8a): the
+//! production glue that makes a DEPLOYED `ah-rest-server` auto-serve live plugin
+//! frames.
+//!
+//! Behind `experimental.plugins`, the server spawns exactly ONE plugin-host
+//! subprocess (the [`crate::plugin_frames`] hub is fed from it, not from a test
+//! push) and supervises it:
+//!
+//!   - **spawn** the host `serve` entry (`tsx js-libs/plugin-host/src/serve.ts`)
+//!     as a child, owning its stdio pipe;
+//!   - **stream in** the host's newline-delimited Plugin Protocol messages on the
+//!     child's stdout (`panel/web/frame`, `inbox/upsert`, `inbox/retract`,
+//!     `activity/item`) and push each into the shared [`plugin_frame_hub`], so the
+//!     existing SSE routes now auto-emit from a LIVE host;
+//!   - **route back** browser `contribution/event` POSTs (buffered on the hub) to
+//!     the child's stdin, closing the LiveView round-trip;
+//!   - **supervise**: a crash restarts the child with exponential backoff (frames
+//!     resume); a clean server shutdown terminates the child (no orphan).
+//!
+//! When the gate is off, [`PluginHostSupervisor::spawn_if_enabled`] returns `None`
+//! — no host is spawned and the routes stay `404` — so the default product is
+//! byte-identical.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ah_plugin_protocol::activity::{ActivityLimits, build_activity_feed};
+use ah_plugin_protocol::extensions::DeploymentTier;
+use ah_plugin_protocol::inbox::InboxModel;
+use ah_plugin_protocol::messages::{
+    ActivityItem, ActivityItemParams, InboxRetractParams, InboxUpsertParams, PanelWebFrameParams,
+};
+use serde::Deserialize;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdout, Command};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tracing::{debug, info, warn};
+
+use crate::plugin_frames::plugin_frame_hub;
+
+/// Where the supervisor finds the host `serve` entry, its runner, and the plugin
+/// package set to load. Resolved from env with best-effort repo-relative defaults
+/// so the flag-gated experimental path works out of a source checkout.
+#[derive(Debug, Clone)]
+pub struct PluginHostConfig {
+    /// Directory scanned for plugin packages (the host loads these).
+    pub plugins_dir: PathBuf,
+    /// The TypeScript runner used to launch the `.ts` serve entry (`tsx`).
+    pub tsx_bin: PathBuf,
+    /// The host serve entry module (`js-libs/plugin-host/src/serve.ts`).
+    pub serve_entry: PathBuf,
+    /// Whether the deployment is commercial-tier (gates the activity feed).
+    pub commercial: bool,
+    /// Base backoff between crash restarts (doubles each attempt).
+    pub backoff_base: Duration,
+    /// Backoff ceiling.
+    pub backoff_max: Duration,
+}
+
+impl PluginHostConfig {
+    /// Resolve the config from the environment, returning `None` when no plugins
+    /// directory is configured (so the server simply does not spawn a host).
+    ///
+    /// - `AH_PLUGIN_HOST_PLUGINS_DIR` — required; the plugin package set.
+    /// - `AH_PLUGIN_HOST_TSX_BIN` — the `tsx` runner (default: search upward for
+    ///   `node_modules/.bin/tsx`).
+    /// - `AH_PLUGIN_HOST_SERVE_ENTRY` — the serve entry (default: search upward
+    ///   for `js-libs/plugin-host/src/serve.ts`).
+    pub fn from_env() -> Option<Self> {
+        let plugins_dir = std::env::var_os("AH_PLUGIN_HOST_PLUGINS_DIR").map(PathBuf::from)?;
+        let tsx_bin = std::env::var_os("AH_PLUGIN_HOST_TSX_BIN")
+            .map(PathBuf::from)
+            .or_else(|| find_upwards("node_modules/.bin/tsx"))?;
+        let serve_entry = std::env::var_os("AH_PLUGIN_HOST_SERVE_ENTRY")
+            .map(PathBuf::from)
+            .or_else(|| find_upwards("js-libs/plugin-host/src/serve.ts"))?;
+        Some(Self {
+            plugins_dir,
+            tsx_bin,
+            serve_entry,
+            commercial: crate::plugin_frames::plugin_commercial_enabled(),
+            backoff_base: Duration::from_millis(100),
+            backoff_max: Duration::from_secs(10),
+        })
+    }
+}
+
+/// Search upward from the current working directory for a relative path.
+fn find_upwards(rel: &str) -> Option<PathBuf> {
+    let mut dir = std::env::current_dir().ok()?;
+    loop {
+        let candidate = dir.join(rel);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
+/// A running, supervised plugin-host subprocess. Dropping the handle (or calling
+/// [`Self::shutdown`]) terminates the child — no orphan survives the server.
+pub struct PluginHostSupervisor {
+    shutdown_tx: watch::Sender<bool>,
+    task: Mutex<Option<JoinHandle<()>>>,
+    /// The current child's PID (for supervision assertions); `None` while no child
+    /// is running (between a crash and its restart, or after shutdown).
+    pid_slot: Arc<Mutex<Option<u32>>>,
+    /// How many times the child has been restarted after a crash.
+    restarts: Arc<AtomicUsize>,
+}
+
+impl PluginHostSupervisor {
+    /// Spawn + supervise a host subprocess **only if** `experimental.plugins` is
+    /// on. Returns `None` when the gate is off (no child, routes stay `404`).
+    pub fn spawn_if_enabled(config: PluginHostConfig) -> Option<Self> {
+        if !crate::plugin_frames::plugin_frames_enabled() {
+            return None;
+        }
+        Some(Self::spawn(config))
+    }
+
+    /// Spawn + supervise a host subprocess unconditionally (the caller has already
+    /// checked the gate). Prefer [`Self::spawn_if_enabled`].
+    pub fn spawn(config: PluginHostConfig) -> Self {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let pid_slot = Arc::new(Mutex::new(None));
+        let restarts = Arc::new(AtomicUsize::new(0));
+        info!(
+            plugins_dir = %config.plugins_dir.display(),
+            "spawning experimental plugin-host subprocess"
+        );
+        let task = tokio::spawn(supervise(
+            config,
+            shutdown_rx,
+            pid_slot.clone(),
+            restarts.clone(),
+        ));
+        Self {
+            shutdown_tx,
+            task: Mutex::new(Some(task)),
+            pid_slot,
+            restarts,
+        }
+    }
+
+    /// The PID of the currently running child, if one is up right now.
+    pub fn child_pid(&self) -> Option<u32> {
+        *self.pid_slot.lock().unwrap()
+    }
+
+    /// How many times the child was restarted after a crash (0 until the first).
+    pub fn restart_count(&self) -> usize {
+        self.restarts.load(Ordering::SeqCst)
+    }
+
+    /// Cleanly stop the supervisor and terminate the child, awaiting the
+    /// supervision task so no orphan process is left behind. Idempotent.
+    pub async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        let handle = self.task.lock().unwrap().take();
+        if let Some(handle) = handle {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for PluginHostSupervisor {
+    fn drop(&mut self) {
+        // Signal shutdown; the child is spawned with `kill_on_drop(true)` so an
+        // aborted task still reaps its direct child (the `tsx` launcher).
+        let _ = self.shutdown_tx.send(true);
+        if let Some(handle) = self.task.lock().unwrap().take() {
+            handle.abort();
+        }
+        // `kill_on_drop` only reaps the direct child; the launcher's grandchild
+        // `node` host lives in the child's process group. Reap the whole group so
+        // even a panic-driven teardown (aborted task) leaves no orphan behind.
+        #[cfg(unix)]
+        if let Some(pid) = *self.pid_slot.lock().unwrap() {
+            // SAFETY: the child was spawned as its own group leader.
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// A Plugin Protocol envelope streamed from the host on the child's stdout.
+#[derive(Debug, Deserialize)]
+struct ProtocolEnvelope {
+    method: String,
+    #[serde(default)]
+    params: serde_json::Value,
+}
+
+/// Build the host launch command (piped stdio, killed with the parent).
+fn build_command(config: &PluginHostConfig) -> Command {
+    let mut cmd = Command::new(&config.tsx_bin);
+    cmd.arg(&config.serve_entry)
+        .env("AH_PLUGIN_HOST_PLUGINS_DIR", &config.plugins_dir)
+        // The child host must also see the gate as on (its own routes/relays gate
+        // on it). The server only spawns a child when the gate is on, so this is
+        // always consistent.
+        .env("AH_EXPERIMENTAL_PLUGINS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        // Pipe (do NOT inherit) stderr: an inherited fd would keep the parent's
+        // stderr open past the child's lifetime. We drain it to tracing instead.
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if config.commercial {
+        cmd.env("AH_PLUGIN_COMMERCIAL", "1");
+    }
+    // Run the child as its OWN process-group leader so we can reap the whole
+    // tree, not just the direct child. The `tsx` launcher spawns a grandchild
+    // `node` that runs the real host + its worker threads; if we only ever kill
+    // the launcher PID, a crash (or even a clean stop) orphans that grandchild.
+    // Grouping lets `kill(-pgid, …)` terminate the launcher AND its node child.
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd
+}
+
+/// The supervision loop: (re)spawn the child, pump its output into the hub, route
+/// events back, and restart on crash with backoff until a shutdown is signaled.
+async fn supervise(
+    config: PluginHostConfig,
+    mut shutdown_rx: watch::Receiver<bool>,
+    pid_slot: Arc<Mutex<Option<u32>>>,
+    restarts: Arc<AtomicUsize>,
+) {
+    let mut attempt: usize = 0;
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let mut child = match build_command(&config).spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                warn!(error = %err, "plugin-host: failed to spawn child; backing off");
+                attempt += 1;
+                restarts.store(attempt, Ordering::SeqCst);
+                if wait_backoff(&mut shutdown_rx, backoff(attempt, &config)).await {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let child_pid = child.id();
+        if let Some(pid) = child_pid {
+            *pid_slot.lock().unwrap() = Some(pid);
+            debug!(pid, "plugin-host: child up");
+        }
+        let stdout = child.stdout.take().expect("child stdout is piped");
+        let mut stdin = child.stdin.take().expect("child stdin is piped");
+        let pump = tokio::spawn(pump_stdout(stdout, config.commercial));
+        // Drain the child's stderr to tracing so a piped fd never fills / blocks
+        // and host diagnostics are visible.
+        let stderr_drain = child.stderr.take().map(|stderr| {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    debug!(target: "plugin_host", "{line}");
+                }
+            })
+        });
+
+        // Interleave: wait for the child, watch for shutdown, and forward buffered
+        // browser events to the child's stdin.
+        let mut ev_interval = tokio::time::interval(Duration::from_millis(50));
+        ev_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let crashed = loop {
+            tokio::select! {
+                status = child.wait() => {
+                    debug!(?status, "plugin-host: child exited");
+                    break true;
+                }
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break false;
+                    }
+                }
+                _ = ev_interval.tick() => {
+                    for ev in plugin_frame_hub().drain_events() {
+                        let line = serde_json::json!({
+                            "method": "contribution/event",
+                            "params": {
+                                "contributionId": ev.contribution_id,
+                                "surface": ev.surface.clone().unwrap_or_else(|| "web".to_string()),
+                                "event": {
+                                    "type": ev.kind.clone().unwrap_or_else(|| "action".to_string()),
+                                    "name": ev.name,
+                                    "value": ev.value,
+                                    "itemId": ev.item_id,
+                                    "actionId": ev.action_id,
+                                },
+                            },
+                        });
+                        let mut bytes = line.to_string();
+                        bytes.push('\n');
+                        if stdin.write_all(bytes.as_bytes()).await.is_err() {
+                            // The child is gone; the wait() branch will fire next.
+                            break;
+                        }
+                        let _ = stdin.flush().await;
+                    }
+                }
+            }
+        };
+
+        pump.abort();
+        if let Some(drain) = stderr_drain {
+            drain.abort();
+        }
+        *pid_slot.lock().unwrap() = None;
+
+        if !crashed {
+            // Clean shutdown: terminate the child gracefully, then force-kill.
+            terminate_child(&mut child).await;
+            break;
+        }
+
+        // Crash path: `child.wait()` already reaped the group LEADER (the `tsx`
+        // launcher), but its grandchild `node` host — orphaned into init when the
+        // leader died uncatchably (e.g. SIGKILL) — is still alive in the leader's
+        // process group. Reap the whole group so a crash never leaks the host.
+        #[cfg(unix)]
+        if let Some(pid) = child_pid {
+            // SAFETY: signalling a process group we created (the child was spawned
+            // as its own group leader) is a well-defined syscall.
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        attempt += 1;
+        restarts.store(attempt, Ordering::SeqCst);
+        warn!(
+            attempt,
+            "plugin-host: child crashed; restarting with backoff"
+        );
+        if wait_backoff(&mut shutdown_rx, backoff(attempt, &config)).await {
+            break;
+        }
+    }
+    *pid_slot.lock().unwrap() = None;
+    debug!("plugin-host: supervisor exiting");
+}
+
+/// Read the child's stdout line-by-line and push each Plugin Protocol message
+/// into the shared hub. Non-JSON / unknown lines are tolerated (the child's
+/// stdout is the protocol channel, but the reader never chokes on stray output).
+async fn pump_stdout(stdout: ChildStdout, commercial: bool) {
+    let mut lines = BufReader::new(stdout).lines();
+    // The host owns inbox ordering/attribution; we hold the model here and
+    // re-broadcast the ordered snapshot as items stream in.
+    let mut inbox = InboxModel::new();
+    let mut activity: Vec<(String, ActivityItem)> = Vec::new();
+    loop {
+        let line = match lines.next_line().await {
+            Ok(Some(line)) => line,
+            Ok(None) | Err(_) => break,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let envelope: ProtocolEnvelope = match serde_json::from_str(trimmed) {
+            Ok(env) => env,
+            Err(_) => continue,
+        };
+        match envelope.method.as_str() {
+            "panel/web/frame" => {
+                if let Ok(params) = serde_json::from_value::<PanelWebFrameParams>(envelope.params) {
+                    plugin_frame_hub().push_web_frame(&params);
+                }
+            }
+            "inbox/upsert" => {
+                if let Ok(params) = serde_json::from_value::<InboxUpsertParams>(envelope.params) {
+                    inbox.upsert(&params.contribution_id, params.item);
+                    plugin_frame_hub().push_inbox(&inbox);
+                }
+            }
+            "inbox/retract" => {
+                if let Ok(params) = serde_json::from_value::<InboxRetractParams>(envelope.params) {
+                    inbox.retract(&params.contribution_id, &params.item_id);
+                    plugin_frame_hub().push_inbox(&inbox);
+                }
+            }
+            "activity/item" if commercial => {
+                if let Ok(params) = serde_json::from_value::<ActivityItemParams>(envelope.params) {
+                    activity.push((params.contribution_id, params.item));
+                    let snapshot = activity.clone();
+                    if let Some(feed) = build_activity_feed(
+                        DeploymentTier::commercial(),
+                        &ActivityLimits::default(),
+                        || snapshot,
+                    ) {
+                        plugin_frame_hub().push_activity(&feed);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Terminate the child gracefully (SIGTERM so `serve.ts` shuts its workers down),
+/// then force-kill if it lingers — guaranteeing no orphan.
+async fn terminate_child(child: &mut Child) {
+    // Capture the PID before `wait()` clears it; the child is its own group leader
+    // so `-pid` addresses the whole tree (`tsx` launcher + grandchild `node`).
+    #[cfg(unix)]
+    let pgid = child.id();
+    #[cfg(unix)]
+    if let Some(pid) = pgid {
+        // SAFETY: sending SIGTERM to a process group we created is well-defined.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
+        }
+    }
+    match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+        Ok(_) => {}
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+    }
+    // Force-reap any group member that ignored SIGTERM (e.g. a grandchild node
+    // mid-shutdown) so no orphan survives the server. ESRCH when already gone.
+    #[cfg(unix)]
+    if let Some(pid) = pgid {
+        // SAFETY: same self-created process group as above.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+}
+
+/// Sleep for `dur`, or return early if shutdown is signaled. Returns whether a
+/// shutdown was signaled during the wait.
+async fn wait_backoff(rx: &mut watch::Receiver<bool>, dur: Duration) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(dur) => {}
+        _ = rx.changed() => {}
+    }
+    *rx.borrow()
+}
+
+/// Exponential backoff for restart attempt `n` (1-based), capped at the ceiling.
+fn backoff(n: usize, config: &PluginHostConfig) -> Duration {
+    let shift = (n.saturating_sub(1)).min(16) as u32;
+    let scaled = config.backoff_base.saturating_mul(2u32.saturating_pow(shift));
+    scaled.min(config.backoff_max)
+}
+
+/// Resolve `plugins_dir` under a repo root (used by the server wiring + tests).
+pub fn default_plugins_dir_under(root: &Path) -> PathBuf {
+    root.join("js-libs/plugin-host/tests/fixtures/plugins-live-x5")
+}

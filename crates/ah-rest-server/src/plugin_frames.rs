@@ -152,7 +152,7 @@ pub fn plugin_frame_hub() -> &'static PluginFrameHub {
 /// the host's merged config exactly as the extras / webhook handlers do, with an
 /// `AH_EXPERIMENTAL_PLUGINS=1` env override so a headless host (or a test) can
 /// enable the transport without a config file. Inert (false) by default.
-fn plugin_frames_enabled() -> bool {
+pub(crate) fn plugin_frames_enabled() -> bool {
     // When present, the env override is authoritative (used by a headless host
     // and by tests); otherwise fall back to the host's merged config.
     if let Ok(v) = std::env::var("AH_EXPERIMENTAL_PLUGINS") {
@@ -170,7 +170,7 @@ fn plugin_frames_enabled() -> bool {
 /// capability gate: the payload is never fetched on OSS). Off by default; an
 /// `AH_PLUGIN_COMMERCIAL=1` env override lets a headless host (or a test) enable
 /// it without a hosted-platform config.
-fn plugin_commercial_enabled() -> bool {
+pub(crate) fn plugin_commercial_enabled() -> bool {
     if let Ok(v) = std::env::var("AH_PLUGIN_COMMERCIAL") {
         return v == "1" || v.eq_ignore_ascii_case("true");
     }

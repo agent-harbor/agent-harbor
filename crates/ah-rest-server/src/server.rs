@@ -57,6 +57,12 @@ pub struct Server {
     /// [`Self::bind`] time so [`Self::with_chat_handler`] can still
     /// install a custom message handler before any per-bot worker spawns.
     pending_state: AppState,
+    /// Plugin-Framework X8a: the supervised plugin-host subprocess, spawned only
+    /// when `experimental.plugins` is on. `None` on the default (flag-off)
+    /// product, so no host is spawned and the plugin routes stay `404`. Parked on
+    /// [`BoundServer`] at [`Self::bind`] time; dropped on `serve()` exit, which
+    /// terminates the child (no orphan).
+    plugin_host_supervisor: Option<crate::plugin_host_supervisor::PluginHostSupervisor>,
 }
 
 /// A server that has been bound to a socket but not yet started serving.
@@ -99,6 +105,10 @@ pub struct BoundServer {
     /// Handle for the tracked-ref branch-maintenance worker shutdown channel.
     branch_maintenance_shutdown_tx:
         std::sync::Arc<std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+    /// Plugin-Framework X8a: the supervised plugin-host subprocess (X8a). Parked
+    /// here so its lifetime matches the serving future; dropped on `serve()` exit,
+    /// which cleanly terminates the child so no orphan survives the server.
+    plugin_host_supervisor: Option<crate::plugin_host_supervisor::PluginHostSupervisor>,
 }
 
 impl Server {
@@ -371,12 +381,22 @@ impl Server {
         let _ = state.irc_supervisor.as_ref();
         let _ = state.zulip_supervisor.as_ref();
         let _ = state.matrix_sync_worker.as_ref();
+        // Plugin-Framework X8a: behind `experimental.plugins`, spawn + supervise
+        // ONE plugin-host subprocess that streams live frames into the shared
+        // `PluginFrameHub` the plugin SSE routes serve from. `from_env()` yields
+        // `None` when no plugins directory is configured, and `spawn_if_enabled`
+        // yields `None` when the gate is off — so the default product spawns
+        // nothing and the routes stay `404`.
+        let plugin_host_supervisor = crate::plugin_host_supervisor::PluginHostConfig::from_env()
+            .and_then(crate::plugin_host_supervisor::PluginHostSupervisor::spawn_if_enabled);
+
         Ok(Self {
             config: config.clone(),
             app,
             acp_gateway: config.acp.enabled.then_some(acp_gateway),
             pending_handler: None,
             pending_state: state,
+            plugin_host_supervisor,
         })
     }
 
@@ -2207,6 +2227,7 @@ impl Server {
             bot_supervisor,
             scheduled_tasks_shutdown_tx,
             branch_maintenance_shutdown_tx,
+            plugin_host_supervisor: self.plugin_host_supervisor,
         })
     }
 
@@ -2663,6 +2684,11 @@ impl BoundServer {
         // server; if `serve` exits, the handle drops and every worker
         // gets aborted.
         let _supervisor_guard = self.bot_supervisor;
+
+        // X8a: park the plugin-host supervisor for the server's lifetime. When
+        // `serve` exits, the guard drops and the supervised child is terminated
+        // (no orphan). `None` on the default flag-off product.
+        let _plugin_host_guard = self.plugin_host_supervisor;
 
         if let Some(acp_gateway) = self.acp_gateway {
             tokio::try_join!(

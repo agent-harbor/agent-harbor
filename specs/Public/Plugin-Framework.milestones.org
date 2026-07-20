@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: The contract campaign (X0–X6) and the on-screen LIVE APP INTEGRATION (X7) are both complete: the frozen contracts now render in the real product — the WebUI SolidJS Analytics panel + dashboard inbox/activity-feed cards (X7a/X7b), the ah-tui on-screen panel container + status-bar/badge slot compositing (X7c), and install-time landing of an extra's bundled third-party-agent skills into ah-agents (X7d) — all behind the off-by-default experimental.plugins flag, with the default product byte-identical. None of this changed the frozen v1 wire surface; it renders it. The one remaining engineering GLUE is the running-host auto-feed: no deployed call-site yet pushes live plugin frames/inbox/activity into the proven ah-rest-server hub or the ah-tui surface, and no production install call-site yet invokes the ah-agents skill-landing primitive — the wire seams, render paths, and the landing primitive are each proven in isolation, so this is production wiring, not new contract. Wiring that daemon auto-feed (running host → server/TUI transports and → adapter install) is the next step.
   :last_updated: 2026-07-18
-  :current_milestone: X7
+  :current_milestone: X8
   :executive_summary: EXPERIMENTAL, CONTRACT-COMPLETE: a marketplace plugin framework that lets packages contribute live UI to the Analytics screen (and later the activity feed, inbox, and inline slots) via one frame mechanism, compose through host-brokered service interfaces, and store per-plugin time series — validated end to end by an abstract repo-stats plugin over swappable forge/CI providers. X6 freezes v1 of the whole contract surface (protocol 1.0, the four extension-point contracts, and the promoted forge.provider@1 / ci.provider@1 interfaces) behind a machine-checkable baseline, ships a published conformance test-kit (host mock + plugin mock + a breaking-vs-additive compatibility checker), and finalizes Extras marketplace packaging (ah-extra.json + ah-plugin.json, install/enable/disable/capability-grant flows, install-time version checks). The FEATURE stays off by default behind experimental.plugins — what is frozen is the contract, not the enablement. X7 then delivers the on-screen live-app integration on top of that frozen surface: the SolidJS Analytics panel + dashboard inbox/activity cards (X7a/X7b), the ah-tui on-screen panel + slot compositing (X7c), and install-time landing of an extra's bundled third-party coding-agent skills into the ah-agents adapter layer (X7d) — all behind experimental.plugins, default product byte-identical. The one remaining engineering glue is the running-host auto-feed wiring (a deployed host pushing live frames/inbox/activity into the proven ah-rest-server hub + ah-tui surface, and a production install call-site invoking the ah-agents skill-landing primitive); every wire seam, render path, and the landing primitive is proven in isolation, so that is production wiring rather than new contract.
   :END:
 
@@ -297,3 +297,38 @@
       file: crates/ah-agents/tests/extra_install_lands_agent_skills.rs
       description: Installing an extra whose ah-extra.json declares bundled agentSkills genuinely lands those skill files into the ah-agents per-agent skill directories (=.claude/skills/<name>/SKILL.md=, =.codex/skills/…=, =.cursor/skills/…=) at install, with the bundled payload byte-for-byte, in an isolated temp root; an extra without agentSkills lands nothing (no skill tree created); the disable/removal reconciliation removes exactly the landed files and prunes the empty per-skill dirs; and with experimental.plugins off the landing path is inert. Verified against real on-disk files, not mocks.
       status: passing
+
+** X8: Production Auto-Feed — a deployed system that actually serves plugins
+   :PROPERTIES:
+   :status: in_progress
+   :external_prereqs: X7
+   :END:
+
+   The one remaining production glue: make a DEPLOYED server + TUI actually serve
+   live plugins (no test pushing frames). Model: =ah-rest-server= spawns and
+   supervises ONE flag-gated plugin-host subprocess; the host loads the installed
+   plugins, runs their =worker_threads=, and streams live frames/inbox/activity
+   into the server's =PluginFrameHub=; the WebUI and TUI consume from the server;
+   install activates plugins. Sub-passes (each its own commit): X8a server↔host
+   lifecycle + web auto-feed, X8b TUI auto-feed, X8c install activation.
+
+*** Deliverables
+    - [X] X8a Host lifecycle + web auto-feed: behind =experimental.plugins=, =ah-rest-server= spawns and supervises ONE plugin-host subprocess (crash → restart with backoff; clean shutdown, no orphan). A host "serve" mode connects to the server over the Plugin Protocol (stdio/socket), loads the installed plugins + runs their =worker_threads=, and streams live =panel/web/frame= + =plugin.inbox.state= + =plugin.activity.state= into the server's =PluginFrameHub= — so a DEPLOYED server auto-emits on =GET /api/v1/plugin/{frames,inbox,activity}= with NO test pushing. Browser =contribution/event= POSTs route back through the server → host → plugin. Flag off → no host spawned, routes 404.
+    - [ ] X8b TUI auto-feed: behind the flag, the =ah-tui= dashboard loop attaches the =AnalyticsPluginSurface= and streams =panel/tui/frame= from the running host (via the server it already talks to), so a running =ah-tui= auto-populates the plugin panel + status-bar slot with NO test setting the frame; key/resize events route back to the host. Flag off → surface stays =None= (default TUI byte-identical).
+    - [ ] X8c Install activation: the production install call-site (marketplace =commit_install=) BOTH lands the extra's agent skills (=ah_agents::install_extra_agent_skills=, X7d) AND registers/loads the plugin into the running host so an installed extra becomes LIVE (its panel/inbox/activity appear); =disable=/uninstall deactivates the plugin + reconciles the landed skills.
+
+*** Verification
+    - test_name: test_deployed_server_auto_serves_plugin_frames
+      description: With experimental.plugins on, the SAME spawn_if_enabled path a deployed ah-rest-server uses spawns + supervises a REAL tsx serve.ts host that loads the X5 repo-stats worked example over real worker_threads and auto-feeds the shared PluginFrameHub; a live HTTP/SSE client reads real repo-stats-derived panel frames (repo-stats:repo-overview, provider-derived content) and the inbox snapshot (pr.review-requested) off the production routes with NO test push. The commercial activity auto-feed path is implemented + gated but NOT exercised here (X5 has no commercial work-activity fixture; activity relay is covered by X7b). With the flag off no host is spawned and the routes 404.
+      file: crates/ah-rest-server/tests/plugin_host_supervisor_autofeed.rs
+      status: passing
+    - test_name: test_host_subprocess_supervised_and_recovers
+      description: The spawned plugin-host subprocess is supervised — a crash restarts it with backoff and frames resume; clean server shutdown terminates the host with no orphaned process
+      file: crates/ah-rest-server/tests/plugin_host_supervisor_autofeed.rs
+      status: passing
+    - test_name: test_tui_dashboard_auto_populates_plugin_surface
+      description: The real ah-tui dashboard loop, flag on with a running host feed, attaches and composites the plugin panel + slot without a test setting the frame; flag off leaves the surface None and the screen byte-identical
+      status: pending
+    - test_name: test_install_activates_plugin_end_to_end
+      description: Installing an extra lands its agent skills into ah-agents AND makes its plugin live in the running host so its panel/inbox appears; disabling the extra deactivates the plugin and reconciles the landed skills
+      status: pending
