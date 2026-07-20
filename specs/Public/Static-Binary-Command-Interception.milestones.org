@@ -496,8 +496,14 @@
 *** Verification
     - [X] ~macho_sniff~ flags a real static / hardened Mach-O as immune and a
       normal dynamic Mach-O as not-immune (native tests on Apple-Silicon).
-    - [ ] The guard fires (loud fallback, no host leak) for a DYLD-immune macOS
-      agent on the SSH-remote macOS-target path (SSH-Remote-Sessions M5).
+    - [X] The guard fires (loud fallback, no host leak) for a DYLD-immune macOS
+      agent — proven NATIVELY on Apple-Silicon against a REAL hardened-runtime
+      (~codesign -o runtime~, verified present via ~codesign -dvvv~) Mach-O
+      fixture, with a plain dynamic ad-hoc-signed control that classifies
+      not-immune and gets NO guard (~crates/ah-agents/tests/agentfs_static_guard_macos.rs~;
+      no VM, no entitlement, SIP-on). Mirrors the Linux static-pie guard cell.
+    - [ ] The guard fires on the full SSH-remote macOS-target path end-to-end
+      (mac runner + macOS daemon + macOS guest VM) (SSH-Remote-Sessions M5).
     - [ ] SIP-OFF status matrix: re-run the entire macOS inject validation on a
       SIP-disabled host and record the deltas (all six §Empirical-validation
       cases; whether the hardened-runtime AMFI kill of the injected page relaxes;
