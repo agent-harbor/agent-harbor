@@ -248,6 +248,36 @@ self-integrity checks during a real session (only `--version` was exercised); an
 the product / terms-of-service acceptability of shipping a re-signed copy of a
 notarized third-party binary.
 
+### Outstanding — re-run the full matrix on a SIP-off host
+
+**Everything above was validated with SIP _enabled_.** An outstanding task is to
+re-run the entire status matrix on a **SIP-off** machine and record the deltas,
+because several gates are SIP-sensitive and the SIP-off answer is what governs a
+developer-workstation deployment (and reconciles the team's separate,
+not-yet-reproduced-here static-Go-inject-on-SIP-off report). Specifically verify,
+SIP-off:
+
+- **All six §Empirical-validation cases** — re-run the entitlement × target
+  matrix and note which gates relax (in particular whether the private
+  `com.apple.private.thread-set-state` injector, which AMFI kills at launch under
+  SIP-on, is now allowed).
+- **The hardened-runtime kill** — does a hardened target with `get-task-allow`
+  still kill the injected unsigned RX page (signal 9 / AMFI) with SIP off, or does
+  SIP-off let it execute? This decides whether the "drop hardened runtime to
+  inject" requirement is SIP-on-only.
+- **Real grok as shipped** — does `task_for_pid` on an unmodified (hardened,
+  notarized, no `get-task-allow`) grok succeed with SIP off? If so, the
+  no-re-sign path opens on dev workstations.
+- **The MCR-claimed blocks not reproduced here** — `DYLD_INSERT_LIBRARIES`
+  interposition, library validation, and the `mach_vm_remap` shared-cache
+  body-patch (`KERN_PROTECTION_FAILURE`) — confirm their SIP-off behavior.
+- **The team's static-Go SIP-off inject** — reproduce it directly on this matrix
+  so the result can be promoted from "reported" to "validated here."
+
+Capture the same evidence detail as §Empirical validation (host build, method,
+per-case `kern_return` / signal), and fold any superseding results back into the
+table and the tier decisions.
+
 ## Decision — a tiered strategy
 
 There is **no macOS mechanism that transparently rewrites the commands of an
