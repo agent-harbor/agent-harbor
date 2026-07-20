@@ -47,6 +47,7 @@ use crate::handlers::sessions::{
 use crate::state::AppState;
 use ah_local_db::{RecordingsIndexStore, TenantContext};
 use ah_recorder::{AhrEvent, AhrReader, InMemoryLineIndex, TerminalState};
+use ah_rest_api_contract::redaction::{RedactionPolicy, redact_text, redact_value};
 use ah_rest_api_contract::{
     RecordingHistoryEvent, RecordingHistoryQuery, RecordingHistoryResponse, RecordingMoment,
     RecordingMomentIndexResponse, RecordingSeekRequest, RecordingSeekResponse,
@@ -57,7 +58,54 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::Path;
+
+/// True when `policy` redacts (any non-owner scope). The owner path
+/// ([`RedactionPolicy::None`]) is kept byte-identical to the pre-redaction
+/// behavior: no traversal, no allocation.
+fn policy_redacts(policy: RedactionPolicy) -> bool {
+    !matches!(policy, RedactionPolicy::None)
+}
+
+/// Resolve the redaction policy (and authorize) for a follower recording RPC.
+///
+/// When an external `?st=<token>` grant is present it is the authorization: the
+/// grant's OWNING tenant is resolved from the grant record (not the caller) and
+/// the session membership is checked under it, exactly like
+/// [`crate::handlers::sharing::stream_permalink`]. The redaction policy is
+/// derived from the GRANT scope server-side — external ⇒ [`RedactionPolicy::SecretsOnly`],
+/// internal ⇒ [`RedactionPolicy::None`] — so a client cannot pass a param to
+/// downgrade redaction. With no token this falls back to the existing owner
+/// (`require_tenant_session`) auth with [`RedactionPolicy::None`] (zero-overhead).
+///
+/// This is only wired into `recording/moments` and `recording/seek`. The raw
+/// `recording/history` bytes stay owner-only (see [`recording_history`]).
+async fn recording_redaction_policy(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    st_token: Option<&str>,
+) -> ServerResult<RedactionPolicy> {
+    match st_token {
+        Some(token) => {
+            // Reuse the sharing token-resolution/authorize helper: it resolves +
+            // fail-closed authorizes the `st` grant and derives the un-downgradable
+            // external policy from the grant scope.
+            let (grant_tenant, policy) =
+                crate::handlers::sharing::resolve_recording_share_policy(state, session_id, token)
+                    .await?;
+            // Authorize session membership under the grant's owning tenant.
+            require_tenant_session(state, &grant_tenant, session_id).await?;
+            Ok(policy)
+        }
+        None => {
+            require_tenant_session(state, tenant_ctx, session_id).await?;
+            Ok(RedactionPolicy::None)
+        }
+    }
+}
 
 /// Outcome of resolving a session's recording on this server.
 enum LocalRecording {
@@ -275,11 +323,69 @@ fn render_up_to(rec: &ReplayedRecording, stop: &Stop) -> (TerminalState, u64) {
 
 /// Render the full plain-text grid (scrollback + screen) of a terminal state,
 /// one `String` per line, matching `interleave_with_terminal_state`.
-fn render_grid(terminal: &TerminalState) -> Vec<String> {
+///
+/// Each already-rendered terminal line is scrubbed with [`redact_text`] under
+/// `policy` (safe: these are decoded text lines, not raw ANSI bytes). Under
+/// [`RedactionPolicy::None`] the owner path is untouched — a borrowed (non-match)
+/// scrub reuses the line's own `String` with no extra allocation.
+fn render_grid(terminal: &TerminalState, policy: RedactionPolicy) -> Vec<String> {
     let total_lines = terminal.total_output_lines_in_memory();
     (0..total_lines)
-        .map(|line| terminal.line_content(InMemoryLineIndex(line)))
+        .map(|line| {
+            let content = terminal.line_content(InMemoryLineIndex(line));
+            match redact_text(&content, policy) {
+                // None (owner) or a redacting policy with no match: reuse the
+                // line's own allocation unchanged.
+                Cow::Borrowed(_) => content,
+                Cow::Owned(scrubbed) => scrubbed,
+            }
+        })
         .collect()
+}
+
+/// Scrub a moment's human-readable label with [`redact_text`] under `policy`.
+/// No-op (and no allocation) under [`RedactionPolicy::None`].
+fn redact_moment_label(moment: &mut RecordingMoment, policy: RedactionPolicy) {
+    if let Some(label) = moment.label.take() {
+        moment.label = match redact_text(&label, policy) {
+            Cow::Borrowed(_) => Some(label),
+            Cow::Owned(scrubbed) => Some(scrubbed),
+        };
+    }
+}
+
+/// Scrub a follower-visible seek/history event range for an external (redacting)
+/// policy. [`RedactionPolicy::None`] is a zero-overhead no-op (owner path).
+///
+/// **Defense-in-depth only (redaction S3).** External seek is now GRID-ONLY:
+/// [`build_seek_response`] forces `include_events=false` for any redacting policy,
+/// so raw PTY byte events never reach an external follower and this function's
+/// redacting branch is no longer on the external seek path (base64 PTY bytes
+/// cannot be reliably scrubbed at the byte level — that is exactly why events are
+/// gated out rather than scrubbed). It is retained as a belt-and-suspenders scrub
+/// in case a future caller ever routes an event range through a redacting policy.
+///
+/// `data_base64` carries raw PTY output — the same owner-only-class bytes that
+/// keep [`recording_history`] owner-only — so it is decoded, run through the text
+/// scrubber, and re-encoded. Any remaining string leaves are then scrubbed via
+/// [`redact_value`], matching the SSE viewer path.
+fn redact_history_events(events: &mut Vec<RecordingHistoryEvent>, policy: RedactionPolicy) {
+    if !policy_redacts(policy) {
+        return;
+    }
+    for ev in events.iter_mut() {
+        if let Some(b64) = ev.data_base64.take() {
+            let decoded = B64.decode(b64.as_bytes()).unwrap_or_default();
+            let text = String::from_utf8_lossy(&decoded);
+            ev.data_base64 = Some(B64.encode(redact_text(&text, policy).as_bytes()));
+        }
+    }
+    if let Ok(mut value) = serde_json::to_value(&*events) {
+        redact_value(&mut value, policy);
+        if let Ok(scrubbed) = serde_json::from_value::<Vec<RecordingHistoryEvent>>(value) {
+            *events = scrubbed;
+        }
+    }
 }
 
 /// Convert an AHR `Data`/`Resize` event into its wire representation. Returns
@@ -310,8 +416,19 @@ fn history_event(event: &AhrEvent) -> Option<RecordingHistoryEvent> {
     }
 }
 
-/// Build the moment-index response from a replayed recording.
-fn build_moment_index(session_id: String, rec: ReplayedRecording) -> RecordingMomentIndexResponse {
+/// Build the moment-index response from a replayed recording, scrubbing each
+/// moment label under `policy`. [`RedactionPolicy::None`] (owner) leaves labels
+/// untouched.
+fn build_moment_index(
+    session_id: String,
+    mut rec: ReplayedRecording,
+    policy: RedactionPolicy,
+) -> RecordingMomentIndexResponse {
+    if policy_redacts(policy) {
+        for (_, moment) in rec.moments.iter_mut() {
+            redact_moment_label(moment, policy);
+        }
+    }
     RecordingMomentIndexResponse {
         session_id,
         initial_cols: rec.initial_cols,
@@ -336,14 +453,24 @@ pub async fn recording_moments(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     AxumPath(session_id): AxumPath<String>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> ServerResult<Response> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    // An external `?st=<token>` grant authorizes a redacted read; otherwise the
+    // owner path (`require_tenant_session`, policy None) applies unchanged.
+    let policy = recording_redaction_policy(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        params.get("st").map(String::as_str),
+    )
+    .await?;
     let local = load_local_recording(&state, &session_id)?;
 
     if !answer_from_local_aggregate(&state, &session_id, &local).await {
         if let Some(route) = route_for_session(&state, &session_id).await {
             if let Some(resp) =
-                try_delegate_recording(&state, &session_id, &route, RecordingRpc::Moments).await?
+                try_delegate_recording(&state, &session_id, &route, RecordingRpc::Moments, policy)
+                    .await?
             {
                 return Ok(resp);
             }
@@ -351,19 +478,24 @@ pub async fn recording_moments(
     }
 
     match local {
-        LocalRecording::Held(rec) => Ok(Json(build_moment_index(session_id, rec)).into_response()),
+        LocalRecording::Held(rec) => {
+            Ok(Json(build_moment_index(session_id, rec, policy)).into_response())
+        }
         LocalRecording::NotHeld => Err(recording_not_held(&session_id)),
     }
 }
 
-/// Build the seek response from a replayed recording and the seek request.
+/// Build the seek response from a replayed recording and the seek request,
+/// scrubbing the rendered grid, the resolved moment label, and the returned
+/// event range under `policy`. [`RedactionPolicy::None`] (owner) is untouched.
 fn build_seek_response(
     session_id: String,
     rec: &ReplayedRecording,
     request: &RecordingSeekRequest,
+    policy: RedactionPolicy,
 ) -> ServerResult<RecordingSeekResponse> {
     // Resolve the seek target and where to stop the replay.
-    let (moment, stop): (Option<RecordingMoment>, Stop) =
+    let (mut moment, stop): (Option<RecordingMoment>, Stop) =
         if let Some(moment_id) = request.moment_id.as_deref() {
             let (event_idx, moment) =
                 rec.moments.iter().find(|(_, m)| m.id == moment_id).ok_or_else(|| {
@@ -393,11 +525,23 @@ fn build_seek_response(
         None => byte_pos,
     };
 
-    let include_grid = request.include_grid.unwrap_or(true);
-    let include_events = request.include_events.unwrap_or(false);
+    // Scrub the resolved moment's label (the grid + events are scrubbed below).
+    if policy_redacts(policy) {
+        if let Some(m) = moment.as_mut() {
+            redact_moment_label(m, policy);
+        }
+    }
 
-    let grid = include_grid.then(|| render_grid(&terminal));
-    let events = include_events.then(|| collect_seek_events(rec, &stop));
+    let include_grid = request.include_grid.unwrap_or(true);
+    // External seek is GRID-ONLY (redaction S3): raw PTY byte events
+    // (`data_base64`) are owner-only, like `recording/history`, because base64
+    // bytes cannot be reliably scrubbed. A redacting (external) policy therefore
+    // forces `events: None` regardless of the client-controlled `include_events`
+    // flag; the owner (None policy) path is unchanged and still honors the flag.
+    let include_events = request.include_events.unwrap_or(false) && !policy_redacts(policy);
+
+    let grid = include_grid.then(|| render_grid(&terminal, policy));
+    let events = include_events.then(|| collect_seek_events(rec, &stop, policy));
 
     let (cols, rows) = terminal_dims(&terminal);
     Ok(RecordingSeekResponse {
@@ -418,16 +562,30 @@ pub async fn recording_seek(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     AxumPath(session_id): AxumPath<String>,
+    Query(params): Query<HashMap<String, String>>,
     Json(request): Json<RecordingSeekRequest>,
 ) -> ServerResult<Response> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    // An external `?st=<token>` grant authorizes a redacted seek/replay;
+    // otherwise the owner path (`require_tenant_session`, policy None) applies.
+    let policy = recording_redaction_policy(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        params.get("st").map(String::as_str),
+    )
+    .await?;
     let local = load_local_recording(&state, &session_id)?;
 
     if !answer_from_local_aggregate(&state, &session_id, &local).await {
         if let Some(route) = route_for_session(&state, &session_id).await {
-            if let Some(resp) =
-                try_delegate_recording(&state, &session_id, &route, RecordingRpc::Seek(&request))
-                    .await?
+            if let Some(resp) = try_delegate_recording(
+                &state,
+                &session_id,
+                &route,
+                RecordingRpc::Seek(&request),
+                policy,
+            )
+            .await?
             {
                 return Ok(resp);
             }
@@ -436,7 +594,7 @@ pub async fn recording_seek(
 
     match local {
         LocalRecording::Held(rec) => {
-            Ok(Json(build_seek_response(session_id, &rec, &request)?).into_response())
+            Ok(Json(build_seek_response(session_id, &rec, &request, policy)?).into_response())
         }
         LocalRecording::NotHeld => Err(recording_not_held(&session_id)),
     }
@@ -463,6 +621,13 @@ fn build_history_response(
 /// `GET /api/v1/sessions/{id}/recording/history` — a bounded AHR event range
 /// so a follower can extend its scrollback on demand. Delegates to the
 /// session's executor under the M15 freshness policy (see [`recording_moments`]).
+///
+/// **Owner-only** (redaction S3): unlike `recording/moments` and
+/// `recording/seek`, this endpoint has **no** `?st=` grant path. It returns the
+/// raw `data_base64` PTY byte stream, which is not reliably scrubbable at the
+/// byte level, so an external share token must never reach it — it stays
+/// `require_tenant_session`-only (owner tenant, policy None). The
+/// `session_sharing_redaction_honesty` guard locks this in.
 pub async fn recording_history(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
@@ -474,9 +639,16 @@ pub async fn recording_history(
 
     if !answer_from_local_aggregate(&state, &session_id, &local).await {
         if let Some(route) = route_for_session(&state, &session_id).await {
-            if let Some(resp) =
-                try_delegate_recording(&state, &session_id, &route, RecordingRpc::History(&query))
-                    .await?
+            // History is owner-only (no `st` path — see the handler doc); it never
+            // redacts, so it delegates under `RedactionPolicy::None`.
+            if let Some(resp) = try_delegate_recording(
+                &state,
+                &session_id,
+                &route,
+                RecordingRpc::History(&query),
+                RedactionPolicy::None,
+            )
+            .await?
             {
                 return Ok(resp);
             }
@@ -505,7 +677,13 @@ pub fn render_moment_index_from_dir(
     session_id: &str,
 ) -> ServerResult<Option<RecordingMomentIndexResponse>> {
     match load_recording_from_dir(recordings_dir, session_id)? {
-        LocalRecording::Held(rec) => Ok(Some(build_moment_index(session_id.to_string(), rec))),
+        // The executor renders the raw (owner) body; the delegating front door
+        // applies any external redaction on relay (see `relay_recording_body`).
+        LocalRecording::Held(rec) => Ok(Some(build_moment_index(
+            session_id.to_string(),
+            rec,
+            RedactionPolicy::None,
+        ))),
         LocalRecording::NotHeld => Ok(None),
     }
 }
@@ -521,6 +699,7 @@ pub fn render_seek_from_dir(
             session_id.to_string(),
             &rec,
             request,
+            RedactionPolicy::None,
         )?)),
         LocalRecording::NotHeld => Ok(None),
     }
@@ -560,7 +739,11 @@ pub fn render_moment_index_from_file(
     session_id: &str,
 ) -> ServerResult<Option<RecordingMomentIndexResponse>> {
     match load_recording_from_path(recording_path)? {
-        LocalRecording::Held(rec) => Ok(Some(build_moment_index(session_id.to_string(), rec))),
+        LocalRecording::Held(rec) => Ok(Some(build_moment_index(
+            session_id.to_string(),
+            rec,
+            RedactionPolicy::None,
+        ))),
         LocalRecording::NotHeld => Ok(None),
     }
 }
@@ -576,6 +759,7 @@ pub fn render_seek_from_file(
             session_id.to_string(),
             &rec,
             request,
+            RedactionPolicy::None,
         )?)),
         LocalRecording::NotHeld => Ok(None),
     }
@@ -671,6 +855,7 @@ async fn try_delegate_recording(
     session_id: &str,
     route: &ExecutorRoute,
     rpc: RecordingRpc<'_>,
+    policy: RedactionPolicy,
 ) -> ServerResult<Option<Response>> {
     use crate::executor_routing::{current_presence, ensure_executor_available};
 
@@ -724,7 +909,20 @@ async fn try_delegate_recording(
             let payload = match rpc {
                 RecordingRpc::Moments => client.recording_moments(executor_session_id).await,
                 RecordingRpc::Seek(request) => {
-                    let request_json = serde_json::to_string(request).map_err(|e| {
+                    // External seek is GRID-ONLY (redaction S3): never let a
+                    // redacting relay ask the executor to render raw PTY byte
+                    // events. Force `include_events=false` in the forwarded
+                    // request so the executor omits them at the source; the
+                    // relay additionally strips any `events` key defensively
+                    // (see `relay_recording_body`). Owner (None) is unchanged.
+                    let forwarded: Cow<'_, RecordingSeekRequest> = if policy_redacts(policy) {
+                        let mut req = request.clone();
+                        req.include_events = Some(false);
+                        Cow::Owned(req)
+                    } else {
+                        Cow::Borrowed(request)
+                    };
+                    let request_json = serde_json::to_string(forwarded.as_ref()).map_err(|e| {
                         ServerError::Internal(format!("failed to encode seek request: {e}"))
                     })?;
                     client.recording_seek(executor_session_id, request_json).await
@@ -743,6 +941,7 @@ async fn try_delegate_recording(
                 method,
                 &executor_id,
                 payload,
+                policy,
             )?))
         }
     }
@@ -756,13 +955,28 @@ fn relay_recording_body(
     method: &'static str,
     executor_id: &str,
     payload: ah_executor_control_proto::RecordingRpcPayload,
+    policy: RedactionPolicy,
 ) -> ServerResult<Response> {
     let mut body: serde_json::Value = serde_json::from_str(&payload.body_json).map_err(|e| {
         ServerError::Internal(format!(
             "executor {executor_id} returned an undecodable {method} body: {e}"
         ))
     })?;
+    // The executor renders the raw owner body; apply any external redaction here
+    // (server-side, un-downgradable) so a delegated moments/seek response is
+    // scrubbed on the same seam as the local fast path. `None` is a no-op.
+    redact_value(&mut body, policy);
     if let Some(obj) = body.as_object_mut() {
+        // External seek is GRID-ONLY (redaction S3). `redact_value` scrubs JSON
+        // string leaves by regex but CANNOT scrub a base64 PTY blob, so raw byte
+        // events must never leave here under a redacting policy. We already force
+        // `include_events=false` in the forwarded request (see
+        // `try_delegate_recording`); this is the belt-and-suspenders guarantee —
+        // defensively drop any `events` key so no `data_base64` reaches an
+        // external caller even if the executor were to include them.
+        if policy_redacts(policy) {
+            obj.remove("events");
+        }
         obj.insert(
             "sessionId".to_string(),
             serde_json::Value::String(session_id.to_string()),
@@ -773,7 +987,11 @@ fn relay_recording_body(
 
 /// Collect the minimal `Data`/`Resize` events needed to render the state at a
 /// seek stop point — i.e. the range `[start, stop)`.
-fn collect_seek_events(rec: &ReplayedRecording, stop: &Stop) -> Vec<RecordingHistoryEvent> {
+fn collect_seek_events(
+    rec: &ReplayedRecording,
+    stop: &Stop,
+    policy: RedactionPolicy,
+) -> Vec<RecordingHistoryEvent> {
     let mut out = Vec::new();
     for (idx, event) in rec.events.iter().enumerate() {
         match stop {
@@ -801,6 +1019,8 @@ fn collect_seek_events(rec: &ReplayedRecording, stop: &Stop) -> Vec<RecordingHis
             out.push(history);
         }
     }
+    // Scrub the event range for an external policy (no-op for the owner path).
+    redact_history_events(&mut out, policy);
     out
 }
 
