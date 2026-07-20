@@ -61,8 +61,11 @@ pub struct Server {
     /// when `experimental.plugins` is on. `None` on the default (flag-off)
     /// product, so no host is spawned and the plugin routes stay `404`. Parked on
     /// [`BoundServer`] at [`Self::bind`] time; dropped on `serve()` exit, which
-    /// terminates the child (no orphan).
-    plugin_host_supervisor: Option<crate::plugin_host_supervisor::PluginHostSupervisor>,
+    /// terminates the child (no orphan). Held as an `Arc` so the X8d install /
+    /// disable endpoints can reach the running host via a `Weak` registration
+    /// without keeping the child alive past teardown.
+    plugin_host_supervisor:
+        Option<std::sync::Arc<crate::plugin_host_supervisor::PluginHostSupervisor>>,
 }
 
 /// A server that has been bound to a socket but not yet started serving.
@@ -108,7 +111,8 @@ pub struct BoundServer {
     /// Plugin-Framework X8a: the supervised plugin-host subprocess (X8a). Parked
     /// here so its lifetime matches the serving future; dropped on `serve()` exit,
     /// which cleanly terminates the child so no orphan survives the server.
-    plugin_host_supervisor: Option<crate::plugin_host_supervisor::PluginHostSupervisor>,
+    plugin_host_supervisor:
+        Option<std::sync::Arc<crate::plugin_host_supervisor::PluginHostSupervisor>>,
 }
 
 impl Server {
@@ -388,7 +392,14 @@ impl Server {
         // yields `None` when the gate is off — so the default product spawns
         // nothing and the routes stay `404`.
         let plugin_host_supervisor = crate::plugin_host_supervisor::PluginHostConfig::from_env()
-            .and_then(crate::plugin_host_supervisor::PluginHostSupervisor::spawn_if_enabled);
+            .and_then(crate::plugin_host_supervisor::PluginHostSupervisor::spawn_if_enabled)
+            .map(std::sync::Arc::new);
+        // X8d: register the running host so the flag-gated plugin install / disable
+        // endpoints can activate a plugin against THIS supervised host. Registered
+        // via a `Weak`, so it never keeps the child alive past `serve()` teardown.
+        if let Some(supervisor) = &plugin_host_supervisor {
+            crate::plugin_install::register_host_supervisor(supervisor);
+        }
 
         Ok(Self {
             config: config.clone(),
@@ -612,6 +623,14 @@ impl Server {
             // contribution/event round-trip). Both 404 unless
             // `experimental.plugins` is enabled. See plugin_frames.rs.
             .merge(crate::plugin_frames::routes())
+            // Plugin Framework (EXPERIMENTAL) X8d: the flag-gated production install
+            // activation endpoints — `POST /plugin/extras/install` (resolve an extra
+            // bundle, stage + activate its plugin in the RUNNING supervised host, land
+            // its agent skills) and `POST /plugin/extras/disable` (reverse it). Both
+            // 404 unless `experimental.plugins` is enabled. This is DISTINCT from the
+            // legacy env-setup `/extras/install` installer above, which is untouched.
+            // See plugin_install.rs.
+            .merge(crate::plugin_install::routes())
             // Marketplace catalog browse (D10) — enumerate a registry's
             // published Extras + their declared-capability audit surface.
             .route(
