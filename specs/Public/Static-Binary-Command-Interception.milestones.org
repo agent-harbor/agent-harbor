@@ -493,6 +493,21 @@
     - [ ] Tier 2 (cooperative link) / Tier 3 (ES observer) / Tier 4 (inject):
       gated on build control / the Apple ES entitlement / a SIP-off host — see
       the strategy doc's Acceptance.
+    - [ ] Tier 3 ES observer PROTOTYPE on a SIP-off host with SELF-SIGNED
+      signatures (does NOT wait on the Apple grant). Researched 2026-07-20 as
+      viable: on a SIP-disabled Mac a bare root command-line ES ~AUTH_EXEC~ daemon,
+      ad-hoc-signed with ~com.apple.developer.endpoint-security.client~ EMBEDDED
+      (~codesign --sign - --entitlements es.plist~), run as root, with Full Disk
+      Access granted (TCC, independent of SIP) → ~es_new_client()~ succeeds with NO
+      provisioning profile. Only ~csrutil disable~ needed for a CLI daemon (a
+      ~.systemextension~ additionally needs AMFI off + ~systemextensionsctl
+      developer on~ → prefer the daemon). Build the observer that authorizes each
+      exec against the same allowlist the Linux path uses and DENIES a disallowed
+      exec. NOT CI-runnable (SIP/AMFI/boot-args are machine-global, need a Recovery
+      reboot → use a dedicated SIP-off runner/VM; Apple-Silicon needs
+      Reduced/Permissive Security via ~bputil~ first). This is the recommended way
+      to iterate on Tier 3 while the production entitlement request is in Apple's
+      queue — see the strategy doc Tier 3 "SIP-off self-signed dev path".
 *** Verification
     - [X] ~macho_sniff~ flags a real static / hardened Mach-O as immune and a
       normal dynamic Mach-O as not-immune (native tests on Apple-Silicon).

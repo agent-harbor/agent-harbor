@@ -4,7 +4,7 @@ status: Strategy chosen (tiered); Tier-1 guard implementable now; Tier-4 inject 
 last_updated: 2026-07-20
 ---
 
-<!-- cspell:ignore ptrace seccomp EXC dyld DYLD interpose fishhook entitlement notarize notarizable amfi AMFI SIP posix mach vm thread pid gettask debugserver Mach-O dylib LC dylinker DYLINKER MH svc csrutil xnu KERN codesign codesigned Darwin arm mmap sw uid usleep fptr spawnattr otool TeamIdentifier dvvv gta adhoc FsKit -->
+<!-- cspell:ignore ptrace seccomp EXC dyld DYLD interpose fishhook entitlement notarize notarizable amfi AMFI SIP posix mach vm thread pid gettask debugserver Mach-O dylib LC dylinker DYLINKER MH svc csrutil xnu KERN codesign codesigned Darwin arm mmap sw uid usleep fptr spawnattr otool TeamIdentifier dvvv gta adhoc FsKit bputil systemextensionsctl nvram Ikram Wardle systemextension libEndpointSecurity libbsm -->
 
 # Static-Binary Command Interception on macOS
 
@@ -320,7 +320,7 @@ agent's file/command I/O to the host:
   separate reviews** — a dev grant does not imply a distribution grant, ES clients
   are **Developer ID only** (not Mac App Store, no macOS enterprise-distribution
   path), and turnaround is variable with no published SLA. The only no-approval
-  route is **local testing with SIP disabled** (ad-hoc signing, no entitlement).
+  route is **local testing with SIP disabled** (ad-hoc / self-signed).
   (Sources: Apple's entitlement doc
   `developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.endpoint-security.client`
   and "Signing a daemon with a restricted entitlement"; corroborated by Apple DTS
@@ -328,6 +328,42 @@ agent's file/command I/O to the host:
   the process detail leans on the authoritative first-party DTS forum posts.)
   Net: Tier 3 carries a real **Apple-gated lead time and approval risk** — plan
   for it, do not assume a click-through like FsKit.
+
+  **SIP-off self-signed dev path (researched 2026-07-20) — unblocks Tier 3 work
+  now, without waiting on Apple.** On a **SIP-disabled** host we can build, ad-hoc
+  self-sign, and run a working ES `AUTH_EXEC` observer whose `es_new_client()`
+  succeeds — **no Apple grant, no provisioning profile**. SIP-off relaxes exactly
+  one gate: the requirement that a _provisioning profile_ vouch for the restricted
+  entitlement. The other `es_new_client` gates are orthogonal to SIP and **still
+  apply**, so the recipe is:
+  - the entitlement is **still embedded** in the self-signature (SIP-off does not
+    skip the check, it just accepts a self-vouched claim):
+    `codesign --force --sign - --entitlements es.plist ./es_client` with
+    `com.apple.developer.endpoint-security.client = true`;
+  - the client runs **as root** (else `ES_NEW_CLIENT_RESULT_ERR_NOT_PRIVILEGED`);
+  - the client (or its launching terminal) has **Full Disk Access** granted in
+    System Settings → Privacy — a TCC grant independent of SIP (else
+    `ERR_NOT_PERMITTED`);
+  - a **bare command-line daemon** needs `csrutil disable` **only**; an
+    Xcode-built `.systemextension` additionally needs AMFI off
+    (`nvram boot-args="amfi_get_out_of_my_way=0x1"`) + `systemextensionsctl
+developer on` — so for local dev the **standalone root daemon is strictly
+    simpler**. A plain `AUTH_EXEC` observer uses the **public** entitlement above,
+    not the private `com.apple.private.endpoint-security.client` (that one would
+    need AMFI-off to self-grant).
+
+  Caveats: **not runnable in ordinary CI** (SIP/AMFI/boot-args are machine-global
+  and need a Recovery reboot — use a dedicated pre-provisioned SIP-off runner/VM);
+  Apple-Silicon needs **Reduced/Permissive Security** (Startup Security Utility /
+  `bputil`) before `csrutil disable` or `nvram boot-args` will stick; Apple DTS
+  advises doing all ES testing **in a VM or on victim hardware**, never a machine
+  you care about; and the sysex-needs-AMFI-off behaviour has drifted across macOS
+  releases, so re-verify on the target build. (Sources: Apple DTS forum threads
+  123546, 125048, 129222, 133222; Apple `es_new_client` result-enum docs; Omar
+  Ikram's canonical self-signed/SIP-off ES demo gist; Objective-See /
+  Patrick Wardle ES writeups for the AMFI/private-entitlement specifics.) This is
+  the **recommended way to prototype and iterate on the Tier 3 observer** while the
+  production entitlement request is in Apple's queue.
 
 - **Tier 4 — cross-process inject (for `get-task-allow` targets; works SIP-on).**
   The (c) mechanism. **Empirically re-validated (§Empirical validation):** the
