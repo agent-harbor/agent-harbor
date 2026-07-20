@@ -466,7 +466,10 @@
    GUARD, shipped default; (2) cooperative compile-time link for first-party
    agents; (3) EndpointSecurity ~AUTH_EXEC~ observe/deny, gated on the Apple
    ~com.apple.developer.endpoint-security.client~ entitlement; (4) cross-process
-   inject, dev-only SIP-off + the private ~com.apple.private.thread-set-state~).
+   inject — empirically re-validated SIP-ON with NO private entitlement, sole gate
+   is the target's ~get-task-allow~; reaches first-party ~get-task-allow~ agents,
+   or a re-signed third-party copy with hardened runtime dropped — see the
+   strategy doc §Empirical-validation + §Follow-up).
    Honest bound: no macOS mechanism transparently REWRITES an unmodified hardened
    third-party agent's commands and ships SIP-on — a platform limitation.
 *** Deliverables
@@ -491,3 +494,12 @@
       normal dynamic Mach-O as not-immune (native tests on Apple-Silicon).
     - [ ] The guard fires (loud fallback, no host leak) for a DYLD-immune macOS
       agent on the SSH-remote macOS-target path (SSH-Remote-Sessions M5).
+    - [ ] SIP-OFF status matrix: re-run the entire macOS inject validation on a
+      SIP-disabled host and record the deltas (all six §Empirical-validation
+      cases; whether the hardened-runtime AMFI kill of the injected page relaxes;
+      whether ~task_for_pid~ on as-shipped grok succeeds; the MCR-claimed
+      DYLD/library-validation/~mach_vm_remap~ blocks; and reproducing the team's
+      static-Go SIP-off inject). Same evidence detail as §Empirical validation;
+      fold superseding results back into the table + tier decisions. See the
+      strategy doc's §Outstanding. NOT feasible on the SIP-on dev host — needs a
+      SIP-off machine.
