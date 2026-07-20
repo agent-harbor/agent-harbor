@@ -228,14 +228,15 @@ upgrades.
 **Grantee identity.** `--as <user>` sets the `ah_user_id` that attributes every
 steering / proposal action; when omitted the joiner falls back to `$USER`, then a
 generated id. In single-user OSS mode this identity is fully authorized out of the
-box: the `x-ah-authenticated` / `x-ah-bound-identity` / `x-ah-task-steer` authority
-seams default true locally, so a `drive` link drives immediately. This is the
-**same header seam the WebUI joiner uses**; real RBAC identity (an authenticated,
-org-role-bound person) arrives with the org-context resolver
-([Organizational-Context](Organizational-Context.md), M3), at which point
-`effective_capability` caps under-authorized grantees at `suggest`/`view`. In every
-case resolution is **executor/broker-side** and the capability **token is the
-authorization** — a `view` join needs no bearer credential at all.
+box: `DeploymentMode::SingleUser` never populates a JWT principal, so the
+server-side org-context resolver returns the solo default (Owner, every grant) and
+a `drive` link drives immediately. Under hosted multi-tenant, authority is resolved
+from the authenticated principal plus the workspace's `.ah/org/org.toml` by the
+`GranteeResolver` — **not** from any client header — and `effective_capability`
+caps under-authorized grantees at `suggest`/`view`
+([Organizational-Context](Organizational-Context.md)). In every case resolution is
+**executor/broker-side** and the capability **token is the authorization** — a
+`view` join needs no bearer credential at all.
 
 ### TUI — the Share affordance
 
