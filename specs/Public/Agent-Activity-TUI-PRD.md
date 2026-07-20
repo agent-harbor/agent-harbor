@@ -221,7 +221,7 @@ The Instructions Card allows the user to provide feedback, new instructions, or 
   - **Right**: **Context Usage** — the percentage of the agent's context window
     consumed (e.g. `Context: 45%`), followed by the runtime view-switch
     affordance slot (the `Switch to <Agent> TUI` label, the passive
-    ` <Agent> (ACP) ` label, or nothing). Context Usage is sourced from **live
+    `<Agent> (ACP)` label, or nothing). Context Usage is sourced from **live
     token usage**: it is `round(100 × tokens_used / context_window)` where
     `tokens_used` accumulates the per-turn input/output token counts reported by
     `SessionEvent::TurnComplete`, and `context_window` is the model's context
@@ -230,7 +230,7 @@ The Instructions Card allows the user to provide feedback, new instructions, or 
 - **Removed from the bar**:
   - The vi-style `EDITING`/`SEARCH`/`NORMAL` **mode indicator** — deleted.
   - The **inline shortcut chips** (`F1 Dashboard  F2 Context  Alt+↑↓ Select
-    Ctrl+↑↓ Fork`) — moved into the `?` help modal (see
+Ctrl+↑↓ Fork`) — moved into the `?` help modal (see
     [Keyboard Shortcuts](#keyboard-shortcuts)).
   - The `Target: main` branch label — no longer shown in the bar.
 - **Overlays that replace the base bar** (unchanged behavior): the native

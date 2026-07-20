@@ -20,6 +20,7 @@ tokens rebuilding context). `--apply-findings` + the typed-org evaluation
 document are the OPT-IN SCALE path only.
 
 **Loop taxonomy (trust spectrum over WHO decides to stop):**
+
 - **Rigid** — N iterations UNCONDITIONALLY (deterministic, reproducible).
 - **Smart** — primed-evaluator judgments + the mechanical CONVERGENCE GATE
   decides stop; `--review-only` records the review round so the gate is driven
@@ -156,7 +157,7 @@ convergence via the gate (reusing the existing gate/ledger test doubles); the
   severities) and `test_apply_findings_empty_when_none_accepted`.
   Results (logs): build `/tmp/m1_build.log` EXIT=0; scoped clippy
   `/tmp/m1_clippy.log` EXIT=0 (no warnings/errors); `cargo test -p ah-cli --lib
-  spec::tests` `/tmp/m1_test.log` -> `test result: ok. 54 passed; 0 failed`.
+spec::tests` `/tmp/m1_test.log` -> `test result: ok. 54 passed; 0 failed`.
   `cargo fmt -p ah-cli` applied. No commit (per process rules).
 - 2026-07-17 (M1 VERIFY): Independently verified. Confirmed the "not wired yet"
   bail is gone and replaced by `run_apply_findings` calling the EXISTING guarded
@@ -170,12 +171,12 @@ convergence via the gate (reusing the existing gate/ledger test doubles); the
   weakened, or `#[ignore]`d; no scope creep; platform gitlink NOT touched.
   Results: `cargo fmt -p ah-cli -- --check` clean (`/tmp/m1_verify_fmt.log`);
   scoped clippy `cargo clippy -p ah-cli --lib --all-features --no-deps -- -D
-  warnings` EXIT=0, no ah-cli warnings (`/tmp/m1_verify_clippy.log`; the 8
+warnings` EXIT=0, no ah-cli warnings (`/tmp/m1_verify_clippy.log`; the 8
   `warning:` lines are pre-existing ah-static-inject FORTIFY C-warnings +
-  sqlx-postgres future-incompat, not ah-cli). Tests: `spec::tests` in isolation
+  sqlx-postgres future-incompatibility warning, not ah-cli). Tests: `spec::tests` in isolation
   54 passed / 0 failed (`/tmp/m1_verify_spec_only.log`), including the 2 new M1
   tests + the gutting-floor/voice-repair guard tests. Full `cargo test -p
-  ah-cli` cannot compile the `daemon_metrics` integration test due to the
+ah-cli` cannot compile the `daemon_metrics` integration test due to the
   documented pre-existing daemon `Send` debt (reproduced on the base tree with
   M1 stashed — NOT introduced by M1). Full `--lib` run under heavy parallel load
   had 51 flaky failures (git-subprocess / "File corruption detected" contention
@@ -211,7 +212,7 @@ convergence via the gate (reusing the existing gate/ledger test doubles); the
   build `/tmp/m2_build.log` EXIT=0; scoped clippy
   `cargo clippy -p ah-cli --lib --all-features --no-deps -- -D warnings`
   `/tmp/m2_clippy.log` EXIT=0 (no ah-cli warnings; only pre-existing
-  ah-static-inject FORTIFY + sqlx-postgres future-incompat noise);
+  ah-static-inject FORTIFY + sqlx-postgres future-incompatibility noise);
   `cargo test -p ah-cli --lib spec::tests` `/tmp/m2_test.log` ->
   `test result: ok. 56 passed; 0 failed; 0 ignored` (54 prior + 2 new). No
   commit (per process rules).
@@ -230,7 +231,7 @@ convergence via the gate (reusing the existing gate/ledger test doubles); the
   New tests are honest: `test_triage_severity_flows_into_findings_org`
   asserts CRITICAL/Medium normalize to critical/medium, flow through the
   run_review_only construction into `emit_findings_org` as `:severity:
-  critical`/`:severity: medium` and NOT `:severity: unset`, round-tripping
+critical`/`:severity: medium` and NOT `:severity: unset`, round-tripping
   via `parse_evaluation_org`; `test_triage_without_severity_defaults_to_unset`
   asserts absent-SEVERITY -> `unset` with a sibling `low` still captured.
   No `#[ignore]`, no tautologies, no existing assertion weakened. Working
@@ -239,7 +240,7 @@ convergence via the gate (reusing the existing gate/ledger test doubles); the
   `agent-harbor-public` gitlink (dirty content, unchanged SHA) were NOT
   staged. Results (logs): `cargo fmt -p ah-cli -- --check`
   `/tmp/m2_verify_fmt.log` EXIT=0; scoped clippy `/tmp/m2_verify_clippy.log`
-  EXIT=0 (no ah-cli warnings; only pre-existing sqlx-postgres future-incompat);
+  EXIT=0 (no ah-cli warnings; only pre-existing sqlx-postgres future-incompatibility warnings);
   `cargo test -p ah-cli --lib spec::tests` `/tmp/m2_verify_spec.log` ->
   `56 passed; 0 failed; 0 ignored` (54 prior + 2 new). VERIFIED + committed.
 - 2026-07-17 (M3): Agentic loop now trusts the supervisor's NATURAL turn-end and
@@ -251,7 +252,7 @@ convergence via the gate (reusing the existing gate/ledger test doubles); the
   UNCLEAN exit (a crash): if it reports true the crash is treated as benign;
   otherwise the watchdog relaunches up to `max_relaunches`. The OLD agentic wiring
   passed `is_campaign_complete: Some(&refinement_ledger_fully_converged)`, which
-  made a crashed-but-unconverged supervisor relaunch UNTIL the mechanical ledger
+  made a crashed supervisor that had not converged relaunch UNTIL the mechanical ledger
   gate flipped — that is the Smart loop's relaunch-until-converged behavior, not
   agentic. FIX: extracted a pure, unit-testable seam
   `agentic_completion_probe(loop_mode, &ledger_gate) -> Option<&dyn Fn()->bool>`
@@ -277,7 +278,7 @@ convergence via the gate (reusing the existing gate/ledger test doubles); the
   in this default flow"), and (5) ENDS ITS TURN NATURALLY when critical findings
   are exhausted. Removed the "Stop only when the ledger reports convergence"
   forcing; the ledger is now framed as a RECORD/comms channel, not a stop signal.
-  Preserved the fenced ```prompt block + all placeholders (`${milestone_file_path}`,
+  Preserved the fenced `prompt` block + all placeholders (`${milestone_file_path}`,
   `${workspace}`, `${project_name}`, `${guidance}`, `${agent}`, `${agent_policy}`),
   the "when a round needs a human" + "infrastructure is yours to fix" sections,
   and added `--apply-findings` ONLY as a clearly-scoped OPTIONAL SCALE NOTE inside
@@ -300,8 +301,8 @@ convergence via the gate (reusing the existing gate/ledger test doubles); the
   RESULTS (logs): `cargo fmt -p ah-cli` applied; build
   `scripts/run-test-suite.sh cargo build -p ah-cli` EXIT=0 (`/tmp/m3_build_tail.log`);
   scoped clippy `cargo clippy -p ah-cli --lib --all-features --no-deps -- -D
-  warnings` clean for ah-cli (`/tmp/m3_clippy_tail.log`; only pre-existing
-  ah-static-inject FORTIFY + sqlx-postgres future-incompat noise);
+warnings` clean for ah-cli (`/tmp/m3_clippy_tail.log`; only pre-existing
+  ah-static-inject FORTIFY + sqlx-postgres future-incompatibility noise);
   `cargo test -p ah-cli --lib spec::tests` `/tmp/m3_spec_test_tail.log` ->
   `58 passed; 0 failed; 0 ignored` (56 prior + 2 new); integration
   `cargo test -p ah-cli --test agentic_loop` `/tmp/m3_agentic_integration.log` ->
@@ -328,7 +329,7 @@ convergence via the gate (reusing the existing gate/ledger test doubles); the
   DIRECTLY in design-as-planned voice → END TURN NATURALLY; the "Stop only when the
   ledger reports convergence" forcing is REMOVED; `--apply-findings` is steered
   AGAINST in the default flow (only an optional scale note); all placeholders + the
-  fenced ```prompt block intact. TESTS HONEST: the 2 new tests are real (probe
+  fenced `prompt` block intact. TESTS HONEST: the 2 new tests are real (probe
   per-mode assertions; rendered-prompt direct-apply/natural-turn-end/no-leak
   assertions); the 2 existing agentic tests
   (`e2e_agentic_refine_drives_rounds_to_convergence`,
@@ -338,10 +339,10 @@ convergence via the gate (reusing the existing gate/ledger test doubles); the
   `-dirty` content (SHA UNCHANGED 6b645d5) and `agent-requests/codex/.../tools.json`
   (runner noise) were NOT staged. Results (logs): `cargo fmt -p ah-cli -- --check`
   `/tmp/m3v_fmt.log` EXIT=0; scoped clippy `/tmp/m3v_clippy.log` EXIT=0 (no ah-cli
-  warnings; only pre-existing sqlx-postgres future-incompat); `cargo test -p ah-cli
-  --lib spec::tests` `/tmp/m3v_spec_test.log` -> `58 passed; 0 failed; 0 ignored`;
+  warnings; only pre-existing sqlx-postgres future-incompatibility warnings); `cargo test -p ah-cli
+--lib spec::tests` `/tmp/m3v_spec_test.log` -> `58 passed; 0 failed; 0 ignored`;
   `cargo test -p ah-cli --test agentic_loop` `/tmp/m3v_agentic_int.log` -> `4
-  passed; 0 failed`; end-to-end `ah spec refine --loop agentic --dry-run`
+passed; 0 failed`; end-to-end `ah spec refine --loop agentic --dry-run`
   `/tmp/m3v_dryrun.log` EXIT=0, ZERO `${}` leaks, all new phrases present + the
   forced-convergence phrase absent. VERIFIED + committed.
 - 2026-07-17 (M4): Implemented `SpecRefineLoopMode::Smart` in
@@ -407,9 +408,9 @@ convergence via the gate (reusing the existing gate/ledger test doubles); the
   bail). RESULTS (logs): `cargo fmt -p ah-cli` applied; build
   `/tmp/m4_build.log` EXIT=0; scoped clippy `/tmp/m4_clippy2.log` EXIT=0,
   `Finished`, ZERO ah-cli warnings (only pre-existing ah-static-inject FORTIFY +
-  sqlx-postgres future-incompat noise); `cargo test -p ah-cli --lib spec::tests`
+  sqlx-postgres future-incompatibility noise); `cargo test -p ah-cli --lib spec::tests`
   `/tmp/m4_spec_test_j4.log` (`--test-threads=4`) -> `62 passed; 0 failed; 0
-  ignored` (58 prior + 4 new). NOTE: a default-parallelism run
+ignored` (58 prior + 4 new). NOTE: a default-parallelism run
   (`/tmp/m4_spec_test.log`) showed 5 pre-existing git-spawn-contention flakes
   ("failed to spawn git add" / "No such file or directory (os error 2)" in the
   delivery/e2e tests — the same contention M1 VERIFY documented); ALL 4 new
@@ -430,7 +431,7 @@ convergence via the gate (reusing the existing gate/ledger test doubles); the
   `distinct_perspective_key`s, `new_must_fix_count` = findings count, no checkpoint
   commit; the SAME `subsystem_has_converged` / `convergence_signals` gate
   (unchanged: `clean_independent_reviewers >= 2 && contradictions == 0 &&
-  frame_challenge == 0 && survived_re_reviews >= 2`) reads it. ANTI-SPOOF
+frame_challenge == 0 && survived_re_reviews >= 2`) reads it. ANTI-SPOOF
   CONFIRMED: a zero-finding round with `< 2` distinct clean reviewers is REFUSED
   (per-domain bail) — mirrors the rigid two-reviewer floor; a single clean
   reviewer can never certify convergence. This does NOT break the ordinary
@@ -459,9 +460,9 @@ convergence via the gate (reusing the existing gate/ledger test doubles); the
   gitlink NOT touched. RESULTS (logs): `cargo fmt -p ah-cli -- --check`
   `/tmp/m4v_fmt.log` EXIT=0; scoped clippy `/tmp/m4v_clippy.log` EXIT=0, ZERO
   ah-cli warnings (only pre-existing ah-static-inject FORTIFY + sqlx-postgres
-  future-incompat noise); `cargo test -p ah-cli --lib spec::tests`
+  future-incompatibility noise); `cargo test -p ah-cli --lib spec::tests`
   (`--test-threads=4`) `/tmp/m4v_spec_test.log` -> `62 passed; 0 failed; 0
-  ignored` (all 4 new tests pass); `cargo test -p ah-cli --test agentic_loop`
+ignored` (all 4 new tests pass); `cargo test -p ah-cli --test agentic_loop`
   `/tmp/m4v_agentic_int.log` -> `4 passed; 0 failed`. VERIFIED + committed.
 - 2026-07-17: ALL MILESTONES VERIFIED (M1, M2, M3, M4). The primed cross-spec
   evaluator `ah spec refine` flow is complete: `--apply-findings` scale path,

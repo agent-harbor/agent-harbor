@@ -1233,6 +1233,7 @@
     "libsecret",
     "libstdc",
     "libsystem",
+    "libtest",
     "libudev",
     "libuv",
     "libva",
