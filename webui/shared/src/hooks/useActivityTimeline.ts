@@ -716,6 +716,25 @@ export function createPendingActivityLinkSpansSlot() {
       pending = null;
       return apply(event);
     },
+    replayForActivityEvents(
+      events: readonly SessionEvent[],
+      apply: (event: LinkSpansEvent, targetCardId: string) => boolean,
+    ): boolean {
+      if (pending === null) return false;
+      const targetEvent = activityEventForLinkSpans(events, pending);
+      if (targetEvent === null) return false;
+      const targetCard = convertSessionEventToCard(targetEvent);
+      if (targetCard === null) return false;
+
+      const event = pending;
+      pending = null;
+      const applied = apply(event, targetCard.id);
+      // Callers normally retain on a missing VM card themselves. Preserve the
+      // event here too so a future hydration pass remains safe if an alternate
+      // callback rejects it without retaining it.
+      if (!applied && pending === null) pending = event;
+      return applied;
+    },
     clear(): void {
       pending = null;
     },
@@ -763,6 +782,63 @@ export function activityEventForLinkSpans(
   }
 
   return target;
+}
+
+/** A durable activity source map and the card selected by REST event order. */
+export interface HydratedActivityLinkSpansAssignment {
+  event: LinkSpansEvent;
+  targetCardId: string;
+}
+
+/** Correlation data derived from one complete REST timeline batch. */
+export interface ActivityLinkSpansHydrationPlan {
+  activityEvents: SessionEvent[];
+  assignments: HydratedActivityLinkSpansAssignment[];
+  latestActivityCardId: string | null;
+}
+
+/**
+ * Plan REST source-map application without mutating the live SSE pending slot.
+ *
+ * REST returns durable events in producer order, so each activity source map
+ * belongs to the preceding linkable activity. Keeping these assignments
+ * separate from the live slot prevents an older historical source map from
+ * replacing or clearing a newer source map replayed by SSE while REST was in
+ * flight. Timestamp correlation is retained as a defensive fallback for a
+ * batch whose serialized order is incomplete.
+ */
+export function planActivityLinkSpansHydration(
+  events: readonly SessionEvent[],
+): ActivityLinkSpansHydrationPlan {
+  const activityEvents: SessionEvent[] = [];
+  const assignments: HydratedActivityLinkSpansAssignment[] = [];
+  const unassigned: LinkSpansEvent[] = [];
+  let latestActivityCardId: string | null = null;
+
+  for (const event of events) {
+    if (isLinkSpansEvent(event)) {
+      if (event.source !== SPAN_ACTIVITY) continue;
+      if (latestActivityCardId === null) {
+        unassigned.push(event);
+      } else {
+        assignments.push({ event, targetCardId: latestActivityCardId });
+      }
+      continue;
+    }
+
+    const card = convertSessionEventToCard(event);
+    if (!card || !isActivityTextCard(card)) continue;
+    latestActivityCardId = card.id;
+    activityEvents.push(event);
+  }
+
+  for (const event of unassigned) {
+    const targetEvent = activityEventForLinkSpans(activityEvents, event);
+    const targetCard = targetEvent === null ? null : convertSessionEventToCard(targetEvent);
+    if (targetCard !== null) assignments.push({ event, targetCardId: targetCard.id });
+  }
+
+  return { activityEvents, assignments, latestActivityCardId };
 }
 
 /**
@@ -912,15 +988,13 @@ export function useActivityTimeline(
     return true;
   }
 
-  /** Apply an early SSE source map using the producer's timestamp boundary. */
-  function replayPendingActivityLinkSpans(events: readonly SessionEvent[]): boolean {
-    const pendingEvent = pendingActivityLinkSpans.event;
-    if (pendingEvent === null) return false;
-    const targetEvent = activityEventForLinkSpans(events, pendingEvent);
-    if (targetEvent === null) return false;
-    const targetCard = convertSessionEventToCard(targetEvent);
-    if (targetCard === null) return false;
-    return pendingActivityLinkSpans.replay(event => applyLinkSpansEvent(event, targetCard.id));
+  /** Apply a REST source map without consuming or replacing live SSE state. */
+  function applyHydratedLinkSpansEvent(event: LinkSpansEvent, targetCardId: string): boolean {
+    if (event.source !== SPAN_ACTIVITY) return false;
+    const card = timelineVM.getCard(targetCardId);
+    if (!card) return false;
+    timelineVM.updateCard(applyActivitySpansToCard(card, event));
+    return true;
   }
 
   /**
@@ -967,34 +1041,33 @@ export function useActivityTimeline(
     if (scopedEvents.length === 0) return;
 
     let changed = false;
-    let latestHydratedActivityCardId: string | null = null;
-    const hydratedActivityEvents: SessionEvent[] = [];
+    const hydrationPlan = planActivityLinkSpansHydration(scopedEvents);
     for (const event of scopedEvents) {
       const key = eventKey(event);
       const alreadyHydrated = hydratedInitialEventKeys.has(key);
-      if (!alreadyHydrated) hydratedInitialEventKeys.add(key);
 
       if (isLinkSpansEvent(event)) {
-        if (event.source !== SPAN_ACTIVITY) continue;
-        if (!alreadyHydrated) {
-          if (latestHydratedActivityCardId === null) {
-            retainPendingActivityLinkSpans(event);
-          } else if (applyLinkSpansEvent(event, latestHydratedActivityCardId)) {
-            pendingActivityLinkSpans.clear();
-            changed = true;
-          }
+        // Activity source maps are marked hydrated only after their planned
+        // REST card exists. Terminal maps have no activity-timeline work.
+        if (event.source !== SPAN_ACTIVITY && !alreadyHydrated) {
+          hydratedInitialEventKeys.add(key);
         }
         continue;
       }
 
+      if (!alreadyHydrated) hydratedInitialEventKeys.add(key);
+
       const card = convertSessionEventToCard(event);
-      if (card && isActivityTextCard(card)) {
-        // Record the REST batch's card even when a prior pass already added it;
-        // a later accessor update may append only its source-map event.
-        latestHydratedActivityCardId = card.id;
-        hydratedActivityEvents.push(event);
-      }
       if (!alreadyHydrated && card && addCardIfNew(card, 'hydration')) {
+        changed = true;
+      }
+    }
+
+    for (const { event, targetCardId } of hydrationPlan.assignments) {
+      const key = eventKey(event);
+      if (hydratedInitialEventKeys.has(key)) continue;
+      if (applyHydratedLinkSpansEvent(event, targetCardId)) {
+        hydratedInitialEventKeys.add(key);
         changed = true;
       }
     }
@@ -1002,11 +1075,18 @@ export function useActivityTimeline(
     // The live SSE subscription is established independently of the session
     // details request. Correlate against producer timestamps only after the
     // complete REST batch is available, independent of which transport won.
-    if (replayPendingActivityLinkSpans(hydratedActivityEvents)) changed = true;
+    if (
+      pendingActivityLinkSpans.replayForActivityEvents(
+        hydrationPlan.activityEvents,
+        applyLinkSpansEvent,
+      )
+    ) {
+      changed = true;
+    }
     lastActivityCardId =
       lastLiveActivityCardId !== null && timelineVM.getCard(lastLiveActivityCardId)
         ? lastLiveActivityCardId
-        : latestHydratedActivityCardId;
+        : hydrationPlan.latestActivityCardId;
 
     setHasInitialEventData(true);
     setIsLoading(false);

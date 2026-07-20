@@ -14,13 +14,13 @@ import {
 } from '@agent-harbor/webui-shared/components/task-details/ActivityTimeline';
 
 import {
-  activityEventForLinkSpans,
   activityCardDedupKey,
   applyActivitySpansToCard,
   convertSessionEventToCard,
   createPendingActivityLinkSpansSlot,
   initialEventsForSession,
   isActivityTextCard,
+  planActivityLinkSpansHydration,
   type SSEConnectionState,
 } from '../../hooks/useActivityTimeline';
 import { ActivityTimelineVM } from '../../viewmodel/activity-timeline-vm';
@@ -153,14 +153,12 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
     return true;
   };
 
-  const replayPendingActivityLinkSpans = (events: readonly SessionEvent[]): boolean => {
-    const pendingEvent = pendingActivityLinkSpans.event;
-    if (pendingEvent === null) return false;
-    const targetEvent = activityEventForLinkSpans(events, pendingEvent);
-    if (targetEvent === null) return false;
-    const targetCard = convertSessionEventToCard(targetEvent);
-    if (targetCard === null) return false;
-    return pendingActivityLinkSpans.replay(event => applyLinkSpansEvent(event, targetCard.id));
+  const applyHydratedLinkSpansEvent = (event: LinkSpansEvent, targetCardId: string): boolean => {
+    if (event.source !== SPAN_ACTIVITY) return false;
+    const card = timelineVM.getCard(targetCardId);
+    if (!card) return false;
+    timelineVM.updateCard(applyActivitySpansToCard(card, event));
+    return true;
   };
 
   const cleanupSubscription = () => {
@@ -201,43 +199,49 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
     if (scopedEvents.length === 0) return;
 
     let changed = false;
-    let latestHydratedActivityCardId: string | null = null;
-    const hydratedActivityEvents: SessionEvent[] = [];
+    const hydrationPlan = planActivityLinkSpansHydration(scopedEvents);
     for (const event of scopedEvents) {
       const key = eventKey(event);
       const alreadyHydrated = hydratedInitialEventKeys.has(key);
-      if (!alreadyHydrated) hydratedInitialEventKeys.add(key);
 
       if (isLinkSpansEvent(event)) {
-        if (event.source !== SPAN_ACTIVITY) continue;
-        if (!alreadyHydrated) {
-          if (latestHydratedActivityCardId === null) {
-            retainPendingActivityLinkSpans(event);
-          } else if (applyLinkSpansEvent(event, latestHydratedActivityCardId)) {
-            pendingActivityLinkSpans.clear();
-            changed = true;
-          }
+        if (event.source !== SPAN_ACTIVITY && !alreadyHydrated) {
+          hydratedInitialEventKeys.add(key);
         }
         continue;
       }
 
+      if (!alreadyHydrated) hydratedInitialEventKeys.add(key);
+
       const card = convertSessionEventToCard(event);
-      if (card && isActivityTextCard(card)) {
-        latestHydratedActivityCardId = card.id;
-        hydratedActivityEvents.push(event);
-      }
       if (!alreadyHydrated && addCardIfNew(card, 'hydration')) {
+        changed = true;
+      }
+    }
+
+    for (const { event, targetCardId } of hydrationPlan.assignments) {
+      const key = eventKey(event);
+      if (hydratedInitialEventKeys.has(key)) continue;
+      if (applyHydratedLinkSpansEvent(event, targetCardId)) {
+        hydratedInitialEventKeys.add(key);
         changed = true;
       }
     }
 
     // Correlate only after the complete REST batch is available so transport
     // arrival order cannot move a source map across its timestamp boundary.
-    if (replayPendingActivityLinkSpans(hydratedActivityEvents)) changed = true;
+    if (
+      pendingActivityLinkSpans.replayForActivityEvents(
+        hydrationPlan.activityEvents,
+        applyLinkSpansEvent,
+      )
+    ) {
+      changed = true;
+    }
     lastActivityCardId =
       lastLiveActivityCardId !== null && timelineVM.getCard(lastLiveActivityCardId)
         ? lastLiveActivityCardId
-        : latestHydratedActivityCardId;
+        : hydrationPlan.latestActivityCardId;
 
     setIsLoading(false);
     if (changed) {

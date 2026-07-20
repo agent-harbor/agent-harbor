@@ -205,6 +205,7 @@ export function SharedSessionView(props: SharedSessionViewProps) {
         <div class="flex min-h-0 flex-1 flex-col">
           <ActivityTimeline
             sessionId={props.sessionId}
+            initialEventsOwnerSessionId={props.sessionId}
             readOnly
             class="min-h-0 flex-1"
             {...(props.initialEvents !== undefined ? { initialEvents: props.initialEvents } : {})}

@@ -1416,6 +1416,89 @@ describe('useActivityTimeline - Integration Scenarios', () => {
     });
   });
 
+  it('test_historical_rest_spans_do_not_evict_newer_pending_sse_span', async () => {
+    const logPath = writeTestLog(
+      'use-activity-timeline-rest-spans-preserve-pending-sse',
+      [
+        'sse_order=pending spans B',
+        'rest_order=activity A, spans A, activity B',
+        'expected=REST applies A independently and pending SSE still applies to B',
+      ].join('\n'),
+    );
+    const timestampA = '1784203500000000100';
+    const timestampSpansA = '1784203500000000200';
+    const timestampB = '1784203500000000300';
+    const timestampSpansB = '1784203500000000400';
+    const historicalA = {
+      type: 'thinking',
+      sessionId: 'test-session',
+      thought: 'Edited src/a.rs during this pass.',
+      ts: timestampA,
+    } satisfies ThinkingEvent;
+    const historicalB = {
+      type: 'thinking',
+      sessionId: 'test-session',
+      thought: 'Edited src/b.rs during this pass.',
+      ts: timestampB,
+    } satisfies ThinkingEvent;
+    const spansA = createActivityLinkSpansEvent('src/a.rs', timestampSpansA);
+    const spansB = createActivityLinkSpansEvent('src/b.rs', timestampSpansB);
+
+    await new Promise<void>((resolve, reject) => {
+      createRoot(dispose => {
+        const [events, setEvents] = createSignal<SessionEvent[]>([]);
+        let emit: ((event: SessionEvent) => void) | undefined;
+        const result = useActivityTimeline(() => 'test-session', {
+          initialEvents: events,
+          subscribeToSessionEvents: (_sessionId, handler) => {
+            emit = handler;
+            return () => undefined;
+          },
+        });
+
+        queueMicrotask(() => {
+          try {
+            expect(emit, `log: ${logPath}`).toBeDefined();
+            emit?.(spansB);
+            setEvents([historicalA, spansA, historicalB]);
+
+            queueMicrotask(() => {
+              try {
+                const contents = result.timeline().cards.map(
+                  card =>
+                    card.content as ThoughtContent & {
+                      linkSpans?: Array<{ targets: Array<{ path: string }> }>;
+                    },
+                );
+                const contentA = contents.find(content => content.text === historicalA.thought);
+                const contentB = contents.find(content => content.text === historicalB.thought);
+                const targetA = contentA?.linkSpans?.[0]?.targets[0]?.path;
+                const targetB = contentB?.linkSpans?.[0]?.targets[0]?.path;
+                appendTestLog(logPath, [
+                  `card_count=${result.timeline().cardCount}`,
+                  `activity_a_target=${targetA ?? 'missing'}`,
+                  `activity_b_target=${targetB ?? 'missing'}`,
+                ]);
+
+                expect(result.timeline().cardCount, `log: ${logPath}`).toBe(2);
+                expect(targetA, `log: ${logPath}`).toBe('src/a.rs');
+                expect(targetB, `log: ${logPath}`).toBe('src/b.rs');
+                dispose();
+                resolve();
+              } catch (error) {
+                dispose();
+                reject(error);
+              }
+            });
+          } catch (error) {
+            dispose();
+            reject(error);
+          }
+        });
+      });
+    });
+  });
+
   it('test_pending_spans_preserve_nanosecond_order_within_one_millisecond', async () => {
     const logPath = writeTestLog(
       'use-activity-timeline-nanosecond-span-correlation',

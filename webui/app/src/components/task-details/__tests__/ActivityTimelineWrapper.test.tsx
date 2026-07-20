@@ -412,6 +412,81 @@ describe('ActivityTimeline WebUI wrapper', () => {
     expect(linkB?.dataset['filePath'], `log: ${logPath}`).toBe('src/b.rs');
   });
 
+  it('keeps a newer pending SSE source map across interleaved REST source maps', async () => {
+    const logPath = writeTestLog(
+      'activity-timeline-wrapper-rest-spans-preserve-pending-sse',
+      [
+        'sse_order=pending spans B',
+        'rest_order=activity A, spans A, activity B',
+        'expected=REST links A while the pending SSE source map still links B',
+      ].join('\n'),
+    );
+    const timestampA = '1784203500000000100';
+    const timestampSpansA = '1784203500000000200';
+    const timestampB = '1784203500000000300';
+    const timestampSpansB = '1784203500000000400';
+    const historicalA = {
+      type: 'thinking',
+      sessionId: 'session-link-interleaved-rest',
+      thought: 'Edited src/a.rs during this pass.',
+      ts: timestampA,
+    } as SessionEvent;
+    const historicalB = {
+      type: 'thinking',
+      sessionId: 'session-link-interleaved-rest',
+      thought: 'Edited src/b.rs during this pass.',
+      ts: timestampB,
+    } as SessionEvent;
+    const spansA = createActivityLinkSpansEvent('src/a.rs', timestampSpansA);
+    const spansB = createActivityLinkSpansEvent('src/b.rs', timestampSpansB);
+    const [initialEvents, setInitialEvents] = createSignal<SessionEvent[]>([]);
+    let emit: ((event: SessionEvent) => void) | undefined;
+    const subscribeToSessionEvents = vi.fn(
+      (_sessionId: string, handler: (event: SessionEvent) => void) => {
+        emit = handler;
+        return () => undefined;
+      },
+    );
+
+    render(() => (
+      <ActivityTimeline
+        sessionId="session-link-interleaved-rest"
+        initialEvents={initialEvents}
+        subscribeToSessionEvents={subscribeToSessionEvents}
+      />
+    ));
+
+    await waitFor(() => {
+      expect(emit, `log: ${logPath}`).toBeDefined();
+    });
+    emit?.(spansB);
+    setInitialEvents([historicalA, spansA, historicalB]);
+
+    let targetA: string | undefined;
+    let targetB: string | undefined;
+    await waitFor(() => {
+      const cards = Array.from(
+        document.querySelectorAll<HTMLElement>('[data-testid="activity-card"]'),
+      );
+      const cardA = cards.find(card => card.textContent?.includes('src/a.rs'));
+      const cardB = cards.find(card => card.textContent?.includes('src/b.rs'));
+      targetA = cardA?.querySelector<HTMLElement>('[data-testid="activity-file-link"]')?.dataset[
+        'filePath'
+      ];
+      targetB = cardB?.querySelector<HTMLElement>('[data-testid="activity-file-link"]')?.dataset[
+        'filePath'
+      ];
+      expect(cards.length, `log: ${logPath}`).toBe(2);
+      expect(targetA, `log: ${logPath}`).toBe('src/a.rs');
+      expect(targetB, `log: ${logPath}`).toBe('src/b.rs');
+    });
+    appendTestLog(logPath, [
+      'card_count=2',
+      `activity_a_target=${targetA ?? 'missing'}`,
+      `activity_b_target=${targetB ?? 'missing'}`,
+    ]);
+  });
+
   it('preserves nanosecond source-map ordering within one rendered millisecond', async () => {
     const logPath = writeTestLog(
       'activity-timeline-wrapper-nanosecond-span-correlation',
