@@ -22,8 +22,9 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use amp_poc_backend::amp_proto::{AmpProtoConfig, AmpState, amp_routes};
+use amp_poc_backend::amp_proto::{AmpProtoConfig, AmpScenarioTool, AmpState, amp_routes};
 use axum::response::IntoResponse;
 use clap::Parser;
 
@@ -37,6 +38,12 @@ struct Args {
     /// Append every wire frame here as jsonl.
     #[arg(long, env = "AMP_POC_FRAMELOG")]
     framelog: Option<PathBuf>,
+    /// Optional JSON array of scripted amp-native tool calls to serve, e.g.
+    /// `[{"tool_name":"create_file","tool_call_id":"t1","args":{"path":"a.txt","content":"hi"}}]`.
+    /// When set, the server drives real amp to RUN each tool instead of the
+    /// single Bash-`touch <marker>` fallback (primarily for protocol recon).
+    #[arg(long, env = "AMP_POC_SCENARIO_TOOLS")]
+    scenario_tools: Option<String>,
 }
 
 async fn fallback(method: axum::http::Method, uri: axum::http::Uri) -> impl IntoResponse {
@@ -57,10 +64,47 @@ async fn main() {
     let args = Args::parse();
     let addr: SocketAddr = args.addr.parse().expect("valid addr");
 
-    let state = AmpState::new(AmpProtoConfig {
+    let scenario_tools: Vec<AmpScenarioTool> = args
+        .scenario_tools
+        .as_deref()
+        .map(|raw| {
+            let items: Vec<serde_json::Value> =
+                serde_json::from_str(raw).expect("AMP_POC_SCENARIO_TOOLS must be a JSON array");
+            items
+                .into_iter()
+                .map(|v| AmpScenarioTool {
+                    tool_name: v
+                        .get("tool_name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("Bash")
+                        .to_string(),
+                    tool_call_id: v
+                        .get("tool_call_id")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("t0")
+                        .to_string(),
+                    args: v.get("args").cloned().unwrap_or_else(|| serde_json::json!({})),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut state = AmpState::new(AmpProtoConfig {
         marker: args.marker.clone(),
         framelog: args.framelog.clone(),
+        scenario_tools,
     });
+    // Recon hook: log each served scenario tool to stderr so the standalone
+    // binary can validate the served→executed→result round-trip.
+    state = state.with_tool_event_hook(Arc::new(|index, tool| {
+        #[allow(clippy::disallowed_methods)]
+        {
+            eprintln!(
+                "[served-tool] index={index} name={} id={}",
+                tool.tool_name, tool.tool_call_id
+            );
+        }
+    }));
 
     let app = amp_routes(state).fallback(fallback);
 

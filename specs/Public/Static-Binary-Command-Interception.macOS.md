@@ -4,7 +4,7 @@ status: Strategy chosen (tiered); Tier-1 guard implementable now; Tier-4 inject 
 last_updated: 2026-07-20
 ---
 
-<!-- cspell:ignore ptrace seccomp EXC dyld DYLD interpose fishhook entitlement notarize notarizable amfi AMFI SIP posix mach vm thread pid gettask debugserver Mach-O dylib LC dylinker DYLINKER MH svc csrutil xnu KERN codesign codesigned Darwin arm mmap sw uid usleep fptr spawnattr otool TeamIdentifier dvvv gta adhoc -->
+<!-- cspell:ignore ptrace seccomp EXC dyld DYLD interpose fishhook entitlement notarize notarizable amfi AMFI SIP posix mach vm thread pid gettask debugserver Mach-O dylib LC dylinker DYLINKER MH svc csrutil xnu KERN codesign codesigned Darwin arm mmap sw uid usleep fptr spawnattr otool TeamIdentifier dvvv gta adhoc FsKit bputil systemextensionsctl nvram Ikram Wardle systemextension libEndpointSecurity libbsm Tart Tahoe khronokernel auxKC OVMF OpenCore Packer -->
 
 # Static-Binary Command Interception on macOS
 
@@ -254,8 +254,15 @@ notarized third-party binary.
 re-run the entire status matrix on a **SIP-off** machine and record the deltas,
 because several gates are SIP-sensitive and the SIP-off answer is what governs a
 developer-workstation deployment (and reconciles the team's separate,
-not-yet-reproduced-here static-Go-inject-on-SIP-off report). Specifically verify,
-SIP-off:
+not-yet-reproduced-here static-Go-inject-on-SIP-off report).
+
+**The SIP-off host can be a Tart VM, not dedicated hardware (researched
+2026-07-20).** An Apple-Silicon Tart / Virtualization.framework guest has its own
+independent SIP state, disabled from the guest's recoveryOS (`tart run
+--recovery` → `csrutil disable` → reboot; `nvram boot-args="amfi_get_out_of_my_way=0x1"`
+for the AMFI-sensitive cases) — the host's SIP stays on. See the Tier 3 "Where to
+run it" note for the full recipe and the userspace-vs-kext caveat. This is the
+practical way to run this whole matrix. Specifically verify, SIP-off:
 
 - **All six §Empirical-validation cases** — re-run the entitlement × target
   matrix and note which gates relax (in particular whether the private
@@ -308,6 +315,85 @@ agent's file/command I/O to the host:
   **denies** a disallowed exec (it cannot rewrite it). Requires the
   Apple-granted `com.apple.developer.endpoint-security.client` entitlement.
   Documented as a **separate effort**; not on the default path.
+
+  **Provisioning cost (researched 2026-07-20).** Unlike the FsKit / File-Provider
+  capabilities we already enable self-serve, the ES client entitlement is a
+  **managed / restricted** entitlement: it is **not** a self-serve checkbox. Apple
+  requires a **manually reviewed request** via the System Extension / Endpoint
+  Security request form (`developer.apple.com/contact/request/system-extension/`);
+  the "Additional Capabilities → Endpoint Security" toggle in the developer portal
+  only appears **after** Apple approves the team, so the checkbox is the _result_
+  of the grant, not a substitute for it. **Development and distribution are
+  separate reviews** — a dev grant does not imply a distribution grant, ES clients
+  are **Developer ID only** (not Mac App Store, no macOS enterprise-distribution
+  path), and turnaround is variable with no published SLA. The only no-approval
+  route is **local testing with SIP disabled** (ad-hoc / self-signed).
+  (Sources: Apple's entitlement doc
+  `developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.endpoint-security.client`
+  and "Signing a daemon with a restricted entitlement"; corroborated by Apple DTS
+  statements in the Apple Developer Forums, e.g. threads 133494, 700725, 750408, 759149. Apple's JS-rendered doc pages did not extract cleanly for archival, so
+  the process detail leans on the authoritative first-party DTS forum posts.)
+  Net: Tier 3 carries a real **Apple-gated lead time and approval risk** — plan
+  for it, do not assume a click-through like FsKit.
+
+  **SIP-off self-signed dev path (researched 2026-07-20) — unblocks Tier 3 work
+  now, without waiting on Apple.** On a **SIP-disabled** host we can build, ad-hoc
+  self-sign, and run a working ES `AUTH_EXEC` observer whose `es_new_client()`
+  succeeds — **no Apple grant, no provisioning profile**. SIP-off relaxes exactly
+  one gate: the requirement that a _provisioning profile_ vouch for the restricted
+  entitlement. The other `es_new_client` gates are orthogonal to SIP and **still
+  apply**, so the recipe is:
+  - the entitlement is **still embedded** in the self-signature (SIP-off does not
+    skip the check, it just accepts a self-vouched claim):
+    `codesign --force --sign - --entitlements es.plist ./es_client` with
+    `com.apple.developer.endpoint-security.client = true`;
+  - the client runs **as root** (else `ES_NEW_CLIENT_RESULT_ERR_NOT_PRIVILEGED`);
+  - the client (or its launching terminal) has **Full Disk Access** granted in
+    System Settings → Privacy — a TCC grant independent of SIP (else
+    `ERR_NOT_PERMITTED`);
+  - a **bare command-line daemon** needs `csrutil disable` **only**; an
+    Xcode-built `.systemextension` additionally needs AMFI off
+    (`nvram boot-args="amfi_get_out_of_my_way=0x1"`) + `systemextensionsctl
+developer on` — so for local dev the **standalone root daemon is strictly
+    simpler**. A plain `AUTH_EXEC` observer uses the **public** entitlement above,
+    not the private `com.apple.private.endpoint-security.client` (that one would
+    need AMFI-off to self-grant).
+
+  Caveats: **not runnable in ordinary CI** (SIP/AMFI/boot-args are machine-global
+  and need a Recovery reboot — use a dedicated pre-provisioned SIP-off runner/VM);
+  Apple-Silicon needs **Reduced/Permissive Security** (Startup Security Utility /
+  `bputil`) before `csrutil disable` or `nvram boot-args` will stick; Apple DTS
+  advises doing all ES testing **in a VM or on victim hardware**, never a machine
+  you care about; and the sysex-needs-AMFI-off behaviour has drifted across macOS
+  releases, so re-verify on the target build. (Sources: Apple DTS forum threads
+  123546, 125048, 129222, 133222; Apple `es_new_client` result-enum docs; Omar
+  Ikram's canonical self-signed/SIP-off ES demo gist; Objective-See /
+  Patrick Wardle ES writeups for the AMFI/private-entitlement specifics.) This is
+  the **recommended way to prototype and iterate on the Tier 3 observer** while the
+  production entitlement request is in Apple's queue.
+
+  **Where to run it — a Tart VM works, no dedicated hardware needed (researched
+  2026-07-20).** The SIP-off host can be an **Apple-Silicon Tart /
+  Virtualization.framework guest** (we already run one — `macos-tahoe-base`,
+  macOS 26, arm64), so this needs no sacrificial physical Mac. A VF guest has its
+  **own, independent** SIP / `csr-active-config` state (it does _not_ inherit the
+  host's — the host's SIP can stay on), settable from the guest's own recoveryOS:
+  `tart run <vm> --recovery` → Terminal → `csrutil disable` → reboot → `sudo nvram
+  boot-args="amfi_get_out_of_my_way=0x1"` → `systemextensionsctl developer on`.
+  A self-signed ES client and unsigned FSKit extensions are **userspace system
+  extensions / daemons**, so the one hard VF limitation — loading unsigned **kernel
+  extensions** (Apple: auxKC kexts "aren't supported on macOS VMs", FB17890643) —
+  does **not** block them. (The x86 QEMU+OpenCore guest can also fully disable
+  SIP/AMFI via its OpenCore `config.plist` NVRAM — `csr-active-config=FF0F0000` +
+  `boot-args` — but it is TCG-slow on an Apple-Silicon host and is the wrong arch;
+  use it only as a fallback on an x86 Linux/KVM box.) Sources: Cirrus Labs Tart
+  Packer `recovery` builder param ("useful for disabling SIP automatically");
+  khronokernel + steven-michaud AS-VM writeups (tested to macOS 26.0.1); Apple DTS
+  "test ES in a VM". **Go/no-go still needs empirical confirmation on our macOS-26
+  guest** (see §Outstanding): that after `csrutil disable`, a self-signed
+  `es_new_client()` returns success (not `ERR_NOT_PERMITTED`) and the AMFI
+  boot-arg survives a guest reboot.
+
 - **Tier 4 — cross-process inject (for `get-task-allow` targets; works SIP-on).**
   The (c) mechanism. **Empirically re-validated (§Empirical validation):** the
   inject+execute primitive works with **SIP enabled and no private entitlement**;

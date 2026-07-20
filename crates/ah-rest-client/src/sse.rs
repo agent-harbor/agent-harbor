@@ -92,7 +92,7 @@ impl SessionEventStream {
 
     /// Spawn the background task that decodes `session` SSE frames from a built
     /// eventsource client into the channel backing this stream.
-    fn spawn_stream(client: impl Client + Send + 'static) -> Self {
+    fn spawn_stream(client: impl Client + 'static) -> Self {
         let (tx, rx) = mpsc::channel(32);
         let handle = tokio::spawn(async move {
             let mut stream = client.stream();

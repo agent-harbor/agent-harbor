@@ -82,6 +82,17 @@ pub enum Request {
     /// Added for ZFS provider auto-detection. Lives at the end of the union to
     /// preserve byte-stable selectors for earlier variants.
     ValidateZfsDataset(Vec<u8>),
+    /// macOS-only: recover a WEDGED AgentFS FSKit stack — the case `ResetFskit`
+    /// deliberately refuses (it will not touch a live mount). When the
+    /// `AgentFSKitExtension` deadlocks, its mounts hang unkillably and `fskitd`
+    /// keeps death-monitoring the hung extension, so the only reboot-free
+    /// recovery is: `killall AgentFSKitExtension` (unblocks the stuck in-kernel
+    /// syscalls — fskitd then clears the registration), force-unmount every
+    /// live `AgentHarborFS` mount + detach its device, then run the standard
+    /// `fskitd` reset. Needs root, so it lives in the daemon to keep dev
+    /// recovery sudo-free. Reuses `Response::Success`/`Error`. Lives at the end
+    /// of the union to preserve byte-stable selectors for earlier variants.
+    RecoverAgentfsWedge(RecoverAgentfsWedgeRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -180,6 +191,13 @@ pub struct ResetFskitRequest {
     /// live-mount safety gate still applies.
     pub force: bool,
 }
+
+/// Request payload for [`Request::RecoverAgentfsWedge`]. Currently carries no
+/// options — recovery is unconditional and always forced (it is the escalation
+/// used precisely when the stack is wedged). A struct (rather than a bare
+/// variant) keeps room for future knobs without breaking the SSZ union layout.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+pub struct RecoverAgentfsWedgeRequest {}
 
 /// macOS privileged launch request (trampoline).
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -498,6 +516,12 @@ impl Request {
     /// Create a request to validate that ZFS dataset operations are allowed.
     pub fn validate_zfs_dataset(dataset: String) -> Self {
         Self::ValidateZfsDataset(dataset.into_bytes())
+    }
+
+    /// Create a request to recover a wedged AgentFS FSKit stack (kill the hung
+    /// extension, force-unmount live AgentHarborFS mounts, reset fskitd).
+    pub fn recover_agentfs_wedge() -> Self {
+        Self::RecoverAgentfsWedge(RecoverAgentfsWedgeRequest {})
     }
 }
 

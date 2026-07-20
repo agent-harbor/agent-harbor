@@ -1,9 +1,0 @@
-{
-  "id": "1",
-  "links": {
-    "respond": "/api/v1/tasks/de44dc4d-d922-4e82-a563-ae70c8f67b7d/feedback/1/respond",
-    "self": "/api/v1/tasks/de44dc4d-d922-4e82-a563-ae70c8f67b7d/feedback/1"
-  },
-  "status": "pending",
-  "task_id": "de44dc4d-d922-4e82-a563-ae70c8f67b7d"
-}

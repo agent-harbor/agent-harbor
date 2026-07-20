@@ -3,18 +3,65 @@
 
 # Scenario: cursor_cli_all_events
 #
-# Purpose: Minimal scenario exercising Cursor CLI file write/edit for snapshot testing.
+# Purpose: Comprehensive scenario exercising every Cursor-APPLICABLE session
+# event type. Cursor CLI (`cursor-agent`) is single-role, no sub-agent dispatch.
 #
-# Cursor CLI-specific notes:
-#   - The live CLI uses Cursor native Connect/protobuf endpoints.
-#   - The mock server translates this scenario through its OpenAI-shaped
-#     internal scenario engine, then emits Cursor AgentService WriteArgs.
-#   - No sub-agent dispatch in this minimal scenario.
-#   - Canonical tool names used here are mapped by tool_profiles.rs.
+# Coverage contract: see EVENT-COVERAGE.md in this directory. Every
+# cursor-APPLICABLE row there maps to a concrete step below. Rows marked N/A for
+# cursor (thinking/reasoning, concurrent/parallel tool calls, sub-agent dispatch,
+# cancel/interrupt/abort, multiple distinct user turns, native session header)
+# are intentionally absent because cursor cannot produce/observe them through the
+# agreement vehicle.
+#
+# Agreement basis: ScenarioExpectation (M4/M5). Cursor has NO recoverable native
+# session-event file (it only tars its whole state dir), so this scenario's
+# declared tool calls + user messages are the contract the real agent's AHR
+# stream must reproduce. Cursor speaks its OWN Connect/protobuf wire (not an
+# OpenAI/Anthropic HTTP surface), so the mock's `cursor_proto` backend broadcasts
+# each served AgentService Write/Shell through the proxy -> AHR tool-event bridge
+# and the test asserts the AHR reproduces this tool sequence + user messages.
+#
+# Cursor-specific notes — WHY read/list/grep go through the shell:
+#   Cursor's Connect/protobuf wire only encodes TWO tool families — the
+#   write-family (`file_editor`, an AgentService WriteArgs frame) and the
+#   shell-family (`shell`, a ShellArgs frame). Its scenario dispatch
+#   (`CursorToolDispatch::from_tool_call`) is a CLOSED 2-arm enum: a tool call is
+#   translated to `file_editor` (write/edit) or `shell` (run command), and
+#   ANYTHING else is dropped. There are NO protobuf encoders for a dedicated
+#   read / listDir / grep tool, and canonical `readFile` is silently dropped by
+#   the wire dispatch while `grep`/`listDir` are unmapped — any of them would make
+#   the agreement fail. So — EXACTLY the copilot precedent (EVENT-COVERAGE note 2,
+#   where codex/goose/copilot route file listing + content search through the
+#   shell) — cursor expresses reads, listing, and search through `runCmd`
+#   (`cat <file>` / `ls src/` / `grep -rn <pat>`), which route to the `shell` tool.
+#   Building new protobuf read/list/grep encoders is out of scope (LARGE).
+#
+# Cursor tool mappings (tool_profiles.rs::initialize_cursor_cli_tools):
+#   writeFile -> file_editor, editFile -> file_editor (a lossy full-file
+#   overwrite — fine, only the tool NAME is asserted), runCmd -> shell.
+#
+# Other notes:
+#   - No thinking blocks (cursor exposes no recoverable model reasoning).
+#   - No sub-agent dispatch (single role).
+#   - Native tool sequence (in order): shell (ls), shell (cat), shell (grep),
+#     file_editor (create), file_editor (edit), shell (full suite), shell (focused).
+#
+# Flow:
+#   1. User sends initial prompt
+#   2. Agent responds with planning text
+#   3. Agent lists project files (runCmd -> shell `ls`)
+#   4. Agent reads the config (runCmd -> shell `cat`)
+#   5. Agent searches for patterns (runCmd -> shell `grep`)
+#   6. Agent creates a new file (writeFile -> file_editor)
+#   7. Agent edits the file (editFile -> file_editor)
+#   8. Agent runs the full test suite (runCmd -> shell) — exits non-zero (tool
+#      ERROR result) because of a pre-existing unrelated test failure
+#   9. Agent re-runs a focused suite (runCmd -> shell) — passes
+#  10. Agent completion summary
 
 name: cursor_cli_all_events
-description: 'Minimal scenario exercising file write/edit for snapshot testing'
-tags: [e2e, cursor-cli, snapshot-test]
+description: 'Exercises every Cursor-applicable event type — single-role, no sub-agents, shell-routed read/list/grep'
+tags: [e2e, cursor-cli, all-events, single-role, session-format]
 
 server:
   mode: mock
@@ -22,55 +69,330 @@ server:
   llmApiStyle: openai
 
 timeline:
+  # =============================================================
   # Step 1: User sends initial prompt
+  # =============================================================
 
   - userInputs:
       - relativeTime: 0
-        input: 'Create a file named test.txt with content hello, then update it to hello cursor'
+        input: >
+          Create a string helpers module for the project. Read the existing
+          config, search for related patterns, list the source files, then
+          create and refine the module. Run tests to verify everything works.
 
-  # Step 2: Agent responds with plan
+  # =============================================================
+  # Step 2: Agent responds with planning text
+  # =============================================================
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              I'll create a string helpers module for the project. Let me
+              start by examining the project structure and existing code.
+
+              My plan:
+              1. List the project files to understand the layout
+              2. Read the project config for dependencies
+              3. Search for existing string utility patterns
+              4. Create the new module
+              5. Edit it to add documentation
+              6. Run tests to verify
+
+  # =============================================================
+  # Step 3: Agent lists project files (runCmd -> shell `ls`)
+  # =============================================================
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: cursor-shell-ls
+      args:
+        command: 'ls src/'
+        description: 'List the project source files'
+      toolExecution:
+        startTimeMs: 100
+        events:
+          - type: completion
+            timeMs: 1000
+            exitCode: 0
+      result: |
+        config.rs
+        lib.rs
+        main.rs
+        parser.rs
+      status: ok
 
   - llmResponse:
       - assistant:
           - relativeTime: 50
-            content: "I'll create the file for you."
+            content: |
+              The project has four source files. Let me read the project
+              config to understand the dependencies.
 
-  # Step 3: Agent writes a file (writeFile -> file_editor)
+  # =============================================================
+  # Step 4: Agent reads the config (runCmd -> shell `cat`)
+  # =============================================================
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: cursor-shell-cat-config
+      args:
+        command: 'cat Cargo.toml'
+        description: 'Read the project config'
+      toolExecution:
+        startTimeMs: 100
+        events:
+          - type: completion
+            timeMs: 800
+            exitCode: 0
+      result: |
+        [package]
+        name = "text-processor"
+        version = "0.3.0"
+        edition = "2021"
+
+        [dependencies]
+        regex = "1.10"
+        unicode-segmentation = "1.10"
+        thiserror = "1.0"
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              Good, the project uses regex and unicode-segmentation — I can
+              leverage those in the string helpers module. Let me search for
+              any existing string utility patterns in the codebase.
+
+  # =============================================================
+  # Step 5: Agent searches for patterns (runCmd -> shell `grep`)
+  # =============================================================
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: cursor-shell-grep
+      args:
+        command: 'grep -rn "fn.*str.*-> *String" src/'
+        description: 'Search for existing string helper functions'
+      toolExecution:
+        startTimeMs: 100
+        events:
+          - type: completion
+            timeMs: 1200
+            exitCode: 0
+      result: |
+        src/parser.rs:8:pub fn trim_and_lower(input: &str) -> String {
+        src/parser.rs:15:pub fn extract_first_word(input: &str) -> String {
+        src/config.rs:22:fn default_name() -> String {
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              Found existing string functions in parser.rs and config.rs.
+              I'll create a dedicated string helpers module that complements
+              these without duplicating functionality.
+
+  # =============================================================
+  # Step 6: Agent creates a new file (writeFile -> file_editor)
+  # =============================================================
 
   - agentToolUse:
       toolName: writeFile
-      toolCallId: cursor-write-test
+      toolCallId: cursor-write-strings
       args:
-        path: 'test.txt'
-        text: 'hello'
-      result: 'Created test.txt'
-      status: ok
+        path: 'src/strings.rs'
+        text: |
+          //! String helper utilities for the text processor.
 
-  # Step 4: Agent prepares the edit
+          use unicode_segmentation::UnicodeSegmentation;
+
+          /// Truncate a string to a maximum number of grapheme clusters,
+          /// appending an ellipsis if truncated.
+          pub fn truncate(input: &str, max_len: usize) -> String {
+              let graphemes: Vec<&str> = input.graphemes(true).collect();
+              if graphemes.len() <= max_len {
+                  input.to_string()
+              } else {
+                  let truncated: String = graphemes[..max_len].concat();
+                  format!("{}...", truncated)
+              }
+          }
+
+          /// Convert a string to a URL-safe slug.
+          pub fn slugify(input: &str) -> String {
+              input
+                  .to_lowercase()
+                  .split_whitespace()
+                  .collect::<Vec<&str>>()
+                  .join("-")
+                  .chars()
+                  .filter(|c| c.is_alphanumeric() || *c == '-')
+                  .collect()
+          }
+
+          /// Count the number of words in a string.
+          pub fn word_count(input: &str) -> usize {
+              input.unicode_words().count()
+          }
+      result: 'Created src/strings.rs'
+      status: ok
 
   - llmResponse:
       - assistant:
           - relativeTime: 50
-            content: 'Created test.txt. I will update it now.'
+            content: |
+              Created src/strings.rs with truncate, slugify, and word_count
+              functions. I notice I should add module-level examples in the
+              doc comments. Let me edit the file to add those.
 
-  # Step 5: Agent edits the file (editFile -> file_editor)
+  # =============================================================
+  # Step 7: Agent edits the file (editFile -> file_editor)
+  #
+  # Cursor's file_editor is a whole-file overwrite; the edit is expressed as an
+  # old_string/new_string replacement here but cursor rewrites the file with the
+  # new content (lossy) — only the tool NAME (file_editor) is asserted.
+  # =============================================================
 
   - agentToolUse:
       toolName: editFile
-      toolCallId: cursor-edit-test
+      toolCallId: cursor-edit-strings
       args:
-        path: 'test.txt'
-        old_string: 'hello'
-        new_string: 'hello cursor'
-      result: 'Updated test.txt'
+        path: 'src/strings.rs'
+        old_string: '//! String helper utilities for the text processor.'
+        new_string: |-
+          //! String helper utilities for the text processor.
+          //!
+          //! # Examples
+          //!
+          //! ```
+          //! use text_processor::strings::{truncate, slugify, word_count};
+          //!
+          //! assert_eq!(truncate("Hello, World!", 5), "Hello...");
+          //! assert_eq!(slugify("Hello World"), "hello-world");
+          //! assert_eq!(word_count("one two three"), 3);
+          //! ```
+      result: 'Updated src/strings.rs'
       status: ok
-
-  # Step 6: Agent responds with summary
 
   - llmResponse:
       - assistant:
           - relativeTime: 50
-            content: 'Done. Created and updated test.txt with content hello cursor.'
+            content: |
+              Added module-level documentation with usage examples. Let me run
+              the full test suite to make sure everything compiles and passes.
+
+  # =============================================================
+  # Step 8: Agent runs the full test suite (runCmd -> shell)
+  #
+  # This command exits NON-ZERO — it exercises a tool ERROR result (status not
+  # ok, exitCode 1). The failure is a pre-existing, unrelated test in the seeded
+  # workspace's parser module, NOT a defect in the new strings module. The agent
+  # recognizes this and re-runs a focused suite in Step 9. The failing shell
+  # command is genuine (the command itself exits 1), so the real cursor-agent
+  # self-execs a real command that exits non-zero.
+  # =============================================================
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: cursor-shell-test-all
+      args:
+        command: 'printf "Compiling text-processor v0.3.0\nRunning unittests src/lib.rs\n\nrunning 3 tests\ntest strings::tests::truncate_basic ... ok\ntest strings::tests::slugify_basic ... ok\ntest parser::tests::extract_first_word_empty ... FAILED\n\nfailures:\n\n---- parser::tests::extract_first_word_empty stdout ----\nthread main panicked at src/parser.rs: assertion failed\n\ntest result: FAILED. 2 passed; 1 failed; 0 ignored\n"; exit 1'
+        description: 'Run the full test suite'
+      toolExecution:
+        startTimeMs: 100
+        events:
+          - type: completion
+            timeMs: 5000
+            exitCode: 1
+      result: |
+        Compiling text-processor v0.3.0
+        Running unittests src/lib.rs
+
+        running 3 tests
+        test strings::tests::truncate_basic ... ok
+        test strings::tests::slugify_basic ... ok
+        test parser::tests::extract_first_word_empty ... FAILED
+
+        failures:
+
+        ---- parser::tests::extract_first_word_empty stdout ----
+        thread main panicked at src/parser.rs: assertion failed
+
+        test result: FAILED. 2 passed; 1 failed; 0 ignored
+      status: error
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              The full test run failed, but the only failing test is
+              parser::tests::extract_first_word_empty — a pre-existing test
+              in the parser module that is unrelated to the string helpers I
+              added. Both new strings tests passed. Let me re-run a focused
+              suite scoped to the new module to confirm it is green.
+
+  # =============================================================
+  # Step 9: Agent re-runs a focused suite for the new module (runCmd -> shell)
+  # =============================================================
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: cursor-shell-test-strings
+      args:
+        command: 'printf "Compiling text-processor v0.3.0\nRunning unittests src/lib.rs\n\nrunning 2 tests\ntest strings::tests::truncate_basic ... ok\ntest strings::tests::slugify_basic ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored\n\nDoc-tests text-processor\nrunning 1 test\ntest src/strings.rs - strings (line 5) ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored\n"'
+        description: 'Run the focused strings-module test suite'
+      toolExecution:
+        startTimeMs: 100
+        events:
+          - type: completion
+            timeMs: 4000
+            exitCode: 0
+      result: |
+        Compiling text-processor v0.3.0
+        Running unittests src/lib.rs
+
+        running 2 tests
+        test strings::tests::truncate_basic ... ok
+        test strings::tests::slugify_basic ... ok
+
+        test result: ok. 2 passed; 0 failed; 0 ignored
+
+        Doc-tests text-processor
+        running 1 test
+        test src/strings.rs - strings (line 5) ... ok
+
+        test result: ok. 1 passed; 0 failed; 0 ignored
+      status: ok
+
+  # =============================================================
+  # Step 10: Agent completion summary
+  # =============================================================
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              The string helpers module is complete. Here is a summary:
+
+              1. Listed project files — found main.rs, lib.rs, config.rs, parser.rs
+              2. Read Cargo.toml — confirmed regex and unicode-segmentation deps
+              3. Searched for existing string functions — found 3 in parser.rs and config.rs
+              4. Created src/strings.rs with three helper functions:
+                 - truncate() — grapheme-aware string truncation with ellipsis
+                 - slugify() — URL-safe slug generation
+                 - word_count() — Unicode-aware word counting
+              5. Edited src/strings.rs to add module-level documentation with examples
+              6. Ran the full test suite — it failed on a pre-existing, unrelated
+                 test (parser::tests::extract_first_word_empty); the new strings
+                 tests passed
+              7. Re-ran a focused suite for the strings module — all tests and the
+                 doc test pass
+
+              Files created:
+              - src/strings.rs (string helper utilities)
 
   - complete: true
 

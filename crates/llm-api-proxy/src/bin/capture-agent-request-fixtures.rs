@@ -1,46 +1,59 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Offline capture command for agent-request fixtures.
+//! The single corpus-refresh tool for agent-request fixtures.
 //!
-//! This is the deterministic, network-free capture entrypoint behind the
-//! `just capture-agent-request-fixtures` target. It replays a corpus of
-//! *recorded* agent requests (the scripted exchanges captured previously from
-//! real agents) through the same canonicalization the runtime capture path
-//! uses ([`llm_api_proxy::scenario::capture_agent_request`]) and refreshes the
-//! canonical fixtures under `agent-requests/{agent}/{version}/tools.json`.
+//! This is the ONE Rust entry point behind `just capture-agent-request-fixtures`
+//! and `just record-agent-archive`. It absorbs what used to be split across the
+//! standalone `ah-agent-archive-recorder` crate, `scripts/extract-agent-request.py`,
+//! and the `canon_tools()` change-point walk in `scripts/capture-agent-archives.sh`.
+//! All of its work funnels through the single canonicalization function
+//! ([`llm_api_proxy::scenario::canonical_tool_definitions`]) and the single
+//! request-capture library ([`llm_api_proxy::request_recorder`]).
 //!
-//! Because it consumes recorded request bodies, it performs **no provider
-//! calls** and is safe to run in CI. Capturing brand-new requests from live
-//! agents remains a manual, opt-in step (run a real agent against the scenario
-//! mock backend with `--strict-tools-validation` and
-//! `FORCE_TOOLS_VALIDATION_FAILURE=1`, which drives the identical
-//! `capture_agent_request` path and drops a new file into the recorded corpus).
+//! ## Modes
 //!
-//! Usage:
+//! - **replay** (default): replay every `{agent}/{version}/request.json` under
+//!   `--corpus` through the canonical capture path, refreshing
+//!   `{out}/{agent}/{version}/tools.json`. `--agent` / `--version` restrict the
+//!   replay to a single fixture (this is what `just record-agent-archive` uses).
+//!   No provider calls — safe in CI. A no-op when the tool definitions are
+//!   unchanged.
 //!
-//! ```text
-//! capture-agent-request-fixtures --corpus <DIR> [--out <DIR>]
-//! ```
+//! - **from-log**: extract the first tool-bearing request body from a
+//!   consolidated recorder sink (`--log`) and write it as
+//!   `{corpus}/{agent}/{version}/request.json`. Replaces
+//!   `scripts/extract-agent-request.py`.
 //!
-//! - `--corpus <DIR>` is the recorded-request corpus, laid out as
-//!   `<DIR>/{agent}/{version}/request.json`.
-//! - `--out <DIR>` is the fixture root to refresh. When omitted it resolves via
-//!   [`llm_api_proxy::scenario::agent_requests_base_dir`] (the
-//!   `LLM_API_PROXY_AGENT_REQUESTS_DIR` override, else the repo's canonical
-//!   `agent-requests/`).
+//! - **change-point**: walk an agent's ordered version list (`--order`), keeping
+//!   a fixture only where the canonical tool schema changes and pruning
+//!   redundant version dirs from both the corpus and the archive. Replaces the
+//!   `canon_tools()` change-point walk in `scripts/capture-agent-archives.sh`.
 //!
-//! Exit code is `0` on success. The command is a no-op (writes nothing) when the
-//! recorded tool definitions are unchanged.
+//! - **canonicalize**: print the canonical serialisation of a `tools.json` /
+//!   `request.json`, for out-of-band comparison.
+//!
+//! Capturing brand-new requests from live agents remains a manual, opt-in step
+//! (run a real agent against the scenario mock backend, whose runtime capture
+//! path shares the exact same [`llm_api_proxy::request_recorder`] library).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use llm_api_proxy::scenario::{agent_requests_base_dir, capture_agent_request};
-use serde_json::Value as JsonValue;
+use llm_api_proxy::request_recorder::{
+    ProjectionSummary, canonicalize_file, extract_from_log, project_change_points, project_corpus,
+};
+use llm_api_proxy::scenario::agent_requests_base_dir;
 
 fn usage() -> String {
-    "usage: capture-agent-request-fixtures --corpus <DIR> [--out <DIR>]".to_string()
+    concat!(
+        "usage:\n",
+        "  capture-agent-request-fixtures [--corpus <DIR>] [--out <DIR>] [--agent <A>] [--version <V>]\n",
+        "  capture-agent-request-fixtures from-log --log <FILE> --agent <A> --version <V> [--corpus <DIR>]\n",
+        "  capture-agent-request-fixtures change-point --agent <A> --order <v1,v2,...> [--corpus <DIR>] [--out <DIR>]\n",
+        "  capture-agent-request-fixtures canonicalize <FILE>"
+    )
+    .to_string()
 }
 
 fn main() -> ExitCode {
@@ -48,13 +61,14 @@ fn main() -> ExitCode {
     // logging (see specs/Public/Logging-Guidelines.md).
     #[allow(clippy::disallowed_methods)]
     match run() {
-        Ok(summary) => {
+        Ok(Some(summary)) => {
             eprintln!(
-                "capture-agent-request-fixtures: {} fixture(s) refreshed, {} unchanged",
-                summary.written, summary.unchanged
+                "capture-agent-request-fixtures: {} fixture(s) refreshed, {} unchanged, {} pruned",
+                summary.written, summary.unchanged, summary.pruned
             );
             ExitCode::SUCCESS
         }
+        Ok(None) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("capture-agent-request-fixtures: error: {err}");
             ExitCode::FAILURE
@@ -62,40 +76,47 @@ fn main() -> ExitCode {
     }
 }
 
-struct Summary {
-    written: usize,
-    unchanged: usize,
+fn run() -> Result<Option<ProjectionSummary>, String> {
+    let mut args = std::env::args().skip(1).peekable();
+    match args.peek().map(String::as_str) {
+        Some("from-log") => {
+            args.next();
+            run_from_log(args)
+        }
+        Some("change-point") => {
+            args.next();
+            run_change_point(args)
+        }
+        Some("canonicalize") => {
+            args.next();
+            run_canonicalize(args)
+        }
+        Some("-h") | Some("--help") => {
+            #[allow(clippy::disallowed_methods)]
+            {
+                println!("{}", usage());
+            }
+            Ok(None)
+        }
+        _ => run_replay(args),
+    }
 }
 
-fn run() -> Result<Summary, String> {
+/// Default replay: refresh fixtures from the recorded corpus.
+fn run_replay(
+    mut args: std::iter::Peekable<impl Iterator<Item = String>>,
+) -> Result<Option<ProjectionSummary>, String> {
     let mut corpus: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
+    let mut agent: Option<String> = None;
+    let mut version: Option<String> = None;
 
-    let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--corpus" => {
-                corpus =
-                    Some(PathBuf::from(args.next().ok_or_else(|| {
-                        format!("--corpus requires a value\n{}", usage())
-                    })?));
-            }
-            "--out" => {
-                out =
-                    Some(PathBuf::from(args.next().ok_or_else(|| {
-                        format!("--out requires a value\n{}", usage())
-                    })?));
-            }
-            "-h" | "--help" => {
-                #[allow(clippy::disallowed_methods)] // CLI help output.
-                {
-                    println!("{}", usage());
-                }
-                return Ok(Summary {
-                    written: 0,
-                    unchanged: 0,
-                });
-            }
+            "--corpus" => corpus = Some(PathBuf::from(need(&mut args, "--corpus")?)),
+            "--out" => out = Some(PathBuf::from(need(&mut args, "--out")?)),
+            "--agent" => agent = Some(need(&mut args, "--agent")?),
+            "--version" => version = Some(need(&mut args, "--version")?),
             other => return Err(format!("unexpected argument '{other}'\n{}", usage())),
         }
     }
@@ -107,71 +128,111 @@ fn run() -> Result<Summary, String> {
             corpus.display()
         ));
     }
+    let out = resolve_out(out)?;
 
-    let out = match out {
-        Some(dir) => dir,
-        None => agent_requests_base_dir().map_err(|e| e.to_string())?,
-    };
-
-    capture_from_corpus(&corpus, &out)
+    project_corpus(&corpus, &out, agent.as_deref(), version.as_deref())
+        .map(Some)
+        .map_err(|e| e.to_string())
 }
 
-/// Replay every `{agent}/{version}/request.json` under `corpus` through the
-/// canonical capture path, refreshing fixtures under `out`.
-fn capture_from_corpus(corpus: &Path, out: &Path) -> Result<Summary, String> {
-    let mut written = 0usize;
-    let mut unchanged = 0usize;
+/// Extract the tool-bearing request body from a consolidated recorder sink.
+fn run_from_log(
+    mut args: std::iter::Peekable<impl Iterator<Item = String>>,
+) -> Result<Option<ProjectionSummary>, String> {
+    let mut log: Option<PathBuf> = None;
+    let mut corpus: Option<PathBuf> = None;
+    let mut agent: Option<String> = None;
+    let mut version: Option<String> = None;
 
-    let mut agents: Vec<PathBuf> = std::fs::read_dir(corpus)
-        .map_err(|e| format!("failed to read corpus {}: {e}", corpus.display()))?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    agents.sort();
-
-    for agent_dir in agents {
-        let agent = agent_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| format!("invalid agent dir name: {}", agent_dir.display()))?
-            .to_string();
-
-        let mut versions: Vec<PathBuf> = std::fs::read_dir(&agent_dir)
-            .map_err(|e| format!("failed to read {}: {e}", agent_dir.display()))?
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
-        versions.sort();
-
-        for version_dir in versions {
-            let version = version_dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| format!("invalid version dir name: {}", version_dir.display()))?
-                .to_string();
-
-            let request_file = version_dir.join("request.json");
-            if !request_file.exists() {
-                continue;
-            }
-
-            let raw = std::fs::read_to_string(&request_file)
-                .map_err(|e| format!("failed to read {}: {e}", request_file.display()))?;
-            let request_body: JsonValue = serde_json::from_str(&raw)
-                .map_err(|e| format!("invalid JSON in {}: {e}", request_file.display()))?;
-
-            let did_write = capture_agent_request(out, &agent, &version, &request_body)
-                .map_err(|e| format!("capture failed for {agent}/{version}: {e}"))?;
-
-            if did_write {
-                written += 1;
-            } else {
-                unchanged += 1;
-            }
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--log" => log = Some(PathBuf::from(need(&mut args, "--log")?)),
+            "--corpus" => corpus = Some(PathBuf::from(need(&mut args, "--corpus")?)),
+            "--agent" => agent = Some(need(&mut args, "--agent")?),
+            "--version" => version = Some(need(&mut args, "--version")?),
+            other => return Err(format!("unexpected argument '{other}'\n{}", usage())),
         }
     }
 
-    Ok(Summary { written, unchanged })
+    let log = log.ok_or_else(|| format!("--log is required\n{}", usage()))?;
+    let corpus = corpus.ok_or_else(|| format!("--corpus is required\n{}", usage()))?;
+    let agent = agent.ok_or_else(|| format!("--agent is required\n{}", usage()))?;
+    let version = version.ok_or_else(|| format!("--version is required\n{}", usage()))?;
+
+    let tools = extract_from_log(&log, &agent, &version, &corpus).map_err(|e| e.to_string())?;
+    #[allow(clippy::disallowed_methods)]
+    {
+        eprintln!(
+            "capture-agent-request-fixtures: wrote {}/{}/{}/request.json ({tools} tools)",
+            corpus.display(),
+            agent,
+            version
+        );
+    }
+    Ok(None)
+}
+
+/// Change-point projection over an agent's ordered version list.
+fn run_change_point(
+    mut args: std::iter::Peekable<impl Iterator<Item = String>>,
+) -> Result<Option<ProjectionSummary>, String> {
+    let mut corpus: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut agent: Option<String> = None;
+    let mut order: Option<String> = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--corpus" => corpus = Some(PathBuf::from(need(&mut args, "--corpus")?)),
+            "--out" => out = Some(PathBuf::from(need(&mut args, "--out")?)),
+            "--agent" => agent = Some(need(&mut args, "--agent")?),
+            "--order" => order = Some(need(&mut args, "--order")?),
+            other => return Err(format!("unexpected argument '{other}'\n{}", usage())),
+        }
+    }
+
+    let corpus = corpus.ok_or_else(|| format!("--corpus is required\n{}", usage()))?;
+    let agent = agent.ok_or_else(|| format!("--agent is required\n{}", usage()))?;
+    let order = order.ok_or_else(|| format!("--order is required\n{}", usage()))?;
+    let out = resolve_out(out)?;
+
+    let versions: Vec<String> = order
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+
+    project_change_points(&corpus, &out, &agent, &versions)
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+/// Print the canonical serialisation of one fixture / request body.
+fn run_canonicalize(
+    mut args: std::iter::Peekable<impl Iterator<Item = String>>,
+) -> Result<Option<ProjectionSummary>, String> {
+    let path = args
+        .next()
+        .ok_or_else(|| format!("canonicalize requires a <FILE>\n{}", usage()))?;
+    let canonical = canonicalize_file(&PathBuf::from(&path)).map_err(|e| e.to_string())?;
+    #[allow(clippy::disallowed_methods)]
+    {
+        println!("{canonical}");
+    }
+    Ok(None)
+}
+
+fn resolve_out(out: Option<PathBuf>) -> Result<PathBuf, String> {
+    match out {
+        Some(dir) => Ok(dir),
+        None => agent_requests_base_dir().map_err(|e| e.to_string()),
+    }
+}
+
+fn need(
+    args: &mut std::iter::Peekable<impl Iterator<Item = String>>,
+    flag: &str,
+) -> Result<String, String> {
+    args.next().ok_or_else(|| format!("{flag} requires a value\n{}", usage()))
 }

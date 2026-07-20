@@ -829,6 +829,33 @@
     "1.0.70"
   ];
 
+  # Amp (Sourcegraph) — a continuous-deployment npm agent tracked with a
+  # CADENCE-CAPPED rolling window: within the trailing 60 days keep AT MOST ONE
+  # build per calendar day (the latest published that day, by the npm packument
+  # `time` map) PLUS dist-tags.latest. See AMP_WINDOW_CADENCE in
+  # scripts/agent_versions_common.py. Each version's per-platform native binary
+  # comes from @ampcode/cli-<os>-<arch> (the same "npm-platform" shape copilot
+  # uses; SRI integrity in amp-sources below).
+  #
+  # CAVEAT (mirrors grok's forward-capture caveat): this committed slice is the
+  # most-recent latest-per-day run rather than the full 60-day set, because each
+  # tracked version needs a recorded agent-requests/amp/<ver> archive (coverage
+  # gate) and a per-version nix build. The add-only discovery
+  # (scripts/discover-agent-versions.py `amp_diff`) grows this slice toward the
+  # full cadence set one day at a time as archives are captured.
+  amp-default = "0.0.1784391370-g49c6a1";
+  amp = [
+    "0.0.1783715322-g80d9f1"
+    "0.0.1783800949-gaf0be3"
+    "0.0.1783887245-ga0784f"
+    "0.0.1783961169-ga39605"
+    "0.0.1784060561-g91077d"
+    "0.0.1784146780-g3f5892"
+    "0.0.1784232995-gb305b4"
+    "0.0.1784319456-g6a2cfc"
+    "0.0.1784391370-g49c6a1"
+  ];
+
   goose-default = "1.41.0";
   goose = [
     "1.34.1"
@@ -2111,6 +2138,175 @@
     };
   };
 
+  # Per-version, per-platform native amp binaries. Version list + cadence
+  # policy: see the `amp` attr above. Shape mirrors copilot-sources
+  # (npm-platform): each platform names the @ampcode/cli-<os>-<arch> native
+  # package and its SRI integrity (consumed by nix fetchurl as `hash`).
+  amp-sources = {
+    "0.0.1783715322-g80d9f1" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-rf/GXaBntw3GD2rL6EL+YjMHCeJTzADJ1MmY+L41wFwzETOKYuTwttsIMVvPqYoT+h22d8MAxNmdKNEytJwqyw==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-33dHBe4qZzTyX2XutYmWe3jbajRgu1+Z/R87GBX1TQK/8WCikEQJ2dm6AtwEynMaM4VGW9jdQzTdM9W01pC4vw==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-OM8Ca9pX/iibOzxkteeMHPfeOLtyWza3eHpt6rkm/vtRonLrkooGmW9o2ZvnASgW5ZsWF3A2fzwJ2gnCh9f02A==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-UNv1Xdu+A1Fz4Zi8UR0uMGKmr2IQCHk3IsUFL9+3w/Z/3Vaz8QT1ZbbkzstnzuFChyOj332pPzk/iC7nOH7CVw==";
+      };
+    };
+    "0.0.1783800949-gaf0be3" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-mdpfuXpdjTK8K3Aiec7h65p8M2z+E6/XeSNmWY6OcV14PxxGK02tailnm2RrDlzw1M0BbEg/BQ+5Pk4P8ppLhg==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-LJTSMUA1+yfffRGmAz/2vLQqbdd21YWVrkVFQGUY4FyyXgwlUZ5Ir2JfbtSNllqZg64K7zVs8WG4z5P4WAGlfg==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-u56y9VGfI6C1V88WgfVogvsN935QBsOhcL9GiPR9RigEqKHUopWQjLuArMZHSfDBLeRMOSgAD8Popc6Q2U9RKw==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-2mvvjIjYELh00w53KMp7V4Edcuutf9LFWQODBc1I/ZOkjel3l4T2eavsu8K8JadFOT5qwbQMWBvvRBLJ/V2H4A==";
+      };
+    };
+    "0.0.1783887245-ga0784f" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-Ncj8dFSFpP8YMDIZt2NK9aEqGE1kwrJFCgCbOtuD+mh6RTc6fcu74TnfI2ih5UelAazSj2hL4jwglTE9PG3YtA==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-O6PJbssUN4dUHzzi4JyvDciM1rybFOZ2Na5PLf/fCLjlIjRnFYiUrxmYhihg0RNZf514/ssYkvj7CR/xtc48Uw==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-d2+IN4hNh2i6bJNX8GE09WZWbh4QMHuIw5FFpNvsao6qc90hwtkAGLQT6j607qxYDmeiuiVA4kP8qWFTG+lPig==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-fz37RJKt3yOquJR66lhHbbsNqMbqZwjQr+HXEZ1Kh6+mP1iX/WApgZyzUnPCn1G+rT34mhNP5gX92DAg+2NUfw==";
+      };
+    };
+    "0.0.1783961169-ga39605" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-Ywhqmm6A+jlUQPJBbE/TKJVk+SY/hloH5iEXDw/QBodHaUPA2lTznrvW0WZZ2BglSzkSWiDxhnO/mxwcaViyew==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-db3g7i0tUgslT7JYZTBvicX3jUh88VnDi4ryIQsTKmPQyaEB9GjoLj56SZgxAJxvKfF5jmOKYSZ2q4XTtGWtHw==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-lw9N8Cv9LaXNm7O9XhUSe15Mhi8QYzkCHKn69ltBpE2KRnrKrBDSNFJa7RZ8qdO525C+T58nwQOmGYwzXdku1w==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-1rSleO1jY1A2+QmuxhQqLdYyaPHr5dOjf+xb8XmHi3SNPfPaAFddgfj3P2cOwjVoBLnBySrvx7ItuTX2iArGGQ==";
+      };
+    };
+    "0.0.1784060561-g91077d" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-UfzSYhScUva07xjJ/q31Sf8UjJ4UxWMOvAcWGkjM+HQpiivOOrF4SSUhNeBMWLmnD8Eexq44V4VPtub66rv1iw==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-FbYcErZ6gCDh0IMsrQeKVfHSo7L2zvxjCZXoBISwa3sg+NSRaQjJl4V8AugpWe89r0C0oYgd07G2wYwHNngcsw==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-dH5vJOfeZhUq/IXolyb9yo1pzjPqSY+8O4mddKwhOygd0FngV3ajZl0BVUVKQTK6QinTBxYw5QYvpSPu7BhwVw==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-wXXrOa8CBqVO13hgHydnmNcYc6QbxJNJtcMPsrSO83JadWebyon8xMHiAK3tvazOFSl96Nu++7KzNZ+NWXIR7Q==";
+      };
+    };
+    "0.0.1784146780-g3f5892" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-65e0ZjSAclVPyfJrPBvTLgEunKU8a+SaWHQE/y4daoaOc13mGcPD1rLMKwuQtzrKr89JaOHu/ck2V5vNmIUsHQ==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-HfMRE9eUUgwgOMGqffx2XSmEg6vOhcJ7jr5SzxsR5cGroV+nF2sLVtEO8sxrkIuSfimr7YZ5QQ4Bx0CpqasCtg==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-w0/sQg1o1SY1r+hnfZyhMTzcrs9rbPNNgRK3nyn3hsXpJ+vM0HADdk8rP/85JfUpT5a+ujsObkU+fRwcLooGpg==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-1Uvhm0lyaKjiCsam+IGhazWBRWqrjDhNR7MPTmYCURgF2Qk18c7IipfvLAhuz6XDHt9ZQnzdi++/VO8wZ3kfCA==";
+      };
+    };
+    "0.0.1784232995-gb305b4" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-L2+cYYfF8uROFsQ9uIidEU5IqeXBlgU9QnJFuutMWmfxPdTBBpmInJtAzTsrHTcZiSWBHJN4kAKuUl5ZXC/5mA==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-rGtDHjbQw/KuKEzt+RHVgFw8BYrofSfcMpzFSicEdOI1zcug4P5mtpOonRE9An1naABjlheoGwVLTIokl//Hzg==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-HAAtUVK+1nRZA9tbXi8NzqqYkFz1Kscw6y/7WgVmCpRoXNUwcUC7aI+ghoXCcmwSpPSkGkRP9J+/RNBl/H52/Q==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-IH5m6rCuLOB8e8KDDZ24ufCaCvvtAWfzcDfWPSsC+fLDILit3XijqaJDBDkJXukIkQ3wqM7n3bIfkip4cAoFCg==";
+      };
+    };
+    "0.0.1784319456-g6a2cfc" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-RxE2Zq035dVAvKMENn5qV0WzbB2+qMtn4CCXabDcU4SkDl1cNDLw9OPr+OgOQsVVEpNAjadQeaFEDZgSsiTcCA==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-mBA1Wqlg14hTSXaXBMNya7mNGK5nE7h979KDxrT4aYe6YkbbcWGk948elQCZVw5++H/jVucdbN/DaxtnMMZx8Q==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-UcvEfqsTlJFKcCZVKQoDQsDx+dcvuWW8hRZkqLY4X1l/L1FBJ6U5v/pEE6gWa2CJ9ZbKKjCnvt6Oz7jL2ygwWQ==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-asPLncruTxtZmR16cyu0xoe/hJRTivXtg684zH5ezQfGxxa2ikb6YlU9nE12F7ZzVvRR3BxrfeyaDs5ae8YD6Q==";
+      };
+    };
+    "0.0.1784391370-g49c6a1" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-FA0xeTs11gvw64pmDtIQiqYO3BmrrzgKFDymNgbyDF4cQAltw8yvB8oqdKBqiRLJhs3nzVLhuy/OEyUBcChEZg==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-vgGffHodm7P3z7S4KXCtSvLHSOZjKmIh7eGxnMG8E+9vAAGzvYJOUq4K2NZ4iZCgWttCcvtKSXV4q+7FLVy8wg==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-cmYiGMWX33mY2Y75xelsjIXdXFgFVJ/8WWer2gj+9v+1n+3jDK6xOwJPMRrlXTPzyOvGyknQ4OdpJ52nN76/dw==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-TqLOuWMJRYTqCtDTVIUVN0bdTb7f9hUZ57PyCdnduk6N3wbWw+Ttgt/ezqf3lIB9hthBp4DAP/9JZT20Hkr63A==";
+      };
+    };
+  };
+
   # Cursor CLI (`cursor-agent`). Version strings are the full lab build ids used
   # in the download URL (downloads.cursor.com/lab/<version>/<os>/<arch>/). Older
   # builds have known-broken native-TUI approval handling (stuck render + dropped
@@ -2118,23 +2314,17 @@
   # on-screen "Run this command?" round-trip, so it is the default. Cursor has no
   # public release feed (vendor CDN / install script), so the discovery half
   # tracks the latest lab build from cursor.com/install rather than a Releases API.
-  cursor-default = "2026.06.19-20-24-33-653a7fb";
+  cursor-default = "2026.07.16-899851b";
   cursor = [
-    "2026.04.08-a41fba1"
     "2026.05.24-dda726e"
     "2026.06.19-20-24-33-653a7fb"
+    "2026.07.16-899851b"
   ];
 
   # Per-version, per-platform sha256 (hex) of Cursor's `agent-cli-package.tar.gz`.
   # Platform keys match `agentPlatformKey` (node platform-arch); the builder maps
   # the dash to the slash the download layout uses (linux-x64 -> linux/x64).
   cursor-sha256 = {
-    "2026.04.08-a41fba1" = {
-      "linux-x64" = "cc7362cb923ad5c37a0697d1bf54e8cdd464fb647f44dc486a708f930a9d7d91";
-      "linux-arm64" = "c5c6c8a13ba70652fbf52804f21e4f793e07c20b8763451441389876da69bfb7";
-      "darwin-x64" = "3bd3a83da0411c001acd89c4bc7481f289320c7744a8cbb503409b530b30f772";
-      "darwin-arm64" = "4c6c90c596e7e721938eaa9fadb2911970a9f4c86e107495ea83593881286430";
-    };
     "2026.05.24-dda726e" = {
       "linux-x64" = "fa12b54c8a7a80b2dba079594133ad036a9b9c1e7ca0a90f1a5686be0fd4c987";
       "linux-arm64" = "528f4d99aed2df241fb7aa1c28e5450649ca0d80904d988f24f84405e84b39b6";
@@ -2146,6 +2336,55 @@
       "linux-arm64" = "ea28a29c87b18842aa5c35ce1f32aeb7577432d83cf40f337a5d337979dae107";
       "darwin-x64" = "1e0c726754cf2e7c89249baf8bc56b4219b7dffaf30fd902c31cb8329d03f42d";
       "darwin-arm64" = "41adb6f9fe7ec79fb8b077acaa9db877d1a52aa3e9eb10491bb045c73e8b5155";
+    };
+    "2026.07.16-899851b" = {
+      "linux-x64" = "106acf6b3a3781cd279038726abc4f79f987449b9f5219b0f6e62d96c88fee6d";
+      "linux-arm64" = "8ee8caf3f54aca6c73b68c13c0d64bdb989b1a65dfb6574414d9b030d0d10918";
+      "darwin-x64" = "5cbcc4ab84e15b78cf7dab792313c8c8f68e8220573883d7ec865635213b7e0b";
+      "darwin-arm64" = "c0cd7b63c01fb63b44e33c7a2613432e8fd8cb13881da72ac1613c9f1408115f";
+    };
+  };
+
+  # Grok CLI (xAI, `grok`). Vendor CDN (x.ai/cli) — no public release feed AND no
+  # per-version publish dates, so the rolling 60-day window cannot be computed by
+  # date. xAI PURGES old MINORS (every 0.1.x / 0.0.x build 404s) while the
+  # CURRENT minor keeps a dense sequential patch run (0.2.0 .. 0.2.<latest>). We
+  # therefore model grok's window as a FORWARD-CAPTURE slice: track the newest
+  # few patches of the current minor (discovery reads x.ai/cli/stable and probes
+  # grok-<minor>.<N> upward to find the newest); CI adds new patches and the set
+  # self-resets when the minor rolls over. See scripts/agent_versions_common.py
+  # (GROK_* helpers) and the Static-Binary-Command-Interception /
+  # Agent-Test-Matrix-Completion follow-ups. Version strings are the plain
+  # X.Y.Z build ids used in the download URL grok-<ver>-<os>-<arch>.
+  grok-default = "0.2.103";
+  grok = [
+    "0.2.102"
+    "0.2.103"
+    "0.2.104"
+  ];
+
+  # Per-version, per-platform sha256 (hex) of grok's bare CDN binary. Keys are
+  # xAI's own <os>-<arch> download tokens (macos/linux × x86_64/aarch64), which
+  # the builder uses verbatim in the URL — no dash->slash remap (unlike cursor).
+  # Windows is intentionally omitted: the nix matrix never builds it.
+  grok-sha256 = {
+    "0.2.102" = {
+      "linux-x86_64" = "f5c39877aed36ac916e360aedfd519fe26c26542f8af6ae027fbf8ef22eed597";
+      "linux-aarch64" = "7023007a2b541d88b046cbc7e8016a598a8683f79fe6bba14fad6606dfa3d1fc";
+      "macos-x86_64" = "b76c438c9f3f9722420151be24199e0abbc665ff56b32a6923f9b077c3d7fb4f";
+      "macos-aarch64" = "1e424cf7264589f8e9ecf316acd34e486d0ff5f3bedbefe6832fb63f0fe89768";
+    };
+    "0.2.103" = {
+      "linux-x86_64" = "9a597598dd798333f75d2b577960eaa80a479dea6ae891045fe2b03e10b179b2";
+      "linux-aarch64" = "3e5e6f7f90cb8c3f3338bb2abbf638838af0e42620f0f88d3b36a38e09189aba";
+      "macos-x86_64" = "8969211f16948f0de3780360b72ab0d5f3fd08cecaf6c93bcc82692f7c59d1d8";
+      "macos-aarch64" = "1be9de92f31566f2d38992125f902220b022f4f1e3fb7330532a0513d1d6f0f2";
+    };
+    "0.2.104" = {
+      "linux-x86_64" = "7a7e0ea3cd43fb918e2ab549158eaa0cafe07e8be165eab8cd1f52f1e14df08d";
+      "linux-aarch64" = "187583567a9bf7766b32011f855f913290930374e7b3f0df1b520a516ce935d4";
+      "macos-x86_64" = "be6458e4df480e96761595f0d0a357d286bb9c08f724450ad54dfe911a06863b";
+      "macos-aarch64" = "74d04c07831ad39677164bd9ba4e95624fdaa13941f76d6a8839d5c48b804f94";
     };
   };
 }

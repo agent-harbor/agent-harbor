@@ -61,6 +61,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -78,19 +79,33 @@ if _HERE not in sys.path:
 # The discover script's filename keeps its hyphenated shape for backwards
 # compatibility; the import name is underscore so plain Python import works.
 from agent_versions_common import (  # noqa: E402  # type: ignore[import-not-found]
+    AMP_NIX_DEFAULT_KEY,
+    AMP_NIX_LIST_KEY,
     CURSOR_NIX_DEFAULT_KEY,
     CURSOR_NIX_LIST_KEY,
     DEFAULT_ENV_FILE,
     DEFAULT_NIX_FILE,
+    GROK_NIX_DEFAULT_KEY,
+    GROK_NIX_LIST_KEY,
     REPO_ROOT,
     TOOLS,
     WINDOW_DAYS,
+    amp_cadence_versions,
+    amp_version_key,
     cursor_version_key,
+    discover_amp_versions,
     discover_cursor_versions,
+    discover_grok_versions,
     discover_recent_versions,
+    enumerate_grok_recent,
     ensure_env_key,
     fetch_cursor_latest_version,
+    fetch_grok_stable_version,
+    grok_version_key,
+    load_amp_packument,
     load_cached_cursor_latest,
+    load_cached_grok_available,
+    load_cached_grok_stable,
     load_releases,
     parse_iso8601,
     parse_nix_string_list,
@@ -151,6 +166,106 @@ def cursor_diff(nix_path: Path, cache: Path | None) -> str:
     if proposed:
         newest = sorted(proposed, key=cursor_version_key)[-1]
         updated = rewrite_nix_string_scalar(updated, CURSOR_NIX_DEFAULT_KEY, newest)
+
+    try:
+        rel = nix_path.relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        rel = str(nix_path)
+    return "".join(
+        difflib.unified_diff(
+            nix_text.splitlines(keepends=True),
+            updated.splitlines(keepends=True),
+            fromfile=f"a/{rel}",
+            tofile=f"b/{rel}",
+        )
+    )
+
+
+def grok_diff(nix_path: Path, cache: Path | None) -> str:
+    """Propose a grok version-list update as a unified diff of agent-versions.nix.
+
+    Grok (xAI) has no release feed AND no per-version publish dates. Its version
+    list lives ONLY in nix/agent-versions.nix. Discovery reads the stable channel
+    pointer (x.ai/cli/stable) and probes ``grok-<minor>.<N>`` to enumerate the
+    newest available current-minor patches (forward-capture window). This is
+    add-only; dropping out-of-minor versions is the update script's job. Returns
+    "" on no change.
+    """
+    nix_text = nix_path.read_text(encoding="utf-8")
+    existing = parse_nix_string_list(nix_text, GROK_NIX_LIST_KEY)
+    if cache is not None:
+        stable = load_cached_grok_stable(cache)
+        available = load_cached_grok_available(cache)
+        if available is None and stable is not None:
+            # No explicit snapshot: assume the stable pointer is the newest patch
+            # and derive the recent slice from it (dense-sequential minor).
+            available = enumerate_grok_recent(stable, probe=lambda *_a, **_k: False)
+            if stable not in available:
+                available = sorted({*available, stable}, key=grok_version_key)
+    else:
+        stable = fetch_grok_stable_version()
+        available = enumerate_grok_recent(stable) if stable else []
+    proposed = discover_grok_versions(available or [], existing)
+    if proposed == existing:
+        return ""
+
+    updated = rewrite_nix_string_list(nix_text, GROK_NIX_LIST_KEY, proposed)
+    if stable and stable in proposed:
+        updated = rewrite_nix_string_scalar(updated, GROK_NIX_DEFAULT_KEY, stable)
+    elif proposed:
+        updated = rewrite_nix_string_scalar(
+            updated, GROK_NIX_DEFAULT_KEY, sorted(proposed, key=grok_version_key)[-1]
+        )
+
+    try:
+        rel = nix_path.relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        rel = str(nix_path)
+    return "".join(
+        difflib.unified_diff(
+            nix_text.splitlines(keepends=True),
+            updated.splitlines(keepends=True),
+            fromfile=f"a/{rel}",
+            tofile=f"b/{rel}",
+        )
+    )
+
+
+def amp_diff(nix_path: Path, cache: Path | None, now: datetime, window_days: int) -> str:
+    """Propose an amp version-list update as a unified diff of agent-versions.nix.
+
+    Amp (Sourcegraph) is a continuous-deployment npm agent tracked with a
+    cadence-capped window (latest-per-day + dist-tags.latest; see
+    AMP_WINDOW_CADENCE). Its version list lives ONLY in nix/agent-versions.nix
+    (amp is a nix-only agent with no Windows DIY sync). This is add-only: the
+    discover half unions the cadence-capped set into the existing list; window
+    pruning is the update script's job. Returns "" on no change (including when
+    no packument is available in --cache mode — the other tools' hermetic tests
+    ship no amp fixture and must see amp as a no-op).
+    """
+    doc = load_amp_packument(cache)
+    if doc is None:
+        return ""
+    nix_text = nix_path.read_text(encoding="utf-8")
+    # amp is nix-only; if the `amp` list key has not been seeded into
+    # agent-versions.nix yet, there is nothing to rewrite (skip rather than
+    # crash the whole discovery run for the other tools).
+    if not re.search(rf"(?m)^\s*{re.escape(AMP_NIX_LIST_KEY)}\s*=\s*\[", nix_text):
+        return ""
+    existing = parse_nix_string_list(nix_text, AMP_NIX_LIST_KEY)
+    capped = amp_cadence_versions(doc, now, window_days)
+    proposed = discover_amp_versions(capped, existing)
+    if proposed == existing:
+        return ""
+
+    updated = rewrite_nix_string_list(nix_text, AMP_NIX_LIST_KEY, proposed)
+    latest = (doc.get("dist-tags", {}) or {}).get("latest")
+    if latest and latest in proposed:
+        updated = rewrite_nix_string_scalar(updated, AMP_NIX_DEFAULT_KEY, latest)
+    elif proposed:
+        updated = rewrite_nix_string_scalar(
+            updated, AMP_NIX_DEFAULT_KEY, sorted(proposed, key=amp_version_key)[-1]
+        )
 
     try:
         rel = nix_path.relative_to(REPO_ROOT).as_posix()
@@ -237,8 +352,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             updates.append((env_key, proposed))
 
     cursor_update = cursor_diff(args.nix_file, args.cache)
+    grok_update = grok_diff(args.nix_file, args.cache)
+    amp_update = amp_diff(args.nix_file, args.cache, now, args.window_days)
 
-    if not updates and not cursor_update:
+    if not updates and not cursor_update and not grok_update and not amp_update:
         print(
             "# No new agent releases in the last "
             f"{args.window_days} days; toolchain-versions.env and "
@@ -254,6 +371,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if cursor_update:
         sys.stdout.write(cursor_update)
         if not cursor_update.endswith("\n"):
+            sys.stdout.write("\n")
+    if grok_update:
+        sys.stdout.write(grok_update)
+        if not grok_update.endswith("\n"):
+            sys.stdout.write("\n")
+    if amp_update:
+        sys.stdout.write(amp_update)
+        if not amp_update.endswith("\n"):
             sys.stdout.write("\n")
     return 0
 

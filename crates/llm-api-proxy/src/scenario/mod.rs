@@ -131,6 +131,7 @@ use crate::{
     converters::ApiFormat,
     error::{Error, Result},
     proxy::{ProxyRequest, ProxyResponse},
+    request_recorder::{CapturedRequest, RequestRecorder, WireProtocol},
 };
 use ah_scenario_format::{
     AgentEditsData, AssistantStep, ErrorData, FileEditSpec, ResponseElement, Scenario,
@@ -998,10 +999,32 @@ impl ScenarioPlayer {
         self.agent_requests_dir.clone()
     }
 
+    /// Resolve the runtime capture destination from EXPLICIT sources only.
+    ///
+    /// Priority: the per-proxy `config.scenario.agent_requests_dir`, then the
+    /// `LLM_API_PROXY_AGENT_REQUESTS_DIR` override (when set and non-empty).
+    /// Unlike [`agent_requests_base_dir`], this deliberately does NOT fall back
+    /// to the git-tracked canonical `agent-requests/` corpus.
+    ///
+    /// That missing fallback is what makes concurrent tests safe: several tests
+    /// race on the process-global override env var, and the old committed-tree
+    /// fallback let a capture that fired while the var was unset (or before it
+    /// was set) leak junk fixtures into the repo. With no explicit destination
+    /// the runtime capture simply no-ops. Corpus refreshes go exclusively
+    /// through the offline `capture-agent-request-fixtures` binary, which passes
+    /// an explicit `--out`.
+    fn explicit_agent_requests_dir(&self) -> Option<PathBuf> {
+        if let Some(dir) = self.configured_agent_requests_dir() {
+            return Some(dir);
+        }
+        match std::env::var_os("LLM_API_PROXY_AGENT_REQUESTS_DIR") {
+            Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
+            _ => None,
+        }
+    }
+
     fn agent_request_archive_override_set(&self) -> bool {
-        self.configured_agent_requests_dir().is_some()
-            || std::env::var_os("LLM_API_PROXY_AGENT_REQUESTS_DIR")
-                .is_some_and(|dir| !dir.is_empty())
+        self.explicit_agent_requests_dir().is_some()
     }
 
     /// Handle FORCE_TOOLS_VALIDATION_FAILURE environment variable for tool changes tracking
@@ -1082,7 +1105,16 @@ impl ScenarioPlayer {
         self.write_log_entry(&log_path, JsonValue::Object(entry), minimize_logs)
     }
 
-    /// Log complete request with headers and body for debugging and tool changes tracking
+    /// Log a complete request through the single [`RequestRecorder`] mechanism.
+    ///
+    /// This is the chat (HTTP OpenAI/Anthropic/Responses + Codex WebSocket
+    /// warmup) wire adapter: it extracts the declared tool catalogue
+    /// ([`declared_tool_definitions`]) and hands a [`CapturedRequest`] to the
+    /// recorder, which is the ONE place a request dump is written. The amp
+    /// backend feeds the same recorder via a hook; cursor records an empty tool
+    /// set. Debugging metadata (headers / scenario / api_key / path /
+    /// client_format) rides along in [`CapturedRequest::extra`], so the
+    /// consolidated dump is a superset of the per-adapter debug log it replaced.
     async fn log_request(&self, request: &ProxyRequest) -> Result<()> {
         let request_log_template = self.logging_template();
         if request_log_template.as_deref() == Some("none") {
@@ -1104,32 +1136,55 @@ impl ScenarioPlayer {
             .replace("{scenario}", &scenario_name)
             .replace("{key}", &api_key);
 
-        let mut entry = JsonMap::new();
-        entry.insert("timestamp".into(), json!(Utc::now().to_rfc3339()));
-        entry.insert("type".into(), json!("request"));
-        entry.insert("method".into(), json!("POST"));
-        entry.insert(
-            "path".into(),
-            json!(match request.client_format {
-                ApiFormat::OpenAI => "/v1/chat/completions",
-                ApiFormat::OpenAIResponses => "/v1/responses",
-                ApiFormat::Anthropic => "/v1/messages",
-            }),
-        );
-        entry.insert("request_id".into(), json!(request.request_id.clone()));
-        entry.insert("client_format".into(), json!(request.client_format));
-        entry.insert("scenario".into(), json!(scenario_name));
-        entry.insert("api_key".into(), json!(api_key));
+        let path = match request.client_format {
+            ApiFormat::OpenAI => "/v1/chat/completions",
+            ApiFormat::OpenAIResponses => "/v1/responses",
+            ApiFormat::Anthropic => "/v1/messages",
+        };
 
+        let (agent_type, agent_version, minimize_logs) = {
+            let config_guard = self.config.read().await;
+            (
+                config_guard.scenario.agent_type.clone().unwrap_or_else(|| "claude".to_string()),
+                config_guard
+                    .scenario
+                    .agent_version
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_string()),
+                config_guard.scenario.minimize_logs,
+            )
+        };
+
+        let tools = declared_tool_definitions(&request.payload).cloned().unwrap_or_default();
+        let full_body = if log_body {
+            request.payload.clone()
+        } else {
+            JsonValue::Null
+        };
+
+        let mut extra = JsonMap::new();
+        extra.insert("method".into(), json!("POST"));
+        extra.insert("path".into(), json!(path));
+        extra.insert("client_format".into(), json!(request.client_format));
+        extra.insert("scenario".into(), json!(scenario_name));
+        extra.insert("api_key".into(), json!(api_key));
         if log_headers {
-            entry.insert("headers".into(), json!(request.headers.clone()));
-        }
-        if log_body {
-            entry.insert("body".into(), request.payload.clone());
+            extra.insert("headers".into(), json!(request.headers.clone()));
         }
 
-        let minimize_logs = self.config.read().await.scenario.minimize_logs;
-        self.write_log_entry(&log_path, JsonValue::Object(entry), minimize_logs)
+        let mut captured = CapturedRequest::new(
+            agent_type,
+            agent_version,
+            WireProtocol::Chat,
+            tools,
+            full_body,
+            request.request_id.clone(),
+        );
+        captured.extra = extra;
+
+        RequestRecorder::new(Some(log_path))
+            .with_minimize(minimize_logs)
+            .record(&captured)
     }
 
     fn logging_template(&self) -> Option<String> {
@@ -1312,13 +1367,16 @@ impl ScenarioPlayer {
     /// 3. `"unknown"`
     ///
     /// The archive base directory is resolved through
-    /// [`agent_requests_base_dir`] — `LLM_API_PROXY_AGENT_REQUESTS_DIR` when set,
-    /// otherwise the repository's single canonical `agent-requests/` directory.
-    /// E2E test harnesses (`launcher-commands`, `acp-client-runs-scenario`) set
-    /// this variable to a throwaway temp directory so test runs never create or
-    /// mutate git-tracked fixtures. Developers who *want* to refresh the
-    /// committed archive simply leave the variable unset. The fixture file is
-    /// named [`AGENT_REQUEST_FIXTURE_FILE`] (`tools.json`).
+    /// [`Self::explicit_agent_requests_dir`] — the per-proxy configured dir or
+    /// the `LLM_API_PROXY_AGENT_REQUESTS_DIR` override. E2E test harnesses
+    /// (`launcher-commands`, `acp-client-runs-scenario`) set that variable to a
+    /// throwaway temp directory. When NEITHER is set this is a no-op: the
+    /// runtime path deliberately never writes into the git-tracked canonical
+    /// `agent-requests/` corpus (that fallback let concurrent tests racing on
+    /// the process-global env var leak junk fixtures). Refreshing the committed
+    /// archive is done exclusively by the offline
+    /// `capture-agent-request-fixtures` binary (explicit `--out`). The fixture
+    /// file is named [`AGENT_REQUEST_FIXTURE_FILE`] (`tools.json`).
     fn save_agent_request(
         &self,
         request_body: &serde_json::Value,
@@ -1335,12 +1393,18 @@ impl ScenarioPlayer {
                 .unwrap_or_else(|| config_agent_version.to_string())
         };
 
-        // An explicit per-proxy destination keeps embedded tests isolated from
-        // one another. CLI processes continue to use the environment override
-        // and canonical repository fallback from `agent_requests_base_dir`.
-        let base_dir = match self.configured_agent_requests_dir() {
-            Some(path) => path,
-            None => agent_requests_base_dir()?,
+        // Resolve the archive destination from EXPLICIT sources ONLY (per-proxy
+        // config or the `LLM_API_PROXY_AGENT_REQUESTS_DIR` override). The runtime
+        // capture path must NEVER fall back to the git-tracked canonical
+        // `agent-requests/` corpus: that fallback let parallel tests — which race
+        // on the process-global override env var — leak junk fixtures (observed
+        // `agent-requests/claude/…` and `agent-requests/codex/unknown/…`) into
+        // the committed tree. Corpus refreshes go exclusively through the offline
+        // `capture-agent-request-fixtures` binary (explicit `--out`). With no
+        // explicit destination we no-op rather than writing into the repo.
+        let base_dir = match self.explicit_agent_requests_dir() {
+            Some(dir) => dir,
+            None => return Ok(()),
         };
 
         // Get agent type from config for directory structure
@@ -1357,24 +1421,22 @@ impl ScenarioPlayer {
             tracing::info!("SAVED AGENT REQUEST: {}", fixture_file.display());
         }
 
-        // When the archive is redirected to a throwaway directory (the
-        // `LLM_API_PROXY_AGENT_REQUESTS_DIR` seam e2e tests use), ALSO persist
-        // the full request body alongside `tools.json`. `tools.json` carries
-        // only the canonicalized tool definitions, so a test that must assert
-        // on the system prompt (the Extras skill-in-`system` proof, EX2b) needs
-        // the full body. This is gated on the override so it never lands in the
-        // git-tracked canonical corpus, and never disturbs `tools.json`
-        // consumers (`capability_registry_fixtures`).
-        if self.agent_request_archive_override_set() {
-            let version_dir = base_dir.join(&agent_type).join(&agent_version);
-            std::fs::create_dir_all(&version_dir).map_err(|e| Error::Scenario {
-                message: format!("Failed to create agent-requests directory: {}", e),
-            })?;
-            write_full_request_fixture(
-                &version_dir.join(AGENT_REQUEST_FULL_FIXTURE_FILE),
-                request_body,
-            )?;
-        }
+        // We only reach here with an explicit archive destination (a per-proxy
+        // configured dir or the `LLM_API_PROXY_AGENT_REQUESTS_DIR` seam e2e tests
+        // use), so ALSO persist the full request body alongside `tools.json`.
+        // `tools.json` carries only the canonicalized tool definitions, so a test
+        // that must assert on the system prompt (the Extras skill-in-`system`
+        // proof, EX2b) needs the full body. Because this path never targets the
+        // git-tracked corpus, the extra `request.json` never lands there and
+        // never disturbs `tools.json` consumers (`capability_registry_fixtures`).
+        let version_dir = base_dir.join(&agent_type).join(&agent_version);
+        std::fs::create_dir_all(&version_dir).map_err(|e| Error::Scenario {
+            message: format!("Failed to create agent-requests directory: {}", e),
+        })?;
+        write_full_request_fixture(
+            &version_dir.join(AGENT_REQUEST_FULL_FIXTURE_FILE),
+            request_body,
+        )?;
         Ok(())
     }
 

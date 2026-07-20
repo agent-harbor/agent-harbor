@@ -93,6 +93,7 @@ async fn shim_redirects_https_child_to_raw_tls_mitm_and_local_upstream() {
         pattern_event_tx: None,
         allowlist: None,
         plaintext_dir: None,
+        request_record_tee: None,
         task_tracker: None,
     })
     .await

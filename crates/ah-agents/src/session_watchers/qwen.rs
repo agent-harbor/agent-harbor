@@ -33,7 +33,7 @@
 //! - `{"type":"tool_result","message":{"role":"user","parts":[{"functionResponse":
 //!    {"id":"…","name":"…","response":{"output":"…"}}}]}}`
 //! - `{"type":"system","subtype":"ui_telemetry"|"attribution_snapshot",…}` —
-//!    non-conversational, skipped.
+//!   non-conversational, skipped.
 //!
 //! `message.parts[]` is a Google `Content`-style parts array; this is the same
 //! record shape a [`crate::qwen_session::QwenSessionWriter`]-synthesized file

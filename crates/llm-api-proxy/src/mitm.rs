@@ -56,6 +56,7 @@ use tokio_util::task::TaskTracker;
 use ah_config_types::secret_shielding::SecretShieldMode;
 
 use crate::notification_socket::{ExpectedEventData, ExpectedEventRequest, LlmApiCallData};
+use crate::request_recorder::{CapturedRequest, RequestRecordTee, WireProtocol};
 use crate::request_shield::{
     PatternDetectionEvent, RequestShieldRuntime, SecretShieldedEvent, ShieldDecision,
     ShieldDirection, ShieldOutcome,
@@ -134,6 +135,15 @@ pub struct TlsMitmConfig {
     /// per-exchange request/response header files and exact body bytes for
     /// manual inspection under stable numbered filenames.
     pub plaintext_dir: Option<PathBuf>,
+    /// Optional consolidated request-recording tee. When set (the launcher was
+    /// given `--agent`/`--request-log`), the transparent MITM path parses each
+    /// shielded inference request body for its declared tools and records a
+    /// [`CapturedRequest`] into the SAME single
+    /// [`RequestRecorder`](crate::request_recorder::RequestRecorder) the mock
+    /// path uses, so the real path can refresh the change-point `agent-requests/`
+    /// corpus identically. `None` (existing callers) leaves the tee a no-op.
+    /// @spec specs/Public/Agent-Request-Fixtures.md
+    pub request_record_tee: Option<RequestRecordTee>,
     /// Optional task tracker that owns the per-connection MITM handler
     /// tasks. The caller can `tracker.close()` + `tracker.wait()` after
     /// aborting the accept loop to drain any in-flight TLS exchanges,
@@ -219,6 +229,7 @@ pub struct TlsMitmProxy {
     completed_tools: Arc<Mutex<HashSet<String>>>,
     allowlist: Option<ah_command_trace_server::SharedAllowlist>,
     plaintext_recorder: Option<Arc<PlaintextRecorder>>,
+    request_record_tee: Option<RequestRecordTee>,
     task_tracker: Option<TaskTracker>,
 }
 
@@ -294,6 +305,7 @@ impl TlsMitmProxy {
             completed_tools: Arc::new(Mutex::new(HashSet::new())),
             allowlist: config.allowlist,
             plaintext_recorder,
+            request_record_tee: config.request_record_tee,
             task_tracker: config.task_tracker,
         })
     }
@@ -321,6 +333,7 @@ impl TlsMitmProxy {
                 completed_tools: self.completed_tools.clone(),
                 allowlist: self.allowlist.clone(),
                 plaintext_recorder: self.plaintext_recorder.clone(),
+                request_record_tee: self.request_record_tee.clone(),
             };
 
             let connection_task = async move {
@@ -467,6 +480,7 @@ struct MitmProxyContext {
     completed_tools: Arc<Mutex<HashSet<String>>>,
     allowlist: Option<ah_command_trace_server::SharedAllowlist>,
     plaintext_recorder: Option<Arc<PlaintextRecorder>>,
+    request_record_tee: Option<RequestRecordTee>,
 }
 
 /// Issue a server certificate from local CA PEM material.
@@ -662,6 +676,15 @@ where
             &response_summary,
         );
     }
+
+    // Tee the shielded request into the single consolidated RequestRecorder so
+    // this transparent path refreshes the same corpus the mock path does.
+    tee_request_record(
+        context.request_record_tee.as_ref(),
+        inference_endpoint,
+        &capture.origin_host,
+        &request_body,
+    );
 
     Ok(())
 }
@@ -865,7 +888,68 @@ async fn handle_h2_request(
         );
     }
 
+    // Tee the shielded request into the single consolidated RequestRecorder. This
+    // handler runs in a per-stream task; the recorder's internal write-lock
+    // serialises concurrent appends so records never interleave.
+    tee_request_record(
+        context.request_record_tee.as_ref(),
+        inference_endpoint,
+        &capture.origin_host,
+        &request_body,
+    );
+
     Ok(())
+}
+
+/// Tee one intercepted request body into the consolidated
+/// [`RequestRecorder`](crate::request_recorder::RequestRecorder), so the
+/// transparent MITM path refreshes the change-point `agent-requests/` corpus
+/// through the SAME single mechanism the mock path uses.
+///
+/// Gated on `inference_endpoint` — mirroring the semantic-event path — so
+/// non-LLM probe traffic is never recorded. The body is parsed once and its
+/// declared tools extracted via the shared [`declared_tool_definitions`]
+/// extractor (no new canonicalizer). `Chat` and `Cursor` are the only wires the
+/// MITM carries; Cursor bodies are Connect/protobuf, so `from_slice` fails,
+/// yielding empty tools and a `Null` body — which stays corpus-exempt purely AS
+/// DATA (`first_tool_bearing_body` skips empty-tools records), with no special
+/// case. The SHIELDED body is what we record (placeholders in place of secrets);
+/// tool schemas themselves are not secrets.
+fn tee_request_record(
+    tee: Option<&RequestRecordTee>,
+    inference_endpoint: bool,
+    origin_host: &str,
+    request_body: &[u8],
+) {
+    let Some(tee) = tee.filter(|_| inference_endpoint) else {
+        return;
+    };
+    let wire = if normalize_host(origin_host).contains("cursor") {
+        WireProtocol::Cursor
+    } else {
+        WireProtocol::Chat
+    };
+    let (tools, full_body) = match serde_json::from_slice::<serde_json::Value>(request_body) {
+        Ok(value) => {
+            let tools =
+                crate::scenario::declared_tool_definitions(&value).cloned().unwrap_or_default();
+            (tools, value)
+        }
+        // Cursor protobuf (or any non-JSON body): record an empty, corpus-exempt
+        // entry rather than a special case.
+        Err(_) => (Vec::new(), serde_json::Value::Null),
+    };
+    let captured = CapturedRequest::new(
+        tee.agent.clone(),
+        tee.version.clone(),
+        wire,
+        tools,
+        full_body,
+        "",
+    );
+    if let Err(error) = tee.recorder.record(&captured) {
+        tracing::warn!(error = %error, "failed to tee MITM request into RequestRecorder");
+    }
 }
 
 #[derive(Debug)]
@@ -4956,6 +5040,7 @@ data: [DONE]
             completed_tools: Arc::new(Mutex::new(HashSet::new())),
             allowlist: None,
             plaintext_recorder: None,
+            request_record_tee: None,
         }
     }
 

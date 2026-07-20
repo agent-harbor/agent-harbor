@@ -172,6 +172,78 @@
         assert builtins.elem agentVersions.cursor-default agentVersions.cursor;
         cursor-versions.${agentVersions.cursor-default};
 
+      # Grok CLI (xAI) has no public release feed AND no per-version publish
+      # dates (vendor CDN). Each version is a bare per-platform binary at
+      # x.ai/cli/grok-<version>-<os>-<arch> (checksums in nix/agent-versions.nix).
+      # Unlike cursor, xAI's download tokens (`linux-x86_64`, `macos-aarch64`, …)
+      # are used verbatim as the sha-attr keys and the URL segment. Linux ships an
+      # ELF binary → ELF-patch it; macOS ships a Mach-O that runs as-is. This is
+      # a separate, richer surface from `grok-build` (the numtide/llm-agents
+      # "current" pin used by the interactive dev shell): the matrix builds
+      # exact per-version binaries the record/resume arms pin via AH_GROK_BINARY.
+      grokPlatformKey =
+        if system == "x86_64-linux" then
+          "linux-x86_64"
+        else if system == "aarch64-linux" then
+          "linux-aarch64"
+        else if system == "x86_64-darwin" then
+          "macos-x86_64"
+        else if system == "aarch64-darwin" then
+          "macos-aarch64"
+        else
+          throw "unsupported system for grok packaging: ${system}";
+
+      mkGrokVersionEntry =
+        version:
+        let
+          checksum =
+            agentVersions.grok-sha256.${version}.${grokPlatformKey} or (throw ''
+              grok ${version} has no ${grokPlatformKey} checksum in
+              nix/agent-versions.nix
+            '');
+        in
+        pkgs.stdenv.mkDerivation {
+          pname = "grok";
+          inherit version;
+          src = pkgs.fetchurl {
+            url = "https://x.ai/cli/grok-${version}-${grokPlatformKey}";
+            sha256 = checksum;
+          };
+          # `src` is a single bare binary (no archive) — do not try to unpack it.
+          dontUnpack = true;
+          dontConfigure = true;
+          dontBuild = true;
+          # Prebuilt vendor binary; never strip/rewrite the payload.
+          dontStrip = true;
+          # Linux gnu binaries are ELF-patched via autoPatchelfHook (skipped for
+          # fully-static binaries); macOS Mach-O needs no patching.
+          nativeBuildInputs = lib.optionals isLinux [ pkgs.autoPatchelfHook ];
+          buildInputs = lib.optionals isLinux [
+            pkgs.stdenv.cc.cc.lib
+            pkgs.glibc
+          ];
+          installPhase = ''
+            runHook preInstall
+            install -Dm755 "$src" "$out/bin/grok"
+            runHook postInstall
+          '';
+          passthru.agentHarborVersionOverride = true;
+          meta = {
+            description = "Grok CLI ${version} (xAI vendor CDN, agent-harbor multi-version)";
+            mainProgram = "grok";
+          };
+        };
+
+      grok-versions = builtins.listToAttrs (
+        map (version: {
+          name = version;
+          value = mkGrokVersionEntry version;
+        }) agentVersions.grok
+      );
+      grok-default-package =
+        assert builtins.elem agentVersions.grok-default agentVersions.grok;
+        grok-versions.${agentVersions.grok-default};
+
       # ─────────────────────────────────────────────────────────────────────
       # Rolling multi-version support for additional third-party agents.
       #
@@ -442,6 +514,68 @@
             value = mkCopilotVersionAgent { inherit version source; };
           }
         ) agentVersions.copilot
+      );
+
+      # amp (Sourcegraph Amp): like copilot, the runnable CLI is a self-contained
+      # native binary shipped in a per-platform npm package
+      # (@ampcode/cli-<os>-<arch>). We fetch that package (SRI integrity from
+      # amp-sources), keep its tree, and expose bin/amp as a symlink to the native
+      # binary (a single Bun/native `amp` executable at the package root — NO
+      # `bin/` subdir, unlike the parent @ampcode/cli wrapper). The nix store-path
+      # stem is `amp`, which equals the archive slug, so no nix_stem_for_slug
+      # remap is needed on the Rust side.
+      mkAmpVersionAgent =
+        {
+          version,
+          source, # { package; integrity; }
+        }:
+        let
+          unscoped = lib.last (lib.splitString "/" source.package);
+        in
+        pkgs.stdenv.mkDerivation {
+          pname = "amp";
+          inherit version;
+          src = pkgs.fetchurl {
+            url = "https://registry.npmjs.org/${source.package}/-/${unscoped}-${version}.tgz";
+            hash = source.integrity;
+          };
+          sourceRoot = "package";
+          # Linux ships an ELF native binary → ELF-patch it; macOS ships a Mach-O
+          # binary that needs no patching.
+          nativeBuildInputs = lib.optionals isLinux [ pkgs.autoPatchelfHook ];
+          buildInputs = lib.optionals isLinux [
+            pkgs.stdenv.cc.cc.lib
+            pkgs.glibc
+          ];
+          dontConfigure = true;
+          dontBuild = true;
+          dontStrip = true;
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out/lib/amp" "$out/bin"
+            cp -R . "$out/lib/amp/"
+            chmod +x "$out/lib/amp/amp"
+            ln -s "$out/lib/amp/amp" "$out/bin/amp"
+            runHook postInstall
+          '';
+          passthru.agentHarborVersionOverride = true;
+          meta = {
+            description = "Sourcegraph Amp ${version} (npm per-platform native, agent-harbor multi-version)";
+            mainProgram = "amp";
+          };
+        };
+
+      amp-versions = builtins.listToAttrs (
+        lib.concatMap (
+          version:
+          let
+            source = (agentVersions.amp-sources.${version} or { }).${githubAgentPlatformKey} or null;
+          in
+          lib.optional (source != null) {
+            name = version;
+            value = mkAmpVersionAgent { inherit version source; };
+          }
+        ) agentVersions.amp
       );
 
       # nixpkgs renamed this package from `claude-code-acp` to
@@ -787,7 +921,9 @@
               geminiVersions = gemini-versions;
               qwenVersions = qwen-versions;
               copilotVersions = copilot-versions;
+              ampVersions = amp-versions;
               cursorVersions = cursor-versions;
+              grokVersions = grok-versions;
             };
           }
           ''
@@ -799,7 +935,9 @@
             ${mkAgentVersionSymlinkBlock "gemini" gemini-versions}
             ${mkAgentVersionSymlinkBlock "qwen" qwen-versions}
             ${mkAgentVersionSymlinkBlock "copilot" copilot-versions}
+            ${mkAgentVersionSymlinkBlock "amp" amp-versions}
             ${mkAgentVersionSymlinkBlock "cursor-agent" cursor-versions}
+            ${mkAgentVersionSymlinkBlock "grok" grok-versions}
           '';
 
       # Build-time regression check for the exact failure mode that otherwise
@@ -856,7 +994,9 @@
           gemini-versions
           qwen-versions
           copilot-versions
+          amp-versions
           cursor-versions
+          grok-versions
           agentVersionSymlinks
           agentVersionMatrix
           ;

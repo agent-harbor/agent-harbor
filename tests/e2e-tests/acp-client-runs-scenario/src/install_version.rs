@@ -29,6 +29,10 @@ fn nix_stem_for_slug(tool_slug: &str) -> &str {
     match tool_slug {
         "gemini" => "gemini-cli",
         "qwen" => "qwen-code",
+        // Cursor's Nix package (`pkgs.cursor-cli`) stems the store path as
+        // `cursor-cli`, so `<hash>-cursor-cli-<version>` must split on the
+        // `-cursor-cli-` marker (the archive slug stays `cursor`).
+        "cursor" => "cursor-cli",
         other => other,
     }
 }
@@ -132,6 +136,58 @@ mod tests {
             )
             .as_deref(),
             Some("0.16.0")
+        );
+    }
+
+    /// amp (Sourcegraph) versions carry a `-g<sha>` suffix
+    /// (`0.0.<epoch>-g<sha>`). The nix package stem is `amp` (== the archive
+    /// slug), so no `nix_stem_for_slug` remap is needed; the parser must split
+    /// on the LAST `-amp-` marker and return the full epoch+sha version intact
+    /// (the version itself contains no `-amp-` substring).
+    #[test]
+    fn extracts_versions_for_amp_with_git_suffix() {
+        assert_eq!(
+            version_from_install_dir(
+                Path::new("/nix/store/gggggggggggggggggggggggggggggggg-amp-0.0.1784391370-g49c6a1"),
+                "amp",
+            )
+            .as_deref(),
+            Some("0.0.1784391370-g49c6a1")
+        );
+        assert_eq!(
+            version_from_install_dir(
+                Path::new("/nix/store/hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh-amp-0.0.1783715322-g80d9f1"),
+                "amp",
+            )
+            .as_deref(),
+            Some("0.0.1783715322-g80d9f1")
+        );
+    }
+
+    /// Cursor (`cursor-agent`) versions are the full Cursor lab build id
+    /// (`<date>-<time>-<sha>`, e.g. `2026.06.19-20-24-33-653a7fb`). The Nix
+    /// package stem is `cursor-cli` (NOT the `cursor` archive slug), so the
+    /// parser must split on the `-cursor-cli-` marker and return the full build
+    /// id intact — the version itself carries embedded `-` separators.
+    #[test]
+    fn extracts_versions_for_cursor_with_cli_stem() {
+        assert_eq!(
+            version_from_install_dir(
+                Path::new(
+                    "/nix/store/zphhprqmgsdarfgrk9la7z1qlsnm39vi-cursor-cli-2026.06.19-20-24-33-653a7fb"
+                ),
+                "cursor",
+            )
+            .as_deref(),
+            Some("2026.06.19-20-24-33-653a7fb")
+        );
+        assert_eq!(
+            version_from_install_dir(
+                Path::new("/nix/store/iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii-cursor-cli-2026.05.01-11-22-33-abcdef0"),
+                "cursor",
+            )
+            .as_deref(),
+            Some("2026.05.01-11-22-33-abcdef0")
         );
     }
 

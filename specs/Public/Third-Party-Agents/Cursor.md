@@ -1,7 +1,7 @@
 ---
 title: Cursor CLI — Remote-Session Integration
 status: Draft
-last_updated: 2026-07-09
+last_updated: 2026-07-19
 ---
 
 # Cursor CLI
@@ -54,6 +54,51 @@ Two cursor-specific pieces were required beyond the standard allowlist model:
    harness now degrades gracefully (`snap=""`, `dump_bash_state` discarded) and the
    real command runs on the remote filesystem. Agents that don't use fds 3/4 ignore
    them.
+
+## Multi-Version AHR-Agreement Record-Arm
+
+**Status: GREEN (ScenarioExpectation basis via the transparent MITM + proxy→AHR
+broadcast).**
+
+Cursor participates in the per-version compatibility matrix
+(`session_file_agreement_cursor` in
+`tests/e2e-tests/acp-client-runs-scenario/tests/session_file_ahr_agreement.rs`),
+one sub-test per installed version (`AH_INSTALLED_CURSOR_VERSIONS`, pinned via
+`AH_CURSOR_BINARY`). The real `cursor-agent` binary runs against the mock proxy
+and the AHR it produces is asserted against the scenario
+(`cursor_cli_all_events.yaml`) on the `AgreementBasis::ScenarioExpectation` basis.
+
+Cursor is unique among the ScenarioExpectation agents in _how_ it reaches the
+mock. The OpenAI/Anthropic-HTTP agents (gemini/qwen/copilot/amp) reach the mock by
+a base-URL override; cursor cannot — it speaks its own Connect/protobuf wire and
+ignores base-URL overrides (a `CURSOR_API_ENDPOINT` pointed at a localhost mock
+makes `cursor-agent` exit 1 on hosted api-key validation). Its only
+mock-reachability path is the **production transparent connect-redirect MITM**:
+the REST executor launches cursor via `ah agent record -- ah cursor --no-record …`,
+whose inner `ah cursor` routes through `AgentStartArgs::run` and — when
+`AH_REQUEST_CAPTURE` is set in the agent env — wraps the real cursor-agent in
+`llm-api-proxy raw-tls-mitm-launch`, connect-redirecting cursor's real provider
+host (`api2.cursor.sh`) to a per-session loopback TLS MITM whose backend is the
+mock proxy. Process-scoped CA injection (`NODE_EXTRA_CA_CERTS`/`SSL_CERT_FILE`/
+`CURL_CA_BUNDLE`) makes cursor trust the MITM leaf. This is the same machinery
+`crates/ah-cli/tests/remote_agent_matrix.rs` drives over `ah agent start`,
+forwarded through the REST server's per-agent environment.
+
+The mock's `cursor_proto` backend broadcasts each served AgentService Write onto
+the notification socket, and the REST server's proxy→AHR tool-event bridge mirrors
+it into the AHR — so the AHR reproduces cursor's genuine tool activity and the
+agreement assertion fires for real. The scenario's `writeFile`/`editFile` lower to
+cursor's `file_editor` capability, which shares the whole-file-write alias group
+with the broadcast's `write_file`, so the expected native tool and the AHR tool
+canonicalize equal.
+
+**Archive model.** Cursor emits **no** OpenAI/Anthropic-shaped `tools` request on
+the wire (its tool schema is client-side), so `scripts/extract-agent-request.py` /
+`capture-agent-archives.sh` cannot produce a cursor request archive the way
+amp/copilot do. Cursor is therefore **explicitly exempt** from the request-archive
+coverage gate (`scripts/check-agent-archive-coverage.py` `EXEMPT_TOOLS`, logged at
+lint time) and pinned with `agent_archive_dir: None`; its agreement is asserted via
+ScenarioExpectation + the proxy→AHR broadcast, not a wire-logged tools request.
 
 ## Known Limitations
 

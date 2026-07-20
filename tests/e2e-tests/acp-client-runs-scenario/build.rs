@@ -44,6 +44,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=AH_INSTALLED_GEMINI_VERSIONS");
     println!("cargo:rerun-if-env-changed=AH_INSTALLED_QWEN_VERSIONS");
     println!("cargo:rerun-if-env-changed=AH_INSTALLED_COPILOT_VERSIONS");
+    println!("cargo:rerun-if-env-changed=AH_INSTALLED_AMP_VERSIONS");
+    println!("cargo:rerun-if-env-changed=AH_INSTALLED_CURSOR_VERSIONS");
+    println!("cargo:rerun-if-env-changed=AH_INSTALLED_GROK_VERSIONS");
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set by cargo"));
 
@@ -56,6 +59,9 @@ fn main() {
     let gemini_installs = parse_installs("AH_INSTALLED_GEMINI_VERSIONS", "gemini");
     let qwen_installs = parse_installs("AH_INSTALLED_QWEN_VERSIONS", "qwen");
     let copilot_installs = parse_installs("AH_INSTALLED_COPILOT_VERSIONS", "copilot");
+    let amp_installs = parse_installs("AH_INSTALLED_AMP_VERSIONS", "amp");
+    let cursor_installs = parse_installs("AH_INSTALLED_CURSOR_VERSIONS", "cursor");
+    let grok_installs = parse_installs("AH_INSTALLED_GROK_VERSIONS", "grok");
 
     // M4 record arm.
     write_matrix(
@@ -146,6 +152,66 @@ fn main() {
             fallback_fn: "run_copilot_agreement_via_which",
             top_level_test_prefix: "session_file_agreement_copilot",
             installs: &copilot_installs,
+        },
+    );
+
+    // amp (Sourcegraph Amp) record arm. amp is a non-ACP agent tracked with a
+    // cadence-capped npm window; it uses the ScenarioExpectation agreement basis
+    // via the proxy→AHR tool-event bridge (like copilot/gemini/qwen). One
+    // sub-test per installed version (AH_INSTALLED_AMP_VERSIONS), pinned via
+    // AH_AMP_BINARY, or a single `which::which("amp")` fallback.
+    write_matrix(
+        &out_dir,
+        "amp_agreement_matrix.rs",
+        Matrix {
+            tool_ident: "amp",
+            env_var: "AH_INSTALLED_AMP_VERSIONS",
+            per_install_fn: "run_amp_agreement_for_install",
+            fallback_fn: "run_amp_agreement_via_which",
+            top_level_test_prefix: "session_file_agreement_amp",
+            installs: &amp_installs,
+        },
+    );
+
+    // Static-Binary-Command-Interception — cursor (Cursor CLI / cursor-agent)
+    // record arm. Cursor is a non-ACP native agent that speaks Cursor's own
+    // Connect/protobuf `agent.v1.AgentService/RunSSE` wire (NOT an
+    // OpenAI/Anthropic HTTP surface), so it cannot be reached by a base-URL
+    // override. Its mock reachability is the transparent connect-redirect MITM
+    // (`AH_REQUEST_CAPTURE` engaged on the REST direct-launcher path), and its
+    // agreement is asserted on the ScenarioExpectation basis via the proxy→AHR
+    // tool-event bridge (the `cursor_proto` mock broadcasts each served
+    // AgentService Write onto the notification socket). One sub-test per
+    // installed version (AH_INSTALLED_CURSOR_VERSIONS), pinned via
+    // AH_CURSOR_BINARY, or a single `which::which("cursor-agent")` fallback.
+    write_matrix(
+        &out_dir,
+        "cursor_agreement_matrix.rs",
+        Matrix {
+            tool_ident: "cursor",
+            env_var: "AH_INSTALLED_CURSOR_VERSIONS",
+            per_install_fn: "run_cursor_agreement_for_install",
+            fallback_fn: "run_cursor_agreement_via_which",
+            top_level_test_prefix: "session_file_agreement_cursor",
+            installs: &cursor_installs,
+        },
+    );
+
+    // Static-Binary-Command-Interception / Agent-Test-Matrix-Completion — grok
+    // record arm. Grok has a recoverable native session-event file
+    // (chat_history.jsonl), so it uses the NativeFile agreement basis like
+    // opencode/goose. One sub-test per installed version (AH_INSTALLED_GROK_VERSIONS),
+    // pinned via AH_GROK_BINARY, or a single `which::which("grok")` fallback.
+    write_matrix(
+        &out_dir,
+        "grok_agreement_matrix.rs",
+        Matrix {
+            tool_ident: "grok",
+            env_var: "AH_INSTALLED_GROK_VERSIONS",
+            per_install_fn: "run_grok_agreement_for_install",
+            fallback_fn: "run_grok_agreement_via_which",
+            top_level_test_prefix: "session_file_agreement_grok",
+            installs: &grok_installs,
         },
     );
 
