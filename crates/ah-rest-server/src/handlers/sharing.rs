@@ -53,6 +53,7 @@ use ah_rest_api_contract::sharing::{
 // deserialize them; re-export here to preserve the existing
 // `ah_rest_server::handlers::sharing::{DriveJoinResponse, DriveMessageResponse}`
 // paths. The wire shape is byte-identical (same camelCase fields).
+use ah_rest_api_contract::redaction::RedactionPolicy;
 pub use ah_rest_api_contract::sharing::{DriveJoinResponse, DriveMessageResponse};
 use ah_rest_api_contract::{
     ContextInjectionTag, Participant, ParticipantKind, ParticipantOrigin, ParticipantState,
@@ -668,9 +669,15 @@ pub async fn stream_permalink(
     require_tenant_session(&state, &grant_tenant, &session_id).await?;
 
     let after = params.get("after").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-    // External scopes force redaction; internal (org_members) grantees see the
-    // unredacted stream.
-    let redact = grant_scope.is_external();
+    // External scopes force redaction server-side; internal (org_members)
+    // grantees see the unredacted stream. This scope is decided from the grant
+    // record (resolved from the `st` capability token), so a client cannot
+    // downgrade an external share to the owner (`None`) policy.
+    let redact = if grant_scope.is_external() {
+        RedactionPolicy::SecretsOnly
+    } else {
+        RedactionPolicy::None
+    };
 
     // Enforced-SSO + metering seams (M11): gate the grantee login (no-op on OSS)
     // and report the viewer open to the metering seam (no-op on OSS).

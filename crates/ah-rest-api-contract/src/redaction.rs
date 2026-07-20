@@ -32,10 +32,47 @@
 use std::sync::LazyLock;
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 
 /// Generic placeholder substituted for a redacted value when a pattern does not
 /// provide its own descriptive tag.
 pub const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
+
+/// The content-redaction policy applied to a viewer-scoped projection of the
+/// owner's data (Redaction milestone **S2**).
+///
+/// This is the single knob every server-side builder (SSE stream, diff,
+/// snapshot, conversation, files) threads through so a viewer scope can be
+/// filtered uniformly. The default is [`RedactionPolicy::None`] — the owner /
+/// org-member path — which is **zero-overhead**: [`redact_value`] and
+/// [`redact_text`] return immediately without traversing the value, preserving
+/// the invariant that the owner's own view is never touched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RedactionPolicy {
+    /// Owner / org-members scope: no redaction, no traversal (zero-overhead).
+    #[default]
+    None,
+    /// External default: scrub the best-effort known-secret shapes from every
+    /// string leaf (today's [`redact_json_in_place`] behavior).
+    SecretsOnly,
+    /// S4 content-category redaction. The category-specific structural pass is
+    /// deferred to S4; for S2 this is treated as [`RedactionPolicy::SecretsOnly`]
+    /// (plus a stub) so a content-category scope is never *less* redacted than a
+    /// secrets-only scope.
+    ContentCategory(ContentRedaction),
+}
+
+/// S4 content categories to scrub from a viewer's stream. The structural pass
+/// that honors these flags is deferred to S4; see [`RedactionPolicy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ContentRedaction {
+    /// Scrub file *contents* (bodies) from the viewer's stream.
+    pub file_content: bool,
+    /// Scrub file *paths* from the viewer's stream.
+    pub file_paths: bool,
+    /// Scrub tool *output* from the viewer's stream.
+    pub tool_output: bool,
+}
 
 /// Best-effort secret/credential patterns and their replacements.
 ///
@@ -163,6 +200,53 @@ pub fn redact_json_in_place(value: &mut serde_json::Value) {
     }
 }
 
+/// Apply a [`RedactionPolicy`] to a JSON document in place.
+///
+/// This is the single consolidated entry point every viewer-scoped builder
+/// calls. Its defining property is the **zero-overhead owner path**: under
+/// [`RedactionPolicy::None`] it returns immediately without touching (or even
+/// traversing) `value`, so the owner's own view carries no redaction cost.
+///
+/// - [`RedactionPolicy::None`] ⇒ no-op (no traversal).
+/// - [`RedactionPolicy::SecretsOnly`] ⇒ exactly [`redact_json_in_place`].
+/// - [`RedactionPolicy::ContentCategory`] ⇒ for S2, the [`redact_json_in_place`]
+///   secrets pass (never *less* redacted than secrets-only).
+pub fn redact_value(value: &mut serde_json::Value, policy: RedactionPolicy) {
+    match policy {
+        // Zero-cost owner invariant: no traversal.
+        RedactionPolicy::None => {}
+        RedactionPolicy::SecretsOnly => redact_json_in_place(value),
+        RedactionPolicy::ContentCategory(_categories) => {
+            // S4: run the category-specific structural pass keyed on
+            // `_categories` (file_content / file_paths / tool_output). Until
+            // then, apply the secrets-only scrub so a content-category scope is
+            // never less redacted than a secrets-only scope.
+            redact_json_in_place(value);
+        }
+    }
+}
+
+/// Apply a [`RedactionPolicy`] to a free-text string.
+///
+/// Mirrors [`redact_value`] for the text-oriented builders (rendered
+/// conversation exports, raw file bodies). Under [`RedactionPolicy::None`] the
+/// input is returned borrowed and unchanged (zero-overhead owner path); a
+/// redacting policy runs [`redact_secrets`].
+pub fn redact_text(input: &str, policy: RedactionPolicy) -> std::borrow::Cow<'_, str> {
+    match policy {
+        // Zero-cost owner invariant: borrow the input unchanged.
+        RedactionPolicy::None => std::borrow::Cow::Borrowed(input),
+        // S4: honor the content categories; for S2, secrets-only.
+        RedactionPolicy::SecretsOnly | RedactionPolicy::ContentCategory(_) => {
+            if contains_known_secret(input) {
+                std::borrow::Cow::Owned(redact_secrets(input))
+            } else {
+                std::borrow::Cow::Borrowed(input)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +289,85 @@ mod tests {
         // Object keys and benign values survive.
         assert_eq!(value["type"], serde_json::json!("log"));
         assert_eq!(value["nested"][1], serde_json::json!("harmless"));
+    }
+
+    fn planted_secret_json() -> serde_json::Value {
+        serde_json::json!({
+            "type": "log",
+            "message": "using AKIAIOSFODNN7EXAMPLE to deploy",
+            "nested": ["ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", "harmless"],
+        })
+    }
+
+    #[test]
+    fn redact_value_scrubs_under_secrets_only_and_content_category() {
+        for policy in [
+            RedactionPolicy::SecretsOnly,
+            RedactionPolicy::ContentCategory(ContentRedaction {
+                file_content: true,
+                file_paths: true,
+                tool_output: true,
+            }),
+        ] {
+            let mut value = planted_secret_json();
+            redact_value(&mut value, policy);
+            let serialized = value.to_string();
+            assert!(
+                !serialized.contains("AKIAIOSFODNN7EXAMPLE"),
+                "AWS key must be scrubbed under {policy:?}"
+            );
+            assert!(
+                !serialized.contains("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"),
+                "GitHub token must be scrubbed under {policy:?}"
+            );
+            // Benign leaves and object keys survive.
+            assert_eq!(value["type"], serde_json::json!("log"));
+            assert_eq!(value["nested"][1], serde_json::json!("harmless"));
+        }
+    }
+
+    #[test]
+    fn redact_value_none_is_zero_traversal_and_untouched() {
+        // The owner invariant: `None` must not alter a value even when it
+        // contains a secret-shaped string.
+        let mut value = planted_secret_json();
+        let before = value.clone();
+        redact_value(&mut value, RedactionPolicy::None);
+        assert_eq!(value, before, "None must leave the value byte-identical");
+        let serialized = value.to_string();
+        assert!(serialized.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(serialized.contains("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"));
+    }
+
+    #[test]
+    fn redact_text_scrubs_under_secrets_only_and_content_category() {
+        let raw = "deploy key AKIAIOSFODNN7EXAMPLE for prod";
+        for policy in [
+            RedactionPolicy::SecretsOnly,
+            RedactionPolicy::ContentCategory(ContentRedaction::default()),
+        ] {
+            let out = redact_text(raw, policy);
+            assert!(
+                !out.contains("AKIAIOSFODNN7EXAMPLE"),
+                "secret must be scrubbed under {policy:?}"
+            );
+            assert!(matches!(out, std::borrow::Cow::Owned(_)));
+        }
+    }
+
+    #[test]
+    fn redact_text_none_returns_borrowed_input_unchanged() {
+        let raw = "deploy key AKIAIOSFODNN7EXAMPLE for prod";
+        let out = redact_text(raw, RedactionPolicy::None);
+        assert_eq!(out, raw, "None must return the input unchanged");
+        assert!(
+            matches!(out, std::borrow::Cow::Borrowed(_)),
+            "None must borrow (zero-overhead), not allocate"
+        );
+    }
+
+    #[test]
+    fn redaction_policy_default_is_none() {
+        assert_eq!(RedactionPolicy::default(), RedactionPolicy::None);
     }
 }
