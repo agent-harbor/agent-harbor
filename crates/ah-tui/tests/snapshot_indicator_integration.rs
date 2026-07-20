@@ -68,6 +68,64 @@ const CURSOR_ALL_EVENTS_PROMPT: &str =
     "Create a file named test.txt with content hello, then update it to hello cursor";
 const STRING_HELPERS_ALL_EVENTS_PROMPT: &str = "Create a string helpers module for the project. Read the existing config, search for related patterns, list the source files, then create and refine the module. Run tests to verify everything works.";
 const GOOSE_ALL_EVENTS_PROMPT: &str = "Create a string helpers module for the project. List the source files, read the config, search for related patterns, read the library root, then create and refine the module. Run tests to verify everything works.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GooseToolBoundary {
+    scenario_tool: &'static str,
+    trace_tool: &'static str,
+    id: &'static str,
+}
+
+/// Exact tool sequence shared by the Goose scenario, provider trace, and TUI
+/// snapshot validators. Keeping all three names together makes scenario or
+/// adapter drift fail before a partial live run can stop at an old count.
+const GOOSE_TOOL_BOUNDARIES: &[GooseToolBoundary] = &[
+    GooseToolBoundary {
+        scenario_tool: "listDir",
+        trace_tool: "developer__tree",
+        id: "goose-tree-list-src",
+    },
+    GooseToolBoundary {
+        scenario_tool: "readFile",
+        trace_tool: "developer__shell",
+        id: "goose-shell-read-config",
+    },
+    GooseToolBoundary {
+        scenario_tool: "runCmd",
+        trace_tool: "developer__shell",
+        id: "goose-shell-grep-strings",
+    },
+    GooseToolBoundary {
+        scenario_tool: "readFile",
+        trace_tool: "developer__shell",
+        id: "goose-shell-read-lib",
+    },
+    GooseToolBoundary {
+        scenario_tool: "writeFile",
+        trace_tool: "developer__write",
+        id: "goose-editor-write-strings",
+    },
+    GooseToolBoundary {
+        scenario_tool: "editFile",
+        trace_tool: "developer__edit",
+        id: "goose-editor-edit-strings",
+    },
+    GooseToolBoundary {
+        scenario_tool: "editFile",
+        trace_tool: "developer__edit",
+        id: "goose-editor-edit-lib",
+    },
+    GooseToolBoundary {
+        scenario_tool: "runCmd",
+        trace_tool: "developer__shell",
+        id: "goose-shell-test-all",
+    },
+    GooseToolBoundary {
+        scenario_tool: "runCmd",
+        trace_tool: "developer__shell",
+        id: "goose-shell-test-strings",
+    },
+];
 // Keep this below the nextest snapshot-indicator-heavy slow-timeout budget
 // (10 × 60s = 600s) so headless validation failures return artifact paths and
 // cleanup instead of being killed by the test harness. Under full-workspace
@@ -1239,9 +1297,20 @@ struct AgentTestConfig {
 #[derive(Clone, Copy)]
 enum ShimTraceValidation {
     DirectChildCommand,
+    GooseDirectChildCommand,
     TerminalMarker,
+    GooseTerminalMarker,
     ToolResult,
     CodexTransparentMainToolResults,
+}
+
+impl ShimTraceValidation {
+    fn uses_direct_child_commands(self) -> bool {
+        matches!(
+            self,
+            Self::DirectChildCommand | Self::GooseDirectChildCommand
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1915,27 +1984,50 @@ fn goose_snapshot_configs_cover_complete_mixed_tool_scenario() -> anyhow::Result
     let headless = goose_config();
     let tui = goose_tui_config();
     let log = SnapshotRegressionLog::new("goose-snapshot-config-mixed-tool-contract")?;
+    let scenario_path = workspace_root().join(headless.scenario_file);
+    let scenario = ah_scenario_format::Scenario::from_file(&scenario_path)
+        .with_context(|| format!("parse Goose scenario {}", scenario_path.display()))?;
+    let scenario_boundaries = scenario
+        .timeline
+        .iter()
+        .filter_map(|tagged| {
+            let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } =
+                &tagged.event
+            else {
+                return None;
+            };
+            Some((
+                agent_tool_use.tool_name.as_str(),
+                agent_tool_use.tool_call_id.as_deref(),
+            ))
+        })
+        .collect::<Vec<_>>();
+    let expected_scenario_boundaries = GOOSE_TOOL_BOUNDARIES
+        .iter()
+        .map(|boundary| (boundary.scenario_tool, Some(boundary.id)))
+        .collect::<Vec<_>>();
     log.replace(&format!(
         "headless_expected_min_snapshots={}\n\
          headless_stop_after_expected_snapshots={}\n\
-         headless_trace_validation=direct_child_command:{}\n\
+         headless_trace_validation=goose_direct_child_command:{}\n\
          tui_expected_min_snapshots={}\n\
          tui_stop_after_expected_snapshots={}\n\
          tui_terminal_marker_snapshots={}\n\
-         tui_trace_validation=terminal_marker:{}\n\
-         tui_recording_validation=goose_boundaries:{}\n",
+         tui_trace_validation=goose_terminal_marker:{}\n\
+         tui_recording_validation=goose_boundaries:{}\n\
+         scenario_boundaries={scenario_boundaries:?}\n",
         headless.expected_min_snapshots,
         headless.stop_after_expected_snapshots,
         matches!(
             headless.shim_trace_validation,
-            Some(ShimTraceValidation::DirectChildCommand)
+            Some(ShimTraceValidation::GooseDirectChildCommand)
         ),
         tui.expected_min_snapshots,
         tui.stop_after_expected_snapshots,
         tui.extra_env.contains(&("AH_GOOSE_TERMINAL_MARKER_SNAPSHOTS", "1")),
         matches!(
             tui.shim_trace_validation,
-            Some(ShimTraceValidation::TerminalMarker)
+            Some(ShimTraceValidation::GooseTerminalMarker)
         ),
         matches!(
             tui.recording_position_validation,
@@ -1950,7 +2042,7 @@ fn goose_snapshot_configs_cover_complete_mixed_tool_scenario() -> anyhow::Result
     assert!(!headless.stop_after_expected_snapshots);
     assert!(matches!(
         headless.shim_trace_validation,
-        Some(ShimTraceValidation::DirectChildCommand)
+        Some(ShimTraceValidation::GooseDirectChildCommand)
     ));
 
     assert_eq!(
@@ -1961,12 +2053,18 @@ fn goose_snapshot_configs_cover_complete_mixed_tool_scenario() -> anyhow::Result
     assert!(tui.extra_env.contains(&("AH_GOOSE_TERMINAL_MARKER_SNAPSHOTS", "1")));
     assert!(matches!(
         tui.shim_trace_validation,
-        Some(ShimTraceValidation::TerminalMarker)
+        Some(ShimTraceValidation::GooseTerminalMarker)
     ));
     assert!(matches!(
         tui.recording_position_validation,
         Some(RecordingPositionValidation::GooseTuiToolBoundaries)
     ));
+    assert_eq!(
+        scenario_boundaries,
+        expected_scenario_boundaries,
+        "the static Goose scenario tool sequence drifted; {}",
+        log.hint()
+    );
     Ok(())
 }
 
@@ -2032,10 +2130,10 @@ impl TestHarness {
         let _agent_bin = require_binary_path(config.agent_binary)?;
         let proxy_bin = require_binary_path("llm-api-proxy")?;
         let transparent_request_capture = config.api_base_env.is_empty();
-        let command_trace_shim_path = if matches!(
-            config.shim_trace_validation,
-            Some(ShimTraceValidation::DirectChildCommand)
-        ) || transparent_request_capture
+        let command_trace_shim_path = if config
+            .shim_trace_validation
+            .is_some_and(ShimTraceValidation::uses_direct_child_commands)
+            || transparent_request_capture
         {
             Some(require_command_trace_shim_path()?)
         } else {
@@ -5039,7 +5137,7 @@ fn goose_config() -> AgentTestConfig {
         stop_after_expected_snapshots: false,
         settle_after_expected_snapshots_ms: 2_000,
         initial_recorder_input: None,
-        shim_trace_validation: Some(ShimTraceValidation::DirectChildCommand),
+        shim_trace_validation: Some(ShimTraceValidation::GooseDirectChildCommand),
         recording_position_validation: None,
         force_non_interactive: true,
         no_monitoring: false,
@@ -5078,7 +5176,7 @@ fn goose_tui_config() -> AgentTestConfig {
         stop_after_expected_snapshots: true,
         settle_after_expected_snapshots_ms: 4_000,
         initial_recorder_input: None,
-        shim_trace_validation: Some(ShimTraceValidation::TerminalMarker),
+        shim_trace_validation: Some(ShimTraceValidation::GooseTerminalMarker),
         recording_position_validation: Some(RecordingPositionValidation::GooseTuiToolBoundaries),
         force_non_interactive: false,
         no_monitoring: false,
@@ -5490,6 +5588,67 @@ impl Drop for SnapshotRegressionLog {
     }
 }
 
+fn goose_direct_child_trace(boundaries: &[GooseToolBoundary]) -> String {
+    use std::fmt::Write as _;
+
+    let mut trace = String::new();
+    let mut pending = 0usize;
+    let mut pid = 2_000u32;
+    for (index, boundary) in boundaries.iter().enumerate() {
+        pending += 1;
+        writeln!(
+            trace,
+            "[expected #{:03}] EXPECTED tool={} id={} may_modify_fs=true pending={pending}",
+            index + 1,
+            boundary.trace_tool,
+            boundary.id
+        )
+        .expect("write String trace");
+        if boundary.trace_tool != "developer__shell" {
+            continue;
+        }
+        pid += 1;
+        writeln!(
+            trace,
+            "[cmdtrace] START exe=/bin/sh pid={pid} ppid=Some(1000) direct=true"
+        )
+        .expect("write String trace");
+        pending -= 1;
+        writeln!(
+            trace,
+            "[cmdtrace] END 0 key=0:pid:{pid} exit=Some(0) ACCEPTED(pending_remaining={pending})"
+        )
+        .expect("write String trace");
+    }
+    trace
+}
+
+fn goose_terminal_marker_trace(boundaries: &[GooseToolBoundary]) -> String {
+    use std::fmt::Write as _;
+
+    let mut trace = String::new();
+    for (index, boundary) in boundaries.iter().enumerate() {
+        writeln!(
+            trace,
+            "[expected #{:03}] EXPECTED tool={} id={} may_modify_fs=true pending=1",
+            index + 1,
+            boundary.trace_tool,
+            boundary.id
+        )
+        .expect("write String trace");
+        let rendered_tool = boundary
+            .trace_tool
+            .strip_prefix("developer__")
+            .expect("Goose trace tools use canonical developer__ names");
+        writeln!(
+            trace,
+            "[terminal-marker] GOOSE_DEVELOPER_TOOL_BLOCK line=\"▸ {rendered_tool} developer\" ACCEPTED(pending_remaining=0)"
+        )
+        .expect("write String trace");
+    }
+    trace
+}
+
 fn normalize_scenario_prompt(prompt: &str) -> String {
     prompt.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -5652,11 +5811,14 @@ fn validate_shim_trace_log(
     let mut direct_child_expected_id_by_pid =
         std::collections::HashMap::<u32, Option<String>>::new();
     let mut accepted_direct_child_ids = Vec::<String>::new();
+    let mut expected_modify_tools = Vec::<String>::new();
     let mut expected_modify_ids = Vec::<String>::new();
     let mut accepted = Vec::<AcceptedShimSnapshot>::new();
     let mut direct_start_pids = std::collections::HashSet::<u32>::new();
     let mut accepted_file_write_count = 0usize;
     let mut accepted_terminal_marker_count = 0usize;
+    let mut accepted_copilot_terminal_marker_count = 0usize;
+    let mut accepted_goose_terminal_marker_count = 0usize;
     let mut accepted_tool_result_count = 0usize;
     let mut pending_expected_events = 0usize;
     let mut accepted_by_pid = std::collections::HashSet::<u32>::new();
@@ -5673,7 +5835,7 @@ fn validate_shim_trace_log(
             if expected_tool == "developer__shell" {
                 expected_direct_child_count += 1;
                 expected_direct_child_ids.push(expected_id.clone());
-                if matches!(validation, ShimTraceValidation::DirectChildCommand) {
+                if validation.uses_direct_child_commands() {
                     if let Some(pid) = unbound_direct_child_pids.pop_front() {
                         direct_child_expected_id_by_pid.insert(pid, Some(expected_id.clone()));
                     } else {
@@ -5689,6 +5851,7 @@ fn validate_shim_trace_log(
                 "expected-event pending counter must be positive in {line:?}"
             );
             pending_expected_events += 1;
+            expected_modify_tools.push(expected_tool.to_string());
             expected_modify_ids.push(expected_id.clone());
             pending_tool_result_ids.insert(expected_id);
             anyhow::ensure!(
@@ -5708,7 +5871,7 @@ fn validate_shim_trace_log(
                 direct_start_pids.insert(pid),
                 "duplicate direct child START for pid {pid}: {line:?}"
             );
-            if matches!(validation, ShimTraceValidation::DirectChildCommand) {
+            if validation.uses_direct_child_commands() {
                 // The proxy sends the notification before returning the model
                 // response, but the recorder's independent listener can log it
                 // just after CommandStart. Bind at the earliest of those two
@@ -5748,12 +5911,14 @@ fn validate_shim_trace_log(
             })?;
             match marker_kind {
                 "COPILOT_NATIVE_FILE_TOOL" => {
+                    accepted_copilot_terminal_marker_count += 1;
                     anyhow::ensure!(
                         TerminalState::is_copilot_native_file_tool_marker(&marker_line),
                         "accepted terminal-marker snapshot line is not a Copilot native file-tool row: {line:?}"
                     );
                 }
                 "GOOSE_DEVELOPER_TOOL_BLOCK" => {
+                    accepted_goose_terminal_marker_count += 1;
                     let rendered_tool = TerminalState::goose_text_tool_header_tool_name(
                         &marker_line,
                     )
@@ -5835,7 +6000,7 @@ fn validate_shim_trace_log(
                 direct_start_pids.contains(&pid),
                 "accepted snapshot for pid {pid} has no earlier direct child START line"
             );
-            if matches!(validation, ShimTraceValidation::DirectChildCommand) {
+            if validation.uses_direct_child_commands() {
                 let expected_id = direct_child_expected_id_by_pid
                     .remove(&pid)
                     .flatten()
@@ -5875,7 +6040,7 @@ fn validate_shim_trace_log(
         diagnostic()
     );
     match validation {
-        ShimTraceValidation::DirectChildCommand => {
+        ShimTraceValidation::DirectChildCommand | ShimTraceValidation::GooseDirectChildCommand => {
             anyhow::ensure!(
                 expected_direct_child_count >= expected_min_snapshots,
                 "expected at least {expected_min_snapshots} developer__shell events, observed {expected_direct_child_count}\n{}",
@@ -5920,7 +6085,7 @@ fn validate_shim_trace_log(
                 diagnostic()
             );
         }
-        ShimTraceValidation::TerminalMarker => {
+        ShimTraceValidation::TerminalMarker | ShimTraceValidation::GooseTerminalMarker => {
             anyhow::ensure!(
                 accepted_terminal_marker_count >= expected_min_snapshots,
                 "expected at least {expected_min_snapshots} accepted terminal-marker snapshots, observed {accepted_terminal_marker_count}\n{}",
@@ -6079,6 +6244,97 @@ fn validate_shim_trace_log(
         }
     }
 
+    if matches!(
+        validation,
+        ShimTraceValidation::GooseDirectChildCommand | ShimTraceValidation::GooseTerminalMarker
+    ) {
+        let expected_tools = GOOSE_TOOL_BOUNDARIES
+            .iter()
+            .map(|boundary| boundary.trace_tool)
+            .collect::<Vec<_>>();
+        let observed_tools = expected_modify_tools.iter().map(String::as_str).collect::<Vec<_>>();
+        anyhow::ensure!(
+            observed_tools == expected_tools,
+            "Goose trace tool contract changed: expected exactly {expected_tools:?}, observed {observed_tools:?}\n{}",
+            diagnostic()
+        );
+
+        let expected_ids =
+            GOOSE_TOOL_BOUNDARIES.iter().map(|boundary| boundary.id).collect::<Vec<_>>();
+        let observed_ids = expected_modify_ids.iter().map(String::as_str).collect::<Vec<_>>();
+        anyhow::ensure!(
+            observed_ids == expected_ids,
+            "Goose trace id contract changed: expected exactly {expected_ids:?}, observed {observed_ids:?}\n{}",
+            diagnostic()
+        );
+    }
+
+    if matches!(validation, ShimTraceValidation::GooseDirectChildCommand) {
+        let expected_shell_ids = GOOSE_TOOL_BOUNDARIES
+            .iter()
+            .filter(|boundary| boundary.trace_tool == "developer__shell")
+            .map(|boundary| boundary.id)
+            .collect::<Vec<_>>();
+        let observed_shell_ids =
+            expected_direct_child_ids.iter().map(String::as_str).collect::<Vec<_>>();
+        let accepted_shell_ids =
+            accepted_direct_child_ids.iter().map(String::as_str).collect::<Vec<_>>();
+        anyhow::ensure!(
+            expected_min_snapshots == expected_shell_ids.len(),
+            "Goose direct-child config must require exactly {} shell snapshots, configured {expected_min_snapshots}\n{}",
+            expected_shell_ids.len(),
+            diagnostic()
+        );
+        anyhow::ensure!(
+            observed_shell_ids == expected_shell_ids,
+            "Goose direct-child shell id contract changed: expected exactly {expected_shell_ids:?}, observed {observed_shell_ids:?}\n{}",
+            diagnostic()
+        );
+        anyhow::ensure!(
+            accepted_shell_ids == expected_shell_ids,
+            "Goose direct-child accepted shell ids must equal the exact five-call contract: expected {expected_shell_ids:?}, observed {accepted_shell_ids:?}\n{}",
+            diagnostic()
+        );
+        anyhow::ensure!(
+            accepted.len() == expected_shell_ids.len(),
+            "Goose direct-child contract expected exactly {} accepted shell snapshots, observed {}\n{}",
+            expected_shell_ids.len(),
+            accepted.len(),
+            diagnostic()
+        );
+        anyhow::ensure!(
+            accepted_copilot_terminal_marker_count == 0
+                && accepted_goose_terminal_marker_count == 0,
+            "Goose headless direct-child validation must not accept terminal markers\n{}",
+            diagnostic()
+        );
+    }
+
+    if matches!(validation, ShimTraceValidation::GooseTerminalMarker) {
+        anyhow::ensure!(
+            expected_min_snapshots == GOOSE_TOOL_BOUNDARIES.len(),
+            "Goose TUI config must require exactly {} tool snapshots, configured {expected_min_snapshots}\n{}",
+            GOOSE_TOOL_BOUNDARIES.len(),
+            diagnostic()
+        );
+        anyhow::ensure!(
+            accepted_goose_terminal_marker_count == GOOSE_TOOL_BOUNDARIES.len(),
+            "Goose terminal-marker contract expected exactly {} accepted Goose tool boundaries, observed {accepted_goose_terminal_marker_count}\n{}",
+            GOOSE_TOOL_BOUNDARIES.len(),
+            diagnostic()
+        );
+        anyhow::ensure!(
+            accepted_copilot_terminal_marker_count == 0,
+            "Goose terminal-marker validation accepted {accepted_copilot_terminal_marker_count} Copilot markers\n{}",
+            diagnostic()
+        );
+        anyhow::ensure!(
+            pending_terminal_tool_names.is_empty(),
+            "Goose terminal-marker validation left expected tool names pending: {pending_terminal_tool_names:?}\n{}",
+            diagnostic()
+        );
+    }
+
     let mut keys = std::collections::HashSet::<String>::new();
     for snapshot in &accepted {
         anyhow::ensure!(
@@ -6091,7 +6347,7 @@ fn validate_shim_trace_log(
 
     let reused_zero_snapshots: Vec<_> =
         accepted.iter().filter(|snapshot| snapshot.execution_id == "0").collect();
-    if matches!(validation, ShimTraceValidation::DirectChildCommand) {
+    if validation.uses_direct_child_commands() {
         anyhow::ensure!(
             reused_zero_snapshots.len() >= expected_min_snapshots,
             "expected reused command-trace execution_id=0 to be accepted with PID-disambiguated keys, observed {}\n{}",
@@ -6110,7 +6366,7 @@ fn validate_shim_trace_log(
     // Direct-child validation is scoped to Goose's developer__shell events.
     // Native developer tools (tree/write/edit) do not spawn child commands, so
     // their expected events intentionally remain pending in this trace mode.
-    if matches!(validation, ShimTraceValidation::DirectChildCommand) {
+    if validation.uses_direct_child_commands() {
         let expected_native_pending = expected_modify_count - expected_direct_child_count;
         anyhow::ensure!(
             pending_expected_events == expected_native_pending,
@@ -6124,12 +6380,12 @@ fn validate_shim_trace_log(
     // before the long-running transcript reaches their ToolResult updates.
     // CodexTransparentMainToolResults is also bounded; spawned-session events
     // remain pending past the exact six accepted main-session ToolResults.
-    let skip_pending_assertion = matches!(
-        validation,
-        ShimTraceValidation::DirectChildCommand
-            | ShimTraceValidation::CodexTransparentMainToolResults
-    ) || (matches!(validation, ShimTraceValidation::ToolResult)
-        && expected_min_snapshots > 0);
+    let skip_pending_assertion = validation.uses_direct_child_commands()
+        || matches!(
+            validation,
+            ShimTraceValidation::CodexTransparentMainToolResults
+        )
+        || (matches!(validation, ShimTraceValidation::ToolResult) && expected_min_snapshots > 0);
     if !skip_pending_assertion {
         anyhow::ensure!(
             pending_expected_events == 0,
@@ -6223,6 +6479,19 @@ fn validates_goose_direct_child_trace_with_native_tool_tail() -> anyhow::Result<
 }
 
 #[test]
+fn validates_exact_goose_direct_child_trace_contract() -> anyhow::Result<()> {
+    let log = SnapshotRegressionLog::new("goose-direct-child-exact-contract")?;
+    log.replace(&goose_direct_child_trace(GOOSE_TOOL_BOUNDARIES));
+
+    validate_shim_trace_log(
+        &log.path,
+        5,
+        5,
+        ShimTraceValidation::GooseDirectChildCommand,
+    )
+}
+
+#[test]
 fn rejects_goose_direct_child_trace_missing_shell_completion() -> anyhow::Result<()> {
     let log = SnapshotRegressionLog::new("goose-direct-child-missing-shell-completion")?;
     log.replace(
@@ -6243,6 +6512,32 @@ fn rejects_goose_direct_child_trace_missing_shell_completion() -> anyhow::Result
             "accepted direct-child shim snapshot count 1 did not match 2 announced developer__shell events"
         ),
         "missing-shell diagnostic changed: {error:#}; {}",
+        log.hint()
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_goose_direct_child_trace_with_extra_shell_boundary() -> anyhow::Result<()> {
+    let log = SnapshotRegressionLog::new("goose-direct-child-extra-shell-boundary")?;
+    let mut boundaries = GOOSE_TOOL_BOUNDARIES.to_vec();
+    boundaries.push(GooseToolBoundary {
+        scenario_tool: "runCmd",
+        trace_tool: "developer__shell",
+        id: "goose-shell-unexpected-extra",
+    });
+    log.replace(&goose_direct_child_trace(&boundaries));
+
+    let error = validate_shim_trace_log(
+        &log.path,
+        5,
+        6,
+        ShimTraceValidation::GooseDirectChildCommand,
+    )
+    .expect_err("a sixth Goose shell boundary must fail the exact five-call contract");
+    anyhow::ensure!(
+        error.to_string().contains("Goose trace tool contract changed"),
+        "extra-shell diagnostic changed: {error:#}; {}",
         log.hint()
     );
     Ok(())
@@ -6456,6 +6751,54 @@ fn validates_goose_terminal_marker_trace_log() -> anyhow::Result<()> {
     )?;
 
     validate_shim_trace_log(&fixture.path, 3, 3, ShimTraceValidation::TerminalMarker)
+}
+
+#[test]
+fn validates_exact_goose_terminal_marker_trace_contract() -> anyhow::Result<()> {
+    let log = SnapshotRegressionLog::new("goose-terminal-marker-exact-contract")?;
+    log.replace(&goose_terminal_marker_trace(GOOSE_TOOL_BOUNDARIES));
+
+    validate_shim_trace_log(&log.path, 9, 9, ShimTraceValidation::GooseTerminalMarker)
+}
+
+#[test]
+fn rejects_goose_terminal_marker_trace_with_extra_tool_boundary() -> anyhow::Result<()> {
+    let log = SnapshotRegressionLog::new("goose-terminal-marker-extra-tool-boundary")?;
+    let mut boundaries = GOOSE_TOOL_BOUNDARIES.to_vec();
+    boundaries.push(GooseToolBoundary {
+        scenario_tool: "runCmd",
+        trace_tool: "developer__shell",
+        id: "goose-shell-unexpected-extra",
+    });
+    log.replace(&goose_terminal_marker_trace(&boundaries));
+
+    let error = validate_shim_trace_log(&log.path, 9, 10, ShimTraceValidation::GooseTerminalMarker)
+        .expect_err("a tenth Goose TUI boundary must fail the exact nine-tool contract");
+    anyhow::ensure!(
+        error.to_string().contains("Goose trace tool contract changed"),
+        "extra-tool diagnostic changed: {error:#}; {}",
+        log.hint()
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_goose_terminal_marker_trace_with_changed_expected_sequence() -> anyhow::Result<()> {
+    let log = SnapshotRegressionLog::new("goose-terminal-marker-changed-expected-sequence")?;
+    let mut boundaries = GOOSE_TOOL_BOUNDARIES.to_vec();
+    boundaries.swap(0, 1);
+    // Every rendered marker still agrees with its dynamically announced tool;
+    // only the pinned all-events scenario order has changed.
+    log.replace(&goose_terminal_marker_trace(&boundaries));
+
+    let error = validate_shim_trace_log(&log.path, 9, 9, ShimTraceValidation::GooseTerminalMarker)
+        .expect_err("a self-consistent but reordered Goose trace must fail the scenario contract");
+    anyhow::ensure!(
+        error.to_string().contains("Goose trace tool contract changed"),
+        "changed-sequence diagnostic changed: {error:#}; {}",
+        log.hint()
+    );
+    Ok(())
 }
 
 #[test]
