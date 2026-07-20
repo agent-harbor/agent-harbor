@@ -6,7 +6,7 @@
   :owner: SBI / macOS
   :last_updated: 2026-07-20
   :current_milestone: M3
-  :next_steps: M1 (guest-readiness doctor) and M2 (Tart orchestration) are done and landed. Next is M3 (ES observer daemon; allowlist logic unit-tested + build/sign now, live es_new_client gated). M4/M5 are gated on a running SIP-off Tart guest and the Computer-Use macOS substrate respectively.
+  :next_steps: M1 (guest-readiness doctor) and M2 (Tart orchestration) are done and landed. M3 (ES observer daemon) is partially_completed — the `authorize` seam + ES C client compile/link/sign and their unit + build/sign tests are green on this SIP-on host (`crates/ah-es-observer`); the live `es_new_client()` SUCCESS + real DENY is SIP-off-gated and belongs to M4. M4/M5 are gated on a running SIP-off Tart guest and the Computer-Use macOS substrate respectively.
   :END:
 
 * Introduction
@@ -146,34 +146,54 @@ Key facts established by research (2026-07-20; see the strategy doc for citation
 
 ** M3: EndpointSecurity `AUTH_EXEC` observer daemon (build + self-sign + allowlist)
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :feasible: PARTIAL — the allowlist decision logic is unit-testable NOW and the daemon builds + ad-hoc-signs on the SIP-on host; the live `es_new_client()` connect + real AUTH_EXEC interception is SIP-off-gated (runs in the M4 guest).
+   :done_note: Implemented in the new crate `crates/ah-es-observer`. The pure `authorize(exec_path, argv) -> Allow | Deny` seam REUSES the shared allowlist crates verbatim — `ah_cmdtrace_allowlist::render_cmd_string` (the SAME renderer the LD_PRELOAD shim and the SBI notifier use) and the `ah_command_trace_proto::AllowlistMatchConsume` RPC over `AH_CMDTRACE_ALLOWLIST_SOCKET` (the SAME atomic match-and-consume the aarch64 notifier's `allowlist_match_consume` issues). `authorize_with` mirrors the notifier's `build_missed_exec_decision` one-for-one; only the terminal mapping differs because Tier 3 cannot rewrite: socket-unset → ALLOW (allow-all, matching the notifier's pre-allowlist `Local`), matched → ALLOW, miss-or-RPC-error → DENY (the notifier would run those `Local`, but the observer cannot rewrite so it denies). Fail-safe documented in the crate + table below. The ES client layer is a small C shim (`csrc/es_shim.c`, built via `cc`/build.rs like `ah-static-inject`) that creates the ES client, subscribes to `ES_EVENT_TYPE_AUTH_EXEC`, calls back into Rust for ALLOW/DENY, and responds; it COMPILES + LINKS `libEndpointSecurity` on the SIP-on host (`otool -L` shows `/usr/lib/libEndpointSecurity.dylib`) and ad-hoc-signs with the entitlement embedded (asserted by a test). The live `es_new_client()` SUCCESS + real DENY is env-gated (SIP-off + root) and SKIPS on this SIP-on host — UNPROVEN here, belongs to M4.
    :END:
 
    The Tier-3 observer: subscribe to `ES_EVENT_TYPE_AUTH_EXEC`, evaluate each exec
    against the SBI allowlist, and **deny** a disallowed exec (it cannot rewrite it).
 
 *** Deliverables
-    - [ ] ES client (C or Swift) that creates an ES client, subscribes to
+    - [X] ES client (C shim) that creates an ES client, subscribes to
       `ES_EVENT_TYPE_AUTH_EXEC`, and responds `ES_AUTH_RESULT_ALLOW`/`_DENY`.
-    - [ ] Allowlist decision reused from the SBI/command-trace path
+      (`crates/ah-es-observer/csrc/es_shim.c` + `src/es.rs`; compiled + linked
+      against `libEndpointSecurity` via `build.rs`/`cc`, macOS-gated.)
+    - [X] Allowlist decision reused from the SBI/command-trace path
       (`AH_CMDTRACE_ALLOWLIST_SOCKET` / the existing allowlist type) — a pure
       `authorize(exec_path, argv) -> Allow | Deny` seam, NOT a parallel policy.
-    - [ ] A build + ad-hoc self-sign step: `codesign --sign - --entitlements
+      (`src/lib.rs`: `authorize` / `authorize_with` / `render_exec_command`,
+      reusing `ah_cmdtrace_allowlist::render_cmd_string` + the
+      `ah_command_trace_proto::AllowlistMatchConsume` RPC — the byte-identical
+      match/route decision the aarch64 notifier makes.) Fail-safe: absent socket
+      ⇒ allow-all (matches the notifier's `Local`); enabled-allowlist miss / RPC
+      error ⇒ DENY (Tier 3 cannot rewrite).
+    - [X] A build + ad-hoc self-sign step: `codesign --sign - --entitlements
       es.plist` embedding `com.apple.developer.endpoint-security.client`; packaged
       as a **bare root daemon** (the simpler path — no sysext, no AMFI, no devmode).
-    - [ ] Clear failure surfacing for each `es_new_client` result
+      (`scripts/sign-es-observer.sh` + `entitlements/ah-es-observer.entitlements`;
+      the `ah-es-observer` bin is a standalone root daemon.)
+    - [X] Clear failure surfacing for each `es_new_client` result
       (`ERR_NOT_PRIVILEGED` → not root; `ERR_NOT_ENTITLED` → SIP/entitlement;
-      `ERR_NOT_PERMITTED` → Full Disk Access missing).
+      `ERR_NOT_PERMITTED` → Full Disk Access missing). (`es::EsError` +
+      `EsError::remediation`, decoded from the C shim's raw result code.)
 *** Verification
-    - [ ] Unit tests for the `authorize()` decision seam (allow/deny truth table,
+    - [X] Unit tests for the `authorize()` decision seam (allow/deny truth table,
       shared with or mirroring the Linux allowlist tests — no weaker duplicate).
-    - [ ] The daemon COMPILES and ad-hoc-signs on the dev host (a build/sign test
+      (12 lib tests: render-uses-exec-path, absent/empty-socket allow-all,
+      matched→allow, miss→deny, RPC-error→deny, plus a concrete-RPC-against-a-
+      missing-socket→deny end-to-end; `es::tests` cover the FFI boundary + the
+      `es_new_client` result→reason map.)
+    - [X] The daemon COMPILES and ad-hoc-signs on the dev host (a build/sign test
       that asserts the entitlement is embedded via `codesign -d --entitlements`).
-    - [ ] Live `es_new_client()` success + an actual disallowed-exec DENY — a
+      (`tests/codesign_entitlement.rs`, macOS: builds the bin, runs the sign
+      script, asserts `com.apple.developer.endpoint-security.client` is present.)
+    - [-] Live `es_new_client()` success + an actual disallowed-exec DENY — a
       **SIP-off-gated** integration test that SKIPS on the SIP-on host and runs in
-      the M4 guest. Not required for M3 `done`; M3 `done` = code + unit tests +
-      build/sign proven; the live proof belongs to M4.
+      the M4 guest. (`tests/live_es_gated.rs`, self-gated on `csrutil status` =
+      disabled + root; SKIPS with a precise reason on this SIP-on host — NOT
+      `#[ignore]`.) UNPROVEN here; the live proof belongs to M4. Not required for
+      M3 `done`; M3 `done` = code + unit tests + build/sign proven.
 
 ** M4: One-time SIP-off base bake + empirical ES go/no-go in the guest
    :PROPERTIES:
