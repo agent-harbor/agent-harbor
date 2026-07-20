@@ -4,10 +4,16 @@
   :PROPERTIES:
   :status: draft
   :owner: SBI / macOS
-  :next_steps: Implement M1 (guest-readiness doctor — pure logic, unit-testable now), then M2 (Tart orchestration; live ops integration-gated), then M3 (ES observer daemon; allowlist logic unit-tested + build/sign now, live es_new_client gated). M4/M5 are gated on a running SIP-off Tart guest and the Computer-Use macOS substrate respectively.
+  :last_updated: 2026-07-20
+  :current_milestone: M3
+  :next_steps: M1 (guest-readiness doctor) and M2 (Tart orchestration) are done and landed. Next is M3 (ES observer daemon; allowlist logic unit-tested + build/sign now, live es_new_client gated). M4/M5 are gated on a running SIP-off Tart guest and the Computer-Use macOS substrate respectively.
   :END:
 
-** Introduction
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make a SIP-off macOS environment reproducible inside a Tart / Virtualization.framework VM (no dedicated hardware) and build the Tier-3 EndpointSecurity AUTH_EXEC observer on top of it, unblocking the SBI M8 macOS Tier-3 + SIP-off-matrix work.
+  :related_specs: Static-Binary-Command-Interception.macOS.md; Static-Binary-Command-Interception.milestones.org; Computer-Use/Computer-Use.md
+  :END:
 
 This initiative makes the **SIP-off macOS environment reproducible inside a
 Tart / Virtualization.framework VM** (no dedicated physical Mac) and builds the
@@ -93,31 +99,50 @@ Key facts established by research (2026-07-20; see the strategy doc for citation
 
 ** M2: Tart SIP-off guest orchestration (clone → boot → apply AMFI/devmode → doctor)
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :feasible: PARTIAL — command assembly + config logic unit-testable NOW; the live `tart`/guest ops are integration-gated (SKIP without `tart` + a base image).
+   :done_note: Implemented in `crates/ah-vm-provision/src/sipoff.rs` (co-located with the M1 doctor it consumes), behind an injectable `CommandRunner` seam. Command assembly + readiness aggregation are unit-tested (20 tests) with a recording mock and no real `tart`; the live clone→boot→apply→doctor path is env-gated on `tart` + `AH_SIPOFF_BASE_VM` and is UNPROVEN on this SIP-on host (no SIP-off base available — that bake is M4). The real `tart clone` seam was exercised against live `tart` (surfaced a real "VM does not exist" error, no leaked clones), but the full boot/exec/doctor path was not run end to end here.
    :END:
 
    Orchestrate a per-run SIP-off guest from a pre-baked base image and report its
    readiness via the M1 doctor.
 
 *** Deliverables
-    - [ ] `tart clone <base> <ephemeral>` of a chosen base image (CoW), boot, and
+    - [X] `tart clone <base> <ephemeral>` of a chosen base image (CoW), boot, and
       `tart exec` to apply the in-guest config: `sudo nvram
       boot-args="amfi_get_out_of_my_way=0x1"` and `systemextensionsctl developer
       on` (only meaningful once the base is already SIP-off — see M4).
-    - [ ] Run the M1 doctor over `tart exec csrutil status` / `nvram boot-args` /
+      (`sipoff::SipOffOrchestrator`; assembly fns `clone_argv`, `boot_argv`,
+      `set_boot_args_argv`, `enable_developer_mode_argv`.)
+    - [X] Run the M1 doctor over `tart exec csrutil status` / `nvram boot-args` /
       `systemextensionsctl developer status` and surface a single readiness verdict.
-    - [ ] A `--json` doctor/report mode (mirrors the Computer-Use `doctor --json`
-      convention) for machine consumption.
-    - [ ] Idempotent + safe: never mutates a base image in place (only clones);
-      names ephemerals distinctly; cleans up on request.
+      (`sipoff::aggregate_readiness` feeds the M1 `parse_*` + `es_client_ready`.)
+    - [X] A `--json` doctor/report mode (mirrors the Computer-Use `doctor --json`
+      convention) for machine consumption. (`ah-vm-provision sipoff-doctor
+      [--json]`; camelCase `ReadinessReport`.)
+    - [X] Idempotent + safe: never mutates a base image in place (only clones);
+      names ephemerals distinctly; cleans up on request. (Guard refuses
+      base==ephemeral; `default_ephemeral_name` adds a per-run uuid suffix;
+      `cleanup` runs `tart stop` + `tart delete`, best-effort even on failure.)
 *** Verification
-    - [ ] Unit tests for command assembly (exact `tart`/`nvram`/`systemextensionsctl`
+    - [X] Unit tests for command assembly (exact `tart`/`nvram`/`systemextensionsctl`
       argv for each step) and for readiness aggregation from parsed outputs.
-    - [ ] Integration test that clones a base, boots, applies config, and asserts
+      (20 tests in `sipoff::tests`: per-step argv assertions + a recording-mock
+      end-to-end run asserting the exact 10-command sequence and the verdict;
+      aggregation truth-table over reused M1 fixtures.)
+    - [-] Integration test that clones a base, boots, applies config, and asserts
       the doctor verdict — **host-gated** on `tart` present + a base image env var;
-      SKIPS (never fails) otherwise. Prints a precise SKIP reason.
-    - [ ] No regression to `ah-harness-vm` / `ah-vm-provision` builds.
+      SKIPS (never fails) otherwise, printing a precise SKIP reason.
+      (`tests/sipoff_integration.rs`, gated on `tart` on PATH + `AH_SIPOFF_BASE_VM`.)
+      NOTE: env-gated and UNPROVEN on this SIP-on host — no SIP-off base image is
+      available here (that bake is M4), so the live clone→boot→apply→doctor path
+      did NOT run end to end. The real `tart clone` step alone was exercised
+      against live `tart` (produced a real error, no leaked clones); the boot/exec
+      path remains unproven until an `AH_SIPOFF_BASE_VM` base exists.
+    - [X] No regression to `ah-harness-vm` / `ah-vm-provision` builds. (Both build;
+      `ah-vm-provision` tests all green; new code is pure/cross-platform except the
+      `SystemCommandRunner`, which builds everywhere and only invokes `tart` at
+      runtime.)
 
 ** M3: EndpointSecurity `AUTH_EXEC` observer daemon (build + self-sign + allowlist)
    :PROPERTIES:
