@@ -42,4 +42,4 @@ expression: screenshot.normalized_content.clone()
   │ ╭─────────┬───────────╮                                                                     ╭──────┬───────────╮ │
   ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────────────────────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯
     ╰─────────┴───────────╯                                                                     ╰──────┴───────────╯
-  F1 Dashboard   F2 Context   Alt+↑↓ Select   Ctrl+↑↓ Fork                                  Target: main   Context: 15%
+  ⛨ 0 halts prevented • ◳ 0 changes recorded · 0 MB                                                       Context: 15%
