@@ -46,6 +46,7 @@ use ah_rest_server::handlers::suggestions::{
     InboundAgentMessageRequest, approve_suggestion, dismiss_suggestion, list_suggestions,
     post_agent_message, submit_suggestion,
 };
+use ah_rest_server::middleware::tenant::RequestPrincipal;
 use ah_rest_server::state::AppState;
 use ah_scenario_format::{
     Scenario, ScenarioParticipant, ShareGrantMode, SuggestDecisionKind, TimelineEvent,
@@ -150,6 +151,12 @@ async fn build_state() -> (AppState, Arc<RecordingController>) {
         .await
         .expect("deps")
         .into_state();
+    // Org-context M3 Stage 3: the suggestion handlers now derive suggester
+    // authority + granted-categories from `state.grantee_resolver`. Install the
+    // interim header resolver so these direct handler tests keep driving authority
+    // through the `x-ah-*` header seam until Stage 4 removes it.
+    state.grantee_resolver =
+        Arc::new(ah_rest_server::grantee_resolver::HeaderGranteeResolver::new());
     let controller = Arc::new(RecordingController::default());
     state.task_controller = Some(controller.clone());
     (state, controller)
@@ -231,6 +238,7 @@ async fn submit(
     let params = token.map(st_query).unwrap_or_default();
     submit_suggestion(
         Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
         State(state.clone()),
         Path(session_id.to_string()),
         Query(params),
@@ -304,6 +312,7 @@ async fn test_suggestion_not_delivered_until_approved() {
     // Owner approves → delivered.
     let Json(resolved) = approve_suggestion(
         Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
         State(state.clone()),
         Path((session_id.clone(), resp.suggestion.id.clone())),
         approver_headers("alice", "Alice"),
@@ -334,6 +343,7 @@ async fn test_suggestion_not_delivered_until_approved() {
     .expect("submit 2");
     let Json(dismissed) = dismiss_suggestion(
         Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
         State(state.clone()),
         Path((session_id.clone(), resp2.suggestion.id.clone())),
         approver_headers("alice", "Alice"),
@@ -384,6 +394,7 @@ async fn test_approved_suggestion_delivered_with_nested_attribution() {
     // Edit-and-approve: deliver the edited text.
     let Json(resolved) = approve_suggestion(
         Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
         State(state.clone()),
         Path((session_id.clone(), resp.suggestion.id.clone())),
         approver_headers("alice", "Alice"),
@@ -547,6 +558,7 @@ async fn e2e_agent_collaborator_advisor_routes_to_approval_queue() {
     // An advisor agent messages the session with an advisory edge.
     let (status, Json(held)) = post_agent_message(
         Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
         State(state.clone()),
         Path(session_id.clone()),
         HeaderMap::new(),
@@ -578,6 +590,7 @@ async fn e2e_agent_collaborator_advisor_routes_to_approval_queue() {
     // An approver can then forward it — with nested attribution.
     let Json(resolved) = approve_suggestion(
         Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
         State(state.clone()),
         Path((session_id.clone(), suggestion_id.clone())),
         approver_headers("alice", "Alice"),
@@ -596,6 +609,7 @@ async fn e2e_agent_collaborator_advisor_routes_to_approval_queue() {
     // By contrast, a NON-advisory granted peer message delivers directly.
     let (status2, Json(direct)) = post_agent_message(
         Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
         State(state.clone()),
         Path(session_id.clone()),
         HeaderMap::new(),
@@ -744,6 +758,7 @@ async fn e2e_scenario_propose_edit_submit_moderated_driving() {
                         let edited = suggest_resolve.edited_input.clone();
                         let Json(_resolved) = approve_suggestion(
                             Extension(TenantContext::default()),
+                            Extension(RequestPrincipal(None)),
                             State(state.clone()),
                             Path((session_id.clone(), sid)),
                             approver_headers(&approver, "Alice"),
@@ -757,6 +772,7 @@ async fn e2e_scenario_propose_edit_submit_moderated_driving() {
                     SuggestDecisionKind::Dismiss => {
                         let Json(_resolved) = dismiss_suggestion(
                             Extension(TenantContext::default()),
+                            Extension(RequestPrincipal(None)),
                             State(state.clone()),
                             Path((session_id.clone(), sid)),
                             approver_headers(&approver, "Alice"),
@@ -834,5 +850,243 @@ async fn e2e_scenario_propose_edit_submit_moderated_driving() {
                 && m.contains("unicode case")
         ),
         "the edited-and-approved message is delivered with nested attribution"
+    );
+}
+
+// ── Org-context M3 Stage 3: the PRINCIPAL path via the real resolver ─────────
+//
+// The tests above drive authority through the interim `HeaderGranteeResolver`
+// (the `x-ah-*` header seam). These prove that with the **production**
+// `DefaultGranteeResolver` installed, the moderated-driving auto-approval and
+// the M3 messaging grant set are driven by the resolved principal + the
+// workspace `.ah/org/org.toml` — NOT any request header.
+
+const PRINCIPAL_ORG: &str = r#"
+schema = "ah.org-context.v1"
+
+[[roles]]
+id = "product-owner"
+grants = ["task.steer", "product.decision"]
+
+[[roles]]
+id = "contributor"
+grants = ["task.create"]
+
+[[people]]
+id = "paula"
+roles = ["product-owner"]
+ah_user_ids = ["acct-paula"]
+
+[[people]]
+id = "connor"
+roles = ["contributor"]
+ah_user_ids = ["acct-connor"]
+"#;
+
+/// Write a `.ah/org/org.toml` under `root`.
+fn write_org(root: &std::path::Path, toml: &str) {
+    let dir = root.join(".ah/org");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("org.toml"), toml).unwrap();
+}
+
+/// Build state WITHOUT swapping the resolver, so the production
+/// `DefaultGranteeResolver` (principal + org.toml) drives the decision.
+async fn build_state_real_resolver() -> (AppState, Arc<RecordingController>) {
+    let config = ServerConfig {
+        database_path: ":memory:".to_string(),
+        ..Default::default()
+    };
+    let mut state = DefaultServerDependencies::new_read_only(config)
+        .await
+        .expect("deps")
+        .into_state();
+    let controller = Arc::new(RecordingController::default());
+    state.task_controller = Some(controller.clone());
+    (state, controller)
+}
+
+/// A running session whose workspace mount path is `root` (so the resolver loads
+/// `root/.ah/org/org.toml`).
+async fn create_session_with_workspace(state: &AppState, root: &std::path::Path) -> String {
+    let store = state.session_store.clone();
+    let ids = store.create_session(&make_task_request()).await.expect("create");
+    let session_id = ids.first().cloned().expect("id");
+    let mut internal = store.get_session(&session_id).await.unwrap().expect("session exists");
+    internal.session.status = SessionStatus::Running;
+    internal.session.workspace.mount_path = root.to_string_lossy().to_string();
+    store.update_session(&session_id, &internal).await.unwrap();
+    session_id
+}
+
+/// An authenticated principal whose `sub` matches an `ah_user_ids` entry above.
+fn principal(sub: &str) -> RequestPrincipal {
+    RequestPrincipal(Some(ah_rest_server::auth::Claims {
+        sub: sub.to_string(),
+        exp: 9_999_999_999,
+        iss: None,
+        aud: None,
+        tenant_id: None,
+        project_id: None,
+        roles: vec![],
+    }))
+}
+
+/// PRINCIPAL PATH: a product-owner whose org role holds `product.decision`
+/// auto-approves a product-decision proposal under an auto-within-boundary
+/// policy; a contributor who lacks that grant is held — the DECISION is driven
+/// by the resolver (no `x-ah-*` header is set anywhere in this test).
+#[tokio::test]
+async fn test_auto_approval_driven_by_resolved_principal_not_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    write_org(dir.path(), PRINCIPAL_ORG);
+    let (state, controller) = build_state_real_resolver().await;
+    let session_id = create_session_with_workspace(&state, dir.path()).await;
+
+    // A suggest grant whose answering policy auto-approves within the boundary.
+    let token = mint_grant(
+        &state,
+        &session_id,
+        serde_json::json!({
+            "mode": "suggest",
+            "scope": "org_members",
+            "approvalPolicy": "auto_within_boundary",
+        }),
+    )
+    .await;
+
+    // Paula (product-owner ⇒ holds product.decision) proposes a product decision.
+    // NO x-ah-* headers: authority comes only from the resolved principal.
+    let (_s, paula_resp) = submit_suggestion(
+        Extension(TenantContext::default()),
+        Extension(principal("acct-paula")),
+        State(state.clone()),
+        Path(session_id.clone()),
+        Query(st_query(&token)),
+        HeaderMap::new(),
+        Json(SubmitSuggestionRequest {
+            input: "adopt the new API shape".into(),
+            display_name: Some("Paula".into()),
+            category: Some("product.decision".into()),
+        }),
+    )
+    .await
+    .map(|(s, Json(r))| (s, r))
+    .expect("paula submit");
+    assert!(
+        paula_resp.auto_approved,
+        "the product-owner holding product.decision auto-approves within the boundary"
+    );
+    assert_eq!(paula_resp.suggestion.status, SuggestionStatus::Approved);
+    assert!(
+        controller
+            .injected_for(&session_id)
+            .iter()
+            .any(|m| m.contains("adopt the new API shape")),
+        "the auto-approved product decision is delivered"
+    );
+
+    // Connor (contributor ⇒ holds only task.create) proposes the SAME category.
+    // He does not hold product.decision, so his proposal is sentiment, not
+    // authority → held despite the identical auto-within-boundary policy.
+    let (_s2, connor_resp) = submit_suggestion(
+        Extension(TenantContext::default()),
+        Extension(principal("acct-connor")),
+        State(state.clone()),
+        Path(session_id.clone()),
+        Query(st_query(&token)),
+        HeaderMap::new(),
+        Json(SubmitSuggestionRequest {
+            input: "actually, keep the old API shape".into(),
+            display_name: Some("Connor".into()),
+            category: Some("product.decision".into()),
+        }),
+    )
+    .await
+    .map(|(s, Json(r))| (s, r))
+    .expect("connor submit");
+    assert!(
+        !connor_resp.auto_approved,
+        "a contributor lacking product.decision is held for a human"
+    );
+    assert_eq!(connor_resp.suggestion.status, SuggestionStatus::Pending);
+    assert!(
+        !controller
+            .injected_for(&session_id)
+            .iter()
+            .any(|m| m.contains("keep the old API shape")),
+        "the under-granted proposal must not be delivered"
+    );
+}
+
+/// PRINCIPAL PATH (M3 messaging): the granted-category set that decides whether
+/// an inbound peer message is held is the RESOLVER's grant set, not the
+/// `x-ah-granted-categories` header. Connor (task.create only) is under-granted
+/// for a product.decision message → held; Paula (holds product.decision) →
+/// delivered.
+#[tokio::test]
+async fn test_message_grant_set_sourced_from_resolver_not_header() {
+    let dir = tempfile::tempdir().unwrap();
+    write_org(dir.path(), PRINCIPAL_ORG);
+    let (state, controller) = build_state_real_resolver().await;
+    let session_id = create_session_with_workspace(&state, dir.path()).await;
+
+    // Connor's session sends a product.decision peer message. His resolved grant
+    // set is {task.create}, so the category is under-granted → held for approval.
+    let (status, Json(held)) = post_agent_message(
+        Extension(TenantContext::default()),
+        Extension(principal("acct-connor")),
+        State(state.clone()),
+        Path(session_id.clone()),
+        HeaderMap::new(),
+        Json(InboundAgentMessageRequest {
+            from: "connor-agent".into(),
+            display_name: Some("Connor".into()),
+            message: "ship the redesign now".into(),
+            advisory: false,
+            category: Some("product.decision".into()),
+        }),
+    )
+    .await
+    .expect("under-granted message");
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(
+        held.outcome, "held",
+        "an under-granted category is held per the resolver's grant set, not a header"
+    );
+    assert!(
+        controller.injected_for(&session_id).is_empty(),
+        "the under-granted message must not reach the agent directly"
+    );
+
+    // Paula's session sends the SAME category. Her resolved grant set holds
+    // product.decision → the message is granted and delivers directly.
+    let (status2, Json(direct)) = post_agent_message(
+        Extension(TenantContext::default()),
+        Extension(principal("acct-paula")),
+        State(state.clone()),
+        Path(session_id.clone()),
+        HeaderMap::new(),
+        Json(InboundAgentMessageRequest {
+            from: "paula-agent".into(),
+            display_name: Some("Paula".into()),
+            message: "ship the redesign now".into(),
+            advisory: false,
+            category: Some("product.decision".into()),
+        }),
+    )
+    .await
+    .expect("granted message");
+    assert_eq!(status2, StatusCode::OK);
+    assert_eq!(
+        direct.outcome, "delivered",
+        "a category the resolver grants delivers directly"
+    );
+    assert!(
+        controller
+            .injected_for(&session_id)
+            .iter()
+            .any(|m| m.contains("ship the redesign now")),
+        "the granted peer message reaches the agent"
     );
 }

@@ -512,6 +512,11 @@ async fn build_state(config: ServerConfig) -> (AppState, Arc<RecordingController
         .await
         .expect("deps")
         .into_state();
+    // Org-context M3 Stage 3: the suggestion handlers derive suggester authority
+    // from `state.grantee_resolver`. Install the interim header resolver so this
+    // header-driven boundary test keeps its `x-ah-*` seam until Stage 4.
+    state.grantee_resolver =
+        Arc::new(ah_rest_server::grantee_resolver::HeaderGranteeResolver::new());
     let controller = Arc::new(RecordingController::default());
     state.task_controller = Some(controller.clone());
     (state, controller)
@@ -792,6 +797,7 @@ async fn e2e_share_actions_audited_across_modes() {
     carol.insert("x-ah-task-steer", HeaderValue::from_static("false"));
     let (_s, Json(submitted)) = submit_suggestion(
         Extension(tenant.clone()),
+        Extension(RequestPrincipal(None)),
         State(state.clone()),
         Path(session_id.clone()),
         Query(st_query(&suggest_token)),
@@ -823,6 +829,7 @@ async fn e2e_share_actions_audited_across_modes() {
     assert!(!pending.is_empty());
     let _ = approve_suggestion(
         Extension(tenant.clone()),
+        Extension(RequestPrincipal(None)),
         State(state.clone()),
         Path((session_id.clone(), submitted.suggestion.id.clone())),
         approver,
