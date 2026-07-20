@@ -11188,6 +11188,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "serial_test",
  "shellexpand",
  "tempfile",
  "thiserror 2.0.18",
