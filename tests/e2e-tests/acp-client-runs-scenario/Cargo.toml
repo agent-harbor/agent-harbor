@@ -399,9 +399,6 @@ portable-pty = "0.8"
 shell-escape = "0.1"
 shell-words = "1.1"
 
-# Port picking (for finding available ports)
-portpicker = "0.1"
-
 # HTTP client for health checks and REST API
 reqwest = { version = "0.12", default-features = false, features = [
   "json",

@@ -98,16 +98,21 @@
 
 ### Bug F-1: Port allocator race condition in `allocate_ports`
 
-- **File:** `tests/e2e-tests/acp-client-runs-scenario/src/port_allocator.rs`
+- **Historical file:** `tests/e2e-tests/acp-client-runs-scenario/src/port_allocator.rs`
+  (the ACP harness no longer exposes this allocator)
 - **Discovered:** Round 1 (PROPTEST_CASES=1024)
 - **Symptom:** `test_allocate_multiple_ports` asserted 5 unique ports but got 4
 - **Root cause:** `allocate_ports()` dropped each `TcpListener` immediately after
   reading the port, allowing the OS to recycle the same ephemeral port for a
   subsequent allocation in the same batch.
-- **Fix:** Hold all listeners open simultaneously until every port is allocated,
-  then drop them all at once.
-- **Regression test:** `test_allocate_ports_uniqueness_stress` — allocates 50
-  ports and verifies all are unique via `HashSet`.
+- **Initial fix:** Hold all listeners open simultaneously until every port is
+  allocated, then drop them all at once.
+- **Final fix:** Remove delayed port preallocation from the ACP harness. Proxy
+  children now bind port `0`, announce their owned listener, and propagate the
+  actual port through `ProxyHandle`.
+- **Regression test:**
+  `proxy_startup_rejects_healthy_listener_owned_by_another_process` proves that
+  an unrelated healthy listener cannot satisfy a failed child's startup.
 
 ### Bug F-2: `try_start_auto_save` panic without Tokio runtime
 

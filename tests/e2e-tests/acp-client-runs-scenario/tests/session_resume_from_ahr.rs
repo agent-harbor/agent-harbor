@@ -32,7 +32,6 @@
 
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
-use acp_client_runs_scenario::port_allocator::allocate_port;
 use ah_agents::claude_code::ClaudeSessionEntry;
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
@@ -620,7 +619,6 @@ async fn session_resume_claude_code_from_ahr() -> Result<()> {
         return Ok(());
     }
 
-    let port = allocate_port().await?;
     let request_log = temp_dir.path().join("captured-requests.jsonl");
 
     let mut orchestrator = TestOrchestrator::new()
@@ -631,7 +629,7 @@ async fn session_resume_claude_code_from_ahr() -> Result<()> {
     let proxy = orchestrator
         .spawn_proxy_for_agent_with_options(
             &resume_scenario_path,
-            port,
+            0,
             AgentType::ClaudeCode,
             None,
             Some(request_log.as_path()),

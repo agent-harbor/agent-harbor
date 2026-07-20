@@ -47,7 +47,7 @@
 
 use acp_client_runs_scenario::{
     TestConfig, TestContext, client::TestAcpClient, config_gen::ApiStyle,
-    orchestrator::TestOrchestrator, port_allocator::allocate_port,
+    orchestrator::TestOrchestrator,
 };
 use agent_client_protocol::{self as acp, Agent};
 use ah_scenario_format::Scenario;
@@ -188,14 +188,11 @@ async fn e2e_translation_openai_to_anthropic_simple_once() -> Result<()> {
 
     // Spawn proxy with Anthropic backend style
     info!("Spawning LLM API Proxy with Anthropic backend style...");
-    // Allocate port dynamically
-    let port = allocate_port().await.context("Failed to allocate port")?;
-    info!("Allocated port: {}", port);
-
     let proxy = orchestrator
-        .spawn_proxy_with_backend_style(&scenario_file, port, Some("anthropic"))
+        .spawn_proxy_with_backend_style(&scenario_file, 0, Some("anthropic"))
         .await
         .context("Failed to spawn proxy")?;
+    let port = proxy.port();
     info!("Proxy spawned on port {}", proxy.port());
 
     // Spawn agent with OpenAI API style
@@ -355,14 +352,11 @@ async fn e2e_translation_anthropic_to_openai_simple() -> Result<()> {
 
     // Spawn proxy with OpenAI backend style
     info!("Spawning LLM API Proxy with OpenAI backend style...");
-    // Allocate port dynamically
-    let port = allocate_port().await.context("Failed to allocate port")?;
-    info!("Allocated port: {}", port);
-
     let proxy = orchestrator
-        .spawn_proxy_with_backend_style(&scenario_file, port, Some("openai"))
+        .spawn_proxy_with_backend_style(&scenario_file, 0, Some("openai"))
         .await
         .context("Failed to spawn proxy")?;
+    let port = proxy.port();
     info!("Proxy spawned on port {}", proxy.port());
 
     // Spawn agent with Anthropic API style
@@ -528,14 +522,11 @@ async fn e2e_translation_openai_to_anthropic_tools() -> Result<()> {
 
     // Spawn proxy with Anthropic backend style
     info!("Spawning LLM API Proxy with Anthropic backend style...");
-    // Allocate port dynamically
-    let port = allocate_port().await.context("Failed to allocate port")?;
-    info!("Allocated port: {}", port);
-
     let proxy = orchestrator
-        .spawn_proxy_with_backend_style(&scenario_file, port, Some("anthropic"))
+        .spawn_proxy_with_backend_style(&scenario_file, 0, Some("anthropic"))
         .await
         .context("Failed to spawn proxy")?;
+    let port = proxy.port();
     info!("Proxy spawned on port {}", proxy.port());
 
     // Spawn agent with OpenAI API style
@@ -701,14 +692,11 @@ async fn e2e_translation_anthropic_to_openai_tools() -> Result<()> {
 
     // Spawn proxy with OpenAI backend style
     info!("Spawning LLM API Proxy with OpenAI backend style...");
-    // Allocate port dynamically
-    let port = allocate_port().await.context("Failed to allocate port")?;
-    info!("Allocated port: {}", port);
-
     let proxy = orchestrator
-        .spawn_proxy_with_backend_style(&scenario_file, port, Some("openai"))
+        .spawn_proxy_with_backend_style(&scenario_file, 0, Some("openai"))
         .await
         .context("Failed to spawn proxy")?;
+    let port = proxy.port();
     info!("Proxy spawned on port {}", proxy.port());
 
     // Spawn agent with Anthropic API style
@@ -866,14 +854,11 @@ async fn e2e_translation_thinking_cross_style() -> Result<()> {
 
     // Spawn proxy with Anthropic backend style (thinking blocks are Anthropic-specific)
     info!("Spawning LLM API Proxy with Anthropic backend style...");
-    // Allocate port dynamically
-    let port = allocate_port().await.context("Failed to allocate port")?;
-    info!("Allocated port: {}", port);
-
     let proxy = orchestrator
-        .spawn_proxy_with_backend_style(&scenario_file, port, Some("anthropic"))
+        .spawn_proxy_with_backend_style(&scenario_file, 0, Some("anthropic"))
         .await
         .context("Failed to spawn proxy")?;
+    let port = proxy.port();
     info!("Proxy spawned on port {}", proxy.port());
 
     // Spawn agent with Anthropic API style (required for thinking blocks)
@@ -1082,14 +1067,11 @@ async fn e2e_translation_streaming_fidelity_once() -> Result<()> {
 
     // Spawn proxy with Anthropic backend style
     info!("Spawning LLM API Proxy with Anthropic backend style...");
-    // Allocate port dynamically
-    let port = allocate_port().await.context("Failed to allocate port")?;
-    info!("Allocated port: {}", port);
-
     let proxy = orchestrator
-        .spawn_proxy_with_backend_style(&scenario_file, port, Some("anthropic"))
+        .spawn_proxy_with_backend_style(&scenario_file, 0, Some("anthropic"))
         .await
         .context("Failed to spawn proxy")?;
+    let port = proxy.port();
     info!("Proxy spawned on port {}", proxy.port());
 
     // Spawn agent with OpenAI API style
