@@ -61,6 +61,7 @@ jobs:
 
       - name: Upload test results
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: electron-unit-test-results
@@ -162,6 +163,7 @@ jobs:
 
       - name: Upload test results
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: electron-integration-test-results
@@ -172,6 +174,7 @@ jobs:
 
       - name: Upload Playwright traces
         if: failure()
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: electron-playwright-traces
@@ -180,6 +183,7 @@ jobs:
 
       - name: Upload screen recordings
         if: failure()
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: electron-test-recordings

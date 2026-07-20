@@ -75,7 +75,7 @@ export default function Dashboard() {
   });
 
   const availableModels = () =>
-    agentsData()?.items.flatMap(agent =>
+    agentsData()?.items?.flatMap(agent =>
       agent.versions.map(
         version =>
           `${agent.type.charAt(0).toUpperCase() + agent.type.slice(1)} ${version.replace(/-/g, ' ')}`,
