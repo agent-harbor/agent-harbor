@@ -1678,12 +1678,19 @@ impl AgentStartArgs {
             std::env::set_var(key, value);
         }
 
+        // Resolve the running agent's version so the transparent request-capture
+        // tee can stamp `--agent-version` onto every recorded request (feeding
+        // `capture-agent-request-fixtures from-log`). Best-effort: a failed or
+        // slow probe simply omits the version (recorded as empty) rather than
+        // aborting the launch.
+        let agent_version = agent.detect_version().await.ok().map(|v| v.version);
         let Some((proxy_program, proxy_args, notification_socket)) =
             crate::agent_launchers::wrap_command_with_transparent_request_capture(
                 agent_software,
                 child_program,
                 child_args,
                 &session_id,
+                agent_version.as_deref(),
             )
         else {
             tracing::warn!(

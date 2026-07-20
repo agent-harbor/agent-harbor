@@ -786,18 +786,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ah-agent-archive-recorder"
-version = "0.4.0"
-dependencies = [
- "anyhow",
- "clap",
- "llm-api-proxy",
- "serde_json",
- "tempfile",
- "tracing",
-]
-
-[[package]]
 name = "ah-agents"
 version = "0.4.0"
 dependencies = [
@@ -11200,6 +11188,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "serial_test",
  "shellexpand",
  "tempfile",
  "thiserror 2.0.18",

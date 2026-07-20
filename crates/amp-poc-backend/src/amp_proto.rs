@@ -26,9 +26,46 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 
 use crate::bare_engine as bare;
+
+/// One scripted tool call the mock LLM turn should drive real amp to execute,
+/// expressed in amp's *native* executor tool vocabulary (e.g. `create_file`,
+/// `edit_file`, `Bash`) — see [`AmpProtoConfig::scenario_tools`].
+#[derive(Clone, Debug)]
+pub struct AmpScenarioTool {
+    /// Amp-native tool name amp's local executor recognizes and RUNS
+    /// (`create_file`, `edit_file`, `Read`, `Bash`, …). Reverse-engineered
+    /// first-hand from the real amp binary's `executor_tools_register` frame.
+    pub tool_name: String,
+    /// The scenario's canonical `toolCallId` (used only for the AHR broadcast
+    /// correlation — amp requires its own `TU-<22 alnum>` lease id, so the served
+    /// lease id is generated separately).
+    pub tool_call_id: String,
+    /// Native args object for the amp tool (already mapped from the scenario's
+    /// canonical args, e.g. `{path, content}` for `create_file`).
+    pub args: Value,
+}
+
+/// Hook invoked once per scenario tool the moment it is *served* to amp as a
+/// `tool_lease`, so the host (`llm-api-proxy`) can broadcast the corresponding
+/// expected tool-use event onto its notification socket (the proxy → AHR
+/// tool-event bridge). Kept as an opaque callback so the `amp-poc-backend`
+/// crate does not need to depend on `llm-api-proxy` / `ah-core` (which would be
+/// a dependency cycle — `llm-api-proxy` depends on `amp-poc-backend`).
+///
+/// Arguments: `(event_index, served_tool)`.
+pub type ToolEventHook = Arc<dyn Fn(usize, &AmpScenarioTool) + Send + Sync>;
+
+/// Hook fired once with amp's `executor_tools_register` tool array so the host
+/// (`llm-api-proxy`) can funnel it through its single request-capture mechanism
+/// (`RequestRecorder`). amp declares its tools client-side (server-side
+/// inference means it never sends an OpenAI/Anthropic `tools` request the proxy
+/// could log), so this hook is the ONLY source of amp's tool schema for the
+/// agent-archive corpus. The argument is the tools JSON array.
+pub type ToolsRegisterHook = Arc<dyn Fn(&Value) + Send + Sync>;
 
 /// Configuration for the amp protocol server core.
 #[derive(Clone, Debug, Default)]
@@ -37,6 +74,11 @@ pub struct AmpProtoConfig {
     pub marker: Option<PathBuf>,
     /// Optional file to append every WS frame to (jsonl).
     pub framelog: Option<PathBuf>,
+    /// Scripted tool calls to serve, in order, as amp `tool_lease`s driving the
+    /// real amp executor to RUN each tool. When empty the server falls back to
+    /// the standalone-POC single Bash-`touch <marker>` lease (preserving the
+    /// `amp-poc-backend` binary's existing approval-dialog behavior).
+    pub scenario_tools: Vec<AmpScenarioTool>,
 }
 
 /// Shared server state for the amp protocol endpoints.
@@ -51,6 +93,15 @@ pub struct AmpState {
     framelog: Arc<Mutex<Option<std::fs::File>>>,
     /// Stable thread id shared across credentials + ws + getThread.
     thread_id: Arc<String>,
+    /// Scripted tool calls to serve (mirror of [`AmpProtoConfig::scenario_tools`]).
+    scenario_tools: Arc<Vec<AmpScenarioTool>>,
+    /// Optional broadcast hook fired when each scenario tool is served.
+    tool_event_hook: Option<ToolEventHook>,
+    /// Optional hook fired once with amp's registered tool schema so the host
+    /// records it through the single [`ToolsRegisterHook`] mechanism.
+    tools_register_hook: Option<ToolsRegisterHook>,
+    /// Guards the one-shot fire of [`Self::tools_register_hook`].
+    tools_logged: Arc<AtomicBool>,
 }
 
 impl AmpState {
@@ -63,18 +114,49 @@ impl AmpState {
                 .open(p)
                 .expect("open framelog")
         });
+        let scenario_tools = Arc::new(config.scenario_tools.clone());
         AmpState {
             config: Arc::new(config),
             self_origin: Arc::new(Mutex::new(None)),
             framelog: Arc::new(Mutex::new(framelog)),
             thread_id: Arc::new(format!("T-{}", uuid::Uuid::new_v4())),
+            scenario_tools,
+            tool_event_hook: None,
+            tools_register_hook: None,
+            tools_logged: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Attach a broadcast hook fired when each scripted scenario tool is served
+    /// to amp (see [`ToolEventHook`]). Used by `llm-api-proxy` to bridge amp's
+    /// tool activity into the AHR expected-event stream.
+    pub fn with_tool_event_hook(mut self, hook: ToolEventHook) -> Self {
+        self.tool_event_hook = Some(hook);
+        self
+    }
+
+    /// Attach a hook fired once with amp's `executor_tools_register` tool array
+    /// so the host records amp's tool schema through its single
+    /// request-capture mechanism (see [`ToolsRegisterHook`]).
+    pub fn with_tools_register_hook(mut self, hook: ToolsRegisterHook) -> Self {
+        self.tools_register_hook = Some(hook);
+        self
     }
 
     /// The stable thread id this state hands out.
     pub fn thread_id(&self) -> &str {
         self.thread_id.as_str()
     }
+}
+
+/// Generate a 22-character alphanumeric suffix for amp's `TU-`/`M-` ids.
+///
+/// amp's thread-actor Zod schema requires tool-call ids of the form
+/// `TU-<22 alnum>` and message ids `M-<22 alnum>`; a mismatched shape makes amp
+/// silently drop the frame. A hyphen-free uuid simple form yields 32 hex chars;
+/// take the first 22.
+fn amp_alnum_22() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..22].to_string()
 }
 
 fn logframe(state: &AmpState, dir: &str, kind: &str, v: &Value) {
@@ -462,6 +544,29 @@ pub struct Driver {
     state: AmpState,
     tx: mpsc::UnboundedSender<Message>,
     thread_id: String,
+    /// Index of the scenario tool currently leased to amp (see
+    /// [`AmpState::scenario_tools`]); advanced on each `executor_tool_result`.
+    served: AtomicUsize,
+    /// Set once the scripted turn has been finished so a duplicate
+    /// `executor_tool_result` (amp may emit bootstrap + real results) does not
+    /// re-drive the turn.
+    turn_finished: AtomicBool,
+    /// Guards begin_turn so a single user message drives exactly one turn.
+    turn_started: AtomicBool,
+    /// Set once amp's `client_append_user_msg` has arrived.
+    user_msg_pending: AtomicBool,
+    /// Set once amp's executor has finished registering its tools
+    /// (`executor_tools_register` / `executor_tools_bootstrap_complete`). The
+    /// scripted turn is deferred until this is true so amp's real tool schema is
+    /// mirrored to the archive request log BEFORE the (fast) turn completes and
+    /// amp exits — otherwise `--execute` amp can exit before bootstrapping.
+    tools_seen: AtomicBool,
+    /// Stable assistant messageId for the current turn. amp registers this id in
+    /// `currentTurnAssistantIds` when it sees a *busy* `agent_state` carrying it,
+    /// and the final `message_added` MUST reuse it or amp's execute-mode
+    /// completion check (`nXT`) rejects the frame and never exits. Reconstructed
+    /// first-hand from the amp binary.
+    turn_msg_id: std::sync::OnceLock<String>,
 }
 
 impl Driver {
@@ -470,7 +575,18 @@ impl Driver {
             state,
             tx,
             thread_id,
+            served: AtomicUsize::new(0),
+            turn_finished: AtomicBool::new(false),
+            turn_started: AtomicBool::new(false),
+            user_msg_pending: AtomicBool::new(false),
+            tools_seen: AtomicBool::new(false),
+            turn_msg_id: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The stable assistant messageId for this turn (created on first use).
+    fn turn_message_id(&self) -> &str {
+        self.turn_msg_id.get_or_init(|| format!("M-{}", amp_alnum_22()))
     }
 
     /// Send a server→client EVENT as a JSON-RPC *notification*.
@@ -573,8 +689,53 @@ impl Driver {
                 if let Some(id) = &rpc_id {
                     self.rpc_ok(id, json!({}));
                 }
-                // Kick the mock LLM turn: emit a tool_use that needs approval.
-                self.begin_turn();
+                if self.state.scenario_tools.is_empty() {
+                    // Fallback (standalone POC): emit the marker lease immediately
+                    // — the interactive approval flow does not depend on the
+                    // executor tool-registration bootstrap.
+                    if !self.turn_started.swap(true, Ordering::SeqCst) {
+                        self.begin_turn_fallback_marker();
+                    }
+                } else {
+                    // Scenario mode: defer until amp's tools are registered so the
+                    // archive mirror runs before the (fast) turn ends amp.
+                    self.user_msg_pending.store(true, Ordering::SeqCst);
+                    self.maybe_begin_scenario_turn();
+                }
+            }
+            "executor_tools_register" => {
+                if let Some(id) = &rpc_id {
+                    self.rpc_ok(id, json!({}));
+                }
+                // Hand amp's real executor tool schema to the host ONCE (via the
+                // tools-register hook) so the host's single request-capture
+                // mechanism canonicalizes it into
+                // agent-requests/amp/<version>/tools.json. amp declares its tools
+                // client-side (server-side inference means amp never sends an
+                // OpenAI/Anthropic `tools` request the proxy could log), so this
+                // frame is the only place amp's tool schema appears.
+                self.record_registered_tools(v);
+                self.tools_seen.store(true, Ordering::SeqCst);
+                self.maybe_begin_scenario_turn();
+            }
+            "executor_tools_bootstrap_complete" => {
+                if let Some(id) = &rpc_id {
+                    self.rpc_ok(id, json!({}));
+                }
+                // Secondary trigger: the executor is fully ready even if the
+                // tools_register frame carried no tools.
+                self.tools_seen.store(true, Ordering::SeqCst);
+                self.maybe_begin_scenario_turn();
+            }
+            "executor_tool_result" => {
+                if let Some(id) = &rpc_id {
+                    self.rpc_ok(id, json!({}));
+                }
+                // Scenario mode: advance to the next scripted tool, or finish the
+                // turn so amp (in --execute mode) completes and exits.
+                if !self.state.scenario_tools.is_empty() {
+                    self.advance_scenario_after_result();
+                }
             }
             _ => {
                 // Generic ack for any request so amp doesn't stall.
@@ -592,7 +753,129 @@ impl Driver {
         self.send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
     }
 
-    fn begin_turn(&self) {
+    /// Start the scripted turn once BOTH the user message and amp's tool
+    /// registration have arrived (idempotent via `turn_started`). Serving the
+    /// first tool as an amp `tool_lease` drives amp's real executor to RUN it
+    /// (create_file/edit_file/Bash/…); each served tool is broadcast via the
+    /// tool-event hook so the proxy → AHR bridge records amp's tool activity.
+    fn maybe_begin_scenario_turn(&self) {
+        if self.state.scenario_tools.is_empty() {
+            return;
+        }
+        if !self.user_msg_pending.load(Ordering::SeqCst) || !self.tools_seen.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        if self.turn_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // Announce a BUSY assistant turn carrying the stable turn messageId: amp
+        // adds it to `currentTurnAssistantIds` (state ∈
+        // {working,streaming,tool_use,running_tools}) so the closing
+        // `message_added` is accepted. Then serve the first scripted tool.
+        self.send(json!({
+            "type": "agent_state",
+            "state": "streaming",
+            "messageId": self.turn_message_id()
+        }));
+        self.serve_scenario_tool(0);
+    }
+
+    /// Serve scenario tool `index` to amp as a `tool_lease` and fire the
+    /// broadcast hook. amp requires a `TU-<22 alnum>` lease id (Zod-validated;
+    /// wrong shapes are silently dropped); the scenario's own `toolCallId` is
+    /// carried only in the broadcast for AHR correlation. The lease shares the
+    /// turn's assistant `messageId`.
+    fn serve_scenario_tool(&self, index: usize) {
+        let Some(tool) = self.state.scenario_tools.get(index) else {
+            self.finish_turn();
+            return;
+        };
+        self.served.store(index, Ordering::SeqCst);
+
+        // Fire the broadcast hook (proxy → AHR tool-event bridge) as the tool is
+        // served, mirroring cursor's broadcast_cursor_expected_event.
+        if let Some(hook) = &self.state.tool_event_hook {
+            hook(index, tool);
+        }
+
+        let tool_call_id = format!("TU-{}", amp_alnum_22());
+        tracing::info!(
+            index,
+            tool = %tool.tool_name,
+            "serving scenario tool_lease to amp"
+        );
+        self.send(json!({
+            "type": "tool_lease",
+            "toolCallId": tool_call_id,
+            "toolName": tool.tool_name,
+            "args": tool.args,
+            "messageId": self.turn_message_id()
+        }));
+    }
+
+    /// On an `executor_tool_result`, advance to the next scripted tool or, when
+    /// the scenario is exhausted, finish the turn so amp exits (`--execute`).
+    fn advance_scenario_after_result(&self) {
+        if self.turn_finished.load(Ordering::SeqCst) {
+            return;
+        }
+        let next = self.served.load(Ordering::SeqCst) + 1;
+        if next < self.state.scenario_tools.len() {
+            self.serve_scenario_tool(next);
+        } else {
+            self.finish_turn();
+        }
+    }
+
+    /// Complete the assistant turn so amp's `--execute` run terminates instead
+    /// of hanging. amp exits when `yXT` is satisfied — `inputDone` (stdin closed)
+    /// && `assistantDone` && `idleSinceLastSend` && `agentIdle` — where
+    /// `assistantDone` is set by a `message_added` whose assistant message has
+    /// `state.type==="complete"`, NO `tool_use` content (→ computed
+    /// `stop_reason==="end_turn"`), and a `messageId` already in
+    /// `currentTurnAssistantIds`; `agentIdle` is set by a following non-busy
+    /// `agent_state`. All shapes reconstructed first-hand from the amp binary.
+    fn finish_turn(&self) {
+        if self.turn_finished.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.send(json!({
+            "type": "message_added",
+            "seq": 2,
+            "message": {
+                "threadId": self.thread_id,
+                "messageId": self.turn_message_id(),
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Done."}],
+                "state": {"type": "complete", "stopReason": null}
+            }
+        }));
+        self.send(json!({"type": "agent_state", "state": "idle"}));
+    }
+
+    /// Fire the [`ToolsRegisterHook`] once with amp's `executor_tools_register`
+    /// tool array so the host records amp's real tools through its single
+    /// request-capture mechanism (`RequestRecorder`), which canonicalizes them
+    /// into `agent-requests/amp/<ver>/tools.json`. amp does no writing itself —
+    /// the host owns the one consolidated sink.
+    fn record_registered_tools(&self, frame: &Value) {
+        let Some(hook) = self.state.tools_register_hook.as_ref() else {
+            return;
+        };
+        if self.state.tools_logged.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // The tools live under `params.tools` (JSON-RPC notification) or `tools`.
+        let tools = frame.pointer("/params/tools").or_else(|| frame.get("tools")).cloned();
+        let Some(tools) = tools.filter(|t| t.as_array().is_some_and(|a| !a.is_empty())) else {
+            self.state.tools_logged.store(false, Ordering::SeqCst);
+            return;
+        };
+        hook(&tools);
+    }
+
+    fn begin_turn_fallback_marker(&self) {
         // Mock-LLM turn: drive amp's LOCAL executor to RUN a tool via a
         // `tool_lease` event. This is the real path to the native "Approval
         // Required" dialog:

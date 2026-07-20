@@ -32,7 +32,8 @@
   version-matrix WIRING + recorder slug support (that spec's M4x note):
   ~AH_OPENCODE_BINARY~ pin, ~build.rs~ opencode matrix, ~mod
   session_file_agreement_opencode~ with a passing ~fallback~ sub-test,
-  ~ah-agent-archive-recorder~ accepts ~opencode~.
+  ~ah-agent-archive-recorder~ (folded into the ~capture-agent-request-fixtures~
+  bin in 00f9c9344) accepts ~opencode~.
 
   *Agreement basis.* Agents with a native session-event file
   (claude-code, codex, opencode, goose, grok) keep the native-file-vs-AHR
@@ -133,7 +134,8 @@
       does not already; the archive-precheck arm (~Goose => "goose"~).
     - ~run_goose_agreement_for_install~ / ~_via_which~ + ~build.rs~ entry +
       ~mod session_file_agreement_goose~ (fallback via ~which::which("goose")~).
-    - ~ah-agent-archive-recorder~: add ~goose~ (SUPPORTED_TOOLS + env-key arms).
+    - ~ah-agent-archive-recorder~ (folded into the ~capture-agent-request-fixtures~
+      bin in 00f9c9344): add ~goose~ (SUPPORTED_TOOLS + env-key arms).
     - Rewrite ~goose_all_events.yaml~ to be exhaustive per the M1 contract
       (goose supports sub-agents? confirm; cover its full event set).
     - Capture archives for every in-window goose version; add goose to the

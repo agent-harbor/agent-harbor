@@ -4,17 +4,19 @@
 #
 # Capture per-version agent-requests archives for one agent by driving the real
 # per-version binary through the session_file_ahr_agreement scenario against the
-# mock LLM proxy, extracting its first tool-bearing request, and recording the
-# canonical tools.json.
+# mock LLM proxy. This script is PURE ORCHESTRATION: build once, loop versions,
+# run the pre-built test binary with the per-version binary override, and hand
+# each run's consolidated request log to the ONE Rust corpus-refresh tool
+# (`capture-agent-request-fixtures`). All extraction, canonicalisation, and
+# change-point dedup live in Rust — there is no bash canon_tools() and no
+# separate python extractor.
 #
 # KEY DESIGN (per the repo rule "build binaries in the justfile before running
 # tests, never inside the test loop"): the acp-client-runs-scenario test binary
-# and the ah-agent-archive-recorder binary are each built EXACTLY ONCE up front.
-# The per-version loop then only RE-RUNS the pre-built artifacts, changing only
-# the AH_<AGENT>_BINARY runtime env var (which build.rs does NOT list as
-# rerun-if-env-changed, so it never triggers a rebuild). This avoids the
-# feature-unification churn that rebuilt ~48 crates per version when cargo was
-# re-invoked (test profile vs `cargo run --release` recorder) inside the loop.
+# and the capture-agent-request-fixtures binary are each built EXACTLY ONCE up
+# front. The per-version loop then only RE-RUNS the pre-built artifacts, changing
+# only the AH_<AGENT>_BINARY runtime env var (which build.rs does NOT list as
+# rerun-if-env-changed, so it never triggers a rebuild).
 #
 # Usage (run inside `nix develop`, from the repo root):
 #   AH_TEST_RESOURCE_GUARD=1 scripts/capture-agent-archives.sh <agent> [version...]
@@ -29,7 +31,6 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 CORPUS="$ROOT/crates/llm-api-proxy/tests/fixtures/recorded-agent-requests"
 ARCHIVES="$ROOT/agent-requests"
-EXTRACT="$ROOT/scripts/extract-agent-request.py"
 SYS="$(nix eval --raw --impure --expr 'builtins.currentSystem')"
 export AH_TEST_RESOURCE_GUARD=1
 
@@ -65,6 +66,18 @@ copilot)
   TEST=session_file_agreement_copilot
   NAME=copilot
   ;;
+amp)
+  BIN=amp
+  ENVV=AH_AMP_BINARY
+  TEST=session_file_agreement_amp
+  NAME=amp
+  ;;
+grok)
+  BIN=grok
+  ENVV=AH_GROK_BINARY
+  TEST=session_file_agreement_grok
+  NAME=grok
+  ;;
 *)
   echo "unsupported agent: $AGENT" >&2
   exit 2
@@ -72,23 +85,44 @@ copilot)
 esac
 LOG="$ROOT/tests/e2e-tests/acp-client-runs-scenario/target/session-file-agreement-logs/${NAME}-requests.jsonl"
 
-# Resolve the version list (args, else the Nix matrix's per-platform attrnames).
+# Resolve the version list. With args, capture exactly those (in the given
+# order). Otherwise read the CHRONOLOGICAL in-window order straight from the
+# `<agent> = [ ... ]` list in nix/agent-versions.nix. That order is
+# authoritative — NOT a naive semver sort and NOT `builtins.attrNames` (which
+# sorts alphabetically): amp's `0.0.<epoch>-g<sha>` and grok's calendar/opaque
+# tags break naive semver ordering, so the change-point walk must trust the Nix
+# list order verbatim.
 VERSIONS=("$@")
 if [ "${#VERSIONS[@]}" -eq 0 ]; then
-  mapfile -t VERSIONS < <(nix eval --json \
-    ".#legacyPackages.${SYS}.${AGENT}-versions" --apply 'builtins.attrNames' |
-    python3 -c 'import json,sys; [print(v) for v in json.load(sys.stdin)]')
+  mapfile -t VERSIONS < <(
+    python3 - "$AGENT" "$ROOT/nix/agent-versions.nix" <<'PY'
+import re, sys
+key, nix_path = sys.argv[1], sys.argv[2]
+text = open(nix_path, encoding="utf-8").read()
+m = re.search(r'^\s*' + re.escape(key) + r'\s*=\s*\[(.*?)\]\s*;', text, re.M | re.S)
+if m:
+    for v in re.findall(r'"([^"]+)"', m.group(1)):
+        print(v)
+PY
+  )
 fi
-echo "capturing ${#VERSIONS[@]} ${AGENT} version(s) on ${SYS}"
+echo "capturing ${#VERSIONS[@]} ${AGENT} version(s) on ${SYS} (change-point mode)"
 
 # ---- BUILD ONCE (the rule) -------------------------------------------------
-echo "=== build recorder (release) once ==="
-cargo build --release -p ah-agent-archive-recorder --bin ah-agent-archive-recorder || exit 1
-RECORDER="$ROOT/target/release/ah-agent-archive-recorder"
+echo "=== build capture-agent-request-fixtures once ==="
+cargo build -p llm-api-proxy --bin capture-agent-request-fixtures || exit 1
+FIXTURES="$ROOT/target/debug/capture-agent-request-fixtures"
 echo "=== build acp-client-runs-scenario test binary once ==="
 cargo build --tests -p acp-client-runs-scenario || exit 1
 
+# CAPTURE: run each version and hand its consolidated request log to the Rust
+# extractor, which writes the network-free replay input
+# ($CORPUS/$AGENT/$V/request.json). The change-point dedup happens in a single
+# Rust pass AFTER the loop (project_change_points), which keeps only the versions
+# where the canonical tool schema changes and prunes the redundant corpus +
+# archive dirs.
 fail=0
+CAPTURED=()
 for V in "${VERSIONS[@]}"; do
   echo "=== [$V] resolve store path ==="
   STORE="$(nix build --no-link --print-out-paths \
@@ -114,22 +148,27 @@ for V in "${VERSIONS[@]}"; do
     fail=1
     continue
   fi
-  python3 "$EXTRACT" "$LOG" "$CORPUS/$AGENT/$V/request.json" ||
-    {
-      echo "!!! [$V] extract failed"
-      fail=1
-      continue
-    }
-  "$RECORDER" "$AGENT" "$V" --install-dir "$STORE" \
-    --output-dir "$ARCHIVES" --corpus-dir "$CORPUS" >/dev/null ||
-    {
-      echo "!!! [$V] record failed"
-      fail=1
-      continue
-    }
-  NT="$(python3 -c "import json;print(len(json.load(open('$ARCHIVES/$AGENT/$V/tools.json'))))" 2>/dev/null)"
-  echo ">>> [$V] DONE tools=$NT"
+  if "$FIXTURES" from-log --log "$LOG" --agent "$AGENT" --version "$V" --corpus "$CORPUS"; then
+    CAPTURED+=("$V")
+  else
+    echo "!!! [$V] extract failed"
+    fail=1
+  fi
 done
+
+# ---- CHANGE-POINT PROJECTION (single Rust pass) ----------------------------
+# Walk the full version order; keep a tools.json only where the canonical tool
+# schema changes, pruning redundant corpus + archive dirs so the committed
+# corpus holds only change points.
+if [ "${#CAPTURED[@]}" -gt 0 ]; then
+  ORDER="$(
+    IFS=,
+    echo "${VERSIONS[*]}"
+  )"
+  echo "=== change-point projection ($AGENT) ==="
+  "$FIXTURES" change-point --agent "$AGENT" --order "$ORDER" \
+    --corpus "$CORPUS" --out "$ARCHIVES" || fail=1
+fi
 
 echo "=== ALL DONE (fail=$fail) ==="
 exit $fail

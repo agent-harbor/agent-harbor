@@ -24,10 +24,64 @@ use ah_rest_api_contract::{
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{
-    Server, ServerConfig, dependencies::DefaultServerDependencies, state::AppState,
+    DeploymentMode, Server, ServerConfig, dependencies::DefaultServerDependencies,
+    grantee_resolver::StubGranteeResolver, state::AppState,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use chrono::Utc;
+use jsonwebtoken::{EncodingKey, Header, encode};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::sync::Arc;
 use tokio::task::JoinHandle;
+
+// ── Redaction milestone S3: external-share redaction of the follower recording
+// RPCs (`recording/moments`, `recording/seek`), and the owner-only boundary that
+// keeps `recording/history` unreachable by an external `st` token. ──────────────
+
+/// Two recognizable secrets in the shapes the content-redaction filter catches.
+const AWS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
+const GITHUB_TOKEN: &str = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+/// Test secret for JWT signing (must match the server's configured secret).
+const TEST_JWT_SECRET: &str = "test-secret-key-for-jwt-signing-do-not-use-in-production";
+
+/// Distinct, valid-UUID tenants (TenantId::new rejects non-UUID strings, so the
+/// owner/non-owner isolation exercised below is genuine).
+const TENANT_A: &str = "123e4567-e89b-12d3-a456-426614174000";
+const TENANT_B: &str = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+
+/// JWT claims matching `auth::Claims` on the wire.
+#[derive(Debug, Serialize, Deserialize)]
+struct Claims {
+    sub: String,
+    exp: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    iss: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    aud: Option<String>,
+    tenant_id: Option<String>,
+    project_id: Option<String>,
+    roles: Vec<String>,
+}
+
+fn create_jwt_token(tenant_id: &str) -> String {
+    let claims = Claims {
+        sub: "test-user".to_string(),
+        exp: (Utc::now() + chrono::Duration::hours(1)).timestamp() as usize,
+        iss: None,
+        aud: None,
+        tenant_id: Some(tenant_id.to_string()),
+        project_id: None,
+        roles: vec!["user".to_string()],
+    };
+    encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes()),
+    )
+    .expect("encode JWT")
+}
 
 struct RunningServer {
     base_url: String,
@@ -648,6 +702,307 @@ async fn test_moment_correlates_with_filesystem_snapshot() -> anyhow::Result<()>
     assert_eq!(
         diff.to.id, resolved_fs_id,
         "diff targets the correlated snapshot"
+    );
+
+    server.stop().await;
+    Ok(())
+}
+
+/// Spin up the real REST server in **MultiTenant** mode (so owner vs. non-owner
+/// tenant isolation is genuine, like the S1 honesty guard) with a real on-disk
+/// `recordings_dir`, a JWT secret, and an owner stub grantee resolver (so the
+/// owning tenant may mint a share).
+async fn create_multitenant_server(
+    temp: &Path,
+) -> anyhow::Result<(RunningServer, Arc<dyn ah_rest_server::models::SessionStore>)> {
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse()?,
+        database_path: temp.join("rest.sqlite").to_string_lossy().to_string(),
+        recordings_dir: Some(temp.join("recordings")),
+        enable_cors: true,
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        ..ServerConfig::default()
+    };
+    let deps = DefaultServerDependencies::new_read_only(config).await?;
+    let (mut state, _abort) = deps.into_state_with_abort_handles();
+    // The owning tenant must be able to mint an external share; the default
+    // resolver would cap a role-`user` JWT at Viewer, so inject the owner stub.
+    state.grantee_resolver = Arc::new(StubGranteeResolver::owner());
+    // Hand back the session store so the test can seed a tenant-owned session
+    // directly (the read-only MultiTenant deps have no task controller, so the
+    // HTTP task-create path is not exercised here).
+    let store = state.session_store.clone();
+    let server = start_server(state).await?;
+    Ok((server, store))
+}
+
+/// Write a `recording.ahr` whose PTY stream carries a secret in the rendered
+/// grid (an AWS key) AND whose single terminal moment carries a secret in its
+/// label (a GitHub token). This lets a test prove the grid + moment-label scrub.
+fn write_secret_recording(recordings_dir: &Path, session_id: &str) {
+    let dir = recordings_dir.join(session_id);
+    fs::create_dir_all(&dir).expect("create session recording dir");
+    let path = dir.join("recording.ahr");
+
+    let benign: &[u8] = b"benign build finished in 3s\r\n";
+    let secret_line = format!("aws {AWS_KEY} key\r\n").into_bytes();
+    let anchor = (benign.len() + secret_line.len()) as u64;
+
+    let mut writer = AhrWriter::create(&path, WriterConfig::default()).expect("create AHR writer");
+    writer
+        .append_record(Record::Resize(RecResize::new(1, 80, 24)))
+        .expect("write resize");
+    writer
+        .append_record(Record::Data(RecData::new(2, 0, benign.to_vec())))
+        .expect("write benign data");
+    writer
+        .append_record(Record::Data(RecData::new(
+            3,
+            benign.len() as u64,
+            secret_line,
+        )))
+        .expect("write secret data");
+    // The moment label carries a secret (a GitHub token) so the moment-label
+    // scrub is exercised too.
+    writer
+        .append_record(Record::Snapshot(RecSnapshot::new_without_events(
+            9,
+            1,
+            anchor,
+            GITHUB_TOKEN.to_string(),
+        )))
+        .expect("write secret-labeled snapshot");
+    writer.finalize().expect("finalize AHR");
+}
+
+fn seek_body() -> Value {
+    json!({ "momentId": "1", "includeGrid": true, "includeEvents": true })
+}
+
+async fn get_text(
+    client: &reqwest::Client,
+    url: &str,
+    bearer: Option<&str>,
+) -> (reqwest::StatusCode, String) {
+    let mut req = client.get(url);
+    if let Some(b) = bearer {
+        req = req.header("Authorization", format!("Bearer {b}"));
+    }
+    let resp = req.send().await.expect("GET request");
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    (status, body)
+}
+
+async fn post_text(
+    client: &reqwest::Client,
+    url: &str,
+    bearer: Option<&str>,
+    body: &Value,
+) -> (reqwest::StatusCode, String) {
+    let mut req = client.post(url).json(body);
+    if let Some(b) = bearer {
+        req = req.header("Authorization", format!("Bearer {b}"));
+    }
+    let resp = req.send().await.expect("POST request");
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    (status, text)
+}
+
+async fn mint_external_share(
+    client: &reqwest::Client,
+    base: &str,
+    token_a: &str,
+    session_id: &str,
+) -> Value {
+    let resp = client
+        .post(format!("{base}/api/v1/sessions/{session_id}/shares"))
+        .header("Authorization", format!("Bearer {token_a}"))
+        .json(&json!({ "mode": "view", "scope": "anyone_with_link" }))
+        .send()
+        .await
+        .expect("mint request");
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::CREATED,
+        "the owning tenant must be able to mint an external share"
+    );
+    resp.json().await.expect("mint json")
+}
+
+/// Redaction milestone **S3**: an external `view` share may seek/replay the
+/// recording REDACTED, while the owner sees it raw and `recording/history`
+/// stays owner-only.
+///
+///   - Owner (no `st`, owning-tenant JWT) → `recording/moments` + `recording/seek`
+///     return the UNREDACTED grid + moment labels (owner zero-overhead, and proof
+///     redaction is external-only).
+///   - External (`?st=<token>`, a NON-owning tenant JWT) → the same RPCs are
+///     reachable (200) but the grid, moment labels, and seek events are SCRUBBED.
+///   - `recording/history` with the external `st` → REFUSED (owner-only). Raw PTY
+///     bytes are never externally reachable (keeps the S1 honesty guard valid).
+///   - `st`-only with no JWT → rejected by the tenant middleware (401).
+#[tokio::test]
+async fn test_recording_rpcs_redact_for_external_share_and_history_stays_owner_only()
+-> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    let recordings_dir = temp.path().join("recordings");
+
+    let (server, session_store) = create_multitenant_server(temp.path()).await?;
+    let token_a = create_jwt_token(TENANT_A);
+    let token_b = create_jwt_token(TENANT_B);
+
+    // Seed a session OWNED by tenant A directly in the store (the read-only
+    // MultiTenant deps have no task controller, so this bypasses the HTTP
+    // task-create path while giving `require_tenant_session` a real tenant-A row).
+    let mut task_request = sample_task_request(&workspace, "S3 recording redaction");
+    task_request.tenant_id = Some(TENANT_A.to_string());
+    let session_ids = session_store.create_session(&task_request).await?;
+    let session_id = session_ids.first().expect("session id").clone();
+
+    // Plant a secret in the rendered PTY stream (grid) and one in a moment label.
+    write_secret_recording(&recordings_dir, &session_id);
+
+    // Mint an EXTERNAL (anyone_with_link) view share as the owner; the preview
+    // must report forced redaction.
+    let http = reqwest::Client::new();
+    let minted = mint_external_share(&http, &server.base_url, &token_a, &session_id).await;
+    assert_eq!(
+        minted["preview"]["redactionForced"],
+        json!(true),
+        "an external scope must force redaction; preview={minted}"
+    );
+    let st = minted["token"].as_str().expect("share token").to_string();
+
+    let moments_url = format!(
+        "{}/api/v1/sessions/{}/recording/moments",
+        server.base_url, session_id
+    );
+    let seek_url = format!(
+        "{}/api/v1/sessions/{}/recording/seek",
+        server.base_url, session_id
+    );
+
+    // ── (A) OWNER path: no `st`, owning-tenant JWT → UNREDACTED (zero-overhead) ──
+    let (status, owner_moments) = get_text(&http, &moments_url, Some(&token_a)).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "owner moments: {owner_moments}"
+    );
+    assert!(
+        owner_moments.contains(GITHUB_TOKEN),
+        "owner moment label must be UNREDACTED (proves redaction is external-only): {owner_moments}"
+    );
+
+    let (status, owner_seek) = post_text(&http, &seek_url, Some(&token_a), &seek_body()).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "owner seek: {owner_seek}");
+    assert!(
+        owner_seek.contains(AWS_KEY),
+        "owner seek grid must be UNREDACTED (owner zero-overhead): {owner_seek}"
+    );
+    // Owner seek honors `includeEvents: true` and returns the raw PTY byte
+    // events UNREDACTED (proves the grid-only gate is external-only, and that the
+    // owner path is unchanged). The secret survives verbatim once decoded.
+    let owner_seek_json: Value = serde_json::from_str(&owner_seek).expect("owner seek json");
+    let owner_events = owner_seek_json["events"]
+        .as_array()
+        .expect("owner seek must return raw-byte events");
+    let owner_event_bytes = owner_events
+        .iter()
+        .filter_map(|ev| ev["dataBase64"].as_str())
+        .flat_map(|b64| B64.decode(b64).unwrap_or_default())
+        .collect::<Vec<u8>>();
+    let owner_event_text = String::from_utf8_lossy(&owner_event_bytes);
+    assert!(
+        owner_event_text.contains(AWS_KEY),
+        "owner seek events must carry the raw secret UNREDACTED: {owner_event_text}"
+    );
+
+    // ── (B) EXTERNAL path: `?st=`, a NON-owning tenant JWT → REDACTED 200 ──
+    let ext_moments_url = format!("{moments_url}?st={st}");
+    let (status, ext_moments) = get_text(&http, &ext_moments_url, Some(&token_b)).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "external `st` must make moments reachable: {ext_moments}"
+    );
+    assert!(
+        !ext_moments.contains(GITHUB_TOKEN),
+        "external moment labels must be SCRUBBED: {ext_moments}"
+    );
+    assert!(
+        ext_moments.contains("REDACTED"),
+        "external moment label must carry a redaction marker: {ext_moments}"
+    );
+
+    let ext_seek_url = format!("{seek_url}?st={st}");
+    let (status, ext_seek) = post_text(&http, &ext_seek_url, Some(&token_b), &seek_body()).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "external `st` must make seek reachable: {ext_seek}"
+    );
+    let seek_json: Value = serde_json::from_str(&ext_seek).expect("external seek json");
+    let grid = seek_json["grid"]
+        .as_array()
+        .expect("grid present")
+        .iter()
+        .map(|l| l.as_str().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !grid.contains(AWS_KEY),
+        "external seek grid must SCRUB the AWS key: {grid}"
+    );
+    assert!(
+        grid.contains("benign build finished in 3s"),
+        "external seek grid must preserve benign content: {grid}"
+    );
+    assert!(
+        grid.contains("REDACTED"),
+        "external seek grid must carry a redaction marker: {grid}"
+    );
+    // External seek is GRID-ONLY (redaction S3): raw PTY byte events
+    // (`data_base64`) are the same owner-only-class data as `recording/history`
+    // and base64 bytes cannot be reliably scrubbed, so an external seek must
+    // return NO `events` at all — even though the request set
+    // `includeEvents: true`, a redacting policy forces `events: null`.
+    assert!(
+        seek_json["events"].is_null(),
+        "external seek must return NO raw-byte events (grid-only); got: {}",
+        seek_json["events"]
+    );
+    assert!(
+        !ext_seek.contains(AWS_KEY) && !ext_seek.contains(GITHUB_TOKEN),
+        "the external seek body must not leak any secret verbatim: {ext_seek}"
+    );
+
+    // ── (C) `recording/history` stays OWNER-ONLY: external `st` is REFUSED ──
+    let history_url = format!(
+        "{}/api/v1/sessions/{}/recording/history?st={}",
+        server.base_url, session_id, st
+    );
+    let (status, hist_body) = get_text(&http, &history_url, Some(&token_b)).await;
+    assert!(
+        matches!(status.as_u16(), 401 | 403 | 404),
+        "SECURITY: recording/history must refuse an external `st` (owner-only); got {status}: {hist_body}"
+    );
+    assert!(
+        !hist_body.contains(AWS_KEY) && !hist_body.contains(GITHUB_TOKEN),
+        "SECURITY: recording/history must never leak a secret to an external caller: {hist_body}"
+    );
+
+    // ── (D) `st`-only with NO JWT → rejected by the tenant middleware (401) ──
+    let (status, no_jwt_body) = get_text(&http, &ext_moments_url, None).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "SECURITY: `st`-only (no JWT) must be rejected by the middleware; got {status}: {no_jwt_body}"
     );
 
     server.stop().await;

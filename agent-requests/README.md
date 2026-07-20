@@ -18,13 +18,43 @@ agent-requests/
       tools.json
 ```
 
-- **agent** — the agent software (for example `claude`, `claude-code`, `codex`,
-  `opencode`).
-- **version** — the agent version the tool definitions were captured from (for
-  example `2.1.137`, `0.130.0`, `v0.11.1-acp`, or `unknown` when the version
-  could not be detected).
+- **agent** — the agent software (for example `claude-code`, `codex`,
+  `opencode`, `gemini`).
+- **version** — the agent version at which the tool definitions FIRST appeared
+  (a change-point key, for example `2.1.142`, `0.144.0`, or the non-window
+  capability fixture `v0.11.1-acp`).
 - **tools.json** — the fixture. It is named for what it is: the **canonicalized
   set of tool definitions**, not the volatile request it was extracted from.
+
+## Change-point corpus (rolling window)
+
+For each agent's rolling compatibility window (`nix/agent-versions.nix`), this is
+a **change-point corpus**: an archive is committed **only at the versions where
+the canonical tool schema first changes**, keyed by that first version — NOT one
+archive per version. Consecutive versions with identical canonicalized tools
+collapse into a single archive.
+
+A version WITHOUT its own archive **resolves** to the archive at the latest
+archived version `<=` it (the schema in effect at that version). The record-arm
+resolver `agent_archive_dir_for`
+(`tests/e2e-tests/acp-client-runs-scenario/tests/session_file_ahr_agreement.rs`)
+does this against the chronological Nix window order.
+
+Invariants are enforced by `scripts/check-agent-archive-coverage.py`
+(`just check-agent-archive-coverage`):
+
+- **resolvability** — every in-window version resolves to some archived version
+  `<=` it (so the earliest in-window version keeps its own baseline archive);
+- **no redundancy** — no two consecutive committed in-window archives share
+  identical canonical `tools.json`;
+- **no junk** — every directory is a real in-window version or a documented
+  allowlist entry (non-window capability-evidence fixtures such as the `-acp`
+  adapter captures, OpenCode's `question`-tool history, `gemini-cli/0.40.1`, and
+  `qwen/0.14.5`). `cursor` is exempt (client-side tool schema, no wire request).
+
+`scripts/capture-agent-archives.sh` captures on-change: it walks the Nix window
+list order (authoritative; not a naive semver sort) and keeps an archive for a
+version only when its canonical `tools.json` differs from the previous kept one.
 
 ## What a fixture contains
 

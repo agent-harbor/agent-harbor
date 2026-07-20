@@ -2406,14 +2406,26 @@ if not path.exists():
 
     /// Initialize Amp tool mappings.
     ///
-    /// Amp (Sourcegraph) uses Anthropic API format with snake_case tool names:
-    /// `write_file`, `read_file`, `run_command`.
+    /// Amp (Sourcegraph) drives a *client-side* executor whose native tool
+    /// vocabulary was reconstructed FIRST-HAND from the real amp binary's
+    /// `executor_tools_register` frame (build 0.0.1782851652-gfd0e56): the
+    /// file-write tool is `create_file` (`{path (absolute), content}`), edits use
+    /// `edit_file` (`{path, old_str, new_str, replace_all?}`), reads use `Read`
+    /// (`{path}`), and shell uses `Bash` (`{cmd}`). Amp has NO `write_file` /
+    /// `read_file` / `run_command` tools — a leased tool amp does not recognize is
+    /// never executed — so those canonical scenario verbs map onto amp's real
+    /// executor tools here. `create_file`/`edit_file`/`Read` require ABSOLUTE
+    /// paths (amp rejects relative paths), which the amp backend resolves against
+    /// the scenario `workspace_root` before leasing.
     fn initialize_amp_tools(&mut self) {
         let mut amp_tools = std::collections::HashSet::new();
-        amp_tools.insert("write_file".to_string());
-        amp_tools.insert("read_file".to_string());
-        amp_tools.insert("run_command".to_string());
+        amp_tools.insert("create_file".to_string());
         amp_tools.insert("edit_file".to_string());
+        amp_tools.insert("Read".to_string());
+        amp_tools.insert("Bash".to_string());
+        amp_tools.insert("shell_command".to_string());
+        amp_tools.insert("Grep".to_string());
+        amp_tools.insert("glob".to_string());
 
         self.valid_tools.insert(AgentSoftware::Amp, amp_tools);
 
@@ -2422,7 +2434,7 @@ if not path.exists():
         amp_mappings.insert(
             "writeFile".to_string(),
             ToolMapping {
-                name: "write_file".to_string(),
+                name: "create_file".to_string(),
                 direct: true,
                 args_map: [
                     ("path".to_string(), "path".to_string()),
@@ -2439,7 +2451,7 @@ if not path.exists():
         amp_mappings.insert(
             "readFile".to_string(),
             ToolMapping {
-                name: "read_file".to_string(),
+                name: "Read".to_string(),
                 direct: true,
                 args_map: [
                     ("path".to_string(), "path".to_string()),
@@ -2454,11 +2466,11 @@ if not path.exists():
         amp_mappings.insert(
             "runCmd".to_string(),
             ToolMapping {
-                name: "run_command".to_string(),
+                name: "Bash".to_string(),
                 direct: true,
                 args_map: [
-                    ("cmd".to_string(), "command".to_string()),
-                    ("command".to_string(), "command".to_string()),
+                    ("cmd".to_string(), "cmd".to_string()),
+                    ("command".to_string(), "cmd".to_string()),
                 ]
                 .into_iter()
                 .collect(),
@@ -2474,8 +2486,52 @@ if not path.exists():
                 args_map: [
                     ("path".to_string(), "path".to_string()),
                     ("file_path".to_string(), "path".to_string()),
-                    ("old_string".to_string(), "old_string".to_string()),
-                    ("new_string".to_string(), "new_string".to_string()),
+                    ("old_string".to_string(), "old_str".to_string()),
+                    ("old_str".to_string(), "old_str".to_string()),
+                    ("new_string".to_string(), "new_str".to_string()),
+                    ("new_str".to_string(), "new_str".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        // Content search maps to amp's real `Grep` executor tool (ripgrep-backed,
+        // reconstructed first-hand from amp's `executor_tools_register` frame:
+        // required `pattern`, optional `path` / `glob` / `caseSensitive` /
+        // `literal`). Note amp's Grep rejects `path` together with `glob`, so the
+        // amp scenario scopes the search with `path` only.
+        amp_mappings.insert(
+            "grep".to_string(),
+            ToolMapping {
+                name: "Grep".to_string(),
+                direct: true,
+                args_map: [
+                    ("pattern".to_string(), "pattern".to_string()),
+                    ("path".to_string(), "path".to_string()),
+                    ("include".to_string(), "glob".to_string()),
+                    ("glob".to_string(), "glob".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        // Directory listing / file discovery maps to amp's real `glob` executor
+        // tool (required `filePattern`, optional `limit` / `offset`;
+        // `additionalProperties:false`, so ONLY those keys may be leased). The
+        // scenario's canonical `listDir` `pattern` becomes amp's `filePattern`.
+        amp_mappings.insert(
+            "listDir".to_string(),
+            ToolMapping {
+                name: "glob".to_string(),
+                direct: true,
+                args_map: [
+                    ("pattern".to_string(), "filePattern".to_string()),
+                    ("glob_pattern".to_string(), "filePattern".to_string()),
+                    ("filePattern".to_string(), "filePattern".to_string()),
                 ]
                 .into_iter()
                 .collect(),
@@ -2923,8 +2979,14 @@ const TOOL_ALIAS_GROUPS: &[&[&str]] = &[
     // Streaming stdin to a running shell process (Codex companion to the
     // shell tool — renamed alongside exec_command → shell_command).
     &["write_stdin", "send_input"],
-    // Whole-file write / create.
-    &["Write", "write_file", "write", "create_file"],
+    // Whole-file write / create. `file_editor` is Cursor's client-side
+    // whole-file write/create tool: the scenario tool-map lowers cursor
+    // `writeFile`/`editFile` to `file_editor`, while the `cursor_proto` mock
+    // broadcasts the SAME served AgentService Write as `write_file` (cursor
+    // rewrites the whole file for both create and edit). Grouping them here
+    // makes the expected native name and the proxy→AHR broadcast canonicalize
+    // to the same capability so the ScenarioExpectation agreement holds.
+    &["Write", "write_file", "write", "create_file", "file_editor"],
     // File read.
     &["Read", "read_file", "read", "view", "cat"],
     // In-place edit / string replacement.
@@ -3954,12 +4016,15 @@ mod tests {
     fn test_tool_profiles_amp_mapping() {
         let profiles = ToolProfiles::new();
 
-        assert!(profiles.is_valid_tool(AgentSoftware::Amp, "write_file"));
-        assert!(profiles.is_valid_tool(AgentSoftware::Amp, "read_file"));
+        // amp's REAL executor tools (reconstructed first-hand from the amp
+        // binary's `executor_tools_register` frame): create_file / edit_file /
+        // Read / Bash. amp has NO write_file / read_file / run_command tools.
+        assert!(profiles.is_valid_tool(AgentSoftware::Amp, "create_file"));
         assert!(profiles.is_valid_tool(AgentSoftware::Amp, "edit_file"));
-        assert!(profiles.is_valid_tool(AgentSoftware::Amp, "run_command"));
-        assert!(!profiles.is_valid_tool(AgentSoftware::Amp, "Write"));
-        assert!(!profiles.is_valid_tool(AgentSoftware::Amp, "Bash"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Amp, "Read"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Amp, "Bash"));
+        assert!(!profiles.is_valid_tool(AgentSoftware::Amp, "write_file"));
+        assert!(!profiles.is_valid_tool(AgentSoftware::Amp, "run_command"));
 
         let mut write_args = HashMap::new();
         write_args.insert("path".to_string(), string_arg("test.txt"));
@@ -3973,7 +4038,7 @@ mod tests {
             )
             .expect("writeFile should map for Amp");
         assert_eq!(write.id, "amp-write-test");
-        assert_eq!(write.name, "write_file");
+        assert_eq!(write.name, "create_file");
         assert_eq!(write.args.get("path"), Some(&string_arg("test.txt")));
         assert_eq!(write.args.get("content"), Some(&string_arg("hello amp")));
         assert!(!write.args.contains_key("text"));
@@ -3983,7 +4048,7 @@ mod tests {
         let read = profiles
             .map_tool_call(AgentSoftware::Amp, "readFile", &read_args)
             .expect("readFile should map for Amp");
-        assert_eq!(read.name, "read_file");
+        assert_eq!(read.name, "Read");
         assert_eq!(read.args.get("path"), Some(&string_arg("test.txt")));
         assert!(!read.args.contains_key("file_path"));
 
@@ -3996,20 +4061,23 @@ mod tests {
             .expect("editFile should map for Amp");
         assert_eq!(edit.name, "edit_file");
         assert_eq!(edit.args.get("path"), Some(&string_arg("test.txt")));
-        assert_eq!(edit.args.get("old_string"), Some(&string_arg("hello")));
-        assert_eq!(edit.args.get("new_string"), Some(&string_arg("hello amp")));
+        // amp's edit_file uses old_str / new_str (NOT old_string / new_string).
+        assert_eq!(edit.args.get("old_str"), Some(&string_arg("hello")));
+        assert_eq!(edit.args.get("new_str"), Some(&string_arg("hello amp")));
+        assert!(!edit.args.contains_key("old_string"));
+        assert!(!edit.args.contains_key("new_string"));
 
         let mut shell_args = HashMap::new();
         shell_args.insert("cmd".to_string(), string_arg("printf hi > test.txt"));
         let shell = profiles
             .map_tool_call(AgentSoftware::Amp, "runCmd", &shell_args)
             .expect("runCmd should map for Amp");
-        assert_eq!(shell.name, "run_command");
+        assert_eq!(shell.name, "Bash");
+        // amp's Bash tool takes `cmd` (NOT `command`).
         assert_eq!(
-            shell.args.get("command"),
+            shell.args.get("cmd"),
             Some(&string_arg("printf hi > test.txt"))
         );
-        assert!(!shell.args.contains_key("cmd"));
     }
 
     #[test]

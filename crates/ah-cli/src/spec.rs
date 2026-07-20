@@ -8665,7 +8665,7 @@ write-off transition.\n";
         // A gate closure that would report "converged" if it were ever consulted.
         // If the agentic path wired this, a crashed-but-unconverged supervisor
         // would be relaunched until it flipped — exactly the behavior M3 removes.
-        let always_converged: &(dyn Fn() -> bool) = &|| true;
+        let always_converged: &dyn Fn() -> bool = &|| true;
 
         // Agentic: NO ledger-gate probe. `None` => the watchdog only relaunches to
         // recover a crash (bounded by max_relaunches), never to chase the gate; a

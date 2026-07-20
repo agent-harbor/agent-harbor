@@ -376,6 +376,8 @@ fn agent_session_home(ah_home: &Path, software: AgentSoftware) -> Option<PathBuf
         AgentSoftware::Gemini => "gemini",
         AgentSoftware::Qwen => "qwen",
         AgentSoftware::Copilot => "copilot",
+        AgentSoftware::Amp => "amp",
+        AgentSoftware::CursorCli => "cursor",
         AgentSoftware::Grok => "grok",
         _ => return None,
     };
@@ -1550,7 +1552,7 @@ fn goose_content_block_entry(block: &serde_json::Value, role: &str) -> Option<Se
         // Reasoning / redacted / image blocks are not part of the agreement
         // comparison; skip them rather than emitting Unknown events.
         "thinking" | "redactedThinking" | "image" => None,
-        other if other.is_empty() => None,
+        "" => None,
         other => Some(SessionEntryType::Unknown {
             description: format!("Goose content block type: {other}"),
         }),
@@ -2129,10 +2131,13 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         }
     }
 
-    // Multi-Version-Agent-Compatibility M4: verify the recorded scenario
-    // archive exists before doing any expensive spawn work. A newly installed
-    // version without a matching agent-requests/<tool>/<ver>/tools.json must
-    // fail LOUDLY here, not silently pass or drift into a confusing
+    // Multi-Version-Agent-Compatibility M4: verify the RESOLVED change-point
+    // archive exists before doing any expensive spawn work. Under the
+    // change-point corpus model `archive_dir` is `agent_archive_dir_for`'s
+    // RESOLVED directory — the archive at the latest archived in-window version
+    // `<=` this version (the schema in effect). If not even a prior change-point
+    // resolves (e.g. the baseline anchor is missing), this fails LOUDLY here
+    // with the `just record-agent-archive` hint, not silently or via a confusing
     // downstream assertion.
     if let (Some(archive_dir), Some(version)) = (&config.agent_archive_dir, &config.agent_version) {
         let tools_json = archive_dir.join("tools.json");
@@ -2145,6 +2150,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
                 AgentSoftware::Gemini => "gemini",
                 AgentSoftware::Qwen => "qwen",
                 AgentSoftware::Copilot => "copilot",
+                AgentSoftware::Amp => "amp",
                 other => anyhow::bail!(
                     "M4 archive check invoked for unsupported agent software {other:?}"
                 ),
@@ -2268,6 +2274,9 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             AgentSoftware::Gemini => Some("AH_GEMINI_BINARY"),
             AgentSoftware::Qwen => Some("AH_QWEN_BINARY"),
             AgentSoftware::Copilot => Some("AH_COPILOT_BINARY"),
+            AgentSoftware::Amp => Some("AH_AMP_BINARY"),
+            AgentSoftware::CursorCli => Some("AH_CURSOR_BINARY"),
+            AgentSoftware::Grok => Some("AH_GROK_BINARY"),
             _ => None,
         };
         if let Some(var) = override_var {
@@ -2334,6 +2343,102 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         _ => format!("http://127.0.0.1:{}", proxy.port()),
     };
 
+    // --- Cursor: transparent connect-redirect MITM reachability (SBCI) ---
+    //
+    // Unlike the OpenAI/Anthropic-HTTP ScenarioExpectation agents
+    // (gemini/qwen/copilot/amp), Cursor speaks its OWN Connect/protobuf wire to
+    // `api2.cursor.sh` and IGNORES base-URL overrides (setting
+    // `CURSOR_API_ENDPOINT` to a localhost mock makes cursor-agent exit 1 on
+    // hosted api-key validation). Its only mock-reachability path is the
+    // PRODUCTION transparent request-capture MITM: the REST executor launches
+    // cursor via `ah agent record -- ah cursor --no-record …`, whose inner
+    // `ah cursor` routes through `AgentStartArgs::run` and — when
+    // `AH_REQUEST_CAPTURE` is present in the agent env — wraps the real
+    // cursor-agent in `llm-api-proxy raw-tls-mitm-launch`, connect-redirecting
+    // cursor's real provider host to a per-session loopback TLS MITM whose
+    // backend is THIS mock proxy (which serves the `cursor_proto`
+    // RunSSE/BidiAppend routes and broadcasts each served AgentService Write onto
+    // the notification socket the proxy→AHR bridge consumes). Process-scoped CA
+    // injection makes cursor trust the MITM leaf. This mirrors the exact env
+    // recipe `crates/ah-cli/tests/remote_agent_matrix.rs` drives over
+    // `ah agent start`; here it is forwarded through the REST server's per-agent
+    // environment instead. See specs/Public/LLM-Request-Capture.md.
+    if config.software == AgentSoftware::CursorCli {
+        let backend = format!("http://127.0.0.1:{}", proxy.port());
+        let out_dir = temp_dir.path().join("cursor-request-capture");
+        std::fs::create_dir_all(&out_dir)?;
+        let routes = AgentSoftware::CursorCli
+            .provider_model()
+            .connect_redirect_hosts()
+            .iter()
+            .map(|h| format!("{host}={backend},backend={backend}", host = h.host))
+            .collect::<Vec<_>>()
+            .join(";");
+        let ca_pem = out_dir.join("ca.pem");
+        let ca_bundle = out_dir.join("ca-bundle.pem");
+        let node_shim = workspace_root().join("scripts").join("ah_node_connect_redirect.cjs");
+
+        let mut cursor_env: Vec<(String, String)> = vec![
+            ("AH_REQUEST_CAPTURE".to_string(), "1".to_string()),
+            ("AH_REQUEST_CAPTURE_BACKEND".to_string(), backend.clone()),
+            ("AH_REQUEST_CAPTURE_ROUTES".to_string(), routes),
+            (
+                "AH_REQUEST_CAPTURE_OUT_DIR".to_string(),
+                out_dir.to_string_lossy().into_owned(),
+            ),
+            // Native-endpoint auth-token mode (NOT `--api-key`, which triggers
+            // cursor's HOSTED api-key validation the local mock cannot satisfy) +
+            // file-credentials preload + mock CLI config (approvalMode
+            // unrestricted, HTTP/1.1 stream). Read by `CursorAgent::prepare_launch`.
+            (
+                "CURSOR_AUTH_TOKEN".to_string(),
+                agreement_api_key_for(&config),
+            ),
+            (
+                "AH_CURSOR_FORCE_FILE_CREDENTIALS".to_string(),
+                "1".to_string(),
+            ),
+            ("AH_CURSOR_FORCE_HTTP1_AGENT".to_string(), "1".to_string()),
+            // Process-scoped CA trust for cursor's Node TLS client + curl/rust
+            // fallbacks. The MITM wrapper writes ca.pem / ca-bundle.pem under
+            // OUT_DIR before cursor's first TLS call.
+            (
+                "NODE_EXTRA_CA_CERTS".to_string(),
+                ca_pem.to_string_lossy().into_owned(),
+            ),
+            (
+                "SSL_CERT_FILE".to_string(),
+                ca_bundle.to_string_lossy().into_owned(),
+            ),
+            (
+                "CURL_CA_BUNDLE".to_string(),
+                ca_bundle.to_string_lossy().into_owned(),
+            ),
+        ];
+        // Prefer the freshly-built workspace proxy so the MITM wrapper exercises
+        // the source-under-test binary, not a stale packaged one.
+        if let Ok(proxy_bin) = which::which("llm-api-proxy") {
+            cursor_env.push((
+                "AH_LLM_API_PROXY_BIN".to_string(),
+                proxy_bin.to_string_lossy().into_owned(),
+            ));
+        }
+        // Cursor redirects connect(2) in JS via the Node connect shim.
+        if node_shim.is_file() {
+            cursor_env.push((
+                "AH_NODE_CONNECT_SHIM_PATH".to_string(),
+                node_shim.to_string_lossy().into_owned(),
+            ));
+        }
+        agent_env_overrides.extend(cursor_env);
+        tracing::info!(
+            "[{}] SBCI: cursor transparent request-capture MITM engaged (backend={}, out_dir={})",
+            config.name,
+            backend,
+            out_dir.display(),
+        );
+    }
+
     // --- Phase 2: Start REST server ---
 
     let expected_events_socket_path = proxy.notification_socket_path().map(Path::to_path_buf);
@@ -2361,12 +2466,25 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         agent_settings.insert("max_turns".to_string(), serde_json::json!(12));
     }
 
+    // Most agents accept the mock's arbitrary `test-model` (the mock scenario
+    // engine ignores the model id). Cursor is the exception: cursor-agent
+    // validates the requested model against its OWN available-models list before
+    // it will issue a turn, and rejects an unknown id ("Cannot use this model:
+    // test-model. Available models: gpt-4o"). Cursor's mock RunSSE turn is driven
+    // internally as `gpt-4o` (see `drive_cursor_run_sse`), so launch cursor with
+    // `gpt-4o` — a model it accepts and the one the mock plays back.
+    let launch_model = if config.software == AgentSoftware::CursorCli {
+        "gpt-4o"
+    } else {
+        "test-model"
+    };
+
     let agent = AgentChoice {
         agent: AgentSoftwareBuild {
             software: config.software,
             version: "latest".to_string(),
         },
-        model: "test-model".to_string(),
+        model: launch_model.to_string(),
         count: 1,
         settings: agent_settings,
         display_name: Some(format!("Agreement Test {}", config.name)),
@@ -2377,7 +2495,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         api_style: config.api_style,
         base_url: Url::parse(&proxy_url).context("Failed to parse proxy URL")?,
         api_key: agreement_api_key_for(&config),
-        model: Some("test-model".to_string()),
+        model: Some(launch_model.to_string()),
     };
 
     let request = CreateTaskRequest {
@@ -4367,12 +4485,249 @@ fn resolve_agent_binary_in_install(install_dir: &Path, tool: &str) -> Result<Pat
     );
 }
 
+/// Parse the chronological in-window version list assigned to `key` in
+/// `nix/agent-versions.nix` (e.g. `codex = [ "0.137.0" "0.138.0" ... ];`).
+///
+/// The list order is authoritative — it is NOT a naive semver sort. amp's
+/// `0.0.<epoch>-g<sha>` and grok's calendar/opaque tags break naive semver
+/// ordering, so the resolver trusts this order verbatim. Sibling attrs such as
+/// `codex-default`, `codex-sources`, `claude-code-sha256` are not matched
+/// because the key token must be immediately followed by ` =`.
 #[allow(dead_code)]
-/// Compute the archive dir for a `(tool, version)` cell — the M4 milestone
-/// requires this path to contain a `tools.json` recorded via
-/// `just record-agent-archive <tool> <version>`.
+fn parse_nix_version_list(text: &str, key: &str) -> Vec<String> {
+    fn collect_quoted(line: &str, out: &mut Vec<String>) {
+        let mut rest = line;
+        while let Some(open) = rest.find('"') {
+            let after = &rest[open + 1..];
+            let Some(close) = after.find('"') else { break };
+            out.push(after[..close].to_string());
+            rest = &after[close + 1..];
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut capturing = false;
+    for line in text.lines() {
+        if !capturing {
+            let trimmed = line.trim_start();
+            let Some(rest) = trimmed.strip_prefix(key) else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let Some(rest) = rest.strip_prefix('=') else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            if !rest.starts_with('[') {
+                continue;
+            }
+            capturing = true;
+            collect_quoted(&rest[1..], &mut out);
+            if rest.contains(']') {
+                break;
+            }
+        } else {
+            collect_quoted(line, &mut out);
+            if line.contains(']') {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The chronological in-window version order for `tool_slug`, read from
+/// `nix/agent-versions.nix`. Empty when the file or attr is missing.
+#[allow(dead_code)]
+fn nix_window_order(tool_slug: &str) -> Vec<String> {
+    let nix = workspace_root().join("nix").join("agent-versions.nix");
+    match std::fs::read_to_string(&nix) {
+        Ok(text) => parse_nix_version_list(&text, tool_slug),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Change-point resolution: given the requested `version`, the chronological
+/// `window_order`, and the set of `archived` version-dir names, return the
+/// archived in-window version whose window index is the GREATEST that is `<=`
+/// the requested version's window index — i.e. the schema in effect at the
+/// requested version. Returns `None` when the requested version is not in the
+/// window or no archived window version is at/before it (missing baseline).
+///
+/// Archived directories that are NOT in the window (allowlisted non-window
+/// capability fixtures such as `v0.16.1-acp`) are ignored here — they never
+/// participate in in-window resolution.
+#[allow(dead_code)]
+fn resolve_change_point(
+    version: &str,
+    window_order: &[String],
+    archived: &HashSet<String>,
+) -> Option<String> {
+    let req_idx = window_order.iter().position(|v| v == version)?;
+    let mut best: Option<usize> = None;
+    for (idx, candidate) in window_order.iter().enumerate() {
+        if idx > req_idx {
+            break;
+        }
+        if archived.contains(candidate) {
+            best = Some(idx);
+        }
+    }
+    best.map(|idx| window_order[idx].clone())
+}
+
+#[allow(dead_code)]
+/// Compute the archive dir for a `(tool, version)` cell under the CHANGE-POINT
+/// corpus model. An archive is committed only where the agent's tool schema
+/// first changes; a version WITHOUT its own archive resolves to the archive at
+/// the latest ARCHIVED in-window version `<=` it (the schema in effect).
+///
+/// Resolution order:
+/// 1. If the exact version has its own `tools.json`, use it (fast path; also
+///    covers allowlisted non-window fixtures whose exact version is installed).
+/// 2. Otherwise resolve to the change-point archive via the Nix window order.
+/// 3. On failure, return the (non-existent) exact dir so the caller's
+///    pre-check fails LOUDLY with the `just record-agent-archive` hint.
 fn agent_archive_dir_for(tool_slug: &str, version: &str) -> PathBuf {
-    workspace_root().join("agent-requests").join(tool_slug).join(version)
+    let root = workspace_root().join("agent-requests").join(tool_slug);
+    if root.join(version).join("tools.json").is_file() {
+        return root.join(version);
+    }
+    let window = nix_window_order(tool_slug);
+    let archived: HashSet<String> = std::fs::read_dir(&root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .collect();
+    match resolve_change_point(version, &window, &archived) {
+        Some(resolved) => {
+            tracing::info!(
+                "[{tool_slug}] version {version} resolved to change-point archive {resolved}"
+            );
+            root.join(resolved)
+        }
+        None => root.join(version),
+    }
+}
+
+/// Change-point archive resolution tests (Multi-Version-Agent-Compatibility).
+/// These are pure/filesystem tests — they do not spawn any agent binary — so
+/// they prove the resolver independently of the per-version matrix.
+#[cfg(test)]
+mod change_point_resolution_tests {
+    use super::{
+        agent_archive_dir_for, nix_window_order, parse_nix_version_list, resolve_change_point,
+    };
+    use std::collections::HashSet;
+
+    fn archived(versions: &[&str]) -> HashSet<String> {
+        versions.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_nix_list_without_matching_sibling_attrs() {
+        let text = "\
+  codex-default = \"0.144.1\";\n\
+  codex = [\n    \"0.137.0\"\n    \"0.140.0\"\n    \"0.144.0\"\n  ];\n\
+  codex-sources = { };\n";
+        assert_eq!(
+            parse_nix_version_list(text, "codex"),
+            vec!["0.137.0", "0.140.0", "0.144.0"]
+        );
+        // `codex-default` / `codex-sources` must NOT be matched by key "codex".
+        assert!(parse_nix_version_list(text, "codex-default").is_empty());
+    }
+
+    #[test]
+    fn resolves_to_latest_prior_change_point() {
+        let window: Vec<String> =
+            ["1.0.48", "1.0.49", "1.0.50", "1.0.51"].iter().map(|v| v.to_string()).collect();
+        // Only the baseline is archived → every later version resolves to it.
+        let arch = archived(&["1.0.48"]);
+        assert_eq!(
+            resolve_change_point("1.0.51", &window, &arch).as_deref(),
+            Some("1.0.48")
+        );
+        assert_eq!(
+            resolve_change_point("1.0.48", &window, &arch).as_deref(),
+            Some("1.0.48")
+        );
+        // Two change points → a middle version resolves to the prior one.
+        let arch = archived(&["1.0.48", "1.0.50"]);
+        assert_eq!(
+            resolve_change_point("1.0.49", &window, &arch).as_deref(),
+            Some("1.0.48")
+        );
+        assert_eq!(
+            resolve_change_point("1.0.50", &window, &arch).as_deref(),
+            Some("1.0.50")
+        );
+        assert_eq!(
+            resolve_change_point("1.0.51", &window, &arch).as_deref(),
+            Some("1.0.50")
+        );
+    }
+
+    #[test]
+    fn missing_baseline_is_unresolvable() {
+        let window: Vec<String> =
+            ["1.0.48", "1.0.49", "1.0.50"].iter().map(|v| v.to_string()).collect();
+        // No archived version at/before 1.0.49 → None (loud failure upstream).
+        let arch = archived(&["1.0.50"]);
+        assert_eq!(resolve_change_point("1.0.49", &window, &arch), None);
+        // A version outside the window never resolves.
+        assert_eq!(resolve_change_point("9.9.9", &window, &arch), None);
+    }
+
+    /// End-to-end against the REAL committed (pruned) change-point corpus: a
+    /// version WITHOUT its own archive must resolve to the correct prior
+    /// change-point directory that actually exists on disk. This is the
+    /// record-arm path `agent_archive_dir_for` takes for every matrix cell.
+    #[test]
+    fn real_corpus_resolves_uncaptured_versions_to_change_points() {
+        // copilot has a SINGLE change point (baseline 1.0.48); a late version
+        // with no own archive resolves to that single baseline.
+        let dir = agent_archive_dir_for("copilot", "1.0.70");
+        assert!(
+            dir.join("tools.json").is_file(),
+            "resolved copilot dir missing tools.json: {dir:?}"
+        );
+        assert_eq!(
+            dir.file_name().unwrap().to_string_lossy(),
+            "1.0.48",
+            "copilot 1.0.70 must resolve to the single baseline change-point 1.0.48"
+        );
+
+        // codex: 0.144.1 (redundant, pruned) resolves to change-point 0.144.0.
+        let dir = agent_archive_dir_for("codex", "0.144.1");
+        assert!(dir.join("tools.json").is_file());
+        assert_eq!(dir.file_name().unwrap().to_string_lossy(), "0.144.0");
+
+        // claude-code: a version BETWEEN change points resolves to the right
+        // prior schema. 2.1.150 lies between change points 2.1.142 and 2.1.152,
+        // so it must resolve to 2.1.142.
+        let dir = agent_archive_dir_for("claude-code", "2.1.150");
+        assert!(dir.join("tools.json").is_file());
+        assert_eq!(
+            dir.file_name().unwrap().to_string_lossy(),
+            "2.1.142",
+            "claude-code 2.1.150 (between change-points 2.1.142 and 2.1.152) must resolve to 2.1.142"
+        );
+
+        // opencode: 1.17.5 lies between change points 1.17.0 and 1.17.10 → 1.17.0.
+        let dir = agent_archive_dir_for("opencode", "1.17.5");
+        assert!(dir.join("tools.json").is_file());
+        assert_eq!(
+            dir.file_name().unwrap().to_string_lossy(),
+            "1.17.0",
+            "opencode 1.17.5 (between change-points 1.17.0 and 1.17.10) must resolve to 1.17.0"
+        );
+
+        // The window order must be non-empty for a gated agent (sanity).
+        assert!(!nix_window_order("claude-code").is_empty());
+    }
 }
 
 #[allow(dead_code)]
@@ -4790,12 +5145,191 @@ mod session_file_agreement_copilot {
     include!(concat!(env!("OUT_DIR"), "/copilot_agreement_matrix.rs"));
 }
 
-/// Session file / AHR agreement test for Grok Build.
+/// Session file / AHR agreement for amp (Sourcegraph Amp) — one sub-test per
+/// installed version (`AH_INSTALLED_AMP_VERSIONS`), pinning the build via
+/// `AH_AMP_BINARY`, or a single `fallback` sub-test resolving `amp` via PATH
+/// when the env var is unset. See `build.rs`.
 ///
-/// Runs the real Grok binary through the REST direct-launcher path, captures
-/// both `chat_history.jsonl` and AHR events, and verifies structural agreement.
-#[tokio::test(flavor = "multi_thread")]
-async fn session_file_agreement_grok() -> Result<()> {
+/// amp is a NON-ACP agent with no recoverable native session file, so — like
+/// copilot/gemini/qwen — it uses the `ScenarioExpectation` agreement basis: the
+/// mock proxy broadcasts each scripted tool call through the proxy -> AHR
+/// tool-event bridge and the test asserts the AHR reproduces the comprehensive
+/// scenario's tool sequence + user messages. No amp-specific proxy broadcast
+/// code is required (`initialize_amp_tools` in the proxy already maps amp's
+/// tool schema).
+#[allow(dead_code)]
+async fn run_amp_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
+    let install_path = PathBuf::from(install_dir);
+    let binary = resolve_agent_binary_in_install(&install_path, "amp")?;
+    let archive_dir = agent_archive_dir_for("amp", version);
+    run_session_file_ahr_agreement(AgreementTestConfig {
+        name: "amp",
+        scenario: "amp_all_events.yaml",
+        software: AgentSoftware::Amp,
+        agreement_basis: AgreementBasis::ScenarioExpectation,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Amp,
+        agent_binary_path: Some(binary),
+        agent_archive_dir: Some(archive_dir),
+        agent_version: Some(version.to_string()),
+    })
+    .await
+}
+
+#[allow(dead_code)]
+async fn run_amp_agreement_via_which(env_var: &str) -> Result<()> {
+    let test_name = ci_skip_tracker::current_test_name();
+    let reason = format!(
+        "[skip] {env_var} not set — session_file_agreement_amp matrix \
+         degraded to a single `which::which(\"amp\")` fallback. Populate \
+         AH_INSTALLED_AMP_VERSIONS (build .#agentVersionMatrix and export \
+         it) to run the full per-version matrix."
+    );
+    tracing::warn!(test = %test_name, reason = %reason, "amp fallback");
+    ci_skip_tracker::record_skipped_test(&test_name, &reason);
+    assert!(
+        which::which("amp").is_ok(),
+        "amp required; install via nix develop or comparable"
+    );
+    run_session_file_ahr_agreement(AgreementTestConfig {
+        name: "amp",
+        scenario: "amp_all_events.yaml",
+        software: AgentSoftware::Amp,
+        agreement_basis: AgreementBasis::ScenarioExpectation,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Amp,
+        agent_binary_path: None,
+        agent_archive_dir: None,
+        agent_version: None,
+    })
+    .await
+}
+
+mod session_file_agreement_amp {
+    include!(concat!(env!("OUT_DIR"), "/amp_agreement_matrix.rs"));
+}
+
+/// Session file / AHR agreement for Cursor (Cursor CLI / `cursor-agent`) — one
+/// sub-test per installed version (`AH_INSTALLED_CURSOR_VERSIONS`), pinning the
+/// build via `AH_CURSOR_BINARY`, or a single `fallback` sub-test resolving
+/// `cursor-agent` via PATH when the env var is unset. See `build.rs`.
+///
+/// Cursor is a NON-ACP native agent with no recoverable native session file, so
+/// — like copilot/gemini/qwen/amp — it uses the `ScenarioExpectation` agreement
+/// basis: the mock proxy's `cursor_proto` backend broadcasts each served
+/// AgentService Write through the proxy → AHR tool-event bridge and the test
+/// asserts the AHR reproduces the scenario's tool sequence + user messages.
+///
+/// Cursor is UNIQUE among the ScenarioExpectation agents in HOW it reaches the
+/// mock: it speaks Cursor's own Connect/protobuf wire (not an OpenAI/Anthropic
+/// HTTP surface) and ignores base-URL overrides, so `run_session_file_ahr_agreement`
+/// engages the transparent connect-redirect MITM (`AH_REQUEST_CAPTURE` + routes +
+/// per-session CA) on the REST direct-launcher path — see the cursor block there.
+///
+/// ARCHIVE MODEL: cursor emits NO OpenAI/Anthropic-shaped `tools` request on the
+/// wire (its tool schema is client-side), so it CANNOT produce a request archive
+/// the way amp/copilot do. It is therefore EXEMPT from the request-archive
+/// coverage gate (`scripts/check-agent-archive-coverage.py`) and pinned with
+/// `agent_archive_dir: None` (the M4 archive-existence pre-check is skipped). Its
+/// agreement is asserted via ScenarioExpectation + the proxy→AHR broadcast, not a
+/// wire-logged tools request.
+#[allow(dead_code)]
+async fn run_cursor_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
+    let install_path = PathBuf::from(install_dir);
+    let binary = resolve_agent_binary_in_install(&install_path, "cursor-agent")?;
+    run_session_file_ahr_agreement(AgreementTestConfig {
+        name: "cursor",
+        scenario: "cursor_cli_all_events.yaml",
+        software: AgentSoftware::CursorCli,
+        agreement_basis: AgreementBasis::ScenarioExpectation,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Cursor,
+        agent_binary_path: Some(binary),
+        // Cursor is EXEMPT from the request-archive coverage gate (client-side
+        // tool schema; no wire-logged tools request). No archive to locate.
+        agent_archive_dir: None,
+        agent_version: Some(version.to_string()),
+    })
+    .await
+}
+
+#[allow(dead_code)]
+async fn run_cursor_agreement_via_which(env_var: &str) -> Result<()> {
+    let test_name = ci_skip_tracker::current_test_name();
+    let reason = format!(
+        "[skip] {env_var} not set — session_file_agreement_cursor matrix \
+         degraded to a single `which::which(\"cursor-agent\")` fallback. Populate \
+         AH_INSTALLED_CURSOR_VERSIONS (build .#agentVersionMatrix and export \
+         it) to run the full per-version matrix."
+    );
+    tracing::warn!(test = %test_name, reason = %reason, "cursor fallback");
+    ci_skip_tracker::record_skipped_test(&test_name, &reason);
+    assert!(
+        which::which("cursor-agent").is_ok(),
+        "cursor-agent required; install via nix develop or comparable"
+    );
+    run_session_file_ahr_agreement(AgreementTestConfig {
+        name: "cursor",
+        scenario: "cursor_cli_all_events.yaml",
+        software: AgentSoftware::CursorCli,
+        agreement_basis: AgreementBasis::ScenarioExpectation,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Cursor,
+        agent_binary_path: None,
+        agent_archive_dir: None,
+        agent_version: None,
+    })
+    .await
+}
+
+mod session_file_agreement_cursor {
+    include!(concat!(env!("OUT_DIR"), "/cursor_agreement_matrix.rs"));
+}
+
+/// Session file / AHR agreement for Grok (xAI) — one sub-test per installed
+/// version (`AH_INSTALLED_GROK_VERSIONS`), pinning the build via `AH_GROK_BINARY`,
+/// or a single `fallback` sub-test resolving `grok` via PATH when the env var is
+/// unset. See `build.rs`.
+///
+/// Grok has a recoverable native session-event file
+/// (`$AH_HOME/agents/grok/.grok/sessions/<encoded-cwd>/<uuid>/chat_history.jsonl`),
+/// so it uses the `NativeFile` agreement basis like opencode/goose: the real
+/// agent's chat_history is parsed via `GrokSessionWatcher` and compared against
+/// the recorded AHR stream. Grok speaks the OpenAI chat-completions wire, so the
+/// mock proxy serves it via the OpenAI-chat handler.
+///
+/// Runs the real Grok binary through the REST direct-launcher path, captures both
+/// `chat_history.jsonl` and AHR events, and verifies structural agreement.
+#[allow(dead_code)]
+async fn run_grok_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
+    let install_path = PathBuf::from(install_dir);
+    let binary = resolve_agent_binary_in_install(&install_path, "grok")?;
+    let archive_dir = agent_archive_dir_for("grok", version);
+    run_session_file_ahr_agreement(AgreementTestConfig {
+        name: "grok",
+        scenario: "grok_all_events.yaml",
+        software: AgentSoftware::Grok,
+        agreement_basis: AgreementBasis::NativeFile,
+        api_style: LlmApiStyle::OpenAi,
+        proxy_agent_type: AgentType::Grok,
+        agent_binary_path: Some(binary),
+        agent_archive_dir: Some(archive_dir),
+        agent_version: Some(version.to_string()),
+    })
+    .await
+}
+
+#[allow(dead_code)]
+async fn run_grok_agreement_via_which(env_var: &str) -> Result<()> {
+    let test_name = ci_skip_tracker::current_test_name();
+    let reason = format!(
+        "[skip] {env_var} not set — session_file_agreement_grok matrix \
+         degraded to a single `which::which(\"grok\")` fallback. Populate \
+         AH_INSTALLED_GROK_VERSIONS (build .#agentVersionMatrix and export \
+         it) to run the full per-version matrix."
+    );
+    tracing::warn!(test = %test_name, reason = %reason, "grok fallback");
+    ci_skip_tracker::record_skipped_test(&test_name, &reason);
     assert!(
         which::which("grok").is_ok(),
         "grok required; install via nix develop or comparable"
@@ -4808,4 +5342,8 @@ async fn session_file_agreement_grok() -> Result<()> {
         AgentType::Grok,
     ))
     .await
+}
+
+mod session_file_agreement_grok {
+    include!(concat!(env!("OUT_DIR"), "/grok_agreement_matrix.rs"));
 }

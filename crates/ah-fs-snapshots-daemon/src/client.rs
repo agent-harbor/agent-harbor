@@ -684,7 +684,7 @@ impl DaemonClient {
 
     /// Request the privileged daemon recover a WEDGED AgentFS FSKit stack:
     /// `killall AgentFSKitExtension`, force-unmount live `AgentHarborFS` mounts
-    /// + detach devices, then reset `fskitd`. macOS-only. This is the escalation
+    /// and detach devices, then reset `fskitd`. macOS-only. This is the escalation
     /// for the deadlock case `reset_fskitd` refuses (a live — actually wedged —
     /// mount is present). Returns the daemon's human-readable step summary.
     pub fn recover_agentfs_wedge(&self) -> Result<String, DaemonError> {

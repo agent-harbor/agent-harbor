@@ -13,6 +13,7 @@ use llm_api_proxy::{
         generate_ca, issue_server_certificate, write_ca_to_dir,
     },
     notification_socket::ExpectedEventRequest,
+    request_recorder::{RequestRecordTee, RequestRecorder, extract_from_log, project_corpus},
     request_shield::RequestShieldRuntime,
     response_rehydrate::ResponseRehydrator,
     secret_shielding::ResolvedSecrets,
@@ -82,6 +83,7 @@ async fn raw_tls_mitm_forwards_http11_request_and_emits_metadata() {
         pattern_event_tx: None,
         allowlist: None,
         plaintext_dir: None,
+        request_record_tee: None,
         task_tracker: None,
     })
     .await
@@ -211,6 +213,7 @@ async fn raw_tls_mitm_emits_live_request_timing() {
         pattern_event_tx: None,
         allowlist: None,
         plaintext_dir: None,
+        request_record_tee: None,
         task_tracker: None,
     })
     .await
@@ -357,6 +360,7 @@ async fn raw_tls_mitm_routes_only_known_inference_requests_to_custom_backend() {
         pattern_event_tx: None,
         allowlist: None,
         plaintext_dir: None,
+        request_record_tee: None,
         task_tracker: None,
     })
     .await
@@ -488,6 +492,7 @@ async fn raw_tls_mitm_accepts_h2_client_and_forwards_to_local_upstream() {
         pattern_event_tx: None,
         allowlist: None,
         plaintext_dir: None,
+        request_record_tee: None,
         task_tracker: None,
     })
     .await
@@ -583,6 +588,7 @@ async fn raw_tls_mitm_streams_sse_chunks_to_h2_client() {
         pattern_event_tx: None,
         allowlist: None,
         plaintext_dir: None,
+        request_record_tee: None,
         task_tracker: None,
     })
     .await
@@ -920,6 +926,7 @@ async fn e2e_secret_shield_round_trip() {
         pattern_event_tx: None,
         allowlist: None,
         plaintext_dir: None,
+        request_record_tee: None,
         task_tracker: None,
     })
     .await
@@ -1051,6 +1058,7 @@ async fn test_ahr_persists_shielded_form_only() {
         pattern_event_tx: None,
         allowlist: None,
         plaintext_dir: Some(plaintext_dir.clone()),
+        request_record_tee: None,
         task_tracker: None,
     })
     .await
@@ -1166,6 +1174,169 @@ async fn test_ahr_persists_shielded_form_only() {
     );
 
     mitm_task.abort();
+}
+
+/// Byte-identical round-trip proof: the REAL transparent MITM capture path feeds
+/// the SAME single `RequestRecorder` the mock path uses, and its recorded record
+/// projects back to the committed change-point fixture byte-for-byte.
+///
+/// This drives a genuine chat request whose `tools` array is the committed
+/// canonical `agent-requests/codex/0.137.0/tools.json` THROUGH the live raw TLS
+/// MITM listener (network-free: a local mock upstream serves the response), lets
+/// the HTTP/1.1 handler's tee record a `CapturedRequest` into a fresh
+/// `requests.jsonl`, then runs the exact library pipeline behind
+/// `capture-agent-request-fixtures from-log` + the default replay
+/// (`extract_from_log` → `project_corpus`) and asserts the projected `tools.json`
+/// is byte-identical to the committed fixture. Proves the transparent stack and
+/// the mock stack converge on one mechanism with no divergence.
+///
+/// @spec specs/Public/Agent-Request-Fixtures.md
+#[tokio::test]
+async fn transparent_mitm_tee_round_trips_to_committed_fixture_byte_identical() {
+    const AGENT: &str = "codex";
+    const VERSION: &str = "0.137.0";
+
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("workspace root");
+    let committed_fixture =
+        repo_root.join("agent-requests").join(AGENT).join(VERSION).join("tools.json");
+    let committed_bytes =
+        std::fs::read(&committed_fixture).expect("read committed tools.json fixture");
+    let committed_tools: serde_json::Value =
+        serde_json::from_slice(&committed_bytes).expect("parse committed tools.json");
+
+    let temp = tempdir().expect("tempdir");
+
+    let mitm_ca = generate_ca("agent-harbor-mitm-tee-ca").expect("generate mitm ca");
+    let (mitm_ca_cert_path, mitm_ca_key_path) =
+        write_ca_to_dir(&mitm_ca, temp.path()).expect("write mitm ca");
+
+    let upstream_ca = generate_ca("agent-harbor-upstream-tee-ca").expect("generate upstream ca");
+    let upstream_leaf = issue_server_certificate(
+        &upstream_ca.cert_pem,
+        &upstream_ca.key_pem,
+        &["localhost".to_string()],
+    )
+    .expect("issue upstream leaf");
+    let upstream_ca_path = temp.path().join("tee-upstream-ca.pem");
+    std::fs::write(&upstream_ca_path, upstream_ca.cert_pem.as_bytes()).expect("write upstream ca");
+
+    // Keep the receiver alive so the mock upstream's observed-request send does
+    // not fail; the round-trip proof only needs the recorded request, not the
+    // upstream echo.
+    let (upstream_addr, _upstream_rx) = start_upstream_https(upstream_ca, upstream_leaf).await;
+
+    // The consolidated request-log the transparent tee writes into.
+    let request_log = temp.path().join("requests.jsonl");
+    let recorder = RequestRecorder::new(Some(request_log.to_string_lossy().to_string()));
+
+    let (capture_tx, mut capture_rx) = broadcast::channel(8);
+    let mitm = TlsMitmProxy::bind(TlsMitmConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("listen addr"),
+        ca_cert_path: mitm_ca_cert_path,
+        ca_key_path: mitm_ca_key_path,
+        routes: HashMap::from([(
+            "api.anthropic.com".to_string(),
+            MitmRoute {
+                upstream_base_url: format!("https://localhost:{}", upstream_addr.port()),
+                custom_backend_base_url: None,
+            },
+        )]),
+        upstream_ca_cert_path: Some(upstream_ca_path),
+        enable_http2: true,
+        capture_tx: Some(capture_tx),
+        event_tx: None,
+        request_shield_runtime: None,
+        response_rehydrator: None,
+        shield_event_tx: None,
+        pattern_event_tx: None,
+        allowlist: None,
+        plaintext_dir: None,
+        request_record_tee: Some(RequestRecordTee {
+            recorder,
+            agent: AGENT.to_string(),
+            version: VERSION.to_string(),
+        }),
+        task_tracker: None,
+    })
+    .await
+    .expect("bind mitm");
+    let mitm_addr = mitm.local_addr().expect("mitm addr");
+    let mitm_task = tokio::spawn(mitm.run());
+
+    let client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .http1_only()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(mitm_ca.cert_pem.as_bytes()).expect("mitm root cert"),
+        )
+        .resolve("api.anthropic.com", mitm_addr)
+        .build()
+        .expect("build client");
+
+    // A real chat request declaring the committed canonical tool catalogue.
+    let response = client
+        .post("https://api.anthropic.com/v1/messages")
+        .json(&serde_json::json!({
+            "model": "codex-test-model",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": committed_tools,
+        }))
+        .send()
+        .await
+        .expect("send through mitm");
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let _ = response.text().await.expect("response text");
+    // The capture metadata is emitted just before the tee runs.
+    let _ = capture_rx.recv().await.expect("mitm capture metadata");
+
+    // The tee runs synchronously at the tail of the handler task, just after the
+    // response finished streaming to the client; poll the sink until the record
+    // lands rather than racing the handler.
+    let records = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(raw) = std::fs::read_to_string(&request_log) {
+                if raw.contains("\"type\"") {
+                    break raw;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("MITM tee wrote a request record");
+    assert!(
+        records.contains("\"agent\": \"codex\""),
+        "record carries the CLI agent"
+    );
+    assert!(
+        records.contains("\"wire\": \"chat\""),
+        "non-cursor host records as chat wire"
+    );
+
+    mitm_task.abort();
+
+    // Downstream pipeline — exactly what `capture-agent-request-fixtures from-log`
+    // then the default replay run: extract the tool-bearing body, then project it
+    // through the ONE canonicalization path.
+    let corpus = temp.path().join("corpus");
+    let tool_count =
+        extract_from_log(&request_log, AGENT, VERSION, &corpus).expect("extract from log");
+    assert!(tool_count > 0, "extracted request must declare tools");
+
+    let out = temp.path().join("out");
+    project_corpus(&corpus, &out, Some(AGENT), Some(VERSION)).expect("project corpus");
+
+    let projected = out.join(AGENT).join(VERSION).join("tools.json");
+    let projected_bytes = std::fs::read(&projected).expect("read projected tools.json");
+    assert_eq!(
+        projected_bytes, committed_bytes,
+        "transparent MITM tee → recorder → from-log → project must reproduce the committed \
+         fixture byte-for-byte (single request-capture mechanism)"
+    );
 }
 
 /// HTTPS upstream that asserts the raw secret never arrives, then echoes the

@@ -193,10 +193,167 @@ def test_cursor_latest_build_proposed_in_nix() -> None:
                 )
 
 
+def test_grok_current_minor_patch_proposed_in_nix() -> None:
+    """Grok's newest current-minor patch is proposed as an agent-versions.nix diff.
+
+    Grok (xAI) is a vendor-CDN, nix-only agent with no release feed and no
+    per-version publish dates. Discovery reads the stable channel pointer
+    (cache: grok-stable.txt) plus the available current-minor patch list
+    (cache: grok-available.txt) and unions the newest patches into the existing
+    grok list. The GitHub env stays no-op.
+    """
+    with tempfile.TemporaryDirectory(prefix="ah-discover-grok-") as tmp:
+        tmp_path = Path(tmp)
+        env_path = tmp_path / "toolchain-versions.env"
+        _write_env_file(
+            env_path,
+            ",".join(EXPECTED_IN_WINDOW_CLAUDE),
+            ",".join(EXPECTED_IN_WINDOW_CODEX),
+        )
+        nix_path = tmp_path / "agent-versions.nix"
+        nix_path.write_text(
+            "{\n"
+            '  grok-default = "0.2.103";\n'
+            "  grok = [\n"
+            '    "0.2.102"\n'
+            '    "0.2.103"\n'
+            "  ];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        cache_dir = tmp_path / "cache"
+        cache_dir.mkdir()
+        for name in ("claude-code-releases.json", "codex-releases.json"):
+            src = FIXTURE_DIR / name
+            if src.exists():
+                (cache_dir / name).write_bytes(src.read_bytes())
+        (cache_dir / "grok-stable.txt").write_text("0.2.104\n", encoding="utf-8")
+        (cache_dir / "grok-available.txt").write_text(
+            "0.2.102\n0.2.103\n0.2.104\n", encoding="utf-8"
+        )
+
+        result = subprocess.run(
+            [
+                sys.executable, str(SCRIPT),
+                "--env-file", str(env_path),
+                "--nix-file", str(nix_path),
+                "--cache", str(cache_dir),
+                "--now", NOW_ISO,
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        if result.returncode != 0:
+            raise TestFailure(
+                f"discover-agent-versions.py exited {result.returncode}\n"
+                f"stdout={result.stdout!r}\nstderr={result.stderr!r}"
+            )
+        stdout = result.stdout
+        for want in (
+            '+    "0.2.104"',
+            '+  grok-default = "0.2.104";',
+        ):
+            if want not in stdout:
+                raise TestFailure(
+                    f"expected grok diff line missing:\nwant {want!r}\ngot:\n{stdout}"
+                )
+        for marker in ("+DIY_CLAUDE_CODE_VERSIONS", "+DIY_CODEX_VERSIONS"):
+            if marker in stdout:
+                raise TestFailure(
+                    f"unexpected GitHub diff {marker!r} in grok-only test:\n{stdout}"
+                )
+
+
+def test_amp_cadence_cap_proposed_in_nix() -> None:
+    """Amp's cadence-capped set (latest-per-day + dist-tags.latest) is proposed.
+
+    Amp (Sourcegraph) is a continuous-deployment npm agent tracked with a
+    cadence cap (AMP_WINDOW_CADENCE = "latest-per-day"): within the 60-day
+    window keep AT MOST ONE build per calendar day (the latest published that
+    day) plus dist-tags.latest. The fixture packument has, within window:
+      * 2026-07-09 with TWO release builds — only the LATER one is proposed;
+      * 2026-07-10 with one release build (== dist-tags.latest);
+    and OUT of the cadence:
+      * a >60-day-old release build (out of window);
+      * a same-day `-dev` build (not a release build).
+    The amp version list lives ONLY in agent-versions.nix (amp is nix-only). The
+    GitHub env stays no-op.
+    """
+    with tempfile.TemporaryDirectory(prefix="ah-discover-amp-") as tmp:
+        tmp_path = Path(tmp)
+        env_path = tmp_path / "toolchain-versions.env"
+        _write_env_file(
+            env_path,
+            ",".join(EXPECTED_IN_WINDOW_CLAUDE),
+            ",".join(EXPECTED_IN_WINDOW_CODEX),
+        )
+        nix_path = tmp_path / "agent-versions.nix"
+        nix_path.write_text(
+            "{\n"
+            '  amp-default = "0.0.0-placeholder";\n'
+            "  amp = [\n"
+            "  ];\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        cache_dir = tmp_path / "cache"
+        cache_dir.mkdir()
+        for name in ("claude-code-releases.json", "codex-releases.json"):
+            src = FIXTURE_DIR / name
+            if src.exists():
+                (cache_dir / name).write_bytes(src.read_bytes())
+        # The amp packument fixture is stored under a name the OTHER discovery
+        # tests (which point --cache at FIXTURE_DIR directly) do NOT pick up, so
+        # amp_diff stays a no-op for them; copy it in as the amp cache filename
+        # (amp-releases.json) only for this test.
+        (cache_dir / "amp-releases.json").write_bytes(
+            (FIXTURE_DIR / "amp-packument.fixture.json").read_bytes()
+        )
+
+        result = subprocess.run(
+            [
+                sys.executable, str(SCRIPT),
+                "--env-file", str(env_path),
+                "--nix-file", str(nix_path),
+                "--cache", str(cache_dir),
+                "--now", NOW_ISO,
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        if result.returncode != 0:
+            raise TestFailure(
+                f"discover-agent-versions.py exited {result.returncode}\n"
+                f"stdout={result.stdout!r}\nstderr={result.stderr!r}"
+            )
+        stdout = result.stdout
+        for want in (
+            '+    "0.0.2000-gbbbbbb"',
+            '+    "0.0.3000-gcccccc"',
+            '+  amp-default = "0.0.3000-gcccccc";',
+        ):
+            if want not in stdout:
+                raise TestFailure(
+                    f"expected amp diff line missing:\nwant {want!r}\ngot:\n{stdout}"
+                )
+        # Cadence cap: the earlier same-day build, the out-of-window build, and
+        # the -dev build must NOT be proposed.
+        for dropped in ("0.0.1000-gaaaaaa", "0.0.500-gdddddd", "0.0.1500-dev"):
+            if dropped in stdout:
+                raise TestFailure(
+                    f"cadence-dropped amp version {dropped!r} leaked into diff:\n{stdout}"
+                )
+        for marker in ("+DIY_CLAUDE_CODE_VERSIONS", "+DIY_CODEX_VERSIONS"):
+            if marker in stdout:
+                raise TestFailure(
+                    f"unexpected GitHub diff {marker!r} in amp-only test:\n{stdout}"
+                )
+
+
 def main() -> int:
     test_last_two_months_cut_proposes_new_versions()
     test_no_new_versions_prints_noop_sentinel()
     test_cursor_latest_build_proposed_in_nix()
+    test_grok_current_minor_patch_proposed_in_nix()
+    test_amp_cadence_cap_proposed_in_nix()
     print("ok")
     return 0
 

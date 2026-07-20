@@ -564,6 +564,34 @@ async fn resolve_token(
     Ok(rec)
 }
 
+/// Resolve an external `st` share token for a follower **recording** RPC
+/// (`recording/moments`, `recording/seek`), reusing [`resolve_token`] — the same
+/// fail-closed token authorization the SSE permalink uses (revoked / expired /
+/// session-mismatch all reject). Returns the grant's OWNING tenant context and
+/// the [`RedactionPolicy`] derived from the grant scope, exactly like
+/// [`stream_permalink`]: external scope ⇒ [`RedactionPolicy::SecretsOnly`],
+/// internal ⇒ [`RedactionPolicy::None`].
+///
+/// The scope decision comes from the grant record (server-side), so a client
+/// cannot pass a param to downgrade redaction. Streaming/replay is a view
+/// capability, so a valid token of any mode authorizes it (resolved at
+/// [`ShareMode::View`]).
+pub(crate) async fn resolve_recording_share_policy(
+    state: &AppState,
+    session_id: &str,
+    token: &str,
+) -> ServerResult<(TenantContext, RedactionPolicy)> {
+    let rec = resolve_token(state, session_id, token, ShareMode::View).await?;
+    let grant_scope = parse_scope(&rec.scope);
+    let grant_tenant = tenant_ctx_for(&rec.tenant_id);
+    let policy = if grant_scope.is_external() {
+        RedactionPolicy::SecretsOnly
+    } else {
+        RedactionPolicy::None
+    };
+    Ok((grant_tenant, policy))
+}
+
 fn reject_to_error(rej: TokenRejection) -> ServerError {
     match rej {
         TokenRejection::SessionMismatch => {

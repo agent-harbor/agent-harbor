@@ -2524,27 +2524,56 @@ impl TaskExecutor {
 
         // Configure LLM provider environment variables if specified in the session.
         // This allows agents to connect to the LLM backend configured via REST API.
+        // Transparent request-capture agents whose native wire IGNORES base-URL
+        // overrides must NOT receive a `--llm-api` override: under
+        // `AH_REQUEST_CAPTURE` they reach the backend through the connect-redirect
+        // MITM (which rewrites the connect to their REAL provider host), so a
+        // `--llm-api=<mock>` would instead point the agent DIRECTLY at the mock
+        // origin (not in the connect-redirect host set), bypassing the MITM.
+        // Cursor is such an agent: `--llm-api` sets `CURSOR_API_ENDPOINT` to the
+        // mock and cursor-agent fails its native auth / hosted validation (exit 1)
+        // — see specs/Public/Third-Party-Agents/Cursor.md and
+        // crates/ah-cli/tests/remote_agent_matrix.rs.
+        let request_capture_active = env_vars.iter().any(|(key, value)| {
+            key == "AH_REQUEST_CAPTURE"
+                && matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on" | "required"
+                )
+        });
+        let skip_llm_api_base_url_override = request_capture_active
+            && internal_session.session.agent.agent.software == AgentSoftware::CursorCli;
         if let Some(ref llm_provider) = internal_session.session.llm_provider {
             configure_llm_provider_env_vars(
                 &internal_session.session.agent.agent.software,
                 llm_provider,
                 &mut env_vars,
             );
-            // Pass --llm-api so the launcher skips stored credential resolution
-            // (see `should_skip_stored_credentials_for_custom_llm_api` in
-            // crates/ah-cli/src/agent/start.rs). Without this, `ah <agent>` would
-            // try to load the user's registry account (e.g. ~/Library/Application
-            // Support/agent-harbor/credentials/keys/<account>/<agent>.json) and
-            // fail when the user's environment is unrelated to the REST session.
-            extra_cli_args.push("--llm-api".to_string());
-            extra_cli_args.push(llm_provider.base_url.as_str().to_string());
-            extra_cli_args.push("--llm-api-key".to_string());
-            extra_cli_args.push(llm_provider.api_key.clone());
-            info!(
-                session_id = %session_id,
-                base_url = %llm_provider.base_url,
-                "Configured LLM provider environment variables for agent"
-            );
+            if skip_llm_api_base_url_override {
+                info!(
+                    session_id = %session_id,
+                    "Cursor + transparent request capture: skipping --llm-api base-URL \
+                     override (agent reaches the backend via connect-redirect MITM, not a \
+                     base URL; --llm-api would set CURSOR_API_ENDPOINT to the mock and break \
+                     cursor's native auth)"
+                );
+            } else {
+                // Pass --llm-api so the launcher skips stored credential resolution
+                // (see `should_skip_stored_credentials_for_custom_llm_api` in
+                // crates/ah-cli/src/agent/start.rs). Without this, `ah <agent>` would
+                // try to load the user's registry account (e.g. ~/Library/Application
+                // Support/agent-harbor/credentials/keys/<account>/<agent>.json) and
+                // fail when the user's environment is unrelated to the REST session.
+                extra_cli_args.push("--llm-api".to_string());
+                extra_cli_args.push(llm_provider.base_url.as_str().to_string());
+                extra_cli_args.push("--llm-api-key".to_string());
+                extra_cli_args.push(llm_provider.api_key.clone());
+                info!(
+                    session_id = %session_id,
+                    base_url = %llm_provider.base_url,
+                    "Configured LLM provider environment variables for agent"
+                );
+            }
         }
 
         // Configurable Sudo Broker (M6): when the session's sandbox carries an

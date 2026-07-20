@@ -49,7 +49,7 @@
 //!
 //! - Gemini CLI: https://github.com/google-gemini/gemini-cli
 //!   (`packages/core/src/services/chatRecordingService.ts`,
-//!    `packages/core/src/utils/sessionUtils.ts`)
+//!   `packages/core/src/utils/sessionUtils.ts`)
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

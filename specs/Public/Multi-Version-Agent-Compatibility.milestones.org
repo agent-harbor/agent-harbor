@@ -12,9 +12,23 @@
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Every release of `claude-code` and `codex` from the last two months must have working `session_file_agreement` coverage.  A newer CLI on developer or CI runners must NOT skip the test suite silently — every installed version runs to completion against a matching `agent-requests/<tool>/<ver>/` archive, and any missing archive fails LOUDLY with actionable guidance.
+  :initiative_goals: Every release of `claude-code` and `codex` from the last two months must have working `session_file_agreement` coverage.  A newer CLI on developer or CI runners must NOT skip the test suite silently — every installed version runs to completion against its resolved `agent-requests/<tool>/<ver>/` change-point archive, and an unresolvable version fails LOUDLY with actionable guidance.
   :related_specs: [[file:Agent-Request-Fixtures.milestones.org][Agent-Request-Fixtures.milestones.org]], [[file:AH-Lib-and-Packaging.milestones.org][AH-Lib-and-Packaging.milestones.org]], [[file:Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org][Windows-Sandbox-Path-Class-Enforcement.milestones.org]], [[file:../../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
   :END:
+
+  *ADDENDUM (change-point corpus redesign).* The =agent-requests/<tool>/<version>/tools.json=
+  corpus is a CHANGE-POINT corpus: an archive is committed only where an agent's
+  canonical tool schema first CHANGES (keyed by the first version carrying the new
+  schema), not one archive per version. A version without its own archive RESOLVES to
+  the archive at the latest archived version =<== it (the schema in effect). The
+  record-arm resolver =agent_archive_dir_for= performs this resolution; the coverage
+  gate =scripts/check-agent-archive-coverage.py= enforces resolvability + no-redundancy
+  + no-junk (with a documented allowlist for non-window capability-evidence fixtures);
+  and =scripts/capture-agent-archives.sh= captures on-change over the Nix window order.
+  See [[file:Agent-Request-Fixtures.md][Agent-Request-Fixtures.md]] "Change-point corpus model".
+  The M4/M5/M6 bodies below describe the earlier one-archive-per-version phrasing and are
+  kept as historical record; the resolution semantics now supersede the literal
+  "every installed version lacks a matching archive dir → fail" wording.
 
   *Problem statement.* On 2026-07-11 the campaign to bring the Windows
   test suite green landed `e987de0c7 fix(acp-client-tests): version-
@@ -270,8 +284,9 @@
     - `justfile` gains `record-agent-archive tool version` recipe
       that (a) confirms `<InstallRoot>/<tool>/<version>/` exists (or
       symmetric for Nix), (b) invokes a new recorder binary
-      `crates/ah-agent-archive-recorder/` that spawns the CLI and
-      captures the initial tools.json + any additional per-version
+      `crates/ah-agent-archive-recorder/` (folded into the
+      `capture-agent-request-fixtures` bin in 00f9c9344) that spawns the
+      CLI and captures the initial tools.json + any additional per-version
       fixtures the tests consume.
     - Recorder writes atomically into
       `agent-requests/<tool>/<version>/` (using a tempfile + rename
@@ -615,10 +630,30 @@
      binary + vendored ripgrep/prebuilds).  Packaged via the "npm-platform"
      shape (version list from the main package; per-version, per-platform hash =
      the native package's SRI integrity).
-   - *NOT auto-enumerable (single "current" pin):* amp (``@sourcegraph/amp``
-     — continuous deploy, ~3766 versions, many/day; a discrete rolling
-     matrix is meaningless), cursor-cli and grok (no public GitHub/npm/PyPI
-     release feed; vendor CDN / installer only).
+   - *npm, per-platform native, CADENCE-CAPPED (added):* amp
+     (``@sourcegraph/amp``) — a continuous-deployment agent (~3800 published
+     builds, many per calendar day, each tagged ``0.0.<epoch>-g<sha>``).  A
+     literal "every release in 60 days" matrix would be thousands of
+     functionally-identical builds, so amp is tracked with a CADENCE CAP
+     (``AMP_WINDOW_CADENCE = "latest-per-day"``): within the trailing 60-day
+     window keep AT MOST ONE build per calendar day (the latest published that
+     day, by the npm packument ``time`` map) PLUS ``dist-tags.latest`` — bounding
+     the matrix to ~60 versions while genuinely covering the window.  The
+     runnable CLI is a per-platform native package ``@ampcode/cli-<os>-<arch>``
+     (the top-level ``@sourcegraph/amp`` wrapper depends on ``@ampcode/cli``,
+     which pulls the platform binary), so amp is packaged via the SAME
+     "npm-platform" shape as copilot (``amp-sources`` = {ver:{plat:{package,
+     integrity}}}).  amp is a non-ACP agent with no native session file, so its
+     record-arm agreement test uses ``AgreementBasis::ScenarioExpectation`` via
+     the proxy→AHR tool-event bridge (exactly like copilot/gemini/qwen).
+     CAVEAT (mirrors grok's forward-capture caveat): the committed ``amp`` slice
+     in ``nix/agent-versions.nix`` may lag the full 60-day cadence set because
+     each tracked version needs a recorded ``agent-requests/amp/<ver>`` archive
+     (coverage gate) and a per-version nix build; the add-only discovery
+     (``discover-agent-versions.py`` ``amp_diff``) grows the committed slice
+     toward the full cadence set one day at a time as archives are captured.
+   - *NOT auto-enumerable (single "current" pin):* cursor-cli and grok (no
+     public GitHub/npm/PyPI release feed; vendor CDN / installer only).
 
 ** LANDED (verified on macOS/aarch64-darwin)
 
@@ -750,8 +785,9 @@
       is per-agent integration work (how each agent is spawned / where its
       session file lives) and can only be verified by actually running the
       agents against the mock proxy.
-    - ``crates/ah-agent-archive-recorder/src/lib.rs``: add the new slugs to
-      ``SUPPORTED_TOOLS`` + the env-key match (small).
+    - ``crates/ah-agent-archive-recorder/src/lib.rs`` (folded into the
+      ``capture-agent-request-fixtures`` bin in 00f9c9344): add the new slugs
+      to ``SUPPORTED_TOOLS`` + the env-key match (small).
     - Record ``agent-requests/<agent>/<version>/tools.json`` for every
       populated version via ``just record-agent-archive <agent> <version>``
       (needs the live agent + proxy).
@@ -764,8 +800,55 @@
 
 ** FOLLOW-UPS (box-doable later; not blocking)
 
-   - *amp / cursor / grok:* keep as single "current" pins; document that they
-     are intentionally excluded from the rolling matrix.
+   - *cursor / grok (LANDED):* now on the rolling per-version matrix as
+     vendor-CDN, forward-capture agents (no release feed, no per-version dates).
+     Cursor tracks the latest install-page lab build; grok tracks a bounded
+     recent slice of the current minor (=x.ai/cli/stable= + a =grok-<minor>.<N>=
+     probe, since xAI purges old minors). See ``scripts/agent_versions_common.py``
+     (=CURSOR_*= / =GROK_*=) and the grok M21 milestone in
+     [[file:Grok-Build-Integration.milestones.org][Grok-Build-Integration]].
+     *Cursor record-arm (LANDED):* the per-version
+     ``session_file_agreement_cursor`` matrix now drives the REAL cursor-agent on
+     the ``AgreementBasis::ScenarioExpectation`` basis (pinned via
+     ``AH_CURSOR_BINARY`` / ``AH_INSTALLED_CURSOR_VERSIONS``).  Cursor is UNIQUE
+     among the ScenarioExpectation agents: it speaks its own Connect/protobuf wire
+     (=agent.v1.AgentService/RunSSE=) and IGNORES base-URL overrides, so its mock
+     reachability is the PRODUCTION transparent connect-redirect MITM
+     (=AH_REQUEST_CAPTURE= + per-session loopback TLS MITM + CA injection) engaged
+     on the REST direct-launcher path — the SAME machinery
+     ``crates/ah-cli/tests/remote_agent_matrix.rs`` uses over ``ah agent start``,
+     forwarded here through the REST server's per-agent env.  The =cursor_proto=
+     mock backend broadcasts each served AgentService Write onto the notification
+     socket the proxy→AHR bridge consumes, so the AHR reproduces cursor's genuine
+     tool activity (Blocked count = 0; the ScenarioExpectation assertion actually
+     fires: expected ``file_editor`` == AHR ``write_file`` under the shared
+     whole-file-write capability alias).  ARCHIVE MODEL: cursor emits NO
+     OpenAI/Anthropic-shaped =tools= request on the wire (client-side tool schema),
+     so it CANNOT produce a request archive the way amp/copilot do; it is EXPLICITLY
+     EXEMPT from the request-archive coverage gate
+     (``scripts/check-agent-archive-coverage.py`` =EXEMPT_TOOLS=, logged at lint
+     time) and pinned with ``agent_archive_dir: None``.  Cursor's NATIVE-session
+     read/write (recoverable native session file) remains the SW5 blocker — cursor
+     has no parseable native session-event file to watch, so the record-arm
+     agreement is asserted via the proxy→AHR broadcast, not a native file.
+   - *amp (LANDED):* now on the rolling per-version matrix as a CADENCE-CAPPED
+     npm agent.  amp deploys continuously (~3800 builds, many/day), so a literal
+     "every release in 60 days" matrix is unrunnable; instead the cadence cap
+     ``AMP_WINDOW_CADENCE = "latest-per-day"`` keeps AT MOST ONE build per
+     calendar day (the latest published that day, from the npm packument
+     ``time`` map) PLUS ``dist-tags.latest``, bounding the matrix to ~60
+     versions.  amp is packaged via the copilot "npm-platform" shape
+     (``@ampcode/cli-<os>-<arch>`` native packages; ``amp-sources`` in
+     ``nix/agent-versions.nix``), discovered by ``discover-agent-versions.py``
+     ``amp_diff`` (add-only) and pruned by ``update-agent-versions.py``
+     ``apply_amp_nix_updates``, and drives the record-arm agreement test with
+     ``AgreementBasis::ScenarioExpectation`` via the proxy→AHR bridge (like
+     copilot/gemini/qwen).  See ``scripts/agent_versions_common.py`` (=AMP_*=).
+     CAVEAT (mirrors grok's forward-capture caveat): the committed ``amp`` slice
+     may lag the full 60-day cadence set — each tracked version needs a recorded
+     ``agent-requests/amp/<ver>`` archive (coverage gate) + a per-version nix
+     build, and CI's add-only discovery grows the committed slice one day at a
+     time as archives are captured.
    - *M8x automation (LANDED):* ``.github/workflows/update-agent-versions.yml``
      now passes its ``agents`` dispatch input through to
      ``update-agent-versions.py --agents`` and its PR summary reports every
