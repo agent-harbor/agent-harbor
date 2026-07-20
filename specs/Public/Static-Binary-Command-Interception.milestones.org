@@ -504,10 +504,18 @@
       developer on~ → prefer the daemon). Build the observer that authorizes each
       exec against the same allowlist the Linux path uses and DENIES a disallowed
       exec. NOT CI-runnable (SIP/AMFI/boot-args are machine-global, need a Recovery
-      reboot → use a dedicated SIP-off runner/VM; Apple-Silicon needs
-      Reduced/Permissive Security via ~bputil~ first). This is the recommended way
-      to iterate on Tier 3 while the production entitlement request is in Apple's
-      queue — see the strategy doc Tier 3 "SIP-off self-signed dev path".
+      reboot). Host can be a **Tart VM, not dedicated hardware** (researched
+      2026-07-20): an Apple-Silicon Virtualization.framework guest has its own
+      INDEPENDENT SIP state — ~tart run <vm> --recovery~ → ~csrutil disable~ →
+      reboot → ~nvram boot-args="amfi_get_out_of_my_way=0x1"~ →
+      ~systemextensionsctl developer on~; a self-signed ES client / FSKit ext are
+      USERSPACE system extensions so the only hard VF limit (loading unsigned
+      KEXTs) does not apply. Host SIP stays on. We already run such a guest
+      (~macos-tahoe-base~, macOS 26). Go/no-go still needs empirical confirmation
+      on macOS 26 (that ~es_new_client()~ succeeds post-~csrutil disable~ and the
+      AMFI boot-arg survives reboot). This is the recommended way to iterate on
+      Tier 3 while the production entitlement request is in Apple's queue — see the
+      strategy doc Tier 3 "SIP-off self-signed dev path" + "Where to run it".
 *** Verification
     - [X] ~macho_sniff~ flags a real static / hardened Mach-O as immune and a
       normal dynamic Mach-O as not-immune (native tests on Apple-Silicon).
@@ -526,5 +534,9 @@
       DYLD/library-validation/~mach_vm_remap~ blocks; and reproducing the team's
       static-Go SIP-off inject). Same evidence detail as §Empirical validation;
       fold superseding results back into the table + tier decisions. See the
-      strategy doc's §Outstanding. NOT feasible on the SIP-on dev host — needs a
-      SIP-off machine.
+      strategy doc's §Outstanding. Not runnable on the SIP-on dev host directly,
+      but the SIP-off environment can be a **Tart VM** (independent per-guest SIP:
+      ~tart run --recovery~ → ~csrutil disable~ → reboot), not dedicated hardware —
+      no sacrificial physical Mac needed. (Injecting into a guest process to test
+      the inject matrix is fine; unsigned-KEXT loading is the only VF limit and is
+      not exercised here.)

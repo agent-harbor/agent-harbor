@@ -4,7 +4,7 @@ status: Strategy chosen (tiered); Tier-1 guard implementable now; Tier-4 inject 
 last_updated: 2026-07-20
 ---
 
-<!-- cspell:ignore ptrace seccomp EXC dyld DYLD interpose fishhook entitlement notarize notarizable amfi AMFI SIP posix mach vm thread pid gettask debugserver Mach-O dylib LC dylinker DYLINKER MH svc csrutil xnu KERN codesign codesigned Darwin arm mmap sw uid usleep fptr spawnattr otool TeamIdentifier dvvv gta adhoc FsKit bputil systemextensionsctl nvram Ikram Wardle systemextension libEndpointSecurity libbsm -->
+<!-- cspell:ignore ptrace seccomp EXC dyld DYLD interpose fishhook entitlement notarize notarizable amfi AMFI SIP posix mach vm thread pid gettask debugserver Mach-O dylib LC dylinker DYLINKER MH svc csrutil xnu KERN codesign codesigned Darwin arm mmap sw uid usleep fptr spawnattr otool TeamIdentifier dvvv gta adhoc FsKit bputil systemextensionsctl nvram Ikram Wardle systemextension libEndpointSecurity libbsm Tart Tahoe khronokernel auxKC OVMF OpenCore Packer -->
 
 # Static-Binary Command Interception on macOS
 
@@ -254,8 +254,15 @@ notarized third-party binary.
 re-run the entire status matrix on a **SIP-off** machine and record the deltas,
 because several gates are SIP-sensitive and the SIP-off answer is what governs a
 developer-workstation deployment (and reconciles the team's separate,
-not-yet-reproduced-here static-Go-inject-on-SIP-off report). Specifically verify,
-SIP-off:
+not-yet-reproduced-here static-Go-inject-on-SIP-off report).
+
+**The SIP-off host can be a Tart VM, not dedicated hardware (researched
+2026-07-20).** An Apple-Silicon Tart / Virtualization.framework guest has its own
+independent SIP state, disabled from the guest's recoveryOS (`tart run
+--recovery` → `csrutil disable` → reboot; `nvram boot-args="amfi_get_out_of_my_way=0x1"`
+for the AMFI-sensitive cases) — the host's SIP stays on. See the Tier 3 "Where to
+run it" note for the full recipe and the userspace-vs-kext caveat. This is the
+practical way to run this whole matrix. Specifically verify, SIP-off:
 
 - **All six §Empirical-validation cases** — re-run the entitlement × target
   matrix and note which gates relax (in particular whether the private
@@ -364,6 +371,28 @@ developer on` — so for local dev the **standalone root daemon is strictly
   Patrick Wardle ES writeups for the AMFI/private-entitlement specifics.) This is
   the **recommended way to prototype and iterate on the Tier 3 observer** while the
   production entitlement request is in Apple's queue.
+
+  **Where to run it — a Tart VM works, no dedicated hardware needed (researched
+  2026-07-20).** The SIP-off host can be an **Apple-Silicon Tart /
+  Virtualization.framework guest** (we already run one — `macos-tahoe-base`,
+  macOS 26, arm64), so this needs no sacrificial physical Mac. A VF guest has its
+  **own, independent** SIP / `csr-active-config` state (it does _not_ inherit the
+  host's — the host's SIP can stay on), settable from the guest's own recoveryOS:
+  `tart run <vm> --recovery` → Terminal → `csrutil disable` → reboot → `sudo nvram
+  boot-args="amfi_get_out_of_my_way=0x1"` → `systemextensionsctl developer on`.
+  A self-signed ES client and unsigned FSKit extensions are **userspace system
+  extensions / daemons**, so the one hard VF limitation — loading unsigned **kernel
+  extensions** (Apple: auxKC kexts "aren't supported on macOS VMs", FB17890643) —
+  does **not** block them. (The x86 QEMU+OpenCore guest can also fully disable
+  SIP/AMFI via its OpenCore `config.plist` NVRAM — `csr-active-config=FF0F0000` +
+  `boot-args` — but it is TCG-slow on an Apple-Silicon host and is the wrong arch;
+  use it only as a fallback on an x86 Linux/KVM box.) Sources: Cirrus Labs Tart
+  Packer `recovery` builder param ("useful for disabling SIP automatically");
+  khronokernel + steven-michaud AS-VM writeups (tested to macOS 26.0.1); Apple DTS
+  "test ES in a VM". **Go/no-go still needs empirical confirmation on our macOS-26
+  guest** (see §Outstanding): that after `csrutil disable`, a self-signed
+  `es_new_client()` returns success (not `ERR_NOT_PERMITTED`) and the AMFI
+  boot-arg survives a guest reboot.
 
 - **Tier 4 — cross-process inject (for `get-task-allow` targets; works SIP-on).**
   The (c) mechanism. **Empirically re-validated (§Empirical validation):** the
