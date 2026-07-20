@@ -36,6 +36,7 @@ use ah_rest_api_contract::{
 };
 use ah_rest_server::ServerConfig;
 use ah_rest_server::dependencies::{DefaultServerDependencies, TaskController};
+use ah_rest_server::grantee_resolver::StubGranteeResolver;
 use ah_rest_server::handlers::running_agent::{RunningAgentInputRequest, post_input};
 use ah_rest_server::handlers::sessions::downgrade_session_participant;
 use ah_rest_server::handlers::sharing::{
@@ -135,8 +136,12 @@ fn make_task_request() -> CreateTaskRequest {
     }
 }
 
-/// Build an in-memory AppState with a recording live-delivery controller.
-async fn build_state() -> (AppState, Arc<RecordingController>) {
+/// Build an in-memory AppState with a recording live-delivery controller and a
+/// [`StubGranteeResolver`] the test configures to the grantee authority it needs
+/// (org-context M3 S4: authority is resolved server-side — never from a header).
+/// The stub defaults to `owner` (unrestricted, holds `task.steer`), so the owner
+/// mints and a full driver drives; a test caps a grantee via `stub.set_authority`.
+async fn build_state() -> (AppState, Arc<RecordingController>, Arc<StubGranteeResolver>) {
     let config = ServerConfig {
         database_path: ":memory:".to_string(),
         ..Default::default()
@@ -146,14 +151,11 @@ async fn build_state() -> (AppState, Arc<RecordingController>) {
         .await
         .expect("deps")
         .into_state();
-    // Org-context M3 S2: install the interim header resolver so these direct
-    // handler tests keep driving authority through the `x-ah-*` header seam
-    // until Stage 4 removes it (production uses the header-free resolver).
-    state.grantee_resolver =
-        Arc::new(ah_rest_server::grantee_resolver::HeaderGranteeResolver::new());
+    let stub = Arc::new(StubGranteeResolver::owner());
+    state.grantee_resolver = stub.clone();
     let controller = Arc::new(RecordingController::default());
     state.task_controller = Some(controller.clone());
-    (state, controller)
+    (state, controller, stub)
 }
 
 async fn create_running_session(state: &AppState) -> String {
@@ -185,17 +187,11 @@ async fn mint_grant(state: &AppState, session_id: &str, body: Value) -> String {
     resp["token"].as_str().expect("token").to_string()
 }
 
-/// The org-context header seam for a grantee: authenticated + bound + task.steer
-/// (a full driver).
-fn driver_headers(user_id: &str, task_steer: bool) -> HeaderMap {
+/// The attribution header for a grantee action (`x-ah-user-id` only — authority
+/// is resolved server-side by the stub, not from any header).
+fn actor_headers(user_id: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert("x-ah-user-id", HeaderValue::from_str(user_id).unwrap());
-    headers.insert("x-ah-authenticated", HeaderValue::from_static("true"));
-    headers.insert("x-ah-bound-identity", HeaderValue::from_static("true"));
-    headers.insert(
-        "x-ah-task-steer",
-        HeaderValue::from_static(if task_steer { "true" } else { "false" }),
-    );
     headers
 }
 
@@ -233,7 +229,7 @@ async fn drive(
 /// drive path (`/join` + `/drive`) and `Session::deliver_as`.
 #[tokio::test]
 async fn e2e_co_driver_message_reaches_agent_attributed() {
-    let (state, controller) = build_state().await;
+    let (state, controller, _stub) = build_state().await;
     let session_id = create_running_session(&state).await;
 
     let token = mint_grant(
@@ -254,7 +250,7 @@ async fn e2e_co_driver_message_reaches_agent_attributed() {
             q
         }),
         Extension(RequestPrincipal(None)),
-        driver_headers("bob", true),
+        actor_headers("bob"),
     )
     .await
     .expect("join");
@@ -270,7 +266,7 @@ async fn e2e_co_driver_message_reaches_agent_attributed() {
         &state,
         &session_id,
         &token,
-        driver_headers("bob", true),
+        actor_headers("bob"),
         "please cover the empty-input case",
         Some("Bob"),
     )
@@ -306,7 +302,7 @@ async fn e2e_co_driver_message_reaches_agent_attributed() {
 /// each attributed.
 #[tokio::test]
 async fn test_co_driver_messages_delivered_in_order() {
-    let (state, controller) = build_state().await;
+    let (state, controller, _stub) = build_state().await;
     let session_id = create_running_session(&state).await;
 
     let token = mint_grant(
@@ -341,7 +337,7 @@ async fn test_co_driver_messages_delivered_in_order() {
         &state,
         &session_id,
         &token,
-        driver_headers("bob", true),
+        actor_headers("bob"),
         "and cover the empty-input case",
         Some("Bob"),
     )
@@ -392,7 +388,7 @@ async fn test_co_driver_messages_delivered_in_order() {
 /// a grantee holding it can.
 #[tokio::test]
 async fn test_drive_requires_task_steer_grant() {
-    let (state, _controller) = build_state().await;
+    let (state, _controller, stub) = build_state().await;
     let session_id = create_running_session(&state).await;
 
     let token = mint_grant(
@@ -402,12 +398,14 @@ async fn test_drive_requires_task_steer_grant() {
     )
     .await;
 
-    // Grantee WITHOUT task.steer → drive input is refused (capped at suggest).
+    // Grantee WITHOUT task.steer (resolved server-side) → drive input is refused
+    // (capped at suggest). The `x-ah-*` attribution header cannot self-certify it.
+    stub.set_authority(StubGranteeResolver::authenticated_authority(false));
     let err = drive(
         &state,
         &session_id,
         &token,
-        driver_headers("carol", false),
+        actor_headers("carol"),
         "let me steer",
         Some("Carol"),
     )
@@ -419,11 +417,12 @@ async fn test_drive_requires_task_steer_grant() {
     );
 
     // Grantee WITH task.steer → drive succeeds.
+    stub.set_authority(StubGranteeResolver::authenticated_authority(true));
     let Json(resp) = drive(
         &state,
         &session_id,
         &token,
-        driver_headers("dave", true),
+        actor_headers("dave"),
         "let me steer",
         Some("Dave"),
     )
@@ -437,7 +436,7 @@ async fn test_drive_requires_task_steer_grant() {
 /// rejected as drive input.
 #[tokio::test]
 async fn test_owner_downgrade_removes_drive_capability() {
-    let (state, _controller) = build_state().await;
+    let (state, _controller, _stub) = build_state().await;
     let session_id = create_running_session(&state).await;
 
     let token = mint_grant(
@@ -452,7 +451,7 @@ async fn test_owner_downgrade_removes_drive_capability() {
         &state,
         &session_id,
         &token,
-        driver_headers("bob", true),
+        actor_headers("bob"),
         "first steering message",
         Some("Bob"),
     )
@@ -475,7 +474,7 @@ async fn test_owner_downgrade_removes_drive_capability() {
         &state,
         &session_id,
         &token,
-        driver_headers("bob", true),
+        actor_headers("bob"),
         "second steering message",
         Some("Bob"),
     )

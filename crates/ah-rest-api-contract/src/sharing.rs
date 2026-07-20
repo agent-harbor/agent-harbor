@@ -997,44 +997,34 @@ pub fn parse_ah_scheme_share(url: &str) -> Result<ParsedShare, PermalinkParseErr
     })
 }
 
-/// The grantee identity carried on the `x-ah-*` header seam for the join / drive
-/// / suggest actions (`sharing.rs` handlers read `x-ah-user-id`,
-/// `x-ah-authenticated`, `x-ah-bound-identity`, `x-ah-task-steer`).
+/// The grantee's **attribution** identity for the join / drive / suggest actions.
 ///
-/// **Identity policy (single-user OSS default).** [`GranteeIdentity::default`]
-/// and [`GranteeIdentity::for_local_user`] set `authenticated = bound_identity =
-/// task_steer = true` so a `drive` token can drive out of the box — the server's
-/// `effective_capability` intersection then yields full `drive`. A **view** join
-/// sends *no* identity headers (the `st` token is the sole authorization); only
-/// join / drive / suggest attach this payload.
+/// Authorization is NOT carried here: the server resolves the grantee's authority
+/// entirely from the authenticated principal (the bearer token) + the workspace
+/// `.ah/org/org.toml`, and — for the single-user OSS default — from the solo
+/// default that authorizes drive/mint out of the box. This payload only supplies
+/// the `x-ah-user-id` attribution header (who to record as the actor); it can
+/// never elevate a caller's capability. A **view** join sends *no* identity at
+/// all (the `st` token is the sole authorization).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GranteeIdentity {
     /// The grantee's `ah_user_id` (attributes every steering / suggesting action).
     pub user_id: String,
-    /// The grantee is authenticated (signed in). Drive / suggest require this.
-    pub authenticated: bool,
-    /// The grantee resolves to a bound person (not an untrusted identity).
-    pub bound_identity: bool,
-    /// The grantee's org role holds `task.steer` — required for full drive.
-    pub task_steer: bool,
 }
 
 impl GranteeIdentity {
-    /// The single-user OSS local grantee: fully authenticated, bound, and holding
-    /// `task.steer`, so a drive token drives immediately. `user_id` attributes
-    /// the grantee's actions.
+    /// A local grantee attributed to `user_id`. Authority is not asserted here —
+    /// locally the solo default authorizes drive/suggest; against a hosted server
+    /// the caller's authenticated principal does.
     pub fn for_local_user(user_id: impl Into<String>) -> Self {
         Self {
             user_id: user_id.into(),
-            authenticated: true,
-            bound_identity: true,
-            task_steer: true,
         }
     }
 }
 
 impl Default for GranteeIdentity {
-    /// A local user with a freshly generated `user_id` (see [`Self::for_local_user`]).
+    /// A local grantee with a freshly generated `user_id` (see [`Self::for_local_user`]).
     fn default() -> Self {
         Self::for_local_user(uuid::Uuid::new_v4().simple().to_string())
     }
@@ -1421,13 +1411,11 @@ mod tests {
     }
 
     #[test]
-    fn grantee_identity_local_default_can_drive() {
+    fn grantee_identity_carries_attribution_user_id() {
         let id = GranteeIdentity::for_local_user("alice");
         assert_eq!(id.user_id, "alice");
-        assert!(id.authenticated && id.bound_identity && id.task_steer);
 
         let d = GranteeIdentity::default();
-        assert!(d.authenticated && d.bound_identity && d.task_steer);
         assert!(!d.user_id.is_empty());
     }
 

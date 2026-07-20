@@ -9,13 +9,13 @@
 //! drive the session from the TUI composer; this test proves the two network seams
 //! the CLI's input-dispatch drains onto, via the exact [`RestClient`] calls
 //! (`resolve_shared_as`, `join_shared`, `drive_shared`, `submit_suggestion`) the
-//! CLI makes, each carrying a [`GranteeIdentity`]:
+//! CLI makes, each carrying an attribution-only [`GranteeIdentity`]:
 //!
 //! * **drive** — `join_shared` registers the joiner on the roster (`joined`, the
 //!   announcement names them) and `drive_shared` DELIVERS the message to the live
 //!   agent framed `[from: X (guest)]` (reuses the M8 attributed-delivery
-//!   assertions). Resolving the drive token **anonymously** caps it at `view`,
-//!   which is why the CLI resolves *with* the grantee identity.
+//!   assertions). Authority is resolved server-side; against the single-user
+//!   default the solo default authorizes drive — no `x-ah-*` header is sent.
 //! * **suggest** — `submit_suggestion` ENQUEUES a proposal as `Pending` and it is
 //!   NOT delivered to the agent until an owner approves (reuses the M9
 //!   moderated-driving assertion).
@@ -165,10 +165,10 @@ async fn spawn_server() -> (
         .await
         .expect("deps")
         .into_state();
-    // Org-context M3 S2: install the interim header resolver so these tests keep
-    // driving authority through the `x-ah-*` header seam until Stage 4.
-    state.grantee_resolver =
-        Arc::new(ah_rest_server::grantee_resolver::HeaderGranteeResolver::new());
+    // Org-context M3 S4: keep the production header-free `DefaultGranteeResolver`.
+    // The joiner authenticates with the default (single-user) tenant and no
+    // principal, so the solo default authorizes drive/suggest out of the box —
+    // no `x-ah-*` authority header is (or can be) sent.
     let controller = Arc::new(RecordingController::default());
     state.task_controller = Some(controller.clone());
 
@@ -243,19 +243,21 @@ async fn drive_joiner_registers_and_delivers_attributed() {
     .await;
 
     let client = RestClient::from_url(&base, AuthConfig::default()).expect("client");
-    // The single-user OSS default identity is fully authorized (authenticated +
-    // bound + task.steer), exactly like `for_local_user`.
+    // `GranteeIdentity` now carries attribution only (`x-ah-user-id`); authority
+    // comes from the server. Locally, the single-user solo default authorizes
+    // drive without any identity header.
     let identity = GranteeIdentity::for_local_user("bob");
 
-    // Resolving a drive token ANONYMOUSLY caps it at view — which is why the CLI
-    // resolves WITH the grantee identity.
+    // Even resolving the drive token WITHOUT any identity yields drive here: the
+    // solo default (default tenant, no principal) authorizes it server-side. This
+    // is the S4 behavior change — a client can no longer self-certify authority.
     let anon = client.resolve_shared(&session_id, &token, None).await.expect("anon resolve");
     assert_eq!(
         anon.mode,
-        ShareMode::View,
-        "an anonymous resolve of a drive token is capped at view"
+        ShareMode::Drive,
+        "the solo default authorizes drive server-side (no header needed)"
     );
-    // Resolving WITH the identity yields the true effective drive capability.
+    // Resolving WITH the attribution identity yields the same effective drive.
     let descriptor = client
         .resolve_shared_as(&session_id, &token, Some(ShareMode::Drive), Some(&identity))
         .await
@@ -263,7 +265,7 @@ async fn drive_joiner_registers_and_delivers_attributed() {
     assert_eq!(
         descriptor.mode,
         ShareMode::Drive,
-        "resolving with a full identity yields drive"
+        "resolving with the attribution identity yields drive"
     );
 
     // Register on the roster (the CLI does this BEFORE streaming for drive).

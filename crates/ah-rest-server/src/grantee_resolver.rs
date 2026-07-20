@@ -17,10 +17,11 @@
 //! (`ah-org-context`) and the DB chat-binding table — it reads **no** request
 //! headers.
 //!
-//! [`HeaderGranteeResolver`] is the interim, test-only resolver that reproduces
-//! the old header behavior so the existing `session_sharing_*` tests keep passing
-//! this stage (the header code in `sharing.rs` is not deleted until Stage 4). It
-//! is compiled only under `#[cfg(any(test, feature = "dev-headers"))]`.
+//! [`StubGranteeResolver`] (test-support only) returns a caller-configured
+//! `(WorkspaceRole, OrgContextAuthority2)` so the `session_sharing_*` handler
+//! tests can assert authority-dependent behavior WITHOUT any request headers —
+//! it is the clean successor to the interim header resolver retired in Stage 4.
+//! It is compiled only under `#[cfg(any(test, feature = "test-support"))]`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -29,7 +30,6 @@ use ah_local_db::{DEFAULT_TENANT_ID, Database, TenantContext};
 use ah_org_context::OrgContextAuthority2;
 use ah_rest_api_contract::org::RequestCategory;
 use ah_rest_api_contract::sharing::WorkspaceRole;
-use axum::http::HeaderMap;
 
 use crate::auth::Claims;
 
@@ -43,9 +43,9 @@ use crate::auth::Claims;
 /// [`ah_rest_api_contract::sharing::effective_capability`] (via
 /// [`OrgContextAuthority2::to_org_authority`]).
 ///
-/// `headers` is threaded through only for the interim
-/// [`HeaderGranteeResolver`]; the production [`DefaultGranteeResolver`] ignores
-/// it entirely.
+/// Authorization derives entirely from the authenticated principal + the
+/// workspace `.ah/org/org.toml` (+ DB chat bindings): **no** request header is
+/// consulted, so a client cannot self-certify its authority.
 #[async_trait::async_trait]
 pub trait GranteeResolver: Send + Sync {
     /// Resolve `(caller_role, grantee_authority)` for one share request.
@@ -55,7 +55,6 @@ pub trait GranteeResolver: Send + Sync {
         tenant: &TenantContext,
         project: Option<&str>,
         workspace_root: Option<&Path>,
-        headers: &HeaderMap,
     ) -> (WorkspaceRole, OrgContextAuthority2);
 }
 
@@ -153,7 +152,6 @@ impl GranteeResolver for DefaultGranteeResolver {
         tenant: &TenantContext,
         project: Option<&str>,
         workspace_root: Option<&Path>,
-        _headers: &HeaderMap,
     ) -> (WorkspaceRole, OrgContextAuthority2) {
         // 1. Solo / out-of-box OSS default: the single-user default tenant with no
         //    authenticated principal owns its own sessions and holds every grant
@@ -213,79 +211,90 @@ impl GranteeResolver for DefaultGranteeResolver {
     }
 }
 
-// ── Interim test-only header resolver ────────────────────────────────────────
+// ── Test-support stub resolver ───────────────────────────────────────────────
 //
-// Reproduces the pre-Stage-2 `caller_role` / `grantee_authority` header reading
-// so the existing `session_sharing_*` tests (which drive the handlers with an
-// `x-ah-*` `HeaderMap`, over HTTP or directly) keep passing while the header
-// code in `sharing.rs` awaits deletion in Stage 4. Compiled only for tests /
-// the `dev-headers` feature; production wiring never installs it.
+// The clean successor to the retired interim header resolver: a resolver that
+// returns a caller-configured `(WorkspaceRole, OrgContextAuthority2)`, so the
+// `session_sharing_*` handler tests can assert authority-dependent behavior
+// WITHOUT any request header. Compiled only for tests / the `test-support`
+// feature; production wiring never installs it. Interior mutability lets a test
+// vary the resolved authority between successive (serialized) requests to one
+// server — e.g. minting as an owner, then attempting drive as a capped grantee.
 
-/// Interim resolver that reads the caller role and grantee authority from the
-/// legacy `x-ah-*` request headers. Test/dev only.
-#[cfg(any(test, feature = "dev-headers"))]
-#[derive(Debug, Default, Clone, Copy)]
-pub struct HeaderGranteeResolver;
+/// Test-support resolver that returns a caller-configured caller role + grantee
+/// authority, independent of any request header. Test/`test-support` only.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug)]
+pub struct StubGranteeResolver {
+    inner: std::sync::Mutex<(WorkspaceRole, OrgContextAuthority2)>,
+}
 
-#[cfg(any(test, feature = "dev-headers"))]
-impl HeaderGranteeResolver {
-    /// Construct the interim header resolver.
-    pub fn new() -> Self {
-        Self
+#[cfg(any(test, feature = "test-support"))]
+impl StubGranteeResolver {
+    /// A resolver fixed to a caller role and grantee authority.
+    pub fn with(role: WorkspaceRole, authority: OrgContextAuthority2) -> Self {
+        Self {
+            inner: std::sync::Mutex::new((role, authority)),
+        }
+    }
+
+    /// The owner/solo default: caller is `Owner` (may mint) and the grantee
+    /// authority is unrestricted (holds every grant, so a drive token drives).
+    pub fn owner() -> Self {
+        let authority = OrgContextAuthority2::unrestricted();
+        Self::with(authority.workspace_role, authority)
+    }
+
+    /// Replace both the caller role and grantee authority.
+    pub fn set(&self, role: WorkspaceRole, authority: OrgContextAuthority2) {
+        *self.inner.lock().unwrap() = (role, authority);
+    }
+
+    /// Replace only the grantee authority, leaving the caller role unchanged (so
+    /// a prior owner mint stays valid while a later drive/suggest is capped).
+    pub fn set_authority(&self, authority: OrgContextAuthority2) {
+        self.inner.lock().unwrap().1 = authority;
+    }
+
+    /// Replace only the caller role, leaving the grantee authority unchanged.
+    pub fn set_role(&self, role: WorkspaceRole) {
+        self.inner.lock().unwrap().0 = role;
+    }
+
+    /// An authenticated + bound grantee authority, holding `task.steer` (and thus
+    /// `Operator`) when `task_steer` is set — otherwise a bound `Viewer` with no
+    /// grants (capped at suggest). Mirrors the authority a resolved principal
+    /// carries; the test names the outcome without building the struct directly.
+    pub fn authenticated_authority(task_steer: bool) -> OrgContextAuthority2 {
+        OrgContextAuthority2 {
+            workspace_role: if task_steer {
+                WorkspaceRole::Operator
+            } else {
+                WorkspaceRole::Viewer
+            },
+            authenticated: true,
+            bound_identity: true,
+            grants: if task_steer {
+                [RequestCategory::TaskSteer].into_iter().collect()
+            } else {
+                Default::default()
+            },
+            wildcard: false,
+        }
     }
 }
 
-#[cfg(any(test, feature = "dev-headers"))]
-fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    headers.get(name).and_then(|v| v.to_str().ok())
-}
-
-#[cfg(any(test, feature = "dev-headers"))]
-fn header_bool(headers: &HeaderMap, name: &str) -> bool {
-    header_str(headers, name).is_some_and(|v| {
-        let v = v.trim();
-        v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("yes")
-    })
-}
-
-#[cfg(any(test, feature = "dev-headers"))]
+#[cfg(any(test, feature = "test-support"))]
 #[async_trait::async_trait]
-impl GranteeResolver for HeaderGranteeResolver {
+impl GranteeResolver for StubGranteeResolver {
     async fn resolve(
         &self,
         _principal: Option<&Claims>,
         _tenant: &TenantContext,
         _project: Option<&str>,
         _workspace_root: Option<&Path>,
-        headers: &HeaderMap,
     ) -> (WorkspaceRole, OrgContextAuthority2) {
-        // Caller workspace role (default `owner`; an unparseable value degrades to
-        // `owner`, matching the pre-Stage-2 default-when-absent behavior).
-        let role = match header_str(headers, "x-ah-workspace-role") {
-            None => WorkspaceRole::Owner,
-            Some(raw) => WorkspaceRole::parse(raw).unwrap_or(WorkspaceRole::Owner),
-        };
-
-        // Grantee org-context authority from the three bool headers. `holds` maps
-        // through `grants.contains(TaskSteer)`, so `to_org_authority()` yields the
-        // same `OrgContextAuthority` the old `grantee_authority(headers)` did.
-        let steer = header_bool(headers, "x-ah-task-steer");
-        let authority = OrgContextAuthority2 {
-            workspace_role: if steer {
-                WorkspaceRole::Operator
-            } else {
-                WorkspaceRole::Viewer
-            },
-            authenticated: header_bool(headers, "x-ah-authenticated"),
-            bound_identity: header_bool(headers, "x-ah-bound-identity"),
-            grants: if steer {
-                [RequestCategory::TaskSteer].into_iter().collect()
-            } else {
-                Default::default()
-            },
-            wildcard: false,
-        };
-        (role, authority)
+        self.inner.lock().unwrap().clone()
     }
 }
 
@@ -358,15 +367,7 @@ ah_user_ids = ["acct-rita"]
     #[tokio::test]
     async fn solo_default_is_owner_and_unrestricted() {
         let r = resolver().await;
-        let (role, auth) = r
-            .resolve(
-                None,
-                &TenantContext::default(),
-                None,
-                None,
-                &HeaderMap::new(),
-            )
-            .await;
+        let (role, auth) = r.resolve(None, &TenantContext::default(), None, None).await;
         assert_eq!(role, WorkspaceRole::Owner);
         assert!(role.can_mint_share());
         assert!(
@@ -386,7 +387,6 @@ ah_user_ids = ["acct-rita"]
                 &tenant("11111111-1111-1111-1111-111111111111"),
                 None,
                 None,
-                &HeaderMap::new(),
             )
             .await;
         assert_eq!(role, WorkspaceRole::Viewer);
@@ -408,7 +408,6 @@ ah_user_ids = ["acct-rita"]
                 &tenant("11111111-1111-1111-1111-111111111111"),
                 None,
                 Some(dir.path()),
-                &HeaderMap::new(),
             )
             .await;
         assert_eq!(role, WorkspaceRole::Operator);
@@ -439,7 +438,6 @@ ah_user_ids = ["acct-rita"]
                 &tenant(tenant_id),
                 None,
                 Some(dir.path()),
-                &HeaderMap::new(),
             )
             .await;
         assert_eq!(role, WorkspaceRole::Operator);
@@ -460,7 +458,6 @@ ah_user_ids = ["acct-rita"]
                 &tenant("33333333-3333-3333-3333-333333333333"),
                 None,
                 Some(dir.path()),
-                &HeaderMap::new(),
             )
             .await;
         assert_eq!(role, WorkspaceRole::Viewer);
@@ -482,7 +479,6 @@ ah_user_ids = ["acct-rita"]
                 &tenant("44444444-4444-4444-4444-444444444444"),
                 None,
                 Some(dir.path()),
-                &HeaderMap::new(),
             )
             .await;
         assert_eq!(role, WorkspaceRole::Viewer);
@@ -502,39 +498,10 @@ ah_user_ids = ["acct-rita"]
                 &tenant("55555555-5555-5555-5555-555555555555"),
                 None,
                 Some(dir.path()),
-                &HeaderMap::new(),
             )
             .await;
         assert_eq!(role, WorkspaceRole::Operator);
         assert!(auth.holds(RequestCategory::TaskSteer));
         assert!(auth.bound_identity);
-    }
-
-    // The interim header resolver reproduces the legacy header behavior.
-    #[tokio::test]
-    async fn header_resolver_reads_legacy_headers() {
-        let r = HeaderGranteeResolver::new();
-        let mut headers = HeaderMap::new();
-        headers.insert("x-ah-workspace-role", "viewer".parse().unwrap());
-        headers.insert("x-ah-authenticated", "true".parse().unwrap());
-        headers.insert("x-ah-bound-identity", "true".parse().unwrap());
-        headers.insert("x-ah-task-steer", "true".parse().unwrap());
-        let (role, auth) = r.resolve(None, &TenantContext::default(), None, None, &headers).await;
-        assert_eq!(role, WorkspaceRole::Viewer);
-        assert!(!role.can_mint_share());
-        let org_auth = auth.to_org_authority();
-        assert!(org_auth.authenticated && org_auth.bound_identity && org_auth.holds_task_steer);
-
-        // Absent role header ⇒ owner default.
-        let (role, _) = r
-            .resolve(
-                None,
-                &TenantContext::default(),
-                None,
-                None,
-                &HeaderMap::new(),
-            )
-            .await;
-        assert_eq!(role, WorkspaceRole::Owner);
     }
 }

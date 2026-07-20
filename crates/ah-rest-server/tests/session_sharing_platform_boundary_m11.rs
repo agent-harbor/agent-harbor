@@ -512,11 +512,11 @@ async fn build_state(config: ServerConfig) -> (AppState, Arc<RecordingController
         .await
         .expect("deps")
         .into_state();
-    // Org-context M3 Stage 3: the suggestion handlers derive suggester authority
-    // from `state.grantee_resolver`. Install the interim header resolver so this
-    // header-driven boundary test keeps its `x-ah-*` seam until Stage 4.
+    // Org-context M3 S4: authority is resolved server-side (never from a header).
+    // The boundary tests here mint/drive/suggest as the owner, so the stub's
+    // default `owner` (unrestricted, holds task.steer) authorizes every action.
     state.grantee_resolver =
-        Arc::new(ah_rest_server::grantee_resolver::HeaderGranteeResolver::new());
+        Arc::new(ah_rest_server::grantee_resolver::StubGranteeResolver::owner());
     let controller = Arc::new(RecordingController::default());
     state.task_controller = Some(controller.clone());
     (state, controller)
@@ -560,18 +560,17 @@ async fn mint_grant(
 }
 
 fn viewer_headers(user_id: &str) -> HeaderMap {
+    // Attribution only (`x-ah-user-id`): authority is resolved server-side.
     let mut h = HeaderMap::new();
     h.insert("x-ah-user-id", HeaderValue::from_str(user_id).unwrap());
-    h.insert("x-ah-authenticated", HeaderValue::from_static("true"));
     h
 }
 
 fn driver_headers(user_id: &str) -> HeaderMap {
+    // Attribution only (`x-ah-user-id`): the driver's task.steer authority is
+    // resolved server-side by the stub, not asserted by a header.
     let mut h = HeaderMap::new();
     h.insert("x-ah-user-id", HeaderValue::from_str(user_id).unwrap());
-    h.insert("x-ah-authenticated", HeaderValue::from_static("true"));
-    h.insert("x-ah-bound-identity", HeaderValue::from_static("true"));
-    h.insert("x-ah-task-steer", HeaderValue::from_static("true"));
     h
 }
 
@@ -790,11 +789,10 @@ async fn e2e_share_actions_audited_across_modes() {
     )
     .await
     .expect("mint suggest");
+    // Carol (attribution only): a suggester on the suggest grant. With no
+    // approval policy her proposal is held for a human regardless of authority.
     let mut carol = HeaderMap::new();
     carol.insert("x-ah-user-id", HeaderValue::from_static("carol"));
-    carol.insert("x-ah-authenticated", HeaderValue::from_static("true"));
-    carol.insert("x-ah-bound-identity", HeaderValue::from_static("true"));
-    carol.insert("x-ah-task-steer", HeaderValue::from_static("false"));
     let (_s, Json(submitted)) = submit_suggestion(
         Extension(tenant.clone()),
         Extension(RequestPrincipal(None)),

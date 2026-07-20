@@ -30,25 +30,24 @@
 //! pre-mint preview; every mint/open/view/revoke is audited; the minted link
 //! uses the M5-configured origin and fails closed on a bad external origin.
 //!
-//! The **effective-capability intersection with org context** is a *framework*
-//! (`effective_capability`): per-mode drive/suggest **enforcement** lands with
-//! M8/M9, and the [[Organizational-Context]] role grants it intersects with do
-//! not exist yet (M3 confirmed). Likewise, the OSS server has **no owner-vs-
-//! grantee RBAC identity** (`TenantContext` is tenant-only), so the caller's
-//! workspace role and the grantee's org-context authority are read from request
-//! headers as an explicit seam that a real identity resolver will replace. The
-//! *decisions* those inputs feed (`WorkspaceRole::can_mint_share`,
-//! `authorize_token`, `effective_capability`) are real and unit-tested.
+//! The **effective-capability intersection with org context** is enforced via
+//! `effective_capability`. The caller's workspace role and the grantee's
+//! org-context authority are resolved **server-side** by
+//! [`crate::grantee_resolver::GranteeResolver`], bound to the authenticated
+//! principal + the workspace `.ah/org/org.toml` — there is NO request-header
+//! seam, so a client cannot self-certify its authority. The *decisions* those
+//! inputs feed (`WorkspaceRole::can_mint_share`, `authorize_token`,
+//! `effective_capability`) are real and unit-tested.
 
 use ah_local_db::{
     AuditEventStore, AuditEventType, CreateAuditEventParams, FsOperation, ShareGrantRecord,
     ShareGrantStore, TenantContext, TenantId,
 };
 use ah_rest_api_contract::sharing::{
-    ApprovalPolicy, MintShareRequest, MintShareResponse, OrgContextAuthority, ShareGrant,
-    ShareListResponse, ShareMode, SharePreviewResponse, ShareScope, SharedViewDescriptor,
-    TokenClaims, TokenRejection, WorkspaceRole, authorize_token, check_mint, effective_capability,
-    resolve_origins, visibility_preview,
+    ApprovalPolicy, MintShareRequest, MintShareResponse, ShareGrant, ShareListResponse, ShareMode,
+    SharePreviewResponse, ShareScope, SharedViewDescriptor, TokenClaims, TokenRejection,
+    WorkspaceRole, authorize_token, check_mint, effective_capability, resolve_origins,
+    visibility_preview,
 };
 // The joiner response DTOs live in the contract crate so the rest-client can
 // deserialize them; re-export here to preserve the existing
@@ -79,76 +78,26 @@ use crate::session_delivery::deliver_to_session_as;
 use crate::share_metering::{ShareOpenEvent, ShareParticipantClass};
 use crate::state::AppState;
 
-// ── Header seams (legacy; superseded by the server-side GranteeResolver) ──────
+// ── Attribution seam ─────────────────────────────────────────────────────────
 //
-// Org-context M3 Stage 2 replaced the request-header authorization seam with the
-// server-side [`crate::grantee_resolver::GranteeResolver`] bound to the
-// authenticated principal. The header helpers below are retained (unused by
-// production) only so the interim `HeaderGranteeResolver` — and the existing
-// header-driven sharing tests it backs — behave identically until Stage 4
-// deletes this seam. Production no longer reads `x-ah-workspace-role`,
-// `x-ah-authenticated`, `x-ah-bound-identity`, or `x-ah-task-steer`.
+// Authorization is resolved server-side (see the module docs); the only request
+// header the share handlers still read is `x-ah-user-id`, and only for
+// **attribution** (who to record as the actor / created_by when no authenticated
+// principal is present). It never influences an authorization decision.
 
-/// Header the caller's workspace role is read from (legacy seam; unused by
-/// production — the `GranteeResolver` derives the role from the principal).
-#[allow(dead_code)]
-const HDR_WORKSPACE_ROLE: &str = "x-ah-workspace-role";
-/// Header naming the minting owner (`ah_user_id`), when known. Still consulted as
-/// the actor-id fallback when no authenticated principal is present.
+/// Header naming the acting user (`ah_user_id`), when known. Consulted only as
+/// the actor-id attribution fallback when no authenticated principal is present.
 const HDR_USER_ID: &str = "x-ah-user-id";
-/// Org-context seam: the grantee is authenticated (signed in). Legacy; unused by
-/// production.
-#[allow(dead_code)]
-const HDR_AUTHENTICATED: &str = "x-ah-authenticated";
-/// Org-context seam: the grantee resolves to a bound person. Legacy; unused by
-/// production.
-#[allow(dead_code)]
-const HDR_BOUND_IDENTITY: &str = "x-ah-bound-identity";
-/// Org-context seam: the grantee's org role holds `task.steer`. Legacy; unused by
-/// production.
-#[allow(dead_code)]
-const HDR_TASK_STEER: &str = "x-ah-task-steer";
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-/// Legacy seam helper; unused by production (retained for Stage 4 removal).
-#[allow(dead_code)]
-fn header_bool(headers: &HeaderMap, name: &str) -> bool {
-    header_str(headers, name).is_some_and(|v| {
-        let v = v.trim();
-        v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("yes")
-    })
-}
-
-/// Resolve the caller's workspace role from the seam header (default `owner`).
-/// Legacy; unused by production (the `GranteeResolver` supplies the role).
-#[allow(dead_code)]
-fn caller_role(headers: &HeaderMap) -> ServerResult<WorkspaceRole> {
-    match header_str(headers, HDR_WORKSPACE_ROLE) {
-        None => Ok(WorkspaceRole::Owner),
-        Some(raw) => WorkspaceRole::parse(raw)
-            .ok_or_else(|| ServerError::BadRequest(format!("unknown workspace role {raw:?}"))),
-    }
-}
-
-/// Resolve the grantee's org-context authority from the seam headers. Legacy;
-/// unused by production (the `GranteeResolver` supplies the authority).
-#[allow(dead_code)]
-fn grantee_authority(headers: &HeaderMap) -> OrgContextAuthority {
-    OrgContextAuthority {
-        authenticated: header_bool(headers, HDR_AUTHENTICATED),
-        bound_identity: header_bool(headers, HDR_BOUND_IDENTITY),
-        holds_task_steer: header_bool(headers, HDR_TASK_STEER),
-    }
-}
-
-// ── Server-side authorization (org-context M3 Stage 2) ───────────────────────
+// ── Server-side authorization (org-context M3) ───────────────────────────────
 
 /// The acting identity for a request: the authenticated principal's subject when
-/// present, falling back to the legacy `x-ah-user-id` header (still used by the
-/// interim header seam / single-user callers). `None` when neither is present.
+/// present, falling back to the `x-ah-user-id` attribution header (single-user
+/// callers). `None` when neither is present.
 fn actor_id(principal: &RequestPrincipal, headers: &HeaderMap) -> Option<String> {
     principal
         .0
@@ -159,27 +108,19 @@ fn actor_id(principal: &RequestPrincipal, headers: &HeaderMap) -> Option<String>
 
 /// Resolve the caller workspace role + grantee org-context authority for a
 /// request against `session`'s workspace root, via the installed
-/// [`crate::grantee_resolver::GranteeResolver`]. Production reads the
-/// authenticated principal + `.ah/org/org.toml`; the interim resolver reads the
-/// legacy headers.
+/// [`crate::grantee_resolver::GranteeResolver`] (the authenticated principal +
+/// `.ah/org/org.toml`). No request header is consulted.
 async fn resolve_grantee(
     state: &AppState,
     principal: &RequestPrincipal,
     tenant: &TenantContext,
     session: &InternalSession,
-    headers: &HeaderMap,
 ) -> (WorkspaceRole, ah_org_context::OrgContextAuthority2) {
     let workspace_root = std::path::Path::new(session.session.workspace.mount_path.as_str());
     let project = principal.0.as_ref().and_then(|claims| claims.project_id.as_deref());
     state
         .grantee_resolver
-        .resolve(
-            principal.0.as_ref(),
-            tenant,
-            project,
-            Some(workspace_root),
-            headers,
-        )
+        .resolve(principal.0.as_ref(), tenant, project, Some(workspace_root))
         .await
 }
 
@@ -374,8 +315,7 @@ pub async fn mint_share(
 
     // Baseline: minting requires >= operator on the workspace. The caller's role
     // is resolved server-side from the authenticated principal + org context.
-    let (role, _authority) =
-        resolve_grantee(&state, &principal, &tenant_ctx, &internal, &headers).await;
+    let (role, _authority) = resolve_grantee(&state, &principal, &tenant_ctx, &internal).await;
     let actor = actor_id(&principal, &headers);
     if !role.can_mint_share() {
         audit_share(
@@ -527,11 +467,9 @@ pub async fn list_shares(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Extension(principal): Extension<RequestPrincipal>,
-    headers: HeaderMap,
 ) -> ServerResult<Json<ShareListResponse>> {
     let internal = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-    let (role, _authority) =
-        resolve_grantee(&state, &principal, &tenant_ctx, &internal, &headers).await;
+    let (role, _authority) = resolve_grantee(&state, &principal, &tenant_ctx, &internal).await;
     if !role.can_mint_share() {
         return Err(ServerError::Forbidden(format!(
             "listing shares requires at least operator on the workspace; caller holds {role:?}"
@@ -558,8 +496,7 @@ pub async fn revoke_share(
     // Confirm the session belongs to the caller's tenant (and get its workspace
     // root for the org-context role resolution) before authorizing the revoke.
     let internal = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-    let (role, _authority) =
-        resolve_grantee(&state, &principal, &tenant_ctx, &internal, &headers).await;
+    let (role, _authority) = resolve_grantee(&state, &principal, &tenant_ctx, &internal).await;
     if !role.can_mint_share() {
         return Err(ServerError::Forbidden(format!(
             "revoking a share requires at least operator on the workspace; caller holds {role:?}"
@@ -667,8 +604,7 @@ pub async fn resolve_shared(
     // Drive/suggest are never anonymous: intersect the grant mode with the
     // grantee's org-context authority resolved server-side from the authenticated
     // principal (framework; per-mode enforcement is M8/M9).
-    let (_role, authority) =
-        resolve_grantee(&state, &principal, &grant_tenant, &internal, &headers).await;
+    let (_role, authority) = resolve_grantee(&state, &principal, &grant_tenant, &internal).await;
     let effective = effective_capability(granted_mode, authority.to_org_authority());
 
     // External scopes force redaction on the grantee stream.
@@ -844,8 +780,7 @@ async fn authorize_drive(
     // identity holding `task.steer`; otherwise it caps at suggest and drive input
     // is refused (M9 owns the suggestion queue).
     let granted_mode = ShareMode::parse(&rec.mode).unwrap_or(ShareMode::View);
-    let (_role, authority) =
-        resolve_grantee(state, principal, &grant_tenant, &internal, headers).await;
+    let (_role, authority) = resolve_grantee(state, principal, &grant_tenant, &internal).await;
     let effective = effective_capability(granted_mode, authority.to_org_authority());
     if effective != ShareMode::Drive {
         audit_share(

@@ -271,14 +271,10 @@ impl MockServerDependencies {
                 .unwrap_or_default(),
         );
         let db_for_m2 = Arc::clone(&db);
-        // Org-Context M3 (Stage 2): the mock/E2E AppState installs the interim
-        // header-reading resolver (under test / `dev-headers`, on by default) so
-        // the existing `x-ah-*`-driven sharing tests stay green; a header-free
-        // build falls back to the production resolver.
-        #[cfg(any(test, feature = "dev-headers"))]
-        let grantee_resolver: Arc<dyn crate::grantee_resolver::GranteeResolver> =
-            Arc::new(crate::grantee_resolver::HeaderGranteeResolver::new());
-        #[cfg(not(any(test, feature = "dev-headers")))]
+        // Org-Context M3: the mock/E2E AppState installs the production
+        // header-free `DefaultGranteeResolver` (principal + workspace org.toml).
+        // A test that needs a specific caller role / grantee authority injects a
+        // `StubGranteeResolver` via `MockServerDependencies::with_grantee_resolver`.
         let grantee_resolver: Arc<dyn crate::grantee_resolver::GranteeResolver> = Arc::new(
             crate::grantee_resolver::DefaultGranteeResolver::new(Arc::clone(&db)),
         );
@@ -492,6 +488,17 @@ impl MockServerDependencies {
             state,
             mock_control_state,
         })
+    }
+
+    /// Override the grantee/authority resolver (org-context M3 test injection
+    /// point). Tests install a [`crate::grantee_resolver::StubGranteeResolver`]
+    /// to assert authority-dependent behavior without any request header.
+    pub fn with_grantee_resolver(
+        mut self,
+        resolver: Arc<dyn crate::grantee_resolver::GranteeResolver>,
+    ) -> Self {
+        self.state.grantee_resolver = resolver;
+        self
     }
 
     pub fn into_state(self) -> AppState {
@@ -1798,14 +1805,10 @@ impl RealAgentDependencies {
             crate::dependencies::build_initial_channel_router_from_store(channel_store.as_ref())
                 .await;
         let db_for_m2 = Arc::clone(&db);
-        // Org-Context M3 (Stage 2): the mock/E2E AppState installs the interim
-        // header-reading resolver (under test / `dev-headers`, on by default) so
-        // the existing `x-ah-*`-driven sharing tests stay green; a header-free
-        // build falls back to the production resolver.
-        #[cfg(any(test, feature = "dev-headers"))]
-        let grantee_resolver: Arc<dyn crate::grantee_resolver::GranteeResolver> =
-            Arc::new(crate::grantee_resolver::HeaderGranteeResolver::new());
-        #[cfg(not(any(test, feature = "dev-headers")))]
+        // Org-Context M3: the mock/E2E AppState installs the production
+        // header-free `DefaultGranteeResolver` (principal + workspace org.toml).
+        // A test that needs a specific caller role / grantee authority injects a
+        // `StubGranteeResolver` via `MockServerDependencies::with_grantee_resolver`.
         let grantee_resolver: Arc<dyn crate::grantee_resolver::GranteeResolver> = Arc::new(
             crate::grantee_resolver::DefaultGranteeResolver::new(Arc::clone(&db)),
         );

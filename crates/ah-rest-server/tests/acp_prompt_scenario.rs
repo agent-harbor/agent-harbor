@@ -322,7 +322,7 @@ async fn spawn_terminal_test_server(controller: TestTaskController) -> (String, 
         sudo_approvals: ah_rest_server::sudo_approvals::SudoApprovalBridge::new(),
         domain_approvals: ah_rest_server::domain_approvals::DomainApprovalBridge::new(),
         grantee_resolver: std::sync::Arc::new(
-            ah_rest_server::grantee_resolver::HeaderGranteeResolver::new(),
+            ah_rest_server::grantee_resolver::StubGranteeResolver::owner(),
         ),
     };
 

@@ -38,17 +38,17 @@
 //!
 //! ## What is enforced vs. framework
 //!
-//! The queue, delivery, nested attribution, and audit are **real**. As of
-//! org-context M3 Stage 3 the *effective authority* + *auto-approval* + the M3
-//! messaging grant set are derived from the resolved principal (+ the workspace
-//! `.ah/org/org.toml`) through [`crate::grantee_resolver::GranteeResolver`] — the
-//! same server-side seam `sharing.rs` uses — instead of the trusted
-//! `x-ah-authenticated` / `x-ah-bound-identity` / `x-ah-task-steer` /
-//! `x-ah-granted-categories` request headers. The *decisions* those inputs feed
+//! The queue, delivery, nested attribution, and audit are **real**. The
+//! *effective authority* + *auto-approval* + the M3 messaging grant set are
+//! derived from the resolved principal (+ the workspace `.ah/org/org.toml`)
+//! through [`crate::grantee_resolver::GranteeResolver`] — the same server-side
+//! seam `sharing.rs` uses. There is NO request-header authority seam: a client
+//! cannot self-certify that it is authenticated / bound / holds `task.steer` or
+//! any request-category grant. The *decisions* those inputs feed
 //! ([`effective_capability`], [`resolve_auto_approval`], [`evaluate_message_policy`])
-//! are unchanged pure logic; only their INPUT source moved from client headers to
-//! the resolver. The legacy header code is retained (dead) until Stage 4 deletes
-//! it, and the interim `HeaderGranteeResolver` keeps the header-driven tests green.
+//! are unchanged pure logic; only their INPUT source is the resolver. The only
+//! headers still read are `x-ah-user-id` / `x-ah-approver-name`, and only for
+//! attribution (the actor / approver display name).
 
 use ah_local_db::{
     AuditEventStore, AuditEventType, CreateAuditEventParams, FsOperation, NewSessionSuggestion,
@@ -84,37 +84,21 @@ use crate::middleware::tenant::RequestPrincipal;
 use crate::session_delivery::deliver_to_session_as;
 use crate::state::AppState;
 
-// ── Header seams (shared vocabulary with M6/M8 `sharing.rs`) ──────────────────
+// ── Attribution headers (authorization is resolved server-side) ──────────────
+//
+// Authority is derived from the resolved principal + `.ah/org/org.toml` via
+// `state.grantee_resolver`; NO request header influences an authorization
+// decision. The two headers below are attribution-only.
 
+/// The acting user (`ah_user_id`) — the actor / suggester attribution fallback
+/// when no authenticated principal is present.
 const HDR_USER_ID: &str = "x-ah-user-id";
-// Org-context M3 Stage 3 de-trusts these header seams: the suggester's
-// authenticated / bound / holds-grant authority now comes from the resolved
-// principal via `state.grantee_resolver`, not these headers. Retained (dead)
-// until Stage 4 deletes the header vocabulary entirely.
-#[allow(dead_code)]
-const HDR_AUTHENTICATED: &str = "x-ah-authenticated";
-#[allow(dead_code)]
-const HDR_BOUND_IDENTITY: &str = "x-ah-bound-identity";
-/// The grantee's org role holds `task.steer` — the steering request-category
-/// grant. On the drive link this gates full drive; here it is the *authority*
-/// that makes a suggester's proposal auto-approvable.
-#[allow(dead_code)]
-const HDR_TASK_STEER: &str = "x-ah-task-steer";
 /// The approver's display name for the nested attribution header (`approved by
 /// <name>`). Defaults to the approver's user id, or `owner`.
 const HDR_APPROVER_NAME: &str = "x-ah-approver-name";
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
-}
-
-// Retained (dead) until Stage 4: authority no longer reads bool headers.
-#[allow(dead_code)]
-fn header_bool(headers: &HeaderMap, name: &str) -> bool {
-    header_str(headers, name).is_some_and(|v| {
-        let v = v.trim();
-        v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("yes")
-    })
 }
 
 fn now_secs() -> i64 {
@@ -297,14 +281,13 @@ async fn resolve_suggester(
     category: RequestCategory,
     display_override: Option<&str>,
 ) -> ServerResult<ResolvedSuggester> {
-    // De-trust (org-context M3 Stage 3): the suggester's authenticated / bound /
-    // holds-grant authority is derived from the resolved principal (+ the
-    // workspace `.ah/org/org.toml`) through the same `state.grantee_resolver`
-    // that `sharing.rs` uses — no longer from the `x-ah-authenticated` /
-    // `x-ah-bound-identity` / `x-ah-task-steer` request headers. `holds_grant`
-    // is bound to the PROPOSAL's request `category`, so a role holding
-    // `product.decision` carries decision authority on a product proposal but a
-    // contributor's thumbs-up is only sentiment.
+    // The suggester's authenticated / bound / holds-grant authority is derived
+    // from the resolved principal (+ the workspace `.ah/org/org.toml`) through the
+    // same `state.grantee_resolver` that `sharing.rs` uses — NEVER from a request
+    // header. `holds_grant` is bound to the PROPOSAL's request `category`, so a
+    // role holding `product.decision` carries decision authority on a product
+    // proposal but a contributor's thumbs-up is only sentiment. The only header
+    // read is `x-ah-user-id`, and only for the suggester's attribution id.
     let header_user_id = header_str(headers, HDR_USER_ID).map(str::to_string);
     let project = principal.0.as_ref().and_then(|c| c.project_id.as_deref());
 
@@ -326,7 +309,6 @@ async fn resolve_suggester(
                 &grant_tenant,
                 project,
                 Some(workspace_root),
-                headers,
             )
             .await;
 
@@ -374,7 +356,6 @@ async fn resolve_suggester(
                 tenant_ctx,
                 project,
                 Some(workspace_root),
-                headers,
             )
             .await;
         let suggester_authority = authority.to_suggester_authority(category);
@@ -1037,7 +1018,6 @@ pub async fn post_agent_message(
     axum::Extension(principal): axum::Extension<RequestPrincipal>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
-    headers: HeaderMap,
     Json(req): Json<InboundAgentMessageRequest>,
 ) -> ServerResult<(StatusCode, Json<InboundAgentMessageResponse>)> {
     let internal = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
@@ -1049,11 +1029,10 @@ pub async fn post_agent_message(
     }
     let display = req.display_name.clone().unwrap_or_else(|| req.from.clone());
 
-    // De-trust (org-context M3 Stage 3): the request categories the sending
-    // session may invoke are the resolved principal's grant set (via the same
-    // `state.grantee_resolver` as the suggest capability cap) — NOT the trusted
-    // `x-ah-granted-categories` header. An under-granted category ⇒ the policy
-    // engine returns `HoldForApproval`, routing the message into the queue.
+    // The request categories the sending session may invoke are the resolved
+    // principal's grant set (via `state.grantee_resolver`), NOT any request
+    // header. An under-granted category ⇒ the policy engine returns
+    // `HoldForApproval`, routing the message into the queue.
     let project = principal.0.as_ref().and_then(|c| c.project_id.as_deref());
     let workspace_root = std::path::Path::new(internal.session.workspace.mount_path.as_str());
     let (_, authority) = state
@@ -1063,7 +1042,6 @@ pub async fn post_agent_message(
             &tenant_ctx,
             project,
             Some(workspace_root),
-            &headers,
         )
         .await;
     let granted: Vec<String> = authority.grants.iter().map(|c| c.as_str().to_string()).collect();

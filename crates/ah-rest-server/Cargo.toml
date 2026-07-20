@@ -11,17 +11,17 @@ authors.workspace = true
 repository.workspace = true
 
 [features]
-# `dev-headers` compiles the interim `HeaderGranteeResolver` (the M3 org-context
-# S2 test seam that reads `x-ah-*` request headers) and makes the mock/E2E
-# `AppState` default to it so the existing header-driven sharing tests stay green
-# while the production `DefaultGranteeResolver` (which reads NO headers) is wired
-# in. It is ON by default so the standard test/build/clippy commands exercise the
-# interim resolver without an extra flag; a production build can strip it with
-# `--no-default-features` (the mock AppState then falls back to the header-free
-# `DefaultGranteeResolver`). The production dependency builder never installs the
-# header resolver regardless of this feature.
-default = ["dev-headers"]
-dev-headers = []
+# `test-support` compiles the `StubGranteeResolver` (org-context M3: the
+# test-only resolver that returns a caller-configured `(WorkspaceRole,
+# OrgContextAuthority2)` so the `session_sharing_*` handler tests can assert
+# authority-dependent behavior WITHOUT any request header) and the
+# `MockServerDependencies::with_grantee_resolver` injection point. It is ON by
+# default so the standard test/build/clippy commands see the stub without an
+# extra flag; a production build can strip it with `--no-default-features`. The
+# production `DefaultGranteeResolver` (which reads NO headers) is always the wired
+# default regardless of this feature.
+default = ["test-support"]
+test-support = []
 zfs = ["ah-fs-snapshots/zfs"]
 btrfs = ["ah-fs-snapshots/btrfs"]
 embeddings = ["ah-semantic-index/fastembed"]

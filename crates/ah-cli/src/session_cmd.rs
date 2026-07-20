@@ -291,11 +291,12 @@ pub struct SessionJoinArgs {
     /// `ah session view --predict-threshold-ms`.
     #[arg(long, default_value_t = 15)]
     pub predict_threshold_ms: u64,
-    /// The grantee identity (`ah_user_id`) that attributes every steering
-    /// (`drive`) / proposal (`suggest`) action taken from the joined session. When
-    /// omitted, a sensible local identity is used (`$USER`, else a generated id) —
-    /// the single-user OSS default is fully authorized (authenticated + bound +
-    /// `task.steer`), so a `drive` link drives out of the box.
+    /// Attribution only: the `ah_user_id` recorded against every steering
+    /// (`drive`) / proposal (`suggest`) action taken from the joined session (the
+    /// display name / audit actor). It does NOT assert authority — the capability
+    /// comes from the caller's authenticated principal (locally, the solo default
+    /// authorizes drive/suggest). When omitted, a local identity is used (`$USER`,
+    /// else a generated id).
     #[arg(long = "as", value_name = "USER")]
     pub as_user: Option<String>,
 }
@@ -1228,14 +1229,15 @@ pub async fn join_from_open_url(config: &Config, url: String) -> Result<()> {
 ///   composed prompt is dispatched to the network — `drive` steers the agent via
 ///   `POST /shared/{id}/drive` (attributed `[from: X (guest)]`), `suggest`
 ///   enqueues a proposal via `POST /sessions/{id}/suggestions` (delivered only
-///   after the owner approves). Both carry the grantee identity headers.
+///   after the owner approves). Both carry the caller's bearer plus an
+///   `x-ah-user-id` attribution header — no authority header.
 ///
 /// The effective interactive capability is read from `descriptor.mode` — the
 /// server's `effective_capability` *after* intersecting the grant with the
-/// grantee's org context — which is why the descriptor is resolved **with** the
-/// grantee identity (`resolve_shared_as`); an anonymous resolve caps drive/suggest
-/// at view. `--read-only` may only DOWNGRADE the effective mode to view; it never
-/// upgrades, and the `--mode` hint is never trusted over the resolved descriptor.
+/// grantee's server-resolved org-context authority (the authenticated principal;
+/// locally, the solo default). `--read-only` may only DOWNGRADE the effective
+/// mode to view; it never upgrades, and the `--mode` hint is never trusted over
+/// the resolved descriptor.
 #[allow(clippy::too_many_arguments)]
 async fn join_remote_share(
     _config: &Config,
@@ -1263,10 +1265,11 @@ async fn join_remote_share(
     // input-dispatch thread (`RestClient` is cheaply cloneable and `Send`).
     let client = Arc::new(target.rest_client().clone());
 
-    // The grantee identity that attributes every steering / proposal action. The
-    // single-user OSS default (`for_local_user`) is fully authorized
-    // (authenticated + bound + task.steer), so a `drive` token yields full drive.
-    // `--as <user>` overrides; otherwise fall back to `$USER`, then a generated id.
+    // The grantee's ATTRIBUTION identity (`x-ah-user-id`) — who to record as the
+    // actor. It asserts no authority: locally the solo default authorizes
+    // drive/suggest; against a hosted server the caller's authenticated principal
+    // does. `--as <user>` overrides; otherwise fall back to `$USER`, then a
+    // generated id.
     let identity = match as_user
         .filter(|s| !s.trim().is_empty())
         .or_else(|| std::env::var("USER").ok().filter(|s| !s.trim().is_empty()))

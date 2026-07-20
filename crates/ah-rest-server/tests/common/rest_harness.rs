@@ -215,7 +215,7 @@ impl RestHarness {
             sudo_approvals: ah_rest_server::sudo_approvals::SudoApprovalBridge::new(),
             domain_approvals: ah_rest_server::domain_approvals::DomainApprovalBridge::new(),
             grantee_resolver: std::sync::Arc::new(
-                ah_rest_server::grantee_resolver::HeaderGranteeResolver::new(),
+                ah_rest_server::grantee_resolver::StubGranteeResolver::owner(),
             ),
             suggestion_notifier: None,
             share_meter: None,

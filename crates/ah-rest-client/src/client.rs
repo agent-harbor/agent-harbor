@@ -515,12 +515,13 @@ impl RestClient {
 
     // ── `ah session join` — shared-session joiner (Session-Sharing M6/M8/M9) ──
     //
-    // Identity-header policy: `resolve_shared` / `stream_shared_events` are the
-    // **view** path — the `st` capability token is the sole authorization and no
-    // identity headers are sent. `join_shared` / `drive_shared` /
-    // `submit_suggestion` attach the four `x-ah-*` grantee identity headers (see
-    // [`GranteeIdentity`]); the single-user OSS default identity is fully
-    // authenticated/bound/`task.steer`, so a drive token drives out of the box.
+    // Identity policy: `resolve_shared` / `stream_shared_events` are the **view**
+    // path — the `st` capability token is the sole authorization. `join_shared` /
+    // `drive_shared` / `submit_suggestion` attach the caller's bearer plus an
+    // `x-ah-user-id` **attribution** header (see [`GranteeIdentity`]); they carry
+    // NO authority header. Authority is the server's to decide from the
+    // authenticated principal + org context — and, for the single-user OSS
+    // default, the solo default authorizes drive out of the box.
 
     /// Resolve a shared permalink into its scoped [`SharedViewDescriptor`]
     /// (`GET /api/v1/shared/{id}?st={token}[&mode=...]`). The `st` token is the
@@ -537,13 +538,12 @@ impl RestClient {
     }
 
     /// Resolve a shared permalink into its scoped [`SharedViewDescriptor`],
-    /// sending the grantee identity headers so the server's
-    /// `effective_capability` intersection yields the grantee's **true** mode.
-    /// This matters for `suggest` / `drive` joins: a drive/suggest token resolved
-    /// *anonymously* is capped at `view` (drive/suggest are never anonymous), so
-    /// `ah session join` passes the local grantee identity here to learn the real
-    /// interactive capability. `identity: None` is the anonymous view resolve
-    /// (the `st` token is the sole authorization — see [`Self::resolve_shared`]).
+    /// sending the caller's bearer + the `x-ah-user-id` attribution header. The
+    /// resolved `descriptor.mode` reflects the server-derived effective capability
+    /// (from the authenticated principal + org context; locally, the solo default
+    /// authorizes drive/suggest). No authority header is sent — the identity is
+    /// attribution only. `identity: None` is the plain view resolve (the `st`
+    /// token is the sole authorization — see [`Self::resolve_shared`]).
     pub async fn resolve_shared_as(
         &self,
         session_id: &str,
@@ -667,8 +667,11 @@ impl RestClient {
     }
 
     /// Build the request headers for a grantee action: the client's own auth
-    /// headers (to satisfy any tenant middleware) plus the four `x-ah-*` grantee
-    /// identity seam headers the drive/suggest handlers read.
+    /// headers (the real bearer — the sole authority credential a hosted grantee
+    /// presents) plus the `x-ah-user-id` **attribution** header. No authority
+    /// headers are sent: the server derives the grantee's capability from the
+    /// authenticated principal + org context (locally, the solo default), never
+    /// from a client-supplied header.
     fn identity_headers(
         &self,
         identity: &ah_rest_api_contract::sharing::GranteeIdentity,
@@ -678,19 +681,6 @@ impl RestClient {
             HeaderName::from_static("x-ah-user-id"),
             HeaderValue::from_str(&identity.user_id)
                 .map_err(|e| RestClientError::Auth(e.to_string()))?,
-        );
-        let flag = |b: bool| HeaderValue::from_static(if b { "true" } else { "false" });
-        headers.insert(
-            HeaderName::from_static("x-ah-authenticated"),
-            flag(identity.authenticated),
-        );
-        headers.insert(
-            HeaderName::from_static("x-ah-bound-identity"),
-            flag(identity.bound_identity),
-        );
-        headers.insert(
-            HeaderName::from_static("x-ah-task-steer"),
-            flag(identity.task_steer),
         );
         Ok(headers)
     }
