@@ -53,7 +53,7 @@ pub fn new_branch_owner_id() -> String {
 /// concrete branch id, written back as the intent identity (R2). Idempotent by
 /// token via [`ResourceIntentStore::provision`].
 pub async fn provision_branch_intent<F, Fut>(
-    store: &ResourceIntentStore<'_>,
+    store: &ResourceIntentStore,
     owner_id: &str,
     provider: LedgerProvider,
     allocate: F,
@@ -85,7 +85,7 @@ where
 /// absent. If it still lists, the intent is left non-terminal so the
 /// reconciler/reaper retries. Returns whether the branch was confirmed gone.
 pub async fn terminate_branch_intent<F, Fut>(
-    store: &ResourceIntentStore<'_>,
+    store: &ResourceIntentStore,
     intent_id: &str,
     delete_and_confirm_gone: F,
 ) -> Result<bool>
@@ -109,7 +109,7 @@ where
 /// Find the active intent whose recorded handle is `branch_id` (the AgentFS
 /// branch id written back at R2), if any.
 pub async fn find_branch_intent(
-    store: &ResourceIntentStore<'_>,
+    store: &ResourceIntentStore,
     provider: LedgerProvider,
     branch_id: &str,
 ) -> Result<Option<ResourceIntent>> {

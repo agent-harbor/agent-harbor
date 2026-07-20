@@ -332,10 +332,7 @@ impl ListArgs {
     }
 
     /// Fetch starting-point records, optionally filtered by repository URL.
-    async fn fetch_records(
-        &self,
-        store: &StartingPointStore<'_>,
-    ) -> Result<Vec<StartingPointRecord>> {
+    async fn fetch_records(&self, store: &StartingPointStore) -> Result<Vec<StartingPointRecord>> {
         let records = if let Some(ref repo_filter) = self.repo {
             store
                 .list_by_repo(repo_filter)
@@ -697,7 +694,7 @@ impl StatusArgs {
     pub async fn run_with_provider_and_store(
         &self,
         provider: &dyn StartingPointProvider,
-        store: &StartingPointStore<'_>,
+        store: &StartingPointStore,
     ) -> Result<()> {
         let stats = provider
             .storage_stats()

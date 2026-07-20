@@ -648,7 +648,7 @@ mod tests {
 
     /// Seed a branch + a `running` intent whose recorded identity is
     /// `disk-<branch>` (the shape [`FakeReestablishProvider`] inventories).
-    async fn seed_running_intent(store: &ResourceIntentStore<'_>, branch: &str) -> String {
+    async fn seed_running_intent(store: &ResourceIntentStore, branch: &str) -> String {
         store.ensure_branch(branch).await.expect("ensure branch");
         let plan = ResourceIntentPlan {
             branch_id: branch.to_string(),

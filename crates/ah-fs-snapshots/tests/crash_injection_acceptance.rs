@@ -271,11 +271,7 @@ fn res(identity: &str, branch: Option<&str>, ct: Option<SystemTime>) -> Discover
 /// Seed a branch + a `running` intent whose recorded identity is `identity`
 /// (composes the real M1 write-ahead `provision`: R1 commit → create → R2
 /// write-back).
-async fn seed_running_intent(
-    store: &ResourceIntentStore<'_>,
-    branch: &str,
-    identity: &str,
-) -> String {
+async fn seed_running_intent(store: &ResourceIntentStore, branch: &str, identity: &str) -> String {
     store.ensure_branch(branch).await.expect("ensure branch");
     let plan = ResourceIntentPlan {
         branch_id: branch.to_string(),

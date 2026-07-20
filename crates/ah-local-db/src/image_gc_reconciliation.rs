@@ -110,14 +110,17 @@ struct RecordImageGcReconciliationRun {
 
 /// Store for tenant-scoped image-GC reconciliation outcomes.
 #[derive(Clone)]
-pub struct ImageGcReconciliationStore<'a> {
-    pool: &'a AnyPool,
-    tenant: &'a TenantContext,
+pub struct ImageGcReconciliationStore {
+    pool: AnyPool,
+    tenant: TenantContext,
 }
 
-impl<'a> ImageGcReconciliationStore<'a> {
-    pub fn new(pool: &'a AnyPool, tenant: &'a TenantContext) -> Self {
-        Self { pool, tenant }
+impl ImageGcReconciliationStore {
+    pub fn new(pool: &AnyPool, tenant: &TenantContext) -> Self {
+        Self {
+            pool: pool.clone(),
+            tenant: tenant.clone(),
+        }
     }
 
     /// Persist a successful run and return its generated run id.
@@ -187,7 +190,7 @@ impl<'a> ImageGcReconciliationStore<'a> {
     /// Return the latest run for this tenant by `finished_at`, if any.
     pub async fn latest(&self) -> Result<Option<ImageGcReconciliationRun>> {
         let sql = portable(
-            self.pool,
+            &self.pool,
             r#"
             SELECT tenant_id, run_id, source, status, started_at, finished_at,
                    dry_run, adopted_in_flight_builds, deleted_orphaned_cloud_images,
@@ -203,7 +206,7 @@ impl<'a> ImageGcReconciliationStore<'a> {
         .await?;
         let row = sqlx::query(&sql)
             .bind(self.tenant.tenant_id().as_str())
-            .fetch_optional(self.pool)
+            .fetch_optional(&self.pool)
             .await?;
 
         row.as_ref().map(map_run_row).transpose()
@@ -212,7 +215,7 @@ impl<'a> ImageGcReconciliationStore<'a> {
     async fn record(&self, run: RecordImageGcReconciliationRun) -> Result<String> {
         let run_id = uuid::Uuid::new_v4().to_string();
         let sql = portable(
-            self.pool,
+            &self.pool,
             r#"
             INSERT INTO image_gc_reconciliation_runs (
                 tenant_id, run_id, source, status, started_at, finished_at, dry_run,
@@ -259,7 +262,7 @@ impl<'a> ImageGcReconciliationStore<'a> {
                     .transpose()?,
             )
             .bind(run.error_message.as_deref())
-            .execute(self.pool)
+            .execute(&self.pool)
             .await?;
         Ok(run_id)
     }

@@ -53,7 +53,7 @@ fn fixture_params(
 
 /// Backdate a starting point's `created_at` timestamp by the given number of
 /// days. This simulates aged entries for staleness testing.
-async fn backdate_created_at(store: &StartingPointStore<'_>, id: &str, days_ago: i64) {
+async fn backdate_created_at(store: &StartingPointStore, id: &str, days_ago: i64) {
     let ts = (chrono::Utc::now() - chrono::Duration::days(days_ago))
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string();

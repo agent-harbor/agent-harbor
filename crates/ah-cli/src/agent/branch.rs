@@ -280,7 +280,7 @@ pub(crate) async fn open_branch_intent_db() -> Result<Database> {
 /// written back to the intent (R2). Idempotent by token via
 /// [`ResourceIntentStore::provision`].
 pub(crate) async fn provision_branch_intent<F, Fut>(
-    store: &ResourceIntentStore<'_>,
+    store: &ResourceIntentStore,
     owner_id: &str,
     provider: LedgerProvider,
     allocate: F,
@@ -323,7 +323,7 @@ where
 /// lists, the intent is left non-terminal so the reconciler/reaper retries.
 /// Returns whether the resource was confirmed gone.
 async fn terminate_branch_intent<F, Fut>(
-    store: &ResourceIntentStore<'_>,
+    store: &ResourceIntentStore,
     intent_id: &str,
     delete_and_confirm_gone: F,
 ) -> Result<bool>
@@ -349,7 +349,7 @@ where
 /// Find the active intent whose recorded handle is `branch_id` (the AgentFS
 /// branch id written back at R2), if any.
 async fn find_branch_intent(
-    store: &ResourceIntentStore<'_>,
+    store: &ResourceIntentStore,
     provider: LedgerProvider,
     branch_id: &str,
 ) -> Result<Option<ResourceIntent>> {

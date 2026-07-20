@@ -1008,7 +1008,7 @@ mod tests {
 
     /// Seed a branch + a `running` intent whose recorded identity is `identity`.
     async fn seed_running_intent(
-        store: &ResourceIntentStore<'_>,
+        store: &ResourceIntentStore,
         branch: &str,
         token: &str,
         identity: &str,

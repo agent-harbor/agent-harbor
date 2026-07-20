@@ -159,12 +159,12 @@ impl InUseChecker for DefaultInUseChecker {
 }
 
 /// Production in-use checker backed by the local session store.
-pub struct SessionStoreInUseChecker<'a> {
-    sessions: SessionStore<'a>,
+pub struct SessionStoreInUseChecker {
+    sessions: SessionStore,
 }
 
-impl<'a> SessionStoreInUseChecker<'a> {
-    pub fn new(db: &'a Database, tenant: &'a TenantContext) -> Self {
+impl SessionStoreInUseChecker {
+    pub fn new(db: &Database, tenant: &TenantContext) -> Self {
         Self {
             sessions: SessionStore::new(db.pool(), tenant),
         }
@@ -172,7 +172,7 @@ impl<'a> SessionStoreInUseChecker<'a> {
 }
 
 #[async_trait::async_trait]
-impl InUseChecker for SessionStoreInUseChecker<'_> {
+impl InUseChecker for SessionStoreInUseChecker {
     async fn is_in_use(&self, id: &str) -> bool {
         self.sessions.starting_point_in_use(id).await.unwrap_or_else(|err| {
             warn!(
@@ -2168,7 +2168,7 @@ fn format_zfs_gc_resource_line(resource: &ZfsGcResource, protection: Option<&str
 /// Each phase respects the `dry_run` flag and the in-use checker. Starting
 /// points that are in use are never removed.
 pub async fn run_gc(
-    store: &StartingPointStore<'_>,
+    store: &StartingPointStore,
     config: &GcConfig,
     verifier: &dyn SnapshotVerifier,
     checker: &dyn InUseChecker,
@@ -2179,7 +2179,7 @@ pub async fn run_gc(
 
 /// Run garbage collection with an explicit provider-native image backend.
 pub async fn run_gc_with_image_backend(
-    store: &StartingPointStore<'_>,
+    store: &StartingPointStore,
     config: &GcConfig,
     verifier: &dyn SnapshotVerifier,
     checker: &dyn InUseChecker,
@@ -2240,7 +2240,7 @@ pub async fn run_gc_with_image_backend(
 /// Verify all active records against their backing snapshots via the
 /// `SnapshotVerifier`. Tombstone any whose backing snapshot is missing.
 async fn reconciliation_sweep(
-    store: &StartingPointStore<'_>,
+    store: &StartingPointStore,
     config: &GcConfig,
     verifier: &dyn SnapshotVerifier,
     checker: &dyn InUseChecker,
@@ -2299,7 +2299,7 @@ async fn reconciliation_sweep(
 
 /// Purge tombstoned records that have exceeded the configured retention period.
 async fn purge_expired_tombstones(
-    store: &StartingPointStore<'_>,
+    store: &StartingPointStore,
     config: &GcConfig,
     checker: &dyn InUseChecker,
     image_backend: &dyn ImageGcBackend,
@@ -2361,7 +2361,7 @@ async fn purge_expired_tombstones(
 
 /// Remove starting points whose repository URL is not in the known-repos list.
 async fn remove_orphaned(
-    store: &StartingPointStore<'_>,
+    store: &StartingPointStore,
     config: &GcConfig,
     checker: &dyn InUseChecker,
     image_backend: &dyn ImageGcBackend,
@@ -2422,7 +2422,7 @@ async fn remove_orphaned(
 
 /// Remove starting points that are older than the configured max-age.
 async fn remove_stale(
-    store: &StartingPointStore<'_>,
+    store: &StartingPointStore,
     config: &GcConfig,
     checker: &dyn InUseChecker,
     image_backend: &dyn ImageGcBackend,
@@ -2489,7 +2489,7 @@ async fn remove_stale(
 /// - Its `disk_usage_bytes` is negative
 /// - Its `kind` is not one of the recognized values
 async fn remove_corrupted(
-    store: &StartingPointStore<'_>,
+    store: &StartingPointStore,
     config: &GcConfig,
     checker: &dyn InUseChecker,
     image_backend: &dyn ImageGcBackend,
@@ -2618,9 +2618,7 @@ fn is_valid_image_artifact_storage(value: &serde_json::Value) -> bool {
         && object.get("reference").and_then(serde_json::Value::as_str).is_some()
 }
 
-async fn active_image_refs(
-    store: &StartingPointStore<'_>,
-) -> Result<Vec<ProviderNativeArtifactRef>> {
+async fn active_image_refs(store: &StartingPointStore) -> Result<Vec<ProviderNativeArtifactRef>> {
     let records = store
         .list_all()
         .await
@@ -2639,7 +2637,7 @@ async fn active_image_refs(
 /// Run only provider-native image artifact reconciliation for a starting-point
 /// store. Daemon startup uses this narrower hook before admitting new work.
 pub async fn reconcile_image_artifacts(
-    store: &StartingPointStore<'_>,
+    store: &StartingPointStore,
     image_backend: &dyn ImageGcBackend,
     dry_run: bool,
 ) -> Result<ImageGcReconcileOutcome> {
@@ -2793,7 +2791,7 @@ fn record_retention_class(record: &StartingPointRecord) -> Option<StartingPointR
 /// if the starting point has never been used). Entries that are in use by
 /// active sessions are never evicted.
 async fn lru_eviction(
-    store: &StartingPointStore<'_>,
+    store: &StartingPointStore,
     config: &GcConfig,
     checker: &dyn InUseChecker,
     image_backend: &dyn ImageGcBackend,
@@ -2898,7 +2896,7 @@ async fn lru_eviction(
 /// If any single repository's starting points exceed the per-repo quota,
 /// evict the oldest entries for that repo until within budget.
 async fn per_repo_quota_eviction(
-    store: &StartingPointStore<'_>,
+    store: &StartingPointStore,
     config: &GcConfig,
     checker: &dyn InUseChecker,
     image_backend: &dyn ImageGcBackend,

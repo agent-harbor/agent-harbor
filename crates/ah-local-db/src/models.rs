@@ -780,17 +780,20 @@ impl<'a> RuntimeStore<'a> {
 /// Database operations for sessions.
 ///
 /// All operations are automatically scoped to the tenant specified in TenantContext.
-pub struct SessionStore<'a> {
-    pool: &'a AnyPool,
-    tenant: &'a crate::tenant::TenantContext,
+pub struct SessionStore {
+    pool: AnyPool,
+    tenant: crate::tenant::TenantContext,
 }
 
-impl<'a> SessionStore<'a> {
+impl SessionStore {
     /// Create a new SessionStore with the given database pool and tenant context.
     ///
     /// All operations will be automatically scoped to the tenant in the context.
-    pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
-        Self { pool, tenant }
+    pub fn new(pool: &AnyPool, tenant: &crate::tenant::TenantContext) -> Self {
+        Self {
+            pool: pool.clone(),
+            tenant: tenant.clone(),
+        }
     }
 
     /// Look up the tenant that owns a session ID without returning session data.
@@ -866,7 +869,7 @@ impl<'a> SessionStore<'a> {
         .bind(&record.starting_point_selection_kind)
         .bind(&record.starting_point_artifact_identity)
         .bind(&record.starting_point_fallback_reason)
-        .execute(self.pool)
+        .execute(&self.pool)
         .await?;
         Ok(())
     }
@@ -889,7 +892,7 @@ impl<'a> SessionStore<'a> {
         )
         .bind(session_id)
         .bind(self.tenant.tenant_id().as_str())
-        .fetch_optional(self.pool)
+        .fetch_optional(&self.pool)
         .await?;
 
         match row {
@@ -917,7 +920,7 @@ impl<'a> SessionStore<'a> {
         )
         .bind(&task_id.0)
         .bind(self.tenant.tenant_id().as_str())
-        .fetch_all(self.pool)
+        .fetch_all(&self.pool)
         .await?;
 
         let mut result = Vec::new();
@@ -982,7 +985,7 @@ impl<'a> SessionStore<'a> {
         .bind(ended_at)
         .bind(session_id)
         .bind(self.tenant.tenant_id().as_str())
-        .execute(self.pool)
+        .execute(&self.pool)
         .await?;
         Ok(())
     }
@@ -1005,7 +1008,7 @@ impl<'a> SessionStore<'a> {
         )
         .bind(ended_at)
         .bind(self.tenant.tenant_id().as_str())
-        .execute(self.pool)
+        .execute(&self.pool)
         .await?;
         Ok(result.rows_affected())
     }
@@ -1030,7 +1033,7 @@ impl<'a> SessionStore<'a> {
         )
         .bind(ended_at)
         .bind(self.tenant.tenant_id().as_str())
-        .execute(self.pool)
+        .execute(&self.pool)
         .await?;
         Ok(result.rows_affected())
     }
@@ -1088,7 +1091,7 @@ impl<'a> SessionStore<'a> {
         .bind(&record.starting_point_fallback_reason)
         .bind(&record.id)
         .bind(self.tenant.tenant_id().as_str())
-        .execute(self.pool)
+        .execute(&self.pool)
         .await?;
         Ok(())
     }
@@ -1100,7 +1103,7 @@ impl<'a> SessionStore<'a> {
         sqlx::query("DELETE FROM sessions WHERE id = ? AND tenant_id = ?")
             .bind(session_id)
             .bind(self.tenant.tenant_id().as_str())
-            .execute(self.pool)
+            .execute(&self.pool)
             .await?;
         Ok(())
     }
@@ -1124,7 +1127,7 @@ impl<'a> SessionStore<'a> {
             "#,
         )
         .bind(self.tenant.tenant_id().as_str())
-        .fetch_all(self.pool)
+        .fetch_all(&self.pool)
         .await?;
 
         let mut result = Vec::new();
@@ -1156,7 +1159,7 @@ impl<'a> SessionStore<'a> {
         )
         .bind(self.tenant.tenant_id().as_str())
         .bind(status)
-        .fetch_all(self.pool)
+        .fetch_all(&self.pool)
         .await?;
 
         let mut result = Vec::new();
@@ -1180,7 +1183,7 @@ impl<'a> SessionStore<'a> {
         )
         .bind(self.tenant.tenant_id().as_str())
         .bind(starting_point_id)
-        .fetch_one(self.pool)
+        .fetch_one(&self.pool)
         .await?;
         Ok(count > 0)
     }
@@ -1202,7 +1205,7 @@ impl<'a> SessionStore<'a> {
         )
         .bind(self.tenant.tenant_id().as_str())
         .bind(artifact_identity)
-        .fetch_one(self.pool)
+        .fetch_one(&self.pool)
         .await?;
         Ok(count > 0)
     }
@@ -6581,17 +6584,20 @@ pub struct StartingPointFilter {
 /// `StartingPointRecord` entities. All queries are tenant-scoped. Read operations
 /// automatically exclude tombstoned records; use `get_including_tombstoned` when the
 /// caller needs to inspect a record regardless of its status.
-pub struct StartingPointStore<'a> {
-    pool: &'a AnyPool,
-    tenant: &'a crate::tenant::TenantContext,
+pub struct StartingPointStore {
+    pool: AnyPool,
+    tenant: crate::tenant::TenantContext,
 }
 
-impl<'a> StartingPointStore<'a> {
+impl StartingPointStore {
     /// Create a new StartingPointStore with the given database pool and tenant context.
     ///
     /// All operations will be automatically scoped to the tenant in the context.
-    pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
-        Self { pool, tenant }
+    pub fn new(pool: &AnyPool, tenant: &crate::tenant::TenantContext) -> Self {
+        Self {
+            pool: pool.clone(),
+            tenant: tenant.clone(),
+        }
     }
 
     /// Record a successful Layer-3 project image build in the unified
@@ -6864,7 +6870,7 @@ impl<'a> StartingPointStore<'a> {
         )
         .bind(artifact_identity)
         .bind(self.tenant.tenant_id().as_str())
-        .fetch_optional(self.pool)
+        .fetch_optional(&self.pool)
         .await?;
 
         match row {
@@ -6990,7 +6996,7 @@ impl<'a> StartingPointStore<'a> {
         )
         .bind(params.artifact.as_ref().map(|artifact| artifact.artifact_use_count))
         .bind(params.artifact.as_ref().map(|artifact| artifact.retention_class.as_str()))
-        .execute(self.pool)
+        .execute(&self.pool)
         .await?;
 
         self.get(&id)
@@ -7020,7 +7026,7 @@ impl<'a> StartingPointStore<'a> {
         )
         .bind(id)
         .bind(self.tenant.tenant_id().as_str())
-        .fetch_optional(self.pool)
+        .fetch_optional(&self.pool)
         .await?;
 
         match row {
@@ -7053,7 +7059,7 @@ impl<'a> StartingPointStore<'a> {
         )
         .bind(id)
         .bind(self.tenant.tenant_id().as_str())
-        .fetch_optional(self.pool)
+        .fetch_optional(&self.pool)
         .await?;
 
         match row {
@@ -7107,7 +7113,7 @@ impl<'a> StartingPointStore<'a> {
             query = query.bind(kind);
         }
 
-        let rows = query.fetch_all(self.pool).await?;
+        let rows = query.fetch_all(&self.pool).await?;
 
         let mut result = Vec::new();
         for row in rows {
@@ -7138,7 +7144,7 @@ impl<'a> StartingPointStore<'a> {
         )
         .bind(self.tenant.tenant_id().as_str())
         .bind(repo_url)
-        .fetch_all(self.pool)
+        .fetch_all(&self.pool)
         .await?;
 
         let mut result = Vec::new();
@@ -7170,7 +7176,7 @@ impl<'a> StartingPointStore<'a> {
             "#,
         )
         .bind(self.tenant.tenant_id().as_str())
-        .fetch_all(self.pool)
+        .fetch_all(&self.pool)
         .await?;
 
         let mut result = Vec::new();
@@ -7205,7 +7211,7 @@ impl<'a> StartingPointStore<'a> {
             "#,
         )
         .bind(self.tenant.tenant_id().as_str())
-        .fetch_all(self.pool)
+        .fetch_all(&self.pool)
         .await?;
 
         let mut result = Vec::new();
@@ -7223,7 +7229,7 @@ impl<'a> StartingPointStore<'a> {
         sqlx::query("DELETE FROM starting_points WHERE id = ? AND tenant_id = ?")
             .bind(id)
             .bind(self.tenant.tenant_id().as_str())
-            .execute(self.pool)
+            .execute(&self.pool)
             .await?;
         Ok(())
     }
@@ -7248,7 +7254,7 @@ impl<'a> StartingPointStore<'a> {
         .bind(&now)
         .bind(id)
         .bind(self.tenant.tenant_id().as_str())
-        .execute(self.pool)
+        .execute(&self.pool)
         .await?;
         Ok(())
     }
@@ -7278,7 +7284,7 @@ impl<'a> StartingPointStore<'a> {
         )
         .bind(self.tenant.tenant_id().as_str())
         .bind(&cutoff)
-        .execute(self.pool)
+        .execute(&self.pool)
         .await?;
 
         Ok(result.rows_affected())
@@ -7345,7 +7351,7 @@ impl<'a> StartingPointStore<'a> {
         .bind(created_at)
         .bind(id)
         .bind(self.tenant.tenant_id().as_str())
-        .execute(self.pool)
+        .execute(&self.pool)
         .await?;
         Ok(())
     }
@@ -7363,7 +7369,7 @@ impl<'a> StartingPointStore<'a> {
         .bind(tombstoned_at)
         .bind(id)
         .bind(self.tenant.tenant_id().as_str())
-        .execute(self.pool)
+        .execute(&self.pool)
         .await?;
         Ok(())
     }
@@ -7400,7 +7406,7 @@ impl<'a> StartingPointStore<'a> {
         .bind(&now)
         .bind(id)
         .bind(self.tenant.tenant_id().as_str())
-        .execute(self.pool)
+        .execute(&self.pool)
         .await?;
 
         Ok(())

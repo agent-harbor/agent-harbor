@@ -779,7 +779,7 @@ fn branch_entry(id: &str, owner: &str) -> BranchListEntry {
 /// does (R1 commit-before-allocate, then R2 identity write-back) against a real
 /// ledger. Returns the intent id.
 async fn provision_running_branch(
-    store: &ResourceIntentStore<'_>,
+    store: &ResourceIntentStore,
     owner: &str,
     real_branch_id: &str,
 ) -> String {

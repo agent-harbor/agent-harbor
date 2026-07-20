@@ -118,27 +118,27 @@ pub struct ClaimOutcome {
 }
 
 /// The server-node registry over the `server_nodes` table (§4).
-pub struct ServerNodeStore<'a> {
-    pool: &'a AnyPool,
+pub struct ServerNodeStore {
+    pool: AnyPool,
 }
 
 // Read-routing policy (§4): node liveness participates in shard-ownership
 // decisions, a strong/primary read.
-impl crate::connection::RoutedReads for ServerNodeStore<'_> {
+impl crate::connection::RoutedReads for ServerNodeStore {
     const READ_CONSISTENCY: crate::connection::ReadConsistency =
         crate::connection::ReadConsistency::Strong;
 }
 
-impl<'a> ServerNodeStore<'a> {
-    pub fn new(pool: &'a AnyPool) -> Self {
-        Self { pool }
+impl ServerNodeStore {
+    pub fn new(pool: &AnyPool) -> Self {
+        Self { pool: pool.clone() }
     }
 
     /// Register (or refresh) this replica's row. Idempotent on `node_id`.
     pub async fn register(&self, node_id: &str, version: &str, endpoint: &str) -> ShardResult<()> {
-        let now = db_now(self.pool).await?;
+        let now = db_now(&self.pool).await?;
         let sql = portable(
-            self.pool,
+            &self.pool,
             r#"
             INSERT INTO server_nodes (node_id, version, endpoint, started_at, heartbeat_at)
             VALUES (?, ?, ?, ?, ?)
@@ -155,20 +155,20 @@ impl<'a> ServerNodeStore<'a> {
             .bind(endpoint)
             .bind(&now)
             .bind(&now)
-            .execute(self.pool)
+            .execute(&self.pool)
             .await?;
         Ok(())
     }
 
     /// Refresh this node's `heartbeat_at` (DB time). Idempotent.
     pub async fn heartbeat(&self, node_id: &str) -> ShardResult<()> {
-        let now = db_now(self.pool).await?;
+        let now = db_now(&self.pool).await?;
         let sql = portable(
-            self.pool,
+            &self.pool,
             "UPDATE server_nodes SET heartbeat_at = ? WHERE node_id = ?",
         )
         .await?;
-        sqlx::query(&sql).bind(&now).bind(node_id).execute(self.pool).await?;
+        sqlx::query(&sql).bind(&now).bind(node_id).execute(&self.pool).await?;
         Ok(())
     }
 }
