@@ -142,7 +142,11 @@ pub fn read_process_info(pid: u32) -> Result<Option<ProcessInfo>> {
     {
         macos::read_process_info(pid)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::read_process_info(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = pid;
         Err(Error::UnsupportedPlatform)
@@ -282,6 +286,138 @@ mod linux {
             ppid,
             start_time,
         }))
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows {
+    use super::*;
+    use ::windows_sys::Win32::Foundation::{
+        CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use ::windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use ::windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    /// RAII wrapper that closes a Win32 HANDLE on drop.
+    struct SafeHandle(HANDLE);
+    impl Drop for SafeHandle {
+        fn drop(&mut self) {
+            // SAFETY: `SafeHandle` owns the HANDLE exclusively and only drops
+            // it here; the HANDLE was returned by `OpenProcess` /
+            // `CreateToolhelp32Snapshot` (both non-null on success).
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    /// Read `(pid, ppid, start_time)` for a single PID on Windows.
+    ///
+    /// Uses two API calls:
+    ///   * `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` +
+    ///     `GetProcessTimes` to obtain the process creation time as a
+    ///     Windows `FILETIME` (100-nanosecond intervals since 1601-01-01
+    ///     UTC). This is the same monotonic-per-PID identity that
+    ///     `process_alive()` compares to detect PID reuse. Returned as a
+    ///     `u64` in the same units as the FILETIME wire format so it round-
+    ///     trips through `ProcessRef` and `EntityRecord::start_time`.
+    ///   * `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` + iterate
+    ///     `Process32FirstW`/`Process32NextW` to find the target PID's
+    ///     `th32ParentProcessID`. `NtQueryInformationProcess`'s
+    ///     `ProcessBasicInformation::InheritedFromUniqueProcessId` would be
+    ///     more direct but requires an ntdll FFI declaration; the toolhelp
+    ///     path is stable public API and adequate for the ancestor-walk
+    ///     traffic shape here.
+    ///
+    /// Returns `Ok(None)` if the process no longer exists (`OpenProcess`
+    /// returns 0 with `ERROR_INVALID_PARAMETER` for a dead PID, or the
+    /// toolhelp iteration doesn't find the PID). Any other error is
+    /// surfaced as `Err(Error::Io { ... })`.
+    pub fn read_process_info(pid: u32) -> Result<Option<ProcessInfo>> {
+        // SAFETY: `OpenProcess` is a straightforward FFI. We check the
+        // return value for null and never dereference it.
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw.is_null() {
+            // Any failure to open (dead process, insufficient privilege on a
+            // protected process) collapses to "not visible" so ancestor-walk
+            // can stop cleanly rather than blowing up. `process_alive`'s
+            // `Err(_) => false` path in `lib.rs` already assumes this shape.
+            return Ok(None);
+        }
+        let handle = SafeHandle(raw);
+        let start_time = process_start_filetime(handle.0, pid)?;
+
+        // Toolhelp iteration to find ppid. We look up the target PID's
+        // parent; if the snapshot iterator doesn't find it (rare — process
+        // was alive at `OpenProcess` above), treat it as gone.
+        let ppid = match parent_pid_via_toolhelp(pid)? {
+            Some(ppid) => ppid,
+            None => return Ok(None),
+        };
+
+        Ok(Some(ProcessInfo {
+            pid,
+            ppid,
+            start_time,
+        }))
+    }
+
+    fn process_start_filetime(handle: HANDLE, pid: u32) -> Result<u64> {
+        let mut creation = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        // SAFETY: `handle` is a live process HANDLE obtained just above; the
+        // four FILETIME out-params are on the stack and outlive the call.
+        let ok = unsafe {
+            GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user)
+        };
+        if ok == 0 {
+            return Err(Error::io(
+                format!("GetProcessTimes({pid})"),
+                std::io::Error::last_os_error(),
+            ));
+        }
+        // Compose the FILETIME back into a single u64 (100-ns ticks since
+        // 1601-01-01 UTC). This preserves the exact wire format used in
+        // `SYSTEMTIME`/`FILETIME` conversions elsewhere in the Windows API,
+        // matching the "monotonic-per-PID identity" contract of
+        // `process_alive()`.
+        Ok(((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64))
+    }
+
+    fn parent_pid_via_toolhelp(target_pid: u32) -> Result<Option<u32>> {
+        // SAFETY: `CreateToolhelp32Snapshot` returns `INVALID_HANDLE_VALUE`
+        // on failure; we check for that below and never dereference.
+        let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(Error::io(
+                "CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)",
+                std::io::Error::last_os_error(),
+            ));
+        }
+        let snapshot = SafeHandle(raw);
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        // SAFETY: `snapshot.0` is a valid toolhelp snapshot HANDLE; `entry`
+        // is a fully-zeroed struct with `dwSize` set as required by the API.
+        let mut ok = unsafe { Process32FirstW(snapshot.0, &mut entry) };
+        while ok != 0 {
+            if entry.th32ProcessID == target_pid {
+                return Ok(Some(entry.th32ParentProcessID));
+            }
+            // SAFETY: Same handle + entry lifetimes as `Process32FirstW`.
+            ok = unsafe { Process32NextW(snapshot.0, &mut entry) };
+        }
+        // Process was in `OpenProcess` above but not in this snapshot — it
+        // vanished mid-call. Treat as "not visible", matching the
+        // ancestor-walk termination shape.
+        Ok(None)
     }
 }
 
@@ -586,13 +722,10 @@ impl IdleClock {
 
 // ---------- Tests ----------
 
-// The tests below drive `read_process_info(std::process::id())`, which is
-// only implemented for Linux and macOS today; on Windows it returns
-// `Err(UnsupportedPlatform)` and every test that runs `self_ref()`
-// panics with `read self info: UnsupportedPlatform`. Gate the whole
-// tests module to the two supported hosts until a Windows
-// `read_process_info` implementation lands.
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+// The tests drive `read_process_info(std::process::id())` — implemented
+// for Linux, macOS, and (since the Toolhelp32 / GetProcessTimes fix)
+// Windows.
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::OnceLock;
