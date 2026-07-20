@@ -2760,6 +2760,7 @@ dependencies = [
  "ah-logging",
  "ah-manager-agent",
  "ah-notification-routing",
+ "ah-org-context",
  "ah-platform-api",
  "ah-recorder",
  "ah-repo",

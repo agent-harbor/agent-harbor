@@ -271,6 +271,17 @@ impl MockServerDependencies {
                 .unwrap_or_default(),
         );
         let db_for_m2 = Arc::clone(&db);
+        // Org-Context M3 (Stage 2): the mock/E2E AppState installs the interim
+        // header-reading resolver (under test / `dev-headers`, on by default) so
+        // the existing `x-ah-*`-driven sharing tests stay green; a header-free
+        // build falls back to the production resolver.
+        #[cfg(any(test, feature = "dev-headers"))]
+        let grantee_resolver: Arc<dyn crate::grantee_resolver::GranteeResolver> =
+            Arc::new(crate::grantee_resolver::HeaderGranteeResolver::new());
+        #[cfg(not(any(test, feature = "dev-headers")))]
+        let grantee_resolver: Arc<dyn crate::grantee_resolver::GranteeResolver> = Arc::new(
+            crate::grantee_resolver::DefaultGranteeResolver::new(Arc::clone(&db)),
+        );
         let state = AppState {
             db,
             config,
@@ -474,6 +485,7 @@ impl MockServerDependencies {
             safety_controller: None,
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
             domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
+            grantee_resolver,
         };
 
         Ok(Self {
@@ -1786,6 +1798,17 @@ impl RealAgentDependencies {
             crate::dependencies::build_initial_channel_router_from_store(channel_store.as_ref())
                 .await;
         let db_for_m2 = Arc::clone(&db);
+        // Org-Context M3 (Stage 2): the mock/E2E AppState installs the interim
+        // header-reading resolver (under test / `dev-headers`, on by default) so
+        // the existing `x-ah-*`-driven sharing tests stay green; a header-free
+        // build falls back to the production resolver.
+        #[cfg(any(test, feature = "dev-headers"))]
+        let grantee_resolver: Arc<dyn crate::grantee_resolver::GranteeResolver> =
+            Arc::new(crate::grantee_resolver::HeaderGranteeResolver::new());
+        #[cfg(not(any(test, feature = "dev-headers")))]
+        let grantee_resolver: Arc<dyn crate::grantee_resolver::GranteeResolver> = Arc::new(
+            crate::grantee_resolver::DefaultGranteeResolver::new(Arc::clone(&db)),
+        );
         let state = AppState {
             db,
             config,
@@ -1968,6 +1991,7 @@ impl RealAgentDependencies {
             safety_controller: None,
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
             domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
+            grantee_resolver,
         };
 
         Ok(Self {

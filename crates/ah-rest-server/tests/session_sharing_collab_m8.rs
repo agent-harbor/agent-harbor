@@ -41,6 +41,7 @@ use ah_rest_server::handlers::sessions::downgrade_session_participant;
 use ah_rest_server::handlers::sharing::{
     DriveMessageRequest, drive_shared, join_shared_drive, mint_share,
 };
+use ah_rest_server::middleware::tenant::RequestPrincipal;
 use ah_rest_server::state::AppState;
 use ah_running_agent::AgentInput;
 use async_trait::async_trait;
@@ -145,6 +146,11 @@ async fn build_state() -> (AppState, Arc<RecordingController>) {
         .await
         .expect("deps")
         .into_state();
+    // Org-context M3 S2: install the interim header resolver so these direct
+    // handler tests keep driving authority through the `x-ah-*` header seam
+    // until Stage 4 removes it (production uses the header-free resolver).
+    state.grantee_resolver =
+        Arc::new(ah_rest_server::grantee_resolver::HeaderGranteeResolver::new());
     let controller = Arc::new(RecordingController::default());
     state.task_controller = Some(controller.clone());
     (state, controller)
@@ -169,6 +175,7 @@ async fn mint_grant(state: &AppState, session_id: &str, body: Value) -> String {
         State(state.clone()),
         Path(session_id.to_string()),
         Query(HashMap::new()),
+        Extension(RequestPrincipal(None)),
         HeaderMap::new(),
         Json(req),
     )
@@ -211,6 +218,7 @@ async fn drive(
         State(state.clone()),
         Path(session_id.to_string()),
         Query(st_query(token)),
+        Extension(RequestPrincipal(None)),
         headers,
         Json(DriveMessageRequest {
             message: message.to_string(),
@@ -245,6 +253,7 @@ async fn e2e_co_driver_message_reaches_agent_attributed() {
             q.insert("displayName".into(), "Bob".into());
             q
         }),
+        Extension(RequestPrincipal(None)),
         driver_headers("bob", true),
     )
     .await

@@ -78,6 +78,17 @@ pub struct AuthenticatedTenantPrincipal {
     pub role: Option<String>,
 }
 
+/// The validated JWT [`Claims`] for the request, when the credential that
+/// resolved the tenant was a Bearer JWT (`None` for single-user, SDK-token, and
+/// hosted-cookie flows, which carry no JWT claims).
+///
+/// Inserted into request extensions by [`tenant_middleware`] alongside
+/// [`TenantContext`] and [`AuthenticatedTenantPrincipal`], and extracted by the
+/// share handlers so the server-side `GranteeResolver` can bind authorization to
+/// the authenticated principal instead of request headers (org-context M3).
+#[derive(Clone, Debug, Default)]
+pub struct RequestPrincipal(pub Option<Claims>);
+
 /// Configuration for the tenant middleware.
 #[derive(Clone)]
 pub struct TenantMiddlewareConfig {
@@ -135,10 +146,16 @@ pub async fn tenant_middleware(
     if is_tenant_exempt_path(path) {
         // Still inject a default tenant context for compatibility
         req.extensions_mut().insert(TenantContext::default());
+        req.extensions_mut().insert(RequestPrincipal::default());
         return next.run(req).await;
     }
 
     if req.extensions().get::<TenantContext>().is_some() {
+        // A tenant context was injected upstream; make sure a principal is present
+        // too so handlers that extract `RequestPrincipal` don't 500.
+        if req.extensions().get::<RequestPrincipal>().is_none() {
+            req.extensions_mut().insert(RequestPrincipal::default());
+        }
         return next.run(req).await;
     }
 
@@ -150,6 +167,7 @@ pub async fn tenant_middleware(
         )
     {
         req.extensions_mut().insert(TenantContext::default());
+        req.extensions_mut().insert(RequestPrincipal::default());
         return next.run(req).await;
     }
 
@@ -172,7 +190,7 @@ pub async fn tenant_middleware(
     )
     .await
     {
-        Ok((tenant_ctx, principal)) => {
+        Ok((tenant_ctx, principal, claims)) => {
             // SC20 §7: emit a structured AuthSuccess event so audit
             // pipelines see "this principal accessed this path".
             tracing::info!(
@@ -185,7 +203,10 @@ pub async fn tenant_middleware(
                 auth_mode = ?auth_mode,
                 "authenticated request"
             );
-            // Inject TenantContext into request extensions for handlers to use
+            // Inject TenantContext into request extensions for handlers to use,
+            // plus the authenticated principal (membership hint) and the validated
+            // JWT claims (org-context grantee resolution).
+            req.extensions_mut().insert(RequestPrincipal(claims));
             req.extensions_mut().insert(principal);
             req.extensions_mut().insert(tenant_ctx);
             next.run(req).await
@@ -365,7 +386,7 @@ async fn resolve_tenant_context(
         sdk_tokens,
     )
     .await
-    .map(|(tenant, _principal)| tenant)
+    .map(|(tenant, _principal, _claims)| tenant)
 }
 
 async fn resolve_tenant_request(
@@ -375,7 +396,7 @@ async fn resolve_tenant_request(
     hosted_platform: Option<Arc<HostedPlatformStore>>,
     hosted_request_pool: Option<&sqlx::AnyPool>,
     sdk_tokens: Option<Arc<SdkTokenIssuer>>,
-) -> Result<(TenantContext, AuthenticatedTenantPrincipal), TenantError> {
+) -> Result<(TenantContext, AuthenticatedTenantPrincipal, Option<Claims>), TenantError> {
     match deployment_mode {
         DeploymentMode::SingleUser => {
             let tenant = resolve_single_user_tenant_context(
@@ -389,6 +410,7 @@ async fn resolve_tenant_request(
                     user_id: None,
                     role: Some("owner".to_string()),
                 },
+                None,
             ))
         }
         DeploymentMode::MultiTenant => {
@@ -499,7 +521,7 @@ async fn resolve_tenant_from_request_credentials(
     hosted_platform: Option<Arc<HostedPlatformStore>>,
     hosted_request_pool: Option<&sqlx::AnyPool>,
     sdk_tokens: Option<Arc<SdkTokenIssuer>>,
-) -> Result<(TenantContext, AuthenticatedTenantPrincipal), TenantError> {
+) -> Result<(TenantContext, AuthenticatedTenantPrincipal, Option<Claims>), TenantError> {
     let token = match credentials.auth_header.as_deref() {
         Some(auth) if auth.starts_with("Bearer ") => auth.trim_start_matches("Bearer "),
         Some(auth) if auth.starts_with("ApiKey ") => {
@@ -509,7 +531,7 @@ async fn resolve_tenant_from_request_credentials(
         }
         Some(auth) if auth.starts_with("AhSdkToken ") => {
             let tenant = resolve_tenant_from_sdk_token(auth, sdk_tokens)?;
-            return Ok((tenant, AuthenticatedTenantPrincipal::default()));
+            return Ok((tenant, AuthenticatedTenantPrincipal::default(), None));
         }
         _ => {
             if ah_platform_api::middleware::session_cookie_value(&credentials.headers).is_some() {
@@ -520,7 +542,8 @@ async fn resolve_tenant_from_request_credentials(
                         pool,
                         credentials.csrf.as_deref(),
                     )
-                    .await;
+                    .await
+                    .map(|(tenant, principal)| (tenant, principal, None));
                 }
             }
             if let Some(session_id) = credentials.session_id {
@@ -530,7 +553,8 @@ async fn resolve_tenant_from_request_credentials(
                     &session_id,
                     credentials.csrf.as_deref(),
                 )
-                .await;
+                .await
+                .map(|(tenant, principal)| (tenant, principal, None));
             }
             return Err(TenantError::Unauthorized(
                 "Missing or invalid Authorization header. Multi-tenant mode requires Bearer JWT token.".to_string(),
@@ -560,9 +584,10 @@ async fn resolve_tenant_from_request_credentials(
     Ok((
         tenant,
         AuthenticatedTenantPrincipal {
-            user_id: Some(claims.sub),
+            user_id: Some(claims.sub.clone()),
             role,
         },
+        Some(claims),
     ))
 }
 

@@ -167,12 +167,14 @@ async fn create_running_session(state: &AppState) -> String {
 
 async fn mint_grant(state: &AppState, session_id: &str, body: Value) -> String {
     use ah_rest_server::handlers::sharing::mint_share;
+    use ah_rest_server::middleware::tenant::RequestPrincipal;
     let req: MintShareRequest = serde_json::from_value(body).expect("mint request");
     let (status, Json(resp)) = mint_share(
         Extension(TenantContext::default()),
         State(state.clone()),
         Path(session_id.to_string()),
         Query(HashMap::new()),
+        Extension(RequestPrincipal(None)),
         HeaderMap::new(),
         Json(req),
     )

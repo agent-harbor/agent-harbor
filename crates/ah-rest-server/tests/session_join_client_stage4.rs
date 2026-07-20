@@ -43,6 +43,7 @@ use ah_rest_api_contract::{
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::dependencies::{DefaultServerDependencies, TaskController};
 use ah_rest_server::handlers::sharing::mint_share;
+use ah_rest_server::middleware::tenant::RequestPrincipal;
 use ah_rest_server::state::AppState;
 use ah_rest_server::{Server, ServerConfig};
 use async_trait::async_trait;
@@ -164,6 +165,10 @@ async fn spawn_server() -> (
         .await
         .expect("deps")
         .into_state();
+    // Org-context M3 S2: install the interim header resolver so these tests keep
+    // driving authority through the `x-ah-*` header seam until Stage 4.
+    state.grantee_resolver =
+        Arc::new(ah_rest_server::grantee_resolver::HeaderGranteeResolver::new());
     let controller = Arc::new(RecordingController::default());
     state.task_controller = Some(controller.clone());
 
@@ -213,6 +218,7 @@ async fn mint_grant(state: &AppState, session_id: &str, body: Value) -> String {
         State(state.clone()),
         Path(session_id.to_string()),
         Query(HashMap::new()),
+        Extension(RequestPrincipal(None)),
         HeaderMap::new(),
         Json(req),
     )

@@ -553,6 +553,14 @@ impl DefaultServerDependencies {
                 db.pool().clone(),
             )) as Arc<dyn crate::executor_routing::ExecutorSessionRouter>
         });
+        // Org-Context M3 (Stage 2): the production grantee resolver reads the
+        // authenticated principal + the workspace org.toml + DB chat bindings —
+        // never request headers. Constructed here (before `db` is moved into the
+        // struct) so it shares the same database handle.
+        let grantee_resolver: Arc<dyn crate::grantee_resolver::GranteeResolver> = Arc::new(
+            crate::grantee_resolver::DefaultGranteeResolver::new(db.clone()),
+        );
+
         let state = AppState {
             db,
             config,
@@ -828,6 +836,7 @@ impl DefaultServerDependencies {
             safety_controller: None,
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
             domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
+            grantee_resolver,
         };
 
         // Best-effort: pick up adapter manifests from

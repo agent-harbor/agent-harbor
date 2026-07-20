@@ -11,7 +11,17 @@ authors.workspace = true
 repository.workspace = true
 
 [features]
-default = []
+# `dev-headers` compiles the interim `HeaderGranteeResolver` (the M3 org-context
+# S2 test seam that reads `x-ah-*` request headers) and makes the mock/E2E
+# `AppState` default to it so the existing header-driven sharing tests stay green
+# while the production `DefaultGranteeResolver` (which reads NO headers) is wired
+# in. It is ON by default so the standard test/build/clippy commands exercise the
+# interim resolver without an extra flag; a production build can strip it with
+# `--no-default-features` (the mock AppState then falls back to the header-free
+# `DefaultGranteeResolver`). The production dependency builder never installs the
+# header resolver regardless of this feature.
+default = ["dev-headers"]
+dev-headers = []
 zfs = ["ah-fs-snapshots/zfs"]
 btrfs = ["ah-fs-snapshots/btrfs"]
 embeddings = ["ah-semantic-index/fastembed"]
@@ -93,6 +103,10 @@ ah-manager-agent = { workspace = true }
 # Notification routing (Milestone A.1: schema + CRUD REST for
 # notification_routes; wired into the API router and migrated on boot).
 ah-notification-routing = { workspace = true }
+# Org-Context RBAC resolver (M3): parses `.ah/org/org.toml` and resolves a
+# signed-in principal to their request-category grants + mint-authority role.
+# Consumed by the server-side `GranteeResolver` that replaces the header seam.
+ah-org-context = { workspace = true }
 # Platform commercial API foundation (M0b/M0d).  Lives in the `platform/`
 # git submodule, which is its own Cargo workspace; referenced here by a
 # cross-workspace `path` dependency (Cargo treats it as a non-member

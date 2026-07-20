@@ -3013,6 +3013,16 @@ pub struct AppState {
     /// task-launch path registers a per-session registry when a task is created
     /// with the egress broker armed. Cloned cheaply (`Arc` inside).
     pub domain_approvals: crate::domain_approvals::DomainApprovalBridge,
+
+    /// Org-Context RBAC M3 (Stage 2): server-side resolver that binds a share
+    /// request's caller workspace role + grantee org-context authority to the
+    /// authenticated principal ([`crate::middleware::tenant::RequestPrincipal`]),
+    /// the tenant, and the session's `.ah/org/org.toml`. Replaces the old
+    /// `x-ah-*` header seam in the share handlers. Production wiring installs
+    /// [`crate::grantee_resolver::DefaultGranteeResolver`] (reads NO headers);
+    /// the mock/E2E `AppState` installs the interim
+    /// `HeaderGranteeResolver` so the header-driven sharing tests stay green.
+    pub grantee_resolver: Arc<dyn crate::grantee_resolver::GranteeResolver>,
 }
 
 /// Default branch-maintenance service used when no database is available.

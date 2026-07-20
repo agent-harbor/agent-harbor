@@ -58,6 +58,7 @@ use ah_rest_server::handlers::sharing::{
 use ah_rest_server::handlers::suggestions::{
     approve_suggestion, list_suggestions, submit_suggestion,
 };
+use ah_rest_server::middleware::tenant::RequestPrincipal;
 use ah_rest_server::share_metering::{ConcurrentShareMeter, ShareOpenEvent, ShareParticipantClass};
 use ah_rest_server::state::AppState;
 use ah_rest_server::{
@@ -541,6 +542,7 @@ async fn mint_grant(
         State(state.clone()),
         Path(session_id.to_string()),
         Query(HashMap::new()),
+        Extension(RequestPrincipal(None)),
         headers,
         Json(req),
     )
@@ -683,6 +685,7 @@ async fn test_hosted_meters_concurrent_viewers_and_drivers() {
             State(state.clone()),
             Path(session_id.clone()),
             Query(st_query(&drive_token)),
+            Extension(RequestPrincipal(None)),
             driver_headers(driver),
         )
         .await
@@ -757,6 +760,7 @@ async fn e2e_share_actions_audited_across_modes() {
         State(state.clone()),
         Path(session_id.clone()),
         Query(st_query(&view_token)),
+        Extension(RequestPrincipal(None)),
         viewer_headers("vic"),
     )
     .await
@@ -840,6 +844,7 @@ async fn e2e_share_actions_audited_across_modes() {
         State(state.clone()),
         Path(session_id.clone()),
         Query(st_query(&drive_token)),
+        Extension(RequestPrincipal(None)),
         driver_headers("bob"),
     )
     .await
@@ -848,6 +853,7 @@ async fn e2e_share_actions_audited_across_modes() {
         State(state.clone()),
         Path(session_id.clone()),
         Query(st_query(&drive_token)),
+        Extension(RequestPrincipal(None)),
         driver_headers("bob"),
         Json(DriveMessageRequest {
             message: "try the edge case".to_string(),
@@ -886,6 +892,7 @@ async fn e2e_share_actions_audited_across_modes() {
         Extension(tenant.clone()),
         State(state.clone()),
         Path((session_id.clone(), view_grant.clone())),
+        Extension(RequestPrincipal(None)),
         {
             let mut h = HeaderMap::new();
             h.insert("x-ah-user-id", HeaderValue::from_static("alice"));

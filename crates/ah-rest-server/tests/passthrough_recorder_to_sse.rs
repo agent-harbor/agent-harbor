@@ -259,6 +259,9 @@ impl PassthroughRecorderTestHarness {
             safety_controller: None,
             sudo_approvals: ah_rest_server::sudo_approvals::SudoApprovalBridge::new(),
             domain_approvals: ah_rest_server::domain_approvals::DomainApprovalBridge::new(),
+            grantee_resolver: std::sync::Arc::new(
+                ah_rest_server::grantee_resolver::HeaderGranteeResolver::new(),
+            ),
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");
