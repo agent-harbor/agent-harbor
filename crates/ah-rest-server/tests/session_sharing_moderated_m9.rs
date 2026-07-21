@@ -633,6 +633,7 @@ async fn e2e_agent_collaborator_advisor_routes_to_approval_queue() {
             message: "consider refactoring the parser first".into(),
             advisory: true,
             category: None,
+            await_reply: false,
         }),
     )
     .await
@@ -683,6 +684,7 @@ async fn e2e_agent_collaborator_advisor_routes_to_approval_queue() {
             message: "the build passed on windows".into(),
             advisory: false,
             category: None,
+            await_reply: false,
         }),
     )
     .await
@@ -695,6 +697,158 @@ async fn e2e_agent_collaborator_advisor_routes_to_approval_queue() {
             .iter()
             .any(|m| m.contains("build passed on windows")),
         "a granted, non-advisory peer message delivers directly"
+    );
+}
+
+/// A9 (DB-backed notification dispatch/await): an `--await` held cross-agent
+/// message DISPATCHES a notification to the resolved approver AND parks the
+/// requester on the approver's decision — the parked `post_agent_message` call
+/// is RESUMED with the outcome when the approver approves (through the existing
+/// approve path), returning `answered` + the decision text rather than the
+/// fire-and-forget `held` acknowledgement.
+#[tokio::test]
+async fn a9_await_held_message_dispatches_and_resumes_requester_on_approval() {
+    let (mut state, controller, _stub) = build_state().await;
+    // Wire a recording notifier so we can assert the hold path DISPATCHES the
+    // approver notification (the escalation-resolved recipient).
+    let notifier = Arc::new(RecordingNotifier::default());
+    state.suggestion_notifier = Some(notifier.clone());
+    let session_id = create_running_session(&state).await;
+
+    // The advisor edge (`advisory`) forces HoldForApproval; `await_reply` parks
+    // the requester on the approver's decision. Drive the (blocking) handler on
+    // a spawned task so the test can approve concurrently.
+    let park_state = state.clone();
+    let park_session = session_id.clone();
+    let handle = tokio::spawn(async move {
+        post_agent_message(
+            Extension(TenantContext::default()),
+            Extension(RequestPrincipal(None)),
+            State(park_state),
+            Path(park_session),
+            Json(InboundAgentMessageRequest {
+                from: "reviewer-agent".into(),
+                display_name: Some("Reviewer".into()),
+                message: "roll the release once the smoke tests pass".into(),
+                advisory: true,
+                category: None,
+                await_reply: true,
+            }),
+        )
+        .await
+    });
+
+    // Wait until the proposal is queued and the requester has actually parked on
+    // the shared awaiter registry (so our approve resolves a live awaiter, never
+    // races ahead of the park).
+    let mut suggestion_id = None;
+    for _ in 0..200 {
+        let pending = list_pending(&state, &session_id).await;
+        if let Some(s) = pending.first() {
+            if let Ok(uuid) = uuid::Uuid::parse_str(&s.id) {
+                if state.notification_awaiters.has_awaiter(uuid) {
+                    suggestion_id = Some(s.id.clone());
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let suggestion_id = suggestion_id.expect("requester parked on the queued proposal");
+
+    // The hold path dispatched a notification to the resolved approver.
+    let notif = notifier.last();
+    assert!(
+        matches!(
+            notif.recipient,
+            ah_notification_routing::NotificationRecipient::Role { .. }
+        ),
+        "the held message dispatches an approver notification"
+    );
+
+    // An approver approves through the EXISTING approve path.
+    let Json(resolved) = approve_suggestion(
+        Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
+        State(state.clone()),
+        Path((session_id.clone(), suggestion_id.clone())),
+        approver_headers("alice", "Alice"),
+        None,
+    )
+    .await
+    .expect("approve the held advisor proposal");
+    assert!(resolved.delivered);
+
+    // The parked requester is RESUMED with the approval outcome.
+    let (status, Json(answered)) = handle.await.expect("join parked task").expect("resumed");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        answered.outcome, "answered",
+        "the parked requester resumes with the approver's decision, not `held`"
+    );
+    assert_eq!(
+        answered.suggestion_id.as_deref(),
+        Some(suggestion_id.as_str())
+    );
+    assert!(
+        answered.reply.as_deref().is_some_and(|r| r.contains("approved by Alice")),
+        "the resumed requester receives the decision text: {:?}",
+        answered.reply
+    );
+    // And the approved proposal really reached the agent.
+    assert!(
+        controller
+            .injected_for(&session_id)
+            .iter()
+            .any(|m| m.contains("roll the release")),
+        "the approved advisor proposal is delivered to the agent"
+    );
+}
+
+/// A9 control: an immediately-delivered (granted, non-advisory) message does NOT
+/// go through the await/park path even when `await_reply` is set — it delivers
+/// synchronously and returns `delivered`, leaving no parked awaiter.
+#[tokio::test]
+async fn a9_immediately_delivered_message_does_not_park() {
+    let (state, controller, _stub) = build_state().await;
+    let session_id = create_running_session(&state).await;
+
+    let (status, Json(direct)) = post_agent_message(
+        Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
+        State(state.clone()),
+        Path(session_id.clone()),
+        Json(InboundAgentMessageRequest {
+            from: "builder-agent".into(),
+            display_name: Some("Builder".into()),
+            message: "the build passed on windows".into(),
+            advisory: false,
+            category: None,
+            await_reply: true,
+        }),
+    )
+    .await
+    .expect("granted, non-advisory peer message");
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        direct.outcome, "delivered",
+        "a granted, non-advisory message delivers directly and never parks"
+    );
+    assert!(
+        direct.reply.is_none(),
+        "the immediate-deliver path carries no await reply"
+    );
+    assert!(
+        state.notification_awaiters.is_empty(),
+        "the immediate-deliver path registers no awaiter"
+    );
+    assert!(
+        controller
+            .injected_for(&session_id)
+            .iter()
+            .any(|m| m.contains("build passed on windows")),
+        "the message reached the agent directly"
     );
 }
 
@@ -1254,6 +1408,7 @@ async fn test_message_grant_set_sourced_from_resolver_not_header() {
             message: "ship the redesign now".into(),
             advisory: false,
             category: Some("product.decision".into()),
+            await_reply: false,
         }),
     )
     .await
@@ -1281,6 +1436,7 @@ async fn test_message_grant_set_sourced_from_resolver_not_header() {
             message: "ship the redesign now".into(),
             advisory: false,
             category: Some("product.decision".into()),
+            await_reply: false,
         }),
     )
     .await

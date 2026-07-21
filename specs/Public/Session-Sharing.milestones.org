@@ -289,9 +289,10 @@
       (=crates/ah-rest-server/src/handlers/suggestions.rs:1016=) receives the CLI's
       =CrossAgentRequest=, runs =evaluate_message_policy=, and dispatches, and it is
       mounted at =/sessions/:id/messages= (=crates/ah-rest-server/src/server.rs:1081-1082=).
-      The CLI client (=HttpMessageDispatcher=) POSTs to it. What is *not* yet wired at
-      this handler is the live =Directory= population (item A8) and the DB-backed
-      notification dispatch/await (item A9), both detailed below.
+      The CLI client (=HttpMessageDispatcher=) POSTs to it. The DB-backed notification
+      dispatch/await + parked-requester resume for the *held* cross-agent message is now
+      wired at this handler (item A9, below); what remains is the live =Directory=
+      population (item A8), which also gates the outbound human-recipient leg of A9.
     - **Directory population from live systems (item A8).** =Directory::resolve= is real and
       tested, but nothing yet snapshots it from =GET /tasks/{id}/sessions= (task-DAG
       peers), the =ah-local-db= executor-features store (=find_executors_by_feature=),
@@ -311,11 +312,26 @@
       most-permissive per-role monthly envelope and gates the =spend.approve=
       category at the M9 auto-approval decision — see
       [[file:Organizational-Context.md][Organizational Context]] §Implementation.)
-    - **DB-backed notification dispatch + await (item A9).** The human bridge builds the real
-      =NewNotification= and the tests dispatch it through a real =Sink=; wiring the
-      persistent =BasicNotificationRouter.publish_and_await= (which needs the
-      notification store's Postgres) into the server handler, and driving the parked
-      requester's resume from the notification response, is the remaining glue.
+    - **DB-backed notification dispatch + await (item A9) — held-message await/resume DONE.**
+      The held cross-agent message now DISPATCHES + AWAITS + RESUMES through the server
+      handler: =post_agent_message= (=crates/ah-rest-server/src/handlers/suggestions.rs=)
+      dispatches the =DraftApproval= notification to the escalation-resolved approver
+      (via =suggestion_notifier=, A2's chain) and, when the requester sets =--await=
+      (=awaitReply=), PARKS on the shared =PendingAwaitRegistry= (=state.notification_awaiters=
+      — the same in-process response channel =NotificationRouter::publish_and_await= drives),
+      keyed by the proposal id. When an approver resolves the proposal through the EXISTING
+      approve/dismiss path (=approve_one= / =dismiss_one=), =resume_awaiting_requester=
+      wakes the parked call so it returns =answered= + the decision text instead of the
+      fire-and-forget =held= acknowledgement (default =--await=false= is unchanged;
+      immediate-deliver never parks). Covered by
+      =a9_await_held_message_dispatches_and_resumes_requester_on_approval= and
+      =a9_immediately_delivered_message_does_not_park= in
+      =crates/ah-rest-server/tests/session_sharing_moderated_m9.rs=.
+      *Remaining, coupled to A8:* the OUTBOUND human-recipient bridge — a message to a
+      *person on their channel* (=cross_agent_human::human_message_request= →
+      =BasicNotificationRouter.publish_and_await= over the persistent store, reply returned
+      via =Session::deliver_as=) — still needs the live =Directory= population (item A8) to
+      resolve the recipient before it can be wired into an outbound server handler.
     - **Under-granted / advisory approval routing to the real queue.** The policy
       *decides* HoldForApproval and names the approver/Manager route; delivering the
       held proposal into the moderated-driving approval queue is M9 work
