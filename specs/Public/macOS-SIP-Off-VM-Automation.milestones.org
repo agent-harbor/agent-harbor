@@ -221,10 +221,10 @@ Key facts established by research (2026-07-20; see the strategy doc for citation
 ** M5: Automate the recovery `csrutil disable` step via `ah desktop` visual mode
    :PROPERTIES:
    :status: blocked
-   :blocked_by: Computer-Use macOS substrate (Computer-Use.milestones M0.c/M0.d are `planned`) AND a desktop-session backend that attaches to a VM's VNC framebuffer (guest recoveryOS has no accessibility tree → visual mode only). Cross-feature dependency.
+   :blocked_by: The VM-framebuffer computer-use substrate (VNC screenshot + host-side OCR + input injection) — now specced and planned as [[file:Computer-Use/VM-Powered-Computer-Use.milestones.org]] (VM1–VM4), which is implementable on this SIP-on host. M5 is the CONSUMER: once VM1–VM4 land, M5 is the recovery `csrutil disable` script driving recoveryOS over `tart run --vnc-experimental`. (It does NOT need the full accessibility-first Computer-Use desktop substrate.)
    :END:
 
-   Remove the last manual seam by dogfooding `ah desktop`.
+   Remove the last manual seam by dogfooding `ah desktop` (VM-powered flavour).
 
 *** Deliverables
     - [ ] A desktop-session backend/source that attaches to the Tart guest's VNC

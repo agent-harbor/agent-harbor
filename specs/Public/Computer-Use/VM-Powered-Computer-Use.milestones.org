@@ -1,0 +1,146 @@
+#+TITLE: VM-Powered Computer Use — Milestones
+
+* Document
+  :PROPERTIES:
+  :status: draft
+  :owner: Computer-Use / SBI macOS
+  :last_updated: 2026-07-21
+  :current_milestone: VM1
+  :next_steps: Implement VM1 (RFB/VNC client — connect + framebuffer capture; protocol codec unit-testable now), then VM2 (RFB input injection), VM3 (OCR backend via Apple Vision — static-image testable now), VM4 (`ah desktop` VM-target session + locate-and-click orchestration; unit-testable now, live E2E gated on a booted Tart guest). All four are exercisable on the SIP-on dev host against an ordinary Tart guest — no SIP-off required to prove the mechanism.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Build the VM-powered flavour of the Computer-Use substrate — drive a guest VM purely through the hypervisor's own screen (VNC framebuffer for screenshots, host-side OCR to locate targets, injected pointer/keyboard input), exposing the same visual verbs as `ah desktop`. This unblocks macOS-SIP-Off-VM-Automation M5 (drive recoveryOS to run `csrutil disable`) without waiting on the full accessibility-first desktop substrate.
+  :related_specs: Computer-Use/VM-Powered-Computer-Use.md; Computer-Use/Computer-Use.md; macOS-SIP-Off-VM-Automation.milestones.org
+  :END:
+
+The reusable substrate (VNC/RFB client, input injection, OCR, locate-and-click
+orchestration) is real, host-testable work — validatable live against an ordinary
+booted Tart guest (`macos-tahoe-base`), with no SIP-off or recovery state required
+to prove the mechanism. Only the recovery-specific *content* (the `csrutil
+disable` script) belongs to the SIP-off consumer (that initiative's M5). See
+[[file:VM-Powered-Computer-Use.md]] for the design.
+
+** Guiding rules (non-negotiable)
+
+- Host-gate hypervisor/OCR-native bits; the pure protocol + orchestration logic
+  stays cross-platform and unit-testable. NEVER regress non-macOS or the suite.
+- No fake greens. Protocol/codec/orchestration logic is proven by unit tests;
+  live-VM integration is env-gated (needs a booted guest / a reachable VNC URL)
+  and SKIPS (never fails) when absent — a milestone is not marked `done` on unit
+  tests alone if its core value needs the live path.
+- Reuse the existing `ah desktop` primitive vocabulary + session lifecycle; the VM
+  target is a session backend, not a fork.
+
+* Milestones
+
+** VM1: RFB/VNC client — connect + framebuffer capture
+   :PROPERTIES:
+   :status: planned
+   :feasible: NOW — RFB protocol codec is pure and unit-testable; the live connect is env-gated but runnable here against a booted Tart guest.
+   :END:
+
+   A minimal RFB 3.8 client that connects to a VNC server and captures the guest
+   framebuffer as a decoded image. The foundation the screenshot/OCR verbs build on.
+
+*** Deliverables
+    - [ ] RFB 3.8 handshake (ProtocolVersion, Security incl. VNC auth with a
+      password, ServerInit) and a `FramebufferUpdateRequest` → `FramebufferUpdate`
+      round-trip, decoding at least the **Raw** encoding (plus one efficient
+      encoding — ZRLE or Tight — that Virtualization.framework's server uses) into
+      an RGBA image buffer + pixel dimensions.
+    - [ ] A `connect(vnc_url)` that parses a `vnc://user:pass@host:port` URL (the
+      form Tart's `--vnc-experimental` prints) and a `capture_framebuffer()` →
+      image.
+    - [ ] A Tart helper: start `tart run --vnc-experimental`, discover the printed
+      `vnc://` endpoint, and expose it to the client (the live path).
+    - [ ] Home: a new crate `crates/ah-vm-computer-use` (or a module in an existing
+      Computer-Use crate — impl agent picks + justifies).
+*** Verification
+    - [ ] Unit tests for the RFB codec over **captured/synthetic byte sequences**:
+      handshake framing, VNC-auth challenge/response, pixel-format handling, and
+      Raw + the chosen efficient encoding decoding to known pixels. No tautologies.
+    - [ ] A live capture test — env-gated on a reachable VNC URL / a running Tart
+      guest (SKIPS with a precise reason otherwise, not `#[ignore]`) — connects and
+      asserts a non-empty framebuffer of the expected dimensions.
+
+** VM2: RFB input injection (pointer + keyboard + type)
+   :PROPERTIES:
+   :status: planned
+   :feasible: NOW — RFB input wire encoding is pure and unit-testable.
+   :END:
+
+   Send mouse and keyboard input to the guest over the same RFB connection.
+
+*** Deliverables
+    - [ ] `PointerEvent` (move / button mask for left/right/middle, click, drag)
+      and `KeyEvent` (key down/up) wire encoders.
+    - [ ] A keysym map + `type(text)` that emits the correct down/up `KeyEvent`
+      sequence for an ASCII string (incl. shifted characters), and `key(combo)`
+      for named keys / chords (`return`, `tab`, `ctrl+c`, …).
+    - [ ] `click(x, y)` composes a move + button-down + button-up at framebuffer
+      pixels.
+*** Verification
+    - [ ] Unit tests asserting the exact RFB bytes for `PointerEvent`/`KeyEvent`,
+      the keysym mapping (incl. shift for uppercase/symbols), and that `type`
+      produces the right down/up ordering for a sample string.
+    - [ ] A live smoke — env-gated on a running guest — types into a known guest
+      field and verifies via screenshot+OCR (may ride on VM4); SKIPS otherwise.
+
+** VM3: OCR backend — image → text + bounding boxes
+   :PROPERTIES:
+   :status: planned
+   :feasible: NOW — fully testable on a static bundled image; no VM required.
+   :END:
+
+   Host-side OCR that turns a screenshot into recognized text with pixel bounding
+   boxes, behind a backend interface.
+
+*** Deliverables
+    - [ ] An `Ocr` trait (`recognize(image) -> Vec<{ text, bbox_px, confidence }>`)
+      and a `locate(image, query) -> Vec<bbox_px>` helper.
+    - [ ] macOS backend: an Apple **Vision** (`VNRecognizeTextRequest`) shim
+      (compiled via build.rs, `cfg(target_os = "macos")`) converting Vision's
+      normalized boxes to framebuffer pixels. No external binary.
+    - [ ] The backend is pluggable (a non-Apple backend can be added later);
+      selection is explicit and documented.
+*** Verification
+    - [ ] A test over a **bundled static PNG** containing known words at known
+      positions: asserts the words are recognized and their boxes fall within the
+      expected regions. Runs on this host now (macOS Vision), no VM.
+    - [ ] `locate` returns the right box for a present query and empty for an
+      absent one.
+
+** VM4: `ah desktop` VM-target session + locate-and-click orchestration
+   :PROPERTIES:
+   :status: planned
+   :feasible: PARTIAL — orchestration unit-testable now with mocked screen+OCR; the live end-to-end runs against a booted Tart guest (env-gated, runnable here).
+   :END:
+
+   Wire VM1–VM3 into the `ah desktop` visual verbs against a VM target, plus the
+   composite locate-and-click helpers the recovery script needs.
+
+*** Deliverables
+    - [ ] A VM-target session backend for `ah desktop` (`VmVncTarget`) reusing the
+      existing session lifecycle; the visual verbs (`screenshot`, `ocr`, `click`,
+      `type`, `key`) operate on it. Accessibility-tree tools are N/A and not offered.
+    - [ ] `click_text(query)` (screenshot → OCR → unique/nearest match → click box
+      center) and `wait_text(query, timeout)` (poll screenshot+OCR until present).
+    - [ ] CLI/MCP surface consistent with the existing desktop primitives, with the
+      target selected via a VM name / VNC URL.
+*** Verification
+    - [ ] Unit tests for `click_text`/`wait_text` orchestration with a **mocked**
+      screen source + OCR (match found → correct click coords; ambiguous/absent →
+      defined behavior; timeout path). No tautologies, no `#[ignore]`.
+    - [ ] A live E2E — env-gated on a booted Tart guest — screenshots the guest,
+      OCRs a known on-screen string, `click_text`s it, and verifies the effect via
+      a follow-up screenshot+OCR. SKIPS (never fails) without a guest; this is the
+      proof the mechanism works end to end on real VM pixels.
+
+* Cross-references
+  - [[file:VM-Powered-Computer-Use.md]] — the design.
+  - [[file:Computer-Use.md]] — flavour 1 (accessibility-first desktop sessions) and
+    the shared `ah desktop` primitive vocabulary.
+  - [[file:../macOS-SIP-Off-VM-Automation.milestones.org]] — M5 consumes this to
+    bake a SIP-off base by driving recoveryOS.
