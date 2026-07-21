@@ -66,7 +66,6 @@ dependencies = [
  "mock-agent",
  "nix 0.29.0",
  "portable-pty",
- "portpicker",
  "reqwest 0.12.28",
  "rusqlite",
  "sandbox-core",
@@ -587,8 +586,10 @@ version = "0.4.0"
 dependencies = [
  "agentfs-core",
  "agentfs-proto",
+ "ah-fs-snapshots-daemon",
  "ahash",
  "anyhow",
+ "ci-skip-tracker",
  "clap",
  "crossbeam-queue",
  "ethereum_ssz",
@@ -801,6 +802,7 @@ dependencies = [
  "ah-fs-snapshots-traits",
  "ah-ipc",
  "ah-logging",
+ "ah-plugin-protocol",
  "ah-recorder",
  "ah-repo",
  "ah-rest-api-contract",
@@ -978,6 +980,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -1749,6 +1752,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-es-observer"
+version = "0.4.0"
+dependencies = [
+ "ah-cmdtrace-allowlist",
+ "ah-command-trace-proto",
+ "cc",
+]
+
+[[package]]
 name = "ah-executor-control-proto"
 version = "0.4.0"
 dependencies = [
@@ -2446,6 +2458,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-plugin-protocol"
+version = "0.4.0"
+dependencies = [
+ "ah-analytics",
+ "ah-rest-api-contract",
+ "anyhow",
+ "hex",
+ "hmac",
+ "jsonschema 0.29.1",
+ "ratatui 0.29.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+ "unicode-width 0.2.0",
+ "vt100",
+]
+
+[[package]]
 name = "ah-proc-contain"
 version = "0.4.0"
 dependencies = [
@@ -2750,6 +2781,7 @@ dependencies = [
  "ah-notification-routing",
  "ah-org-context",
  "ah-platform-api",
+ "ah-plugin-protocol",
  "ah-recorder",
  "ah-repo",
  "ah-rest-api-contract",
@@ -3216,6 +3248,7 @@ dependencies = [
  "ah-mux",
  "ah-mux-ah",
  "ah-mux-core",
+ "ah-plugin-protocol",
  "ah-recorder",
  "ah-repo",
  "ah-rest-api-contract",
@@ -3229,6 +3262,7 @@ dependencies = [
  "ah-workflows",
  "anyhow",
  "async-trait",
+ "axum 0.7.9",
  "chrono",
  "ci-skip-tracker",
  "clap",
@@ -3394,6 +3428,17 @@ dependencies = [
  "thiserror 1.0.69",
  "tracing",
  "which 6.0.3",
+]
+
+[[package]]
+name = "ah-vm-computer-use"
+version = "0.4.0"
+dependencies = [
+ "cc",
+ "cipher",
+ "des",
+ "thiserror 1.0.69",
+ "url",
 ]
 
 [[package]]
@@ -7132,6 +7177,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "des"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ffdd80ce8ce993de27e9f063a444a4d53ce8e8db4c1f00cc03af5ad5a9867a1e"
+dependencies = [
+ "cipher",
 ]
 
 [[package]]
@@ -13632,15 +13686,6 @@ dependencies = [
  "shell-words",
  "winapi",
  "winreg 0.10.1",
-]
-
-[[package]]
-name = "portpicker"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be97d76faf1bfab666e1375477b23fde79eccf0276e9b63b92a39d676a889ba9"
-dependencies = [
- "rand 0.8.6",
 ]
 
 [[package]]

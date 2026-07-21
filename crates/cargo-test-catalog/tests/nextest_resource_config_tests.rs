@@ -1934,6 +1934,51 @@ fn write_xvfb_cleanup_log(root: &Path, output: &io::Result<Output>) -> PathBuf {
     log
 }
 
+#[cfg(target_os = "linux")]
+fn write_cleanup_proc_scan_log(
+    root: &Path,
+    output: &io::Result<Output>,
+    sentinel: &Path,
+) -> PathBuf {
+    let dir = target_dir(root).join("test-logs").join("nextest-resource-config");
+    fs::create_dir_all(&dir)
+        .unwrap_or_else(|err| panic!("failed to create {}: {err}", dir.display()));
+    let log = dir.join(format!("cleanup-proc-scan-{}.log", std::process::id()));
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&log)
+        .unwrap_or_else(|err| panic!("failed to create {}: {err}", log.display()));
+
+    writeln!(
+        file,
+        "command: scripts/cleanup-test-processes.sh proc-scan-regression"
+    )
+    .unwrap_or_else(|err| panic!("failed to write {}: {err}", log.display()));
+    writeln!(file, "fake-ps-sentinel: {}", sentinel.display())
+        .unwrap_or_else(|err| panic!("failed to write {}: {err}", log.display()));
+    writeln!(file, "fake-ps-invoked: {}", sentinel.exists())
+        .unwrap_or_else(|err| panic!("failed to write {}: {err}", log.display()));
+    match output {
+        Ok(output) => {
+            writeln!(file, "status: {}", output.status)
+                .unwrap_or_else(|err| panic!("failed to write {}: {err}", log.display()));
+            file.write_all(b"\n--- stdout ---\n")
+                .and_then(|()| file.write_all(&output.stdout))
+                .and_then(|()| file.write_all(b"\n--- stderr ---\n"))
+                .and_then(|()| file.write_all(&output.stderr))
+                .unwrap_or_else(|err| panic!("failed to write {}: {err}", log.display()));
+        }
+        Err(err) => {
+            writeln!(file, "failed to execute command: {err}").unwrap_or_else(|write_err| {
+                panic!("failed to write {}: {write_err}", log.display())
+            });
+        }
+    }
+    log
+}
+
 // The cleanup script under test is a bash shell script
 // (`scripts/cleanup-agent-harbor-test-tempdirs.sh`).  Windows cannot
 // execute `.sh` files via `Command::new` directly — the OS responds
@@ -2098,6 +2143,63 @@ fn cleanup_test_processes_matches_logged_test_server_processes() {
         !stderr.contains("333") && !stderr.contains("444"),
         "dry run must ignore other worktree hashes and unlogged server processes; stderr={stderr}"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cleanup_test_processes_scans_proc_without_invoking_ps() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create fake process-tool root");
+    let fake_bin = temp.path().join("bin");
+    fs::create_dir_all(&fake_bin).expect("create fake process-tool bin directory");
+    let sentinel = temp.path().join("ps-invoked");
+    let fake_ps = fake_bin.join("ps");
+    fs::write(
+        &fake_ps,
+        "#!/usr/bin/env bash\nprintf 'invoked\\n' >\"$AH_FAKE_PS_SENTINEL\"\nexit 99\n",
+    )
+    .expect("write fake ps executable");
+    let mut permissions = fs::metadata(&fake_ps).expect("stat fake ps executable").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&fake_ps, permissions).expect("make fake ps executable");
+
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut path_entries = vec![fake_bin.clone()];
+    path_entries.extend(std::env::split_paths(&path));
+    let path = std::env::join_paths(path_entries).expect("build PATH");
+    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+        .arg("proc-scan-regression")
+        .env("AH_TEST_WORKTREE_ROOT", &root)
+        .env_remove("AH_TEST_CLEANUP_PS_FIXTURE")
+        .env("AH_TEST_CLEANUP_DRY_RUN", "1")
+        .env("AH_FAKE_PS_SENTINEL", &sentinel)
+        .env("PATH", path)
+        .output();
+    let log = write_cleanup_proc_scan_log(&root, &output, &sentinel);
+    let output = output.unwrap_or_else(|err| {
+        panic_with_log(
+            &format!("failed to run cleanup-test-processes.sh: {err}"),
+            &log,
+        )
+    });
+
+    if !output.status.success() {
+        panic_with_log(
+            &format!(
+                "cleanup-test-processes.sh failed with status {}",
+                output.status
+            ),
+            &log,
+        );
+    }
+    if sentinel.exists() {
+        panic_with_log(
+            "Linux cleanup must enumerate /proc without invoking ps",
+            &log,
+        );
+    }
 }
 
 #[cfg(unix)]

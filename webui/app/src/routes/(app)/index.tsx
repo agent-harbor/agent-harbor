@@ -8,6 +8,8 @@ import { Show } from 'solid-js';
 import { Title, Meta } from '@solidjs/meta';
 import { TaskFeed } from '../../components/task-feed/TaskFeed';
 import { DashboardLoading } from '../../components/dashboard/DashboardLoading';
+import LivePluginInbox from '../../components/plugins/LivePluginInbox';
+import { usePlatform } from '~/contexts/PlatformContext';
 import { apiClient } from '~/lib/api.js';
 
 // Simple logger that respects quiet mode for testing
@@ -28,6 +30,15 @@ export const route = {
 } satisfies RouteDefinition;
 
 export default function Dashboard() {
+  const { capabilities } = usePlatform();
+  // Gate the EXPERIMENTAL plugin inbox surface on `experimental.plugins`. Off by
+  // default in every deployment: with the flag off no plugin inbox runtime is
+  // loaded, no `plugin.inbox.state` stream is opened, and no plugin card is
+  // rendered, so the default dashboard is byte-for-byte unchanged.
+  const pluginsEnabled = () => capabilities().experimentalPlugins === true;
+  const pluginInboxUrl = () => capabilities().pluginInboxUrl ?? '/api/v1/plugin/inbox';
+  const pluginEventsUrl = () => capabilities().pluginEventsUrl ?? '/api/v1/plugin/events';
+
   const [searchParams] = useSearchParams();
   const tenantId = () => {
     const value = searchParams['tenant_id'];
@@ -114,10 +125,14 @@ export default function Dashboard() {
         name="description"
         content="Create and manage AI agent coding sessions with real-time monitoring"
       />
+      <Show when={pluginsEnabled()}>
+        <LivePluginInbox inboxUrl={pluginInboxUrl()} eventsUrl={pluginEventsUrl()} />
+      </Show>
       <Show
         when={tasksData() && sessionsData() && draftsData() && agentsData()}
         fallback={<DashboardLoading />}
       >
+
         <TaskFeed
           initialTasks={tasksData()!}
           initialSessions={sessionsData()!}

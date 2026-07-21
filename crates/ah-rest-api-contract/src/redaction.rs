@@ -38,6 +38,18 @@ use serde::{Deserialize, Serialize};
 /// provide its own descriptive tag.
 pub const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
 
+/// Placeholder substituted for a redacted file *path* value under the
+/// [`ContentRedaction::file_paths`] category (Redaction milestone **S4**).
+pub const FILE_PATH_REDACTED: &str = "[FILE_PATH_REDACTED]";
+
+/// Placeholder substituted for a redacted tool *output* value under the
+/// [`ContentRedaction::tool_output`] category (Redaction milestone **S4**).
+pub const TOOL_OUTPUT_REDACTED: &str = "[TOOL_OUTPUT_REDACTED]";
+
+/// Placeholder substituted for a redacted file *content*/body value under the
+/// [`ContentRedaction::file_content`] category (Redaction milestone **S4**).
+pub const FILE_CONTENT_REDACTED: &str = "[FILE_CONTENT_REDACTED]";
+
 /// The content-redaction policy applied to a viewer-scoped projection of the
 /// owner's data (Redaction milestone **S2**).
 ///
@@ -55,15 +67,21 @@ pub enum RedactionPolicy {
     /// External default: scrub the best-effort known-secret shapes from every
     /// string leaf (today's [`redact_json_in_place`] behavior).
     SecretsOnly,
-    /// S4 content-category redaction. The category-specific structural pass is
-    /// deferred to S4; for S2 this is treated as [`RedactionPolicy::SecretsOnly`]
-    /// (plus a stub) so a content-category scope is never *less* redacted than a
-    /// secrets-only scope.
+    /// Content-category redaction (Redaction milestone **S4**). Runs the
+    /// [`SecretsOnly`](RedactionPolicy::SecretsOnly) pass **first** (so a
+    /// content-category scope is never *less* redacted than a secrets-only
+    /// scope), then a **field-aware** structural pass over the JSON that replaces
+    /// the values of path-/output-/content-bearing fields with a category
+    /// placeholder for each flag set in the [`ContentRedaction`]. Operator
+    /// opt-in via `sharing.redact-categories` (default off).
     ContentCategory(ContentRedaction),
 }
 
-/// S4 content categories to scrub from a viewer's stream. The structural pass
-/// that honors these flags is deferred to S4; see [`RedactionPolicy`].
+/// Content categories to scrub from an external viewer's stream (Redaction
+/// milestone **S4**). Each flag, when set, drives the field-aware structural
+/// pass in [`redact_value`] under [`RedactionPolicy::ContentCategory`]. Mirrors
+/// `ah_config_types::sharing::RedactCategories` (the operator opt-in), decoupled
+/// from the config crate so the contract stays config-agnostic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ContentRedaction {
     /// Scrub file *contents* (bodies) from the viewer's stream.
@@ -72,6 +90,44 @@ pub struct ContentRedaction {
     pub file_paths: bool,
     /// Scrub tool *output* from the viewer's stream.
     pub tool_output: bool,
+}
+
+impl From<ah_config_types::sharing::RedactCategories> for ContentRedaction {
+    fn from(c: ah_config_types::sharing::RedactCategories) -> Self {
+        ContentRedaction {
+            file_content: c.file_content,
+            file_paths: c.file_paths,
+            tool_output: c.tool_output,
+        }
+    }
+}
+
+/// Derive the [`RedactionPolicy`] for a share stream from the operator's sharing
+/// config and whether the audience is **external** (Redaction milestone **S4**).
+///
+/// - internal / owner (`external == false`) ⇒ [`RedactionPolicy::None`] (the
+///   zero-traversal owner invariant; never redacted);
+/// - external + no content category opted in ⇒ [`RedactionPolicy::SecretsOnly`]
+///   (the always-on secret scrub — the pre-S4 default, unchanged);
+/// - external + at least one `redact-categories` flag ⇒
+///   [`RedactionPolicy::ContentCategory`] with those categories (a superset of
+///   secrets-only).
+///
+/// This is the single server-side seam mapping `(config, external)` to a policy,
+/// so a client can never downgrade an external share (the scope is decided from
+/// the grant record, not a request param).
+pub fn external_share_policy(
+    cfg: &ah_config_types::sharing::SharingConfig,
+    external: bool,
+) -> RedactionPolicy {
+    if !external {
+        return RedactionPolicy::None;
+    }
+    if cfg.redact_categories.any() {
+        RedactionPolicy::ContentCategory(cfg.redact_categories.into())
+    } else {
+        RedactionPolicy::SecretsOnly
+    }
 }
 
 /// Best-effort secret/credential patterns and their replacements.
@@ -209,20 +265,127 @@ pub fn redact_json_in_place(value: &mut serde_json::Value) {
 ///
 /// - [`RedactionPolicy::None`] ⇒ no-op (no traversal).
 /// - [`RedactionPolicy::SecretsOnly`] ⇒ exactly [`redact_json_in_place`].
-/// - [`RedactionPolicy::ContentCategory`] ⇒ for S2, the [`redact_json_in_place`]
-///   secrets pass (never *less* redacted than secrets-only).
+/// - [`RedactionPolicy::ContentCategory`] ⇒ the secrets pass **first** (never
+///   *less* redacted than secrets-only), then a field-aware structural pass that
+///   replaces path-/output-/content-bearing field values with a category
+///   placeholder for each flag set (see [`redact_categories_in_place`]).
 pub fn redact_value(value: &mut serde_json::Value, policy: RedactionPolicy) {
     match policy {
         // Zero-cost owner invariant: no traversal.
         RedactionPolicy::None => {}
         RedactionPolicy::SecretsOnly => redact_json_in_place(value),
-        RedactionPolicy::ContentCategory(_categories) => {
-            // S4: run the category-specific structural pass keyed on
-            // `_categories` (file_content / file_paths / tool_output). Until
-            // then, apply the secrets-only scrub so a content-category scope is
-            // never less redacted than a secrets-only scope.
+        RedactionPolicy::ContentCategory(categories) => {
+            // Secrets are always scrubbed (the MUST); run that first so
+            // non-matching fields still get the secret scrub, then overlay the
+            // category-specific structural pass.
             redact_json_in_place(value);
+            redact_categories_in_place(value, &categories);
         }
+    }
+}
+
+/// Field names whose value is a file *path* (or array of paths). Matched
+/// case-sensitively against the public event/diff/file JSON key set (snake_case
+/// and camelCase variants of the real contract fields). See
+/// [`ContentRedaction::file_paths`].
+const FILE_PATH_FIELDS: &[&str] = &[
+    "path",
+    "file_path",
+    "filePath",
+    "old_path",
+    "oldPath",
+    "paths",
+    "file",
+    "files",
+];
+
+/// Field names whose value is tool *output*. Matched against the real
+/// tool-result / recording field names. See [`ContentRedaction::tool_output`].
+const TOOL_OUTPUT_FIELDS: &[&str] = &[
+    "tool_output",
+    "toolOutput",
+    "output",
+    "result",
+    "stdout",
+    "stderr",
+];
+
+/// Field names whose value is a file *content*/body (including a unified `diff`
+/// hunk body). See [`ContentRedaction::file_content`].
+const FILE_CONTENT_FIELDS: &[&str] = &[
+    "file_content",
+    "fileContent",
+    "content",
+    "contents",
+    "body",
+    "diff",
+];
+
+/// Return the category placeholder for an object key when its category is
+/// enabled, or `None` when the key is not category-bearing (or its flag is off).
+fn category_placeholder(key: &str, categories: &ContentRedaction) -> Option<&'static str> {
+    if categories.file_paths && FILE_PATH_FIELDS.contains(&key) {
+        Some(FILE_PATH_REDACTED)
+    } else if categories.tool_output && TOOL_OUTPUT_FIELDS.contains(&key) {
+        Some(TOOL_OUTPUT_REDACTED)
+    } else if categories.file_content && FILE_CONTENT_FIELDS.contains(&key) {
+        Some(FILE_CONTENT_REDACTED)
+    } else {
+        None
+    }
+}
+
+/// Field-aware content-category structural pass (Redaction milestone **S4**).
+///
+/// Walks the JSON. At each object, a key matching an enabled category has its
+/// **string** value (or the string elements of an **array-of-strings** value)
+/// replaced with that category's placeholder. A matched key whose value is an
+/// object or an array of objects is *recursed into* rather than blanket-replaced
+/// — so, e.g., a diff `files: [{ "path": ..., "status": "modified" }]` array has
+/// only the nested `path` scrubbed and the `status` label preserved. Keys are
+/// never rewritten; only values are.
+fn redact_categories_in_place(value: &mut serde_json::Value, categories: &ContentRedaction) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, v) in map.iter_mut() {
+                match category_placeholder(key, categories) {
+                    Some(placeholder) => replace_category_leaves(v, placeholder, categories),
+                    None => redact_categories_in_place(v, categories),
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                redact_categories_in_place(item, categories);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Replace the string value(s) held directly under a category-matched key with
+/// `placeholder`. A string leaf is replaced; an array has each string element
+/// replaced and each non-string element recursed with the normal field-aware
+/// walk; a nested object is recursed (not blanket-replaced) so unrelated leaves
+/// (e.g. a file's `status`) survive.
+fn replace_category_leaves(
+    value: &mut serde_json::Value,
+    placeholder: &'static str,
+    categories: &ContentRedaction,
+) {
+    match value {
+        serde_json::Value::String(s) => *s = placeholder.to_string(),
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                match item {
+                    serde_json::Value::String(s) => *s = placeholder.to_string(),
+                    other => redact_categories_in_place(other, categories),
+                }
+            }
+        }
+        // A matched key over a nested object: recurse the field-aware walk so
+        // only genuinely category-bearing nested leaves are scrubbed.
+        other => redact_categories_in_place(other, categories),
     }
 }
 
@@ -232,11 +395,17 @@ pub fn redact_value(value: &mut serde_json::Value, policy: RedactionPolicy) {
 /// conversation exports, raw file bodies). Under [`RedactionPolicy::None`] the
 /// input is returned borrowed and unchanged (zero-overhead owner path); a
 /// redacting policy runs [`redact_secrets`].
+///
+/// Content **categories** are field-aware and only meaningful for
+/// [`redact_value`] (which sees JSON keys); free text carries no field
+/// structure, so [`RedactionPolicy::ContentCategory`] here is treated exactly
+/// like [`RedactionPolicy::SecretsOnly`] — the always-on secret scrub.
 pub fn redact_text(input: &str, policy: RedactionPolicy) -> std::borrow::Cow<'_, str> {
     match policy {
         // Zero-cost owner invariant: borrow the input unchanged.
         RedactionPolicy::None => std::borrow::Cow::Borrowed(input),
-        // S4: honor the content categories; for S2, secrets-only.
+        // Category redaction is field-aware (redact_value only); free text falls
+        // back to the always-on secret scrub.
         RedactionPolicy::SecretsOnly | RedactionPolicy::ContentCategory(_) => {
             if contains_known_secret(input) {
                 std::borrow::Cow::Owned(redact_secrets(input))
@@ -369,5 +538,138 @@ mod tests {
     #[test]
     fn redaction_policy_default_is_none() {
         assert_eq!(RedactionPolicy::default(), RedactionPolicy::None);
+    }
+
+    // ── S4 content-category structural pass ──────────────────────────────────
+
+    /// A payload shaped like the public event/diff/file JSON, carrying a path, a
+    /// tool `result`, a file `content`, a benign field, and a planted secret.
+    fn category_json() -> serde_json::Value {
+        serde_json::json!({
+            "type": "tool_result",
+            "path": "src/secret/deploy.sh",
+            "result": "ran deploy for tenant acme",
+            "content": "line one\nline two",
+            "status": "ok",
+            "message": "using AKIAIOSFODNN7EXAMPLE to deploy",
+            "files": [{ "path": "src/app.rs", "status": "modified" }],
+        })
+    }
+
+    #[test]
+    fn content_category_scrubs_only_enabled_categories() {
+        let mut value = category_json();
+        redact_value(
+            &mut value,
+            RedactionPolicy::ContentCategory(ContentRedaction {
+                file_paths: true,
+                tool_output: true,
+                file_content: true,
+            }),
+        );
+        assert_eq!(value["path"], serde_json::json!(FILE_PATH_REDACTED));
+        assert_eq!(value["result"], serde_json::json!(TOOL_OUTPUT_REDACTED));
+        assert_eq!(value["content"], serde_json::json!(FILE_CONTENT_REDACTED));
+        // Nested files[].path is scrubbed but the sibling status label survives.
+        assert_eq!(
+            value["files"][0]["path"],
+            serde_json::json!(FILE_PATH_REDACTED)
+        );
+        assert_eq!(value["files"][0]["status"], serde_json::json!("modified"));
+        // Benign fields and object keys are untouched.
+        assert_eq!(value["type"], serde_json::json!("tool_result"));
+        assert_eq!(value["status"], serde_json::json!("ok"));
+        // Secrets are always scrubbed, even in non-category fields.
+        assert!(!value["message"].as_str().unwrap().contains("AKIAIOSFODNN7EXAMPLE"));
+    }
+
+    #[test]
+    fn content_category_placeholder_appears_only_when_flag_set() {
+        // file_paths on, others off: only the path is a placeholder.
+        let mut value = category_json();
+        redact_value(
+            &mut value,
+            RedactionPolicy::ContentCategory(ContentRedaction {
+                file_paths: true,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(value["path"], serde_json::json!(FILE_PATH_REDACTED));
+        // Tool output and content are NOT redacted when their flags are off.
+        assert_eq!(
+            value["result"],
+            serde_json::json!("ran deploy for tenant acme")
+        );
+        assert_eq!(value["content"], serde_json::json!("line one\nline two"));
+    }
+
+    #[test]
+    fn content_category_file_paths_false_leaves_path_intact() {
+        let mut value = category_json();
+        redact_value(
+            &mut value,
+            RedactionPolicy::ContentCategory(ContentRedaction {
+                tool_output: true,
+                file_content: true,
+                file_paths: false,
+            }),
+        );
+        // Path visible (flag off); the other categories still redacted; secret gone.
+        assert_eq!(value["path"], serde_json::json!("src/secret/deploy.sh"));
+        assert_eq!(value["files"][0]["path"], serde_json::json!("src/app.rs"));
+        assert_eq!(value["result"], serde_json::json!(TOOL_OUTPUT_REDACTED));
+        assert_eq!(value["content"], serde_json::json!(FILE_CONTENT_REDACTED));
+        assert!(!value["message"].as_str().unwrap().contains("AKIAIOSFODNN7EXAMPLE"));
+    }
+
+    #[test]
+    fn content_category_scrubs_array_of_paths_and_diff_body() {
+        let mut value = serde_json::json!({
+            "paths": ["a/one.rs", "b/two.rs"],
+            "diff": "@@ -1 +1 @@\n-old\n+new",
+        });
+        redact_value(
+            &mut value,
+            RedactionPolicy::ContentCategory(ContentRedaction {
+                file_paths: true,
+                file_content: true,
+                tool_output: false,
+            }),
+        );
+        assert_eq!(value["paths"][0], serde_json::json!(FILE_PATH_REDACTED));
+        assert_eq!(value["paths"][1], serde_json::json!(FILE_PATH_REDACTED));
+        assert_eq!(value["diff"], serde_json::json!(FILE_CONTENT_REDACTED));
+    }
+
+    #[test]
+    fn external_share_policy_maps_config_and_scope() {
+        use ah_config_types::sharing::{RedactCategories, SharingConfig};
+
+        // Internal / owner ⇒ None (owner invariant), regardless of config.
+        let mut cfg = SharingConfig::default();
+        assert_eq!(external_share_policy(&cfg, false), RedactionPolicy::None);
+
+        // External + no category ⇒ secrets-only (pre-S4 default).
+        assert_eq!(
+            external_share_policy(&cfg, true),
+            RedactionPolicy::SecretsOnly
+        );
+
+        // External + opt-in ⇒ content-category with those flags.
+        cfg.redact_categories = RedactCategories {
+            file_paths: true,
+            tool_output: true,
+            file_content: false,
+        };
+        assert_eq!(
+            external_share_policy(&cfg, true),
+            RedactionPolicy::ContentCategory(ContentRedaction {
+                file_paths: true,
+                tool_output: true,
+                file_content: false,
+            })
+        );
+        // Owner is still None even with categories opted in.
+        assert_eq!(external_share_policy(&cfg, false), RedactionPolicy::None);
     }
 }

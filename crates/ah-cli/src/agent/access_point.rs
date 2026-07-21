@@ -3249,7 +3249,7 @@ const GATEWAY_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(5);
 /// operations-worker / server_nodes convention (`AH_NODE_ID` env, else
 /// hostname-pid) so a replica's gateway ownership and its `server_nodes` row
 /// agree on identity.
-pub(crate) fn gateway_node_id() -> String {
+pub fn gateway_node_id() -> String {
     std::env::var("AH_NODE_ID").unwrap_or_else(|_| {
         format!(
             "{}-{}",

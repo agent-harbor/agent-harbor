@@ -8,6 +8,7 @@ use ssz::{Decode, Encode};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::time::Duration;
 
 pub use crate::types::{
     AgentfsFuseBackstore, AgentfsFuseMountRequest, AgentfsFuseState, AgentfsFuseStatusData,
@@ -82,7 +83,10 @@ pub fn get_default_log_dir() -> String {
 #[derive(Clone, Debug)]
 pub struct DaemonClient {
     socket_path: String,
+    io_timeout: Duration,
 }
+
+const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl DaemonClient {
     /// Environment variable that overrides the default socket-path
@@ -101,14 +105,28 @@ impl DaemonClient {
             .ok()
             .filter(|v| !v.is_empty())
             .unwrap_or_else(get_default_socket_path);
-        Self { socket_path }
+        Self {
+            socket_path,
+            io_timeout: DEFAULT_IO_TIMEOUT,
+        }
     }
 
     /// Create a new daemon client with a custom socket path.
     pub fn with_socket_path<P: AsRef<Path>>(socket_path: P) -> Self {
         Self {
             socket_path: socket_path.as_ref().to_string_lossy().to_string(),
+            io_timeout: DEFAULT_IO_TIMEOUT,
         }
+    }
+
+    /// Override the read/write timeout used for daemon requests.
+    ///
+    /// The default remains 120 seconds for normal daemon operations. Test
+    /// harness cleanup uses a shorter timeout so an unresponsive control
+    /// socket cannot postpone process-group teardown for several minutes.
+    pub fn with_io_timeout(mut self, timeout: Duration) -> Self {
+        self.io_timeout = timeout;
+        self
     }
 
     /// Check if the daemon socket exists.
@@ -140,7 +158,7 @@ impl DaemonClient {
         let mut stream = stream;
 
         // Set timeouts to avoid hanging indefinitely on unresponsive daemons
-        let timeout = Some(std::time::Duration::from_secs(120));
+        let timeout = Some(self.io_timeout);
         stream.set_read_timeout(timeout).map_err(|e| {
             DaemonError::ConnectionError(format!("Failed to set read timeout: {}", e))
         })?;

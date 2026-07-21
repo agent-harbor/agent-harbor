@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Milestones M0–M11 are implemented and committed; the OSS session-sharing product is functional end-to-end via the WebUI. M12 (CLI + TUI share surfaces) is completed — `ah session share` (mint/list/revoke) is fully wired and tested against the existing M5 origin resolution + M6 mint/list/revoke endpoints, and the TUI Share popup is reachable in the shipping binary via `ah session view <ID>`, which opens the interactive native session viewer over a live in-process follower attached to the session's recorder socket (live output + keystroke forwarding; direct-UDS or `--remote-via-daemon` tunnel) with the `RestClient` threaded in as the live Share-popup seam (remaining honest gaps: AHR snapshot-moment scrubbing over a live proxy, and the cross-machine QUIC executor leg of `--remote-via-daemon`; see M12 Outstanding Tasks). M17 (Terminal Join) is completed — the receiving counterpart to M12: `ah session join <TARGET>` opens a share minted anywhere (WebUI permalink, `agent-harbor://shared` deep-link, or bare id + `--token`/`--server`), local-first for a bare id and remote-share via the capability token (view read-only / suggest → approval queue / drive → attributed steering), and the `agent-harbor://shared/<id>?st=<token>[&host=<origin>]` URL scheme (including through `ah open`) routes to that joiner. The org-context RBAC grant resolver has now landed (org-context S1–S4): the =ah-org-context= parser + the server =GranteeResolver= resolve an authenticated principal → person → project-scoped =org.toml= grants, and the grantee authority (=task.steer= gates drive/mint), the M9 suggester + auto-approval authority, and the M3 message-policy granted-category set all read from that resolved principal instead of client =x-ah-*= headers (which are removed). Remaining tracked follow-ups (see each milestone's Outstanding Tasks): the =[escalation]=/=[spend]= blocks are parsed but not yet consumed (escalation-chain approver routing still uses a fixed role), the answering-policy/autonomy engine (M9 consumes it as a framework); M11 commercial-package backends (concurrent-viewer/driver metering, enforced-SSO enforcement, per-tenant share_policy overlay); and minor polish (M4 completed-view per-endpoint redaction + seek control; M7 scenario-harness driving of the share/roster events).
+  :next_steps: Milestones M0–M11 are implemented and committed; the OSS session-sharing product is functional end-to-end via the WebUI. M12 (CLI + TUI share surfaces) is completed — `ah session share` (mint/list/revoke) is fully wired and tested against the existing M5 origin resolution + M6 mint/list/revoke endpoints, and the TUI Share popup is reachable in the shipping binary via `ah session view <ID>`, which opens the interactive native session viewer over a live in-process follower attached to the session's recorder socket (live output + keystroke forwarding; direct-UDS or `--remote-via-daemon` tunnel) with the `RestClient` threaded in as the live Share-popup seam (remaining honest gaps: AHR snapshot-moment scrubbing over a live proxy, and the cross-machine QUIC executor leg of `--remote-via-daemon`; see M12 Outstanding Tasks). M17 (Terminal Join) is completed — the receiving counterpart to M12: `ah session join <TARGET>` opens a share minted anywhere (WebUI permalink, `agent-harbor://shared` deep-link, or bare id + `--token`/`--server`), local-first for a bare id and remote-share via the capability token (view read-only / suggest → approval queue / drive → attributed steering), and the `agent-harbor://shared/<id>?st=<token>[&host=<origin>]` URL scheme (including through `ah open`) routes to that joiner. The org-context RBAC grant resolver has now landed (org-context S1–S4): the =ah-org-context= parser + the server =GranteeResolver= resolve an authenticated principal → person → project-scoped =org.toml= grants, and the grantee authority (=task.steer= gates drive/mint), the M9 suggester + auto-approval authority, and the M3 message-policy granted-category set all read from that resolved principal instead of client =x-ah-*= headers (which are removed). Remaining tracked follow-ups (see each milestone's Outstanding Tasks): the =[escalation]=/=[spend]= blocks are parsed but not yet consumed (escalation-chain approver routing still uses a fixed role), the answering-policy/autonomy engine (M9 consumes it as a framework); M11 commercial-package backends (concurrent-viewer/driver metering, enforced-SSO enforcement, per-tenant share_policy overlay); and minor polish (M4 external redaction now landed for the SSE stream + M13 recording seek/moments grid — secrets-only by default with an operator =sharing.redact-categories= content-category opt-in, and raw recording bytes kept owner-only; the =/conversation=, =/diff=, =/snapshots=, =/files= builders carry the same redaction plumbing but stay owner-only until externally wired, and a dedicated completed-replay scrub/seek control remains follow-up; M7 scenario-harness driving of the share/roster events).
   :last_updated: 2026-07-20
   :current_milestone: M17
   :executive_summary: Attributed multi-participant messaging plus read-only, moderated, and collaborative session sharing via permalinks — implemented across M0–M11; M12 adds CLI (`ah session share`) and TUI share surfaces at parity with the WebUI control, and M17 (Terminal Join) adds the receiving counterpart — `ah session join` plus `agent-harbor://shared` URL-scheme routing (through `ah open`) into the terminal joiner. M13–M16 (planned) make session **following** correct under the Auto-Daemonization leader/follower doctrine: the leader keeps its fast local path, while followers scrub AHR snapshot-moments through server RPCs that the server answers from its worldview or delegates to the executor. M3/M4/M7 carry tracked follow-ups to separate/commercial subsystems.
@@ -353,13 +353,27 @@
     content-redaction filter, and the scenario-format wire surface are all
     implemented with real, green tests. What remains:
 
-    - **Completed-view AHR endpoints redaction + scrub/seek.** The redaction
-      filter is wired into the SSE event stream and the =events/history=
-      endpoint, so a completed session's timeline replay is already scrubbed for
-      a grantee. Extending the same filter to the =/sessions/{id}/conversation=,
-      =/diff=, and =/snapshots= payloads, and adding a dedicated scrubbable /
-      seekable completed-replay control beyond the existing timeline scrubber,
-      is follow-up work.
+    - **Completed-view AHR endpoints redaction + scrub/seek — external wiring
+      landed (redaction milestone S1–S4).** The redaction filter is wired into
+      the SSE event stream, the =events/history= endpoint, AND the M13 recording
+      seek/moments grid, and is now *forced server-side for external scopes* by
+      the M6 capability token (=stream_permalink= / =resolve_recording_share_policy=
+      derive the policy from the grant record via
+      =external_share_policy(&state.config.sharing, external)=, so a client cannot
+      downgrade it). The default for an external audience is **secrets-only** (the
+      always-on secret/credential scrub); an operator may extend it to whole
+      content categories (file paths / tool output / file content) via the
+      =sharing.redact-categories= opt-in (default off), which the
+      =ContentCategory= structural pass in =redaction.rs= honors field-by-field.
+      **Raw recording bytes stay owner-only:** an external seek is GRID-ONLY
+      (=include_events=false=) — the base64 PTY byte stream is never served
+      externally and is *not* byte-scrubbed (byte-level secret scrubbing is
+      unreliable), which resolves the AHR raw-byte scrubbing gap by gating rather
+      than scrubbing. The =/sessions/{id}/conversation=, =/diff=, =/snapshots=,
+      and =/files= builders carry the same redaction plumbing (each has a
+      =..._scoped= redacting seam) but remain owner-only until externally wired,
+      and adding a dedicated scrubbable/seekable completed-replay control beyond
+      the existing timeline scrubber is follow-up work.
     - **Capability-token gating of the shared scope.** For M4 the redaction
       scope is selected by an explicit =?view=shared= request parameter so the
       filter is exercisable with an authenticated caller. The M6 permalink /

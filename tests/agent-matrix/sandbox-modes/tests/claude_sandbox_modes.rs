@@ -150,6 +150,19 @@ fn run_cell_capturing_opt(mode: SandboxMode) -> Option<String> {
         shim_bin,
     );
 
+    // The default and allow-network sandboxes expose the selected workspace,
+    // not the repository's target directory. Stage the already-built helper
+    // inside that mount rather than weakening the sandbox with an extra host
+    // path. Preserve its executable permissions while copying.
+    let mounted_bin_dir = workspace_path.join(".ah-test-bin");
+    std::fs::create_dir(&mounted_bin_dir).expect("create mounted helper directory");
+    let mounted_shim_bin = mounted_bin_dir.join("claude-uid-check-shim");
+    std::fs::copy(&shim_bin, &mounted_shim_bin).expect("copy shim into sandbox workspace");
+    let shim_permissions =
+        std::fs::metadata(&shim_bin).expect("read source shim metadata").permissions();
+    std::fs::set_permissions(&mounted_shim_bin, shim_permissions)
+        .expect("preserve mounted shim permissions");
+
     // Isolated HOME so the test never touches the developer's real ~/.claude.
     let home_dir = TempDir::new().expect("temp HOME");
 
@@ -171,7 +184,7 @@ fn run_cell_capturing_opt(mode: SandboxMode) -> Option<String> {
         // Positional prompt — content is irrelevant; the shim ignores it.
         .arg("test prompt")
         // Redirect claude to the shim instead of the real binary.
-        .env("AH_CLAUDE_BINARY", &shim_bin)
+        .env("AH_CLAUDE_BINARY", &mounted_shim_bin)
         // Pin HOME so we never touch the developer's real ~/.claude.
         .env("HOME", home_dir.path())
         // Pretend we have an API key so the launcher's non-interactive

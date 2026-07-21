@@ -29,6 +29,8 @@ import type { OrgRole } from '@agent-harbor/rest-client';
 import { AnalyticsScreen } from '@agent-harbor/webui-shared/components/analytics/AnalyticsScreen';
 import { CommercialAnalyticsSections } from '@agent-harbor/webui-shared/components/analytics/CommercialAnalyticsSections';
 import { PromptFeedSection } from '@agent-harbor/webui-shared/components/analytics/PromptFeedSection';
+import LivePluginPanels from '~/components/plugins/LivePluginPanels';
+import LivePluginActivity from '~/components/plugins/LivePluginActivity';
 import { usePlatform } from '~/contexts/PlatformContext';
 
 /** Read the viewing user's org roles from the platform user payload, tolerating
@@ -51,6 +53,19 @@ export default function AnalyticsGlobalPage() {
   // open-source deployments the flag defaults to false, so the feed payload is
   // never fetched and the section is never rendered.
   const promptFeedEnabled = () => capabilities().promptFeed === true;
+
+  // Gate the EXPERIMENTAL plugin panel container on `experimental.plugins`. Off
+  // by default in every deployment: when the flag is off no plugin runtime is
+  // loaded, no `panel/web/frame` stream is opened, and no panel is mounted, so
+  // the default Analytics screen is byte-for-byte unchanged.
+  const pluginsEnabled = () => capabilities().experimentalPlugins === true;
+  const pluginFramesUrl = () => capabilities().pluginFramesUrl ?? '/api/v1/plugin/frames';
+  const pluginEventsUrl = () => capabilities().pluginEventsUrl ?? '/api/v1/plugin/events';
+  // The plugin `activity-feed` is COMMERCIAL-tier: mounted only when the plugin
+  // flag is on AND the deployment is commercial. On OSS the activity payload is
+  // never fetched (mirrors the `promptFeed`/`commercialAnalytics` gate).
+  const pluginActivityEnabled = () => pluginsEnabled() && commercialEnabled();
+  const pluginActivityUrl = () => capabilities().pluginActivityUrl ?? '/api/v1/plugin/activity';
 
   const [rollup] = createResource(() => apiClient.getAnalytics({ scope: 'global' }));
 
@@ -126,6 +141,18 @@ export default function AnalyticsGlobalPage() {
             <div class="px-6 pb-6">
               <PromptFeedSection view={promptFeedView()!} />
             </div>
+          </Show>
+          <Show when={pluginActivityEnabled()}>
+            <div class="px-6 pb-6">
+              <LivePluginActivity activityUrl={pluginActivityUrl()} />
+            </div>
+          </Show>
+          <Show when={pluginsEnabled()}>
+            <LivePluginPanels
+              framesUrl={pluginFramesUrl()}
+              eventsUrl={pluginEventsUrl()}
+              scopes={[{ tier: 'global', label: 'Global' }]}
+            />
           </Show>
         </div>
       </Show>

@@ -51,6 +51,11 @@ pub struct SchemaRoot {
     /// See `specs/Public/Session-Sharing.md` §"Custom Domains and Permalink Base URL".
     pub sharing: Option<ah_config_types::sharing::SharingConfig>,
 
+    /// Experimental, off-by-default feature gates.
+    /// `experimental.plugins` is the master gate for the Plugin Framework.
+    /// See `specs/Public/Plugin-Framework.md`.
+    pub experimental: Option<ah_config_types::experimental::ExperimentalConfig>,
+
     /// Collections stay at known top-level keys
     #[serde(default)]
     pub server: Vec<ah_config_types::server::Server>,

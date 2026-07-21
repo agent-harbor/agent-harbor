@@ -273,6 +273,102 @@ fn image_gc_reconciliation_counters(
     }
 }
 
+#[cfg(unix)]
+fn reconcile_startup_image_artifacts(
+    db: &ah_local_db::Database,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+    Box::pin(async move {
+        let tenant = ah_local_db::TenantContext::default();
+        let starting_point_store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
+        let image_gc_reconciliation_store =
+            ah_local_db::ImageGcReconciliationStore::new(db.pool(), &tenant);
+        let image_gc_started_at = Utc::now();
+        match crate::gc::ProductionImageGcBackend::with_default_backends_async(db, &tenant).await {
+            Ok(backend) => {
+                match crate::gc::reconcile_image_artifacts(&starting_point_store, &backend, false)
+                    .await
+                {
+                    Ok(outcome) => {
+                        let image_gc_finished_at = Utc::now();
+                        if let Err(err) = image_gc_reconciliation_store
+                            .record_success(
+                                ah_local_db::ImageGcReconciliationSource::DaemonStartup,
+                                image_gc_started_at,
+                                image_gc_finished_at,
+                                false,
+                                image_gc_reconciliation_counters(&outcome),
+                            )
+                            .await
+                        {
+                            warn!(
+                                error = %err,
+                                "failed to persist image artifact startup reconciliation success"
+                            );
+                        }
+                        if outcome.stale_locks_removed > 0
+                            || outcome.partial_finalizations_removed > 0
+                            || outcome.stale_create_intents_removed > 0
+                        {
+                            info!(
+                                stale_locks_removed = outcome.stale_locks_removed,
+                                partial_finalizations_removed =
+                                    outcome.partial_finalizations_removed,
+                                stale_create_intents_removed = outcome.stale_create_intents_removed,
+                                "reconciled image artifacts before publishing daemon REST endpoint"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        let image_gc_finished_at = Utc::now();
+                        if let Err(record_err) = image_gc_reconciliation_store
+                            .record_failure(
+                                ah_local_db::ImageGcReconciliationSource::DaemonStartup,
+                                image_gc_started_at,
+                                image_gc_finished_at,
+                                false,
+                                ah_local_db::ImageGcReconciliationCounters::default(),
+                                err.to_string(),
+                            )
+                            .await
+                        {
+                            warn!(
+                                error = %record_err,
+                                "failed to persist image artifact startup reconciliation failure"
+                            );
+                        }
+                        warn!(
+                            error = %err,
+                            "image artifact startup reconciliation failed; continuing with fail-closed GC"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                let image_gc_finished_at = Utc::now();
+                if let Err(record_err) = image_gc_reconciliation_store
+                    .record_unavailable(
+                        ah_local_db::ImageGcReconciliationSource::DaemonStartup,
+                        image_gc_started_at,
+                        image_gc_finished_at,
+                        false,
+                        err.to_string(),
+                    )
+                    .await
+                {
+                    warn!(
+                        error = %record_err,
+                        "failed to persist image artifact startup reconciliation unavailable status"
+                    );
+                }
+                warn!(
+                    error = %err,
+                    "image artifact startup reconciliation failed; continuing with fail-closed GC"
+                );
+            }
+        }
+    })
+}
+
 // `run_unified_server` calls out to helpers (`remove_daemon_pid_file_if_owned`,
 // `daemon_join_result`, `rest_join_result`, `should_reconcile_stale_recordings_on_startup`)
 // that are gated `#[cfg(unix)]` because the activation store / signal /
@@ -573,9 +669,10 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         }
     }
 
-    // Probe a free REST port (drop the probe listener, then let the REST
-    // server re-bind it). The brief window between probe-drop and rebind
-    // is the same race the legacy `ah webui` had; not worse.
+    // Bind the REST listener once and retain it through server construction.
+    // In particular, port 0 must remain an atomic OS allocation: reading the
+    // assigned port and dropping the listener before `Server` re-binds would
+    // create a TOCTOU window where another process can claim the port.
     let (rest_endpoint, rest_join, rest_started_at) = if no_rest {
         (None, None, None)
     } else {
@@ -586,10 +683,10 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             );
         }
 
-        let probe = bind_rest_listener(rest_host, rest_port_pref)
+        let rest_listener = bind_rest_listener(rest_host, rest_port_pref)
+            .await
             .context("binding REST listener for daemon-hosted server")?;
-        let bound: SocketAddr = probe.local_addr().context("reading REST local_addr")?;
-        drop(probe);
+        let bound: SocketAddr = rest_listener.local_addr().context("reading REST local_addr")?;
         let started_at = Utc::now().to_rfc3339();
 
         // Persist the channels DB across daemon restarts.  ServerConfig's
@@ -626,103 +723,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                     .context("marking stale persisted running sessions stopped")?;
                 (failed_vm_sessions, stopped_sessions)
             };
-            {
-                let tenant = ah_local_db::TenantContext::default();
-                let starting_point_store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
-                let image_gc_reconciliation_store =
-                    ah_local_db::ImageGcReconciliationStore::new(db.pool(), &tenant);
-                let image_gc_started_at = Utc::now();
-                match crate::gc::ProductionImageGcBackend::with_default_backends_async(&db, &tenant)
-                    .await
-                {
-                    Ok(backend) => {
-                        match crate::gc::reconcile_image_artifacts(
-                            &starting_point_store,
-                            &backend,
-                            false,
-                        )
-                        .await
-                        {
-                            Ok(outcome) => {
-                                let image_gc_finished_at = Utc::now();
-                                if let Err(err) = image_gc_reconciliation_store
-                                    .record_success(
-                                        ah_local_db::ImageGcReconciliationSource::DaemonStartup,
-                                        image_gc_started_at,
-                                        image_gc_finished_at,
-                                        false,
-                                        image_gc_reconciliation_counters(&outcome),
-                                    )
-                                    .await
-                                {
-                                    warn!(
-                                        error = %err,
-                                        "failed to persist image artifact startup reconciliation success"
-                                    );
-                                }
-                                if outcome.stale_locks_removed > 0
-                                    || outcome.partial_finalizations_removed > 0
-                                    || outcome.stale_create_intents_removed > 0
-                                {
-                                    info!(
-                                        stale_locks_removed = outcome.stale_locks_removed,
-                                        partial_finalizations_removed =
-                                            outcome.partial_finalizations_removed,
-                                        stale_create_intents_removed =
-                                            outcome.stale_create_intents_removed,
-                                        "reconciled image artifacts before publishing daemon REST endpoint"
-                                    );
-                                }
-                            }
-                            Err(err) => {
-                                let image_gc_finished_at = Utc::now();
-                                if let Err(record_err) = image_gc_reconciliation_store
-                                    .record_failure(
-                                        ah_local_db::ImageGcReconciliationSource::DaemonStartup,
-                                        image_gc_started_at,
-                                        image_gc_finished_at,
-                                        false,
-                                        ah_local_db::ImageGcReconciliationCounters::default(),
-                                        err.to_string(),
-                                    )
-                                    .await
-                                {
-                                    warn!(
-                                        error = %record_err,
-                                        "failed to persist image artifact startup reconciliation failure"
-                                    );
-                                }
-                                warn!(
-                                    error = %err,
-                                    "image artifact startup reconciliation failed; continuing with fail-closed GC"
-                                );
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        let image_gc_finished_at = Utc::now();
-                        if let Err(record_err) = image_gc_reconciliation_store
-                            .record_unavailable(
-                                ah_local_db::ImageGcReconciliationSource::DaemonStartup,
-                                image_gc_started_at,
-                                image_gc_finished_at,
-                                false,
-                                err.to_string(),
-                            )
-                            .await
-                        {
-                            warn!(
-                                error = %record_err,
-                                "failed to persist image artifact startup reconciliation unavailable status"
-                            );
-                        }
-                        warn!(
-                            error = %err,
-                            "image artifact startup reconciliation failed; continuing with fail-closed GC"
-                        );
-                    }
-                }
-            }
+            reconcile_startup_image_artifacts(&db).await;
             db.close().await;
             if failed_vm_sessions > 0 {
                 info!(
@@ -807,6 +808,10 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 .await
                 .context("constructing REST server dependencies")?;
         let mut state = deps.into_state();
+        // ServerConfig already carries the concrete address assigned to the
+        // retained listener. Publish the same port through AppState so task
+        // callbacks and the scheduled-task dispatcher never fall back to 0.
+        state.server_port = Some(bound.port());
         recording_index_pool = Some(state.db.pool().clone());
         state.tray_metrics = Some(tray_metrics.clone());
 
@@ -1460,7 +1465,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 );
             } else {
                 let prewarm_db_path = lease_db_path.clone();
-                let server_url = format!("http://{}:{}", rest_host, bound.port());
+                let server_url = format!("http://{bound}");
                 tokio::spawn(async move {
                     let prewarm_cloud = std::env::var("AH_PREWARM_CLOUD")
                         .ok()
@@ -1604,19 +1609,22 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         let server = ah_rest_server::Server::with_state(server_config, state)
             .await
             .context("constructing ah_rest_server::Server")?;
-
         let join = tokio::spawn(async move {
-            server.run().await.context("daemon REST server exited with error")
+            let bound_server = server
+                .bind_with_listener(rest_listener)
+                .await
+                .context("attaching retained REST listener to daemon-hosted server")?;
+            bound_server.serve().await.context("daemon REST server exited with error")
         });
 
         info!(
-            host = %rest_host,
+            host = %bound.ip(),
             port = bound.port(),
             "daemon REST server listening"
         );
         (
             Some(RestEndpoint {
-                host: rest_host.to_string(),
+                host: bound.ip().to_string(),
                 port: bound.port(),
             }),
             Some(join),
@@ -2205,6 +2213,8 @@ fn resolve_operations_worker_orchestrators_blocking()
 mod tests {
     use super::*;
 
+    fn assert_send<T: Send>(_: T) {}
+
     fn create_test_log(test_name: &str) -> PathBuf {
         let dir = std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
@@ -2232,6 +2242,37 @@ mod tests {
             resolve_configured_webui_shim_path(Some(&explicit), &pid_file),
             explicit
         );
+    }
+
+    #[test]
+    fn unified_server_future_remains_send() {
+        let log = create_test_log("unified-server-future-remains-send");
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let config = UnifiedServerConfig {
+            pid_file_path: dir.path().join("server.pid"),
+            control_sock_path: dir.path().join("daemon.sock"),
+            acp_sock_path: None,
+            task_manager_sock_path: None,
+            rest_host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            rest_port_pref: Some(0),
+            no_rest: false,
+            webui_pid_file: None,
+            recordings_dir: None,
+            remote_server: None,
+            target_tokens_per_sec: 0.0,
+            idle_timeout_secs: 30,
+            upgrade_from: None,
+            svid_issuer: None,
+            executor_presence: None,
+            executor_session_router: None,
+        };
+
+        assert_send(run_unified_server(config));
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, b"future_send=true\n"))
+            .expect("record Send assertion in daemon runtime test log");
     }
 
     fn different_pid(pid: u32) -> u32 {

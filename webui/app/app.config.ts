@@ -136,6 +136,14 @@ export default defineConfig({
           replacement: resolve(configDir, '../../js-libs/sse-client/src/index.ts'),
         },
         {
+          // EXPERIMENTAL Plugin Framework (X7a): the framework-agnostic
+          // mini-LiveView client runtime. We alias only this browser-safe
+          // subpath (it imports nothing from `node:*`) — never the package
+          // barrel, whose live host / worker modules pull in `worker_threads`.
+          find: '@agent-harbor/plugin-host/client-runtime',
+          replacement: resolve(configDir, '../../js-libs/plugin-host/src/client-runtime.ts'),
+        },
+        {
           find: /^@agent-harbor\/webui-shared$/,
           replacement: resolve(sharedSourceRoot, 'index.ts'),
         },

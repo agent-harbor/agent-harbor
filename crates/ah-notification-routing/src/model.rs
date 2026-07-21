@@ -637,7 +637,8 @@ pub struct FailoverChain {
 ///
 /// `CommunicationChannel(channel_id)` wraps an existing
 /// `CommunicationChannel` by its channel_id; `Custom(name)` is a
-/// third-party registered sink (see `Extras-Framework.md`).
+/// third-party registered sink (see `Plugin-Framework.md`; the former
+/// `Extras-Framework.md` installer doc was renamed to `Cloud-Setup-Mixins.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum SinkKind {

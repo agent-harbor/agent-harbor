@@ -1,0 +1,101 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+/**
+ * The versioned Plugin Protocol, producer (host) side.
+ *
+ * Validation uses the *same* JSON Schema file the Rust core validates against
+ * (`crates/ah-plugin-protocol/schemas/plugin-protocol.schema.json`), so a
+ * contract change fails loudly on both producer and consumer sides. Per AMPA
+ * discipline, message params allow additional properties: unknown fields sent by
+ * a newer-minor plugin are preserved, never rejected.
+ */
+
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import _Ajv2020, { type ValidateFunction } from 'ajv/dist/2020.js';
+
+// Ajv ships CommonJS with an ESM-style default export; under NodeNext the default
+// import resolves to the module namespace rather than the constructor, so reach
+// the class via `.default`. The runtime value is already the constructor (this is
+// a type-only correction), which is why the interop cast is safe.
+const Ajv2020 = _Ajv2020 as unknown as typeof _Ajv2020.default;
+
+/** The protocol version this host build implements. */
+export const PROTOCOL_MAJOR = 1;
+/** The highest minor of {@link PROTOCOL_MAJOR} this host understands. */
+export const PROTOCOL_MINOR = 0;
+
+/** Absolute path to the shared JSON Schema (single source of truth). */
+export const SHARED_SCHEMA_PATH = fileURLToPath(
+  new URL(
+    '../../../crates/ah-plugin-protocol/schemas/plugin-protocol.schema.json',
+    import.meta.url,
+  ),
+);
+
+/** The shared protocol schema, parsed. */
+export function schema(): unknown {
+  return JSON.parse(readFileSync(SHARED_SCHEMA_PATH, 'utf8'));
+}
+
+let cachedValidator: ValidateFunction | undefined;
+
+/** Compile (once) an Ajv validator for the shared schema. */
+export function validator(): ValidateFunction {
+  if (!cachedValidator) {
+    const ajv = new Ajv2020({ allErrors: true, strict: false });
+    cachedValidator = ajv.compile(schema() as object);
+  }
+  return cachedValidator;
+}
+
+/** A JSON-RPC-style Plugin Protocol message envelope. */
+export interface Message {
+  id?: string | number | null;
+  method: string;
+  params: Record<string, unknown>;
+}
+
+/** Validate a single message against the shared schema. */
+export function validateMessage(msg: unknown): { valid: boolean; errors: string[] } {
+  const v = validator();
+  const valid = v(msg) as boolean;
+  const errors = (v.errors ?? []).map(
+    e => `${e.instancePath || '(root)'} ${e.message ?? 'invalid'}`,
+  );
+  return { valid, errors };
+}
+
+/** Parsed `major.minor`, or `undefined` when unparseable. */
+function parseVersion(v: string): { major: number; minor: number } | undefined {
+  const parts = v.trim().split('.');
+  const major = Number.parseInt(parts[0] ?? '', 10);
+  if (Number.isNaN(major)) return undefined;
+  const minor = parts.length > 1 ? Number.parseInt(parts[1] ?? '', 10) : 0;
+  if (Number.isNaN(minor)) return undefined;
+  return { major, minor };
+}
+
+/** The result of negotiating a protocol version with a peer. */
+export type Negotiation =
+  | { agreed: true; major: number; minor: number; version: string }
+  | { agreed: false; peerMajor: number; hostMajor: number };
+
+/**
+ * Negotiate a protocol version against a peer's advertised version. Same-major
+ * is required; the agreed minor is the lower of the two, so a newer-minor peer
+ * transparently negotiates **down** to this host's minor.
+ */
+export function negotiate(peer: string): Negotiation {
+  const parsed = parseVersion(peer);
+  if (!parsed || parsed.major !== PROTOCOL_MAJOR) {
+    return {
+      agreed: false,
+      peerMajor: parsed?.major ?? 0,
+      hostMajor: PROTOCOL_MAJOR,
+    };
+  }
+  const minor = Math.min(parsed.minor, PROTOCOL_MINOR);
+  return { agreed: true, major: parsed.major, minor, version: `${parsed.major}.${minor}` };
+}

@@ -16,13 +16,14 @@
 
 #[cfg(all(feature = "fuse", target_os = "linux"))]
 mod fuse_tests {
-    use std::fs;
+    use std::fs::{self, File};
+    use std::io::Write as _;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Barrier, Mutex};
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use tempfile::TempDir;
 
     const DEFAULT_BRANCH: &str = "0000000000000000";
@@ -31,6 +32,7 @@ mod fuse_tests {
         _mount_dir: TempDir,
         mount_path: PathBuf,
         process: std::process::Child,
+        log_path: PathBuf,
     }
 
     impl FuseMount {
@@ -38,13 +40,27 @@ mod fuse_tests {
             let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
             let workspace_root =
                 crate_dir.parent().and_then(|p| p.parent()).expect("workspace root");
-            let bin_path = workspace_root.join("target").join("debug").join("agentfs-fuse-host");
+            // Cargo provides the exact binary compiled for this test invocation.
+            // A hard-coded workspace `target/debug` path silently runs stale code
+            // whenever CARGO_TARGET_DIR points at an isolated build directory.
+            let bin_path = PathBuf::from(env!("CARGO_BIN_EXE_agentfs-fuse-host"));
             if !bin_path.exists() {
                 return Err(format!(
-                    "agentfs-fuse-host binary not found at {} (run: cargo build -p agentfs-fuse-host --features fuse)",
+                    "Cargo-provided agentfs-fuse-host binary not found at {}",
                     bin_path.display()
                 ));
             }
+
+            let log_dir = workspace_root.join("target/test-logs/agentfs-fuse-host");
+            fs::create_dir_all(&log_dir).map_err(|e| format!("create log directory: {e}"))?;
+            let log_path = log_dir.join(format!(
+                "cargo-like-fuse-{}-{}.log",
+                std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+            ));
+            let mut log = File::create(&log_path).map_err(|e| format!("create test log: {e}"))?;
+            writeln!(log, "binary={}", bin_path.display())
+                .map_err(|e| format!("write test log: {e}"))?;
 
             let mount_dir = tempfile::Builder::new()
                 .prefix("agentfs-cargo-test-")
@@ -63,20 +79,44 @@ mod fuse_tests {
             // `CAP_SYS_ADMIN` and we don't want the negotiation warn-log
             // noise on every test run.
             let config_path = mount_dir.path().join("agentfs-test-config.json");
+            let config = serde_json::json!({
+                "cache": {
+                    "attr_ttl_ms": 1000,
+                    "entry_ttl_ms": 1000,
+                    "negative_ttl_ms": 1000,
+                    "enable_readdir_plus": true,
+                    "auto_cache": true,
+                    "writeback_cache": false,
+                    "direct_io": true,
+                    "enable_passthrough": false
+                },
+                // Match `ah-fs-snapshots-daemon::build_fs_config`: the
+                // mounted root belongs to the user who requested the mount.
+                // Omitting this object gives serde's uid/gid zero defaults,
+                // making an otherwise healthy user-owned mount unwritable.
+                "security": {
+                    "enforce_posix_permissions": true,
+                    "default_uid": unsafe { libc::geteuid() },
+                    "default_gid": unsafe { libc::getegid() },
+                    "enable_windows_acl_compat": false,
+                    "root_bypass_permissions": false
+                }
+            });
             fs::write(
                 &config_path,
-                r#"{ "cache": { "attr_ttl_ms": 1000, "entry_ttl_ms": 1000, "negative_ttl_ms": 1000, "enable_readdir_plus": true, "auto_cache": true, "writeback_cache": false, "direct_io": true, "enable_passthrough": false } }"#,
+                serde_json::to_vec_pretty(&config).map_err(|e| format!("serialize config: {e}"))?,
             )
             .map_err(|e| format!("write config: {e}"))?;
 
-            let process = Command::new(&bin_path)
+            let stdout = log.try_clone().map_err(|e| format!("clone test log: {e}"))?;
+            let mut process = Command::new(&bin_path)
                 .arg(&mount_path)
                 .arg("--auto-unmount")
                 .arg("--config")
                 .arg(&config_path)
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
+                .stdout(Stdio::from(stdout))
+                .stderr(Stdio::from(log))
                 .spawn()
                 .map_err(|e| format!("spawn FUSE host: {e}"))?;
 
@@ -86,8 +126,21 @@ mod fuse_tests {
                 if branches_dir.exists() {
                     break;
                 }
+                if let Some(status) =
+                    process.try_wait().map_err(|e| format!("poll FUSE host: {e}"))?
+                {
+                    return Err(format!(
+                        "FUSE host exited before mount readiness with {status}; log: {}",
+                        log_path.display()
+                    ));
+                }
                 if Instant::now() > deadline {
-                    return Err("timed out waiting for default branch to appear".into());
+                    let _ = process.kill();
+                    let _ = process.wait();
+                    return Err(format!(
+                        "timed out waiting for default branch to appear; log: {}",
+                        log_path.display()
+                    ));
                 }
                 thread::sleep(Duration::from_millis(50));
             }
@@ -95,6 +148,7 @@ mod fuse_tests {
                 _mount_dir: mount_dir,
                 mount_path,
                 process,
+                log_path,
             })
         }
 
@@ -108,17 +162,15 @@ mod fuse_tests {
             let _ = self.process.kill();
             let _ = self.process.wait();
             thread::sleep(Duration::from_millis(200));
+            if thread::panicking() {
+                let size = fs::metadata(&self.log_path).map(|metadata| metadata.len()).unwrap_or(0);
+                eprintln!("test log: {} ({size} bytes)", self.log_path.display());
+            }
         }
     }
 
-    fn try_mount() -> Option<FuseMount> {
-        match FuseMount::new() {
-            Ok(m) => Some(m),
-            Err(e) => {
-                eprintln!("skipping (FUSE unavailable): {e}");
-                None
-            }
-        }
+    fn mount() -> FuseMount {
+        FuseMount::new().unwrap_or_else(|error| panic!("FUSE test fixture failed: {error}"))
     }
 
     /// Cargo's invocation pattern: every rustc on a parallel build probes
@@ -132,7 +184,7 @@ mod fuse_tests {
     /// content, then the first thread reads — which must succeed.
     #[test]
     fn negative_dentry_does_not_outlive_create() {
-        let Some(mount) = try_mount() else { return };
+        let mount = mount();
         let root = mount.branch_root();
 
         const ITERATIONS: usize = 200;
@@ -176,7 +228,7 @@ mod fuse_tests {
     /// does in `target/deps`.
     #[test]
     fn sibling_create_under_readdir_stress() {
-        let Some(mount) = try_mount() else { return };
+        let mount = mount();
         let root = mount.branch_root();
         let deps_dir = root.join("deps");
         fs::create_dir_all(&deps_dir).expect("mkdir deps");
@@ -253,7 +305,7 @@ mod fuse_tests {
     /// installed via `rename(tmp, final)`.
     #[test]
     fn rename_publish_is_atomic_under_lookup() {
-        let Some(mount) = try_mount() else { return };
+        let mount = mount();
         let root = mount.branch_root();
         let dst = root.join("published.rmeta");
         let tmp = root.join("published.rmeta.tmp");
@@ -378,7 +430,7 @@ mod fuse_tests {
     /// ENOENT or wrong content, that is the cargo-build-style failure mode.
     #[test]
     fn many_short_lived_publishers() {
-        let Some(mount) = try_mount() else { return };
+        let mount = mount();
         let root = mount.branch_root();
         let deps = root.join("deps2");
         fs::create_dir_all(&deps).expect("mkdir");
@@ -449,7 +501,7 @@ mod fuse_tests {
     /// concurrency but plain cross-process file visibility.
     #[test]
     fn two_subprocesses_sequential_write_read() {
-        let Some(mount) = try_mount() else { return };
+        let mount = mount();
         let root = mount.branch_root();
         let file = root.join("simple.dat");
 
@@ -484,7 +536,7 @@ mod fuse_tests {
     /// concurrent overlap.
     #[test]
     fn n_writers_then_one_reader() {
-        let Some(mount) = try_mount() else { return };
+        let mount = mount();
         let root = mount.branch_root();
         let deps = root.join("seq_deps");
         fs::create_dir_all(&deps).expect("mkdir");
@@ -545,7 +597,7 @@ mod fuse_tests {
     /// finished successfully.
     #[test]
     fn many_subprocesses_large_file_create_read() {
-        let Some(mount) = try_mount() else { return };
+        let mount = mount();
         let root = mount.branch_root();
         let deps = root.join("large_deps");
         fs::create_dir_all(&deps).expect("mkdir large_deps");
@@ -656,7 +708,7 @@ done
     /// the parallel rustc + `--extern` rmeta/rlib pattern.
     #[test]
     fn cargo_build_small_workspace_inside_fuse() {
-        let Some(mount) = try_mount() else { return };
+        let mount = mount();
         let root = mount.branch_root();
         let project = root.join("mini_cargo");
         fs::create_dir_all(project.join("src")).expect("mkdir mini_cargo/src");
@@ -784,7 +836,7 @@ dep_b = { path = "dep_b" }
     /// needing the 30-minute bench.
     #[test]
     fn many_subprocesses_concurrent_create_read() {
-        let Some(mount) = try_mount() else { return };
+        let mount = mount();
         let root = mount.branch_root();
         let deps = root.join("subproc_deps");
         fs::create_dir_all(&deps).expect("mkdir subproc_deps");

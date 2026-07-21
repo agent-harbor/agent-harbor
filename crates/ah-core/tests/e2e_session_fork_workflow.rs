@@ -856,16 +856,18 @@ async fn e2e_session_fork_workflow_opencode_agent() {
         .await
         .expect("OpenCode fork should succeed");
 
-    // Verify OpenCode specific paths
-    let session_path_str = forked.session_file_path.to_string_lossy();
+    // Verify OpenCode specific paths. Current OpenCode releases persist all
+    // sessions in the SQLite database at this exact XDG-relative location.
+    let expected_suffix = Path::new(".local").join("share").join("opencode").join("opencode.db");
     assert!(
-        session_path_str.contains("opencode"),
-        "OpenCode session path should contain 'opencode': {}",
-        session_path_str
+        forked.session_file_path.ends_with(&expected_suffix),
+        "OpenCode session should use the native opencode.db path: {}",
+        forked.session_file_path.display()
     );
-    assert!(
-        session_path_str.ends_with(".json"),
-        "OpenCode session should have .json extension (not .jsonl)"
+    assert_eq!(
+        forked.session_file_path.extension().and_then(|extension| extension.to_str()),
+        Some("db"),
+        "OpenCode session should use the SQLite .db extension"
     );
 
     // Verify CLI args for OpenCode

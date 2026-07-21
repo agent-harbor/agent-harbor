@@ -33,7 +33,7 @@ const HEALTH_CHECK_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 /// Maximum number of health check retries (10 attempts)
 const HEALTH_CHECK_MAX_RETRIES: usize = 10;
 
-/// Timeout for waiting for the port announcement when using dynamic port allocation
+/// Timeout for waiting for the child-owned port announcement.
 const PORT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Prefix used by the proxy when announcing its listening port.
@@ -76,11 +76,11 @@ struct ProxyHandleInner {
 impl ProxyHandle {
     /// Spawn the LLM API Proxy in test-server mode.
     ///
-    /// # Dynamic Port Allocation
-    ///
-    /// If `port` is 0, the proxy will bind to an OS-assigned port. This method
-    /// will read stdout to discover the actual port from the proxy's announcement
-    /// line (prefixed with [`PORT_ANNOUNCEMENT_PREFIX`]).
+    /// The proxy prints [`PORT_ANNOUNCEMENT_PREFIX`] only after its listener has
+    /// bound successfully. This method requires that announcement for both fixed
+    /// and dynamically allocated ports, so a health response from an unrelated
+    /// process already listening on the requested port can never make this child
+    /// appear ready.
     ///
     /// # Arguments
     /// * `command` - The configured command to spawn
@@ -96,6 +96,7 @@ impl ProxyHandle {
         // Configure stdout/stderr capture for logging
         command.stdout(std::process::Stdio::piped());
         command.stderr(std::process::Stdio::piped());
+        command.kill_on_drop(true);
 
         // Spawn the process
         let mut child = command.spawn().context("Failed to spawn proxy process")?;
@@ -103,45 +104,11 @@ impl ProxyHandle {
         let pid = child.id();
         debug!("Proxy process spawned with PID: {:?}", pid);
 
-        // Determine actual port - either from port announcement (if port=0) or use provided port
-        let actual_port = if port == 0 {
-            // Take stdout for reading the port announcement
-            let stdout = child
-                .stdout
-                .take()
-                .context("Failed to capture proxy stdout for port discovery")?;
-
-            // Discover port from stdout (with timeout)
-            let discovered_port = timeout(PORT_DISCOVERY_TIMEOUT, Self::discover_port(stdout))
-                .await
-                .context("Timeout waiting for proxy port announcement")?
-                .context("Failed to discover proxy port from stdout")?;
-
-            info!(
-                "Discovered proxy listening on dynamically assigned port {}",
-                discovered_port
-            );
-            discovered_port
-        } else {
-            // When the port is fixed we never read the proxy's stdout, but the
-            // pipe is still buffered by the OS. Drain it to keep the proxy from
-            // blocking on its writes when it produces a lot of log output.
-            if let Some(stdout) = child.stdout.take() {
-                tokio::spawn(async move {
-                    let mut reader = BufReader::new(stdout).lines();
-                    while let Ok(Some(line)) = reader.next_line().await {
-                        debug!("proxy stdout: {}", line);
-                    }
-                });
-            }
-            port
-        };
-
         // Drain stderr so the proxy never blocks on a full stderr pipe. Without
         // this the proxy hangs after writing ~64 KB of debug output (which adds
         // up quickly under RUST_LOG=debug), and downstream requests never get a
-        // response. Match agent_handle's behavior and forward each line to
-        // tracing for diagnostics.
+        // response. Start draining before waiting for the stdout announcement:
+        // startup itself can emit enough diagnostics to fill the pipe.
         if let Some(stderr) = child.stderr.take() {
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr).lines();
@@ -149,6 +116,48 @@ impl ProxyHandle {
                     debug!("proxy stderr: {}", line);
                 }
             });
+        }
+
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                Self::kill_and_reap_startup_child(&mut child).await;
+                anyhow::bail!("Failed to capture proxy stdout for port discovery");
+            }
+        };
+
+        // The announcement is emitted by this exact child after a successful
+        // bind. A generic HTTP health response cannot establish that ownership:
+        // another concurrent test may already be serving `/health` on a fixed
+        // port while this child is still exiting with EADDRINUSE.
+        let discovery_result =
+            match timeout(PORT_DISCOVERY_TIMEOUT, Self::discover_port(stdout)).await {
+                Ok(result) => result.context("Failed to discover proxy port from stdout"),
+                Err(error) => Err(anyhow::Error::new(error)
+                    .context("Timeout waiting for proxy port announcement")),
+            };
+        let actual_port = match discovery_result {
+            Ok(actual_port) => actual_port,
+            Err(error) => {
+                Self::kill_and_reap_startup_child(&mut child).await;
+                return Err(error);
+            }
+        };
+
+        if port != 0 && actual_port != port {
+            Self::kill_and_reap_startup_child(&mut child).await;
+            anyhow::bail!(
+                "Proxy child announced port {actual_port}, but fixed port {port} was requested"
+            );
+        }
+
+        if port == 0 {
+            info!(
+                "Discovered proxy listening on dynamically assigned port {}",
+                actual_port
+            );
+        } else {
+            info!("Confirmed proxy child owns fixed port {}", actual_port);
         }
 
         let inner = Arc::new(Mutex::new(ProxyHandleInner {
@@ -204,6 +213,31 @@ impl ProxyHandle {
         )
     }
 
+    /// Force a child that failed its startup handshake to exit and reap it.
+    ///
+    /// `tokio::process::Child` does not wait for a process merely because the
+    /// handle is dropped. Explicit cleanup prevents failed bind attempts from
+    /// becoming zombies or lingering alongside the next test attempt.
+    async fn kill_and_reap_startup_child(child: &mut Child) {
+        #[cfg(windows)]
+        if let Some(pid) = child.id() {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+
+        // `start_kill` is harmless if the child already exited (the common
+        // EADDRINUSE path); `wait` still performs the necessary reap.
+        let _ = child.start_kill();
+        match timeout(Duration::from_secs(5), child.wait()).await {
+            Ok(Ok(status)) => debug!("Reaped failed proxy startup with status: {:?}", status),
+            Ok(Err(error)) => warn!("Failed to reap proxy after startup error: {}", error),
+            Err(_) => warn!("Timed out reaping proxy after startup error"),
+        }
+    }
+
     /// Get the process ID of the proxy
     pub fn pid(&self) -> u32 {
         // PID is cached at spawn time and stored outside the Mutex
@@ -250,10 +284,20 @@ impl ProxyHandle {
                 attempt, HEALTH_CHECK_MAX_RETRIES
             );
 
-            // Check if process is still running
-            if let Some(ref mut child) = inner.child {
-                if let Ok(Some(status)) = child.try_wait() {
+            // Check if process is still running. Treat inability to inspect the
+            // owned child as a startup failure rather than falling through to a
+            // health probe that any listener on the port could satisfy.
+            let Some(child) = inner.child.as_mut() else {
+                anyhow::bail!("Proxy process handle missing before health check");
+            };
+            match child.try_wait() {
+                Ok(Some(status)) => {
                     anyhow::bail!("Proxy process exited prematurely with status: {:?}", status);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(error)
+                        .context("Failed to verify proxy process before health check");
                 }
             }
 
@@ -275,6 +319,27 @@ impl ProxyHandle {
 
             match health_check.await {
                 Ok(Ok(response)) if response.status().is_success() => {
+                    // The child proved ownership by announcing its post-bind
+                    // port during spawn. Check it again after the asynchronous
+                    // request so an exit racing the health response is not
+                    // recorded as successful readiness.
+                    if let Some(ref mut child) = inner.child {
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                anyhow::bail!(
+                                    "Proxy process exited during health check with status: {:?}",
+                                    status
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                return Err(error)
+                                    .context("Failed to verify proxy process after health check");
+                            }
+                        }
+                    } else {
+                        anyhow::bail!("Proxy process handle missing after health check");
+                    }
                     info!("Proxy health check passed on attempt {}", attempt);
                     inner.ready = true;
                     return Ok(());

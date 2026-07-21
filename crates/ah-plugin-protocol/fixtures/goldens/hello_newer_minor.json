@@ -1,0 +1,27 @@
+{
+  "method": "hello",
+  "params": {
+    "protocol": "1.3",
+    "capabilitiesNegotiation": { "compression": "zstd" },
+    "plugins": [
+      {
+        "id": "hello-panel",
+        "version": "0.1.0",
+        "experimental": true,
+        "surfaces": ["web", "tui"],
+        "contributes": {
+          "panels": [
+            {
+              "id": "hello",
+              "title": "Hello Panel",
+              "minSize": { "w": 20, "h": 3 },
+              "preferredDock": "right"
+            }
+          ]
+        },
+        "capabilities": {},
+        "futureField": { "nested": ["unknown", "to", "an", "older", "host"] }
+      }
+    ]
+  }
+}

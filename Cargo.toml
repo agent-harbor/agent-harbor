@@ -91,6 +91,8 @@ members = [
   # Egress broker — agent-requests-a-domain ask→approve→grant (Egress-Broker spec)
   "crates/ah-egress-broker",
   "crates/ah-enroll-config",
+  # Tier-3 macOS EndpointSecurity AUTH_EXEC observer (SBI macOS SIP-off M3)
+  "crates/ah-es-observer",
   # Executor-resident pull-RPC protocol (M15 — Executor-Enrollment)
   "crates/ah-executor-control-proto",
   "crates/ah-executor-features",
@@ -153,6 +155,9 @@ members = [
   "crates/ah-output-guard",
   # Transport-agnostic session-socket protocol (M13e1)
   "crates/ah-passthrough-protocol",
+  # Experimental Plugin Framework: shared Plugin Protocol contract + core-side
+  # compositing/relay helpers (behind experimental.plugins).
+  "crates/ah-plugin-protocol",
   # Process containment for anti-halting system
   "crates/ah-proc-contain",
   # Process inspection for anti-halting system
@@ -213,6 +218,8 @@ members = [
   # Vault sync protocol client (M4 — Platform-Login-and-Credential-Sync)
   "crates/ah-vault-sync-client",
   "crates/ah-vm",
+  # VM-powered Computer Use: RFB/VNC client (framebuffer capture + input)
+  "crates/ah-vm-computer-use",
   "crates/ah-vm-lifecycle",
   "crates/ah-vm-provision",
   "crates/ah-vm-recipe",
@@ -369,6 +376,7 @@ ah-devcontainer = { path = "./crates/ah-devcontainer" }
 ah-domain-types = { path = "./crates/ah-domain-types" }
 ah-egress-broker = { path = "./crates/ah-egress-broker" }
 ah-enroll-config = { path = "./crates/ah-enroll-config" }
+ah-es-observer = { path = "./crates/ah-es-observer" }
 ah-executor-control-proto = { path = "./crates/ah-executor-control-proto" }
 ah-executor-features = { path = "./crates/ah-executor-features" }
 ah-extras = { path = "./crates/ah-extras" }
@@ -400,6 +408,7 @@ ah-notification-routing = { path = "./crates/ah-notification-routing" }
 ah-org-context = { path = "./crates/ah-org-context" }
 ah-output-guard = { path = "./crates/ah-output-guard" }
 ah-passthrough-protocol = { path = "./crates/ah-passthrough-protocol" }
+ah-plugin-protocol = { path = "./crates/ah-plugin-protocol" }
 ah-proc-contain = { path = "./crates/ah-proc-contain" }
 ah-proc-inspect = { path = "./crates/ah-proc-inspect" }
 ah-recorder = { path = "./crates/ah-recorder" }
@@ -442,6 +451,7 @@ ah-vault = { path = "./crates/ah-vault" }
 ah-vault-crypto = { path = "./crates/ah-vault-crypto" }
 ah-vault-sync-client = { path = "./crates/ah-vault-sync-client" }
 ah-vm = { path = "./crates/ah-vm" }
+ah-vm-computer-use = { path = "./crates/ah-vm-computer-use" }
 ah-vm-lifecycle = { path = "./crates/ah-vm-lifecycle" }
 ah-vm-provision = { path = "./crates/ah-vm-provision" }
 ah-vm-recipe = { path = "./crates/ah-vm-recipe" }
@@ -505,10 +515,17 @@ blake3 = "1.8"
 cargo_metadata = "0.19"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
+# RFB/VNC authentication (ah-vm-computer-use): the VNC-auth security type
+# uses single-DES in ECB; RustCrypto's `des` + the shared `cipher` block-cipher
+# traits give a vetted, KAT-tested primitive instead of a hand-rolled S-box.
+cipher = "0.4"
 clap = { version = "4.5", features = ["derive", "env"] }
 clap_complete = "4"
 crossterm = "0.28"
 ctor = "0.2"
+# Single-DES primitive for the RFB VNC-authentication challenge/response
+# (ah-vm-computer-use). RustCrypto crate; pinned via the shared `cipher` traits.
+des = "0.8"
 dirs = "5.0"
 ethereum_ssz = "0.8"
 ethereum_ssz_derive = "0.8"

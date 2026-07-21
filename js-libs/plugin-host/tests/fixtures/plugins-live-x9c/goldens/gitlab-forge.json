@@ -1,0 +1,85 @@
+{
+  "repos": [
+    {
+      "provider": "gitlab",
+      "owner": "acme",
+      "name": "infra",
+      "id": "42"
+    }
+  ],
+  "commits": [
+    {
+      "sha": "g1",
+      "author": {
+        "login": "erin@acme.dev",
+        "kind": "human",
+        "displayName": "Erin"
+      },
+      "committedAt": "2026-07-12T09:00:00Z",
+      "mergedAt": "2026-07-12T09:00:00Z"
+    },
+    {
+      "sha": "g2",
+      "author": {
+        "login": "frank@acme.dev",
+        "kind": "human",
+        "displayName": "Frank"
+      },
+      "committedAt": "2026-07-13T09:00:00Z",
+      "mergedAt": "2026-07-13T09:00:00Z"
+    },
+    {
+      "sha": "g3",
+      "author": {
+        "login": "erin@acme.dev",
+        "kind": "human",
+        "displayName": "Erin"
+      },
+      "committedAt": "2026-07-14T09:00:00Z",
+      "mergedAt": "2026-07-14T09:00:00Z"
+    }
+  ],
+  "pullRequests": [
+    {
+      "number": 5,
+      "title": "Wire pipeline",
+      "url": "https://gitlab.com/acme/infra/-/merge_requests/5",
+      "author": {
+        "login": "erin",
+        "kind": "human",
+        "displayName": "Erin"
+      },
+      "state": "merged",
+      "createdAt": "2026-07-12T10:00:00Z",
+      "updatedAt": "2026-07-12T14:00:00Z",
+      "reviewDecision": "approved",
+      "requestedReviewers": [
+        {
+          "login": "grace",
+          "kind": "human",
+          "displayName": "Grace"
+        }
+      ],
+      "mergedAt": "2026-07-12T14:00:00Z",
+      "mergedBy": {
+        "login": "maria",
+        "kind": "human",
+        "displayName": "Maria"
+      },
+      "reviewRequestedAt": "2026-07-12T10:05:00Z",
+      "firstReviewAt": "2026-07-12T11:00:00Z"
+    }
+  ],
+  "reviews": [
+    {
+      "prNumber": 5,
+      "reviewer": {
+        "login": "grace",
+        "kind": "human",
+        "displayName": "Grace"
+      },
+      "decision": "approved",
+      "submittedAt": "2026-07-12T11:00:00Z"
+    }
+  ]
+}

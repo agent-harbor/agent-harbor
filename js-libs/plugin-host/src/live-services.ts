@@ -1,0 +1,643 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+/**
+ * The **live** service broker (X5): the X4 registry + broker realized over real
+ * `worker_threads`. This is where X4's deferred "live delivery" becomes concrete —
+ * a consumer plugin reaches a provider plugin ONLY through a host-mediated
+ * `service/invoke` → `service/result` round-trip across two separate worker
+ * threads. There is no peer-to-peer channel: the host owns every hop, enforces the
+ * capability/consume boundary and (optionally) a rate limit, and records the hop
+ * in an audit log.
+ *
+ * Credential ownership is realized at the thread boundary too: a provider worker
+ * is spawned with ONLY its own granted secrets injected into its `workerData`; the
+ * consumer worker is spawned with none. So the provider authenticates its
+ * (recorded-fixture) calls with a token the consumer never receives.
+ *
+ * This module deliberately reuses the X2 {@link CapabilityBroker} for enablement +
+ * grants and mirrors the policy in the synchronous {@link ServiceHost}; the only
+ * difference is that dispatch travels the wire to a live worker instead of calling
+ * an in-process handler.
+ */
+
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
+import { CapabilityBroker, type CallContext, type TenancyScope } from './capabilities.js';
+import type { ContributionEvent, HostToWorker, WorkerToHost } from './plugin-api.js';
+import {
+  type BrokeredCall,
+  type CallOutcome,
+  type ConsumeRequirement,
+  type ProviderRef,
+  type RateLimit,
+  type RepoRef,
+  type ServiceInterface,
+  interfaceString,
+  negotiateInterface,
+  parseConsumes,
+  parseProvides,
+} from './services.js';
+
+const WORKER_URL = new URL('./worker.mjs', import.meta.url);
+
+/** Separator for composite `(tenant, plugin)` worker keys (X9b-2). */
+const SEP = '\u{1f}';
+
+/** A collected web frame from a consumer worker. */
+export interface CollectedFrame {
+  contributionId: string;
+  html?: string;
+  ansi?: string;
+}
+
+/** A collected host-managed inline slot frame from a consumer worker. */
+export interface CollectedSlot {
+  contributionId: string;
+  location: string;
+  web?: string;
+  tui?: string;
+  box: { w: number; h: number };
+}
+
+/** A collected inbox upsert from a consumer worker. */
+export interface CollectedInbox {
+  contributionId: string;
+  item: unknown;
+}
+
+/** A collected inbox retract from a consumer worker. */
+export interface CollectedInboxRetract {
+  contributionId: string;
+  itemId: string;
+}
+
+/** A collected activity item from a (commercial) consumer worker. */
+export interface CollectedActivity {
+  contributionId: string;
+  item: unknown;
+}
+
+/** Everything a live consumer produced during activation. */
+export interface ConsumerArtifacts {
+  pluginId: string;
+  threadId: number;
+  webFrames: CollectedFrame[];
+  inbox: CollectedInbox[];
+  inboxRetracts: CollectedInboxRetract[];
+  activity: CollectedActivity[];
+}
+
+/**
+ * Where a collected artifact originated (X9b-2): the tenancy tier + bound tenant
+ * of the worker that produced it, so the live host can tag each emitted frame with
+ * the tenant it belongs to (tenant tier) or fan a shared-tier frame to every
+ * enabled tenant.
+ */
+export interface FrameOrigin {
+  /** The bound tenant, or `undefined` for a shared-tier execution. */
+  tenant: string | undefined;
+  /** The tenancy tier this worker runs in. */
+  scope: TenancyScope;
+  /** The worker thread id (a shared execution runs in exactly one thread). */
+  threadId: number;
+}
+
+interface WorkerRec {
+  pluginId: string;
+  ctx: CallContext;
+  scope: TenancyScope;
+  role: 'provider' | 'consumer';
+  worker: Worker;
+  threadId: number;
+  // provider:
+  interface?: ServiceInterface;
+  implName?: string;
+  /** The `repo.provider` value this forge supports; undefined ⇒ supports all. */
+  forge?: string;
+  pendingResults: Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>;
+  // consumer:
+  consumes?: ConsumeRequirement[];
+  webFrames: CollectedFrame[];
+  inbox: CollectedInbox[];
+  inboxRetracts: CollectedInboxRetract[];
+  activity: CollectedActivity[];
+}
+
+interface RateWindow {
+  start: number;
+  count: number;
+}
+
+export interface LiveServiceHostOptions {
+  caps: CapabilityBroker;
+  /** Logical clock for deterministic rate windows (default `Date.now`). */
+  now?: () => number;
+  /**
+   * Called for every web frame a consumer worker pushes — during activation AND
+   * after, once the session is kept live for the LiveView event round-trip
+   * (X7). The live WebUI host uses this to stream each frame onto the SSE
+   * fan-out as it is produced; the batch (X5) tests ignore it and read the
+   * collected {@link ConsumerArtifacts.webFrames} snapshot instead.
+   */
+  onConsumerFrame?: (pluginId: string, frame: CollectedFrame, origin: FrameOrigin) => void;
+  /**
+   * Called for every **TUI** (ANSI) panel frame a consumer worker pushes (X8b).
+   * The live host uses this to stream each `panel/tui/frame` up to the server so
+   * the `ah-tui` dashboard can re-composite it through the frozen VT compositor.
+   */
+  onConsumerTuiFrame?: (pluginId: string, frame: CollectedFrame, origin: FrameOrigin) => void;
+  /**
+   * Called for every host-managed inline **slot** frame a consumer worker pushes
+   * (X8b). The live host streams each `slot/frame` up to the server; the
+   * consuming surface places + clamps it into its host-managed location.
+   */
+  onConsumerSlotFrame?: (pluginId: string, slot: CollectedSlot, origin: FrameOrigin) => void;
+  /**
+   * Called for every inbox `upsert` a consumer worker pushes — during activation
+   * AND after, once the session is kept live for the X7b LiveView round-trip. The
+   * live WebUI host uses this to feed each item into its host-owned inbox model
+   * and re-broadcast the ordered card snapshot as items arrive.
+   */
+  onConsumerInbox?: (pluginId: string, item: CollectedInbox, origin: FrameOrigin) => void;
+  /** Called for every inbox `retract` a consumer worker pushes (X7b). */
+  onConsumerInboxRetract?: (
+    pluginId: string,
+    retract: CollectedInboxRetract,
+    origin: FrameOrigin,
+  ) => void;
+  /**
+   * Called for every activity item a (commercial) consumer worker pushes (X7b).
+   * The live WebUI host uses this to feed the host-owned, host-sanitized activity
+   * feed. Never invoked for a plugin that was refused on an OSS deployment.
+   */
+  onConsumerActivity?: (pluginId: string, item: CollectedActivity, origin: FrameOrigin) => void;
+}
+
+/** The {@link FrameOrigin} of a worker record (its tenancy tier + bound tenant). */
+function originOf(rec: WorkerRec): FrameOrigin {
+  return { tenant: rec.ctx.tenant, scope: rec.scope, threadId: rec.threadId };
+}
+
+/** Read + parse a plugin's `ah-plugin.json`. */
+function readManifest(dir: string): Record<string, unknown> {
+  return JSON.parse(readFileSync(join(dir, 'ah-plugin.json'), 'utf8')) as Record<string, unknown>;
+}
+
+/**
+ * The live host service registry + broker over `worker_threads`. Providers and
+ * consumers are separate real workers; every cross-plugin call is a brokered wire
+ * round-trip.
+ */
+export class LiveServiceHost {
+  private readonly caps: CapabilityBroker;
+  private readonly now: () => number;
+  private readonly onConsumerFrame:
+    | ((pluginId: string, frame: CollectedFrame, origin: FrameOrigin) => void)
+    | undefined;
+  private readonly onConsumerTuiFrame:
+    | ((pluginId: string, frame: CollectedFrame, origin: FrameOrigin) => void)
+    | undefined;
+  private readonly onConsumerSlotFrame:
+    | ((pluginId: string, slot: CollectedSlot, origin: FrameOrigin) => void)
+    | undefined;
+  private readonly onConsumerInbox:
+    | ((pluginId: string, item: CollectedInbox, origin: FrameOrigin) => void)
+    | undefined;
+  private readonly onConsumerInboxRetract:
+    | ((pluginId: string, retract: CollectedInboxRetract, origin: FrameOrigin) => void)
+    | undefined;
+  private readonly onConsumerActivity:
+    | ((pluginId: string, item: CollectedActivity, origin: FrameOrigin) => void)
+    | undefined;
+  private readonly workers = new Map<string, WorkerRec>();
+  private readonly secrets = new Map<string, string>(); // `${tenant} ${name}` → value
+  private readonly limits = new Map<string, RateLimit>();
+  private readonly windows = new Map<string, RateWindow>();
+  private readonly log: BrokeredCall[] = [];
+  private callSeq = 0;
+
+  constructor(opts: LiveServiceHostOptions) {
+    this.caps = opts.caps;
+    this.now = opts.now ?? (() => Date.now());
+    this.onConsumerFrame = opts.onConsumerFrame;
+    this.onConsumerTuiFrame = opts.onConsumerTuiFrame;
+    this.onConsumerSlotFrame = opts.onConsumerSlotFrame;
+    this.onConsumerInbox = opts.onConsumerInbox;
+    this.onConsumerInboxRetract = opts.onConsumerInboxRetract;
+    this.onConsumerActivity = opts.onConsumerActivity;
+  }
+
+  /**
+   * The composite key a worker is stored under (X9b-2). A plugin can run in several
+   * executions at once — one shared execution and one per enabled tenant — so the
+   * plugin id alone is not unique; the key includes the tenancy dimension.
+   */
+  private workerKey(tenant: string | undefined, plugin: string): string {
+    return `${tenant ?? ' shared'}${SEP}${plugin}`;
+  }
+
+  /** Find a live worker for `plugin`: the one bound to `tenant`, else any. */
+  private findWorker(plugin: string, tenant?: string): WorkerRec | undefined {
+    if (tenant !== undefined) return this.workers.get(this.workerKey(tenant, plugin));
+    for (const rec of this.workers.values()) if (rec.pluginId === plugin) return rec;
+    return undefined;
+  }
+
+  /**
+   * Forward a `contribution/event` down to a still-live consumer worker (the X7
+   * LiveView round-trip). The consumer's registered `onEvent` handler updates
+   * state and pushes a new web frame, delivered via {@link onConsumerFrame}. When
+   * a plugin runs for several tenants (X9b-2), `tenant` selects the right worker;
+   * omitting it targets any live consumer for that plugin (single-tenant default).
+   */
+  sendConsumerEvent(pluginId: string, event: ContributionEvent, tenant?: string): void {
+    const rec = this.findWorker(pluginId, tenant);
+    if (!rec || rec.role !== 'consumer') {
+      throw new Error(`no live consumer worker ${pluginId}`);
+    }
+    this.post(rec, { type: 'event', event });
+  }
+
+  /** Store a secret value the host may inject into a granted provider worker. */
+  setSecret(tenant: string, name: string, value: string): void {
+    this.secrets.set(`${tenant} ${name}`, value);
+  }
+
+  /** Set a per-`(tenant, consumer, interface)` rate limit at the broker boundary. */
+  setRateLimit(tenant: string, consumer: string, iface: string, limit: RateLimit): void {
+    this.limits.set(`${tenant} ${consumer} ${iface}`, limit);
+  }
+
+  /** The immutable audit log of brokered hops (a copy). */
+  callLog(): BrokeredCall[] {
+    return this.log.slice();
+  }
+
+  /** The live thread id a running plugin worker occupies (for test assertions). */
+  threadIdOf(pluginId: string, tenant?: string): number | undefined {
+    return this.findWorker(pluginId, tenant)?.threadId;
+  }
+
+  /**
+   * Start a **provider** plugin: spawn its worker with ONLY its own granted
+   * secrets injected, register its `provides` interface, and resolve once it
+   * activates. The provider's secrets are never handed to any consumer.
+   */
+  async startProvider(dir: string, tenant: string, scope: TenancyScope = 'tenant'): Promise<void> {
+    const manifest = readManifest(dir);
+    const pluginId = String(manifest['id']);
+    const provides = parseProvides(manifest);
+    const decl = provides[0];
+    if (!decl) throw new Error(`provider ${pluginId} declares no provides[]`);
+
+    // Inject only this provider's granted secrets.
+    const grants = this.caps.grants({ tenant, plugin: pluginId });
+    const injected: Record<string, string> = {};
+    for (const name of grants?.secrets ?? []) {
+      const v = this.secrets.get(`${tenant} ${name}`);
+      if (v !== undefined) injected[name] = v;
+    }
+
+    // A `forge` field in the provides entry declares which repos it supports.
+    const provideRaw = Array.isArray(manifest['provides'])
+      ? (manifest['provides'] as Record<string, unknown>[])[0]
+      : undefined;
+    const forge =
+      typeof provideRaw?.['forge'] === 'string' ? (provideRaw['forge'] as string) : undefined;
+
+    await this.spawn(dir, manifest, pluginId, tenant, scope, 'provider', injected, rec => {
+      // Set role fields SYNCHRONOUSLY, before any worker message is processed, so
+      // a consumer resolving providers mid-activation always sees them.
+      rec.interface = decl.interface;
+      rec.implName = decl.implName;
+      if (forge !== undefined) rec.forge = forge;
+    });
+  }
+
+  /**
+   * Start a **consumer** plugin: bind its `consumes`, spawn its worker with NO
+   * secrets, and resolve once it activates — returning the panel frames + inbox
+   * items it produced by composing the providers over the wire.
+   */
+  async startConsumer(
+    dir: string,
+    tenant: string | undefined,
+    scope: TenancyScope = 'tenant',
+  ): Promise<ConsumerArtifacts> {
+    const manifest = readManifest(dir);
+    const pluginId = String(manifest['id']);
+    const consumes = parseConsumes(manifest);
+    // Bind `consumes` SYNCHRONOUSLY before the worker's activate() can round-trip:
+    // the consumer calls listProviders/invokeService during activation.
+    const rec = await this.spawn(dir, manifest, pluginId, tenant, scope, 'consumer', {}, r => {
+      r.consumes = consumes;
+    });
+    return {
+      pluginId,
+      threadId: rec.threadId,
+      webFrames: rec.webFrames,
+      inbox: rec.inbox,
+      inboxRetracts: rec.inboxRetracts,
+      activity: rec.activity,
+    };
+  }
+
+  /** Terminate every worker. */
+  async shutdown(): Promise<void> {
+    await Promise.all([...this.workers.values()].map(r => r.worker.terminate()));
+    this.workers.clear();
+  }
+
+  // -------------------------------------------------------------------------
+
+  private spawn(
+    dir: string,
+    _manifest: Record<string, unknown>,
+    pluginId: string,
+    tenant: string | undefined,
+    scope: TenancyScope,
+    role: 'provider' | 'consumer',
+    secrets: Record<string, string>,
+    setup: (rec: WorkerRec) => void,
+  ): Promise<WorkerRec> {
+    const main =
+      typeof _manifest['main'] === 'string' ? (_manifest['main'] as string) : 'index.mjs';
+    const worker = new Worker(fileURLToPath(WORKER_URL), {
+      workerData: { pluginDir: dir, main, pluginId, clock: DEFAULT_CLOCK, secrets, tenant, scope },
+    });
+    const rec: WorkerRec = {
+      pluginId,
+      ctx: tenant === undefined ? { plugin: pluginId } : { tenant, plugin: pluginId },
+      scope,
+      role,
+      worker,
+      threadId: worker.threadId,
+      pendingResults: new Map(),
+      webFrames: [],
+      inbox: [],
+      inboxRetracts: [],
+      activity: [],
+    };
+    // Configure role fields synchronously, before the worker's messages are
+    // handled on the event loop.
+    setup(rec);
+    this.workers.set(this.workerKey(tenant, pluginId), rec);
+
+    return new Promise<WorkerRec>((resolve, reject) => {
+      let settled = false;
+      worker.on('message', (m: WorkerToHost) =>
+        this.onWorkerMessage(
+          rec,
+          m,
+          () => {
+            if (!settled) {
+              settled = true;
+              resolve(rec);
+            }
+          },
+          err => {
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
+          },
+        ),
+      );
+      worker.on('error', err => {
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+      worker.on('exit', code => {
+        if (!settled && code !== 0) {
+          settled = true;
+          reject(new Error(`worker ${pluginId} exited with code ${code}`));
+        }
+      });
+    });
+  }
+
+  private post(rec: WorkerRec, msg: HostToWorker): void {
+    rec.worker.postMessage(msg);
+  }
+
+  private onWorkerMessage(
+    rec: WorkerRec,
+    m: WorkerToHost,
+    onReady: () => void,
+    onError: (e: Error) => void,
+  ): void {
+    switch (m.type) {
+      case 'ready':
+        onReady();
+        break;
+      case 'error':
+        onError(new Error(m.message));
+        break;
+      case 'webFrame': {
+        const frame: CollectedFrame = { contributionId: m.contributionId, html: m.html };
+        rec.webFrames.push(frame);
+        if (rec.role === 'consumer') this.onConsumerFrame?.(rec.pluginId, frame, originOf(rec));
+        break;
+      }
+      case 'tuiFrame': {
+        const frame: CollectedFrame = { contributionId: m.contributionId, ansi: m.ansi };
+        rec.webFrames.push(frame);
+        if (rec.role === 'consumer') this.onConsumerTuiFrame?.(rec.pluginId, frame, originOf(rec));
+        break;
+      }
+      case 'slotFrame': {
+        const slot: CollectedSlot = {
+          contributionId: m.contributionId,
+          location: m.location,
+          box: m.box,
+          ...(m.web !== undefined ? { web: m.web } : {}),
+          ...(m.tui !== undefined ? { tui: m.tui } : {}),
+        };
+        if (rec.role === 'consumer') this.onConsumerSlotFrame?.(rec.pluginId, slot, originOf(rec));
+        break;
+      }
+      case 'inboxUpsert': {
+        const item: CollectedInbox = { contributionId: m.contributionId, item: m.item };
+        rec.inbox.push(item);
+        if (rec.role === 'consumer') this.onConsumerInbox?.(rec.pluginId, item, originOf(rec));
+        break;
+      }
+      case 'inboxRetract': {
+        const retract: CollectedInboxRetract = {
+          contributionId: m.contributionId,
+          itemId: m.itemId,
+        };
+        rec.inboxRetracts.push(retract);
+        if (rec.role === 'consumer')
+          this.onConsumerInboxRetract?.(rec.pluginId, retract, originOf(rec));
+        break;
+      }
+      case 'activityItem': {
+        const item: CollectedActivity = { contributionId: m.contributionId, item: m.item };
+        rec.activity.push(item);
+        if (rec.role === 'consumer') this.onConsumerActivity?.(rec.pluginId, item, originOf(rec));
+        break;
+      }
+      case 'listProviders':
+        this.post(rec, {
+          type: 'providersList',
+          queryId: m.queryId,
+          providers: this.resolveProviders(rec, m.interface, m.repo),
+        });
+        break;
+      case 'serviceCall':
+        this.brokerCall(rec, m.callId, m.interface, m.provider, m.method, m.args);
+        break;
+      case 'serviceResult': {
+        // The provider worker `rec` answered a brokered service/invoke.
+        const pending = rec.pendingResults.get(m.requestId);
+        if (pending) {
+          rec.pendingResults.delete(m.requestId);
+          if (m.error !== undefined) pending.reject(new Error(m.error));
+          else pending.resolve(m.value);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  /** The providers of `iface` a consumer is bound to, negotiated + repo-filtered. */
+  private resolveProviders(consumer: WorkerRec, iface: string, repo?: RepoRef): ProviderRef[] {
+    const binding = (consumer.consumes ?? []).find(c => c.interface === iface);
+    if (!binding) return [];
+    const out: ProviderRef[] = [];
+    for (const rec of this.workers.values()) {
+      if (rec.role !== 'provider' || rec.ctx.tenant !== consumer.ctx.tenant) continue;
+      if (!rec.interface || rec.interface.name !== iface) continue;
+      const neg = negotiateInterface(binding.req, rec.interface.version);
+      if (!neg) continue;
+      if (repo && rec.forge !== undefined && rec.forge !== repo.provider) continue;
+      out.push({
+        plugin: rec.pluginId,
+        interface: { name: iface, version: neg },
+        implName: rec.implName ?? rec.pluginId,
+      });
+    }
+    out.sort((a, b) => a.plugin.localeCompare(b.plugin));
+    return out;
+  }
+
+  /** Broker one consumer→provider call over the wire, capability + rate checked. */
+  private brokerCall(
+    consumer: WorkerRec,
+    callId: string,
+    iface: string,
+    providerId: string,
+    method: string,
+    args: unknown,
+  ): void {
+    // Live service workers are tenant-tier (X5/X9b): they are always spawned with
+    // a real tenant. Shared-tier live brokering is X9b-2; guard defensively.
+    const tenant = consumer.ctx.tenant;
+    const deny = (outcome: CallOutcome, detail: string) => {
+      this.log.push({
+        tenant: tenant ?? '',
+        consumer: consumer.pluginId,
+        provider: providerId,
+        interface: iface,
+        method,
+        outcome,
+      });
+      this.post(consumer, { type: 'serviceResponse', callId, ok: false, error: detail });
+    };
+
+    if (tenant === undefined) {
+      return deny(
+        'denied-not-enabled',
+        `shared-tier consumer ${consumer.pluginId} cannot broker tenant-scoped service calls`,
+      );
+    }
+    // 1. Structural tenant isolation: the consumer must be enabled.
+    if (!this.caps.isEnabled(tenant, consumer.pluginId)) {
+      return deny('denied-not-enabled', `consumer ${consumer.pluginId} not enabled`);
+    }
+    // 2. Locate the provider worker under this tenant.
+    const provider = this.findWorker(providerId, tenant);
+    if (
+      !provider ||
+      provider.role !== 'provider' ||
+      provider.ctx.tenant !== consumer.ctx.tenant ||
+      !provider.interface
+    ) {
+      return deny('no-provider', `no provider ${providerId}`);
+    }
+    const ifaceName = provider.interface.name;
+    // 3. Capability boundary: the consumer must consume this interface + negotiate.
+    const binding = (consumer.consumes ?? []).find(c => c.interface === ifaceName);
+    const neg = binding ? negotiateInterface(binding.req, provider.interface.version) : undefined;
+    if (!neg) {
+      return deny(
+        'denied-not-consumed',
+        `consumer ${consumer.pluginId} does not consume ${ifaceName}`,
+      );
+    }
+    const negStr = interfaceString({ name: ifaceName, version: neg });
+    // 4. Rate limit at the boundary.
+    const key = `${consumer.ctx.tenant} ${consumer.pluginId} ${ifaceName}`;
+    const limit = this.limits.get(key);
+    if (limit) {
+      const t = this.now();
+      let w = this.windows.get(key);
+      if (!w) {
+        w = { start: t, count: 0 };
+        this.windows.set(key, w);
+      }
+      if (t - w.start >= limit.windowSecs) {
+        w.start = t;
+        w.count = 0;
+      }
+      if (w.count >= limit.maxCalls) {
+        return deny('rate-limited', `rate limit exceeded on ${ifaceName}`);
+      }
+      w.count += 1;
+    }
+    // 5. Dispatch over the wire to the PROVIDER worker (a real service/invoke).
+    const requestId = `r${this.callSeq++}`;
+    provider.pendingResults.set(requestId, {
+      resolve: value => {
+        this.log.push({
+          tenant,
+          consumer: consumer.pluginId,
+          provider: providerId,
+          interface: negStr,
+          method,
+          outcome: 'delivered',
+        });
+        this.post(consumer, { type: 'serviceResponse', callId, ok: true, value });
+      },
+      reject: err => {
+        this.log.push({
+          tenant,
+          consumer: consumer.pluginId,
+          provider: providerId,
+          interface: negStr,
+          method,
+          outcome: 'provider-failed',
+        });
+        this.post(consumer, { type: 'serviceResponse', callId, ok: false, error: err.message });
+      },
+    });
+    this.post(provider, { type: 'serviceInvoke', requestId, interface: negStr, method, args });
+  }
+}
+
+const DEFAULT_CLOCK = {
+  nowMs: Date.parse('2026-07-17T10:00:00Z'),
+  nowIso: '2026-07-17T10:00:00Z',
+  seed: 0,
+};
+
+/** Re-export for consumers of this module. */
+export { readManifest };

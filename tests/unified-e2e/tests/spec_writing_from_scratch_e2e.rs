@@ -58,12 +58,74 @@
 //!   3. BOTH loops are driven to their gates for real → `ah plan` clears the gate
 //!      and proceeds (`assert_real_binary_drives_loops_to_gate_then_plan_proceeds`).
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+static TEST_LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// Owns the per-test diagnostic log and advertises it only when the test fails.
+///
+/// This integration binary contains one end-to-end test. Keeping its complete
+/// child-process output in a file prevents a failed real refinement loop from
+/// flooding the test runner while preserving every byte for diagnosis.
+struct TestLogGuard;
+
+impl TestLogGuard {
+    fn new() -> Self {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().and_then(|p| p.parent()).unwrap_or(&manifest_dir);
+        let log_dir = repo_root.join("target/test-logs/unified-e2e");
+        std::fs::create_dir_all(&log_dir).expect("create unified E2E test log directory");
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock predates Unix epoch")
+            .as_nanos();
+        let path = log_dir.join(format!(
+            "spec-writing-from-scratch-{}-{nonce}.log",
+            std::process::id()
+        ));
+        std::fs::File::create(&path).expect("create unified E2E test log");
+        TEST_LOG_PATH
+            .set(path)
+            .expect("the unified E2E test log may only be initialized once");
+        append_test_log(format_args!("unified spec-writing E2E started"));
+        Self
+    }
+}
+
+impl Drop for TestLogGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            #[allow(clippy::disallowed_methods)]
+            {
+                eprintln!("{}", test_log_hint());
+            }
+        }
+    }
+}
+
+fn append_test_log(message: std::fmt::Arguments<'_>) {
+    let path = TEST_LOG_PATH.get().expect("test log initialized before use");
+    let mut log = OpenOptions::new()
+        .append(true)
+        .open(path)
+        .expect("open unified E2E test log for append");
+    writeln!(log, "{message}").expect("append unified E2E test log");
+}
+
+fn test_log_hint() -> String {
+    let path = TEST_LOG_PATH.get().expect("test log initialized before use");
+    let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+    format!("full diagnostic log: {} ({size} bytes)", path.display())
+}
 
 fn ah_binary_path() -> Option<PathBuf> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -130,10 +192,10 @@ fn gate_ledger_path(input_dir: &Path, ledger_dir: &str) -> PathBuf {
 ///     across the separate subprocess invocations the real loop makes.
 ///   * Triage (`# Un-primed Triage`): ACCEPT when the embedded review carries a
 ///     `SEVERITY: HIGH`, else ALREADY_PRESENT (no finding).
-///   * Apply (`# Specification Refinement`): return the base doc plus one more
-///     numbered bullet than last time — a REAL diff so the real per-round git
-///     checkpoint commits, and no `key: value` line so the real single-source-
-///     of-truth contradiction checker stays at zero.
+///   * Apply (`# Apply Specification-Refinement Findings`): edit the named
+///     target in place with one more numbered bullet than last time — a REAL
+///     diff so the real per-round git checkpoint commits, and no `key: value`
+///     line so the real single-source-of-truth checker stays at zero.
 ///   * Consolidation (`# Specification Consolidation`): echo the document back
 ///     unchanged (nothing to collapse) so the pass is a no-op — no empty
 ///     checkpoint, no contradiction introduced.
@@ -148,8 +210,16 @@ for a in "$@"; do
   if [ "$a" = "--version" ]; then echo "1.0.0 (mock)"; exit 0; fi
 done
 
-# The prompt is the final argument (`claude --print "<prompt>"`).
-prompt="${!#}"
+# Review/triage dispatch uses `claude --print "<prompt>"`, while the real
+# in-place apply launcher supplies its prompt-file content on stdin. Query
+# dispatch connects stdin to /dev/null, so reading it is bounded and lets one
+# shim honor both production contracts.
+stdin_prompt=$(cat)
+if [ -n "$stdin_prompt" ]; then
+  prompt="$stdin_prompt"
+else
+  prompt="${!#}"
+fi
 
 state="${AH_MOCK_STATE:?AH_MOCK_STATE must be set for the scripted agent}"
 mkdir -p "$state"
@@ -193,22 +263,36 @@ case "$prompt" in
       printf '  SECTION: Reliability\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n'
     fi
     ;;
+  *"# Apply Specification-Refinement Findings"*)
+    # Production refine runs a coding agent in the project directory and
+    # requires it to edit this cwd-relative target in place; stdout is ignored.
+    target=$(printf '%s\n' "$prompt" | awk '
+      take { print; exit }
+      $0 == "## Target File (edit this file in place)" { take=1 }
+    ')
+    if [ -z "$target" ]; then
+      printf 'mock apply prompt has no target file\n' >&2
+      exit 2
+    fi
+    n=$(bump apply)
+    {
+      printf '# Architecture\n\n## Reliability\n\n'
+      printf -- '- Keep the first release simple.\n'
+      i=1
+      while [ "$i" -le "$n" ]; do
+        printf -- '- Bound retries with exponential backoff (budget %s).\n' "$i"
+        i=$((i + 1))
+      done
+    } > "$target"
+    ;;
   *"# Specification Consolidation"*)
     # Echo the document back unchanged: everything after the `## Document:`
     # marker is the doc content. A no-op consolidation collapses nothing.
     printf '%s' "$prompt" | sed -n '/^## Document: /,$p' | tail -n +2
     ;;
   *)
-    # Apply: rewrite the doc with one more numbered bullet than last time so the
-    # applied document differs every round (a real diff → a real checkpoint).
-    n=$(bump apply)
-    printf '# Architecture\n\n## Reliability\n\n'
-    printf -- '- Keep the first release simple.\n'
-    i=1
-    while [ "$i" -le "$n" ]; do
-      printf -- '- Bound retries with exponential backoff (budget %s).\n' "$i"
-      i=$((i + 1))
-    done
+    printf 'unexpected scripted-agent prompt\n' >&2
+    exit 2
     ;;
 esac
 exit 0
@@ -248,6 +332,11 @@ fn run_ah(
 ) -> (String, String, bool) {
     let path = std::env::var("PATH").unwrap_or_default();
     let new_path = format!("{}:{}", bin_dir.display(), path);
+    append_test_log(format_args!(
+        "\n=== ah {args:?} ===\ncwd: {}\nstate: {}",
+        cwd.display(),
+        state_dir.display()
+    ));
     let output = std::process::Command::new(ah)
         .args(args)
         .current_dir(cwd)
@@ -257,12 +346,17 @@ fn run_ah(
         // Keep the auth probe off the host keychain so the run is hermetic.
         .env("AH_DISABLE_KEYCHAIN_FALLBACK", "1")
         .output()
-        .expect("failed to run ah");
-    (
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-        output.status.success(),
-    )
+        .unwrap_or_else(|error| {
+            append_test_log(format_args!("spawn error: {error:#}"));
+            panic!("failed to run ah; {}", test_log_hint());
+        });
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    append_test_log(format_args!(
+        "status: {}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}\n=== end ah ===",
+        output.status
+    ));
+    (stdout, stderr, output.status.success())
 }
 
 /// Drive the REAL `ah research refine` / `ah spec refine` binary all the way to
@@ -305,7 +399,7 @@ fn drive_real_refine_to_gate(
     // Research and spec refinement intentionally share the same convergence
     // vocabulary so callers can drive either loop through the plan gate.
     let until_flag = "--until-converged";
-    let (out, err, ok) = run_ah(
+    let (_out, _err, ok) = run_ah(
         ah,
         bin_dir,
         state_dir,
@@ -336,13 +430,15 @@ fn drive_real_refine_to_gate(
     assert!(
         ok,
         "the REAL `ah {subcommand} refine` loop must run to its gate and exit 0 \
-         (only the LLM was mocked). stdout/stderr:\n{out}\n{err}",
+         (only the LLM was mocked); {}",
+        test_log_hint(),
     );
     assert!(
         ledger.exists(),
         "the REAL `ah {subcommand} refine` binary must have written its ledger at {} \
-         (only the LLM was mocked). stdout/stderr:\n{out}\n{err}",
+         (only the LLM was mocked); {}",
         ledger.display(),
+        test_log_hint(),
     );
 
     // Enforce that this is genuinely the real writer's output, not a copied
@@ -350,10 +446,15 @@ fn drive_real_refine_to_gate(
     // ledger with the domain heading. If either drifts, the "real, not fixture"
     // claim is false and this should fail loudly.
     let body = std::fs::read_to_string(&ledger).unwrap();
+    append_test_log(format_args!(
+        "\n=== ledger {} ===\n{body}\n=== end ledger ===",
+        ledger.display()
+    ));
     assert!(
         body.contains(&format!(":generated_by: ah {subcommand} refine")),
         "the ledger the binary wrote must carry the real writer's \
-         `:generated_by: ah {subcommand} refine` stamp.\n{body}"
+         `:generated_by: ah {subcommand} refine` stamp; {}",
+        test_log_hint(),
     );
     let expected_title = if is_research {
         "Feature Discovery Coverage Ledger"
@@ -362,7 +463,8 @@ fn drive_real_refine_to_gate(
     };
     assert!(
         body.contains(expected_title),
-        "the real ledger must carry the `{expected_title}` title.\n{body}"
+        "the real ledger must carry the `{expected_title}` title; {}",
+        test_log_hint(),
     );
     ledger
 }
@@ -419,10 +521,15 @@ fn ledger_round_signals(ledger: &Path) -> Vec<(usize, usize, usize, usize)> {
 /// stop is gate-driven, not a mere sweep/round cap.
 fn assert_ledger_at_gate(ledger: &Path) {
     let body = std::fs::read_to_string(ledger).unwrap();
+    append_test_log(format_args!(
+        "\n=== gate ledger {} ===\n{body}\n=== end gate ledger ===",
+        ledger.display()
+    ));
     let signals = ledger_round_signals(ledger);
     assert!(
         signals.len() >= 2,
-        "the real loop must record at least two rounds before the gate.\n{body}"
+        "the real loop must record at least two rounds before the gate; {}",
+        test_log_hint(),
     );
 
     // Per-round new-gap counts: two rounds that raised a real finding, then two
@@ -432,42 +539,51 @@ fn assert_ledger_at_gate(ledger: &Path) {
         new_gaps,
         vec![1, 1, 0, 0],
         "the real loop must record new-gap counts (1,1,0,0): two dirty rounds \
-         then two clean re-sweeps.\n{body}"
+         then two clean re-sweeps; {}",
+        test_log_hint(),
     );
 
     let last = *signals.last().unwrap();
     // Signal 2: last round introduced zero contradictions.
     assert_eq!(
-        last.1, 0,
-        "gate signal 2: the last real round must introduce zero contradictions.\n{body}"
+        last.1,
+        0,
+        "gate signal 2: the last real round must introduce zero contradictions; {}",
+        test_log_hint(),
     );
     // Signal 3: frame-challenge lens empty on the last round.
     assert_eq!(
-        last.2, 0,
-        "gate signal 3: the last real round must have an empty frame-challenge lens.\n{body}"
+        last.2,
+        0,
+        "gate signal 3: the last real round must have an empty frame-challenge lens; {}",
+        test_log_hint(),
     );
     // Signal 4: >= 2 clean re-reviews survived (rounds_since_new_must_fix).
     assert!(
         last.3 >= 2,
         "gate signal 4: the last real round must show >= 2 survived re-reviews \
-         (got {}).\n{body}",
-        last.3
+         (got {}); {}",
+        last.3,
+        test_log_hint(),
     );
     // Signal 1: two distinct clean reviewers on the last round. The last round
     // had zero new must-fix (asserted above) and lists two distinct reviewers.
     assert!(
         body.contains(":latest_new_must_fix_count: 0"),
-        "gate signal 1 precondition: the latest round must be clean.\n{body}"
+        "gate signal 1 precondition: the latest round must be clean; {}",
+        test_log_hint(),
     );
     assert!(
         body.contains(":latest_reviewers: claude:alpha, claude:beta")
             || body.contains(":latest_reviewers: claude:beta, claude:alpha"),
-        "gate signal 1: the latest round must list two distinct clean reviewers.\n{body}"
+        "gate signal 1: the latest round must list two distinct clean reviewers; {}",
+        test_log_hint(),
     );
     // The durable subsystem milestone reached the converged terminal state.
     assert!(
         body.contains(":latest_convergence_verdict: converged"),
-        "the real ledger must mark the subsystem converged at the gate.\n{body}"
+        "the real ledger must mark the subsystem converged at the gate; {}",
+        test_log_hint(),
     );
     // Real per-round git checkpoints exist for the two dirty rounds (the field
     // is always emitted; a clean re-review records `none`).
@@ -481,7 +597,8 @@ fn assert_ledger_at_gate(ledger: &Path) {
         .count();
     assert!(
         checkpoints >= 2,
-        "the two dirty rounds must each carry a real git checkpoint commit.\n{body}"
+        "the two dirty rounds must each carry a real git checkpoint commit; {}",
+        test_log_hint(),
     );
 }
 
@@ -501,6 +618,11 @@ fn run_plan(ah: &Path, features_dir: &Path, spec_dir: &Path) -> (String, String)
     // cannot make a provider "available" and mask the proceed-case assertion.
     let hermetic_path = "/usr/bin:/bin:/usr/local/bin";
     let clean_home = TempDir::new().unwrap();
+    append_test_log(format_args!(
+        "\n=== ah plan ===\nfeatures: {}\nspec: {}",
+        features_dir.display(),
+        spec_dir.display()
+    ));
     let output = std::process::Command::new(ah)
         .arg("plan")
         .arg("--from-features")
@@ -517,11 +639,17 @@ fn run_plan(ah: &Path, features_dir: &Path, spec_dir: &Path) -> (String, String)
         .env_remove("OPENAI_API_KEY")
         .env("AH_DISABLE_KEYCHAIN_FALLBACK", "1")
         .output()
-        .expect("failed to run ah plan");
-    (
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
+        .unwrap_or_else(|error| {
+            append_test_log(format_args!("spawn error: {error:#}"));
+            panic!("failed to run ah plan; {}", test_log_hint());
+        });
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    append_test_log(format_args!(
+        "status: {}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}\n=== end ah plan ===",
+        output.status
+    ));
+    (stdout, stderr)
 }
 
 const REFUSAL_MARKER: &str = "refuses to enter the planning phase";
@@ -615,15 +743,18 @@ fn assert_real_plan_refuses_while_spec_not_passed(ah: &Path, bin_dir: &Path, sta
     assert!(
         combined.contains(REFUSAL_MARKER),
         "the REAL plan gate must refuse against the REAL (not-yet-passed) spec ledger \
-         the `ah` binary wrote — features passed, spec not.\n{combined}"
+         the `ah` binary wrote — features passed, spec not; {}",
+        test_log_hint(),
     );
     assert!(
         combined.contains(CONVERGENCE_UNMET),
-        "the refusal must name the (spec) convergence gate as unmet.\n{combined}"
+        "the refusal must name the (spec) convergence gate as unmet; {}",
+        test_log_hint(),
     );
     assert!(
         !combined.contains(COMPLETENESS_UNMET),
-        "the features completeness gate passed for real and must NOT be reported unmet.\n{combined}"
+        "the features completeness gate passed for real and must NOT be reported unmet; {}",
+        test_log_hint(),
     );
 }
 
@@ -673,12 +804,14 @@ fn assert_real_binary_drives_loops_to_gate_then_plan_proceeds(
     let combined = format!("{out}{err}");
     assert!(
         !combined.contains(REFUSAL_MARKER),
-        "with BOTH real ledgers passed, ah plan must NOT refuse the gate.\n{combined}"
+        "with BOTH real ledgers passed, ah plan must NOT refuse the gate; {}",
+        test_log_hint(),
     );
     assert!(
         combined.contains("No available providers"),
         "with the gate cleared off the real passed ledgers, ah plan enters planning \
-         and (no LLM configured) stops at provider discovery.\n{combined}"
+         and (no LLM configured) stops at provider discovery; {}",
+        test_log_hint(),
     );
 }
 
@@ -691,14 +824,25 @@ fn ledger_is_converged(ledger: &Path) -> bool {
 }
 
 fn git(cwd: &Path, args: &[&str]) -> bool {
-    std::process::Command::new("git")
+    append_test_log(format_args!(
+        "\n=== git {args:?} ===\ncwd: {}",
+        cwd.display()
+    ));
+    let output = std::process::Command::new("git")
         .args(args)
         .current_dir(cwd)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .output()
+        .unwrap_or_else(|error| {
+            append_test_log(format_args!("spawn error: {error:#}"));
+            panic!("failed to run git; {}", test_log_hint());
+        });
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    append_test_log(format_args!(
+        "status: {}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}\n=== end git ===",
+        output.status
+    ));
+    output.status.success()
 }
 
 // ---------------------------------------------------------------------------
@@ -707,6 +851,7 @@ fn git(cwd: &Path, args: &[&str]) -> bool {
 
 #[tokio::test]
 async fn e2e_from_scratch_chains_discover_refine_new_refine_plan() {
+    let _test_log = TestLogGuard::new();
     let ah = require_ah_binary!();
 
     // Mock ONLY the LLM: a scripted `claude` agent CLI on PATH + a mock API key.
@@ -746,11 +891,13 @@ async fn e2e_from_scratch_chains_discover_refine_new_refine_plan() {
     let combined1 = format!("{out1}{err1}");
     assert!(
         combined1.contains(REFUSAL_MARKER),
-        "before the completeness gate passes, ah plan must refuse to enter planning.\n{combined1}"
+        "before the completeness gate passes, ah plan must refuse to enter planning; {}",
+        test_log_hint(),
     );
     assert!(
         combined1.contains(COMPLETENESS_UNMET),
-        "the refusal must report the (research) completeness gate as unmet.\n{combined1}"
+        "the refusal must report the (research) completeness gate as unmet; {}",
+        test_log_hint(),
     );
 
     // Phase 2: research complete, spec NOT converged → refusal names the spec gate.
@@ -763,16 +910,19 @@ async fn e2e_from_scratch_chains_discover_refine_new_refine_plan() {
     let combined2 = format!("{out2}{err2}");
     assert!(
         combined2.contains(REFUSAL_MARKER),
-        "with the spec suite not yet converged, ah plan must still refuse.\n{combined2}"
+        "with the spec suite not yet converged, ah plan must still refuse; {}",
+        test_log_hint(),
     );
     assert!(
         combined2.contains(CONVERGENCE_UNMET),
-        "the phase-2 refusal must report the (spec) convergence gate as unmet.\n{combined2}"
+        "the phase-2 refusal must report the (spec) convergence gate as unmet; {}",
+        test_log_hint(),
     );
     assert!(
         !combined2.contains(COMPLETENESS_UNMET),
         "the completeness gate is satisfied in phase 2 and must NOT be reported \
-         as unmet (the generic remediation help text is not a per-gate detail).\n{combined2}"
+         as unmet (the generic remediation help text is not a per-gate detail); {}",
+        test_log_hint(),
     );
 
     // --- REAL proceed sub-phase (the deliverable) -------------------------

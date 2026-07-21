@@ -115,6 +115,9 @@ ah-org-context = { workspace = true }
 # assertion (`security::ensure_hosted_db_safe`) that the real hosted server
 # runs on startup so the M0b foundation is no longer runtime-dead.
 ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
+# Experimental Plugin Framework: relay plugin WebUI frames over the SSE/WS
+# fan-out (behind experimental.plugins). See specs/Public/Plugin-Framework.md.
+ah-plugin-protocol = { workspace = true }
 ah-recorder = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }

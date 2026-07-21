@@ -1,0 +1,12 @@
+{
+  "id": "tenant-beacon",
+  "version": "0.1.0",
+  "experimental": true,
+  "main": "index.mjs",
+  "surfaces": ["web"],
+  "contributes": {
+    "panels": [{ "id": "beacon", "title": "Tenant Beacon", "scope": "tenant" }],
+    "inboxItems": [{ "id": "hello", "kinds": ["pr.review-requested"], "scope": "tenant" }]
+  },
+  "capabilities": { "data": ["read"] }
+}

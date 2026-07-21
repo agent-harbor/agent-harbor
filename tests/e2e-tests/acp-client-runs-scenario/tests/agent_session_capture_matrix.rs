@@ -24,7 +24,6 @@
 
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
-use acp_client_runs_scenario::port_allocator::allocate_port;
 use acp_client_runs_scenario::timing_analyzer::TimingAnalyzer;
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
@@ -1184,20 +1183,13 @@ async fn run_real_agent_session_capture(config: RealAgentTestConfig) -> Result<(
 
     // --- Phase 1: Start LlmMockServer (proxy) ---
 
-    let proxy_port = allocate_port().await?;
-    tracing::info!(
-        "[{}] Allocated port {} for LlmMockServer proxy",
-        config.name,
-        proxy_port
-    );
-
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(&working_dir)
         .with_spawn_timeout(Duration::from_secs(60))
         .with_health_check_timeout(Duration::from_secs(10));
 
     let proxy = orchestrator
-        .spawn_proxy_for_agent(&scenario_path, proxy_port, config.proxy_agent_type, None)
+        .spawn_proxy_for_agent(&scenario_path, 0, config.proxy_agent_type, None)
         .await
         .context("Failed to spawn LlmMockServer proxy")?;
 

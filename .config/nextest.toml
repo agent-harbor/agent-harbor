@@ -36,6 +36,22 @@ command = ['just', 'build-loop-driver']
 filter = 'package(/ide-e2e/) | package(unified-e2e)'
 setup = 'build-loop-driver'
 
+# ── mock-tui-dashboard binary (Plugin-Framework X9a PTY test) ─────────────
+# The X9a `tui_dashboard_pty_plugin_panel` test spawns the REAL `run_dashboard`
+# loop via the `mock-tui-dashboard` binary under a PTY. That binary is a separate
+# workspace member (it depends on `ah-tui`, not vice-versa), so a bare
+# `cargo nextest run -p ah-tui` does NOT build it. Build it here in the SETUP
+# phase — outside the per-test slow-timeout, and only when the PTY test is
+# selected — so the test can `require` a fresh binary without a nested build
+# eating its time budget or contending on the Cargo package-cache lock (the same
+# rationale as build-loop-driver above).
+[scripts.setup.build-mock-tui-dashboard]
+command = ['cargo', 'build', '-p', 'mock-tui-dashboard']
+
+[[profile.default.scripts]]
+filter = 'binary(tui_dashboard_pty_plugin_panel)'
+setup = 'build-mock-tui-dashboard'
+
 [profile.default]
 fail-fast = false
 
@@ -502,6 +518,18 @@ package(mock-agent) & test(run_smoke_via_just)
 '''
 test-group = 'nested-cargo'
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# The X9a PTY test drives the REAL run_dashboard loop under a pseudo-terminal
+# against a LIVE supervised plugin host (a tsx serve.ts subprocess + streamed
+# frames), then waits for the live plugin panel to composite. It allocates a PTY
+# device and spawns child processes, so group it with the other PTY sessions and
+# give the live render room under full-suite load. The mock-tui-dashboard binary
+# it spawns is pre-built by the build-mock-tui-dashboard setup script, so this
+# window covers only the run (spawn + live render), not a nested build.
+filter = 'package(ah-tui) & binary(tui_dashboard_pty_plugin_panel)'
+test-group = 'pty-terminal-sessions'
+slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # Browser credentials E2E tests spawn Node.js cookie servers and call

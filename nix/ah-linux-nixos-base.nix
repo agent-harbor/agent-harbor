@@ -55,6 +55,40 @@ let
   # is intentionally resolved separately below; a CLI package is not a valid
   # substitute for `bin/agentfs-daemon`.
   ahPackage = pkgs.agent-harbor or pkgs.ah;
+
+  # ------------------------------------------------------------------
+  # Playwright browser-automation backend (M0 Phase 1).
+  #
+  # `ah browser run-script` selects the PLAYWRIGHT backend when
+  # `AH_BROWSER_SCRIPT_BACKEND=playwright`; the Node runtime it spawns
+  # (`crates/ah-cli/src/browser_playwright_runtime.js`, launched via
+  # `node -e`) does `require('playwright')` and drives chromium located
+  # through `PLAYWRIGHT_BROWSERS_PATH`. This mirrors the devshell's
+  # Playwright-on-nix wiring (nix/devshell.nix:646-649) declaratively.
+  playwrightBrowsers = pkgs.playwright-driver.browsers;
+
+  # nixpkgs ships the automation library as `playwright-core`
+  # (`pkgs.playwright-driver`) — there is no bare `playwright` node
+  # package in the store, and this image has no yarn-installed
+  # `node_modules` (the devshell resolves `require('playwright')` against
+  # the repo checkout, which the guest lacks). The harvester API the
+  # runtime uses (chromium/firefox `launch`, `newContext`, `newPage`) is
+  # fully provided by playwright-core, whose `index.js` re-exports the
+  # same top-level object as the `playwright` package. Expose a
+  # `NODE_PATH` directory that aliases both names to playwright-core so
+  # the bare `require('playwright')` resolves in the guest. Node resolves
+  # by directory name + package.json `exports`, so the differing package
+  # name inside is irrelevant.
+  playwrightNodePath = pkgs.linkFarm "ah-playwright-node-path" [
+    {
+      name = "playwright";
+      path = pkgs.playwright-driver;
+    }
+    {
+      name = "playwright-core";
+      path = pkgs.playwright-driver;
+    }
+  ];
 in
 {
   imports = [
@@ -202,7 +236,44 @@ in
     pkgs.grim # screenshots (Wayland)
     pkgs.tesseract # OCR fallback for computer-use
     pkgs.at-spi2-core # accessibility bus for desktop automation
+    # Playwright backend for `ah browser run-script` (M0 Phase 1). The
+    # driver is the pinned playwright-core library; `.browsers` carries the
+    # matching chromium/firefox builds that Playwright auto-locates via
+    # PLAYWRIGHT_BROWSERS_PATH (wired in environment.sessionVariables below).
+    pkgs.playwright-driver # playwright-core automation library (require('playwright'))
+    playwrightBrowsers # pinned chromium/firefox matching the driver revision
+    # Interactive bank-login over VNC (login_session_cmd RemoteView branch):
+    # wayvnc exports the nested sway session, websockify bridges it to a
+    # WebSocket, and novnc serves the browser client on loopback 6080/5900.
+    pkgs.wayvnc # VNC server for the wlroots/sway session
+    pkgs.novnc # browser-based VNC client assets served for the login flow
+    pkgs.python3Packages.websockify # WebSocket proxy bridging noVNC to wayvnc
   ];
+
+  # --------------------------------------------------------------------
+  # Browser-automation environment (Playwright backend)
+  # --------------------------------------------------------------------
+  # Wire `ah browser run-script` to the PLAYWRIGHT backend and point its
+  # Node runtime at the Nix-provided browsers, mirroring the devshell
+  # (nix/devshell.nix:646-649). We deliberately set only
+  # PLAYWRIGHT_BROWSERS_PATH and let Playwright auto-locate its bundled
+  # chromium by the revision baked into the pinned playwright-core: the
+  # devshell resolves the `chromium-<rev>` dir dynamically at shell entry,
+  # but doing that declaratively here (`builtins.readDir` on the browsers
+  # store path) would force-build the aarch64-linux browsers derivation at
+  # eval time (import-from-derivation) and break `nix eval` on non-linux
+  # hosts. Auto-location is IFD-free and stays correct because the driver
+  # and its `.browsers` are pinned together by nixpkgs.
+  environment.sessionVariables = {
+    AH_BROWSER_SCRIPT_BACKEND = "playwright";
+    PLAYWRIGHT_BROWSERS_PATH = "${playwrightBrowsers}";
+    PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1";
+    PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS = "true";
+    PLAYWRIGHT_NODEJS_PATH = "${pkgs.nodejs}/bin/node";
+    # `require('playwright')` in browser_playwright_runtime.js resolves
+    # against this NODE_PATH alias dir (playwright -> playwright-core).
+    NODE_PATH = "${playwrightNodePath}";
+  };
 
   # --------------------------------------------------------------------
   # Enrollment daemon (dormant module enabled here)

@@ -32,7 +32,6 @@
 use acp_client_runs_scenario::agent_launcher::AgentLauncher;
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
-use acp_client_runs_scenario::port_allocator::allocate_port;
 use ah_agents::claude_code::ClaudeCodeSessionWriter;
 use ah_agents::codex_session::CodexSessionWriter;
 use ah_agents::goose::GooseSessionWriter;
@@ -108,9 +107,6 @@ async fn e2e_m4_claude_code_real_agent_structural_match() -> Result<()> {
         scenario_path.display()
     );
 
-    let port = allocate_port().await?;
-    tracing::info!("Allocated port {} for proxy", port);
-
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(temp_dir.path())
         .with_spawn_timeout(Duration::from_secs(30))
@@ -118,8 +114,9 @@ async fn e2e_m4_claude_code_real_agent_structural_match() -> Result<()> {
 
     // Start proxy with scenario
     let proxy = orchestrator
-        .spawn_proxy_for_agent(&scenario_path, port, AgentType::ClaudeCode, None)
+        .spawn_proxy_for_agent(&scenario_path, 0, AgentType::ClaudeCode, None)
         .await?;
+    let port = proxy.port();
 
     tracing::info!(
         "Proxy started on port {} (PID: {})",
@@ -204,9 +201,6 @@ async fn e2e_m6_codex_real_agent_structural_match() -> Result<()> {
         scenario_path.display()
     );
 
-    let port = allocate_port().await?;
-    tracing::info!("Allocated port {} for proxy", port);
-
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(temp_dir.path())
         .with_spawn_timeout(Duration::from_secs(30))
@@ -214,8 +208,9 @@ async fn e2e_m6_codex_real_agent_structural_match() -> Result<()> {
 
     // Start proxy with scenario
     let proxy = orchestrator
-        .spawn_proxy_for_agent(&scenario_path, port, AgentType::Codex, None)
+        .spawn_proxy_for_agent(&scenario_path, 0, AgentType::Codex, None)
         .await?;
+    let port = proxy.port();
 
     tracing::info!(
         "Proxy started on port {} (PID: {})",
@@ -294,9 +289,6 @@ async fn e2e_m7_codex_acp_real_agent_event_capture() -> Result<()> {
         scenario_path.display()
     );
 
-    let port = allocate_port().await?;
-    tracing::info!("Allocated port {} for proxy", port);
-
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(temp_dir.path())
         .with_spawn_timeout(Duration::from_secs(30))
@@ -304,8 +296,9 @@ async fn e2e_m7_codex_acp_real_agent_event_capture() -> Result<()> {
 
     // Start proxy with scenario
     let proxy = orchestrator
-        .spawn_proxy_for_agent(&scenario_path, port, AgentType::Codex, None)
+        .spawn_proxy_for_agent(&scenario_path, 0, AgentType::Codex, None)
         .await?;
+    let port = proxy.port();
 
     tracing::info!(
         "Proxy started on port {} (PID: {})",
@@ -377,9 +370,6 @@ async fn e2e_m8_goose_real_agent_structural_match() -> Result<()> {
         scenario_path.display()
     );
 
-    let port = allocate_port().await?;
-    tracing::info!("Allocated port {} for proxy", port);
-
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(temp_dir.path())
         .with_spawn_timeout(Duration::from_secs(30))
@@ -387,8 +377,9 @@ async fn e2e_m8_goose_real_agent_structural_match() -> Result<()> {
 
     // Start proxy with scenario
     let proxy = orchestrator
-        .spawn_proxy_for_agent(&scenario_path, port, AgentType::Goose, None)
+        .spawn_proxy_for_agent(&scenario_path, 0, AgentType::Goose, None)
         .await?;
+    let port = proxy.port();
 
     tracing::info!(
         "Proxy started on port {} (PID: {})",
@@ -467,9 +458,6 @@ async fn e2e_m8_opencode_real_agent_structural_match() -> Result<()> {
         scenario_path.display()
     );
 
-    let port = allocate_port().await?;
-    tracing::info!("Allocated port {} for proxy", port);
-
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(temp_dir.path())
         .with_spawn_timeout(Duration::from_secs(30))
@@ -477,8 +465,9 @@ async fn e2e_m8_opencode_real_agent_structural_match() -> Result<()> {
 
     // Start proxy with scenario
     let proxy = orchestrator
-        .spawn_proxy_for_agent(&scenario_path, port, AgentType::OpenCode, None)
+        .spawn_proxy_for_agent(&scenario_path, 0, AgentType::OpenCode, None)
         .await?;
+    let port = proxy.port();
 
     tracing::info!(
         "Proxy started on port {} (PID: {})",
@@ -573,14 +562,14 @@ async fn e2e_all_agents_real_integration() -> Result<()> {
 
         tracing::info!("Testing {} real agent integration...", name);
 
-        let port = allocate_port().await?;
         let mut orchestrator = TestOrchestrator::new()
             .with_working_dir(temp_dir.path())
             .with_spawn_timeout(Duration::from_secs(30))
             .with_health_check_timeout(Duration::from_secs(10));
 
-        match orchestrator.spawn_proxy_for_agent(&scenario_path, port, agent_type, None).await {
+        match orchestrator.spawn_proxy_for_agent(&scenario_path, 0, agent_type, None).await {
             Ok(proxy) => {
+                let port = proxy.port();
                 let session_id = format!("all-agents-{}", name.to_lowercase().replace(' ', "-"));
                 match launcher.spawn_agent(agent_type, port, &session_id).await {
                     Ok(agent) => {

@@ -1,0 +1,705 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The experimental Plugin Host **supervisor** (Plugin-Framework X8a): the
+//! production glue that makes a DEPLOYED `ah-rest-server` auto-serve live plugin
+//! frames.
+//!
+//! Behind `experimental.plugins`, the server spawns exactly ONE plugin-host
+//! subprocess (the [`crate::plugin_frames`] hub is fed from it, not from a test
+//! push) and supervises it:
+//!
+//!   - **spawn** the host `serve` entry (`tsx js-libs/plugin-host/src/serve.ts`)
+//!     as a child, owning its stdio pipe;
+//!   - **stream in** the host's newline-delimited Plugin Protocol messages on the
+//!     child's stdout (`panel/web/frame`, `inbox/upsert`, `inbox/retract`,
+//!     `activity/item`) and push each into the shared [`plugin_frame_hub`], so the
+//!     existing SSE routes now auto-emit from a LIVE host;
+//!   - **route back** browser `contribution/event` POSTs (buffered on the hub) to
+//!     the child's stdin, closing the LiveView round-trip;
+//!   - **supervise**: a crash restarts the child with exponential backoff (frames
+//!     resume); a clean server shutdown terminates the child (no orphan).
+//!
+//! When the gate is off, [`PluginHostSupervisor::spawn_if_enabled`] returns `None`
+//! — no host is spawned and the routes stay `404` — so the default product is
+//! byte-identical.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ah_plugin_protocol::activity::{ActivityLimits, build_activity_feed};
+use ah_plugin_protocol::extensions::DeploymentTier;
+use ah_plugin_protocol::inbox::InboxModel;
+use ah_plugin_protocol::messages::{
+    ActivityItem, ActivityItemParams, InboxRetractParams, InboxUpsertParams, PanelTuiFrameParams,
+    PanelWebFrameParams, SlotFrameParams,
+};
+use serde::Deserialize;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tracing::{debug, info, warn};
+
+use crate::plugin_frames::plugin_frame_hub;
+
+/// Where the supervisor finds the host `serve` entry, its runner, and the plugin
+/// package set to load. Resolved from env with best-effort repo-relative defaults
+/// so the flag-gated experimental path works out of a source checkout.
+#[derive(Debug, Clone)]
+pub struct PluginHostConfig {
+    /// Directory scanned for plugin packages (the host loads these).
+    pub plugins_dir: PathBuf,
+    /// The TypeScript runner used to launch the `.ts` serve entry (`tsx`).
+    pub tsx_bin: PathBuf,
+    /// The host serve entry module (`js-libs/plugin-host/src/serve.ts`).
+    pub serve_entry: PathBuf,
+    /// Whether the deployment is commercial-tier (gates the activity feed).
+    pub commercial: bool,
+    /// Base backoff between crash restarts (doubles each attempt).
+    pub backoff_base: Duration,
+    /// Backoff ceiling.
+    pub backoff_max: Duration,
+}
+
+impl PluginHostConfig {
+    /// Resolve the config from the environment, returning `None` when no plugins
+    /// directory is configured (so the server simply does not spawn a host).
+    ///
+    /// - `AH_PLUGIN_HOST_PLUGINS_DIR` — required; the plugin package set.
+    /// - `AH_PLUGIN_HOST_TSX_BIN` — the `tsx` runner (default: search upward for
+    ///   `node_modules/.bin/tsx`).
+    /// - `AH_PLUGIN_HOST_SERVE_ENTRY` — the serve entry (default: search upward
+    ///   for `js-libs/plugin-host/src/serve.ts`).
+    pub fn from_env() -> Option<Self> {
+        let plugins_dir = std::env::var_os("AH_PLUGIN_HOST_PLUGINS_DIR").map(PathBuf::from)?;
+        let tsx_bin = std::env::var_os("AH_PLUGIN_HOST_TSX_BIN")
+            .map(PathBuf::from)
+            .or_else(|| find_upwards("node_modules/.bin/tsx"))?;
+        let serve_entry = std::env::var_os("AH_PLUGIN_HOST_SERVE_ENTRY")
+            .map(PathBuf::from)
+            .or_else(|| find_upwards("js-libs/plugin-host/src/serve.ts"))?;
+        Some(Self {
+            plugins_dir,
+            tsx_bin,
+            serve_entry,
+            commercial: crate::plugin_frames::plugin_commercial_enabled(),
+            backoff_base: Duration::from_millis(100),
+            backoff_max: Duration::from_secs(10),
+        })
+    }
+}
+
+/// Search upward from the current working directory for a relative path.
+fn find_upwards(rel: &str) -> Option<PathBuf> {
+    let mut dir = std::env::current_dir().ok()?;
+    loop {
+        let candidate = dir.join(rel);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
+/// A running, supervised plugin-host subprocess. Dropping the handle (or calling
+/// [`Self::shutdown`]) terminates the child — no orphan survives the server.
+pub struct PluginHostSupervisor {
+    shutdown_tx: watch::Sender<bool>,
+    /// Reload generation counter (X8c). Bumping it makes the supervisor gracefully
+    /// stop the current child and re-spawn it, so `serve.ts` re-discovers the plugin
+    /// set from `plugins_dir` — the mechanism that makes a freshly-installed extra
+    /// go LIVE in the running host.
+    reload_tx: watch::Sender<u64>,
+    task: Mutex<Option<JoinHandle<()>>>,
+    /// The current child's PID (for supervision assertions); `None` while no child
+    /// is running (between a crash and its restart, or after shutdown).
+    pid_slot: Arc<Mutex<Option<u32>>>,
+    /// How many times the child has been restarted after a crash.
+    restarts: Arc<AtomicUsize>,
+}
+
+impl PluginHostSupervisor {
+    /// Spawn + supervise a host subprocess **only if** `experimental.plugins` is
+    /// on. Returns `None` when the gate is off (no child, routes stay `404`).
+    pub fn spawn_if_enabled(config: PluginHostConfig) -> Option<Self> {
+        if !crate::plugin_frames::plugin_frames_enabled() {
+            return None;
+        }
+        Some(Self::spawn(config))
+    }
+
+    /// Spawn + supervise a host subprocess unconditionally (the caller has already
+    /// checked the gate). Prefer [`Self::spawn_if_enabled`].
+    pub fn spawn(config: PluginHostConfig) -> Self {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (reload_tx, reload_rx) = watch::channel(0u64);
+        let pid_slot = Arc::new(Mutex::new(None));
+        let restarts = Arc::new(AtomicUsize::new(0));
+        info!(
+            plugins_dir = %config.plugins_dir.display(),
+            "spawning experimental plugin-host subprocess"
+        );
+        let task = tokio::spawn(supervise(
+            config,
+            shutdown_rx,
+            reload_rx,
+            pid_slot.clone(),
+            restarts.clone(),
+        ));
+        Self {
+            shutdown_tx,
+            reload_tx,
+            task: Mutex::new(Some(task)),
+            pid_slot,
+            restarts,
+        }
+    }
+
+    /// Reload the host (X8c): gracefully stop the current child and re-spawn it so
+    /// `serve.ts` re-discovers the plugin set from `plugins_dir`. This is how a
+    /// freshly-installed extra's plugin becomes LIVE (and a disabled one drops out)
+    /// in the ALREADY-running host — not a restart-from-config a caller pre-seeded.
+    ///
+    /// Awaits until a fresh child process is observed up (a different PID than the
+    /// one running when reload was requested), so the caller can then read the new
+    /// plugin's frames off the live feed. Best-effort: returns after a bounded wait
+    /// even if no new PID is observed (e.g. the supervisor is shutting down).
+    pub async fn reload(&self) {
+        let previous_pid = self.child_pid();
+        // Bump the reload generation; the supervise loop selects on this.
+        let next = self.reload_tx.borrow().wrapping_add(1);
+        let _ = self.reload_tx.send(next);
+        // Wait for a genuinely fresh child (different PID) to come up.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let pid = self.child_pid();
+            if pid.is_some() && pid != previous_pid {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// The PID of the currently running child, if one is up right now.
+    pub fn child_pid(&self) -> Option<u32> {
+        *self.pid_slot.lock().unwrap()
+    }
+
+    /// How many times the child was restarted after a crash (0 until the first).
+    pub fn restart_count(&self) -> usize {
+        self.restarts.load(Ordering::SeqCst)
+    }
+
+    /// Cleanly stop the supervisor and terminate the child, awaiting the
+    /// supervision task so no orphan process is left behind. Idempotent.
+    pub async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        let handle = self.task.lock().unwrap().take();
+        if let Some(handle) = handle {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for PluginHostSupervisor {
+    fn drop(&mut self) {
+        // Signal shutdown; the child is spawned with `kill_on_drop(true)` so an
+        // aborted task still reaps its direct child (the `tsx` launcher).
+        let _ = self.shutdown_tx.send(true);
+        if let Some(handle) = self.task.lock().unwrap().take() {
+            handle.abort();
+        }
+        // `kill_on_drop` only reaps the direct child; the launcher's grandchild
+        // `node` host lives in the child's process group. Reap the whole group so
+        // even a panic-driven teardown (aborted task) leaves no orphan behind.
+        #[cfg(unix)]
+        if let Some(pid) = *self.pid_slot.lock().unwrap() {
+            // SAFETY: the child was spawned as its own group leader.
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// A Plugin Protocol envelope streamed from the host on the child's stdout.
+///
+/// X9b-2 adds the **tenancy routing** the host tags each frame with: `scope`
+/// (`"shared"` | `"tenant"`), the producing `tenant` (tenant tier), and — for a
+/// shared-tier frame — the `tenants` it must fan to (every tenant the plugin is
+/// enabled for). Absent tags mean the single-tenant default: [`DEFAULT_TENANT`].
+#[derive(Debug, Deserialize)]
+struct ProtocolEnvelope {
+    method: String,
+    #[serde(default)]
+    params: serde_json::Value,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    tenant: Option<String>,
+    #[serde(default)]
+    tenants: Vec<String>,
+}
+
+impl ProtocolEnvelope {
+    /// The tenants a frame carried by this envelope must be delivered to: the
+    /// explicit `tenants` list for a shared-tier frame, else the single producing
+    /// `tenant`, else the single-tenant [`DEFAULT_TENANT`].
+    fn targets(&self) -> Vec<String> {
+        if self.scope.as_deref() == Some("shared") {
+            self.tenants.clone()
+        } else {
+            vec![
+                self.tenant
+                    .clone()
+                    .unwrap_or_else(|| crate::plugin_frames::DEFAULT_TENANT.to_string()),
+            ]
+        }
+    }
+}
+
+/// Build the host launch command (piped stdio, killed with the parent).
+fn build_command(config: &PluginHostConfig) -> Command {
+    let mut cmd = Command::new(&config.tsx_bin);
+    cmd.arg(&config.serve_entry)
+        .env("AH_PLUGIN_HOST_PLUGINS_DIR", &config.plugins_dir)
+        // The child host must also see the gate as on (its own routes/relays gate
+        // on it). The server only spawns a child when the gate is on, so this is
+        // always consistent.
+        .env("AH_EXPERIMENTAL_PLUGINS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        // Pipe (do NOT inherit) stderr: an inherited fd would keep the parent's
+        // stderr open past the child's lifetime. We drain it to tracing instead.
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if config.commercial {
+        cmd.env("AH_PLUGIN_COMMERCIAL", "1");
+    }
+    // Run the child as its OWN process-group leader so we can reap the whole
+    // tree, not just the direct child. The `tsx` launcher spawns a grandchild
+    // `node` that runs the real host + its worker threads; if we only ever kill
+    // the launcher PID, a crash (or even a clean stop) orphans that grandchild.
+    // Grouping lets `kill(-pgid, …)` terminate the launcher AND its node child.
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd
+}
+
+/// Why the inner (per-child) supervision loop broke out.
+enum Outcome {
+    /// The child exited on its own (a crash): restart with backoff.
+    Crashed,
+    /// A clean server shutdown was signaled: terminate the child and stop.
+    Shutdown,
+    /// A reload (X8c install/disable) was requested: terminate the child and
+    /// re-spawn immediately so the host re-discovers the plugin set.
+    Reload,
+}
+
+/// The supervision loop: (re)spawn the child, pump its output into the hub, route
+/// events back, and restart on crash with backoff until a shutdown is signaled.
+async fn supervise(
+    config: PluginHostConfig,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut reload_rx: watch::Receiver<u64>,
+    pid_slot: Arc<Mutex<Option<u32>>>,
+    restarts: Arc<AtomicUsize>,
+) {
+    let mut attempt: usize = 0;
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let mut child = match build_command(&config).spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                warn!(error = %err, "plugin-host: failed to spawn child; backing off");
+                attempt += 1;
+                restarts.store(attempt, Ordering::SeqCst);
+                if wait_backoff(&mut shutdown_rx, backoff(attempt, &config)).await {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let child_pid = child.id();
+        if let Some(pid) = child_pid {
+            *pid_slot.lock().unwrap() = Some(pid);
+            debug!(pid, "plugin-host: child up");
+        }
+        let stdout = child.stdout.take().expect("child stdout is piped");
+        let mut stdin = child.stdin.take().expect("child stdin is piped");
+        let pump = tokio::spawn(pump_stdout(stdout, config.commercial));
+        // Drain the child's stderr to tracing so a piped fd never fills / blocks
+        // and host diagnostics are visible.
+        let stderr_drain = child.stderr.take().map(|stderr| {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    debug!(target: "plugin_host", "{line}");
+                }
+            })
+        });
+
+        // Interleave: wait for the child, watch for shutdown, and forward buffered
+        // browser events to the child's stdin.
+        let mut ev_interval = tokio::time::interval(Duration::from_millis(50));
+        ev_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let outcome = loop {
+            tokio::select! {
+                status = child.wait() => {
+                    debug!(?status, "plugin-host: child exited");
+                    break Outcome::Crashed;
+                }
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break Outcome::Shutdown;
+                    }
+                }
+                changed = reload_rx.changed() => {
+                    // X8c: an install/disable bumped the reload generation. Cleanly
+                    // stop this child and re-spawn so `serve.ts` re-discovers the
+                    // (now-changed) plugin set from `plugins_dir`.
+                    if changed.is_ok() {
+                        debug!("plugin-host: reload requested");
+                        break Outcome::Reload;
+                    }
+                }
+                _ = ev_interval.tick() => {
+                    let mut child_gone = false;
+                    for ev in plugin_frame_hub().drain_events() {
+                        let line = serde_json::json!({
+                            "method": "contribution/event",
+                            // X9b-2: tag the event with its tenant so the host routes
+                            // it to that tenant's live consumer worker.
+                            "tenant": ev.tenant,
+                            "params": {
+                                "contributionId": ev.contribution_id,
+                                "surface": ev.surface.clone().unwrap_or_else(|| "web".to_string()),
+                                "event": {
+                                    "type": ev.kind.clone().unwrap_or_else(|| "action".to_string()),
+                                    "name": ev.name,
+                                    "value": ev.value,
+                                    "itemId": ev.item_id,
+                                    "actionId": ev.action_id,
+                                },
+                            },
+                        });
+                        let mut bytes = line.to_string();
+                        bytes.push('\n');
+                        if stdin.write_all(bytes.as_bytes()).await.is_err() {
+                            // The child is gone; the wait() branch will fire next.
+                            child_gone = true;
+                            break;
+                        }
+                        let _ = stdin.flush().await;
+                    }
+                    // Forward buffered `contribution/resize`s from the ah-tui dashboard
+                    // (X8b) to the host so the plugin can re-render to the new box.
+                    if !child_gone {
+                        for rz in plugin_frame_hub().drain_resizes() {
+                            let line = serde_json::json!({
+                                "method": "contribution/resize",
+                                "params": {
+                                    "contributionId": rz.contribution_id,
+                                    "surface": rz.surface.clone().unwrap_or_else(|| "tui".to_string()),
+                                    "box": { "w": rz.box_w, "h": rz.box_h },
+                                },
+                            });
+                            let mut bytes = line.to_string();
+                            bytes.push('\n');
+                            if stdin.write_all(bytes.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            let _ = stdin.flush().await;
+                        }
+                    }
+                }
+            }
+        };
+
+        pump.abort();
+        if let Some(drain) = stderr_drain {
+            drain.abort();
+        }
+        *pid_slot.lock().unwrap() = None;
+
+        match outcome {
+            Outcome::Shutdown => {
+                // Clean shutdown: terminate the child gracefully, then force-kill.
+                terminate_child(&mut child).await;
+                break;
+            }
+            Outcome::Reload => {
+                // Intentional reload (X8c): terminate the current child gracefully,
+                // then loop straight back to re-spawn a fresh host WITHOUT the crash
+                // backoff or restart counter — this is not a failure.
+                terminate_child(&mut child).await;
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            Outcome::Crashed => {}
+        }
+
+        // Crash path: `child.wait()` already reaped the group LEADER (the `tsx`
+        // launcher), but its grandchild `node` host — orphaned into init when the
+        // leader died uncatchably (e.g. SIGKILL) — is still alive in the leader's
+        // process group. Reap the whole group so a crash never leaks the host.
+        #[cfg(unix)]
+        if let Some(pid) = child_pid {
+            // SAFETY: signalling a process group we created (the child was spawned
+            // as its own group leader) is a well-defined syscall.
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        attempt += 1;
+        restarts.store(attempt, Ordering::SeqCst);
+        warn!(
+            attempt,
+            "plugin-host: child crashed; restarting with backoff"
+        );
+        if wait_backoff(&mut shutdown_rx, backoff(attempt, &config)).await {
+            break;
+        }
+    }
+    *pid_slot.lock().unwrap() = None;
+    debug!("plugin-host: supervisor exiting");
+}
+
+/// Read the child's stdout line-by-line and push each Plugin Protocol message
+/// into the shared hub. Non-JSON / unknown lines are tolerated (the child's
+/// stdout is the protocol channel, but the reader never chokes on stray output).
+async fn pump_stdout<R>(stdout: R, commercial: bool)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use std::collections::HashMap;
+
+    let mut lines = BufReader::new(stdout).lines();
+    // The host owns inbox ordering/attribution; we hold ONE model PER TENANT here
+    // (X9b-2) and re-broadcast that tenant's ordered snapshot as its items stream
+    // in — so tenant A's inbox is a distinct model from tenant B's, and a shared
+    // item is applied to every enabled tenant's model. These live per-child, so a
+    // reload (enable/disable) rebuilds them: a disabled plugin's items are gone.
+    let mut inbox: HashMap<String, InboxModel> = HashMap::new();
+    let mut activity: HashMap<String, Vec<(String, ActivityItem)>> = HashMap::new();
+    loop {
+        let line = match lines.next_line().await {
+            Ok(Some(line)) => line,
+            Ok(None) | Err(_) => break,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let envelope: ProtocolEnvelope = match serde_json::from_str(trimmed) {
+            Ok(env) => env,
+            Err(_) => continue,
+        };
+        let targets = envelope.targets();
+        match envelope.method.as_str() {
+            "panel/web/frame" => {
+                if let Ok(params) = serde_json::from_value::<PanelWebFrameParams>(envelope.params) {
+                    plugin_frame_hub().push_web_frame(&targets, &params);
+                }
+            }
+            "panel/tui/frame" => {
+                if let Ok(params) = serde_json::from_value::<PanelTuiFrameParams>(envelope.params) {
+                    plugin_frame_hub().push_tui_frame(&targets, &params);
+                }
+            }
+            "slot/frame" => {
+                if let Ok(params) = serde_json::from_value::<SlotFrameParams>(envelope.params) {
+                    plugin_frame_hub().push_slot_frame(&targets, &params);
+                }
+            }
+            "inbox/upsert" => {
+                if let Ok(params) = serde_json::from_value::<InboxUpsertParams>(envelope.params) {
+                    for tenant in &targets {
+                        let model = inbox.entry(tenant.clone()).or_default();
+                        model.upsert(&params.contribution_id, params.item.clone());
+                        plugin_frame_hub().push_inbox(tenant, model);
+                    }
+                }
+            }
+            "inbox/retract" => {
+                if let Ok(params) = serde_json::from_value::<InboxRetractParams>(envelope.params) {
+                    for tenant in &targets {
+                        let model = inbox.entry(tenant.clone()).or_default();
+                        model.retract(&params.contribution_id, &params.item_id);
+                        plugin_frame_hub().push_inbox(tenant, model);
+                    }
+                }
+            }
+            "activity/item" if commercial => {
+                if let Ok(params) = serde_json::from_value::<ActivityItemParams>(envelope.params) {
+                    for tenant in &targets {
+                        let items = activity.entry(tenant.clone()).or_default();
+                        items.push((params.contribution_id.clone(), params.item.clone()));
+                        let snapshot = items.clone();
+                        if let Some(feed) = build_activity_feed(
+                            DeploymentTier::commercial(),
+                            &ActivityLimits::default(),
+                            || snapshot,
+                        ) {
+                            plugin_frame_hub().push_activity(tenant, &feed);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Terminate the child gracefully (SIGTERM so `serve.ts` shuts its workers down),
+/// then force-kill if it lingers — guaranteeing no orphan.
+async fn terminate_child(child: &mut Child) {
+    // Capture the PID before `wait()` clears it; the child is its own group leader
+    // so `-pid` addresses the whole tree (`tsx` launcher + grandchild `node`).
+    #[cfg(unix)]
+    let pgid = child.id();
+    #[cfg(unix)]
+    if let Some(pid) = pgid {
+        // SAFETY: sending SIGTERM to a process group we created is well-defined.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
+        }
+    }
+    match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+        Ok(_) => {}
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+    }
+    // Force-reap any group member that ignored SIGTERM (e.g. a grandchild node
+    // mid-shutdown) so no orphan survives the server. ESRCH when already gone.
+    #[cfg(unix)]
+    if let Some(pid) = pgid {
+        // SAFETY: same self-created process group as above.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+}
+
+/// Sleep for `dur`, or return early if shutdown is signaled. Returns whether a
+/// shutdown was signaled during the wait.
+async fn wait_backoff(rx: &mut watch::Receiver<bool>, dur: Duration) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(dur) => {}
+        _ = rx.changed() => {}
+    }
+    *rx.borrow()
+}
+
+/// Exponential backoff for restart attempt `n` (1-based), capped at the ceiling.
+fn backoff(n: usize, config: &PluginHostConfig) -> Duration {
+    let shift = (n.saturating_sub(1)).min(16) as u32;
+    let scaled = config.backoff_base.saturating_mul(2u32.saturating_pow(shift));
+    scaled.min(config.backoff_max)
+}
+
+/// Resolve `plugins_dir` under a repo root (used by the server wiring + tests).
+pub fn default_plugins_dir_under(root: &Path) -> PathBuf {
+    root.join("js-libs/plugin-host/tests/fixtures/plugins-live-x5")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_plugin_protocol::relay::{
+        INBOX_STATE_EVENT, SLOT_FRAME_EVENT, TUI_FRAME_EVENT, WEB_FRAME_EVENT,
+    };
+
+    /// The stdout pump routes each NDJSON Plugin Protocol line to the matching hub
+    /// push (X8a/X8b seam), tolerating blank + non-JSON lines. Asserted against the
+    /// real SSE events that reach hub subscribers — a dedicated unit test for the
+    /// routing that X8a/X8b previously only had end-to-end coverage for.
+    #[tokio::test]
+    async fn pump_stdout_routes_protocol_lines_to_the_hub() {
+        // Subscribe BEFORE pumping (the broadcast does not replay to late joiners).
+        // Untagged host lines route to the single-tenant default (`t1`).
+        let t = crate::plugin_frames::DEFAULT_TENANT;
+        let mut web = plugin_frame_hub().subscribe(t);
+        let mut tui = plugin_frame_hub().subscribe_tui(t);
+        let mut inbox = plugin_frame_hub().subscribe_inbox(t);
+
+        // A realistic host stdout: blank + junk lines interleaved with real frames,
+        // both a panel/tui/frame and a slot/frame on the TUI channel.
+        let ndjson = concat!(
+            "\n",
+            "not json at all\n",
+            r#"{"method":"panel/web/frame","params":{"contributionId":"x:panel","html":"<p>hi</p>","morph":"outer"}}"#,
+            "\n",
+            r#"{"method":"panel/tui/frame","params":{"contributionId":"x:panel","ansi":"\u001b[1mHi\u001b[0m"}}"#,
+            "\n",
+            r#"{"method":"slot/frame","params":{"contributionId":"x:badge","location":"status-bar","tui":"3 PRs","box":{"w":12,"h":1}}}"#,
+            "\n",
+            r#"{"method":"inbox/upsert","params":{"contributionId":"x:review","item":{"id":"i1","kind":"pr.review-requested","title":"Review me","urgency":"high","state":"pending","actions":[],"ts":1}}}"#,
+            "\n",
+        );
+
+        // Runs to EOF over the in-memory reader (commercial off).
+        pump_stdout(ndjson.as_bytes(), false).await;
+
+        let web_ev = web.try_recv().expect("a web frame reached the hub");
+        assert_eq!(web_ev.event, WEB_FRAME_EVENT);
+        assert!(web_ev.data.contains("x:panel"));
+
+        // The TUI channel carries BOTH the panel tui frame AND the slot frame.
+        let first = tui.try_recv().expect("a tui frame reached the hub");
+        let second = tui.try_recv().expect("a slot frame reached the hub");
+        let names = [first.event.as_str(), second.event.as_str()];
+        assert!(names.contains(&TUI_FRAME_EVENT), "tui panel frame routed");
+        assert!(names.contains(&SLOT_FRAME_EVENT), "slot frame routed");
+
+        let inbox_ev = inbox.try_recv().expect("an inbox snapshot reached the hub");
+        assert_eq!(inbox_ev.event, INBOX_STATE_EVENT);
+        assert!(inbox_ev.data.contains("Review me"));
+    }
+
+    /// A commercial `activity/item` line is routed only when the deployment is
+    /// commercial; on OSS the pump drops it (the activity channel stays silent).
+    #[tokio::test]
+    async fn pump_stdout_gates_activity_on_commercial() {
+        let t = crate::plugin_frames::DEFAULT_TENANT;
+        let mut activity_oss = plugin_frame_hub().subscribe_activity(t);
+        let line = concat!(
+            r#"{"method":"activity/item","params":{"contributionId":"w:act","item":{"kind":"review.performed","sortKey":1,"ts":1,"title":"Reviewed","body":""}}}"#,
+            "\n",
+        );
+        // OSS: dropped.
+        pump_stdout(line.as_bytes(), false).await;
+        assert!(
+            activity_oss.try_recv().is_err(),
+            "OSS must not route the commercial activity item"
+        );
+
+        // Commercial: routed as a sanitized snapshot.
+        let mut activity_com = plugin_frame_hub().subscribe_activity(t);
+        pump_stdout(line.as_bytes(), true).await;
+        let ev = activity_com.try_recv().expect("commercial routes the activity item");
+        assert_eq!(ev.event, ah_plugin_protocol::relay::ACTIVITY_STATE_EVENT);
+    }
+}

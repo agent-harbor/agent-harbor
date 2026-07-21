@@ -72,6 +72,16 @@ const WELL_KNOWN_TEMPLATES: &[&str] = &[
     "archlinux",
 ];
 
+/// SSH login user baked into the `ah-linux-nixos-base` NixOS guest.
+///
+/// The base image (`nix/ah-linux-nixos-base.nix`) provisions an interactive
+/// `agent` account (UID 605, `/home/agent`, passwordless sudo) with
+/// `services.openssh` enabled and password auth disabled. When we boot a stored
+/// qcow2 disk via a synthesized Lima YAML, we tell Lima to log in as this user
+/// rather than the default (host-username) account Lima assumes for its own
+/// cloud-images.
+const LINUX_GUEST_SSH_USER: &str = "agent";
+
 // ---------------------------------------------------------------------------
 // JSON deserialization types for limactl output
 // ---------------------------------------------------------------------------
@@ -316,10 +326,87 @@ impl VmOrchestrator for LimaOrchestrator {
     }
 
     fn list_images(&self) -> Result<Vec<String>, VmError> {
-        // Lima does not have a native "list images" command. Return the
-        // well-known built-in templates as a convenience. Users can always
-        // pass custom YAML files or URLs to create_vm.
-        Ok(WELL_KNOWN_TEMPLATES.iter().map(|s| (*s).to_string()).collect())
+        // Lima does not have a native "list images" command. We return the
+        // well-known built-in templates plus every alias we have imported into
+        // AH's Lima image store (`~/.ah/lima-images/<alias>.qcow2`). The latter
+        // is what lets `ah browser run-script --os linux` detect whether the
+        // `ah-linux-nixos-base` disk has already been materialized.
+        let mut images: Vec<String> =
+            WELL_KNOWN_TEMPLATES.iter().map(|s| (*s).to_string()).collect();
+        let images_dir = lima_images_dir();
+        if images_dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&images_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file() && is_lima_disk_image(&path) {
+                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                            images.push(stem.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(images)
+    }
+
+    fn import_image(&self, source: &Path, alias: &str) -> Result<String, VmError> {
+        // Mirror `QemuKvmOrchestrator::import_image`: copy (or `qemu-img
+        // convert`) the source disk into AH's Lima image store under
+        // `<images_dir>/<alias>.qcow2`, so a later `create_vm` can synthesize a
+        // Lima YAML that boots it. The disk is written to a `.importing`
+        // sidecar first and atomically renamed into place so a partial copy is
+        // never observed as a resolvable alias.
+        let source_image = resolve_lima_import_source(source)?;
+        let images_dir = lima_images_dir();
+        std::fs::create_dir_all(&images_dir).map_err(VmError::Io)?;
+        let dest = images_dir.join(lima_image_alias_file_name(alias)?);
+        if dest.exists() {
+            return Err(VmError::AlreadyExists(alias.to_owned()));
+        }
+        let mut tmp = dest.clone();
+        let dest_file_name = dest
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| VmError::OperationFailed("invalid Lima image alias path".to_owned()))?;
+        tmp.set_file_name(format!("{dest_file_name}.importing"));
+        if tmp.exists() {
+            std::fs::remove_file(&tmp).map_err(VmError::Io)?;
+        }
+
+        match source_image.extension().and_then(|ext| ext.to_str()) {
+            Some("qcow2" | "qcow") => {
+                std::fs::copy(&source_image, &tmp).map(|_| ()).map_err(VmError::Io)?;
+            }
+            Some("raw" | "img") => {
+                let output = Command::new("qemu-img")
+                    .args([
+                        "convert",
+                        "-O",
+                        "qcow2",
+                        &source_image.to_string_lossy(),
+                        &tmp.to_string_lossy(),
+                    ])
+                    .output()
+                    .map_err(VmError::Io)?;
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    return Err(VmError::OperationFailed(format!(
+                        "qemu-img convert failed: {}",
+                        stderr.trim()
+                    )));
+                }
+            }
+            other => {
+                return Err(VmError::OperationFailed(format!(
+                    "unsupported Lima image import format for {}: {:?}",
+                    source_image.display(),
+                    other
+                )));
+            }
+        }
+
+        std::fs::rename(&tmp, &dest).map_err(VmError::Io)?;
+        Ok(alias.to_owned())
     }
 
     fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
@@ -365,18 +452,40 @@ impl VmOrchestrator for LimaOrchestrator {
         // Disable interactive TTY prompts for automated use.
         args.push("--tty=false");
 
-        // The image/template is the positional argument.
-        // Well-known template names need the "template:" prefix so that lima
-        // does not interpret them as instance names.
-        let image_arg;
-        if WELL_KNOWN_TEMPLATES.contains(&opts.image) {
-            image_arg = format!("template:{}", opts.image);
-            args.push(&image_arg);
+        // Resolve the positional image argument. Three cases, in priority order:
+        //
+        // 1. `opts.image` names (or is a path to) a stored qcow2 disk in AH's
+        //    Lima image store — synthesize a Lima YAML that boots that disk and
+        //    pass the YAML path. This is the `ah-linux-nixos-base` boot path.
+        // 2. `opts.image` is a well-known Lima template name — pass it with the
+        //    `template:` prefix so lima does not treat it as an instance name.
+        // 3. Otherwise pass the raw string (custom YAML path or URL).
+        //
+        // `synth_yaml_path` (when present) is cleaned up after limactl consumes
+        // it; limactl copies the YAML into `~/.lima/<name>/lima.yaml` at create
+        // time, so the temp file is no longer needed afterwards.
+        let positional_arg: String;
+        let mut synth_yaml_path: Option<PathBuf> = None;
+        if let Some(qcow2) = self.resolve_image_path(opts.image) {
+            let arch = lima_host_arch();
+            let ssh_user = opts.ssh_user.unwrap_or(LINUX_GUEST_SSH_USER);
+            let yaml = lima_yaml_for_disk(&qcow2, arch, ssh_user);
+            let path = lima_temp_yaml_path(&name);
+            std::fs::write(&path, yaml).map_err(VmError::Io)?;
+            positional_arg = path.to_string_lossy().into_owned();
+            synth_yaml_path = Some(path);
+        } else if WELL_KNOWN_TEMPLATES.contains(&opts.image) {
+            positional_arg = format!("template:{}", opts.image);
         } else {
-            args.push(opts.image);
+            positional_arg = opts.image.to_owned();
         }
+        args.push(&positional_arg);
 
-        self.run_limactl_ok(&args)?;
+        let result = self.run_limactl_ok(&args);
+        if let Some(path) = synth_yaml_path {
+            let _ = std::fs::remove_file(path);
+        }
+        result?;
 
         Ok(name)
     }
@@ -668,6 +777,40 @@ impl VmOrchestrator for LimaOrchestrator {
 }
 
 impl LimaOrchestrator {
+    /// Resolve a path-or-alias image reference to a stored qcow2 disk.
+    ///
+    /// Mirrors `QemuKvmOrchestrator::resolve_image_path`: a direct path to an
+    /// existing disk image resolves to its canonical path; a bare alias resolves
+    /// to `<images_dir>/<alias>.qcow2` (and a few sibling extensions). Returns
+    /// `None` when nothing in AH's Lima image store matches, in which case
+    /// `create_vm` falls back to the template / raw-string branches.
+    fn resolve_image_path(&self, image: &str) -> Option<PathBuf> {
+        let direct = Path::new(image);
+        if direct.is_file() && is_lima_disk_image(direct) {
+            return direct.canonicalize().ok();
+        }
+
+        // A path-like reference that is not an existing disk cannot be an alias.
+        if image.contains(std::path::MAIN_SEPARATOR) {
+            return None;
+        }
+
+        let images_dir = lima_images_dir();
+        let candidates = [
+            images_dir.join(image),
+            images_dir.join(format!("{image}.qcow2")),
+            images_dir.join(format!("{image}.qcow")),
+            images_dir.join(format!("{image}.img")),
+            images_dir.join(format!("{image}.raw")),
+        ];
+        for candidate in candidates {
+            if candidate.is_file() && is_lima_disk_image(&candidate) {
+                return candidate.canonicalize().ok();
+            }
+        }
+        None
+    }
+
     /// Best-effort lookup of the per-instance lima dir on disk.
     fn find_lima_dir(&self, vm: &str) -> Option<String> {
         let output = self.run_limactl(&["list", "--json"]).ok()?;
@@ -708,6 +851,175 @@ fn lima_snapshot_dir(vm: &str) -> std::io::Result<PathBuf> {
                 PathBuf::from(home).join(".cache").join("ah-vm").join("lima-snapshots")
             });
     Ok(base.join(vm))
+}
+
+// ---------------------------------------------------------------------------
+// Lima image store (`ah-linux-nixos-base` boot path)
+// ---------------------------------------------------------------------------
+
+/// Directory under AH's control where imported Lima base-image qcow2 disks are
+/// stored. Defaults to `~/.ah/lima-images`; overridable via `AH_LIMA_IMAGES_DIR`
+/// for hermetic tests.
+fn lima_images_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("AH_LIMA_IMAGES_DIR") {
+        return PathBuf::from(dir);
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".ah").join("lima-images")
+}
+
+/// Whether `path` looks like a disk image we can boot / import.
+fn is_lima_disk_image(path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    matches!(ext, "qcow2" | "qcow" | "img" | "raw")
+}
+
+/// Map a bare alias to the on-disk file name used in the Lima image store.
+///
+/// Rejects path separators and relative-directory syntax so an alias can never
+/// escape the image store. Mirrors `qemu_kvm::image_alias_file_name`.
+fn lima_image_alias_file_name(alias: &str) -> Result<String, VmError> {
+    if alias.is_empty() || alias == "." || alias == ".." {
+        return Err(VmError::OperationFailed(
+            "Lima image alias must not be empty or relative-directory syntax".to_owned(),
+        ));
+    }
+    if alias.contains('/') || alias.contains('\\') {
+        return Err(VmError::OperationFailed(format!(
+            "Lima image alias '{alias}' must not contain path separators"
+        )));
+    }
+    if is_lima_disk_image(Path::new(alias)) {
+        Ok(alias.to_owned())
+    } else {
+        Ok(format!("{alias}.qcow2"))
+    }
+}
+
+/// Resolve an import source (a disk image file, or a directory containing one —
+/// e.g. a `nix build` result dir) to the concrete disk image path.
+/// Mirrors `qemu_kvm::resolve_import_source`.
+fn resolve_lima_import_source(source: &Path) -> Result<PathBuf, VmError> {
+    if source.is_file() {
+        if is_lima_disk_image(source) {
+            return Ok(source.to_path_buf());
+        }
+        return Err(VmError::OperationFailed(format!(
+            "Lima image import source is not a supported disk image: {}",
+            source.display()
+        )));
+    }
+
+    if !source.is_dir() {
+        return Err(VmError::NotFound(format!(
+            "Lima image import source not found: {}",
+            source.display()
+        )));
+    }
+
+    let mut fallback = None;
+    let entries = std::fs::read_dir(source).map_err(VmError::Io)?;
+    for entry in entries {
+        let path = entry.map_err(VmError::Io)?.path();
+        if !path.is_file() || !is_lima_disk_image(&path) {
+            continue;
+        }
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some("qcow2" | "qcow") => return Ok(path),
+            Some("raw" | "img") if fallback.is_none() => fallback = Some(path),
+            _ => {}
+        }
+    }
+
+    fallback.ok_or_else(|| {
+        VmError::NotFound(format!(
+            "no supported disk image found in import directory {}",
+            source.display()
+        ))
+    })
+}
+
+/// Map the host CPU architecture to the string Lima expects in an `images:`
+/// entry (`aarch64` / `x86_64`).
+fn lima_host_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" | "arm64" => "aarch64",
+        "x86_64" | "amd64" => "x86_64",
+        // Best-effort: pass through anything else and let Lima validate.
+        other => other,
+    }
+}
+
+/// Path for the temporary synthesized Lima YAML used when booting a stored
+/// qcow2. Lives in the system temp dir; `create_vm` removes it after limactl
+/// consumes it.
+fn lima_temp_yaml_path(name: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "ah-lima-{name}-{}-{nanos}.yaml",
+        std::process::id()
+    ))
+}
+
+/// Synthesize a minimal Lima YAML that boots a stored qcow2 disk.
+///
+/// This is a **pure** function (no I/O) so it is unit-testable without
+/// `limactl`. The output is a Lima instance config with:
+///
+/// - a single `images:` entry pointing `location` at the qcow2 with its `arch`;
+/// - `ssh.loadDotSSHPubKeys: true` so the host's `~/.ssh/*.pub` keys are
+///   injected into the guest at first boot;
+/// - a `user.name` matching the guest's login account (the NixOS base image's
+///   `agent` user);
+/// - empty `mounts` (no writable host mounts are needed for M0).
+///
+/// # Lima `images:` schema
+///
+/// Lima's `images[]` entries take `location` (a local absolute path, `file://`,
+/// or http(s) URL) and `arch`, with an **optional** `digest`. For a local file
+/// `location`, Lima does not require a digest, so we omit it here to keep this
+/// function pure. If a real-limactl check shows a digest is mandatory for local
+/// files, add it in `create_vm` (where file I/O is already happening) rather
+/// than in this pure helper.
+fn lima_yaml_for_disk(qcow2: &Path, arch: &str, ssh_user: &str) -> String {
+    #[derive(Serialize)]
+    struct ImageEntry<'a> {
+        location: String,
+        arch: &'a str,
+    }
+    #[derive(Serialize)]
+    struct SshBlock {
+        #[serde(rename = "loadDotSSHPubKeys")]
+        load_dot_ssh_pub_keys: bool,
+    }
+    #[derive(Serialize)]
+    struct UserBlock<'a> {
+        name: &'a str,
+    }
+    #[derive(Serialize)]
+    struct DiskConfig<'a> {
+        images: Vec<ImageEntry<'a>>,
+        mounts: Vec<serde_yaml::Value>,
+        ssh: SshBlock,
+        user: UserBlock<'a>,
+    }
+
+    let config = DiskConfig {
+        images: vec![ImageEntry {
+            location: qcow2.to_string_lossy().into_owned(),
+            arch,
+        }],
+        mounts: Vec::new(),
+        ssh: SshBlock {
+            load_dot_ssh_pub_keys: true,
+        },
+        user: UserBlock { name: ssh_user },
+    };
+
+    serde_yaml::to_string(&config).expect("serialize Lima disk config to YAML")
 }
 
 // ---------------------------------------------------------------------------
@@ -1022,5 +1334,112 @@ mod tests {
         assert_eq!(parsed.vm, rec.vm);
         assert_eq!(parsed.template, "ubuntu");
         assert_eq!(parsed.cpus, Some(4));
+    }
+
+    /// Unique per-test temp directory helper.
+    fn unique_tmp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ah-vm-lima-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// `import_image` stores the qcow2 under the alias, and `resolve_image_path`
+    /// / `list_images` then find it. Mirrors the QEMU import/resolve test.
+    #[test]
+    fn test_lima_import_and_resolve_image() {
+        let root = unique_tmp_dir("import");
+        let images_dir = root.join("images");
+        std::env::set_var("AH_LIMA_IMAGES_DIR", &images_dir);
+
+        let orch = LimaOrchestrator {
+            limactl_path: "/nonexistent/limactl".to_string(),
+        };
+
+        // Fixture source qcow2 lives OUTSIDE the image store.
+        let source = root.join("fixture-src.qcow2");
+        std::fs::write(&source, b"fake qcow2 fixture").unwrap();
+
+        let alias =
+            orch.import_image(&source, "ah-linux-nixos-base").expect("import qcow2 fixture");
+        assert_eq!(alias, "ah-linux-nixos-base");
+
+        let resolved =
+            orch.resolve_image_path("ah-linux-nixos-base").expect("alias should resolve");
+        assert_eq!(
+            std::fs::read(&resolved).expect("read imported image"),
+            b"fake qcow2 fixture",
+            "import must copy the source into the Lima image store"
+        );
+
+        let images = orch.list_images().expect("list images");
+        assert!(
+            images.iter().any(|i| i == "ah-linux-nixos-base"),
+            "list_images must contain the imported alias, got: {images:?}"
+        );
+
+        // Re-importing the same alias must fail with AlreadyExists.
+        assert!(matches!(
+            orch.import_image(&source, "ah-linux-nixos-base"),
+            Err(VmError::AlreadyExists(_))
+        ));
+
+        std::env::remove_var("AH_LIMA_IMAGES_DIR");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The pure YAML synthesis function produces valid Lima YAML with an
+    /// `images:` block carrying the qcow2 location + arch and the ssh user.
+    #[test]
+    fn test_lima_yaml_for_disk_contains_images_block() {
+        let yaml = lima_yaml_for_disk(
+            Path::new("/store/ah-linux-nixos-base.qcow2"),
+            "aarch64",
+            "agent",
+        );
+
+        // Output must parse as YAML.
+        let value: serde_yaml::Value =
+            serde_yaml::from_str(&yaml).expect("synthesized YAML parses");
+
+        let images = value
+            .get("images")
+            .and_then(|v| v.as_sequence())
+            .expect("images must be a sequence");
+        assert_eq!(images.len(), 1, "exactly one image entry");
+        let first = &images[0];
+        assert_eq!(
+            first.get("location").and_then(|v| v.as_str()),
+            Some("/store/ah-linux-nixos-base.qcow2")
+        );
+        assert_eq!(first.get("arch").and_then(|v| v.as_str()), Some("aarch64"));
+
+        assert_eq!(
+            value.get("user").and_then(|u| u.get("name")).and_then(|v| v.as_str()),
+            Some("agent"),
+            "ssh user must be surfaced as user.name"
+        );
+        assert_eq!(
+            value
+                .get("ssh")
+                .and_then(|s| s.get("loadDotSSHPubKeys"))
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        // No writable host mounts for M0.
+        assert!(
+            value
+                .get("mounts")
+                .and_then(|m| m.as_sequence())
+                .map(|s| s.is_empty())
+                .unwrap_or(false),
+            "mounts must be an empty sequence"
+        );
     }
 }

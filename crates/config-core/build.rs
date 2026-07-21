@@ -116,6 +116,19 @@ mod schema {
         AnyoneWithLink,
     }
 
+    /// Operator opt-in extending external-share redaction beyond secrets
+    /// (mirrors `ah_config_types::sharing::RedactCategories`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct RedactCategories {
+        #[serde(default)]
+        pub file_paths: bool,
+        #[serde(default)]
+        pub file_content: bool,
+        #[serde(default)]
+        pub tool_output: bool,
+    }
+
     /// Minimal sharing section for schema generation
     /// (mirrors `ah_config_types::sharing::SharingConfig`).
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
@@ -124,6 +137,8 @@ mod schema {
         pub share_base_url: Option<String>,
         pub default_scope: Option<ShareScope>,
         pub max_scope: Option<ShareScope>,
+        #[serde(default)]
+        pub redact_categories: RedactCategories,
     }
 
     /// The root configuration schema

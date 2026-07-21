@@ -1,0 +1,10 @@
+{
+  "id": "gitlab",
+  "version": "1.1.0",
+  "experimental": true,
+  "main": "index.mjs",
+  "provides": [
+    { "interface": "forge.provider", "version": "1.1", "impl": "GitlabForge", "forge": "gitlab" }
+  ],
+  "capabilities": { "network": ["gitlab.com"], "secrets": ["forge_token"], "webhook": true }
+}

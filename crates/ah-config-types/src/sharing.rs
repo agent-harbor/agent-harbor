@@ -47,6 +47,40 @@ impl ShareScope {
     }
 }
 
+/// Operator opt-in extending external-share redaction beyond the always-on
+/// secret scrub (Redaction milestone **S4**).
+///
+/// Secrets/credentials are **always** scrubbed for an external audience (the
+/// security MUST). These flags let an operator additionally scrub whole content
+/// *categories* from an external viewer's projection. Every flag defaults to
+/// **off**, so a server that never sets `sharing.redact-categories` keeps the
+/// pre-S4 behavior (external ⇒ secrets-only) unchanged. Maps to
+/// `ah_rest_api_contract::redaction::ContentRedaction`.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case", default, deny_unknown_fields)]
+pub struct RedactCategories {
+    /// Replace known file-*path* field values with a `[FILE_PATH_REDACTED]`
+    /// placeholder in an external viewer's stream.
+    pub file_paths: bool,
+    /// Replace file-*content*/body field values with a `[FILE_CONTENT_REDACTED]`
+    /// placeholder in an external viewer's stream.
+    pub file_content: bool,
+    /// Replace tool-*output* field values with a `[TOOL_OUTPUT_REDACTED]`
+    /// placeholder in an external viewer's stream.
+    pub tool_output: bool,
+}
+
+impl RedactCategories {
+    /// Whether any content category is enabled. When `false`, an external share
+    /// stays secrets-only (nothing beyond the always-on secret scrub).
+    pub fn any(&self) -> bool {
+        self.file_paths || self.file_content || self.tool_output
+    }
+}
+
 /// Session-sharing configuration section (`sharing.*`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -64,6 +98,11 @@ pub struct SharingConfig {
     /// request for a broader scope is rejected. Absent means no operator ceiling
     /// beyond the per-mint confirmation the UI enforces.
     pub max_scope: Option<ShareScope>,
+    /// Operator opt-in extending external-share redaction beyond secrets
+    /// (file paths / file content / tool output). Every flag defaults to off, so
+    /// an external share stays secrets-only unless the operator opts in.
+    #[serde(default)]
+    pub redact_categories: RedactCategories,
 }
 
 #[cfg(test)]
@@ -109,5 +148,29 @@ mod tests {
         );
         assert_eq!(cfg.default_scope, Some(ShareScope::OrgMembers));
         assert_eq!(cfg.max_scope, Some(ShareScope::SignedIn));
+    }
+
+    #[test]
+    fn redact_categories_default_off() {
+        // An operator that never mentions the block gets all-off (external ⇒
+        // secrets-only), preserving pre-S4 behavior for existing deployments.
+        let cfg: SharingConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!cfg.redact_categories.any());
+        assert!(!cfg.redact_categories.file_paths);
+        assert!(!cfg.redact_categories.file_content);
+        assert!(!cfg.redact_categories.tool_output);
+    }
+
+    #[test]
+    fn redact_categories_parses_kebab_case_opt_in() {
+        let json = serde_json::json!({
+            "redact-categories": { "file-paths": true, "tool-output": true },
+        });
+        let cfg: SharingConfig = serde_json::from_value(json).unwrap();
+        assert!(cfg.redact_categories.file_paths);
+        assert!(cfg.redact_categories.tool_output);
+        // Unmentioned category stays off.
+        assert!(!cfg.redact_categories.file_content);
+        assert!(cfg.redact_categories.any());
     }
 }

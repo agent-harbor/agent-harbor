@@ -63,7 +63,7 @@ use ah_domain_types::executor_features::{
     FeatureDescriptor, FeatureHealth, FeatureName, FeatureScope, feature_set_hash,
 };
 use ah_identity_provider::{PeerPolicy, TlsMaterials};
-use ah_local_db::{Database, ExecutorFeaturesStore, PoolConfig};
+use ah_local_db::{Database, ExecutorFeaturesStore, PoolConfig, ServerNodeStore};
 use ah_rest_server::executor_routing::StaticExecutorRouter;
 use anyhow::{Context, Result};
 use quinn::{ClientConfig, Endpoint, ServerConfig};
@@ -356,6 +356,23 @@ async fn spawn_access_point_handler_with_router(
     let listen_addr: SocketAddr = "127.0.0.1:0".parse()?;
     let endpoint = Endpoint::server(server_config, listen_addr)?;
     let local_addr = endpoint.local_addr()?;
+
+    // Production `AccessPoint::serve` registers the gateway node in
+    // `server_nodes` before accepting executor connections; the fenced
+    // ownership claim inside `handle_executor_connection` (INSERT into
+    // `executor_gateways`) carries a FOREIGN KEY on `server_nodes(node_id)`.
+    // These tests call `handle_executor_connection` directly, bypassing the
+    // serve loop, so we must replicate that precondition or the claim fails
+    // with a FOREIGN KEY constraint violation and the connection is torn
+    // down before HelloAck. Register the SAME node id the claim uses.
+    ServerNodeStore::new(database.pool())
+        .register(
+            &ah_cli::agent::access_point::gateway_node_id(),
+            env!("CARGO_PKG_VERSION"),
+            &local_addr.to_string(),
+        )
+        .await
+        .context("register test gateway node in server_nodes")?;
 
     let registry = ExecutorRegistry::new();
     let registry_for_task = registry.clone();

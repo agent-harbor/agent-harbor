@@ -1,0 +1,16 @@
+{
+  "id": "repo-stats",
+  "version": "0.3.0",
+  "experimental": true,
+  "main": "index.mjs",
+  "surfaces": ["web", "tui"],
+  "consumes": [
+    { "interface": "forge.provider", "version": "^1", "cardinality": "many" },
+    { "interface": "ci.provider", "version": "^1", "cardinality": "many" }
+  ],
+  "contributes": {
+    "panels": [{ "id": "repo-overview", "title": "Repository Stats" }],
+    "inboxItems": [{ "id": "review-waiting", "kinds": ["pr.review-requested", "ci.broken"] }]
+  },
+  "capabilities": { "data": ["read"], "timeseries": true }
+}

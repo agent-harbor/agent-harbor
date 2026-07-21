@@ -1,0 +1,10 @@
+{
+  "id": "newer",
+  "version": "0.2.0",
+  "experimental": true,
+  "main": "index.mjs",
+  "surfaces": ["web"],
+  "contributes": { "panels": [{ "id": "n", "preferredDock": "right" }] },
+  "capabilities": {},
+  "futureManifestField": { "nested": ["unknown", "to", "an", "older", "host"] }
+}

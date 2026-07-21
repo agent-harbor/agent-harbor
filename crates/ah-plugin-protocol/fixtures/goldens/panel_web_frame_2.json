@@ -1,0 +1,9 @@
+{
+  "method": "panel/web/frame",
+  "params": {
+    "contributionId": "hello-panel:hello",
+    "viewer": "fixed-viewer",
+    "html": "<div class=\"hello-panel\"><h2>Hello, Panel!</h2><p>tick 1</p><input id=\"note\" value=\"kept\"><button data-ah-action=\"refresh\">Refresh</button></div>",
+    "morph": "outer"
+  }
+}

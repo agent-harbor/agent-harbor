@@ -14,10 +14,58 @@
 //! - `e2e_orchestrator_cleanup`: Verifies process cleanup works correctly
 
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
-use std::path::PathBuf;
+use anyhow::Context;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tracing::info;
+use uuid::Uuid;
+
+struct TestLog {
+    file: File,
+    path: PathBuf,
+}
+
+struct AbortTaskOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortTaskOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl TestLog {
+    fn new(name: &str) -> anyhow::Result<Self> {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .context("resolve repository root for live orchestrator log")?
+            .join("target/test-logs/live-orchestrator");
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("create test log directory {}", dir.display()))?;
+        let path = dir.join(format!("{name}-{}.log", Uuid::new_v4()));
+        let mut file = File::create(&path)
+            .with_context(|| format!("create unique test log {}", path.display()))?;
+        writeln!(file, "test={name}")?;
+        Ok(Self { file, path })
+    }
+
+    fn append(&mut self, message: impl AsRef<str>) -> anyhow::Result<()> {
+        writeln!(self.file, "{}", message.as_ref())?;
+        self.file.flush()?;
+        Ok(())
+    }
+
+    fn failure_hint(&self) -> String {
+        let size = fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+        format!("log={} size={} bytes", self.path.display(), size)
+    }
+}
 
 /// Assert that the binaries required by the orchestrator tests are available.
 /// `llm-api-proxy` is built unconditionally by the workspace
@@ -53,6 +101,19 @@ fn scenarios_dir() -> PathBuf {
         .unwrap()
         .join("tests")
         .join("scenarios")
+}
+
+async fn serve_healthy_incumbent(listener: TcpListener) {
+    while let Ok((mut stream, _peer)) = listener.accept().await {
+        let mut request = [0_u8; 2048];
+        let _ = stream.read(&mut request).await;
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nOK",
+            )
+            .await;
+        let _ = stream.shutdown().await;
+    }
 }
 
 /// Test that the orchestrator can spawn the LLM API Proxy in test-server mode
@@ -112,6 +173,84 @@ async fn e2e_orchestrator_spawn_proxy() -> anyhow::Result<()> {
     // Cleanup
     orchestrator.cleanup().await?;
     info!("Proxy cleaned up successfully");
+
+    Ok(())
+}
+
+/// Regression for a full-suite race where a released, pre-allocated port was
+/// claimed by another proxy. A successful `/health` response from that
+/// incumbent must not be accepted as readiness for a newly spawned child that
+/// failed its own bind.
+#[tokio::test(flavor = "multi_thread")]
+async fn proxy_startup_rejects_healthy_listener_owned_by_another_process() -> anyhow::Result<()> {
+    init_logging();
+    assert_binary_on_path("llm-api-proxy");
+    let mut log = TestLog::new("proxy_startup_rejects_healthy_listener_owned_by_another_process")?;
+
+    let incumbent = TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("bind healthy incumbent listener")?;
+    let occupied_port = incumbent.local_addr()?.port();
+    log.append(format!("incumbent_port={occupied_port}"))?;
+    let _incumbent_task = AbortTaskOnDrop(tokio::spawn(serve_healthy_incumbent(incumbent)));
+
+    let health_url = format!("http://127.0.0.1:{occupied_port}/health");
+    let preflight = reqwest::Client::builder()
+        .no_proxy()
+        .build()?
+        .get(&health_url)
+        .send()
+        .await
+        .with_context(|| format!("preflight incumbent health at {health_url}"))?;
+    log.append(format!("incumbent_health_status={}", preflight.status()))?;
+    if !preflight.status().is_success() {
+        anyhow::bail!(
+            "incumbent health fixture was not ready: {}; {}",
+            preflight.status(),
+            log.failure_hint()
+        );
+    }
+
+    let temp_dir = TempDir::new().context("create orchestrator working directory")?;
+    let scenario_file = scenarios_dir().join("basic").join("simple_text_short.yaml");
+    let mut orchestrator = TestOrchestrator::new()
+        .with_working_dir(temp_dir.path())
+        .with_spawn_timeout(Duration::from_secs(30))
+        .with_health_check_timeout(Duration::from_secs(10));
+
+    let launch_result = orchestrator.spawn_proxy(&scenario_file, occupied_port).await;
+
+    let launch_error = match launch_result {
+        Err(error) => error,
+        Ok(proxy) => {
+            log.append(format!(
+                "unexpected_proxy_pid={} port={}",
+                proxy.pid(),
+                proxy.port()
+            ))?;
+            orchestrator.cleanup().await?;
+            anyhow::bail!(
+                "proxy startup accepted another process's healthy listener; {}",
+                log.failure_hint()
+            );
+        }
+    };
+    let launch_error = format!("{launch_error:#}");
+    log.append(format!("launch_error={launch_error}"))?;
+    orchestrator.cleanup().await?;
+
+    assert!(
+        launch_error.contains("port announcement"),
+        "occupied-port launch must fail because its child never announced a bound listener, got {launch_error}; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        orchestrator.active_proxy_count(),
+        0,
+        "failed startup must not register a foreign listener as an active proxy; {}",
+        log.failure_hint()
+    );
+    log.append("result=passed; foreign health response rejected")?;
 
     Ok(())
 }

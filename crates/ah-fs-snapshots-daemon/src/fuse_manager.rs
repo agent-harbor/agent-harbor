@@ -14,11 +14,14 @@ use agentfs_core::FsConfig;
 use agentfs_core::config::BackstoreMode;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
+use crate::supervisor_process::{
+    OwnedSupervisor, ProcessGroupGuard, TRANSPORT_TERMINATION_POLICY, configure_owned_process,
+    terminate_and_reap,
+};
 #[cfg(test)]
 use crate::types::AgentfsMaterializationMode;
 use crate::types::{
@@ -30,6 +33,8 @@ const DEFAULT_MOUNT_TIMEOUT_MS: u32 = 15_000;
 const UNMOUNT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
+const SUPERVISOR_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
+const CLEANUP_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// RAII wrapper for a Linux tmpfs mount.
 ///
@@ -38,10 +43,13 @@ const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// to `agentfs-fuse-host` as a `HostFs` backstore. This mirrors the macOS pattern
 /// where `ApfsRamDisk` (in `agentfs-backstore-macos`) provisions an APFS ramdisk.
 ///
-/// On drop, the tmpfs is unmounted and the mount directory is removed.
+/// Normal teardown is explicit and asynchronous. Drop only issues a lazy,
+/// non-waiting detach as a final safety net when the Tokio runtime itself is
+/// disappearing.
 #[cfg(target_os = "linux")]
 struct TmpfsMount {
     path: PathBuf,
+    mounted: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -76,44 +84,68 @@ impl TmpfsMount {
 
         Ok(Self {
             path: path.to_path_buf(),
+            mounted: true,
         })
+    }
+
+    /// Tear down the tmpfs with the same bounded command policy as FUSE.
+    ///
+    /// State is changed only after unmount succeeds, so cancelling this future
+    /// or retrying after a command error never loses ownership of a live mount.
+    async fn shutdown(&mut self) -> Result<(), FuseError> {
+        self.shutdown_with("umount", UNMOUNT_COMMAND_TIMEOUT).await
+    }
+
+    async fn shutdown_with(
+        &mut self,
+        unmount_binary: &str,
+        command_timeout: Duration,
+    ) -> Result<(), FuseError> {
+        if self.mounted {
+            run_umount_with_timeout(unmount_binary, &[], &self.path, command_timeout).await?;
+            self.mounted = false;
+            info!(path = %self.path.display(), "unmounted tmpfs backstore");
+        }
+
+        match timeout(command_timeout, tokio::fs::remove_dir(&self.path)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Ok(Err(error)) => Err(FuseError::runtime(format!(
+                "failed to remove tmpfs mount directory {}: {error}",
+                self.path.display()
+            ))),
+            Err(_) => Err(FuseError::runtime(format!(
+                "removing tmpfs mount directory {} timed out after {:?}",
+                self.path.display(),
+                command_timeout
+            ))),
+        }
     }
 }
 
 #[cfg(target_os = "linux")]
 impl Drop for TmpfsMount {
     fn drop(&mut self) {
-        // Best-effort unmount. If it fails, log a warning but don't panic —
-        // the tmpfs will be reclaimed when the mount namespace is cleaned up.
-        let result = std::process::Command::new("umount").arg(&self.path).output();
+        if !self.mounted {
+            return;
+        }
 
-        match result {
-            Ok(output) if output.status.success() => {
-                info!(path = %self.path.display(), "unmounted tmpfs backstore");
-                // Clean up the mount directory
-                if let Err(e) = fs::remove_dir(&self.path) {
-                    if e.kind() != std::io::ErrorKind::NotFound {
-                        warn!(
-                            error = %e,
-                            path = %self.path.display(),
-                            "failed to remove tmpfs mount directory after unmount"
-                        );
-                    }
-                }
-            }
-            Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
+        let Ok(path) = CString::new(self.path.as_os_str().as_bytes()) else {
+            warn!(path = %self.path.display(), "tmpfs path contains a null byte; cannot lazily detach");
+            return;
+        };
+
+        // SAFETY: `path` is a valid C string. `MNT_DETACH` performs a lazy
+        // detach and, unlike spawning `umount` and waiting in Drop, cannot
+        // strand an async executor thread behind an external process.
+        let result = unsafe { libc::umount2(path.as_ptr(), libc::MNT_DETACH) };
+        if result != 0 {
+            let error = std::io::Error::last_os_error();
+            if !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOENT)) {
                 warn!(
+                    error = %error,
                     path = %self.path.display(),
-                    stderr = %stderr,
-                    "failed to unmount tmpfs backstore"
-                );
-            }
-            Err(e) => {
-                warn!(
-                    error = %e,
-                    path = %self.path.display(),
-                    "failed to run umount for tmpfs backstore"
+                    "failed to lazily detach tmpfs backstore during drop"
                 );
             }
         }
@@ -199,6 +231,11 @@ impl AgentfsFuseManager {
 
         if let Some(existing) = guard.mount.as_ref() {
             debug!(operation = "fuse_mount_check_existing", existing_mount_point = %existing.mount_point_string(), "Checking against existing mount");
+            if existing.is_shutting_down() {
+                return Err(FuseError::runtime(
+                    "previous FUSE transport cleanup is still in progress",
+                ));
+            }
             if existing.matches(&request) {
                 debug!(operation = "fuse_mount_reuse_existing", mount_point = ?String::from_utf8_lossy(&request.mount_point), "Mount request matches existing AgentFS FUSE mount, reusing");
                 return Ok(existing.snapshot().await);
@@ -215,27 +252,19 @@ impl AgentfsFuseManager {
         let runtime = Arc::new(FuseRuntimePaths::prepare(&request)?);
         debug!(operation = "fuse_mount_runtime_prepared", mount_point = ?String::from_utf8_lossy(&request.mount_point), "FUSE runtime paths prepared");
 
-        // On Linux, provision a tmpfs mount when a RamDisk backstore is requested.
-        // The tmpfs directory is then used as a HostFs backstore root, so
-        // agentfs-core never encounters BackstoreMode::RamDisk.
+        // Build and persist every fallible piece of configuration before
+        // provisioning tmpfs. Once that mount exists, the synchronously
+        // created supervisor becomes its sole owner without another await.
         #[cfg(target_os = "linux")]
-        let tmpfs_mount = if let AgentfsFuseBackstore::RamDisk(opts) = &request.backstore {
-            let tmpfs_path = runtime.root.join("tmpfs-backstore");
-            let mount = TmpfsMount::create(&tmpfs_path, opts.size_mb)?;
-
-            // Chown the tmpfs to the requesting user so the FUSE host (which
-            // drops privileges) can read/write the backstore directory.
-            if request.uid != 0 {
-                chown_path(&tmpfs_path, request.uid, request.gid);
-            }
-            Some(mount)
+        let tmpfs_path = if matches!(&request.backstore, AgentfsFuseBackstore::RamDisk(_)) {
+            Some(runtime.root.join("tmpfs-backstore"))
         } else {
             None
         };
 
         // Derive the tmpfs root path (if any) for config building.
         #[cfg(target_os = "linux")]
-        let tmpfs_root = tmpfs_mount.as_ref().map(|m| m.path.as_path());
+        let tmpfs_root = tmpfs_path.as_deref();
         #[cfg(not(target_os = "linux"))]
         let tmpfs_root: Option<&Path> = None;
 
@@ -247,7 +276,29 @@ impl AgentfsFuseManager {
         runtime.persist_config(&fs_config)?;
         debug!(operation = "fuse_mount_config_persisted", mount_point = ?String::from_utf8_lossy(&request.mount_point), "Configuration persisted successfully");
 
+        // On Linux, provision a tmpfs mount when a RamDisk backstore is
+        // requested. The tmpfs directory becomes a HostFs root, so
+        // agentfs-core never encounters BackstoreMode::RamDisk.
+        #[cfg(target_os = "linux")]
+        let tmpfs_mount = if let (Some(tmpfs_path), AgentfsFuseBackstore::RamDisk(opts)) =
+            (tmpfs_path.as_deref(), &request.backstore)
+        {
+            let mount = TmpfsMount::create(tmpfs_path, opts.size_mb)?;
+
+            // Chown the tmpfs to the requesting user so the FUSE host (which
+            // drops privileges) can read/write the backstore directory.
+            if request.uid != 0 {
+                chown_path(tmpfs_path, request.uid, request.gid);
+            }
+            Some(mount)
+        } else {
+            None
+        };
+
         debug!(operation = "fuse_mount_start_process", mount_point = ?String::from_utf8_lossy(&request.mount_point), "Starting managed FUSE mount process");
+        // `start` deliberately has no await point: once the supervisor exists,
+        // it is registered in manager state in the same poll. A cancelled client
+        // can therefore never detach an unowned transport supervisor.
         let mount = Arc::new(
             ManagedFuseMount::start(
                 request.clone(),
@@ -257,7 +308,6 @@ impl AgentfsFuseManager {
                 #[cfg(target_os = "linux")]
                 tmpfs_mount,
             )
-            .await
             .map_err(FuseError::runtime)?,
         );
         debug!(operation = "fuse_mount_process_started", mount_point = ?String::from_utf8_lossy(&request.mount_point), "Managed FUSE mount process started successfully");
@@ -277,23 +327,33 @@ impl AgentfsFuseManager {
             Err(err) => {
                 warn!(error = %err, operation = "fuse_mount_startup_failed", mount_point = ?String::from_utf8_lossy(&request.mount_point), "AgentFS FUSE mount failed during start-up; shutting down");
                 debug!(operation = "fuse_mount_cleanup_failed", mount_point = ?String::from_utf8_lossy(&request.mount_point), "Cleaning up failed mount");
-                mount.shutdown().await.ok();
+                let cleanup_result = mount.shutdown().await;
                 let mut guard = self.state.lock().await;
-                guard.mount = None;
+                if cleanup_result.is_ok()
+                    && guard.mount.as_ref().is_some_and(|current| Arc::ptr_eq(current, &mount))
+                {
+                    guard.mount = None;
+                }
                 debug!(operation = "fuse_mount_state_cleared", mount_point = ?String::from_utf8_lossy(&request.mount_point), "Failed mount cleared from manager state");
-                Err(err)
+                match cleanup_result {
+                    Ok(()) => Err(err),
+                    Err(cleanup_error) => Err(FuseError::runtime(format!(
+                        "{err}; failed to clean up rejected FUSE mount: {cleanup_error}"
+                    ))),
+                }
             }
         }
     }
 
     pub async fn unmount(&self) -> Result<(), FuseError> {
-        let mount = {
-            let mut guard = self.state.lock().await;
-            guard.mount.take()
-        };
-
-        if let Some(handle) = mount {
+        // Keep the state lock until teardown is confirmed. On error the same
+        // managed mount remains registered, preventing a second child from
+        // starting and making subsequent unmount attempts return the cached
+        // failure instead of silently succeeding.
+        let mut guard = self.state.lock().await;
+        if let Some(handle) = guard.mount.clone() {
             handle.shutdown().await?;
+            guard.mount = None;
         }
 
         Ok(())
@@ -335,16 +395,11 @@ struct ManagedFuseMount {
     mount_point: PathBuf,
     status: Arc<Mutex<FuseSupervisorSnapshot>>,
     shutdown: CancellationToken,
-    supervisor: Mutex<Option<JoinHandle<()>>>,
-    /// Holds the tmpfs mount for RamDisk backstores on Linux.
-    /// Dropping this struct unmounts the tmpfs. On non-Linux platforms
-    /// (where ramdisk provisioning is handled differently) this is always `None`.
-    #[cfg(target_os = "linux")]
-    _tmpfs_mount: Option<TmpfsMount>,
+    supervisor: OwnedSupervisor,
 }
 
 impl ManagedFuseMount {
-    async fn start(
+    fn start(
         spec: AgentfsFuseMountRequest,
         runtime: Arc<FuseRuntimePaths>,
         fs_config: Arc<FsConfig>,
@@ -354,14 +409,18 @@ impl ManagedFuseMount {
         let mount_point = path_from_bytes(&spec.mount_point)?;
         let status = Arc::new(Mutex::new(FuseSupervisorSnapshot::new()));
         let shutdown = CancellationToken::new();
-        let supervisor = tokio::spawn(supervisor_loop(
-            spec.clone(),
-            runtime.clone(),
-            fs_config.clone(),
-            status.clone(),
-            shutdown.clone(),
+        let context = FuseSupervisorContext {
+            request: spec.clone(),
+            runtime: runtime.clone(),
+            fs_config,
+            status: status.clone(),
+            shutdown: shutdown.clone(),
             log_level,
-        ));
+            mount_point: mount_point.clone(),
+            #[cfg(target_os = "linux")]
+            tmpfs_mount,
+        };
+        let supervisor = OwnedSupervisor::new(tokio::spawn(supervisor_loop(context)));
 
         Ok(Self {
             spec,
@@ -369,9 +428,7 @@ impl ManagedFuseMount {
             mount_point,
             status,
             shutdown,
-            supervisor: Mutex::new(Some(supervisor)),
-            #[cfg(target_os = "linux")]
-            _tmpfs_mount: tmpfs_mount,
+            supervisor,
         })
     }
 
@@ -417,14 +474,22 @@ impl ManagedFuseMount {
 
     async fn shutdown(self: &Arc<Self>) -> Result<(), FuseError> {
         self.shutdown.cancel();
-        if let Some(handle) = self.supervisor.lock().await.take() {
-            if let Err(join_err) = handle.await {
-                if !join_err.is_cancelled() {
-                    error!(error = %join_err, "FUSE supervisor task panicked");
-                }
-            }
-        }
-        Ok(())
+        self.supervisor
+            .wait(SUPERVISOR_SHUTDOWN_TIMEOUT, "FUSE")
+            .await
+            .map_err(FuseError::runtime)
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.shutdown.is_cancelled()
+    }
+}
+
+impl Drop for ManagedFuseMount {
+    fn drop(&mut self) {
+        // This covers cancellation between constructing a managed mount and an
+        // explicit shutdown call. The normal path still awaits the supervisor.
+        self.shutdown.cancel();
     }
 }
 
@@ -690,26 +755,35 @@ fn backstore_from_request(
     }
 }
 
-async fn supervisor_loop(
+struct FuseSupervisorContext {
     request: AgentfsFuseMountRequest,
     runtime: Arc<FuseRuntimePaths>,
     fs_config: Arc<FsConfig>,
     status: Arc<Mutex<FuseSupervisorSnapshot>>,
     shutdown: CancellationToken,
     log_level: String,
-) {
-    let host_bin = host_bin_from_env();
-    let mount_point = match path_from_bytes(&request.mount_point) {
-        Ok(path) => path,
-        Err(err) => {
-            error!(error = %err, "invalid mount point provided; supervisor exiting");
-            return;
-        }
-    };
+    mount_point: PathBuf,
+    #[cfg(target_os = "linux")]
+    tmpfs_mount: Option<TmpfsMount>,
+}
 
+async fn supervisor_loop(context: FuseSupervisorContext) {
+    let FuseSupervisorContext {
+        request,
+        runtime,
+        fs_config,
+        status,
+        shutdown,
+        log_level,
+        mount_point,
+        #[cfg(target_os = "linux")]
+        mut tmpfs_mount,
+    } = context;
+    let host_bin = host_bin_from_env();
     let control_path = mount_point.join(".agentfs").join("control");
     let mut backoff = BACKOFF_MIN;
     let mut restart_count = 0u32;
+    let mut terminal_error = None;
 
     loop {
         if shutdown.is_cancelled() {
@@ -728,6 +802,7 @@ async fn supervisor_loop(
         .await;
 
         if let Err(err) = ensure_mountpoint(&mount_point, request.uid, request.gid) {
+            let error = format!("failed to prepare FUSE mount point: {err}");
             update_status(
                 &status,
                 &request,
@@ -735,9 +810,10 @@ async fn supervisor_loop(
                 AgentfsFuseState::Failed,
                 0,
                 restart_count,
-                Some(err.to_string()),
+                Some(error.clone()),
             )
             .await;
+            terminal_error = Some(error);
             break;
         }
 
@@ -746,8 +822,8 @@ async fn supervisor_loop(
             .unwrap_or_else(|e| warn!(error = %e, "failed to rewrite FsConfig before mount"));
 
         match spawn_agentfs_host(&host_bin, &request, &mount_point, &runtime, &log_level).await {
-            Ok(mut child) => {
-                let pid = child.id().unwrap_or_default();
+            Ok((mut child, mut process_group)) => {
+                let pid = u32::try_from(process_group.id()).unwrap_or_default();
                 runtime.persist_pid(pid);
                 let ready_deadline = Duration::from_millis(if request.mount_timeout_ms == 0 {
                     DEFAULT_MOUNT_TIMEOUT_MS
@@ -781,8 +857,25 @@ async fn supervisor_loop(
                     }
                     Err(err) => {
                         warn!(error = %err, "AgentFS FUSE control plane did not become ready in time");
-                        let _ = terminate_child(&mut child).await;
+                        let cleanup_status = FuseCleanupStatus {
+                            status: &status,
+                            request: &request,
+                            runtime: &runtime,
+                            restart_count,
+                        };
+                        terminate_transport_until_reaped(
+                            &mut child,
+                            &mut process_group,
+                            "after readiness failure",
+                            pid as u64,
+                            &cleanup_status,
+                        )
+                        .await;
                         runtime.clear_pid();
+                        unmount_until_gone(&mount_point, &cleanup_status).await;
+                        if shutdown.is_cancelled() {
+                            break;
+                        }
                         restart_count += 1;
                         update_status(
                             &status,
@@ -805,17 +898,15 @@ async fn supervisor_loop(
                 let wait_fut = child.wait();
                 tokio::select! {
                     status_res = wait_fut => {
-                        runtime.clear_pid();
-                        if shutdown.is_cancelled() {
-                            break;
-                        }
-
                         let exit_msg = match status_res {
                             Ok(exit) => format!("agentfs-fuse-host exited: {exit}"),
-                            Err(err) => format!("failed waiting on agentfs-fuse-host: {err}"),
+                            Err(err) => {
+                                let error = format!("failed waiting on agentfs-fuse-host: {err}");
+                                terminal_error = Some(error.clone());
+                                error
+                            }
                         };
 
-                        warn!(message = %exit_msg, "agentfs-fuse-host crashed; restarting with backoff");
                         restart_count += 1;
                         update_status(
                             &status,
@@ -827,7 +918,28 @@ async fn supervisor_loop(
                             Some(exit_msg.clone()),
                         )
                         .await;
-                        let _ = try_unmount(&mount_point).await;
+                        let cleanup_status = FuseCleanupStatus {
+                            status: &status,
+                            request: &request,
+                            runtime: &runtime,
+                            restart_count,
+                        };
+                        terminate_transport_until_reaped(
+                            &mut child,
+                            &mut process_group,
+                            "after host exit",
+                            pid as u64,
+                            &cleanup_status,
+                        )
+                        .await;
+                        runtime.clear_pid();
+                        unmount_until_gone(&mount_point, &cleanup_status).await;
+
+                        if shutdown.is_cancelled() || terminal_error.is_some() {
+                            break;
+                        }
+
+                        warn!(message = %exit_msg, "agentfs-fuse-host crashed; restarting with backoff");
                         if wait_backoff(backoff, &shutdown).await {
                             break;
                         }
@@ -835,8 +947,20 @@ async fn supervisor_loop(
                         continue;
                     }
                     _ = shutdown.cancelled() => {
-                        let _ = terminate_child(&mut child).await;
-                        let _ = child.wait().await;
+                        let cleanup_status = FuseCleanupStatus {
+                            status: &status,
+                            request: &request,
+                            runtime: &runtime,
+                            restart_count,
+                        };
+                        terminate_transport_until_reaped(
+                            &mut child,
+                            &mut process_group,
+                            "during shutdown",
+                            pid as u64,
+                            &cleanup_status,
+                        )
+                        .await;
                         runtime.clear_pid();
                         break;
                     }
@@ -863,19 +987,114 @@ async fn supervisor_loop(
         }
     }
 
-    let _ = try_unmount(&mount_point).await;
+    let cleanup_status = FuseCleanupStatus {
+        status: &status,
+        request: &request,
+        runtime: &runtime,
+        restart_count,
+    };
+    unmount_until_gone(&mount_point, &cleanup_status).await;
+
+    #[cfg(target_os = "linux")]
+    if let Some(tmpfs_mount) = tmpfs_mount.as_mut() {
+        loop {
+            match tmpfs_mount.shutdown().await {
+                Ok(()) => break,
+                Err(error) => {
+                    let message = format!("failed to clean up tmpfs backstore: {error}");
+                    warn!(error = %error, path = %tmpfs_mount.path.display(), "tmpfs cleanup remains unresolved; retrying");
+                    cleanup_status.report_failure(0, message).await;
+                    sleep(CLEANUP_RETRY_DELAY).await;
+                }
+            }
+        }
+    }
+
     runtime.clear_pid();
     runtime.clear_mountpoint();
+    let final_state = if terminal_error.is_some() {
+        AgentfsFuseState::Failed
+    } else {
+        AgentfsFuseState::Unmounted
+    };
     update_status(
         &status,
         &request,
         &runtime,
-        AgentfsFuseState::Unmounted,
+        final_state,
         0,
         restart_count,
-        None,
+        terminal_error,
     )
     .await;
+}
+
+/// Status context shared by the retrying cleanup phases of one supervisor.
+struct FuseCleanupStatus<'a> {
+    status: &'a Arc<Mutex<FuseSupervisorSnapshot>>,
+    request: &'a AgentfsFuseMountRequest,
+    runtime: &'a Arc<FuseRuntimePaths>,
+    restart_count: u32,
+}
+
+impl FuseCleanupStatus<'_> {
+    async fn report_failure(&self, pid: u64, message: String) {
+        update_status(
+            self.status,
+            self.request,
+            self.runtime,
+            AgentfsFuseState::Failed,
+            pid,
+            self.restart_count,
+            Some(message),
+        )
+        .await;
+    }
+}
+
+/// Retain both the child and its process-group identity until the entire tree
+/// has disappeared. Each individual attempt is bounded; the supervisor owns
+/// and retries the cleanup after a caller's bounded wait has elapsed.
+async fn terminate_transport_until_reaped(
+    child: &mut Child,
+    process_group: &mut ProcessGroupGuard,
+    context: &str,
+    pid: u64,
+    cleanup_status: &FuseCleanupStatus<'_>,
+) {
+    loop {
+        match terminate_and_reap(child, process_group, TRANSPORT_TERMINATION_POLICY).await {
+            Ok(()) => return,
+            Err(error) => {
+                let message = format!("failed to terminate agentfs-fuse-host {context}: {error}");
+                warn!(
+                    error = %error,
+                    process_group = process_group.id(),
+                    %context,
+                    "FUSE transport cleanup remains unresolved; retrying"
+                );
+                cleanup_status.report_failure(pid, message).await;
+                sleep(CLEANUP_RETRY_DELAY).await;
+            }
+        }
+    }
+}
+
+/// Confirm that the mount is gone before allowing a restart or releasing the
+/// manager's ownership. Command failures are retried by this long-lived task,
+/// while callers remain bounded by [`SUPERVISOR_SHUTDOWN_TIMEOUT`].
+async fn unmount_until_gone(mount_point: &Path, cleanup_status: &FuseCleanupStatus<'_>) {
+    loop {
+        match try_unmount(mount_point).await {
+            Ok(()) => return,
+            Err(error) => {
+                let message = format!("failed to unmount AgentFS FUSE mount: {error}");
+                warn!(error = %error, path = %mount_point.display(), "FUSE unmount remains unresolved; retrying");
+                cleanup_status.report_failure(0, message).await;
+                sleep(CLEANUP_RETRY_DELAY).await;
+            }
+        }
+    }
 }
 
 async fn update_status(
@@ -903,8 +1122,9 @@ async fn spawn_agentfs_host(
     mount_point: &Path,
     runtime: &FuseRuntimePaths,
     log_level: &str,
-) -> Result<Child, FuseError> {
+) -> Result<(Child, ProcessGroupGuard), FuseError> {
     let mut cmd = Command::new(binary);
+    configure_owned_process(&mut cmd);
     // Propagate the daemon's log level so the FUSE host emits debug-level tracing
     // entries into its log file (agentfs-fuse-host.log in the runtime directory).
     cmd.env("RUST_LOG", log_level);
@@ -1125,7 +1345,13 @@ async fn spawn_agentfs_host(
         "spawning agentfs-fuse-host"
     );
 
-    cmd.spawn().map_err(|err| FuseError::Spawn(err.to_string()))
+    let child = cmd.spawn().map_err(|err| FuseError::Spawn(err.to_string()))?;
+    let process_group = ProcessGroupGuard::for_child(&child).map_err(|error| {
+        FuseError::runtime(format!(
+            "failed to retain agentfs-fuse-host process-group ownership: {error}"
+        ))
+    })?;
+    Ok((child, process_group))
 }
 
 /// Look up the username for a given uid from the system password database.
@@ -1272,10 +1498,21 @@ async fn wait_for_control(
 
 #[cfg(target_os = "linux")]
 fn is_mount_point_mounted(mount_point: &Path) -> bool {
-    let mount_point = mount_point.to_string_lossy();
-    let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
-        return false;
-    };
+    mount_point_mount_state(mount_point).unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn mount_point_mount_state(mount_point: &Path) -> std::io::Result<bool> {
+    // Linux mountinfo escapes whitespace and backslashes with octal sequences;
+    // compare in that representation so a path containing spaces cannot be
+    // mistaken for an ordinary directory and released while still mounted.
+    let mount_point = mount_point
+        .to_string_lossy()
+        .replace('\\', "\\134")
+        .replace(' ', "\\040")
+        .replace('\t', "\\011")
+        .replace('\n', "\\012");
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
 
     for line in mountinfo.lines() {
         let mut parts = line.split_whitespace();
@@ -1288,34 +1525,11 @@ fn is_mount_point_mounted(mount_point: &Path) -> bool {
             continue;
         };
         if mount_path == mount_point {
-            return true;
+            return Ok(true);
         }
     }
 
-    false
-}
-
-async fn terminate_child(child: &mut Child) -> std::io::Result<()> {
-    if let Some(pid) = child.id() {
-        unsafe {
-            libc::kill(pid as i32, libc::SIGTERM);
-        }
-
-        let mut waited = Duration::from_millis(0);
-        while waited < Duration::from_secs(5) {
-            if let Ok(Some(_)) = child.try_wait() {
-                return Ok(());
-            }
-            sleep(Duration::from_millis(250)).await;
-            waited += Duration::from_millis(250);
-        }
-
-        unsafe {
-            libc::kill(pid as i32, libc::SIGKILL);
-        }
-    }
-
-    Ok(())
+    Ok(false)
 }
 
 async fn try_unmount(path: &Path) -> Result<(), FuseError> {
@@ -1324,51 +1538,88 @@ async fn try_unmount(path: &Path) -> Result<(), FuseError> {
     // - macOS: Use umount directly (fusermount doesn't exist on macOS)
     #[cfg(target_os = "linux")]
     {
-        if run_umount("fusermount", &["-u"], path).await.is_ok() {
+        // A successful procfs read is authoritative and avoids invoking
+        // privileged helpers for ordinary directories used by tests and by
+        // hosts that already auto-unmounted themselves.
+        if matches!(mount_point_mount_state(path), Ok(false)) {
             return Ok(());
         }
-        let _ = run_umount("umount", &[], path).await;
+
+        let strategies: &[(&str, &[&str])] = &[("fusermount", &["-u"]), ("umount", &[])];
+        let result = run_unmount_strategies(path, strategies).await;
+        if result.is_err() && matches!(mount_point_mount_state(path), Ok(false)) {
+            // The host may have auto-unmounted between the first procfs probe
+            // and the command failures.
+            return Ok(());
+        }
+        result
     }
 
     #[cfg(target_os = "macos")]
     {
-        // On macOS, use umount directly. The -f flag forces unmount if needed.
-        if run_umount("umount", &[], path).await.is_ok() {
-            return Ok(());
-        }
-        // Fall back to diskutil if umount fails
-        let _ = run_umount("diskutil", &["unmount"], path).await;
+        let strategies: &[(&str, &[&str])] = &[("umount", &[]), ("diskutil", &["unmount"])];
+        run_unmount_strategies(path, strategies).await
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = run_umount("umount", &[], path).await;
+        run_unmount_strategies(path, &[("umount", &[])]).await
+    }
+}
+
+async fn run_unmount_strategies(
+    mount_point: &Path,
+    strategies: &[(&str, &[&str])],
+) -> Result<(), FuseError> {
+    let mut failures = Vec::with_capacity(strategies.len());
+    for (binary, args) in strategies {
+        match run_umount(binary, args, mount_point).await {
+            Ok(()) => return Ok(()),
+            Err(error) => failures.push(error.to_string()),
+        }
     }
 
-    Ok(())
+    Err(FuseError::runtime(format!(
+        "all unmount strategies failed for {}: {}",
+        mount_point.display(),
+        failures.join("; ")
+    )))
 }
 
 async fn run_umount(binary: &str, base_args: &[&str], mount_point: &Path) -> Result<(), FuseError> {
+    run_umount_with_timeout(binary, base_args, mount_point, UNMOUNT_COMMAND_TIMEOUT).await
+}
+
+async fn run_umount_with_timeout(
+    binary: &str,
+    base_args: &[&str],
+    mount_point: &Path,
+    command_timeout: Duration,
+) -> Result<(), FuseError> {
     let mut cmd = Command::new(binary);
     cmd.args(base_args).arg(mount_point);
     cmd.kill_on_drop(true);
-    match timeout(UNMOUNT_COMMAND_TIMEOUT, cmd.output()).await {
+    match timeout(command_timeout, cmd.output()).await {
         Ok(Ok(output)) if output.status.success() => Ok(()),
         Ok(Ok(output)) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.contains("not mounted") {
+            let stderr_lower = stderr.to_ascii_lowercase();
+            if stderr_lower.contains("not mounted")
+                || stderr_lower.contains("not currently mounted")
+            {
                 return Ok(());
             }
             Err(FuseError::runtime(format!(
-                "{binary} {} failed: {stderr}",
-                mount_point.display()
+                "{binary} {} exited with {}: {stderr}",
+                mount_point.display(),
+                output.status
             )))
         }
         Ok(Err(err)) => Err(FuseError::runtime(format!("failed to run {binary}: {err}"))),
         Err(_) => Err(FuseError::runtime(format!(
             "{binary} {} timed out after {:?}",
             mount_point.display(),
-            UNMOUNT_COMMAND_TIMEOUT
+            command_timeout
         ))),
     }
 }
@@ -1383,11 +1634,77 @@ async fn wait_backoff(delay: Duration, shutdown: &CancellationToken) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use std::ffi::OsString;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     use tempfile::tempdir;
 
     use once_cell::sync::Lazy;
 
     static TEST_GUARD: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+
+    #[cfg(target_os = "linux")]
+    struct ScopedEnv {
+        key: &'static str,
+        original: Option<OsString>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl ScopedEnv {
+        fn set(key: &'static str, value: &Path) -> Self {
+            let original = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, original }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for ScopedEnv {
+        fn drop(&mut self) {
+            match self.original.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    fn unique_test_log(test_name: &str) -> PathBuf {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("daemon crate must be nested below the workspace root");
+        let log_dir = workspace.join("target/test-logs/ah-fs-snapshots-daemon");
+        fs::create_dir_all(&log_dir).expect("create FUSE manager test log directory");
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before UNIX epoch")
+            .as_nanos();
+        log_dir.join(format!("{test_name}-{}-{nanos}.log", std::process::id()))
+    }
+
+    fn make_command_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let script_path = dir.join(name);
+        fs::write(&script_path, format!("#!/bin/sh\n{body}\n")).expect("write fake unmount helper");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions =
+                fs::metadata(&script_path).expect("stat fake unmount helper").permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&script_path, permissions)
+                .expect("make fake unmount helper executable");
+        }
+        script_path
+    }
+
+    fn make_failing_command_script(dir: &Path, name: &str, diagnostic: &str) -> PathBuf {
+        make_command_script(
+            dir,
+            name,
+            &format!("printf '%s\\n' '{}' >&2\nexit 23", diagnostic),
+        )
+    }
 
     fn make_stub_host_script(dir: &Path) -> PathBuf {
         let script_path = dir.join("stub-agentfs-fuse-host.sh");
@@ -1450,6 +1767,141 @@ while true; do sleep 1; done
         assert_eq!(
             AgentfsFuseState::from_code(status.state),
             AgentfsFuseState::Unmounted
+        );
+    }
+
+    #[tokio::test]
+    async fn unmount_strategies_preserve_every_failure() {
+        let _guard = TEST_GUARD.lock().await;
+        let log_path = unique_test_log("unmount-strategies-preserve-every-failure");
+        let command_dir = tempdir().expect("create fake unmount command directory");
+        let mount_dir = tempdir().expect("create fake mount directory");
+        let first = make_failing_command_script(command_dir.path(), "first", "first failure");
+        let second = make_failing_command_script(command_dir.path(), "second", "second failure");
+        let first = first.to_string_lossy().into_owned();
+        let second = second.to_string_lossy().into_owned();
+        let no_args: &[&str] = &[];
+
+        let result = run_unmount_strategies(
+            mount_dir.path(),
+            &[(first.as_str(), no_args), (second.as_str(), no_args)],
+        )
+        .await;
+        let diagnostics = format!("result={result:?}\n");
+        fs::write(&log_path, diagnostics).expect("write unmount strategy diagnostics");
+        let log_size = fs::metadata(&log_path).expect("stat unmount strategy diagnostics").len();
+        let failure_context = format!("log={} size={log_size} bytes", log_path.display());
+
+        let error = result.expect_err(&failure_context).to_string();
+        assert!(
+            error.contains("first failure"),
+            "first strategy diagnostic was discarded: {error}; {failure_context}"
+        );
+        assert!(
+            error.contains("second failure"),
+            "fallback strategy diagnostic was discarded: {error}; {failure_context}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn tmpfs_cleanup_timeout_preserves_ownership_for_retry() {
+        let _guard = TEST_GUARD.lock().await;
+        let log_path = unique_test_log("tmpfs-cleanup-timeout-preserves-ownership-for-retry");
+        let command_dir = tempdir().expect("create fake tmpfs command directory");
+        let mount_root = tempdir().expect("create fake tmpfs parent");
+        let mount_path = mount_root.path().join("tmpfs");
+        fs::create_dir(&mount_path).expect("create fake tmpfs mountpoint");
+        let slow = make_command_script(
+            command_dir.path(),
+            "slow-unmount",
+            "trap '' TERM\nwhile :; do :; done",
+        );
+        let successful = make_command_script(command_dir.path(), "successful-unmount", "exit 0");
+        let slow = slow.to_string_lossy().into_owned();
+        let successful = successful.to_string_lossy().into_owned();
+        let mut mount = TmpfsMount {
+            path: mount_path.clone(),
+            mounted: true,
+        };
+
+        let started = Instant::now();
+        let first = mount.shutdown_with(&slow, Duration::from_millis(50)).await;
+        let first_elapsed = started.elapsed();
+        let still_owned = mount.mounted;
+        let second = mount.shutdown_with(&successful, Duration::from_secs(1)).await;
+        let diagnostics = format!(
+            "first={first:?}\nfirst_elapsed={first_elapsed:?}\n\
+             still_owned={still_owned}\nsecond={second:?}\n\
+             final_mounted={}\npath_exists={}\n",
+            mount.mounted,
+            mount_path.exists()
+        );
+        fs::write(&log_path, diagnostics).expect("write tmpfs cleanup diagnostics");
+        let log_size = fs::metadata(&log_path).expect("stat tmpfs cleanup diagnostics").len();
+        let failure_context = format!("log={} size={log_size} bytes", log_path.display());
+
+        assert!(
+            first.is_err(),
+            "slow cleanup did not time out; {failure_context}"
+        );
+        assert!(
+            first_elapsed < Duration::from_secs(1),
+            "tmpfs cleanup exceeded its bounded wait: {first_elapsed:?}; {failure_context}"
+        );
+        assert!(
+            still_owned,
+            "timed-out cleanup disarmed tmpfs ownership; {failure_context}"
+        );
+        assert!(
+            second.is_ok(),
+            "retry did not complete cleanup: {second:?}; {failure_context}"
+        );
+        assert!(
+            !mount.mounted && !mount_path.exists(),
+            "successful retry left tmpfs state behind; {failure_context}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn operational_startup_failure_releases_manager_after_cleanup() {
+        let _guard = TEST_GUARD.lock().await;
+        let log_path =
+            unique_test_log("operational-startup-failure-releases-manager-after-cleanup");
+        let runtime_dir = tempdir().expect("create FUSE runtime directory");
+        let mount_root = tempdir().expect("create rejected mount root");
+        let regular_file = mount_root.path().join("not-a-directory");
+        fs::write(&regular_file, b"blocks create_dir_all")
+            .expect("create regular-file mount ancestor");
+        let mount_point = regular_file.join("mount");
+        let _runtime = ScopedEnv::set("AGENTFS_FUSE_RUNTIME_DIR", runtime_dir.path());
+
+        let manager = AgentfsFuseManager::new();
+        let mount_result = manager.mount(sample_request(&mount_point)).await;
+        let status = manager.status().await;
+        let followup_unmount = manager.unmount().await;
+        let diagnostics = format!(
+            "mount_result={mount_result:?}\nstatus={status:?}\n\
+             followup_unmount={followup_unmount:?}\n"
+        );
+        fs::write(&log_path, diagnostics).expect("write operational failure diagnostics");
+        let log_size = fs::metadata(&log_path).expect("stat operational failure diagnostics").len();
+        let failure_context = format!("log={} size={log_size} bytes", log_path.display());
+
+        let mount_error = mount_result.expect_err(&failure_context).to_string();
+        assert!(
+            mount_error.contains("failed to prepare FUSE mount point"),
+            "unexpected mount error: {mount_error}; {failure_context}"
+        );
+        assert_eq!(
+            AgentfsFuseState::from_code(status.state),
+            AgentfsFuseState::Unmounted,
+            "manager retained an operationally failed but fully cleaned supervisor; {failure_context}"
+        );
+        assert!(
+            followup_unmount.is_ok(),
+            "clean manager rejected a follow-up unmount: {followup_unmount:?}; {failure_context}"
         );
     }
 

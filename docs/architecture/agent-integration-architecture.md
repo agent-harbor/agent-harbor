@@ -387,7 +387,7 @@ Located in `tests/e2e-tests/acp-client-runs-scenario/`:
 
 - **`orchestrator.rs`** - `TestOrchestrator` for proxy/agent lifecycle
 - **`agent_launcher.rs`** - Agent availability detection and spawning
-- **`port_allocator.rs`** - Dynamic port allocation for parallel tests
+- **`proxy_handle.rs`** - Child-owned proxy startup and post-bind port discovery
 
 ### Running Tests
 

@@ -166,9 +166,9 @@ return {
   imageGcGroup: await readByTestId('task-details-starting-point-image-gc-group'),
   imageGcMessage: await readByTestId('task-details-starting-point-image-gc-message'),
   imageGcTitle: await attrByTestId('task-details-starting-point-image-gc-status', 'title'),
-  startingPointApiUrls: networkEntries
-    .map(entry => entry.url)
-    .filter(url => url.includes('/api/v1/starting-points/')),
+  startingPointApiRequests: networkEntries
+    .filter(entry => entry.url.includes('/api/v1/starting-points/'))
+    .map(entry => ({ url: entry.url, method: entry.method, status: entry.status })),
 };
 `;
 }
@@ -279,34 +279,25 @@ test.describe('Complete REST M66 Task Details via ah browser', () => {
         expectedStartingPointObservability.reconciliationTitle,
       );
 
-      const startingPointApiUrls = payload?.startingPointApiUrls as string[] | undefined;
+      const startingPointApiRequests = payload?.startingPointApiRequests as
+        | Array<{ url: string; method: string; status: number }>
+        | undefined;
       expect(
-        startingPointApiUrls?.some(url =>
-          url.includes('/api/v1/starting-points/branch-maintenance/status'),
+        startingPointApiRequests?.some(
+          request =>
+            request.method === 'GET' &&
+            request.status === 200 &&
+            request.url.includes('/api/v1/starting-points/branch-maintenance/status'),
         ),
         `log: ${logPath}`,
       ).toBe(true);
       expect(
-        startingPointApiUrls?.some(url => url.includes('/api/v1/starting-points/gc/status')),
-        `log: ${logPath}`,
-      ).toBe(true);
-
-      const branchRequests = await defaultContext.verifyRequest({
-        method: 'GET',
-        urlPattern: '/api/v1/starting-points/branch-maintenance/status',
-      });
-      const gcRequests = await defaultContext.verifyRequest({
-        method: 'GET',
-        urlPattern: '/api/v1/starting-points/gc/status',
-      });
-      expect(branchRequests.length, `log: ${logPath}`).toBeGreaterThan(0);
-      expect(gcRequests.length, `log: ${logPath}`).toBeGreaterThan(0);
-      expect(
-        branchRequests.some(request => request.url.includes('branch-maintenance/status')),
-        `log: ${logPath}`,
-      ).toBe(true);
-      expect(
-        gcRequests.some(request => request.url.includes('gc/status')),
+        startingPointApiRequests?.some(
+          request =>
+            request.method === 'GET' &&
+            request.status === 200 &&
+            request.url.includes('/api/v1/starting-points/gc/status'),
+        ),
         `log: ${logPath}`,
       ).toBe(true);
     } catch (error) {

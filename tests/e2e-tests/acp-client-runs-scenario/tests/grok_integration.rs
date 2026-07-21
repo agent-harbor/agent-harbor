@@ -27,7 +27,6 @@
 use acp_client_runs_scenario::agent_launcher::AgentLauncher;
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
-use acp_client_runs_scenario::port_allocator::allocate_port;
 use acp_client_runs_scenario::{TestConfig, TestContext, client::TestAcpClient};
 use agent_client_protocol::{self as acp, Agent};
 use ah_scenario_format::{ResponseElement, Scenario, TimelineEvent};
@@ -204,17 +203,15 @@ async fn e2e_grok_acp_handshake() -> Result<()> {
         scenario_file.display()
     );
 
-    let port = allocate_port().await?;
-    tracing::info!("Allocated port: {}", port);
-
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(temp_dir.path())
         .with_spawn_timeout(Duration::from_secs(30))
         .with_health_check_timeout(Duration::from_secs(10));
 
     let proxy = orchestrator
-        .spawn_proxy_for_agent(&scenario_file, port, AgentType::Grok, None)
+        .spawn_proxy_for_agent(&scenario_file, 0, AgentType::Grok, None)
         .await?;
+    let port = proxy.port();
     tracing::info!(
         "Proxy spawned on port {} (PID: {})",
         proxy.port(),
@@ -320,17 +317,15 @@ async fn e2e_grok_simple_prompt_response() -> Result<()> {
         scenario_file.display()
     );
 
-    let port = allocate_port().await?;
-    tracing::info!("Allocated port: {}", port);
-
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(temp_dir.path())
         .with_spawn_timeout(Duration::from_secs(60))
         .with_health_check_timeout(Duration::from_secs(10));
 
     let proxy = orchestrator
-        .spawn_proxy_for_agent(&scenario_file, port, AgentType::Grok, None)
+        .spawn_proxy_for_agent(&scenario_file, 0, AgentType::Grok, None)
         .await?;
+    let port = proxy.port();
     tracing::info!("Proxy spawned on port {} (grok agent-type)", proxy.port());
 
     let agent = orchestrator.spawn_agent_by_type(AgentType::Grok, port).await?;

@@ -1,0 +1,45 @@
+{
+  "name": "@agent-harbor/plugin-host",
+  "version": "0.1.0",
+  "description": "Experimental JavaScript Plugin Host for the Agent Harbor Plugin Framework: discovers and loads plugin packages, runs each plugin in its own worker, supervises them, and speaks the versioned Plugin Protocol to the Rust core.",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "clean": "rm -rf dist"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "keywords": [
+    "agent-harbor",
+    "plugin-framework",
+    "plugin-host",
+    "experimental"
+  ],
+  "author": "Schelling Point Labs Inc",
+  "license": "AGPL-3.0-only",
+  "dependencies": {
+    "ajv": "^8.17.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "jsdom": "^27.0.0",
+    "typescript": "5.9.3",
+    "vitest": "^3.1.4"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

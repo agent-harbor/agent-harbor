@@ -1,0 +1,7 @@
+{
+  "method": "contribution/resize",
+  "params": {
+    "contributionId": "hello-panel:hello",
+    "box": { "w": 30, "h": 8 }
+  }
+}

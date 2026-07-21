@@ -1,0 +1,15 @@
+{
+  "id": "x8c-live",
+  "version": "0.1.0",
+  "experimental": true,
+  "main": "index.mjs",
+  "surfaces": ["web", "tui"],
+  "consumes": [
+    { "interface": "forge.provider", "version": "^1", "cardinality": "many" }
+  ],
+  "contributes": {
+    "panels": [{ "id": "panel", "title": "X8C Live Panel" }],
+    "inboxItems": [{ "id": "live", "kinds": ["x8c.live"] }]
+  },
+  "capabilities": { "data": ["read"] }
+}

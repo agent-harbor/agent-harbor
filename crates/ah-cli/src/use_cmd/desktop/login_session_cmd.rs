@@ -39,6 +39,7 @@ use std::sync::mpsc::{self, Receiver};
 use tokio::process::Command;
 #[cfg(target_os = "linux")]
 use tokio::time::{sleep, timeout};
+use url::Url;
 
 use super::wayvnc_provider::WayvncProvider;
 
@@ -108,6 +109,81 @@ impl LoginService {
     }
 }
 
+/// The interactive-login destination. Either one of the built-in AI
+/// [`LoginService`]s — which carry a fixed login URL and an automation
+/// `provider_str` for the Electron `awaitLogin` auto-detection path — or an
+/// arbitrary user-supplied `--url` (e.g. a bank). A custom URL has no provider
+/// to auto-detect, so it always opens in a real system Chromium (never the
+/// Electron automation browser, which OAuth/bank login pages reject) and uses a
+/// manual completion signal.
+#[derive(Clone, Debug)]
+pub(crate) enum LoginTarget {
+    /// A built-in AI service login (ChatGPT / Claude / Gemini / Grok).
+    Service(LoginService),
+    /// An arbitrary login URL supplied via `--url`.
+    Url(Url),
+}
+
+impl LoginTarget {
+    /// Human-facing label for the login being surfaced. For a custom URL this is
+    /// the host (falling back to the full URL when there is no host component).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn display_name(&self) -> String {
+        match self {
+            LoginTarget::Service(service) => service.display_name().to_string(),
+            LoginTarget::Url(url) => url.host_str().unwrap_or_else(|| url.as_str()).to_string(),
+        }
+    }
+
+    /// The URL opened in the login browser.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn login_url(&self) -> String {
+        match self {
+            LoginTarget::Service(service) => service.login_url().to_string(),
+            LoginTarget::Url(url) => url.to_string(),
+        }
+    }
+
+    /// The provider label recorded on the surface registry entry. A custom URL
+    /// has no automation provider — the login engine is a real system Chromium
+    /// regardless of this value ([`ah_domain_types::login_surface::LoginSurfaceEngine::for_provider`]
+    /// ignores it), so `"custom"` is a stable placeholder for a bare URL login.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn provider_label(&self) -> &str {
+        match self {
+            LoginTarget::Service(service) => service.provider_str(),
+            LoginTarget::Url(_) => "custom",
+        }
+    }
+
+    /// Resolve the login browser engine for this target, honouring the CLI
+    /// `--browser` override. A built-in service keeps the exact existing
+    /// [`LoginBrowserChoice::resolve`] behaviour. A custom `--url` ALWAYS
+    /// resolves to a real system Chromium: an arbitrary site (a bank) has no
+    /// `provider_str` for the Electron `awaitLogin` auto-detection path, and
+    /// OAuth/bank login pages reject the embedded Electron user agent.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn resolve_browser(&self, choice: LoginBrowserChoice) -> LoginSessionBrowser {
+        match self {
+            LoginTarget::Service(service) => choice.resolve(*service),
+            LoginTarget::Url(_) => LoginSessionBrowser::RealChromium,
+        }
+    }
+}
+
+/// Parse and validate a `--url` value. Rejects a non-URL string (a bare host
+/// with no scheme is a relative URL and fails here) and any non-HTTP(S) scheme,
+/// so `--url` can only point at a web login surface.
+fn parse_login_url(raw: &str) -> std::result::Result<Url, String> {
+    let url = Url::parse(raw).map_err(|error| format!("invalid --url '{raw}': {error}"))?;
+    match url.scheme() {
+        "http" | "https" => Ok(url),
+        other => Err(format!(
+            "--url must use an http or https scheme; got '{other}' in '{raw}'"
+        )),
+    }
+}
+
 /// CLI override for which browser the interactive login uses.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default)]
 pub enum LoginBrowserChoice {
@@ -144,6 +220,16 @@ pub struct LoginSessionArgs {
     /// AI service whose login page to open.
     #[arg(long, value_enum, default_value_t = LoginService::Chatgpt)]
     pub service: LoginService,
+
+    /// Arbitrary login URL to open instead of a built-in `--service` (e.g. a
+    /// bank). When set this takes precedence over `--service` (which becomes
+    /// irrelevant) and always opens in a real system Chromium under the remote
+    /// viewer — an arbitrary site has no automation provider to auto-detect, and
+    /// OAuth/bank pages reject the embedded Electron browser. Completion is
+    /// manual: close the login window when done (the session persists in the
+    /// profile), or Ctrl-C to abort. Must be an `http`/`https` URL.
+    #[arg(long, value_parser = parse_login_url)]
+    pub url: Option<Url>,
 
     /// noVNC web-client bind address (`host:port`).
     ///
@@ -236,10 +322,18 @@ impl LoginSessionArgs {
                 }
             }
         };
+        // `--url` takes precedence over `--service`: an arbitrary URL routes to
+        // the RealChromium path with a manual completion signal, while a bare
+        // `--service` keeps its exact existing engine selection.
+        let target = match &self.url {
+            Some(url) => LoginTarget::Url(url.clone()),
+            None => LoginTarget::Service(self.service),
+        };
+        let browser = target.resolve_browser(self.browser);
         run_login_session_with_context(
             profile_dir,
-            self.service,
-            self.browser.resolve(self.service),
+            target,
+            browser,
             surface,
             &self.novnc,
             &self.vnc,
@@ -290,7 +384,7 @@ pub(crate) async fn run_login_session_with_profile_dir(
 ) -> Result<()> {
     run_login_session_with_context(
         profile_dir,
-        service,
+        LoginTarget::Service(service),
         browser,
         surface,
         novnc,
@@ -303,7 +397,7 @@ pub(crate) async fn run_login_session_with_profile_dir(
 #[cfg(target_os = "linux")]
 pub(crate) async fn run_login_session_with_context(
     profile_dir: std::path::PathBuf,
-    service: LoginService,
+    target: LoginTarget,
     browser: LoginSessionBrowser,
     surface: LoginSessionSurface,
     novnc: &str,
@@ -321,10 +415,7 @@ pub(crate) async fn run_login_session_with_context(
 
     match surface {
         LoginSessionSurface::LocalDesktop => {
-            println!(
-                "Login session ready for service: {}",
-                service.display_name()
-            );
+            println!("Login session ready for service: {}", target.display_name());
             println!("  Profile:     {}", profile_name);
             println!();
             match browser {
@@ -339,7 +430,7 @@ pub(crate) async fn run_login_session_with_context(
             }
             println!("Complete the login there. This exits automatically once login is");
             println!("detected (Ctrl-C to abort).");
-            run_visible_login(profile_dir, service, browser).await
+            run_visible_login(profile_dir, target, browser).await
         }
         LoginSessionSurface::RemoteView => {
             assert_loopback_endpoint(novnc, "noVNC")?;
@@ -383,7 +474,7 @@ pub(crate) async fn run_login_session_with_context(
                 owner: surface_ctx.owner.clone(),
                 surface: ah_domain_types::login_surface::LoginSurface::remote_view(
                     &registry_key,
-                    service.provider_str(),
+                    target.provider_label(),
                 ),
                 config: Some(config.clone()),
                 status: Some(status.clone()),
@@ -395,10 +486,7 @@ pub(crate) async fn run_login_session_with_context(
                 return Err(error).context("Failed to register login surface entry");
             }
 
-            println!(
-                "Login session ready for service: {}",
-                service.display_name()
-            );
+            println!("Login session ready for service: {}", target.display_name());
             println!("  Profile:     {}", profile_name);
             println!("  VNC bind:    {}  (loopback only)", vnc);
             println!(
@@ -425,8 +513,7 @@ pub(crate) async fn run_login_session_with_context(
             println!("automatically once login is detected (Ctrl-C to abort).");
 
             let outcome =
-                run_visible_login_with_display(profile_dir, service, browser, display_session)
-                    .await;
+                run_visible_login_with_display(profile_dir, target, browser, display_session).await;
 
             // Tear the surface down on the (terminal) end of the login — the
             // surface's lifetime is the request's lifetime, not a clock. This is
@@ -444,27 +531,38 @@ pub(crate) async fn run_login_session_with_context(
 #[cfg(target_os = "linux")]
 async fn run_visible_login(
     profile_dir: std::path::PathBuf,
-    service: LoginService,
+    target: LoginTarget,
     browser: LoginSessionBrowser,
 ) -> Result<()> {
     let display_session = crate::display_session::DisplaySession::ensure()
         .context("Failed to ensure a display session for the login browser")?;
-    run_visible_login_with_display(profile_dir, service, browser, display_session).await
+    run_visible_login_with_display(profile_dir, target, browser, display_session).await
 }
 
 #[cfg(target_os = "linux")]
 async fn run_visible_login_with_display(
     profile_dir: std::path::PathBuf,
-    service: LoginService,
+    target: LoginTarget,
     browser: LoginSessionBrowser,
     display_session: crate::display_session::DisplaySession,
 ) -> Result<()> {
     match browser {
         LoginSessionBrowser::EmbeddedAutomation => {
+            // The Electron `awaitLogin` engine only exists for a built-in
+            // service (it keys completion off the provider). A custom `--url`
+            // never resolves to this engine (`LoginTarget::resolve_browser`
+            // forces RealChromium), so this branch always has a service.
+            let service = match target {
+                LoginTarget::Service(service) => service,
+                LoginTarget::Url(url) => bail!(
+                    "the embedded automation browser cannot host a custom --url login ({url}); \
+                     a custom URL requires the real Chromium engine"
+                ),
+            };
             run_embedded_login_with_display(profile_dir, service, display_session).await
         }
         LoginSessionBrowser::RealChromium => {
-            run_real_chromium_login_with_display(profile_dir, service, display_session).await
+            run_real_chromium_login_with_display(profile_dir, target, display_session).await
         }
     }
 }
@@ -550,13 +648,13 @@ fn signal_login_host_process_group(pid: u32, signal: libc::c_int) {
 #[cfg(target_os = "linux")]
 async fn run_real_chromium_login_with_display(
     profile_dir: std::path::PathBuf,
-    service: LoginService,
+    target: LoginTarget,
     display_session: crate::display_session::DisplaySession,
 ) -> Result<()> {
     let user_data_dir = ensure_managed_chromium_user_data_dir(&profile_dir)?;
 
     let browser_binary = crate::browser_profiles::commands::find_chromium_binary();
-    let mut child = real_chromium_command(&browser_binary, &user_data_dir, service, &display_session)
+    let mut child = real_chromium_command(&browser_binary, &user_data_dir, &target, &display_session)
         .spawn()
         .with_context(|| {
             format!(
@@ -564,6 +662,16 @@ async fn run_real_chromium_login_with_display(
                 browser_binary
             )
         })?;
+
+    // A custom `--url` has no automation provider to auto-detect login against,
+    // so it uses a MANUAL completion signal instead of the provider-verification
+    // poll below: the user closes the login window when finished (its session
+    // persists in the profile's Chromium user-data-dir, identical to the service
+    // flow), or Ctrl-C aborts. This is a definite exit — it never blocks forever.
+    let service = match target {
+        LoginTarget::Service(service) => service,
+        LoginTarget::Url(url) => return run_manual_url_login_wait(&mut child, &url).await,
+    };
 
     let provider = service_to_chat_service(service);
     // No clock governs the login window (Interactive-Login-Requests M2, normative
@@ -630,11 +738,49 @@ async fn run_real_chromium_login_with_display(
     }
 }
 
+/// Wait for a manual completion of a custom-`--url` login. There is no provider
+/// to auto-detect against, so completion is signalled by the user closing the
+/// login window (the persisted user-data-dir keeps the session) — reported as
+/// success — or by Ctrl-C, which kills the window and aborts. Either way this is
+/// a definite exit; it never blocks forever.
+#[cfg(target_os = "linux")]
+async fn run_manual_url_login_wait(child: &mut tokio::process::Child, url: &Url) -> Result<()> {
+    println!(
+        "\nComplete the login for {url} in the real Chromium window shown over the remote viewer."
+    );
+    println!("When you are done, close the login window to finish — the session is saved to the");
+    println!("profile for later headless `ah browser run-script`. Press Ctrl-C to abort instead.");
+
+    // Poll for the window being closed (try_wait) and interleave a Ctrl-C
+    // watch, mirroring the service-path loop below. Closing the window is the
+    // "done" affordance for a custom URL — it exits with success, its session
+    // persisted in the profile's Chromium user-data-dir. Ctrl-C kills the window
+    // and aborts. Either way this returns; it never blocks forever.
+    loop {
+        if let Some(exit_status) = child.try_wait()? {
+            println!(
+                "\nLogin window closed; the session has been saved to the profile. (status={exit_status})"
+            );
+            return Ok(());
+        }
+
+        tokio::select! {
+            _ = sleep(Duration::from_secs(1)) => {}
+            _ = tokio::signal::ctrl_c() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                println!("\nAborted by user.");
+                return Err(anyhow!("login session aborted by user"));
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn real_chromium_command(
     browser_binary: &str,
     user_data_dir: &std::path::Path,
-    service: LoginService,
+    target: &LoginTarget,
     display_session: &crate::display_session::DisplaySession,
 ) -> Command {
     let mut command = Command::new(browser_binary);
@@ -657,7 +803,7 @@ fn real_chromium_command(
             }
         }
     }
-    command.arg(service.login_url());
+    command.arg(target.login_url());
     command
 }
 
@@ -851,6 +997,138 @@ mod tests {
     #[test]
     fn default_service_is_chatgpt() {
         assert_eq!(LoginService::default(), LoginService::Chatgpt);
+    }
+
+    // --- Generic-URL login (M0 Phase 4) --------------------------------------
+
+    #[test]
+    fn url_arg_parses_a_bank_login_url() {
+        let args = LoginSessionArgsCli::parse_from([
+            "login-session",
+            "--url",
+            "https://online.unicreditbulbank.bg",
+        ])
+        .args;
+        assert_eq!(
+            args.url.as_ref().map(Url::as_str),
+            Some("https://online.unicreditbulbank.bg/")
+        );
+    }
+
+    #[test]
+    fn service_arg_still_parses_without_url() {
+        let args = LoginSessionArgsCli::parse_from(["login-session", "--service", "chatgpt"]).args;
+        assert_eq!(args.service, LoginService::Chatgpt);
+        assert!(args.url.is_none());
+    }
+
+    #[test]
+    fn url_is_optional_and_absent_by_default() {
+        // `--service` remains optional (it has a default) and `--url` is simply
+        // absent when not supplied — the service path is unchanged.
+        let args = LoginSessionArgsCli::parse_from(["login-session"]).args;
+        assert!(args.url.is_none());
+        assert_eq!(args.service, LoginService::Chatgpt);
+    }
+
+    #[test]
+    fn url_is_accepted_without_service_and_takes_precedence() {
+        // `--url` supplied with no `--service`: service falls back to its default
+        // but the resolved target is the URL (precedence), so the service value is
+        // irrelevant.
+        let args = LoginSessionArgsCli::parse_from([
+            "login-session",
+            "--url",
+            "https://online.unicreditbulbank.bg",
+        ])
+        .args;
+        let target = match &args.url {
+            Some(url) => LoginTarget::Url(url.clone()),
+            None => LoginTarget::Service(args.service),
+        };
+        assert!(matches!(target, LoginTarget::Url(_)));
+    }
+
+    #[test]
+    fn bad_url_is_rejected_at_parse_time() {
+        // A bare host has no scheme (a relative URL) and must be rejected.
+        assert!(
+            LoginSessionArgsCli::try_parse_from(["login-session", "--url", "not a url"]).is_err()
+        );
+        assert!(
+            LoginSessionArgsCli::try_parse_from([
+                "login-session",
+                "--url",
+                "online.unicreditbulbank.bg",
+            ])
+            .is_err()
+        );
+        // A non-HTTP(S) scheme is rejected too.
+        assert!(
+            LoginSessionArgsCli::try_parse_from(["login-session", "--url", "ftp://example.com"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_login_url_accepts_http_and_https_only() {
+        assert!(parse_login_url("https://online.unicreditbulbank.bg").is_ok());
+        assert!(parse_login_url("http://example.com/login").is_ok());
+        assert!(parse_login_url("ftp://example.com").is_err());
+        assert!(parse_login_url("not-a-url").is_err());
+    }
+
+    #[test]
+    fn url_target_resolves_to_real_chromium_regardless_of_browser_choice() {
+        let url = Url::parse("https://online.unicreditbulbank.bg").unwrap();
+        let target = LoginTarget::Url(url.clone());
+        // Every `--browser` choice still yields RealChromium for a custom URL:
+        // an arbitrary bank has no provider for the Electron awaitLogin path.
+        for choice in [
+            LoginBrowserChoice::Auto,
+            LoginBrowserChoice::RealChromium,
+            LoginBrowserChoice::Embedded,
+        ] {
+            assert_eq!(
+                target.resolve_browser(choice),
+                LoginSessionBrowser::RealChromium
+            );
+        }
+        // The opened URL is exactly the supplied one, and there is no automation
+        // provider (a stable placeholder is recorded on the surface instead).
+        assert_eq!(target.login_url(), url.to_string());
+        assert_eq!(target.provider_label(), "custom");
+        assert_eq!(target.display_name(), "online.unicreditbulbank.bg");
+    }
+
+    #[test]
+    fn service_target_resolution_is_unchanged() {
+        // A `Service` target resolves url/provider/engine exactly as the legacy
+        // `--service` path did — this pins byte-for-byte parity.
+        let target = LoginTarget::Service(LoginService::Chatgpt);
+        assert_eq!(target.login_url(), "https://chatgpt.com");
+        assert_eq!(target.provider_label(), "chatgpt");
+        assert_eq!(target.display_name(), "chatgpt");
+        // `Auto` mirrors the service's own class (ChatGPT → embedded, Gemini →
+        // real Chromium), and an explicit override still applies.
+        assert_eq!(
+            LoginTarget::Service(LoginService::Chatgpt).resolve_browser(LoginBrowserChoice::Auto),
+            LoginSessionBrowser::EmbeddedAutomation
+        );
+        assert_eq!(
+            LoginTarget::Service(LoginService::Gemini).resolve_browser(LoginBrowserChoice::Auto),
+            LoginSessionBrowser::RealChromium
+        );
+        assert_eq!(
+            LoginTarget::Service(LoginService::Chatgpt)
+                .resolve_browser(LoginBrowserChoice::RealChromium),
+            LoginSessionBrowser::RealChromium
+        );
+        assert_eq!(
+            LoginTarget::Service(LoginService::Gemini)
+                .resolve_browser(LoginBrowserChoice::Embedded),
+            LoginSessionBrowser::EmbeddedAutomation
+        );
     }
 
     /// Interactive-Login-Requests M6 acceptance
@@ -1071,7 +1349,7 @@ mod tests {
         let command = real_chromium_command(
             "/usr/bin/chromium",
             user_data_dir,
-            LoginService::Gemini,
+            &LoginTarget::Service(LoginService::Gemini),
             &display_session,
         );
 
@@ -1111,6 +1389,32 @@ mod tests {
             Some(&Some("wayland".to_string()))
         );
         assert_eq!(envs.get("DISPLAY"), Some(&None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_chromium_command_opens_custom_url_for_url_target() {
+        let display_session =
+            crate::display_session::DisplaySession::for_test_wayland("wayland-test-8");
+        let user_data_dir =
+            std::path::Path::new("/tmp/agent-browser-profiles/default/browsers/chromium");
+        let url = Url::parse("https://online.unicreditbulbank.bg/login").unwrap();
+        let command = real_chromium_command(
+            "/usr/bin/chromium",
+            user_data_dir,
+            &LoginTarget::Url(url.clone()),
+            &display_session,
+        );
+
+        let args = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        // The custom URL is the last argument passed to Chromium — the browser
+        // navigates straight to the bank's login page.
+        assert_eq!(args.last().map(String::as_str), Some(url.as_str()));
+        assert!(args.contains(&format!("--user-data-dir={}", user_data_dir.display())));
     }
 
     #[cfg(target_os = "linux")]

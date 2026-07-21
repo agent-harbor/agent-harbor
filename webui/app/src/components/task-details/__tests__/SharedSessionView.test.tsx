@@ -11,12 +11,28 @@
  * shared session" banner.
  */
 
+import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
+
 import { createSignal } from 'solid-js';
 import { cleanup, fireEvent, render, waitFor } from '@solidjs/testing-library';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { SharedSessionView } from '../SharedSessionView';
 import type { SessionEvent } from '~/lib/api';
+
+function writeTestLog(name: string, body: string): string {
+  const logDir = resolve(process.cwd(), '../../target/test-logs/webui');
+  mkdirSync(logDir, { recursive: true });
+  const path = resolve(logDir, `${name}-${Date.now()}-${randomUUID()}.log`);
+  writeFileSync(path, body);
+  return path;
+}
+
+function appendTestLog(path: string, lines: string[]): void {
+  appendFileSync(path, `\n${lines.join('\n')}\n`);
+}
 
 // Milestone test-name anchor. The `ah lint --check-tests` verifier matches a
 // Rust-style `fn <name>(` signature; this Vitest suite implements the same
@@ -68,7 +84,11 @@ describe('SharedSessionView — read-only shared viewer', () => {
     await waitFor(() => {
       expect(document.body.textContent).toContain('Shared session activity streamed read-only');
     });
-    expect(subscribeToSessionEvents).toHaveBeenCalledWith('shared-session-1', expect.any(Function));
+    expect(subscribeToSessionEvents).toHaveBeenCalledWith(
+      'shared-session-1',
+      expect.any(Function),
+      { replayRecentEvents: true },
+    );
 
     // The "viewing a shared session" banner is present, naming owner + scope.
     const banner = document.querySelector('[data-testid="shared-session-banner"]');
@@ -94,6 +114,72 @@ describe('SharedSessionView — read-only shared viewer', () => {
         `read-only viewer must not render "${testid}"`,
       ).toBeNull();
     }
+  });
+
+  it('hydrates identifier-free shared activity with owner provenance', async () => {
+    const logPath = writeTestLog(
+      'shared-session-view-identifier-free-activity',
+      [
+        'session_id=shared-session-1',
+        'initial_events=identifier-free thought and activity link_spans',
+        'expected=known shared-session owner provenance permits hydration',
+      ].join('\n'),
+    );
+    const initialEvents = [
+      {
+        type: 'thinking',
+        thought: 'Edited src/shared.rs during this pass.',
+        ts: '1784204100000000100',
+      } as SessionEvent,
+      {
+        type: 'link_spans',
+        source: 0,
+        spans: [
+          {
+            kind: 0,
+            start: 7,
+            end: 20,
+            line: null,
+            anchor_byte: 0,
+            targets: [
+              {
+                path: 'src/shared.rs',
+                exists: true,
+                is_dir: false,
+                modified_in_session: false,
+              },
+            ],
+          },
+        ],
+        timestamp: '1784204100000000200',
+      } as SessionEvent,
+    ];
+    const subscribeToSessionEvents = vi.fn(() => () => undefined);
+
+    render(() => (
+      <SharedSessionView
+        sessionId="shared-session-1"
+        initialEvents={initialEvents}
+        subscribeToSessionEvents={subscribeToSessionEvents}
+      />
+    ));
+
+    let cardCount: string | null | undefined;
+    let linkTarget: string | undefined;
+    await waitFor(() => {
+      cardCount = document
+        .querySelector('[data-testid="activity-timeline"]')
+        ?.getAttribute('data-card-count');
+      linkTarget = document.querySelector<HTMLElement>('[data-testid="activity-file-link"]')
+        ?.dataset['filePath'];
+      expect(cardCount, `log: ${logPath}`).toBe('1');
+      expect(document.body.textContent, `log: ${logPath}`).toContain('src/shared.rs');
+      expect(linkTarget, `log: ${logPath}`).toBe('src/shared.rs');
+    });
+    appendTestLog(logPath, [
+      `card_count=${cardCount ?? 'missing'}`,
+      `link_target=${linkTarget ?? 'missing'}`,
+    ]);
   });
 
   // Session-Sharing M8 (Collaborative Driving) WebUI verification. The Rust

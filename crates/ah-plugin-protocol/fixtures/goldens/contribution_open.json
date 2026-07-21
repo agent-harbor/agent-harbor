@@ -1,0 +1,12 @@
+{
+  "method": "contribution/open",
+  "params": {
+    "contributionId": "hello-panel:hello",
+    "surface": "tui",
+    "viewer": "fixed-viewer",
+    "box": { "w": 20, "h": 3 },
+    "scope": "session",
+    "timeRange": "24h",
+    "theme": "dark"
+  }
+}

@@ -235,11 +235,20 @@ export WEZTERM_TEST_RUNTIME_ROOT="$XVFB_WEZTERM_RUNTIME_DIR"
 # so the private socket is a reliable ownership boundary. Never use a global
 # pkill here: nested wrappers run concurrently with ah-mux tests.
 cleanup_owned_wezterm_mux_servers() {
-  local pid process_socket process_runtime_root
+  local comm_path pid process_socket process_runtime_root
   local -a owned_pids=()
 
-  while read -r pid; do
-    [[ -n "$pid" ]] || continue
+  # `pgrep` asks procps to inspect every process. A completely unrelated task
+  # stuck in an uninterruptible kernel memory operation can make that global
+  # scan block forever while reading its address space, which in turn strands
+  # Xvfb and prevents an otherwise completed test command from returning.
+  # Linux exposes the truncated process name through `/proc/<pid>/comm`
+  # without reading process memory, so enumerate that narrow field directly.
+  for comm_path in /proc/[0-9]*/comm; do
+    [[ -r "$comm_path" ]] || continue
+    [[ "$(<"$comm_path")" == "wezterm-mux-ser" ]] || continue
+    pid=${comm_path#/proc/}
+    pid=${pid%/comm}
     [[ -r "/proc/$pid/environ" ]] || continue
     process_socket=$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null |
       sed -n 's/^WEZTERM_UNIX_SOCKET=//p' | tail -n 1)
@@ -249,7 +258,7 @@ cleanup_owned_wezterm_mux_servers() {
       "$process_runtime_root" == "$XVFB_WEZTERM_RUNTIME_DIR" ]]; then
       owned_pids+=("$pid")
     fi
-  done < <(pgrep -x wezterm-mux-ser 2>/dev/null || true)
+  done
 
   if ((${#owned_pids[@]} == 0)); then
     return
