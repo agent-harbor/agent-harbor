@@ -8,9 +8,45 @@
 
 use crate::config::DeploymentMode;
 use crate::state::AppState;
+use ah_config_types::sharing::{ShareScope, SharingConfig};
 use axum::Json;
 use axum::extract::State;
 use serde::Serialize;
+
+/// Server-driven session-sharing scope policy surfaced to the WebUI Share
+/// control (Session-Sharing WS9).
+///
+/// Mirrors the operator's `sharing.default-scope` / `sharing.max-scope`
+/// (`ah_config_types::sharing::SharingConfig`) so the Share menu's scope options
+/// and pre-selection are driven by the server rather than an app-supplied
+/// default. Scope values are the snake_case `ShareScope` vocabulary
+/// (`org_members` / `signed_in` / `anyone_with_link`) matching the WebUI
+/// `ShareScope` strings.
+///
+/// When a config value is unset we fall back to the conservative OSS default
+/// (`org_members` for both), keeping *Anyone with the link* an explicit opt-in
+/// and leaving behavior unchanged when unconfigured.
+#[derive(Debug, Serialize)]
+pub struct SharingCapabilities {
+    /// The scope pre-selected in the Share menu (`sharing.default-scope`).
+    #[serde(rename = "defaultScope")]
+    pub default_scope: ShareScope,
+    /// The broadest scope the operator permits; menu options are capped here
+    /// (`sharing.max-scope`).
+    #[serde(rename = "maxScope")]
+    pub max_scope: ShareScope,
+}
+
+impl SharingCapabilities {
+    /// Derive the surfaced policy from the operator's [`SharingConfig`],
+    /// applying the conservative `org_members` default when a value is unset.
+    fn from_config(config: &SharingConfig) -> Self {
+        SharingCapabilities {
+            default_scope: config.default_scope.unwrap_or(ShareScope::OrgMembers),
+            max_scope: config.max_scope.unwrap_or(ShareScope::OrgMembers),
+        }
+    }
+}
 
 /// Platform capabilities response.
 ///
@@ -34,6 +70,9 @@ pub struct PlatformCapabilitiesResponse {
     /// Whether server-side PDF conversation export is configured
     #[serde(rename = "pdfExport")]
     pub pdf_export: bool,
+    /// The server-driven session-sharing scope policy (Session-Sharing WS9),
+    /// mirroring `sharing.default-scope` / `sharing.max-scope`.
+    pub sharing: SharingCapabilities,
 }
 
 /// GET /api/v1/platform/capabilities
@@ -51,6 +90,7 @@ pub async fn get_capabilities(State(state): State<AppState>) -> Json<PlatformCap
             managed_executors: false,
             byo_executors: false,
             pdf_export: state.pdf_renderer.is_some(),
+            sharing: SharingCapabilities::from_config(&config.sharing),
         });
     }
 
@@ -68,5 +108,6 @@ pub async fn get_capabilities(State(state): State<AppState>) -> Json<PlatformCap
         managed_executors: config.platform.managed_executor_enabled,
         byo_executors: config.platform.byo_executor_enabled,
         pdf_export: state.pdf_renderer.is_some(),
+        sharing: SharingCapabilities::from_config(&config.sharing),
     })
 }

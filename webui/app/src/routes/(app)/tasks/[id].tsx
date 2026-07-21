@@ -81,7 +81,10 @@ import { FeedbackResponse } from '../../../components/task-details/FeedbackRespo
 import { SemanticSearchPanel } from '../../../components/task-details/SemanticSearchPanel';
 import { ContextFilesPanel } from '../../../components/task-details/ContextFilesPanel';
 import { SessionBreadcrumbs } from '../../../components/task-details/SessionBreadcrumbs';
-import { ShareControl } from '../../../components/task-details/ShareControl';
+import {
+  ShareControl,
+  sharingPolicyFromCapabilities,
+} from '../../../components/task-details/ShareControl';
 import { ManagerPopupHeader } from '../../../components/task-details/ManagerPopupHeader';
 import { SessionTimelineScrubber } from '../../../components/task-details/SessionTimelineScrubber';
 import { OpenInIdeButton } from '../../../components/task-details/OpenInIdeButton';
@@ -415,6 +418,12 @@ export default function TaskDetailsPage() {
   const navigate = useNavigate();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { capabilities } = usePlatform();
+
+  // Session-Sharing WS9: the Share control's scope policy is server-driven,
+  // sourced from the platform capabilities `sharing` object (mirroring the
+  // operator's `sharing.default-scope` / `max-scope`). Falls back to the
+  // conservative `org_members` default when capabilities omit it.
+  const sharingPolicy = createMemo(() => sharingPolicyFromCapabilities(capabilities().sharing));
 
   const taskId = createMemo(() => params['id']);
   const [clientMounted, setClientMounted] = createSignal(!isServer);
@@ -1993,7 +2002,7 @@ export default function TaskDetailsPage() {
               <ShareControl
                 sessionId={focusedSessionId()!}
                 sessionCompleted={isSessionCompleted(task()?.status)}
-                policy={{ defaultScope: 'org_members', maxScope: 'anyone_with_link' }}
+                policy={sharingPolicy()}
                 client={apiClient}
                 branchShare={{
                   ...(focusedTaskSession()?.agentfsBranchId

@@ -136,10 +136,38 @@ const TTL_SECONDS: Record<ShareTtl, number | null> = {
   none: null,
 };
 
-const DEFAULT_POLICY: SharingPolicy = {
+/**
+ * The conservative fallback policy (Session-Sharing WS9): both the default and
+ * the ceiling are the narrowest scope, so *Anyone with the link* is never a
+ * default and stays an explicit opt-in. Used when the server capabilities do
+ * not carry a `sharing` policy (older/local deployments, or a failed fetch).
+ */
+export const DEFAULT_POLICY: SharingPolicy = {
   defaultScope: 'org_members',
   maxScope: 'org_members',
 };
+
+/** A valid `ShareScope` string, or `undefined` for anything unrecognized. */
+function coerceScope(value: string | undefined): ShareScope | undefined {
+  return SCOPE_ORDER.find(s => s === value);
+}
+
+/**
+ * Map the server capabilities `sharing` policy (Session-Sharing WS9) to a
+ * {@link SharingPolicy} for the Share control. Falls back to
+ * {@link DEFAULT_POLICY} when the capabilities object is absent or carries an
+ * unrecognized scope, so the menu never crashes and stays conservatively capped
+ * when the server says nothing.
+ */
+export function sharingPolicyFromCapabilities(
+  sharing: { defaultScope?: string; maxScope?: string } | undefined,
+): SharingPolicy {
+  if (!sharing) return DEFAULT_POLICY;
+  const defaultScope = coerceScope(sharing.defaultScope);
+  const maxScope = coerceScope(sharing.maxScope);
+  if (defaultScope == null || maxScope == null) return DEFAULT_POLICY;
+  return { defaultScope, maxScope };
+}
 
 function scopeRank(scope: ShareScope): number {
   return SCOPE_ORDER.indexOf(scope);
