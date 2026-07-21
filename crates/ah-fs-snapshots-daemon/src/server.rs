@@ -18,12 +18,18 @@ use crate::types::{
 use anyhow::{Result, anyhow};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, Interest};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
+use tokio::time::{Duration, Instant, timeout};
 use tokio_stream::{StreamExt, wrappers::UnixListenerStream};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 #[cfg(target_os = "macos")]
@@ -74,6 +80,16 @@ impl ReceivedFdGuard {
 
     fn as_slice(&self) -> &[std::os::unix::io::RawFd] {
         &self.fds
+    }
+
+    fn extend(&mut self, fds: impl IntoIterator<Item = std::os::unix::io::RawFd>) {
+        self.fds.extend(fds);
+    }
+
+    fn append(&mut self, other: &mut Self) {
+        // Vec::append keeps both guards owning their respective descriptors if
+        // allocation panics, and transfers ownership only after it succeeds.
+        self.fds.append(&mut other.fds);
     }
 }
 
@@ -584,6 +600,69 @@ impl ActiveSessions {
     pub async fn get_pids(&self) -> Vec<u32> {
         self.pids.lock().await.iter().copied().collect()
     }
+
+    /// Wait for active sandbox sessions, then terminate any that outlive the
+    /// grace period. Socket and stdin transports share this cleanup path so a
+    /// daemon exit cannot detach a session merely because requests arrived on
+    /// stdin rather than a Unix socket.
+    pub async fn shutdown(&self, wait_limit: Duration) -> Result<()> {
+        let active_count = self.count().await;
+        if active_count == 0 {
+            return Ok(());
+        }
+
+        info!(
+            operation = "shutdown_wait_sessions",
+            active_sessions = active_count,
+            ?wait_limit,
+            "Waiting for active sandbox sessions to complete"
+        );
+
+        let deadline = Instant::now() + wait_limit;
+        while self.count().await > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let pids = self.get_pids().await;
+        if pids.is_empty() {
+            info!(
+                operation = "shutdown_sessions_completed",
+                "All active sandbox sessions completed gracefully"
+            );
+            return Ok(());
+        }
+
+        warn!(
+            operation = "shutdown_kill_remaining_sessions",
+            remaining_sessions = pids.len(),
+            "Session grace period expired; killing remaining processes"
+        );
+
+        let mut errors = Vec::new();
+        for pid in pids {
+            // SAFETY: every PID in this set was obtained from a child spawned
+            // and registered by this daemon. SIGKILL has no pointer or memory
+            // safety requirements.
+            if unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) } != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    errors.push(format!("failed to kill sandbox session {pid}: {error}"));
+                }
+            } else {
+                info!(
+                    operation = "shutdown_kill_session",
+                    pid, "Killed remaining sandbox session"
+                );
+            }
+            self.unregister(pid).await;
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow!(errors.join("; ")))
+        }
+    }
 }
 
 impl Default for ActiveSessions {
@@ -597,6 +676,8 @@ pub struct DaemonServer {
     listener: Option<UnixListener>,
     state: Arc<DaemonState>,
     active_sessions: ActiveSessions,
+    client_tasks: JoinSet<()>,
+    shutdown: CancellationToken,
     /// When true, the socket is managed externally (e.g., systemd) and should
     /// not be removed on shutdown.
     externally_managed_socket: bool,
@@ -616,6 +697,8 @@ impl DaemonServer {
             listener: Some(listener),
             state,
             active_sessions: ActiveSessions::new(),
+            client_tasks: JoinSet::new(),
+            shutdown: CancellationToken::new(),
             externally_managed_socket: true,
         }
     }
@@ -710,6 +793,8 @@ impl DaemonServer {
             listener: Some(listener),
             state,
             active_sessions: ActiveSessions::new(),
+            client_tasks: JoinSet::new(),
+            shutdown: CancellationToken::new(),
             externally_managed_socket: false,
         })
     }
@@ -729,23 +814,39 @@ impl DaemonServer {
         );
 
         let mut connection_count = 0;
-        while let Some(stream) = stream.next().await {
-            connection_count += 1;
-            match stream {
-                Ok(socket) => {
-                    debug!(operation = "server_accept_connection", connection_count = %connection_count, "Accepted new client connection, spawning handler");
-                    let state = self.state.clone();
-                    let active_sessions = self.active_sessions.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = handle_client(state, socket, active_sessions).await {
-                            error!(operation = "handle_client", error = %e, connection_count = %connection_count, "Error handling client");
-                        } else {
-                            debug!(operation = "handle_client", connection_count = %connection_count, "Client connection handled successfully");
+        loop {
+            tokio::select! {
+                next_stream = stream.next() => {
+                    let Some(next_stream) = next_stream else {
+                        break;
+                    };
+                    connection_count += 1;
+                    match next_stream {
+                        Ok(socket) => {
+                            debug!(operation = "server_accept_connection", connection_count = %connection_count, "Accepted new client connection, spawning handler");
+                            let state = self.state.clone();
+                            let active_sessions = self.active_sessions.clone();
+                            let shutdown = self.shutdown.clone();
+                            let connection_id = connection_count;
+                            self.client_tasks.spawn(async move {
+                                if let Err(error) =
+                                    handle_client(state, socket, active_sessions, shutdown).await
+                                {
+                                    error!(operation = "handle_client", error = %error, connection_count = %connection_id, "Error handling client");
+                                } else {
+                                    debug!(operation = "handle_client", connection_count = %connection_id, "Client connection handled successfully");
+                                }
+                            });
                         }
-                    });
+                        Err(error) => {
+                            warn!(operation = "accept_connection", error = %error, connection_count = %connection_count, "Error accepting connection");
+                        }
+                    }
                 }
-                Err(e) => {
-                    warn!(operation = "accept_connection", error = %e, connection_count = %connection_count, "Error accepting connection");
+                task_result = self.client_tasks.join_next(), if !self.client_tasks.is_empty() => {
+                    if let Some(Err(join_error)) = task_result {
+                        error!(operation = "handle_client_join", error = %join_error, "Client handler task failed");
+                    }
                 }
             }
         }
@@ -754,73 +855,99 @@ impl DaemonServer {
         Ok(())
     }
 
-    pub async fn shutdown(self) -> Result<()> {
+    async fn drain_client_tasks(&mut self, wait_limit: Duration, errors: &mut Vec<String>) -> bool {
+        timeout(wait_limit, async {
+            while let Some(task_result) = self.client_tasks.join_next().await {
+                if let Err(join_error) = task_result {
+                    if !join_error.is_cancelled() {
+                        // Store errors in the caller-owned accumulator as soon
+                        // as they are observed. If a later task makes this
+                        // drain time out, cancellation must not discard errors
+                        // from tasks that were already joined.
+                        errors.push(format!("client handler task failed: {join_error}"));
+                    }
+                }
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    pub async fn shutdown(mut self) -> Result<()> {
         info!(operation = "shutdown", "Shutting down daemon");
         debug!(operation = "shutdown_cleanup", socket_path = %self.socket_path.display(), "Starting shutdown cleanup");
 
-        // Wait for active sessions to complete (with timeout)
-        let active_count = self.active_sessions.count().await;
-        if active_count > 0 {
-            info!(
-                operation = "shutdown_wait_sessions",
-                active_sessions = %active_count,
-                "Waiting for active sandbox sessions to complete (30 second timeout)"
+        self.state.begin_shutdown();
+        self.shutdown.cancel();
+
+        let mut errors = Vec::new();
+        const CLIENT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+        const CLIENT_ABORT_TIMEOUT: Duration = Duration::from_secs(1);
+
+        let mut clients_drained = self.drain_client_tasks(CLIENT_DRAIN_TIMEOUT, &mut errors).await;
+        if !clients_drained {
+            warn!(
+                operation = "shutdown_wait_active_clients",
+                remaining = self.client_tasks.len(),
+                "Client handlers are still processing requests; waiting for active sessions before aborting them"
             );
+        }
 
-            // Wait up to 30 seconds for sessions to complete
-            let wait_start = std::time::Instant::now();
-            let timeout = std::time::Duration::from_secs(30);
+        if let Err(error) = self.active_sessions.shutdown(Duration::from_secs(30)).await {
+            errors.push(format!("failed to stop active sandbox sessions: {error}"));
+        }
 
-            while self.active_sessions.count().await > 0 && wait_start.elapsed() < timeout {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-
-            let remaining = self.active_sessions.count().await;
-            if remaining > 0 {
-                warn!(
-                    operation = "shutdown_kill_remaining_sessions",
-                    remaining_sessions = %remaining,
-                    "Timeout waiting for sessions to complete, killing remaining processes"
-                );
-
-                // Kill remaining processes
-                let pids = self.active_sessions.get_pids().await;
-                for pid in pids {
-                    unsafe {
-                        let _ = libc::kill(pid as i32, libc::SIGKILL);
-                    }
-                    info!(
-                        operation = "shutdown_kill_session",
-                        pid = %pid,
-                        "Killed remaining sandbox session"
-                    );
-                    // Trigger cleanup
-                    self.active_sessions.unregister(pid).await;
-                }
-            } else {
-                info!(
-                    operation = "shutdown_sessions_completed",
-                    "All active sessions completed gracefully"
-                );
+        if !clients_drained {
+            clients_drained = self.drain_client_tasks(CLIENT_DRAIN_TIMEOUT, &mut errors).await;
+        }
+        if !clients_drained {
+            let remaining = self.client_tasks.len();
+            warn!(
+                operation = "shutdown_abort_clients",
+                remaining, "Client handlers did not drain before timeout; aborting them"
+            );
+            self.client_tasks.abort_all();
+            if !self.drain_client_tasks(CLIENT_ABORT_TIMEOUT, &mut errors).await {
+                errors.push(format!(
+                    "{} client handler task(s) remained after abort timeout",
+                    self.client_tasks.len()
+                ));
             }
         }
 
-        // Remove the socket file (unless managed by systemd)
+        if let Err(error) = self.state.shutdown_agentfs_transports().await {
+            errors.push(error.to_string());
+        }
+
+        // Remove the socket file (unless managed by systemd). This remains a
+        // best-effort final step even when a transport or client task failed,
+        // so stale control sockets cannot survive a partial shutdown.
         if self.externally_managed_socket {
             debug!(operation = "shutdown_skip_socket_removal", socket_path = %self.socket_path.display(), "Skipping socket removal (externally managed)");
         } else if self.socket_path.exists() {
             debug!(operation = "shutdown_remove_socket", socket_path = %self.socket_path.display(), "Removing socket file");
-            std::fs::remove_file(&self.socket_path)?;
-            debug!(operation = "shutdown_socket_removed", socket_path = %self.socket_path.display(), "Socket file removed successfully");
+            match std::fs::remove_file(&self.socket_path) {
+                Ok(()) => {
+                    debug!(operation = "shutdown_socket_removed", socket_path = %self.socket_path.display(), "Socket file removed successfully");
+                }
+                Err(error) => errors.push(format!(
+                    "failed to remove daemon socket {}: {error}",
+                    self.socket_path.display()
+                )),
+            }
         } else {
             debug!(operation = "shutdown_socket_not_found", socket_path = %self.socket_path.display(), "Socket file not found during shutdown");
         }
 
-        debug!(
-            operation = "shutdown_complete",
-            "Daemon shutdown completed successfully"
-        );
-        Ok(())
+        if errors.is_empty() {
+            debug!(
+                operation = "shutdown_complete",
+                "Daemon shutdown completed successfully"
+            );
+            Ok(())
+        } else {
+            Err(anyhow!(errors.join("; ")))
+        }
     }
 }
 
@@ -828,6 +955,7 @@ async fn handle_client(
     state: Arc<DaemonState>,
     mut socket: UnixStream,
     active_sessions: ActiveSessions,
+    shutdown: CancellationToken,
 ) -> Result<()> {
     let session_id = ah_logging::correlation_id();
 
@@ -926,7 +1054,7 @@ async fn handle_client(
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let peer_cred: Option<PeerCred> = None;
 
-    let mut raw_fds: Vec<std::os::unix::io::RawFd> = Vec::new();
+    let mut received_fds = ReceivedFdGuard::new(Vec::new());
     let mut initial_bytes: Vec<u8> = Vec::new();
     // Capture any SCM_RIGHTS file descriptors that travel with the request's
     // first bytes. A plain `read` does NOT retrieve ancillary data, so the FDs
@@ -934,57 +1062,65 @@ async fn handle_client(
     // below consumes them.
     //
     // The recvmsg must not give up on the first `EAGAIN`: under load the client
-    // can connect and have its `sendmsg` land a few microseconds after this
-    // runs, and a single non-blocking attempt would then miss the FDs entirely
-    // (the kernel drops the ancillary data once the bytes are read by the plain
-    // reader). We therefore retry briefly until the first bytes arrive — a
-    // legitimate client always sends at least the length-prefixed request — so
-    // any accompanying SCM_RIGHTS are reliably captured. FD-less requests simply
-    // return their bytes on the first successful read.
+    // can connect before its `sendmsg` lands. `try_io` couples the raw syscall
+    // to Tokio's readiness cache, clearing false-positive readiness only when
+    // recvmsg itself reports WouldBlock. Falling back to a plain read after an
+    // arbitrary deadline is not safe: it can consume the attached bytes while
+    // silently discarding SCM_RIGHTS that arrive with them.
     {
         let mut buf = vec![0u8; 8192];
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            let mut cmsg_space = nix::cmsg_space!([std::os::unix::io::RawFd; 8]);
-            let mut iov = [IoSliceMut::new(&mut buf[..])];
-            match recvmsg::<()>(
-                socket.as_raw_fd(),
-                &mut iov,
-                Some(&mut cmsg_space),
-                MsgFlags::empty(),
-            ) {
-                Ok(msg) => {
-                    let n = msg.bytes;
-                    if let Ok(cmsg_iter) = msg.cmsgs() {
-                        for cmsg in cmsg_iter {
-                            if let ControlMessageOwned::ScmRights(fds) = cmsg {
-                                raw_fds.extend(fds.into_iter());
-                            }
-                        }
+            tokio::select! {
+                result = socket.readable() => {
+                    result.map_err(|error| anyhow!(
+                        "failed waiting for daemon client request readiness: {error}"
+                    ))?;
+                }
+                _ = shutdown.cancelled() => {
+                    debug!(operation = "handle_client_cancelled", session_id = %session_id, "Cancelled idle client while awaiting request data");
+                    return Ok(());
+                }
+            }
+
+            let recv_result = socket.try_io(Interest::READABLE, || {
+                // `fd_count` is encoded as a u8 in the wire protocol. Sizing
+                // for its full range keeps a malformed request from forcing
+                // MSG_CTRUNC and making received descriptors uninspectable.
+                let mut cmsg_space = nix::cmsg_space!([std::os::unix::io::RawFd; u8::MAX as usize]);
+                let mut iov = [IoSliceMut::new(&mut buf[..])];
+                let msg = recvmsg::<()>(
+                    socket.as_raw_fd(),
+                    &mut iov,
+                    Some(&mut cmsg_space),
+                    MsgFlags::empty(),
+                )
+                .map_err(std::io::Error::from)?;
+                let bytes = msg.bytes;
+                let mut batch = ReceivedFdGuard::new(Vec::new());
+                for cmsg in msg.cmsgs().map_err(std::io::Error::from)? {
+                    if let ControlMessageOwned::ScmRights(fds) = cmsg {
+                        batch.extend(fds);
                     }
-                    initial_bytes.extend_from_slice(&buf[..n]);
-                    // `n == 0` is a clean EOF (client closed without data); stop.
+                }
+                Ok((bytes, batch))
+            });
+
+            match recv_result {
+                Ok((bytes, mut batch)) => {
+                    received_fds.append(&mut batch);
+                    initial_bytes.extend_from_slice(&buf[..bytes]);
+                    // `bytes == 0` is a clean EOF (client closed without
+                    // sending a request); the regular decoder below will
+                    // report that incomplete frame consistently.
                     break;
                 }
-                #[allow(unreachable_patterns)]
-                Err(nix::errno::Errno::EAGAIN)
-                | Err(nix::errno::Errno::EWOULDBLOCK)
-                | Err(nix::errno::Errno::EINTR) => {
-                    if std::time::Instant::now() >= deadline {
-                        // No data within the window; fall back to the async read
-                        // below (which will block for the bytes but cannot
-                        // recover FDs — acceptable for FD-less requests).
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                Err(err) => {
-                    debug!(
-                        operation = "handle_client_recvmsg_error",
-                        error = %err,
-                        "recvmsg failed; falling back to async read"
-                    );
-                    break;
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => {
+                    return Err(anyhow!("failed to receive daemon client request: {error}"));
                 }
             }
         }
@@ -1002,7 +1138,15 @@ async fn handle_client(
         // Ensure we have at least 4 bytes for the length prefix.
         while buf.len() < 4 {
             let mut byte = [0u8; 1];
-            reader.read_exact(&mut byte).await?;
+            tokio::select! {
+                result = reader.read_exact(&mut byte) => {
+                    result?;
+                }
+                _ = shutdown.cancelled() => {
+                    debug!(operation = "handle_client_cancelled", session_id = %session_id, "Cancelled idle client while reading request header");
+                    return Ok(());
+                }
+            }
             buf.push(byte[0]);
         }
 
@@ -1013,7 +1157,15 @@ async fn handle_client(
         let mut body = header_data;
         if remaining > 0 {
             let mut rest = vec![0u8; remaining];
-            reader.read_exact(&mut rest).await?;
+            tokio::select! {
+                result = reader.read_exact(&mut rest) => {
+                    result?;
+                }
+                _ = shutdown.cancelled() => {
+                    debug!(operation = "handle_client_cancelled", session_id = %session_id, "Cancelled idle client while reading request body");
+                    return Ok(());
+                }
+            }
             body.extend_from_slice(&rest);
         }
         body.truncate(len);
@@ -1032,10 +1184,10 @@ async fn handle_client(
     // Process the request
     debug!(operation = "handle_client_process_request", session_id = %session_id, "Processing request through daemon state");
     let response = state
-        .process_request(
+        .process_request_owned(
             request,
             session_id.clone(),
-            raw_fds,
+            received_fds,
             active_sessions,
             peer_cred,
         )
@@ -1050,9 +1202,17 @@ async fn handle_client(
 
     // Write response: [4-byte BE length][SSZ bytes]
     debug!(operation = "handle_client_write_response", session_id = %session_id, "Writing response to client");
-    writer.write_all(&len_bytes).await?;
-    writer.write_all(&response_bytes).await?;
-    writer.flush().await?;
+    tokio::select! {
+        result = async {
+            writer.write_all(&len_bytes).await?;
+            writer.write_all(&response_bytes).await?;
+            writer.flush().await
+        } => result?,
+        _ = shutdown.cancelled() => {
+            debug!(operation = "handle_client_cancelled", session_id = %session_id, "Skipped response write during daemon shutdown");
+            return Ok(());
+        }
+    }
     debug!(operation = "handle_client_response_sent", session_id = %session_id, bytes_written = %(4 + response_bytes.len()), "Response sent to client successfully");
 
     debug!(
@@ -1067,6 +1227,7 @@ async fn handle_client(
 pub struct DaemonState {
     fuse_manager: Arc<AgentfsFuseManager>,
     interpose_manager: Arc<AgentfsInterposeManager>,
+    shutting_down: AtomicBool,
     log_level: String,
     log_to_file: bool,
     log_dir: std::path::PathBuf,
@@ -1152,6 +1313,7 @@ impl DaemonState {
         Self {
             fuse_manager: Arc::new(AgentfsFuseManager::with_log_level(log_level.clone())),
             interpose_manager: Arc::new(AgentfsInterposeManager::new()),
+            shutting_down: AtomicBool::new(false),
             log_level,
             log_to_file,
             log_dir,
@@ -1168,6 +1330,38 @@ impl DaemonState {
 
     pub fn interpose_manager(&self) -> &AgentfsInterposeManager {
         &self.interpose_manager
+    }
+
+    /// Prevent newly decoded requests from starting while the server drains
+    /// handlers and tears down transports. The listener is closed separately;
+    /// this flag covers clients that connected just before shutdown began.
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+    }
+
+    /// Stop both AgentFS transports, attempting each cleanup independently.
+    ///
+    /// FUSE and interpose supervisors own different children and runtime
+    /// directories, so concurrent teardown both shortens shutdown and ensures
+    /// one failure never prevents the other transport from being cleaned up.
+    pub async fn shutdown_agentfs_transports(&self) -> Result<()> {
+        let (fuse_result, interpose_result) = tokio::join!(
+            self.fuse_manager.unmount(),
+            self.interpose_manager.unmount()
+        );
+        let mut errors = Vec::new();
+        if let Err(error) = fuse_result {
+            errors.push(format!("failed to unmount AgentFS FUSE: {error}"));
+        }
+        if let Err(error) = interpose_result {
+            errors.push(format!("failed to unmount AgentFS interpose: {error}"));
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow!(errors.join("; ")))
+        }
     }
 
     pub fn log_level(&self) -> &str {
@@ -1324,6 +1518,31 @@ impl DaemonState {
         active_sessions: ActiveSessions,
         peer_cred: Option<PeerCred>,
     ) -> Response {
+        self.process_request_owned(
+            request,
+            session_id,
+            ReceivedFdGuard::new(fds),
+            active_sessions,
+            peer_cred,
+        )
+        .await
+    }
+
+    async fn process_request_owned(
+        &self,
+        request: Request,
+        session_id: String,
+        fds: ReceivedFdGuard,
+        active_sessions: ActiveSessions,
+        peer_cred: Option<PeerCred>,
+    ) -> Response {
+        // A request may attach SCM_RIGHTS even when its variant does not use
+        // them or is rejected before dispatch. Establish ownership before any
+        // early return or await so cancellation and validation errors close
+        // every descriptor deterministically.
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Response::error("daemon is shutting down".to_string());
+        }
         info!(operation = "process_request", request = ?request, "Processing request");
 
         match request {
@@ -1676,7 +1895,7 @@ impl DaemonState {
     async fn handle_launch_agentfs_sandbox(
         &self,
         request: crate::types::MacosLaunchRequest,
-        recv_fds: Vec<std::os::unix::io::RawFd>,
+        recv_fds: ReceivedFdGuard,
         active_sessions: ActiveSessions,
     ) -> Response {
         use std::ffi::CString;
@@ -1885,26 +2104,45 @@ impl DaemonState {
         let mut pty_reader: Option<tokio::io::ReadHalf<tokio::fs::File>> = None;
         let mut pty_writer: Option<tokio::io::WriteHalf<tokio::fs::File>> = None;
 
-        if stdio_mode == 1 && fd_count >= 3 && recv_fds.len() >= 3 {
-            // Use caller-provided stdio fds via SCM_RIGHTS.
+        if stdio_mode == 1 && fd_count >= 3 && recv_fds.as_slice().len() >= 3 {
+            // Duplicate caller-provided stdio descriptors before transferring
+            // ownership to Command. The SCM_RIGHTS originals stay guarded and
+            // are closed on every return or cancellation path.
+            let stdio_fds = match duplicate_fds_for_child(recv_fds.as_slice(), 3) {
+                Ok(fds) => fds,
+                Err(error) => {
+                    return Response::error(format!(
+                        "failed to duplicate sandbox stdio fds: {error}"
+                    ));
+                }
+            };
+            // SAFETY: all three descriptors are fresh dup results owned by
+            // this scope; Stdio takes ownership of them.
             unsafe {
                 cmd.stdin(std::process::Stdio::from(std::fs::File::from_raw_fd(
-                    recv_fds[0],
+                    stdio_fds[0],
                 )));
                 cmd.stdout(std::process::Stdio::from(std::fs::File::from_raw_fd(
-                    recv_fds[1],
+                    stdio_fds[1],
                 )));
                 cmd.stderr(std::process::Stdio::from(std::fs::File::from_raw_fd(
-                    recv_fds[2],
+                    stdio_fds[2],
                 )));
             }
-        } else if stdio_mode == 3 && fd_count >= 1 && !recv_fds.is_empty() {
+        } else if stdio_mode == 3 && fd_count >= 1 && !recv_fds.as_slice().is_empty() {
             // stdio_mode == 3: Receive PTY slave FD via SCM_RIGHTS from CLI.
             // The CLI creates the PTY pair and sends the slave FD to us.
             // We use this slave as stdin/stdout/stderr for the sandboxed process.
             // This mode is preferred because it keeps the PTY master on the CLI side,
             // giving the user direct terminal control.
-            let slave_fd = recv_fds[0];
+            let slave_fd = match duplicate_fd_for_child(recv_fds.as_slice()[0]) {
+                Ok(fd) => fd,
+                Err(error) => {
+                    return Response::error(format!(
+                        "failed to duplicate sandbox PTY slave fd: {error}"
+                    ));
+                }
+            };
             append_log(
                 &log_file,
                 &format!(
@@ -1915,6 +2153,19 @@ impl DaemonState {
             unsafe {
                 let slave_stdout_fd = libc::dup(slave_fd);
                 let slave_stderr_fd = libc::dup(slave_fd);
+                if slave_stdout_fd < 0 || slave_stderr_fd < 0 {
+                    libc::close(slave_fd);
+                    if slave_stdout_fd >= 0 {
+                        libc::close(slave_stdout_fd);
+                    }
+                    if slave_stderr_fd >= 0 {
+                        libc::close(slave_stderr_fd);
+                    }
+                    return Response::error(format!(
+                        "failed to duplicate sandbox PTY stdio fd: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
                 cmd.stdin(std::process::Stdio::from(std::fs::File::from_raw_fd(
                     slave_fd,
                 )));
@@ -2787,12 +3038,11 @@ impl DaemonState {
     async fn handle_run_elevated(
         &self,
         request: crate::types::RunElevatedRequest,
-        recv_fds: Vec<std::os::unix::io::RawFd>,
+        recv_fds: ReceivedFdGuard,
         active_sessions: ActiveSessions,
     ) -> Response {
         use std::os::unix::io::{AsRawFd, FromRawFd};
 
-        let recv_fds = ReceivedFdGuard::new(recv_fds);
         let session_start = std::time::Instant::now();
 
         let argv: Vec<String> = match request
@@ -3379,6 +3629,232 @@ fn resolve_user_home() -> std::path::PathBuf {
     std::env::var("HOME").map(std::path::PathBuf::from).unwrap_or_default()
 }
 
+#[cfg(all(test, unix))]
+mod server_lifecycle_tests {
+    use super::*;
+    use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
+    use std::io::IoSlice;
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream as StdUnixStream;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_test_log(test_name: &str) -> PathBuf {
+        let repository_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("crate manifest directory has a repository root");
+        let directory = repository_root.join("target/test-logs/ah-fs-snapshots-daemon");
+        std::fs::create_dir_all(&directory).expect("create server lifecycle test-log directory");
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock predates UNIX_EPOCH")
+            .as_nanos();
+        directory.join(format!("{test_name}-{}-{nanos}.log", std::process::id()))
+    }
+
+    fn write_diagnostics(log_path: &Path, diagnostics: &str) -> String {
+        std::fs::write(log_path, diagnostics).expect("write server lifecycle diagnostics");
+        let size = std::fs::metadata(log_path).expect("stat server lifecycle diagnostics").len();
+        format!("log={} size={size} bytes", log_path.display())
+    }
+
+    fn test_state(log_directory: &Path) -> Arc<DaemonState> {
+        Arc::new(DaemonState::new_with_options(
+            "info".to_string(),
+            false,
+            log_directory.to_path_buf(),
+            vec![],
+            vec![],
+            true,
+        ))
+    }
+
+    fn test_server(log_directory: &Path) -> DaemonServer {
+        DaemonServer {
+            socket_path: log_directory.join("unused.sock"),
+            listener: None,
+            state: test_state(log_directory),
+            active_sessions: ActiveSessions::new(),
+            client_tasks: JoinSet::new(),
+            shutdown: CancellationToken::new(),
+            externally_managed_socket: true,
+        }
+    }
+
+    fn send_frame_with_fd(socket: &StdUnixStream, frame: &[u8], fd: &OwnedFd) {
+        let iov = [IoSlice::new(frame)];
+        let rights = [fd.as_raw_fd()];
+        let control = [ControlMessage::ScmRights(&rights)];
+        let sent = sendmsg::<()>(socket.as_raw_fd(), &iov, &control, MsgFlags::empty(), None)
+            .expect("send request and SCM_RIGHTS descriptor");
+        assert_eq!(sent, frame.len(), "sendmsg wrote a partial test frame");
+    }
+
+    fn set_nonblocking(fd: &OwnedFd) {
+        // SAFETY: fcntl only inspects and updates flags on this valid test fd.
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+        assert_ne!(flags, -1, "read pipe F_GETFL failed");
+        // SAFETY: fd is valid and O_NONBLOCK is supported for pipes.
+        let result =
+            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        assert_ne!(result, -1, "read pipe F_SETFL failed");
+    }
+
+    async fn wait_for_pipe_eof(fd: &OwnedFd, wait_limit: Duration) -> std::io::Result<()> {
+        set_nonblocking(fd);
+        let deadline = Instant::now() + wait_limit;
+        loop {
+            let mut byte = [0_u8; 1];
+            // SAFETY: fd is a valid pipe reader and byte provides one writable
+            // byte for the duration of the syscall.
+            let read = unsafe { libc::read(fd.as_raw_fd(), byte.as_mut_ptr().cast(), byte.len()) };
+            if read == 0 {
+                return Ok(());
+            }
+            if read > 0 {
+                return Err(std::io::Error::other(
+                    "unexpected data arrived on descriptor-lifetime test pipe",
+                ));
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if error.kind() != std::io::ErrorKind::WouldBlock {
+                return Err(error);
+            }
+            if Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "received SCM_RIGHTS descriptor still owns the pipe write end",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn socket_pair() -> (UnixStream, StdUnixStream) {
+        let (server, client) = StdUnixStream::pair().expect("create Unix socket pair");
+        server.set_nonblocking(true).expect("make server socket nonblocking");
+        (
+            UnixStream::from_std(server).expect("register test socket with Tokio"),
+            client,
+        )
+    }
+
+    /// An already-observed handler panic must remain in the shutdown result
+    /// even when a later handler makes the bounded drain time out.
+    #[tokio::test]
+    async fn drain_client_tasks_retains_join_error_when_later_task_times_out() {
+        let log_path =
+            unique_test_log("drain-client-tasks-retains-join-error-when-later-task-times-out");
+        let temp = tempfile::tempdir().expect("create server lifecycle tempdir");
+        let mut server = test_server(temp.path());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        server.client_tasks.spawn(async move {
+            let _ = started_tx.send(());
+            panic!("intentional client-handler panic for drain regression");
+        });
+        started_rx.await.expect("panic task started");
+        tokio::task::yield_now().await;
+        server.client_tasks.spawn(std::future::pending());
+
+        let mut errors = Vec::new();
+        let drained = server.drain_client_tasks(Duration::from_millis(50), &mut errors).await;
+        server.client_tasks.abort_all();
+        while server.client_tasks.join_next().await.is_some() {}
+        let diagnostics = format!("drained={drained}\nerrors={errors:?}\n");
+        let failure_context = write_diagnostics(&log_path, &diagnostics);
+
+        assert!(
+            !drained,
+            "pending handler unexpectedly drained; {failure_context}"
+        );
+        assert!(
+            errors.iter().any(|error| error.contains("client handler task failed")),
+            "earlier join error was discarded by timeout: {errors:?}; {failure_context}"
+        );
+    }
+
+    /// FDs attached to a request variant that does not consume descriptors
+    /// must close as soon as request processing completes.
+    #[tokio::test]
+    async fn received_fd_is_closed_after_fdless_request() {
+        let log_path = unique_test_log("received-fd-is-closed-after-fdless-request");
+        let temp = tempfile::tempdir().expect("create server lifecycle tempdir");
+        let (server_socket, client_socket) = socket_pair().await;
+        let (read_end, write_end) = nix::unistd::pipe().expect("create descriptor test pipe");
+        let request = encode_ssz(&Request::ping());
+        let mut frame = (request.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&request);
+        send_frame_with_fd(&client_socket, &frame, &write_end);
+        drop(write_end);
+
+        let result = timeout(
+            Duration::from_secs(2),
+            handle_client(
+                test_state(temp.path()),
+                server_socket,
+                ActiveSessions::new(),
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("fdless request handler timed out");
+        let eof_result = wait_for_pipe_eof(&read_end, Duration::from_secs(1)).await;
+        let diagnostics = format!("handler_result={result:?}\npipe_eof={eof_result:?}\n");
+        let failure_context = write_diagnostics(&log_path, &diagnostics);
+
+        assert!(
+            result.is_ok(),
+            "fdless request handler failed; {failure_context}"
+        );
+        assert!(
+            eof_result.is_ok(),
+            "attached descriptor leaked; {failure_context}"
+        );
+    }
+
+    /// An FD received with a truncated frame remains owned by the decoder and
+    /// closes when the incomplete-body error exits the client handler.
+    #[tokio::test]
+    async fn received_fd_is_closed_when_request_body_is_incomplete() {
+        let log_path = unique_test_log("received-fd-is-closed-when-request-body-is-incomplete");
+        let temp = tempfile::tempdir().expect("create server lifecycle tempdir");
+        let (server_socket, client_socket) = socket_pair().await;
+        let (read_end, write_end) = nix::unistd::pipe().expect("create descriptor test pipe");
+        let mut incomplete_frame = 16_u32.to_be_bytes().to_vec();
+        incomplete_frame.push(0);
+        send_frame_with_fd(&client_socket, &incomplete_frame, &write_end);
+        drop(write_end);
+        drop(client_socket);
+
+        let result = timeout(
+            Duration::from_secs(2),
+            handle_client(
+                test_state(temp.path()),
+                server_socket,
+                ActiveSessions::new(),
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("incomplete request handler timed out");
+        let eof_result = wait_for_pipe_eof(&read_end, Duration::from_secs(1)).await;
+        let diagnostics = format!("handler_result={result:?}\npipe_eof={eof_result:?}\n");
+        let failure_context = write_diagnostics(&log_path, &diagnostics);
+
+        assert!(
+            result.is_err(),
+            "truncated frame was accepted; {failure_context}"
+        );
+        assert!(
+            eof_result.is_ok(),
+            "descriptor from truncated frame leaked; {failure_context}"
+        );
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
@@ -3446,7 +3922,9 @@ mod tests {
             vec![],
         );
         let active_sessions = ActiveSessions::new();
-        let resp = daemon.handle_launch_agentfs_sandbox(req, Vec::new(), active_sessions).await;
+        let resp = daemon
+            .handle_launch_agentfs_sandbox(req, ReceivedFdGuard::new(Vec::new()), active_sessions)
+            .await;
         // Response should be success even though child may still be running briefly.
         match resp {
             Response::AgentfsLaunchResult(_) => {}
@@ -3511,7 +3989,9 @@ mod tests {
             vec![],
         );
         let active_sessions = ActiveSessions::new();
-        let resp = daemon.handle_launch_agentfs_sandbox(req, Vec::new(), active_sessions).await;
+        let resp = daemon
+            .handle_launch_agentfs_sandbox(req, ReceivedFdGuard::new(Vec::new()), active_sessions)
+            .await;
         match resp {
             Response::AgentfsLaunchResult(_) => {}
             other => panic!("unexpected response {:?}", other),
