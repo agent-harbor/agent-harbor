@@ -3021,6 +3021,15 @@ fn pop_pending_cmdtrace_snapshot(
     queue.lock().ok()?.pop_front()
 }
 
+/// Peek the tool name of the request at the front of the pending queue without
+/// consuming it. Used by the Gemini TUI tool-boundary path to match a rendered
+/// `✓ <Tool>` block against the next deferred ToolResult snapshot before popping.
+fn peek_pending_cmdtrace_snapshot_tool_name(
+    queue: &SharedPendingCmdTraceSnapshots,
+) -> Option<String> {
+    queue.lock().ok()?.front()?.tool_name.clone()
+}
+
 fn process_cmdtrace_snapshot_request(
     session: &mut RecordingSession,
     hooks_active: &AtomicBool,
@@ -3294,6 +3303,12 @@ struct CodexRenderedToolBlock {
     marker_line: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GeminiRenderedToolBlock {
+    ordinal: usize,
+    marker_line: String,
+}
+
 #[derive(Debug, Default)]
 struct CopilotNativeFileToolMarkerDetector {
     visible_line: Vec<u8>,
@@ -3369,6 +3384,11 @@ struct CodexRenderedToolBlockDetector {
     emitted_completed_blocks: usize,
 }
 
+#[derive(Debug, Default)]
+struct GeminiRenderedToolBlockDetector {
+    emitted_completed_blocks: usize,
+}
+
 impl GooseRenderedToolBlockDetector {
     fn observe(&mut self, state: &TerminalState) -> Vec<GooseRenderedToolBlock> {
         let completed_blocks = completed_goose_rendered_tool_blocks(state);
@@ -3384,6 +3404,20 @@ impl GooseRenderedToolBlockDetector {
 impl CodexRenderedToolBlockDetector {
     fn observe(&self, state: &TerminalState) -> Vec<CodexRenderedToolBlock> {
         let completed_blocks = completed_codex_rendered_tool_blocks(state);
+        completed_blocks
+            .into_iter()
+            .skip(self.emitted_completed_blocks)
+            .collect::<Vec<_>>()
+    }
+
+    fn mark_emitted(&mut self, count: usize) {
+        self.emitted_completed_blocks = self.emitted_completed_blocks.saturating_add(count);
+    }
+}
+
+impl GeminiRenderedToolBlockDetector {
+    fn observe(&self, state: &TerminalState) -> Vec<GeminiRenderedToolBlock> {
+        let completed_blocks = completed_gemini_rendered_tool_blocks(state);
         completed_blocks
             .into_iter()
             .skip(self.emitted_completed_blocks)
@@ -3416,6 +3450,50 @@ fn completed_codex_rendered_tool_blocks(state: &TerminalState) -> Vec<CodexRende
         });
         if has_following_segment_boundary {
             completed_blocks.push(CodexRenderedToolBlock {
+                ordinal,
+                marker_line: content.trim_end().to_string(),
+            });
+        }
+    }
+
+    completed_blocks
+}
+
+/// Detect Gemini/Qwen TUI completed tool rows (`✓ WriteFile … → Accepted`,
+/// `✓ Shell …`) that have rendered their full block, so the deferred protocol
+/// ToolResult snapshot is captured when the durable marker is on screen rather
+/// than after a fixed wall-clock delay. Mirroring the Codex TUI detector, a
+/// completed row is only reported once a stable following boundary has rendered
+/// below it: the box bottom-border that closes the tool block, or the marker of
+/// the next completed tool operation. (A bare blank line is not a boundary —
+/// `total_output_lines()` always includes the terminal's trailing blank grid
+/// rows below the cursor.) Requiring this boundary keeps the snapshot's raw
+/// cursor within re-anchoring range of the `✓ <Tool>` marker instead of
+/// drifting far below it once the long transcript scrolls.
+fn completed_gemini_rendered_tool_blocks(state: &TerminalState) -> Vec<GeminiRenderedToolBlock> {
+    let mut completed_blocks = Vec::new();
+    let mut ordinal = 0usize;
+    let total = state.total_output_lines();
+
+    for idx in 0..total {
+        let Some(content) = state.line_content_by_line_index(LineIndex(idx)) else {
+            continue;
+        };
+        if !TerminalState::is_completed_gemini_tui_tool_marker(&content) {
+            continue;
+        }
+
+        ordinal += 1;
+        let has_following_block_terminator = ((idx + 1)..total).any(|following_idx| {
+            state
+                .line_content_by_line_index(LineIndex(following_idx))
+                .is_some_and(|line| {
+                    TerminalState::is_tui_tool_block_bottom_border(&line)
+                        || TerminalState::is_completed_gemini_tui_tool_marker(&line)
+                })
+        });
+        if has_following_block_terminator {
+            completed_blocks.push(GeminiRenderedToolBlock {
                 ordinal,
                 marker_line: content.trim_end().to_string(),
             });
@@ -4704,6 +4782,28 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 )
             })
             .unwrap_or(codex_command && !codex_exec_mode);
+    // Gemini TUI defers its protocol ToolResult snapshot to the moment the
+    // completed `✓ <Tool>` block renders, mirroring the Codex TUI tool-boundary
+    // path. Default ON for the interactive TUI (like Codex): the headless
+    // `gemini --prompt` path renders no TUI transcript, so it stays on the
+    // immediate-capture path; the interactive `gemini --prompt-interactive`
+    // (or bare) TUI gets event-driven capture so the durable marker can never
+    // scroll out of re-anchoring range on a long transcript.
+    let gemini_command = Path::new(args.command.as_str())
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| matches!(name, "gemini" | "gemini.exe"));
+    let gemini_headless_mode = args.args.iter().any(|arg| arg == "--prompt");
+    let gemini_tui_tool_boundary_snapshots_enabled =
+        env::var("AH_GEMINI_TUI_TOOL_BOUNDARY_SNAPSHOTS")
+            .ok()
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            .unwrap_or(gemini_command && !gemini_headless_mode);
 
     // ── Command Trace Bridge for shim-triggered snapshots ──────────────
     //
@@ -4815,6 +4915,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     let mut terminal_marker_snapshot_id_counter: u64 = 2_000_000;
     let mut copilot_terminal_marker_detector = CopilotNativeFileToolMarkerDetector::default();
     let mut codex_rendered_tool_block_detector = CodexRenderedToolBlockDetector::default();
+    let mut gemini_rendered_tool_block_detector = GeminiRenderedToolBlockDetector::default();
     let mut goose_rendered_tool_block_detector = GooseRenderedToolBlockDetector::default();
 
     // Channel for inbound inject messages coming from task manager socket
@@ -5001,7 +5102,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         Arc::new(Mutex::new(VecDeque::new()));
     let snapshotted_tool_result_ids: SharedSnapshottedToolResultIds =
         Arc::new(Mutex::new(HashSet::new()));
-    let pending_codex_tui_tool_result_snapshots: SharedPendingCmdTraceSnapshots =
+    let pending_tui_tool_boundary_snapshots: SharedPendingCmdTraceSnapshots =
         Arc::new(Mutex::new(VecDeque::new()));
     let (llm_request_event_tx, mut llm_request_event_rx) =
         mpsc::unbounded_channel::<SessionEvent>();
@@ -5021,13 +5122,15 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         let pending = pending_expected_events.clone();
         let pending_tool_snapshots = pending_expected_tool_snapshots.clone();
         let snapshotted_result_ids = snapshotted_tool_result_ids.clone();
-        let pending_codex_tui_snapshots = pending_codex_tui_tool_result_snapshots.clone();
+        let pending_tui_boundary_snapshots = pending_tui_tool_boundary_snapshots.clone();
         let tool_result_snapshot_tx = cmdtrace_snapshot_tx.clone();
         let llm_request_event_tx = llm_request_event_tx.clone();
         let question_content_tx = question_content_tx.clone();
         let secret_shielding_degraded = secret_shielding_degraded.clone();
         let tool_result_snapshot_delay = Duration::from_millis(tool_result_snapshot_delay_ms);
         let defer_tool_results_to_codex_tui_boundaries = codex_tui_tool_boundary_snapshots_enabled;
+        let defer_tool_results_to_gemini_tui_boundaries =
+            gemini_tui_tool_boundary_snapshots_enabled;
         notification_listener_task = Some(tokio::spawn(async move {
             // Retry connection with backoff — the proxy may not be ready yet
             let mut client = None;
@@ -5254,9 +5357,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                             tool_use_id: Some(tool_use_id.clone()),
                                             expected_event_index: Some(data.event_index),
                                         };
-                                        if defer_tool_results_to_codex_tui_boundaries {
+                                        if defer_tool_results_to_codex_tui_boundaries
+                                            || defer_tool_results_to_gemini_tui_boundaries
+                                        {
                                             push_pending_cmdtrace_snapshot(
-                                                &pending_codex_tui_snapshots,
+                                                &pending_tui_boundary_snapshots,
                                                 req,
                                             );
                                         } else if tool_result_snapshot_delay.is_zero() {
@@ -6988,7 +7093,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 let mut emitted_blocks = 0usize;
                                 for block in completed_blocks {
                                     if let Some(req) = pop_pending_cmdtrace_snapshot(
-                                        &pending_codex_tui_tool_result_snapshots,
+                                        &pending_tui_tool_boundary_snapshots,
                                     ) {
                                         write_terminal_marker_trace(&format!(
                                             "CODEX_TUI_TOOL_BOUNDARY line={:?} ACCEPTED(ordinal={})",
@@ -7014,6 +7119,73 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                     }
                                 }
                                 codex_rendered_tool_block_detector.mark_emitted(emitted_blocks);
+                            }
+
+                            if !hooks_active.load(std::sync::atomic::Ordering::Relaxed)
+                                && has_notification_socket
+                                && gemini_tui_tool_boundary_snapshots_enabled
+                            {
+                                // Match each rendered `✓ <Tool>` block against the
+                                // tool name of the next deferred ToolResult
+                                // snapshot. Gemini interleaves read-only tool rows
+                                // (FindFiles/ReadFile) that never carry a deferred
+                                // snapshot, so — unlike Codex — we pop only on a
+                                // name match and consume the read-only rows that
+                                // precede it. This fires the write_file snapshot
+                                // exactly when its durable marker is on screen.
+                                let completed_blocks = {
+                                    let terminal_state = recording_terminal_state.borrow();
+                                    gemini_rendered_tool_block_detector.observe(&terminal_state)
+                                };
+
+                                let mut emitted_blocks = 0usize;
+                                for block in completed_blocks {
+                                    let Some(expected_tool) =
+                                        peek_pending_cmdtrace_snapshot_tool_name(
+                                            &pending_tui_tool_boundary_snapshots,
+                                        )
+                                    else {
+                                        // No deferred snapshot is waiting yet; stop
+                                        // and re-scan on the next PTY segment once
+                                        // the ToolResult notification has arrived.
+                                        break;
+                                    };
+
+                                    if TerminalState::completed_gemini_tui_tool_marker_matches_tool_name(
+                                        &block.marker_line,
+                                        &expected_tool,
+                                    ) {
+                                        if let Some(req) = pop_pending_cmdtrace_snapshot(
+                                            &pending_tui_tool_boundary_snapshots,
+                                        ) {
+                                            write_terminal_marker_trace(&format!(
+                                                "GEMINI_TUI_TOOL_BOUNDARY line={:?} ACCEPTED(ordinal={}, tool={})",
+                                                block.marker_line, block.ordinal, expected_tool
+                                            ));
+                                            if process_cmdtrace_snapshot_request(
+                                                &mut session,
+                                                &hooks_active,
+                                                &mut shim_snapshot_id_counter,
+                                                &mut agent_event_idx,
+                                                req,
+                                            ) {
+                                                needs_redraw = true;
+                                            }
+                                        }
+                                        emitted_blocks += 1;
+                                    } else {
+                                        // Read-only / non-matching row rendered
+                                        // before the awaited tool block: consume it
+                                        // so we don't rescan it, but keep the
+                                        // pending snapshot for its real marker.
+                                        write_terminal_marker_trace(&format!(
+                                            "GEMINI_TUI_TOOL_BOUNDARY line={:?} SKIPPED(no_tool_match, expected={})",
+                                            block.marker_line, expected_tool
+                                        ));
+                                        emitted_blocks += 1;
+                                    }
+                                }
+                                gemini_rendered_tool_block_detector.mark_emitted(emitted_blocks);
                             }
 
                             if !hooks_active.load(std::sync::atomic::Ordering::Relaxed)
@@ -7464,7 +7636,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     loop {
         let mut drained_any = false;
         while let Some(req) =
-            pop_pending_cmdtrace_snapshot(&pending_codex_tui_tool_result_snapshots)
+            pop_pending_cmdtrace_snapshot(&pending_tui_tool_boundary_snapshots)
         {
             drained_any = true;
             let _ = process_cmdtrace_snapshot_request(
@@ -8433,9 +8605,9 @@ mod esc_action_tests {
 mod shim_snapshot_gate_tests {
     use super::{
         CodexRenderedToolBlockDetector, CopilotNativeFileToolMarkerDetector, DirectChildTracker,
-        ExpectedToolSnapshot, GooseRenderedToolBlockDetector, ShimSnapshotGate,
-        ShimSnapshotGateDecision, TerminalToolMarkerKind, pop_expected_tool_snapshot,
-        push_expected_tool_snapshot, scan_dir_for_shim_lib,
+        ExpectedToolSnapshot, GeminiRenderedToolBlockDetector, GooseRenderedToolBlockDetector,
+        ShimSnapshotGate, ShimSnapshotGateDecision, TerminalToolMarkerKind,
+        pop_expected_tool_snapshot, push_expected_tool_snapshot, scan_dir_for_shim_lib,
         should_defer_tool_result_to_copilot_terminal_marker,
         terminal_marker_expected_mismatch_reason, terminal_marker_matches_expected_tool_snapshot,
         tool_result_snapshot_execution_id,
@@ -8839,6 +9011,82 @@ mod shim_snapshot_gate_tests {
         assert_eq!(second_blocks.len(), 1);
         assert_eq!(second_blocks[0].ordinal, 2);
         assert_eq!(second_blocks[0].marker_line, "• Added test.txt");
+    }
+
+    #[test]
+    fn gemini_rendered_tool_block_detector_waits_for_block_terminator() {
+        let mut log =
+            TestLog::new("gemini_rendered_tool_block_detector_waits_for_block_terminator");
+        let mut state = TerminalState::new_with_scrollback(8, 100, 100);
+        let detector = GeminiRenderedToolBlockDetector::default();
+
+        // A completed `✓ WriteFile` row is not a stable boundary until its box
+        // bottom-border (or the next completed tool operation) renders below it.
+        // The diff body alone is not a terminator.
+        state.process_data("\u{2713} WriteFile Writing to strings.rs\r\n".as_bytes());
+        state.process_data("  \u{2502} + hello\r\n".as_bytes());
+        assert!(
+            detector.observe(&state).is_empty(),
+            "a completed Gemini row is not a stable boundary until its block terminator appears"
+        );
+
+        // The box bottom-border closes the block → the row becomes reportable.
+        state.process_data("  \u{2570}\u{2500}\u{2500}\u{256F}\r\n".as_bytes());
+        let blocks = detector.observe(&state);
+        let duplicate_blocks = detector.observe(&state);
+
+        let _ = writeln!(
+            log.file,
+            "blocks={blocks:?}, duplicate_blocks={duplicate_blocks:?}"
+        );
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].ordinal, 1);
+        assert!(blocks[0].marker_line.contains("WriteFile"));
+        assert_eq!(duplicate_blocks, blocks);
+    }
+
+    #[test]
+    fn gemini_rendered_tool_block_detector_reports_blocks_across_read_only_rows() {
+        let mut log =
+            TestLog::new("gemini_rendered_tool_block_detector_reports_blocks_across_read_only_rows");
+        let mut state = TerminalState::new_with_scrollback(8, 100, 100);
+        let mut detector = GeminiRenderedToolBlockDetector::default();
+
+        // A read-only `✓ ReadFile` row precedes the awaited write. Its terminator
+        // here is the *next* completed tool operation (`✓ WriteFile`), which in
+        // turn is closed by its own bottom-border.
+        state.process_data("\u{2713} ReadFile config.toml\r\n".as_bytes());
+        state.process_data("\u{2713} WriteFile Writing to strings.rs\r\n".as_bytes());
+        state.process_data("  \u{2570}\u{2500}\u{2500}\u{256F}\r\n".as_bytes());
+
+        let blocks = detector.observe(&state);
+        let _ = writeln!(log.file, "blocks={blocks:?}");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].ordinal, 1);
+        assert!(blocks[0].marker_line.contains("ReadFile"));
+        assert_eq!(blocks[1].ordinal, 2);
+        assert!(blocks[1].marker_line.contains("WriteFile"));
+
+        // The write block's marker matches the `write_file` protocol tool name
+        // (canonical mapping), while the read-only row does not — this is what
+        // gates the deferred snapshot to the correct `✓ WriteFile` marker.
+        assert!(
+            TerminalState::completed_gemini_tui_tool_marker_matches_tool_name(
+                &blocks[1].marker_line,
+                "write_file"
+            )
+        );
+        assert!(
+            !TerminalState::completed_gemini_tui_tool_marker_matches_tool_name(
+                &blocks[0].marker_line,
+                "write_file"
+            )
+        );
+
+        // Consuming the reported blocks suppresses re-emission until a new
+        // completed tool operation renders.
+        detector.mark_emitted(blocks.len());
+        assert!(detector.observe(&state).is_empty());
     }
 
     #[test]

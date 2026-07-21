@@ -30,7 +30,7 @@ export const route = {
 } satisfies RouteDefinition;
 
 export default function Dashboard() {
-  const { capabilities } = usePlatform();
+  const { capabilities, user } = usePlatform();
   // Gate the EXPERIMENTAL plugin inbox surface on `experimental.plugins`. Off by
   // default in every deployment: with the flag off no plugin inbox runtime is
   // loaded, no `plugin.inbox.state` stream is opened, and no plugin card is
@@ -38,6 +38,13 @@ export default function Dashboard() {
   const pluginsEnabled = () => capabilities().experimentalPlugins === true;
   const pluginInboxUrl = () => capabilities().pluginInboxUrl ?? '/api/v1/plugin/inbox';
   const pluginEventsUrl = () => capabilities().pluginEventsUrl ?? '/api/v1/plugin/events';
+  // The authenticated viewer's tenant, resolved by `/api/v1/user/me` — the exact
+  // key the server authorizes the plugin stream against (its injected
+  // `TenantContext`). Emitted as `tenantId`; `orgId` is the same identity
+  // (`org_members.org_id` references `tenants(id)`) and kept as a fallback. Sent
+  // so the server binds the inbox stream to the viewer's tenant; absent for
+  // single-tenant / unauthenticated viewers ⇒ default path unchanged.
+  const pluginTenant = () => user()?.tenantId ?? user()?.orgId;
 
   const [searchParams] = useSearchParams();
   const tenantId = () => {
@@ -126,13 +133,16 @@ export default function Dashboard() {
         content="Create and manage AI agent coding sessions with real-time monitoring"
       />
       <Show when={pluginsEnabled()}>
-        <LivePluginInbox inboxUrl={pluginInboxUrl()} eventsUrl={pluginEventsUrl()} />
+        <LivePluginInbox
+          inboxUrl={pluginInboxUrl()}
+          eventsUrl={pluginEventsUrl()}
+          tenant={pluginTenant()}
+        />
       </Show>
       <Show
         when={tasksData() && sessionsData() && draftsData() && agentsData()}
         fallback={<DashboardLoading />}
       >
-
         <TaskFeed
           initialTasks={tasksData()!}
           initialSessions={sessionsData()!}

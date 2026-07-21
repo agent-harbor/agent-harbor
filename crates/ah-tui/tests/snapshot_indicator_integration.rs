@@ -1299,6 +1299,23 @@ enum ShimTraceValidation {
     TerminalMarker,
     GooseTerminalMarker,
     ToolResult,
+    /// Cursor routes read/list/search AND test-run operations through its
+    /// `shell` tool, which is conservatively classified `may_modify_fs=true`.
+    /// But `cursor-agent --print` surfaces protocol ToolResult events ONLY for
+    /// file edits (`file_editor`), never for `shell` invocations. So the shell
+    /// expected events are announced as modifying yet legitimately never
+    /// produce a ToolResult snapshot; only the file-edit expected events do.
+    /// The required-consumed prefix is therefore computed over the file-edit
+    /// (non-shell) expected events, and shell events are asserted to remain
+    /// unconsumed.
+    CursorToolResult,
+    /// Copilot's comprehensive scenario interleaves two snapshot mechanisms in
+    /// a single run: read/exec tools (`bash`, `view`) surface protocol
+    /// ToolResult snapshots, while native file operations (`apply_patch`)
+    /// surface COPILOT_NATIVE_FILE_TOOL terminal-marker snapshots. Validation
+    /// must accept BOTH kinds and require every modifying expected event to be
+    /// consumed through one path or the other.
+    CopilotFileToolAndToolResult,
     CodexTransparentMainToolResults,
 }
 
@@ -4966,7 +4983,7 @@ fn copilot_config() -> AgentTestConfig {
         stop_after_expected_snapshots: false,
         settle_after_expected_snapshots_ms: 2_000,
         initial_recorder_input: None,
-        shim_trace_validation: Some(ShimTraceValidation::TerminalMarker),
+        shim_trace_validation: Some(ShimTraceValidation::CopilotFileToolAndToolResult),
         recording_position_validation: Some(RecordingPositionValidation::CopilotTerminalMarkers),
         force_non_interactive: true,
         no_monitoring: false,
@@ -5022,9 +5039,12 @@ fn gemini_tui_config() -> AgentTestConfig {
         api_key_env: "GEMINI_API_KEY",
         api_key: "test-key-main_agent",
         extra_env: vec![
-            // Give the TUI a short window to redraw the completed tool block
-            // before the protocol ToolResult snapshot is recorded.
-            ("AH_TOOL_RESULT_SNAPSHOT_DELAY_MS", "6000"),
+            // Capture the protocol ToolResult snapshot event-driven: exactly when
+            // the completed `✓ WriteFile …` block renders in the TUI transcript
+            // (mirroring the Codex TUI tool-boundary path), instead of after a
+            // fixed wall-clock delay that lets the long transcript scroll the
+            // durable marker out of re-anchoring range.
+            ("AH_GEMINI_TUI_TOOL_BOUNDARY_SNAPSHOTS", "1"),
         ],
         model: Some("gemini-2.5-flash"),
         expected_min_snapshots: 1,
@@ -5074,7 +5094,7 @@ fn cursor_config() -> AgentTestConfig {
         stop_after_expected_snapshots: false,
         settle_after_expected_snapshots_ms: 2_000,
         initial_recorder_input: None,
-        shim_trace_validation: Some(ShimTraceValidation::ToolResult),
+        shim_trace_validation: Some(ShimTraceValidation::CursorToolResult),
         // Cursor `--print` currently reports successful file edits through
         // protocol ToolResult events, but it does not render durable completed
         // file-operation rows in the terminal transcript for placement checks.
@@ -5119,7 +5139,7 @@ fn cursor_tui_config() -> AgentTestConfig {
             text: STRING_HELPERS_ALL_EVENTS_PROMPT,
             delay_ms: 2_500,
         }),
-        shim_trace_validation: Some(ShimTraceValidation::ToolResult),
+        shim_trace_validation: Some(ShimTraceValidation::CursorToolResult),
         // Cursor Agent 2026.02.27's regular TUI renders final assistant/status
         // text, but not durable completed write/edit rows. Keep validation at
         // the protocol ToolResult boundary until the native TUI exposes rows
@@ -6214,6 +6234,121 @@ fn validate_shim_trace_log(
                 diagnostic()
             );
         }
+        ShimTraceValidation::CursorToolResult => {
+            anyhow::ensure!(
+                accepted_tool_result_count >= expected_min_snapshots,
+                "expected at least {expected_min_snapshots} accepted tool-result snapshots, observed {accepted_tool_result_count}\n{}",
+                diagnostic()
+            );
+            anyhow::ensure!(
+                accepted.is_empty(),
+                "cursor tool-result validation expects no accepted direct-child command snapshots, observed {}\n{}",
+                accepted.len(),
+                diagnostic()
+            );
+            anyhow::ensure!(
+                accepted_file_write_count == 0,
+                "cursor tool-result validation expects no accepted FILE_WRITE snapshots, observed {accepted_file_write_count}\n{}",
+                diagnostic()
+            );
+            anyhow::ensure!(
+                accepted_terminal_marker_count == 0,
+                "cursor tool-result validation expects no accepted terminal-marker snapshots, observed {accepted_terminal_marker_count}\n{}",
+                diagnostic()
+            );
+            anyhow::ensure!(
+                observed_snapshot_count >= accepted_tool_result_count,
+                "status-bar snapshot count {observed_snapshot_count} is lower than accepted tool-result snapshots {accepted_tool_result_count}\n{}",
+                diagnostic()
+            );
+            // Cursor surfaces protocol ToolResults only for file edits. Its
+            // `shell` expected events (read/list/search and test runs) never
+            // produce a ToolResult snapshot, so they must NOT be part of the
+            // required-consumed prefix. Compute the required prefix over the
+            // file-editing (non-shell) expected events instead.
+            let required_file_edit_ids = expected_modify_tools
+                .iter()
+                .zip(expected_tool_result_ids.iter())
+                .filter(|(tool, _)| tool.as_str() != "shell")
+                .map(|(_, id)| id.clone())
+                .take(expected_min_snapshots)
+                .collect::<Vec<_>>();
+            anyhow::ensure!(
+                required_file_edit_ids.len() == expected_min_snapshots,
+                "cursor tool-result validation expected at least {expected_min_snapshots} file-edit (non-shell) expected events, observed {}\n{}",
+                required_file_edit_ids.len(),
+                diagnostic()
+            );
+            let missing_required_tool_results = required_file_edit_ids
+                .iter()
+                .filter(|id| !accepted_tool_result_ids.contains(*id))
+                .cloned()
+                .collect::<Vec<_>>();
+            anyhow::ensure!(
+                missing_required_tool_results.is_empty(),
+                "cursor tool-result validation did not consume all required file-edit expected events; missing={missing_required_tool_results:?}\n{}",
+                diagnostic()
+            );
+            // The shell expected events must remain unconsumed — cursor never
+            // surfaces them as protocol ToolResults. If that changes, the
+            // scenario/protocol drifted and the contract must be revisited.
+            let accepted_shell_ids = expected_modify_tools
+                .iter()
+                .zip(expected_tool_result_ids.iter())
+                .filter(|(tool, id)| {
+                    tool.as_str() == "shell" && accepted_tool_result_ids.contains(*id)
+                })
+                .map(|(_, id)| id.clone())
+                .collect::<Vec<_>>();
+            anyhow::ensure!(
+                accepted_shell_ids.is_empty(),
+                "cursor shell expected events unexpectedly produced accepted tool-result snapshots: {accepted_shell_ids:?}\n{}",
+                diagnostic()
+            );
+        }
+        ShimTraceValidation::CopilotFileToolAndToolResult => {
+            // Copilot interleaves protocol tool-result snapshots (read/exec
+            // tools: `bash`, `view`) with native-file-tool terminal markers
+            // (`apply_patch`). Both kinds legitimately occur in one run; the
+            // shared pending-expected counter is decremented by whichever path
+            // captures each event.
+            anyhow::ensure!(
+                accepted_copilot_terminal_marker_count >= expected_min_snapshots,
+                "expected at least {expected_min_snapshots} accepted Copilot terminal-marker snapshots, observed {accepted_copilot_terminal_marker_count}\n{}",
+                diagnostic()
+            );
+            anyhow::ensure!(
+                accepted_tool_result_count > 0,
+                "Copilot mixed validation expected interleaved tool-result snapshots from read/exec tools, observed none\n{}",
+                diagnostic()
+            );
+            anyhow::ensure!(
+                accepted_goose_terminal_marker_count == 0,
+                "Copilot mixed validation must not accept Goose terminal markers, observed {accepted_goose_terminal_marker_count}\n{}",
+                diagnostic()
+            );
+            anyhow::ensure!(
+                accepted.is_empty(),
+                "Copilot mixed validation expects no accepted direct-child command snapshots, observed {}\n{}",
+                accepted.len(),
+                diagnostic()
+            );
+            anyhow::ensure!(
+                accepted_file_write_count == 0,
+                "Copilot mixed validation expects no accepted FILE_WRITE snapshots, observed {accepted_file_write_count}\n{}",
+                diagnostic()
+            );
+            anyhow::ensure!(
+                observed_snapshot_count >= accepted_terminal_marker_count + accepted_tool_result_count,
+                "status-bar snapshot count {observed_snapshot_count} is lower than accepted mixed snapshots {}\n{}",
+                accepted_terminal_marker_count + accepted_tool_result_count,
+                diagnostic()
+            );
+            // Every modifying expected event must reach ACCEPTED through one
+            // path or the other. The generic post-match assertion enforces
+            // `pending_expected_events == 0` for this mode (it is not in the
+            // prefix-bounded skip set), locking in full consumption.
+        }
         ShimTraceValidation::CodexTransparentMainToolResults => {
             // Sequence of ToolResult IDs the trace pipeline accepts for the
             // codex_all_events.yaml scenario. The deterministic pre-handoff
@@ -6447,7 +6582,10 @@ fn validate_shim_trace_log(
             validation,
             ShimTraceValidation::CodexTransparentMainToolResults
         )
-        || (matches!(validation, ShimTraceValidation::ToolResult) && expected_min_snapshots > 0);
+        || (matches!(validation, ShimTraceValidation::ToolResult) && expected_min_snapshots > 0)
+        // Cursor's shell expected events never produce ToolResult snapshots, so
+        // they remain pending after the file-edit prefix is consumed.
+        || matches!(validation, ShimTraceValidation::CursorToolResult);
     if !skip_pending_assertion {
         anyhow::ensure!(
             pending_expected_events == 0,
@@ -6997,6 +7135,127 @@ fn validates_cursor_tool_result_trace_log() -> anyhow::Result<()> {
     )?;
 
     validate_shim_trace_log(&fixture.path, 2, 2, ShimTraceValidation::ToolResult)
+}
+
+/// Cursor's enriched comprehensive scenario front-loads read/list/search shells
+/// (routed through the `shell` tool, `may_modify_fs=true`) that `cursor-agent
+/// --print` never surfaces as protocol ToolResults, then performs the file
+/// edits that DO surface ToolResults, then trailing test-run shells. The
+/// `CursorToolResult` mode must consume the file-edit prefix without requiring
+/// the leading shells to produce snapshots.
+#[test]
+fn validates_cursor_tool_result_trace_log_with_leading_shell_reads() -> anyhow::Result<()> {
+    let log = SnapshotRegressionLog::new("cursor-tool-result-leading-shell-reads")?;
+    log.replace(
+        "\
+[expected #001] EXPECTED tool=shell id=cursor-shell-ls may_modify_fs=true pending=1
+[expected #002] EXPECTED tool=shell id=cursor-shell-cat-config may_modify_fs=true pending=2
+[expected #003] EXPECTED tool=shell id=cursor-shell-grep may_modify_fs=true pending=3
+[expected #004] EXPECTED tool=write_file id=cursor-write-strings may_modify_fs=true pending=4
+[expected #005] TOOL_RESULT tool=write_file id=cursor-write-strings ACCEPTED(pending_remaining=3)
+[expected #006] EXPECTED tool=write_file id=cursor-edit-strings may_modify_fs=true pending=4
+[expected #007] TOOL_RESULT tool=write_file id=cursor-edit-strings ACCEPTED(pending_remaining=3)
+[expected #008] EXPECTED tool=shell id=cursor-shell-test-all may_modify_fs=true pending=4
+[expected #009] EXPECTED tool=shell id=cursor-shell-test-strings may_modify_fs=true pending=5
+",
+    );
+
+    validate_shim_trace_log(&log.path, 2, 2, ShimTraceValidation::CursorToolResult)
+        .with_context(|| log.hint())
+}
+
+/// Regression guard: if cursor's leading file edit (the first non-shell expected
+/// event) fails to produce a ToolResult snapshot, the required file-edit prefix
+/// must not be silently satisfied by a later edit.
+#[test]
+fn rejects_cursor_tool_result_trace_log_missing_file_edit_prefix() -> anyhow::Result<()> {
+    let log = SnapshotRegressionLog::new("cursor-tool-result-missing-file-edit-prefix")?;
+    // Three file edits; the FIRST (cursor-write-a) never produces a ToolResult,
+    // but the later two do. The accepted count (2) meets the floor, yet the
+    // required prefix over the first two non-shell edits (a, b) is unsatisfied
+    // because `a` was dropped — this must be rejected, not masked by `c`.
+    log.replace(
+        "\
+[expected #001] EXPECTED tool=shell id=cursor-shell-ls may_modify_fs=true pending=1
+[expected #002] EXPECTED tool=write_file id=cursor-write-a may_modify_fs=true pending=2
+[expected #003] EXPECTED tool=write_file id=cursor-write-b may_modify_fs=true pending=3
+[expected #004] TOOL_RESULT tool=write_file id=cursor-write-b ACCEPTED(pending_remaining=2)
+[expected #005] EXPECTED tool=write_file id=cursor-write-c may_modify_fs=true pending=3
+[expected #006] TOOL_RESULT tool=write_file id=cursor-write-c ACCEPTED(pending_remaining=2)
+",
+    );
+
+    let err = validate_shim_trace_log(&log.path, 2, 2, ShimTraceValidation::CursorToolResult)
+        .expect_err("cursor validation must reject a dropped file-edit prefix snapshot");
+    assert!(
+        err.to_string().contains("did not consume all required file-edit expected events"),
+        "unexpected error: {err:#}\n{}",
+        log.hint()
+    );
+    Ok(())
+}
+
+/// Copilot's comprehensive scenario interleaves protocol ToolResult snapshots
+/// (read/exec tools `bash`/`view`) with COPILOT_NATIVE_FILE_TOOL terminal-marker
+/// snapshots (`apply_patch`). The mixed mode must accept both, decrementing the
+/// shared pending-expected counter along either path, and require every
+/// modifying expected event to reach ACCEPTED.
+#[test]
+fn validates_copilot_mixed_file_tool_and_tool_result_trace_log() -> anyhow::Result<()> {
+    let log = SnapshotRegressionLog::new("copilot-mixed-file-tool-and-tool-result")?;
+    log.replace(
+        "\
+[expected #001] EXPECTED tool=bash id=copilot-bash-ls may_modify_fs=true pending=1
+[expected #002] TOOL_RESULT tool=bash id=copilot-bash-ls ACCEPTED(pending_remaining=0)
+[expected #003] EXPECTED tool=view id=copilot-view-config may_modify_fs=true pending=1
+[expected #004] TOOL_RESULT tool=view id=copilot-view-config ACCEPTED(pending_remaining=0)
+[expected #005] EXPECTED tool=bash id=copilot-bash-grep may_modify_fs=true pending=1
+[expected #006] TOOL_RESULT tool=bash id=copilot-bash-grep ACCEPTED(pending_remaining=0)
+[expected #007] EXPECTED tool=view id=copilot-view-lib may_modify_fs=true pending=1
+[expected #008] TOOL_RESULT tool=view id=copilot-view-lib ACCEPTED(pending_remaining=0)
+[expected #009] EXPECTED tool=apply_patch id=copilot-write-strings may_modify_fs=true pending=1
+[terminal-marker] COPILOT_NATIVE_FILE_TOOL line=\"└ Create src/strings.rs\" ACCEPTED(pending_remaining=0)
+[expected #011] EXPECTED tool=apply_patch id=copilot-edit-strings may_modify_fs=true pending=1
+[expected #013] EXPECTED tool=apply_patch id=copilot-edit-lib may_modify_fs=true pending=2
+[terminal-marker] COPILOT_NATIVE_FILE_TOOL line=\"└ Edit src/strings.rs\" ACCEPTED(pending_remaining=1)
+[terminal-marker] COPILOT_NATIVE_FILE_TOOL line=\"└ Edit src/lib.rs\" ACCEPTED(pending_remaining=0)
+[expected #015] EXPECTED tool=bash id=copilot-bash-test-all may_modify_fs=true pending=1
+[expected #016] TOOL_RESULT tool=bash id=copilot-bash-test-all ACCEPTED(pending_remaining=0)
+[expected #017] EXPECTED tool=bash id=copilot-bash-test-strings may_modify_fs=true pending=1
+[expected #018] TOOL_RESULT tool=bash id=copilot-bash-test-strings ACCEPTED(pending_remaining=0)
+",
+    );
+
+    // 9 modifying expected events: 6 consumed via tool-result, 3 via terminal
+    // marker. observed_snapshot_count (9) equals the sum of both kinds.
+    validate_shim_trace_log(&log.path, 2, 9, ShimTraceValidation::CopilotFileToolAndToolResult)
+        .with_context(|| log.hint())
+}
+
+/// Regression guard: the mixed copilot mode must reject a trace where a
+/// modifying expected event is left unconsumed by both snapshot paths.
+#[test]
+fn rejects_copilot_mixed_trace_log_with_unconsumed_expected_event() -> anyhow::Result<()> {
+    let log = SnapshotRegressionLog::new("copilot-mixed-unconsumed-expected")?;
+    log.replace(
+        "\
+[expected #001] EXPECTED tool=bash id=copilot-bash-ls may_modify_fs=true pending=1
+[expected #002] TOOL_RESULT tool=bash id=copilot-bash-ls ACCEPTED(pending_remaining=0)
+[expected #003] EXPECTED tool=apply_patch id=copilot-write-strings may_modify_fs=true pending=1
+[terminal-marker] COPILOT_NATIVE_FILE_TOOL line=\"└ Create src/strings.rs\" ACCEPTED(pending_remaining=0)
+[expected #005] EXPECTED tool=apply_patch id=copilot-edit-strings may_modify_fs=true pending=1
+",
+    );
+
+    let err =
+        validate_shim_trace_log(&log.path, 1, 2, ShimTraceValidation::CopilotFileToolAndToolResult)
+            .expect_err("copilot mixed validation must reject an unconsumed expected event");
+    assert!(
+        err.to_string().contains("did not consume all modifying expected events"),
+        "unexpected error: {err:#}\n{}",
+        log.hint()
+    );
+    Ok(())
 }
 
 #[test]
