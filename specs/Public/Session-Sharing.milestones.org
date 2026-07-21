@@ -293,11 +293,24 @@
       dispatch/await + parked-requester resume for the *held* cross-agent message is now
       wired at this handler (item A9, below); what remains is the live =Directory=
       population (item A8), which also gates the outbound human-recipient leg of A9.
-    - **Directory population from live systems (item A8).** =Directory::resolve= is real and
-      tested, but nothing yet snapshots it from =GET /tasks/{id}/sessions= (task-DAG
-      peers), the =ah-local-db= executor-features store (=find_executors_by_feature=),
-      and an org-context source. The resolver consumes those snapshots; the population
-      glue is the seam.
+    - **Directory population from live systems (item A8) — DONE.** =Directory::resolve=
+      now consumes a LIVE-backed snapshot: =crates/ah-rest-server/src/cross_agent_directory.rs=
+      composes the three named sources behind a fakeable =DirectorySources= trait with a
+      production =LiveDirectorySources= wired off =AppState= — task-DAG peers from the
+      session store (=SessionStore::list_sessions_for_tenant=, the backing of
+      =GET /tasks/{id}/sessions=), capability agents from the =ah-local-db= executor-features
+      store (=list_known_executors= + =list_for_executor= over the same table
+      =find_executors_by_feature= queries, each executor snapshotted with its advertised
+      =FeatureDescriptor=s so =os=windows= / =engines=chromium= queries match), and org
+      members from Organizational Context (=ah_org_context::load_for_workspace= →
+      =org_members_from_context=: people, roles, first bound chat channel; unreachable when
+      they have no channel/account). =populate_directory= / =resolve_recipient= are the
+      end-to-end "descriptor → concrete targets" seam the outbound path calls. The
+      standing-agent leg (responsibility-labelled deployment/service agents) has no live
+      source in M3 and is left empty (documented follow-up: Delegated-Agent purposes /
+      Scheduled-Task owners). Covered by unit tests exercising each recipient kind against
+      the live-population path with fakes, the org-context projection, and session
+      reachability (=cross_agent_directory::tests=).
     - **Org-context grant source — DONE (org-context S1–S4).** =evaluate_message_policy=
       takes the granted request-category set as an input, and that input now comes
       from the real =.ah/org/org.toml=: the =ah-org-context= crate
@@ -327,11 +340,17 @@
       =a9_await_held_message_dispatches_and_resumes_requester_on_approval= and
       =a9_immediately_delivered_message_does_not_park= in
       =crates/ah-rest-server/tests/session_sharing_moderated_m9.rs=.
-      *Remaining, coupled to A8:* the OUTBOUND human-recipient bridge — a message to a
-      *person on their channel* (=cross_agent_human::human_message_request= →
+      *Remaining:* the OUTBOUND human-recipient bridge — a message to a *person on their
+      channel* (=cross_agent_human::human_message_request= →
       =BasicNotificationRouter.publish_and_await= over the persistent store, reply returned
-      via =Session::deliver_as=) — still needs the live =Directory= population (item A8) to
-      resolve the recipient before it can be wired into an outbound server handler.
+      via =Session::deliver_as=). Its former blocker (item A8, the live =Directory=
+      population) is now cleared: =cross_agent_directory::resolve_recipient= resolves a
+      =by_role= / =by_responsibility= descriptor to the real person target off =AppState=.
+      What remains is standing up the outbound server handler that carries a recipient
+      DESCRIPTOR (the current =POST /sessions/{id}/messages= is the INBOUND leg, targeting a
+      known session; the outbound descriptor-addressed endpoint + request shape is the
+      larger subsystem still to build), then feeding the resolved human into the human
+      bridge above.
     - **Under-granted / advisory approval routing to the real queue.** The policy
       *decides* HoldForApproval and names the approver/Manager route; delivering the
       held proposal into the moderated-driving approval queue is M9 work
