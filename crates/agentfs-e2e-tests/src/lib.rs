@@ -114,6 +114,7 @@ fn remove_env_var(key: &str) {
 #[allow(dead_code)]
 fn execute_test_scenario(
     socket_path: &std::path::Path,
+    workspace_root: &std::path::Path,
     command: &str,
     args: &[&str],
 ) -> std::process::ExitStatus {
@@ -130,6 +131,7 @@ fn execute_test_scenario(
     let mut cmd = Command::new(&helper);
     cmd.env(PRELOAD_ENV, find_shim_path())
         .env("AGENTFS_INTERPOSE_SOCKET", socket_path)
+        .env("AGENTFS_INTERPOSE_WORKSPACE_ROOT", workspace_root)
         .env("AGENTFS_INTERPOSE_ALLOWLIST", "*")
         .env("AGENTFS_INTERPOSE_LOG", "1")
         .env("AGENTFS_INTERPOSE_FAIL_FAST", "1")
@@ -165,10 +167,11 @@ fn execute_test_scenario(
 #[allow(dead_code)]
 fn execute_test_scenario(
     socket_path: &std::path::Path,
+    workspace_root: &std::path::Path,
     command: &str,
     args: &[&str],
 ) -> std::process::ExitStatus {
-    let _ = (socket_path, command, args);
+    let _ = (socket_path, workspace_root, command, args);
     unimplemented!("agentfs interpose test scenarios are only supported on macOS and Linux");
 }
 
@@ -182,6 +185,7 @@ fn execute_test_scenario(
 #[allow(dead_code)]
 fn run_scenario_capture(
     socket_path: &std::path::Path,
+    workspace_root: &std::path::Path,
     command: &str,
     args: &[&str],
     remote: bool,
@@ -191,6 +195,7 @@ fn run_scenario_capture(
     let mut cmd = Command::new(&helper);
     cmd.env(PRELOAD_ENV, find_shim_path())
         .env("AGENTFS_INTERPOSE_SOCKET", socket_path)
+        .env("AGENTFS_INTERPOSE_WORKSPACE_ROOT", workspace_root)
         .env("AGENTFS_INTERPOSE_ALLOWLIST", "*")
         .env("AGENTFS_INTERPOSE_LOG", "1")
         .env("AGENTFS_INTERPOSE_FAIL_FAST", "1");
@@ -709,8 +714,12 @@ mod tests {
         // Execute the test scenario - the helper binary tests file operations
         // File operations may fail due to FsCore/real filesystem disconnect, but interposition works
         let small_file = test_dir.join("small.txt");
-        let status =
-            execute_test_scenario(socket_path, "basic-open", &[small_file.to_str().unwrap()]);
+        let status = execute_test_scenario(
+            socket_path,
+            &test_dir,
+            "basic-open",
+            &[small_file.to_str().unwrap()],
+        );
 
         // The test should complete - file operations may fail but interposition should work
         // We accept both success and failure with exit code 1 (from file access issues)
@@ -824,8 +833,12 @@ mod tests {
         let _file1 = test_dir.join("file1.txt");
         let _file2 = test_dir.join("file2.txt");
         let _file3 = test_dir.join("file3.txt");
-        let status =
-            execute_test_scenario(socket_path, "directory-ops", &[test_dir.to_str().unwrap()]);
+        let status = execute_test_scenario(
+            socket_path,
+            &test_dir,
+            "directory-ops",
+            &[test_dir.to_str().unwrap()],
+        );
 
         // Verify the helper program executed successfully
         assert!(status.success(), "Directory operations test should succeed");
@@ -936,8 +949,12 @@ mod tests {
 
         // Execute the test scenario - the helper binary tests readlink interposition
         // Readlink interposition may have issues, but the test verifies shim loading
-        let status =
-            execute_test_scenario(socket_path, "readlink-test", &["/nonexistent-symlink.txt"]);
+        let status = execute_test_scenario(
+            socket_path,
+            &test_dir,
+            "readlink-test",
+            &["/nonexistent-symlink.txt"],
+        );
 
         // The test should complete - readlink interposition may fail but shim should load
         // We accept both success and failure with exit code 1 (from interposition issues)
@@ -1024,8 +1041,12 @@ mod tests {
         let socket_path = daemon_handle.socket_path();
 
         // Execute the test scenario - the helper binary tests metadata operations
-        let status =
-            execute_test_scenario(socket_path, "metadata-ops", &[test_dir.to_str().unwrap()]);
+        let status = execute_test_scenario(
+            socket_path,
+            &test_dir,
+            "metadata-ops",
+            &[test_dir.to_str().unwrap()],
+        );
 
         // The test should succeed - all metadata operations should work through interposition
         assert!(status.success(), "Metadata operations test should succeed");
@@ -1101,8 +1122,12 @@ mod tests {
         let socket_path = daemon_handle.socket_path();
 
         // Execute the test scenario - the helper binary tests namespace mutation operations
-        let status =
-            execute_test_scenario(socket_path, "namespace-ops", &[test_dir.to_str().unwrap()]);
+        let status = execute_test_scenario(
+            socket_path,
+            &test_dir,
+            "namespace-ops",
+            &[test_dir.to_str().unwrap()],
+        );
 
         // The test should succeed - all namespace operations should work through interposition
         assert!(status.success(), "Namespace operations test should succeed");
@@ -4158,8 +4183,13 @@ mod tests {
         wait_for_socket(local_daemon.socket_path());
         let local_args = mk_args(&local_test);
         let local_arg_refs: Vec<&str> = local_args.iter().map(|s| s.as_str()).collect();
-        let local_out =
-            run_scenario_capture(local_daemon.socket_path(), command, &local_arg_refs, false);
+        let local_out = run_scenario_capture(
+            local_daemon.socket_path(),
+            &local_test,
+            command,
+            &local_arg_refs,
+            false,
+        );
 
         // Remote (FD-less) run.
         let remote_dir = tempdir().unwrap();
@@ -4169,8 +4199,13 @@ mod tests {
         wait_for_socket(remote_daemon.socket_path());
         let remote_args = mk_args(&remote_test);
         let remote_arg_refs: Vec<&str> = remote_args.iter().map(|s| s.as_str()).collect();
-        let remote_out =
-            run_scenario_capture(remote_daemon.socket_path(), command, &remote_arg_refs, true);
+        let remote_out = run_scenario_capture(
+            remote_daemon.socket_path(),
+            &remote_test,
+            command,
+            &remote_arg_refs,
+            true,
+        );
 
         let local_stdout = String::from_utf8_lossy(&local_out.stdout).to_string();
         let remote_stdout = String::from_utf8_lossy(&remote_out.stdout).to_string();
@@ -4257,6 +4292,7 @@ mod tests {
         let mp = remote_test.join("mmap.bin").to_string_lossy().to_string();
         let remote_out = run_scenario_capture(
             remote_daemon.socket_path(),
+            &remote_test,
             "m2-unsupported-mmap",
             &[&mp],
             true,
@@ -4292,6 +4328,7 @@ mod tests {
         let lmp = local_test.join("mmap.bin").to_string_lossy().to_string();
         let local_out = run_scenario_capture(
             local_daemon.socket_path(),
+            &local_test,
             "m2-unsupported-mmap",
             &[&lmp],
             false,
@@ -4349,8 +4386,13 @@ mod tests {
         let remote_daemon = start_daemon_with_mode(BackstoreMode::InMemory, &remote_test);
         wait_for_socket(remote_daemon.socket_path());
         let rw = remote_test.join("rw.bin").to_string_lossy().to_string();
-        let remote_out =
-            run_scenario_capture(remote_daemon.socket_path(), "m2-rw-roundtrip", &[&rw], true);
+        let remote_out = run_scenario_capture(
+            remote_daemon.socket_path(),
+            &remote_test,
+            "m2-rw-roundtrip",
+            &[&rw],
+            true,
+        );
         let remote_stderr = String::from_utf8_lossy(&remote_out.stderr).to_string();
         assert!(
             remote_out.status.success(),
@@ -4373,6 +4415,7 @@ mod tests {
         let lrw = local_test.join("rw.bin").to_string_lossy().to_string();
         let local_out = run_scenario_capture(
             local_daemon.socket_path(),
+            &local_test,
             "m2-rw-roundtrip",
             &[&lrw],
             false,
