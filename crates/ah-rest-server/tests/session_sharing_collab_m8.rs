@@ -326,6 +326,7 @@ async fn test_co_driver_messages_delivered_in_order() {
 
     let _ = post_input(
         Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
         State(state.clone()),
         Path(session_id.clone()),
         Json(owner_input("start the parser refactor")),
@@ -346,6 +347,7 @@ async fn test_co_driver_messages_delivered_in_order() {
 
     let _ = post_input(
         Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
         State(state.clone()),
         Path(session_id.clone()),
         Json(owner_input("then run the tests")),
