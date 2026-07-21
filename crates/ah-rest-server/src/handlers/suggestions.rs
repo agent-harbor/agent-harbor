@@ -399,6 +399,52 @@ fn approver_identity(principal: &RequestPrincipal, headers: &HeaderMap) -> (Stri
     (id, name)
 }
 
+// ── Approver routing (A2: escalation-chain resolution) ───────────────────────
+
+/// The fixed approver role used when no org escalation chain resolves — the
+/// solo / OSS default that preserves pre-A2 (Session-Sharing M9) behavior.
+const FALLBACK_APPROVER_ROLE: &str = "session_approver";
+
+/// Resolve the approver route for a held proposal from the workspace's org
+/// `[escalation]` chain (`Organizational-Context.md` §"[escalation]", A2).
+///
+/// Returns `(primary_role, chain)` where `primary_role` is the first role in the
+/// proposal category's escalation chain and `chain` is the full ordered list of
+/// roles to ask (first reachable wins). When there is no `.ah/org/` (solo), no
+/// `[escalation]` block, or the category resolves to an empty chain, returns the
+/// fixed [`FALLBACK_APPROVER_ROLE`] with an empty chain — so solo behavior is
+/// unchanged. Best-effort and fail-open: any load/resolve error also falls back.
+async fn resolve_approver_route(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    rec: &SessionSuggestionRecord,
+) -> (String, Vec<String>) {
+    let fallback = (FALLBACK_APPROVER_ROLE.to_string(), Vec::new());
+    let Ok(internal) = require_tenant_session(state, tenant_ctx, session_id).await else {
+        return fallback;
+    };
+    let root = std::path::Path::new(internal.session.workspace.mount_path.as_str());
+    let Ok(Some(ctx)) = ah_org_context::load_for_workspace(root) else {
+        // No `.ah/org/` (solo) or an unreadable/malformed doc: fail open to the
+        // fixed approver role.
+        return fallback;
+    };
+    // A generic follow-up (no named category) is a steering proposal ⇒ the
+    // `task.steer` default, matching `submit_suggestion`'s category derivation.
+    let category = rec
+        .category
+        .as_deref()
+        .and_then(RequestCategory::parse)
+        .unwrap_or(RequestCategory::TaskSteer);
+    let chain: Vec<String> =
+        ctx.escalation_chain(category).into_iter().map(str::to_string).collect();
+    match chain.first() {
+        Some(primary) => (primary.clone(), chain),
+        None => fallback,
+    }
+}
+
 // ── Notification publish (best-effort) ───────────────────────────────────────
 
 /// Publish a `DraftApproval`-kind notification for a pending proposal to the
@@ -432,13 +478,35 @@ async fn publish_pending_notification(
         "suggester_id".into(),
         serde_json::Value::String(rec.suggester_id.clone()),
     );
+
+    // A2: resolve the approver route from the org's `[escalation]` chain for the
+    // proposal's request category (category-specific → `default` → none), so the
+    // notification goes to whoever the org actually designates as the approver —
+    // not a fixed role. Solo / no-org-context (and an org with no `[escalation]`
+    // block) falls back to the pre-A2 fixed `session_approver` role, so
+    // single-user behavior is unchanged.
+    let (approver_role, escalation_chain) =
+        resolve_approver_route(state, tenant_ctx, session_id, rec).await;
+    // Carry the FULL ordered chain so downstream notification dispatch (A9) can
+    // widen from the primary approver to the fallbacks — the primary role drives
+    // the recipient; the remaining hops are preserved, not lost.
+    if !escalation_chain.is_empty() {
+        extras.insert(
+            "escalation_chain".into(),
+            serde_json::Value::Array(
+                escalation_chain.iter().map(|r| serde_json::Value::String(r.clone())).collect(),
+            ),
+        );
+    }
+
     let notif = NewNotification {
-        // Route to whoever holds the approver role in the tenant — first
-        // reachable wins (the org escalation chain; the role name is the
-        // moderated-driving approver scope).
+        // Route to the primary approver in the org escalation chain (first
+        // reachable wins); the remaining chain rides along in `extras` for A9's
+        // dispatch to widen through. Absent an org escalation chain the fixed
+        // `session_approver` scope is used (solo / OSS default).
         recipient: NotificationRecipient::Role {
             tenant_id: tenant_ctx.tenant_id().as_str().to_string(),
-            role: "session_approver".to_string(),
+            role: approver_role,
         },
         kind: NotificationKind::DraftApproval,
         urgency: Urgency::Medium,

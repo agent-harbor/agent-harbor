@@ -1299,6 +1299,204 @@ async fn test_message_grant_set_sourced_from_resolver_not_header() {
     );
 }
 
+// ── A2: escalation-chain approver routing ────────────────────────────────────
+//
+// When a proposal is held for a human, the moderated-driving queue publishes a
+// `DraftApproval` notification. Pre-A2 the recipient role was a hardcoded
+// `session_approver`. A2 resolves the approver from the workspace org's
+// `[escalation]` chain for the proposal's request category, falling back to
+// `session_approver` only when no org escalation chain applies (solo default).
+
+/// A recording `NotificationRouter` that captures every published notification so
+/// a test can assert the approver route the queue selects.
+#[derive(Default)]
+struct RecordingNotifier {
+    published: Mutex<Vec<ah_notification_routing::NewNotification>>,
+}
+
+impl RecordingNotifier {
+    fn last(&self) -> ah_notification_routing::NewNotification {
+        self.published
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("a notification was published")
+    }
+}
+
+#[async_trait]
+impl ah_notification_routing::NotificationRouter for RecordingNotifier {
+    async fn publish(
+        &self,
+        notif: ah_notification_routing::NewNotification,
+    ) -> Result<ah_notification_routing::Notification, ah_notification_routing::RouterError> {
+        use ah_notification_routing::{Notification, NotificationRecipient, NotificationState};
+        let snapshot = notif.clone();
+        self.published.lock().unwrap().push(notif);
+        let tenant_id = match &snapshot.recipient {
+            NotificationRecipient::Role { tenant_id, .. } => tenant_id.clone(),
+            _ => "tenant".to_string(),
+        };
+        Ok(Notification {
+            id: uuid::Uuid::new_v4(),
+            tenant_id,
+            recipient: snapshot.recipient,
+            kind: snapshot.kind,
+            urgency: snapshot.urgency,
+            source: snapshot.source,
+            payload: snapshot.payload,
+            expect_response: snapshot.expect_response,
+            response_schema: snapshot.response_schema,
+            state: NotificationState::Completed,
+            created_at: chrono::Utc::now(),
+            expires_at: snapshot.expires_at,
+            completed_at: Some(chrono::Utc::now()),
+            correlation_id: snapshot.correlation_id,
+            idempotency_key: snapshot.idempotency_key,
+        })
+    }
+
+    async fn publish_and_await(
+        &self,
+        notif: ah_notification_routing::NewNotification,
+    ) -> Result<ah_notification_routing::ResolvedNotification, ah_notification_routing::RouterError>
+    {
+        // The moderated-driving queue only uses fire-and-forget `publish`.
+        self.published.lock().unwrap().push(notif);
+        Err(ah_notification_routing::RouterError::Cancelled(
+            "publish_and_await not used by the suggestion queue".to_string(),
+        ))
+    }
+}
+
+/// The role name on a published notification's recipient (panics if it is not a
+/// Role recipient).
+fn recipient_role(notif: &ah_notification_routing::NewNotification) -> String {
+    match &notif.recipient {
+        ah_notification_routing::NotificationRecipient::Role { role, .. } => role.clone(),
+        other => panic!("expected a Role recipient, got {other:?}"),
+    }
+}
+
+const ESCALATION_ORG: &str = r#"
+schema = "ah.org-context.v1"
+
+[[roles]]
+id = "product-owner"
+grants = ["task.steer", "product.decision"]
+
+[[roles]]
+id = "founder"
+grants = ["*"]
+
+[[people]]
+id = "paula"
+name = "Paula"
+roles = ["product-owner"]
+ah_user_ids = ["acct-paula"]
+
+[escalation]
+"product.decision" = ["product-owner", "founder"]
+default = ["founder"]
+"#;
+
+/// A2: a held proposal in an org with an `[escalation]` chain routes the approver
+/// notification to the resolved chain's PRIMARY role (`product-owner` for a
+/// `product.decision` proposal — first reachable wins), NOT the fixed
+/// `session_approver`, and carries the full ordered chain in `extras` so the
+/// downstream dispatch (A9) can widen through the fallbacks.
+#[tokio::test]
+async fn test_held_proposal_routes_to_org_escalation_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    write_org(dir.path(), ESCALATION_ORG);
+    let (mut state, _controller) = build_state_real_resolver().await;
+    let notifier = Arc::new(RecordingNotifier::default());
+    state.suggestion_notifier = Some(notifier.clone());
+    let session_id = create_session_with_workspace(&state, dir.path()).await;
+
+    // Tenant caller (default tenant, no principal) ⇒ unrestricted authority, but
+    // no approval policy ⇒ HoldForHuman: the proposal is held and a notification
+    // is published.
+    let (status, Json(resp)) = submit_suggestion(
+        Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
+        State(state.clone()),
+        Path(session_id.clone()),
+        Query(HashMap::new()),
+        HeaderMap::new(),
+        Json(SubmitSuggestionRequest {
+            input: "adopt the new API shape".into(),
+            display_name: Some("Owner".into()),
+            category: Some("product.decision".into()),
+        }),
+    )
+    .await
+    .expect("submit product.decision proposal");
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(
+        !resp.auto_approved,
+        "a proposal with no approval policy is held for a human"
+    );
+    assert_eq!(resp.suggestion.status, SuggestionStatus::Pending);
+
+    let notif = notifier.last();
+    assert_eq!(
+        recipient_role(&notif),
+        "product-owner",
+        "the approver route resolves to the escalation chain's primary role, \
+         not the fixed session_approver stand-in"
+    );
+    // The full ordered chain rides along for A9's dispatch to widen through.
+    let chain = notif.payload.extras.get("escalation_chain").expect("chain in extras");
+    assert_eq!(
+        chain,
+        &serde_json::json!(["product-owner", "founder"]),
+        "the full ordered escalation chain is preserved on the route"
+    );
+}
+
+/// A2 fallback: a held proposal in a workspace with NO `.ah/org/` context routes
+/// to the fixed `session_approver` role — solo behavior is unchanged.
+#[tokio::test]
+async fn test_held_proposal_without_org_context_falls_back_to_session_approver() {
+    // A workspace directory with NO `.ah/org/org.toml`.
+    let dir = tempfile::tempdir().unwrap();
+    let (mut state, _controller) = build_state_real_resolver().await;
+    let notifier = Arc::new(RecordingNotifier::default());
+    state.suggestion_notifier = Some(notifier.clone());
+    let session_id = create_session_with_workspace(&state, dir.path()).await;
+
+    let (status, Json(resp)) = submit_suggestion(
+        Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
+        State(state.clone()),
+        Path(session_id.clone()),
+        Query(HashMap::new()),
+        HeaderMap::new(),
+        Json(SubmitSuggestionRequest {
+            input: "adopt the new API shape".into(),
+            display_name: Some("Owner".into()),
+            category: Some("product.decision".into()),
+        }),
+    )
+    .await
+    .expect("submit proposal in solo workspace");
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(!resp.auto_approved, "no approval policy ⇒ held for a human");
+
+    let notif = notifier.last();
+    assert_eq!(
+        recipient_role(&notif),
+        "session_approver",
+        "with no org escalation chain the fixed approver role is preserved"
+    );
+    assert!(
+        notif.payload.extras.get("escalation_chain").is_none(),
+        "no escalation chain is carried when none is configured"
+    );
+}
+
 /// Current wall-clock seconds — the reaper sweep takes an injected `now` so a
 /// test can assert the delay transition without waiting on real time.
 fn now_secs() -> i64 {

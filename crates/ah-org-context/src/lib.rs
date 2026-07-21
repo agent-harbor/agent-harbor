@@ -62,7 +62,8 @@ pub struct OrgContext {
     /// The `[[people]]` table — people and the roles they hold.
     #[serde(default)]
     pub people: Vec<Person>,
-    /// The `[escalation]` block (parsed, not consumed here).
+    /// The `[escalation]` block. Consumed for approver routing via
+    /// [`OrgContext::escalation_chain`] / [`OrgContext::escalation_people`].
     #[serde(default)]
     pub escalation: Option<Escalation>,
     /// The `[spend]` block (parsed, not consumed here).
@@ -124,7 +125,7 @@ pub struct Person {
 }
 
 /// The `[escalation]` block: a per-category ordered list of roles to ask, plus a
-/// `default` chain. Parsed but not consumed at this stage.
+/// `default` chain. Consumed via [`OrgContext::escalation_chain`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Escalation {
     /// Category name → ordered list of roles to ask (first reachable wins).
@@ -438,6 +439,50 @@ impl OrgContext {
         )))
     }
 
+    /// The **escalation chain** for a request category: the ordered list of
+    /// ROLE ids to ask, first reachable wins ([`specs/Public/Organizational-Context.md`]
+    /// §"[escalation]": `category -> ordered list of roles to ask; first
+    /// reachable wins`, with a reserved `default` chain).
+    ///
+    /// Resolution follows the spec's fallback order: the category-specific
+    /// `[escalation]` entry when present (and non-empty), else the `default`
+    /// chain, else empty. A workspace with no `[escalation]` block — and the
+    /// solo / unrestricted context, which never carries one — resolves to an
+    /// empty chain, so callers fall back to their own default routing.
+    pub fn escalation_chain(&self, category: RequestCategory) -> Vec<&str> {
+        let Some(esc) = self.escalation.as_ref() else {
+            return Vec::new();
+        };
+        let chain = esc
+            .by_category
+            .get(category.as_str())
+            .filter(|c| !c.is_empty())
+            .unwrap_or(&esc.default);
+        chain.iter().map(String::as_str).collect()
+    }
+
+    /// Expand a category's [`escalation_chain`](Self::escalation_chain) of ROLE
+    /// ids into the ordered, de-duplicated list of PERSON ids who hold those
+    /// roles — the actual people to notify.
+    ///
+    /// Roles are visited in chain (priority) order and, within a role, people in
+    /// roster order; a person held by two chain roles appears once, at their
+    /// first (highest-priority) position. A role nobody holds contributes
+    /// nobody. Returns empty for a solo / unrestricted context (empty roster) or
+    /// an empty / unresolved chain.
+    pub fn escalation_people(&self, category: RequestCategory) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for role_id in self.escalation_chain(category) {
+            for person in &self.people {
+                let id = person.id.as_str();
+                if person.roles.iter().any(|r| r == role_id) && !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+        out
+    }
+
     /// The first person whose `ah_user_ids` contains `ah_user_id` (the primary
     /// identity match).
     pub fn person_for_account(&self, ah_user_id: &str) -> Option<&str> {
@@ -641,6 +686,86 @@ product-owner = { monthly_usd = 500 }
         assert_eq!(
             spend.0.get("product-owner").unwrap().monthly_usd,
             MonthlyUsd::Amount(500.0)
+        );
+    }
+
+    #[test]
+    fn escalation_chain_category_default_and_none() {
+        let ctx = parse(FULL).unwrap();
+
+        // A category with a specific `[escalation]` entry resolves to that
+        // ordered role chain.
+        assert_eq!(
+            ctx.escalation_chain(RequestCategory::ProductDecision),
+            vec!["product-owner", "founder"]
+        );
+        assert_eq!(
+            ctx.escalation_chain(RequestCategory::SpendApprove),
+            vec!["founder"]
+        );
+
+        // A category with NO specific entry falls back to the `default` chain.
+        assert_eq!(
+            ctx.escalation_chain(RequestCategory::TaskSteer),
+            vec!["founder"]
+        );
+
+        // An org with no `[escalation]` block at all resolves to an empty chain,
+        // and so does the solo / unrestricted context.
+        let no_esc = parse(
+            r#"schema = "ah.org-context.v1"
+[[roles]]
+id = "founder"
+grants = ["*"]
+"#,
+        )
+        .unwrap();
+        assert!(no_esc.escalation_chain(RequestCategory::ProductDecision).is_empty());
+        assert!(solo().escalation_chain(RequestCategory::ProductDecision).is_empty());
+    }
+
+    #[test]
+    fn escalation_people_expands_roles_to_holders_in_priority_order() {
+        // product.decision escalates to [product-owner, founder]. maria holds
+        // product-owner, zahary holds founder ⇒ [maria, zahary] in chain order.
+        let ctx = parse(FULL).unwrap();
+        assert_eq!(
+            ctx.escalation_people(RequestCategory::ProductDecision),
+            vec!["maria", "zahary"]
+        );
+
+        // The default chain ([founder]) expands to just zahary.
+        assert_eq!(
+            ctx.escalation_people(RequestCategory::TaskSteer),
+            vec!["zahary"]
+        );
+
+        // A person held by two chain roles is de-duplicated at their highest
+        // position, and a role nobody holds contributes nobody.
+        let dup = parse(
+            r#"schema = "ah.org-context.v1"
+[[roles]]
+id = "lead"
+grants = ["*"]
+[[roles]]
+id = "reviewer"
+grants = ["product.decision"]
+[[roles]]
+id = "ghost"
+grants = ["product.decision"]
+[[people]]
+id = "dana"
+roles = ["lead", "reviewer"]
+[escalation]
+"product.decision" = ["ghost", "lead", "reviewer"]
+default = ["lead"]
+"#,
+        )
+        .unwrap();
+        // ghost has no holders (skipped), dana appears once at the `lead` slot.
+        assert_eq!(
+            dup.escalation_people(RequestCategory::ProductDecision),
+            vec!["dana"]
         );
     }
 

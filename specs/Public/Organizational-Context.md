@@ -412,14 +412,25 @@ durable knowledge of who it collaborates with.
   unreadable `org.toml` fails open to the original prompt (never blocks a
   launch).
 
-### Parsed-but-not-yet-consumed
+### Escalation consumption and the parsed-but-not-yet-consumed `[spend]` block
 
-The `[escalation]` and `[spend]` blocks are parsed and schema-checked
-(so they round-trip and are auditable), but the resolver does not yet
-consume them: escalation-chain routing and per-role spend envelopes are
-future work. These two items — escalation-chain approver routing
-(Session-Sharing item A2) and `[spend]` consumption (item A3) — are being
-actively implemented in the current campaign.
+The `[escalation]` chain is now **consumed** for approver routing
+(Session-Sharing item A2): `OrgContext::escalation_chain(category)`
+resolves the ordered list of roles to ask for a request category
+(category-specific entry → `default` chain → none), and the
+moderated-driving proposal queue routes a held proposal's `DraftApproval`
+notification to that chain's primary role — carrying the full ordered
+chain along for the downstream notification dispatch to widen through. A
+workspace with no `[escalation]` block (and the solo / no-`.ah/org/`
+default) falls back to the fixed `session_approver` role, so single-user
+behavior is unchanged. A companion `escalation_people(category)` expands a
+role chain into the ordered, de-duplicated person ids who hold those
+roles.
+
+The `[spend]` block is still parsed and schema-checked (so it round-trips
+and is auditable) but not yet consumed: per-role spend envelopes are
+future work, tracked as `[spend]` consumption (Session-Sharing item A3),
+being actively implemented in the current campaign.
 
 ## Cross-References
 

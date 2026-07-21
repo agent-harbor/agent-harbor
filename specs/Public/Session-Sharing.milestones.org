@@ -667,7 +667,7 @@
     - [X] Proposal queue reusing the Delegated-Agent draft-approval pipeline and Notification Routing (inline card + inbox); approve / edit-and-approve / dismiss (+ batch); =POST /api/v1/sessions/{id}/suggestions[...]= endpoints. (Persisted =session_suggestions= table + =SessionSuggestionStore= — migration =20260715000001_add_session_suggestions= (sqlite + postgres) — modelled on the F.9 =delegated_agent_pending_drafts= pattern (pending→decided, status-guarded resolve, =edited_body=, dismiss reason, correlated notification id). Endpoints: submit / list (=GET=) / =approve= (optional =editedBody= → edit-and-approve) / =dismiss= (optional =reason=) / =approve-batch= / =dismiss-batch=. Notification-Routing publish is a best-effort =DraftApproval= notification through an optional =AppState::suggestion_notifier= router seam (=None= in OSS default; the queue does not depend on the alert).)
     - [X] On approval, delivery via =Session::deliver= with nested attribution =[from: X (suggested), approved by Y]=; un-approved proposals never enter agent context (trust-elevation gate). (=render_suggestion_delivery= / =suggestion_framing_marker= in =crates/ah-rest-api-contract/src/types.rs=; delivered through the M0 unified path (=deliver_to_session_as=) so the framed text reaches the agent and is recorded; the framing marker is recorded as a =ContextInjection(Attribution)= event. A pending / dismissed proposal is never delivered — asserted by =test_suggestion_not_delivered_until_approved=.)
     - [X] Agent-collaborator advisor mode: a peer agent's =ah agent command message= routes into the approval queue per a per-edge policy instead of delivering directly. (=POST /api/v1/sessions/{id}/messages= (=post_agent_message=) runs the M3 =evaluate_message_policy=; a =HoldForApproval= outcome (advisory edge / under-granted category) enqueues a =PeerAgent= proposal instead of delivering, while a granted non-advisory peer message delivers directly framed =[from: X (agent)]=.)
-    - [X] Effective authority = intersection of share mode and org-context grants (=task.steer= gates drive; under-granted/unbound → suggest-only); approver routing follows the role grant + escalation chain; auto-approval governed by the answering policy / autonomy curve. (Effective capability reuses the M6 =effective_capability= (a drive grantee lacking =task.steer= is capped at suggest — =test_drive_capped_to_suggest_without_task_steer=). Auto-approval is a *framework*, =resolve_auto_approval(ApprovalPolicy, SuggesterAuthority)= in =crates/ah-rest-api-contract/src/suggestions.rs=: a role holding the grant auto-approves within the boundary, an under-granted/unbound suggester is always held. The suggester authority + policy this consumes now resolve from the real =.ah/org/org.toml= via the server =GranteeResolver= (org-context S1–S4), not from a request header; the =[escalation]= chain that would drive approver routing is parsed but not yet consumed — see Outstanding Tasks.)
+    - [X] Effective authority = intersection of share mode and org-context grants (=task.steer= gates drive; under-granted/unbound → suggest-only); approver routing follows the role grant + escalation chain; auto-approval governed by the answering policy / autonomy curve. (Effective capability reuses the M6 =effective_capability= (a drive grantee lacking =task.steer= is capped at suggest — =test_drive_capped_to_suggest_without_task_steer=). Auto-approval is a *framework*, =resolve_auto_approval(ApprovalPolicy, SuggesterAuthority)= in =crates/ah-rest-api-contract/src/suggestions.rs=: a role holding the grant auto-approves within the boundary, an under-granted/unbound suggester is always held. The suggester authority + policy this consumes now resolve from the real =.ah/org/org.toml= via the server =GranteeResolver= (org-context S1–S4), not from a request header; the =[escalation]= chain now drives approver routing (item A2) — a held proposal's =DraftApproval= notification is routed to the escalation chain's primary role for the proposal's request category (=OrgContext::escalation_chain=), the fixed =session_approver= role remaining only as the solo/no-=.ah/org/= fallback — see Outstanding Tasks.)
     - [X] Attribution carries the resolved org role; approver, editor, and originator recorded in the audit log. (The nested header carries suggester + approver; audit events =suggest:submit= / =suggest:approve= / =suggest:auto_approve= / =suggest:dismiss= record originator, approver, and editor in =crates/ah-rest-server/src/handlers/suggestions.rs=.)
     - [X] Scenario-format events: =suggestPropose= (as a suggester) and =suggestResolve= (=approve= / =edit_and_approve= / =dismiss=, plus =expectAutoApprove=); =assert.suggestions= for queue state; drive the real approval pipeline under test. (=SuggestProposeData= / =SuggestResolveData= / =SuggestDecisionKind= + =assert.suggestions= (=SuggestionAssertion=) in =crates/ah-scenario-format/src/model.rs=, driven through the real REST handlers in =e2e_scenario_propose_edit_submit_moderated_driving=.)
 
@@ -694,6 +694,14 @@
       file: crates/ah-rest-server/tests/session_sharing_moderated_m9.rs
     - test_name: e2e_agent_collaborator_advisor_routes_to_approval_queue
       description: A peer agent attached as advisor has its `ah agent command message` proposals enter the approval queue rather than reaching the target agent directly.
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_moderated_m9.rs
+    - test_name: test_held_proposal_routes_to_org_escalation_chain
+      description: A2 — a held proposal in an org with an `[escalation]` chain routes the `DraftApproval` notification to the chain's primary role for the proposal's request category (not the fixed `session_approver`), carrying the full ordered chain in the notification extras.
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_moderated_m9.rs
+    - test_name: test_held_proposal_without_org_context_falls_back_to_session_approver
+      description: A2 — a held proposal in a workspace with no `.ah/org/` context falls back to the fixed `session_approver` role (solo behavior unchanged).
       status: passing
       file: crates/ah-rest-server/tests/session_sharing_moderated_m9.rs
 
@@ -733,18 +741,25 @@
       =list_pending_due_auto_after_delay_filters_by_marker_and_cutoff=
       (=crates/ah-local-db/src/session_suggestions.rs=).
     - *Org-context authority now resolves from =org.toml= (org-context S1–S4); escalation
-      routing is the remaining follow-up.* The effective authority
-      (=task.steer=/grant-holding) and the auto-approval authority
-      (=resolve_auto_approval=) now read from the resolved principal + the workspace
+      routing now consumes the =[escalation]= chain (item A2 — resolved).* The effective
+      authority (=task.steer=/grant-holding) and the auto-approval authority
+      (=resolve_auto_approval=) read from the resolved principal + the workspace
       =.ah/org/org.toml= through the server =GranteeResolver=
       (=crates/ah-rest-server/src/grantee_resolver.rs= + the =ah-org-context= crate) —
       the M6/M8 client-header seams (=x-ah-*=) that formerly supplied this authority
       have been removed, so auto-approval evaluates a real resolved grant set rather
-      than a header-trusted one. What remains is approver *routing* (item A2): the fixed
-      =session_approver= notification role (=crates/ah-rest-server/src/handlers/suggestions.rs:436-441=)
-      stands in until the =[escalation]= chain (parsed but not yet consumed — item A3
-      covers the sibling =[spend]= block; [[file:Organizational-Context.md][Organizational
-      Context]] §Implementation) is wired.
+      than a header-trusted one. Approver *routing* (item A2) is now wired: a held
+      proposal resolves its approver from the org =[escalation]= chain for the
+      proposal's request category (category-specific → =default= → none) via
+      =ah_org_context::OrgContext::escalation_chain=, and the moderated-driving queue
+      routes the =DraftApproval= notification to that chain's primary role, carrying
+      the full ordered chain in the notification =extras= for the downstream dispatch
+      (item A9) to widen through. The fixed =session_approver= role is retained *only*
+      as the fallback when no org escalation chain applies (solo / no =.ah/org/=), so
+      single-user behavior is unchanged. (=resolve_approver_route= in
+      =crates/ah-rest-server/src/handlers/suggestions.rs=; item A3 covers the sibling
+      =[spend]= block; [[file:Organizational-Context.md][Organizational Context]]
+      §Implementation.)
     - *Notification publish is best-effort.* The approver inline card + inbox item is
       published through an optional =AppState::suggestion_notifier= router seam that
       production wiring sets; it is =None= in the OSS single-user default, so the
