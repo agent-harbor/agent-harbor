@@ -27,6 +27,8 @@ import { For, Show, createSignal } from 'solid-js';
 import { ActivityTimeline, type ActivityTimelineProps } from './ActivityTimeline';
 import { ModifiedFiles } from './ModifiedFiles';
 import { FileDiff } from './FileDiff';
+import { SuggestComposer } from './SuggestComposer';
+import type { SuggestionVM } from '~/viewmodel/suggestion-vm';
 import {
   SharedSessionTimeline,
   type SharedSessionRecordingBoundary,
@@ -99,6 +101,25 @@ export interface SharedSessionViewProps {
    * (optimistic, not a hard lock).
    */
   someoneElseComposing?: boolean;
+
+  // -- Session-Sharing M9: Moderated Driving (Suggest-and-Approve) --
+  /**
+   * The link is a **suggest** grant (or a drive grant capped at suggest because
+   * the grantee lacks `task.steer`): render the {@link SuggestComposer} so the
+   * grantee can *propose* a message that is held for an approver instead of
+   * steering the agent directly. Mutually exclusive with `driveMode`.
+   */
+  suggestMode?: boolean;
+  /**
+   * The {@link SuggestionVM} backing the suggest composer (posts to
+   * `POST /sessions/{id}/suggestions`). Required when `suggestMode` is set.
+   */
+  suggestVm?: SuggestionVM;
+  /**
+   * Fired after a suggestion is submitted; receives `true` when it auto-approved
+   * on submit (delivered immediately).
+   */
+  onSuggestSubmitted?: (autoApproved: boolean) => void;
 }
 
 /**
@@ -192,7 +213,9 @@ export function SharedSessionView(props: SharedSessionViewProps) {
           <span data-testid="shared-session-scope">{props.shareScope}</span>
         </Show>
         <span aria-hidden="true">·</span>
-        <span>{props.driveMode ? 'co-driving' : 'read-only'}</span>
+        <span>
+          {props.driveMode ? 'co-driving' : props.suggestMode ? 'suggesting' : 'read-only'}
+        </span>
       </div>
 
       {/* Shared presence strip (who is here / typing / driving). */}
@@ -273,6 +296,18 @@ export function SharedSessionView(props: SharedSessionViewProps) {
                 </button>
               </div>
             </div>
+          </Show>
+
+          {/* Suggest composer (Session-Sharing M9) — only for a suggest-mode
+              grantee. Proposals are held for the owner to approve before they
+              reach the agent; the shell otherwise stays read-only. */}
+          <Show when={props.suggestMode && props.suggestVm}>
+            <SuggestComposer
+              vm={props.suggestVm!}
+              {...(props.onSuggestSubmitted !== undefined
+                ? { onSubmitted: props.onSuggestSubmitted }
+                : {})}
+            />
           </Show>
         </div>
 

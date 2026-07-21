@@ -146,6 +146,13 @@ import type {
   LoginRequestListResponse,
   TransitionLoginRequest,
   TransitionLoginResponse,
+  Suggestion,
+  SubmitSuggestionRequest,
+  SubmitSuggestionResponse,
+  ListSuggestionsResponse,
+  ApproveSuggestionRequest,
+  DismissSuggestionRequest,
+  ResolveSuggestionResponse,
   AgentQuestionAnswer,
   RespondToFeedbackRequest,
   RespondToFeedbackResponse,
@@ -4632,6 +4639,97 @@ export class ApiClient {
     return this.request(`/login-requests/${requestId}/transition`, {
       method: 'POST',
       body: JSON.stringify(request),
+    });
+  }
+
+  // ===========================================================================
+  // Session-Sharing M9 — Moderated Driving (Suggest-and-Approve)
+  // ===========================================================================
+
+  /**
+   * Submits a moderated-driving proposal for a session.
+   *
+   * Backed by `POST /api/v1/sessions/{id}/suggestions`. A `suggest`-mode
+   * participant proposes a message; it is NOT delivered to the agent but held
+   * as a pending {@link Suggestion} for an approver (unless the approval policy
+   * auto-approves it). See `specs/Public/Session-Sharing.md` §"Moderated
+   * Driving (Suggest-and-Approve)".
+   *
+   * @param sessionId - The session the proposal targets
+   * @param body - The proposal content
+   * @returns The persisted proposal and whether it auto-approved on submit
+   */
+  async submitSuggestion(
+    sessionId: string,
+    body: SubmitSuggestionRequest,
+  ): Promise<SubmitSuggestionResponse> {
+    return this.request(`/sessions/${sessionId}/suggestions`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  /**
+   * Lists a session's proposals, defaulting to the pending approver queue.
+   *
+   * Backed by `GET /api/v1/sessions/{id}/suggestions`. Pass `status: 'all'` to
+   * include resolved proposals; omit for the `pending` queue the approver card
+   * surfaces.
+   *
+   * @param sessionId - The session whose queue to list
+   * @param status - Optional status filter (`pending` default, or `all`)
+   * @returns The matching proposals
+   */
+  async listSuggestions(
+    sessionId: string,
+    status?: string,
+  ): Promise<ListSuggestionsResponse> {
+    const query = status ? `?status=${encodeURIComponent(status)}` : '';
+    return this.request(`/sessions/${sessionId}/suggestions${query}`);
+  }
+
+  /**
+   * Approves a pending proposal, delivering it to the agent.
+   *
+   * Backed by `POST /api/v1/sessions/{id}/suggestions/{sid}/approve`. Passing an
+   * `editedBody` turns the approve into **edit-and-approve** — the edited text
+   * is delivered instead of the original proposal, with nested attribution
+   * `[from: X (suggested), approved by Y]`.
+   *
+   * @param sessionId - The session the proposal belongs to
+   * @param suggestionId - The proposal id
+   * @param body - Optional `editedBody` for edit-and-approve
+   * @returns The resolved proposal and delivery result
+   */
+  async approveSuggestion(
+    sessionId: string,
+    suggestionId: string,
+    body: ApproveSuggestionRequest = {},
+  ): Promise<ResolveSuggestionResponse> {
+    return this.request(`/sessions/${sessionId}/suggestions/${suggestionId}/approve`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  /**
+   * Dismisses a pending proposal without delivering it.
+   *
+   * Backed by `POST /api/v1/sessions/{id}/suggestions/{sid}/dismiss`.
+   *
+   * @param sessionId - The session the proposal belongs to
+   * @param suggestionId - The proposal id
+   * @param body - Optional dismiss `reason` returned to the suggester
+   * @returns The resolved proposal (never delivered)
+   */
+  async dismissSuggestion(
+    sessionId: string,
+    suggestionId: string,
+    body: DismissSuggestionRequest = {},
+  ): Promise<ResolveSuggestionResponse> {
+    return this.request(`/sessions/${sessionId}/suggestions/${suggestionId}/dismiss`, {
+      method: 'POST',
+      body: JSON.stringify(body),
     });
   }
 }

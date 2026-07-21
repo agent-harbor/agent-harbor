@@ -632,8 +632,9 @@
       depends on collaborative/moderated driving (M8/M9), which do not exist yet.
       Downgrade lowers the roster =trust= to =untrusted= (data-only, matching a
       downgrade to view/suggest); a share-mode field on the roster arrives with
-      M8/M9. The =pending-suggestions= count + approver surface (spec) is deferred
-      to M9.
+      M8/M9. The =pending-suggestions= count + approver surface (spec) is delivered
+      in M9 (the =SuggestionCard= approver surface + =SuggestionPendingBadge=
+      pending count + =SuggestComposer=; see M9 item A12).
     - **Scope policy is app-supplied, not server-driven.** =SharingConfig=
       (=sharing.default-scope= / =max-scope=, M5) is not yet surfaced by a REST
       capabilities endpoint, so the Share menu is gated by a =SharingPolicy= prop
@@ -755,13 +756,45 @@
     follow-up polish, not unmet M9 scope. The approver surface the deliverables
     require is the reused Notification-Routing inline card + inbox (the
     =suggestion_notifier= seam), not a bespoke task-details UI.
-    - *Bespoke WebUI approver surface not built (item A12).* The backend + REST queue is
-      complete and tested; a dedicated moderated-driving *approver UI* — an inline
-      approval card in the task-details view (approve / edit-and-approve /
-      dismiss), a suggest composer for suggest-mode grantees, and the
-      presence-strip pending-proposal count — is left as a UI-layer follow-up
-      (the deliverables are satisfied by reusing Notification Routing). Approvers can drive the queue through the
-      REST endpoints and the (best-effort) Notification-Routing inbox item.
+    - [X] *Bespoke WebUI approver surface (item A12) — RESOLVED.* The dedicated
+      moderated-driving *approver UI* is now built on top of the complete backend
+      + REST queue, mirroring the M6 =LoginRequiredCard= / EG1 =DomainApprovalCard=
+      auto-mount pattern (pure ViewModel → thin View → poll-driven host hook):
+      - *rest-client TS seam* — =submitSuggestion= / =listSuggestions= /
+        =approveSuggestion({ editedBody? })= / =dismissSuggestion({ reason? })=
+        wrap =POST/GET /sessions/{id}/suggestions[/{sid}/approve|dismiss]=, with
+        the =Suggestion= / =SubmitSuggestionRequest= / =ResolveSuggestionResponse=
+        (etc.) types mirroring =ah_rest_api_contract::suggestions=
+        (=js-libs/rest-client/src/client.ts= + =types.ts=, re-exported from
+        =index.ts=).
+      - *=SuggestionVM=* (=webui/shared/src/viewmodel/suggestion-vm.ts=) — the pure
+        approver decider: holds the pending queue, exposes =pendingCount=, drives
+        =approve(id, editedBody?)= (verbatim or edit-and-approve — an inline-edit
+        buffer supplies the edited body) / =dismiss(id, reason?)=, and
+        =submitProposal(text)= for the composer.
+      - *=SuggestionCard=*
+        (=webui/shared/src/components/task-details/cards/SuggestionCard.tsx=) — the
+        inline approval card: each pending proposal renders its suggester
+        attribution + body with *Approve* / *Edit* (inline editor → *Approve edit*,
+        delivering =editedBody=) / *Dismiss* actions, plus a
+        =SuggestionPendingBadge= pending-proposal count. Auto-mounted in the owner's
+        task-details activity view via =useSuggestions=
+        (=webui/app/src/hooks/useSuggestions.ts=), sorted alongside the
+        sudo/domain/login approval hosts (=webui/app/src/routes/(app)/tasks/[id].tsx=).
+      - *=SuggestComposer=*
+        (=webui/shared/src/components/task-details/SuggestComposer.tsx=) — the
+        suggest-mode composer: a text input + *Suggest* submit that posts a proposal
+        held for the approver (with an auto-approved "delivered" confirmation when
+        the policy auto-approves on submit). Gated behind =suggestMode= in
+        =SharedSessionView= (the suggest-mode counterpart to the M8 drive-mode
+        co-driver InstructionsCard).
+      - *Tests* — =SuggestionCard.test.tsx= (pending render + attribution/body,
+        Approve delivers verbatim, Edit→Approve-edit delivers =editedBody=, Dismiss
+        resolves, pending-count badge reflects the pending count, poll-revision
+        re-render) and =SuggestComposer.test.tsx= (held vs auto-approved
+        confirmations, empty-input guard) drive the REAL VM through the REAL
+        components, mocking only the REST boundary. All green (=vitest run=), with
+        the sibling =LoginRequiredCard= / =SharedSessionView= suites unregressed.
     - [X] *Auto-approval-after-delay background reaper (item A11) — RESOLVED.*
       =ApprovalPolicy::AutoAfterDelay= is resolved by =resolve_auto_approval= to
       =AutoApproveAfterDelay= and the proposal is held on submit (recorded with
