@@ -928,8 +928,22 @@
       recorded snapshot moment would need snapshot metadata carried on a side channel
       (=feed_session_event=); (2) the *cross-machine executor leg* of
       =--remote-via-daemon= (the daemon CONNECTing to a remote executor's daemon over
-      QUIC, M13e2) remains the documented stub in =control_plane_wire=; the local
-      resolver serves same-host sessions today.
+      QUIC, M13e2) is **implemented by WS16**: the daemon's tunnel bridge now accepts a
+      remote-capable =SessionTunnelResolver= (=ah-daemon::rpc::server=; =TunnelEndpoint::Remote=)
+      that opens a bidirectional stream over the enrolled executor's long-lived QUIC
+      connection via =ah_connectivity::session_tunnel::open_session_socket_tunnel=; the
+      remote executor runs =serve_session_socket_tunnels=, resolves ITS local session
+      socket, and bridges bytes end-to-end. Proven by an in-process QUIC-loopback test
+      (=crates/ah-daemon/tests/session_socket_tunnel_cross_machine.rs=: PtyData from a
+      real =cat= recorder reaches the follower and Keystrokes reach the remote; a
+      no-route session yields the genuine =ok=false= refusal, not the old blanket stub).
+      *Remaining production wiring (honest):* =daemon::runtime::build_session_socket_resolver=
+      still returns the same-host =SessionSocketResolver=; promoting it to the remote
+      path in the shipping =ah serve= means threading the executor router + the enrolled
+      executor's =quinn::Connection= registry into the daemon runtime (and is kept out of
+      the =ah-cli= daemon binaries here to avoid the rustc-1.94 HRTB build break). The
+      transport, wire, and bridge are done and tested; only the runtime resolver
+      selection remains.
 
 ** M13: Follower Recording RPCs — Moment Index and Seek-at-Moment
    :PROPERTIES:
