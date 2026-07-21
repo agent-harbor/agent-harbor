@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: All follow-up milestones (FM1–FM4) are complete. The Session Viewer UI Extensions follow-up campaign is done and ready to land: real recordings carry fused structured events, the Agent Activity RAN card shows the actual command, WebUI activity-thought text linkifies in production, and file paths in the WebUI xterm terminal are clickable and open in the diff sidebar.
-  :last_updated: 2026-07-15
-  :current_milestone: FM4
-  :executive_summary: FM1–FM4 all landed; the follow-up campaign is complete. FM1: ah agent record now runs the per-agent native session-file watcher and routes parsed SessionEvents through the recorder's EventFusionBuffer, so real recordings' AHR carry fused tool/thought/message RecAgentEvents (event_fusion="full"), and the M7 dual-UI fixtures are recorder-produced. FM2: the Agent Activity RAN card (TUI + WebUI) now renders the actual command line (e.g. $ echo "hello from terminal" > terminal-output.txt) instead of the tool name ($ Bash) — a render/mapping-layer fix (the command was already carried in the tool_use args); the M7 dual-UI activity goldens were regenerated to show the command. FM3: production ah serve now runs the executor-side link resolver over outgoing agent-thought text at the executor forwarding seam (handle_recorder_connection) and emits SessionEvent::LinkSpans right after each Thought event, reusing the same LinkResolver/WorkspaceIndex machinery M6 uses for command output; the WebUI thought card linkifies the cited path with no client change. FM4: the same executor forwarding seam now also builds a per-connection TerminalLinkScanner (the same scanner the recorder's AHR-write path uses) from the session workspace, scans every relayed PtyData chunk, and emits source=terminal SessionEvent::LinkSpans (anchor_byte + line index + column range) over the existing /events stream — executor-side only, no new frame protocol; the WebUI TerminalPanel registers an xterm.js link overlay that maps those spans onto the grid by anchor_byte (a shared TerminalAnchorTracker observing the PTY byte stream) and, on click, opens the file in the diff sidebar via the same M6 createFileLinkOpener path, with no client-side path detection.
+  :next_steps: FM1–FM5 are complete. FM5 documents the landed status-bar / runtime-switch-footer / ACP-label / four-state-golden / shared-session-viewer refinements. One remaining open item is tracked: A1 — the FM1 recorder→fusion wiring covers only the foreground =execute()= path, NOT the headless =execute_with_passthrough_api= / =PassthroughRecorder= path (see FM1 "Deferred / Outstanding"); wiring the watcher into the passthrough path is being built in the current campaign.
+  :last_updated: 2026-07-21
+  :current_milestone: FM5
+  :executive_summary: FM1–FM5 all landed. FM5: the unified status bar (render_unified_status_bar, both views, live Context: N%, EDITING removed, shortcuts moved to the ? help modal), the runtime-switch footer labels + no-native-view suppression (has_native_view / show_switch_affordance gating), the passive <Agent> (ACP) footer label, the four-state footer golden, and the ah session join shared-session-viewer banner reuse (build_shared_view_session_deps; Session-Sharing M17) are landed and covered by existing passing tests. Remaining open item A1: the FM1 recorder→fusion wiring covers only the foreground execute() path, not the headless execute_with_passthrough_api / PassthroughRecorder path (see FM1 "Deferred / Outstanding"). FM1: ah agent record now runs the per-agent native session-file watcher and routes parsed SessionEvents through the recorder's EventFusionBuffer, so real recordings' AHR carry fused tool/thought/message RecAgentEvents (event_fusion="full"), and the M7 dual-UI fixtures are recorder-produced. FM2: the Agent Activity RAN card (TUI + WebUI) now renders the actual command line (e.g. $ echo "hello from terminal" > terminal-output.txt) instead of the tool name ($ Bash) — a render/mapping-layer fix (the command was already carried in the tool_use args); the M7 dual-UI activity goldens were regenerated to show the command. FM3: production ah serve now runs the executor-side link resolver over outgoing agent-thought text at the executor forwarding seam (handle_recorder_connection) and emits SessionEvent::LinkSpans right after each Thought event, reusing the same LinkResolver/WorkspaceIndex machinery M6 uses for command output; the WebUI thought card linkifies the cited path with no client change. FM4: the same executor forwarding seam now also builds a per-connection TerminalLinkScanner (the same scanner the recorder's AHR-write path uses) from the session workspace, scans every relayed PtyData chunk, and emits source=terminal SessionEvent::LinkSpans (anchor_byte + line index + column range) over the existing /events stream — executor-side only, no new frame protocol; the WebUI TerminalPanel registers an xterm.js link overlay that maps those spans onto the grid by anchor_byte (a shared TerminalAnchorTracker observing the PTY byte stream) and, on click, opens the file in the diff sidebar via the same M6 createFileLinkOpener path, with no client-side path detection.
   :END:
 
 * Introduction
@@ -70,6 +70,19 @@
     - crates/ah-recorder/src/pty.rs - RecordingSession::feed_session_event / enable_fusion_buffer
     - crates/ah-agents/src/session_watchers - per-agent session-file parsers
     - tests/e2e-tests/acp-client-runs-scenario/tests/dual_ui_fixture_gen.rs - M7 fixtures regenerated via the production recorder fusion path
+
+*** Deferred / Outstanding — passthrough carve-out (remaining item A1)
+    FM1 wired the session-file watcher → fusion buffer into the *foreground*
+    =execute()= recorder loop only. The headless passthrough path is NOT covered:
+    =execute_with_passthrough_api= (crates/ah-tui/src/record.rs ~:3734, ~:3842-3909)
+    spins up =PassthroughRecorder= but spawns no per-agent session-file watcher and
+    never calls =feed_session_event=, and =PassthroughRecorder= itself
+    (crates/ah-recorder/src/passthrough_recorder.rs) *enables* its =EventFusionBuffer=
+    (=enable_fusion_buffer=) but is never fed session-file events. So a passthrough
+    recording still carries real PTY + shim snapshots but NO fused
+    tool/message/thought =RecAgentEvent=s — its Activity view hydrates empty. Wiring
+    the watcher + =feed_session_event= into the passthrough path is remaining item A1,
+    being built in the current campaign.
 
 ** FM2: Agent Activity RAN card renders the actual command
    :PROPERTIES:
@@ -240,6 +253,89 @@
     - webui/app/src/components/task-details/TerminalPanel.tsx - xterm.js registerLinkProvider overlay; activate → onOpenFileLink (M6 path)
     - webui/app/src/routes/(app)/tasks/[id].tsx - collects source=terminal spans from the existing /events subscription and passes them + the M6 opener to TerminalPanel
     - webui/app/src/__tests__/fm4-terminal-link.test.tsx - FM4 WebUI render/interaction test
+
+** FM5: Status-bar & shared-session-viewer refinements
+   :PROPERTIES:
+   :status: completed
+   :complexity: medium
+   :depends_on:
+   :END:
+
+   Captures the landed-but-previously-undocumented interactive status-bar,
+   runtime-switch footer, ACP-label, four-state footer-golden, and
+   =ah session join= shared-session-viewer refinements. All items below are
+   already implemented and covered by existing, passing tests.
+
+*** Deliverables
+    - [x] **Unified status bar.** A single =render_unified_status_bar=
+      (=crates/ah-tui/src/view/status_bar.rs=) renders the footer for BOTH the
+      native session viewer and the Agent Activity view: a left health group
+      (halts-prevented / changes-recorded / size) and a right-docked live
+      =Context: N%= token-usage metric, then a =<slot>= for the switch affordance.
+      The vi-style =EDITING= / =SEARCH= / =NORMAL= mode text and inline shortcut
+      chips were removed from the bar; the shortcuts now live in the =?= help modal.
+      =Context: N%= is computed from live token usage (threshold-colored).
+    - [x] **Runtime-switch footer labels + no-native-view suppression.** The
+      switch affordance / toggle is gated by whether the session actually has a
+      native view: =SwitchableSession= carries =has_native_view=
+      (=crates/ah-tui/src/switchable.rs=) and propagates it to
+      =show_switch_affordance= on both sub-views, so a structured-only session
+      (no native view) hides the switch affordance and the toggle is inert, while
+      a session with a native view shows the affordance and toggles.
+    - [x] **Passive =<Agent> (ACP)= footer label.** A structured-only (ACP)
+      session shows a passive, non-interactive =<Agent> (ACP)= label in the footer
+      right slot (no hit zone), set on the =AgentSessionViewModel=
+      (=crates/ah-tui/src/view_model/agent_session_model.rs=) from the ACP client
+      (=crates/ah-tui/src/acp_client.rs=).
+    - [x] **Four-state footer golden.** A golden "screenshot" pins the four
+      runtime-UI-switch footer states
+      (=crates/ah-tui/tests/__goldens__/footer_states/all_four.golden=).
+    - [x] **=ah session join= shared-session-viewer banner reuse.** The joined
+      shared-session view (=ah session join=, Session-Sharing M17) reuses the
+      viewer with a passive read-only / driving / suggesting banner and no native
+      view, assembled by =build_shared_view_session_deps=
+      (=crates/ah-tui/src/agent_session_loop.rs=). Cross-reference:
+      [[file:Session-Sharing.milestones.org][Session-Sharing]] M17 (Terminal Join).
+
+*** Verification
+    - test_name: native_and_activity_share_identical_footer_spine
+      description: The native session viewer and the Agent Activity view render the identical unified status-bar footer spine (render_unified_status_bar shared by both).
+      status: passing
+      file: crates/ah-tui/tests/runtime_ui_switch.rs
+    - test_name: test_render_footer_context_reflects_token_usage
+      description: The right-docked Context: N% figure reflects live token usage.
+      status: passing
+      file: crates/ah-tui/tests/agent_session_view_render.rs
+    - test_name: test_question_mark_opens_shortcut_help_modal
+      description: Pressing ? opens the shortcut help modal (the shortcuts moved off the status bar into the modal).
+      status: passing
+      file: crates/ah-tui/tests/agent_session_view_render.rs
+    - test_name: test_no_native_view_hides_switch_affordance_and_toggle_is_inert
+      description: A structured-only session (no native view) hides the switch affordance and the toggle is inert.
+      status: passing
+      file: crates/ah-tui/tests/runtime_ui_switch.rs
+    - test_name: test_with_native_view_shows_switch_affordance_and_toggles
+      description: A session with a native view shows the switch affordance and toggles between the native and activity views.
+      status: passing
+      file: crates/ah-tui/tests/runtime_ui_switch.rs
+    - test_name: test_acp_session_shows_passive_agent_label_without_hit_zone
+      description: An ACP structured-only session shows a passive <Agent> (ACP) footer label with no interactive hit zone.
+      status: passing
+      file: crates/ah-tui/tests/runtime_ui_switch.rs
+    - test_name: footer_states_golden
+      description: A golden pins the four runtime-UI-switch footer states (all_four.golden).
+      status: passing
+      file: crates/ah-tui/tests/runtime_ui_switch.rs
+
+*** Key Source Files
+    - crates/ah-tui/src/view/status_bar.rs - render_unified_status_bar (unified footer for both views; Context: N% from live token usage; EDITING/mode text + inline shortcut chips removed → ? help modal)
+    - crates/ah-tui/src/switchable.rs - has_native_view / show_switch_affordance gating (no-native-view suppression + runtime-switch affordance)
+    - crates/ah-tui/src/view_model/agent_session_model.rs - passive <Agent> (ACP) footer label state
+    - crates/ah-tui/src/acp_client.rs - sets the passive <Agent> (ACP) label for structured-only sessions
+    - crates/ah-tui/src/agent_session_loop.rs - build_shared_view_session_deps (ah session join shared-session viewer banner reuse; Session-Sharing M17)
+    - crates/ah-tui/tests/__goldens__/footer_states/all_four.golden - four-state footer golden
+    - crates/ah-tui/tests/runtime_ui_switch.rs - runtime UI-switch footer/label/golden tests
+    - crates/ah-tui/tests/agent_session_view_render.rs - footer token-usage + ? help-modal tests
 
 * References
   - [[file:Session-Viewer-UI-Extensions.milestones.org][Session-Viewer-UI-Extensions.milestones.org]] — the landed M1–M8 campaign that surfaced these follow-ups

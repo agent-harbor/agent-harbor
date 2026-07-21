@@ -1,7 +1,7 @@
 ---
 title: Organizational Context
 status: Draft
-last_updated: 2026-07-20
+last_updated: 2026-07-21
 ---
 
 # Organizational Context
@@ -386,7 +386,10 @@ The `[escalation]` and `[spend]` blocks are parsed and schema-checked
 (so they round-trip and are auditable), but the resolver does not yet
 consume them: escalation-chain routing and per-role spend envelopes are
 future work. The people-prose `people/<id>.md` injection is likewise not
-yet wired into agent prompts.
+yet wired into agent prompts. These three items — escalation-chain
+approver routing (Session-Sharing item A2), `[spend]` consumption (item
+A3), and people-prose injection — are being actively implemented in the
+current campaign.
 
 ## Cross-References
 
