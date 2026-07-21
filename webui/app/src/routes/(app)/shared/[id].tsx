@@ -38,6 +38,10 @@ function createRecordingBoundary(): SharedSessionRecordingBoundary {
     },
     // Session-wide fs-snapshot list backing the read-only full-tree browser.
     fetchFsSnapshots: id => apiClient.listSessionFsSnapshots(id),
+    // Session's AgentFS branches backing the read-only branch side-panel. Read
+    // supplies data only — the browser stays `readOnly`, so no branch mutation
+    // is reachable.
+    fetchBranches: id => apiClient.listAgentFsBranches({ sessionId: id }),
   };
 }
 

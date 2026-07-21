@@ -41,13 +41,17 @@ import {
 import {
   sessionFsSnapshotsToBrowserSnapshots,
   sessionFsSnapshotsToProviderStatus,
+  agentFsBranchesToBrowserBranches,
 } from '@agent-harbor/webui-shared/viewmodel/snapshot-vm';
 import type {
   RecordingMomentIndex,
   RecordingSeekRequest,
   RecordingSeekResponse,
 } from '@agent-harbor/webui-shared/lib/recording-api';
-import type { ListSessionFsSnapshotsResponse } from '@agent-harbor/rest-client';
+import type {
+  ListSessionFsSnapshotsResponse,
+  ListAgentFsBranchesResponse,
+} from '@agent-harbor/rest-client';
 
 /**
  * The recording boundary the read-only viewer consumes. Kept as a prop so the
@@ -72,6 +76,14 @@ export interface SharedSessionRecordingBoundary {
    * (the scrubber + single-moment diff still work).
    */
   fetchFsSnapshots?: (sessionId: string) => Promise<ListSessionFsSnapshotsResponse>;
+  /**
+   * Fetch the session's AgentFS branches (`GET /branches?sessionId={id}`,
+   * `apiClient.listAgentFsBranches`) backing the read-only `SnapshotBrowser`
+   * branch side-panel. When omitted, the side-panel is not shown. Supplying the
+   * list is purely informational: the browser stays mounted `readOnly`, so no
+   * create/delete-branch affordance is unlocked.
+   */
+  fetchBranches?: (sessionId: string) => Promise<ListAgentFsBranchesResponse>;
 }
 
 export interface SharedSessionTimelineProps {
@@ -114,6 +126,22 @@ export function SharedSessionTimeline(props: SharedSessionTimelineProps) {
   const browserProviderStatus = () => {
     const resp = fsSnapshots();
     return sessionFsSnapshotsToProviderStatus(resp?.snapshots ?? [], resp?.footprint.snapshotCount);
+  };
+
+  // Session's AgentFS branches backing the read-only branch side-panel. Fetched
+  // once per session; only when the boundary wires `fetchBranches`. A 404
+  // (session without branches) is swallowed so the browser degrades to an empty
+  // branch list rather than crashing — exactly as the snapshot fetch does.
+  const [branches] = createResource(
+    () => (props.recording.fetchBranches ? props.sessionId : undefined),
+    id => props.recording.fetchBranches!(id),
+  );
+
+  const browserBranches = () => {
+    if (branches.error) return [];
+    const resp = branches();
+    if (!resp) return [];
+    return agentFsBranchesToBrowserBranches(resp.branches);
   };
 
   const timeline = () => {
@@ -229,7 +257,7 @@ export function SharedSessionTimeline(props: SharedSessionTimelineProps) {
                   >
                     <SnapshotBrowser
                       snapshots={browserSnapshots()}
-                      branches={[]}
+                      branches={browserBranches()}
                       providerStatus={browserProviderStatus()}
                       readOnly
                       {...(st().fsSnapshotId !== undefined

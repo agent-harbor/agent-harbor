@@ -1487,12 +1487,23 @@
       and the shared viewer gains no write action. Covered by
       =snapshot-vm.test.ts= (mapping/VM) and =SharedSessionTimeline.test.tsx=
       (scrub → tree renders with the correct snapshot active and no create-branch
-      /reclaim affordance reachable). Minor additive follow-up: the shared browser
-      is mounted with =branches={[]}= (=listSessionFsSnapshots= returns no named-branch
-      list), so it renders no branch side-panel — branch *points* still badge from
-      =usedInBranches=. This is at exact parity with the authenticated Task Details
-      viewer, which also passes =branches={[]}=; populating a real branch side-panel
-      is a shared, pre-existing enhancement for both viewers, not an M16 gap.
+      /reclaim affordance reachable). Additive follow-up **completed (WS14)**: both
+      viewers now populate a *real* branch side-panel. A shared mapper
+      =agentFsBranchesToBrowserBranches= (=webui/shared/src/viewmodel/snapshot-vm.ts=,
+      unit-tested) maps the =GET /branches?sessionId=…= =AgentFsBranchInfo= list
+      (=apiClient.listAgentFsBranches=) onto the =FsBranch= view model (id, name→id
+      fallback, =headSnapshot.id=, =createdAt=, and a =snapshotCount= derived from
+      the base/head snapshot references). The authenticated Task Details viewer
+      feeds its existing =branchOptions()= resource through the mapper into
+      =branches=; the read-only shared viewer gains a =fetchBranches?= boundary
+      (mirroring =fetchFsSnapshots=), wired in =shared/[id].tsx= to
+      =apiClient.listAgentFsBranches=, that 404-degrades to an empty list. Strictly
+      read-only: supplying the branch list unlocks no mutation — the side-panel has
+      no create/delete-branch control and the per-snapshot "Create Branch" button
+      stays gated by =readOnly=. Covered by the =snapshot-vm.test.ts= mapper tests
+      and =SharedSessionTimeline.test.tsx= (branch panel renders the fetched
+      branches with no branch-mutation affordance; branch-fetch 404 degrades to an
+      empty panel without crashing).
     - The correlated terminal moment carries the AgentFS snapshot id via the
       moment **label** (the =RecSnapshot= binary record has no dedicated string
       slot); =encode/decode_fs_snapshot_moment_label= own that convention. If a

@@ -18,7 +18,11 @@ import type {
   RecordingMomentIndex,
   RecordingSeekResponse,
 } from '@agent-harbor/webui-shared/lib/recording-api';
-import type { ListSessionFsSnapshotsResponse, SessionFsSnapshot } from '@agent-harbor/rest-client';
+import type {
+  ListSessionFsSnapshotsResponse,
+  SessionFsSnapshot,
+  ListAgentFsBranchesResponse,
+} from '@agent-harbor/rest-client';
 
 // Milestone test-name anchor. `ah lint --check-tests` matches a Rust-style
 // `fn <name>(` signature; this Vitest suite implements the M16 verification:
@@ -250,5 +254,116 @@ describe('SharedSessionTimeline — read-only full-tree SnapshotBrowser at a mom
     await fireEvent.click(screen.getByTestId('moment-marker-m2'));
     await waitFor(() => expect(screen.getByTestId('scrubbed-terminal-grid')).toBeTruthy());
     expect(screen.queryByTestId('shared-snapshot-browser')).toBeNull();
+  });
+});
+
+// Milestone test-name anchor. `ah lint --check-tests` matches a Rust-style
+// `fn <name>(` signature; this Vitest suite implements the WS14 verification:
+//   fn test_webui_follower_browses_branch_side_panel_read_only() {}
+
+const branchList: ListAgentFsBranchesResponse = {
+  branches: [
+    {
+      id: 'br-1',
+      name: 'experiment/alt-auth',
+      workspacePath: '/ws',
+      sessionId: 'shared-1',
+      baseSnapshot: { kind: 'snapshot', id: 'ref-A', contentId: 'content-A' },
+      headSnapshot: { kind: 'snapshot', id: 'ref-B', contentId: 'content-B' },
+      createdAt: '2026-04-16T12:00:00Z',
+      updatedAt: '2026-04-16T13:00:00Z',
+    },
+    {
+      id: 'br-2',
+      name: 'experiment/perf',
+      workspacePath: '/ws',
+      sessionId: 'shared-1',
+      baseSnapshot: { kind: 'snapshot', id: 'ref-A', contentId: 'content-A' },
+      headSnapshot: { kind: 'snapshot', id: 'ref-C', contentId: 'content-C' },
+      createdAt: '2026-04-16T12:30:00Z',
+      updatedAt: '2026-04-16T13:30:00Z',
+    },
+  ],
+};
+
+describe('SharedSessionTimeline — read-only branch side-panel (WS14)', () => {
+  afterEach(() => cleanup());
+
+  it('renders the fetched branches in the side-panel with no branch-mutation affordance', async () => {
+    const seek = vi.fn(
+      async (): Promise<RecordingSeekResponse> => ({
+        sessionId: 'shared-1',
+        moment: index.moments[2]!,
+        anchorByte: 200,
+        cols: 80,
+        rows: 24,
+        grid: ['seeked'],
+      }),
+    );
+    const fetchFsSnapshots = vi.fn(
+      async (): Promise<ListSessionFsSnapshotsResponse> => fsSnapshotList,
+    );
+    const fetchBranches = vi.fn(async (sessionId: string): Promise<ListAgentFsBranchesResponse> => {
+      expect(sessionId).toBe('shared-1');
+      return branchList;
+    });
+
+    render(() => (
+      <SharedSessionTimeline
+        sessionId="shared-1"
+        recording={{ fetchMoments: async () => index, seek, fetchFsSnapshots, fetchBranches }}
+      />
+    ));
+
+    await waitFor(() => expect(screen.getByTestId('moment-marker-m2')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('moment-marker-m2'));
+
+    const browser = await waitFor(() => screen.getByTestId('shared-snapshot-browser'));
+    expect(fetchBranches).toHaveBeenCalledTimes(1);
+
+    // The branch side-panel renders with both fetched branches.
+    await waitFor(() => expect(browser.textContent).toContain('Branches (2)'));
+    expect(browser.textContent).toContain('experiment/alt-auth');
+    expect(browser.textContent).toContain('experiment/perf');
+
+    // Read-only: supplying the branch list unlocks NO branch mutation — no
+    // create-branch and no delete-branch affordance anywhere in the browser.
+    expect(screen.queryByText('Create Branch')).toBeNull();
+    expect(screen.queryByText('Delete Branch')).toBeNull();
+    expect(screen.queryByTestId('snapshot-reclamation')).toBeNull();
+  });
+
+  it('degrades to an empty branch side-panel when the branch fetch errors (e.g. 404)', async () => {
+    const seek = vi.fn(
+      async (): Promise<RecordingSeekResponse> => ({
+        sessionId: 'shared-1',
+        moment: index.moments[2]!,
+        anchorByte: 200,
+        cols: 80,
+        rows: 24,
+        grid: ['seeked'],
+      }),
+    );
+    const fetchFsSnapshots = vi.fn(
+      async (): Promise<ListSessionFsSnapshotsResponse> => fsSnapshotList,
+    );
+    const fetchBranches = vi.fn(async (): Promise<ListAgentFsBranchesResponse> => {
+      throw new Error('404 Not Found');
+    });
+
+    render(() => (
+      <SharedSessionTimeline
+        sessionId="shared-1"
+        recording={{ fetchMoments: async () => index, seek, fetchFsSnapshots, fetchBranches }}
+      />
+    ));
+
+    await waitFor(() => expect(screen.getByTestId('moment-marker-m2')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('moment-marker-m2'));
+
+    // The snapshot browser still mounts (no crash); the branch panel is simply
+    // absent because the branch list degraded to empty.
+    const browser = await waitFor(() => screen.getByTestId('shared-snapshot-browser'));
+    expect(browser.textContent).not.toContain('Branches (');
   });
 });
