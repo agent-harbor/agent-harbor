@@ -1026,17 +1026,20 @@
       file: crates/ah-rest-server/tests/session_sharing_recording_rpc_m13.rs
 
 *** Outstanding Tasks
-    - *(Item A7.)* The three RPCs are wired into the server and covered by the contract/client
-      types, but the new endpoints and their =RecordingMoment= /
+    - *(Item A7 — resolved.)* The three RPCs are wired into the server and covered
+      by the contract/client types, and their =RecordingMoment= /
       =RecordingSeekRequest= / =RecordingSeekResponse= / =RecordingHistoryQuery= /
       =RecordingHistoryEvent= / =RecordingMomentIndexResponse= /
-      =RecordingHistoryResponse= schemas are **not yet registered in
-      =ah_rest_api_contract::openapi_schema()=** and therefore are absent from the
-      published =public-repo/api/openapi.json= contract. The golden OpenAPI test
-      stays green (generated == published) because the types are unregistered, but
-      the follower recording surface is undocumented in the cross-repo published
-      contract; registering the schemas + regenerating/publishing the OpenAPI
-      document is an Outstanding Task.
+      =RecordingHistoryResponse= schemas are now registered in
+      =ah_rest_api_contract::openapi_schema()= (each already derived
+      =utoipa::ToSchema=; added to the central =components(schemas(...))= list in
+      =crates/ah-rest-api-contract/src/lib.rs=). The published
+      =public-repo/api/openapi.json= was regenerated via
+      =cargo run --example dump_openapi -p ah-rest-api-contract --features utoipa=
+      so the follower recording surface is now documented in the cross-repo
+      published contract, and the golden OpenAPI test
+      (=test_generated_openapi_output_validates_current_contract_types=) validates
+      generated == published.
     - Server-aggregated (remote shared) recordings that this server does **not**
       hold locally currently return =404= at the =LocalRecording::NotHeld= seam.
       Executor delegation at that seam (so a follower can scrub a recording held on
