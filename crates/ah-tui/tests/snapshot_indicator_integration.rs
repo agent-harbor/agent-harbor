@@ -5022,9 +5022,12 @@ fn gemini_tui_config() -> AgentTestConfig {
         api_key_env: "GEMINI_API_KEY",
         api_key: "test-key-main_agent",
         extra_env: vec![
-            // Give the TUI a short window to redraw the completed tool block
-            // before the protocol ToolResult snapshot is recorded.
-            ("AH_TOOL_RESULT_SNAPSHOT_DELAY_MS", "6000"),
+            // Capture the protocol ToolResult snapshot event-driven: exactly when
+            // the completed `✓ WriteFile …` block renders in the TUI transcript
+            // (mirroring the Codex TUI tool-boundary path), instead of after a
+            // fixed wall-clock delay that lets the long transcript scroll the
+            // durable marker out of re-anchoring range.
+            ("AH_GEMINI_TUI_TOOL_BOUNDARY_SNAPSHOTS", "1"),
         ],
         model: Some("gemini-2.5-flash"),
         expected_min_snapshots: 1,
