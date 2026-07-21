@@ -2907,7 +2907,28 @@ fn configure_lifecycle_host_process_group(command: &mut Command) {
     command.process_group(0);
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn configure_lifecycle_host_process_group(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+
+    // Detach the lifecycle host from the parent's console/process group so
+    // it survives the parent `ah.exe` exit. Critically, `DETACHED_PROCESS`
+    // together with the three `Stdio::null()` streams above prevents the
+    // grandchild from inheriting the calling harness's stdout/stderr pipes
+    // (which happens by default on Windows because `CreateProcessW` uses
+    // `bInheritHandles=TRUE` in Rust's `Command`). Without this flag the
+    // internal host holds those pipes open for its full `--idle-timeout`
+    // (30 min by default) and the caller — e.g. `spawn`-invoked
+    // `ah browser run-script` in the M66 Playwright E2E — never observes
+    // the `close` event and hangs indefinitely.
+    // Values are from Windows API documentation (winbase.h); we hard-code
+    // them here to avoid pulling `windows-sys` for two integer constants.
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    command.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+}
+
+#[cfg(not(any(unix, windows)))]
 fn configure_lifecycle_host_process_group(_command: &mut Command) {}
 
 async fn wait_for_registration(registry: &Registry, id: &str, timeout: Duration) -> Result<()> {

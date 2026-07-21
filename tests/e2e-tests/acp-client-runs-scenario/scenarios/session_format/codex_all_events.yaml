@@ -52,7 +52,15 @@ server:
       # Keep a disposable child running long enough for the parent to exercise
       # interrupt_agent. Some Codex releases hang when asked to interrupt an
       # already-completed child, so cancellation must target live work.
+      #
+      # This child never runs a scripted tool (a codex disposable sub-agent's
+      # first turn returns before the mock can drive tool calls), so its
+      # liveness is synchronized in the mock: holdUntilInterrupt makes the
+      # LlmMockServer hold this child's response until the parent's
+      # interrupt_agent turn has been served, so the interrupt deterministically
+      # targets live work instead of racing the child to completion.
       promptContains: 'You are a disposable sub-agent. Wait for cancellation.'
+      holdUntilInterrupt: true
 
 timeline:
   # =============================================================
@@ -635,6 +643,15 @@ timeline:
         fork_turns: none
         message: 'You are a disposable sub-agent. Wait for cancellation.'
 
+  # The disposable child must be provably LIVE when the parent interrupts it:
+  # codex 0.144.1 turns interrupt_agent into a no-op (emitting no manager-tool
+  # result) when its target has already finished, which non-deterministically
+  # dropped the parent's interrupt_agent snapshot. This child never executes a
+  # scripted tool (a codex disposable sub-agent's first turn returns before the
+  # mock can drive tool calls), so its liveness is synchronized at the mock: the
+  # LlmMockServer holds this child's response until the parent's interrupt_agent
+  # turn has been served (see ScenarioPlayer cleanup-child hold), guaranteeing
+  # the interrupt lands on live work rather than racing the child to completion.
   - role: cleanup_agent
     userInputs:
       - relativeTime: 0

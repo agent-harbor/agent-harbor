@@ -89,6 +89,27 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows_sys::Win32::Foundation::HANDLE;
 
+/// Discriminator bit for synthetic per-handle fd_id values used when
+/// the daemon returns `fd_id = 0` for a file open (see the
+/// `register` doc comment for the FETCH_HEAD-over-shallow.lock
+/// aliasing bug this exists to avoid).  Setting bit 63 on the HANDLE
+/// value guarantees the synthetic key never collides with a real
+/// `FsCore::HandleId` (monotonic u64 from 1 upward — always < 2^63)
+/// nor with any other daemon-returned fd_id that stays inside that
+/// range.  Windows HANDLE values are 32-bit kernel indices sign-
+/// extended into 64 bits, so casting `handle as u64 | HIGH_BIT` is
+/// well-defined and unique across all currently-open handles in a
+/// process (the kernel does not reuse a HANDLE value while it is
+/// live).
+const SYNTHETIC_FILE_FD_ID_BIT: u64 = 1u64 << 63;
+
+/// Build a synthetic per-open `fd_id` from a HANDLE value.  Used for
+/// FILE opens whose daemon-returned `fd_id` is 0 (the file sentinel).
+#[inline]
+fn synthesize_file_fd_id(handle: HANDLE) -> u64 {
+    (handle as usize as u64) | SYNTHETIC_FILE_FD_ID_BIT
+}
+
 /// What kind of object the HANDLE refers to.  Determines which set of
 /// handle-based hooks the entry is relevant to (file/dir → `Nt*` /
 /// `*FileInformation*` / `*FileTime`; find-handle → `FindNextFileW` /
@@ -230,8 +251,53 @@ impl HandleMap {
     /// kinds, since the daemon never reuses an fd_id for a different
     /// open), this falls back to incrementing the existing row's
     /// refcount — the same behaviour as `register_existing`.
+    ///
+    /// ## fd_id = 0 (file sentinel) special-casing
+    ///
+    /// The daemon returns `fd_id = 0` for every FILE open (only DIRECTORY
+    /// opens allocate a real `HandleId` — see `windows_fd_open` in
+    /// `crates/agentfs-daemon/src/daemon.rs`).  Using 0 as a real fd_id
+    /// key in `by_fd_id` would COLLIDE across every concurrently-open
+    /// file — `by_fd_id.get(&0)` would return the state of the first
+    /// registered file, and every subsequent file open would silently
+    /// alias into it (retaining the first file's `original_path`).
+    ///
+    /// Symptom (bench-nim `ah_git_init_fetch_checkout` HEAD branch,
+    /// 2026-07-21): `git fetch` opened `.git/FETCH_HEAD` (registered
+    /// with fd_id=0), the state row was created with
+    /// `original_path=FETCH_HEAD`.  A subsequent open of
+    /// `.git/shallow.lock` (also fd_id=0) hit the "Existing row" branch
+    /// and got refcount=2 without updating `original_path`.  When git
+    /// later ran `MoveFileEx(shallow.lock, shallow)` (which lowers to
+    /// `NtSetInformationFile(FileRenameInformation)`), the shim looked
+    /// up the handle, found `original_path=FETCH_HEAD`, and sent
+    /// `Request::rename(FETCH_HEAD, shallow)` to the daemon — deleting
+    /// FETCH_HEAD from the overlay and moving it to `shallow`.  The
+    /// downstream `git checkout FETCH_HEAD` then failed with
+    /// `pathspec 'FETCH_HEAD' did not match any file(s) known to git`.
+    ///
+    /// Fix: use the raw `HANDLE` value as a synthetic per-open key when
+    /// the daemon passes `fd_id = 0`.  HANDLE values are unique across
+    /// all currently-open handles in a Win32 process (the kernel does
+    /// not reuse a HANDLE value while it is live), so this gives every
+    /// file open its own `by_fd_id` slot without any daemon protocol
+    /// change.  Directory opens (fd_id != 0) preserve the existing
+    /// aliasing semantics required by `DuplicateHandle`.
     pub fn register(&self, handle: HANDLE, original_path: OsString, kind: HandleKind, fd_id: u64) {
         let key = handle as usize;
+        // For FILE opens the daemon returns fd_id = 0 (no daemon-side
+        // dir stream); use the handle value with bit 63 set as a
+        // unique synthetic key so multiple concurrently-open files do
+        // not alias into the same `by_fd_id` slot, AND so the synthetic
+        // key never collides with a real directory HandleId (which is
+        // a small monotonic u64 from FsCore).  See the doc comment
+        // above for the FETCH_HEAD-over-shallow.lock aliasing
+        // regression this fixes.
+        let effective_fd_id = if fd_id == 0 {
+            synthesize_file_fd_id(handle)
+        } else {
+            fd_id
+        };
 
         // Step 1: install / replace the by_handle entry.  If the
         // HANDLE was previously mapped to a DIFFERENT fd_id,
@@ -239,10 +305,10 @@ impl HandleMap {
         let prior_fd_id = {
             let mut by_handle =
                 self.by_handle.write().expect("HandleMap by_handle RwLock poisoned");
-            by_handle.insert(key, fd_id)
+            by_handle.insert(key, effective_fd_id)
         };
         if let Some(prev) = prior_fd_id {
-            if prev != fd_id {
+            if prev != effective_fd_id {
                 self.dec_refcount(prev);
             } else {
                 // Same fd_id — caller is doing an "update path"-ish
@@ -252,7 +318,7 @@ impl HandleMap {
                 // changed them — e.g. the rename-update site).  But
                 // we MUST NOT increment refcount, because the
                 // by_handle entry was already pointing here.
-                if let Some(state_arc) = self.lookup_state(fd_id) {
+                if let Some(state_arc) = self.lookup_state(effective_fd_id) {
                     let mut state = state_arc.lock().expect("FdState mutex poisoned");
                     state.original_path = original_path;
                     state.kind = kind;
@@ -263,21 +329,22 @@ impl HandleMap {
 
         // Step 2: install / increment the by_fd_id row.
         let mut by_fd_id = self.by_fd_id.write().expect("HandleMap by_fd_id RwLock poisoned");
-        if let Some(state_arc) = by_fd_id.get(&fd_id) {
+        if let Some(state_arc) = by_fd_id.get(&effective_fd_id) {
             // Existing row (e.g. from a prior DuplicateHandle for the
             // same fd_id).  Increment refcount; the path / kind on
             // file-open are the same value the existing row already
-            // holds (the daemon doesn't reuse fd_ids).
+            // holds (the daemon doesn't reuse fd_ids for directories,
+            // and files get a synthetic per-handle key above).
             let mut state = state_arc.lock().expect("FdState mutex poisoned");
             state.refcount = state.refcount.saturating_add(1);
             return;
         }
         by_fd_id.insert(
-            fd_id,
+            effective_fd_id,
             Arc::new(Mutex::new(FdState {
                 original_path,
                 kind,
-                fd_id,
+                fd_id: effective_fd_id,
                 refcount: 1,
                 pending_delete: false,
             })),

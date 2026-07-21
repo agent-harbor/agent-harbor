@@ -2753,3 +2753,128 @@ fn e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises() {
         "Expected PROBE_OK marker on stdout but got:\nstdout:\n{stdout}\nstderr:\n{stderr}",
     );
 }
+
+/// FETCH_HEAD write-then-read visibility inside the AgentFS interpose
+/// overlay.  This is the minimal repro of the bench-nim
+/// `ah_preseed_koch_tools_dependencies` failure at
+/// `bench/scripts/builtin/bench-nim-bootstrap.sh` line 124-127: the
+/// HEAD branch of `ah_git_init_fetch_checkout` runs
+///
+///   git fetch -q --depth 1 origin HEAD
+///   git checkout -q FETCH_HEAD
+///
+/// in the SAME subshell.  `git fetch` writes `.git/FETCH_HEAD`; the
+/// immediately-following `git checkout` opens `.git/FETCH_HEAD` — and
+/// on the current (2026-07-21) interpose overlay build fails with
+///
+///   pathspec 'FETCH_HEAD' did not match any file(s) known to git
+///
+/// even though the file physically exists on disk (verifiable via
+/// `ls .git/FETCH_HEAD` from OUTSIDE the same-subshell sequence).
+///
+/// The equivalent pinned-commit branch of the same helper (line 138,
+/// `git checkout -q "$commit"`) works — it doesn't have to read
+/// `.git/FETCH_HEAD`, only the objects newly landed by `git fetch`
+/// (which do commit correctly).  So the regression is specifically
+/// the write-then-read visibility of `FETCH_HEAD` across a
+/// path-resolution branch boundary — the exact area touched by
+/// `dc78089e7 fix(agentfs-core): don't hold branches across
+/// path-resolution traversal` and siblings in the 2026-07-06 →
+/// 2026-07-21 window.
+///
+/// The probe emits three markers so a failing run identifies the
+/// visibility hole precisely:
+///   FETCH_HEAD_FILE_STAT=<stat exit code>
+///   FETCH_HEAD_REV_PARSE=<rev-parse exit code>
+///   FETCH_HEAD_CHECKOUT=<checkout exit code>
+/// - all three 0 → the interpose overlay is healthy.
+/// - stat=0 rev-parse=0 checkout!=0 → the checkout's open of
+///   `.git/FETCH_HEAD` sees a stale/missing view.
+/// - stat!=0 → the fetch's write never landed on the overlay branch.
+#[test]
+fn e2e_windows_sandbox_interpose_git_fetch_head_visibility() {
+    let Some(control_path) = resolve_agentfs_control_path() else {
+        eprintln!(
+            "[skip] e2e_windows_sandbox_interpose_git_fetch_head_visibility: \
+             AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
+             or start `agentfs-winfsp-host Z:` before running this test."
+        );
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+
+    // Use the exact URL bench-nim-bootstrap.sh uses for the HEAD-
+    // fetch path (dist/c2nim) so any repo-specific fetch behaviour
+    // matches the bench's shape byte-for-byte.
+    let url = "https://github.com/nim-lang/c2nim.git";
+
+    // The probe deliberately mirrors ah_git_init_fetch_checkout's
+    // HEAD branch verbatim, with instrumentation between fetch and
+    // checkout so we can distinguish (a) write-never-landed vs
+    // (b) checkout-can't-see-it-but-file-exists.
+    let bash_cmd = format!(
+        "set -e; \
+         mkdir -p repro; \
+         ( \
+           cd repro && \
+           git init -q && \
+           git remote add origin {url} && \
+           echo 'FETCHING'; \
+           git fetch -q --depth 1 origin HEAD; \
+           echo 'FETCH_DONE'; \
+           if [ -e .git/FETCH_HEAD ]; then \
+             echo 'FETCH_HEAD_FILE_STAT=0'; \
+           else \
+             echo 'FETCH_HEAD_FILE_STAT=1 (file missing on overlay)'; \
+           fi; \
+           echo 'ls .git:'; ls -la .git/ || true; \
+           if git rev-parse FETCH_HEAD >/dev/null 2>&1; then \
+             echo 'FETCH_HEAD_REV_PARSE=0'; \
+           else \
+             echo 'FETCH_HEAD_REV_PARSE=1 (git cannot resolve FETCH_HEAD ref)'; \
+           fi; \
+           if git checkout -q FETCH_HEAD 2>&1; then \
+             echo 'FETCH_HEAD_CHECKOUT=0'; \
+           else \
+             checkout_rc=$?; \
+             echo \"FETCH_HEAD_CHECKOUT=$checkout_rc (git checkout FETCH_HEAD failed)\"; \
+             exit $checkout_rc; \
+           fi; \
+         ); \
+         echo 'PROBE_OK: fetch-then-checkout completed'",
+        url = url,
+    );
+
+    let (rc, stdout, stderr) =
+        run_sandbox(&ah, ws_path, "agentfs-interpose", &bash_cmd, &control_path);
+
+    // Always dump the captured output so a failing run makes clear
+    // which of the three markers fired.
+    eprintln!(
+        "\n=== e2e_windows_sandbox_interpose_git_fetch_head_visibility ===\n\
+         rc={rc}\n\
+         --- stdout ---\n{stdout}\n\
+         --- stderr ---\n{stderr}\n\
+         === end ===\n"
+    );
+
+    assert_eq!(
+        rc, 0,
+        "git fetch → git checkout FETCH_HEAD in the same subshell must \
+         succeed inside `ah agent sandbox --fs-snapshots \
+         agentfs-interpose`. This is the exact shape of \
+         ah_git_init_fetch_checkout's HEAD branch at \
+         bench/scripts/builtin/bench-nim-bootstrap.sh line 124-127. \
+         When it fails the bench-nim sandbox-agentfs-interpose cells \
+         exit 1 during ah_preseed_koch_tools_dependencies with \
+         `pathspec 'FETCH_HEAD' did not match any file(s) known to git`.\n\
+         stdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+    assert!(
+        stdout.contains("PROBE_OK"),
+        "Expected PROBE_OK marker on stdout but got:\nstdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+}
