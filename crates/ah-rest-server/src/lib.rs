@@ -46,6 +46,7 @@ pub mod gitlab_inbound;
 pub mod grantee_resolver;
 pub mod group_attention;
 pub mod handlers;
+pub mod hosted_share_backends;
 pub mod irc_inbound;
 pub mod linear_inbound;
 pub mod local_vm_image_launcher;
