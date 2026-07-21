@@ -257,6 +257,7 @@ async fn test_capabilities_sharing_reflects_config() {
             share_base_url: None,
             default_scope: Some(ShareScope::SignedIn),
             max_scope: Some(ShareScope::AnyoneWithLink),
+            ..Default::default()
         },
         ..Default::default()
     };
