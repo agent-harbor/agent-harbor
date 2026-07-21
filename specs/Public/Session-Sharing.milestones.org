@@ -709,11 +709,29 @@
       presence-strip pending-proposal count — is left as a UI-layer follow-up
       (the deliverables are satisfied by reusing Notification Routing). Approvers can drive the queue through the
       REST endpoints and the (best-effort) Notification-Routing inbox item.
-    - *Auto-approval-after-delay has no background timer (item A11).* =ApprovalPolicy::AutoAfterDelay=
-      is resolved by =resolve_auto_approval= to =AutoApproveAfterDelay= and the
-      proposal is held (recorded with =hold_reason=auto_after_delay=), but no
-      scheduled job auto-approves it once the delay lapses — it stays pending for a
-      human until the delay-expiry reaper is wired.
+    - [X] *Auto-approval-after-delay background reaper (item A11) — RESOLVED.*
+      =ApprovalPolicy::AutoAfterDelay= is resolved by =resolve_auto_approval= to
+      =AutoApproveAfterDelay= and the proposal is held on submit (recorded with
+      =hold_reason=auto_after_delay=); a background reaper now auto-approves it once
+      the delay lapses. =spawn_auto_approval_reaper= (spawned at server startup
+      alongside the other sweepers in =crates/ah-rest-server/src/server.rs=) ticks
+      every =AUTO_APPROVAL_SWEEP_TICK= (10 s) and calls =run_auto_approval_sweep=,
+      which lists pending =auto_after_delay= proposals whose
+      =created_at <= now - AUTO_APPROVAL_DELAY= (300 s default; the unit variant
+      carries no per-grant delay) via
+      =SessionSuggestionStore::list_pending_due_auto_after_delay= and approves each
+      through the SAME =approve_one= path a human approve uses — delivery, nested
+      attribution =[from: X (suggested), approved by auto-approval policy]=, audit,
+      and the =resolve= pending-guard (idempotency / no double-delivery) are all
+      shared, attributed to the auto-approval **policy**, not a spoofed human. The
+      directly-callable =run_auto_approval_sweep_at(state, now, delay_secs)= makes
+      the transition deterministically testable without wall-clock waits
+      (=crates/ah-rest-server/src/handlers/suggestions.rs=). Tested by
+      =test_auto_approval_after_delay_reaper_approves_elapsed_proposal=,
+      =…_spares_pending_within_delay=, and =…_never_touches_always_human=
+      (=crates/ah-rest-server/tests/session_sharing_moderated_m9.rs=) plus
+      =list_pending_due_auto_after_delay_filters_by_marker_and_cutoff=
+      (=crates/ah-local-db/src/session_suggestions.rs=).
     - *Org-context authority now resolves from =org.toml= (org-context S1–S4); escalation
       routing is the remaining follow-up.* The effective authority
       (=task.steer=/grant-holding) and the auto-approval authority

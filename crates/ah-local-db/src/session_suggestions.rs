@@ -274,6 +274,35 @@ impl<'a> SessionSuggestionStore<'a> {
             .ok_or_else(|| Error::generic("session suggestion disappeared mid-decision"))
     }
 
+    /// List **pending** proposals held under the `auto_after_delay` approval
+    /// policy whose delay has elapsed — the ones a background reaper auto-approves
+    /// (Session-Sharing **M9**, item A11). A proposal held under this policy is
+    /// recorded at submit with `hold_reason = 'auto_after_delay'`; it becomes due
+    /// once `created_at <= cutoff` (the caller passes `cutoff = now - delay`).
+    ///
+    /// This is a server-internal sweep and is deliberately **cross-tenant** (the
+    /// reaper runs above any one tenant); each returned row carries its own
+    /// `tenant_id` / `session_id`, and the approval that follows is re-scoped to
+    /// that tenant. Rows are returned oldest-first so the longest-waiting
+    /// proposals are approved first.
+    pub async fn list_pending_due_auto_after_delay(
+        &self,
+        cutoff: i64,
+    ) -> Result<Vec<SessionSuggestionRecord>> {
+        let sql = portable(
+            self.pool,
+            &format!(
+                "SELECT {SELECT_COLS} FROM session_suggestions \
+                 WHERE status = 'pending' AND hold_reason = 'auto_after_delay' \
+                 AND created_at <= ? \
+                 ORDER BY created_at ASC, id ASC"
+            ),
+        )
+        .await?;
+        let rows = sqlx::query(&sql).bind(cutoff).fetch_all(self.pool).await?;
+        rows.iter().map(Self::row_to_record).collect()
+    }
+
     /// Count a session's pending proposals (the approver presence-strip badge).
     pub async fn count_pending(&self, session_id: &str, tenant_id: &str) -> Result<i64> {
         let sql = portable(
@@ -377,6 +406,56 @@ mod tests {
 
         let all = store.list_for_session("S1", "t1", None).await.unwrap();
         assert_eq!(all.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn list_pending_due_auto_after_delay_filters_by_marker_and_cutoff() {
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = SessionSuggestionStore::new(db.pool());
+
+        // Delayed policy, submitted at t=1000 → due at any cutoff >= 1000.
+        let mut delayed = sample("delayed", "S1", "t1");
+        delayed.hold_reason = Some("auto_after_delay".to_string());
+        delayed.created_at = 1000;
+        store.create(&delayed).await.unwrap();
+
+        // Delayed policy but submitted later (t=5000) → NOT due before its delay.
+        let mut recent = sample("recent", "S1", "t1");
+        recent.hold_reason = Some("auto_after_delay".to_string());
+        recent.created_at = 5000;
+        store.create(&recent).await.unwrap();
+
+        // Held-for-human (AlwaysHuman) proposal → never selected by the reaper.
+        let mut human = sample("human", "S1", "t2");
+        human.hold_reason = Some("await_human".to_string());
+        human.created_at = 1000;
+        store.create(&human).await.unwrap();
+
+        // Cutoff 2000 (= now - delay): only the old delayed row is due.
+        let due = store.list_pending_due_auto_after_delay(2000).await.unwrap();
+        assert_eq!(
+            due.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["delayed"]
+        );
+
+        // A larger cutoff pulls in the recent delayed row too — cross-tenant, but
+        // never the await_human one.
+        let due = store.list_pending_due_auto_after_delay(9000).await.unwrap();
+        assert_eq!(
+            due.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["delayed", "recent"]
+        );
+
+        // Once approved, a due row is no longer selected (idempotency).
+        store
+            .resolve("delayed", "t1", "approved", "auto", None, None, 3000)
+            .await
+            .unwrap();
+        let due = store.list_pending_due_auto_after_delay(9000).await.unwrap();
+        assert_eq!(
+            due.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["recent"]
+        );
     }
 
     #[tokio::test]
