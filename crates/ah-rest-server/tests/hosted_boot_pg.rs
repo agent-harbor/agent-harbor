@@ -654,6 +654,7 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
             serving_database_url: Some(serving_url),
             sso_secrets_kek: Some(test_sso_kek()),
             canonical_origin: None,
+            front_door_origin_hosts: Vec::new(),
             marketing_root: None,
             executor_svid_ca_cert_path: None,
             executor_svid_ca_key_path: None,

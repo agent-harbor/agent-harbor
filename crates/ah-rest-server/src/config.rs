@@ -91,6 +91,19 @@ pub fn decode_sso_kek(raw: &str) -> Option<Vec<u8>> {
     ah_platform_api::hosted_boot::decode_kek(raw)
 }
 
+/// Parse the comma-separated origin-ingress host list used by the hosted
+/// front-door layer.
+///
+/// These are transport-only hostnames, such as a Cloudflare Tunnel origin.
+/// They are deliberately distinct from the canonical browser/session origin.
+pub fn parse_front_door_origin_hosts(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
 // =============================================================================
 // Platform Configuration (Commercial Features)
 // =============================================================================
@@ -142,6 +155,12 @@ pub struct PlatformConfig {
     /// here; logged-out navigations carry a signed return-target against this
     /// origin. Sourced from `AH_CANONICAL_ORIGIN`.
     pub canonical_origin: Option<String>,
+
+    /// Origin-ingress hostnames trusted only for requests forwarded from the
+    /// public edge to this server. Sourced from the comma-separated
+    /// `AH_FRONT_DOOR_ORIGIN_HOSTS` environment variable; these hosts never
+    /// become browser/session origins.
+    pub front_door_origin_hosts: Vec<String>,
 
     /// The marketing/acquisition root a logged-out browser navigation is redirected
     /// to (default `https://get.agent-harbor.com/`). Sourced from

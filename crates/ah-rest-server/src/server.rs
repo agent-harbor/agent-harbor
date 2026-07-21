@@ -2145,19 +2145,7 @@ impl Server {
             // return-target. The return-target signing key is DERIVED from the JWT
             // secret (validated non-empty above) via the front-door KDF, so no
             // separate secret needs provisioning.
-            let jwt_secret = config.jwt_secret.clone().unwrap_or_default();
-            let signing_key =
-                ah_platform_api::front_door::derive_signing_key(jwt_secret.as_bytes());
-            let canonical_origin = config.platform.canonical_origin.clone().unwrap_or_else(|| {
-                ah_platform_api::front_door::DEFAULT_CANONICAL_ORIGIN.to_string()
-            });
-            let mut front_door = ah_platform_api::front_door::FrontDoorConfig::production(
-                canonical_origin,
-                signing_key,
-            );
-            if let Some(root) = &config.platform.marketing_root {
-                front_door = front_door.with_marketing_root(root.clone());
-            }
+            let front_door = hosted_front_door_config(config);
             app = ah_platform_api::front_door::front_door_layer(front_door, app);
         }
 
@@ -2261,6 +2249,27 @@ impl Server {
     pub fn shutdown_branch_maintenance_worker(&self) {
         shutdown_branch_maintenance_worker_from_state(&self.pending_state);
     }
+}
+
+/// Build the front-door policy used by the real unified hosted server.
+///
+/// Keeping this as a pure function makes the production wiring directly
+/// regression-testable, including the distinct edge-to-origin host allowlist.
+fn hosted_front_door_config(config: &ServerConfig) -> ah_platform_api::front_door::FrontDoorConfig {
+    let jwt_secret = config.jwt_secret.clone().unwrap_or_default();
+    let signing_key = ah_platform_api::front_door::derive_signing_key(jwt_secret.as_bytes());
+    let canonical_origin = config
+        .platform
+        .canonical_origin
+        .clone()
+        .unwrap_or_else(|| ah_platform_api::front_door::DEFAULT_CANONICAL_ORIGIN.to_string());
+    let mut front_door =
+        ah_platform_api::front_door::FrontDoorConfig::production(canonical_origin, signing_key)
+            .with_origin_ingress_hosts(config.platform.front_door_origin_hosts.iter().cloned());
+    if let Some(root) = &config.platform.marketing_root {
+        front_door = front_door.with_marketing_root(root.clone());
+    }
+    front_door
 }
 
 /// Helper used by both [`Server::shutdown_scheduled_tasks_runner`]
@@ -3203,6 +3212,55 @@ mod tests {
         assert!(
             is_real_hosted(&valid_real_hosted_config()),
             "the complete config must select the real-hosted surface"
+        );
+    }
+
+    #[test]
+    fn unified_host_trusts_configured_front_door_origin_hosts() {
+        let mut log = TestLog::new("unified-front-door-origin-hosts");
+        let mut config = valid_real_hosted_config();
+        config.platform.front_door_origin_hosts = crate::config::parse_front_door_origin_hosts(
+            " api-origin.agent-harbor.com, ,backup-origin.agent-harbor.com ",
+        );
+        assert_eq!(
+            config.platform.front_door_origin_hosts,
+            [
+                "api-origin.agent-harbor.com",
+                "backup-origin.agent-harbor.com"
+            ],
+            "origin-host parsing must trim entries and discard empty values"
+        );
+
+        let front_door = hosted_front_door_config(&config);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::HOST,
+            axum::http::HeaderValue::from_static("api-origin.agent-harbor.com"),
+        );
+        headers.insert(
+            axum::http::header::ACCEPT,
+            axum::http::HeaderValue::from_static("text/html"),
+        );
+        headers.insert(
+            axum::http::HeaderName::from_static("sec-fetch-mode"),
+            axum::http::HeaderValue::from_static("navigate"),
+        );
+        let uri: axum::http::Uri = "/portal".parse().expect("valid app URI");
+        let decision = ah_platform_api::front_door::decide(
+            &front_door,
+            &axum::http::Method::GET,
+            &uri,
+            &headers,
+        );
+        log.record(&format!("origin-host decision: {decision:?}"));
+
+        assert!(
+            matches!(
+                decision,
+                ah_platform_api::front_door::FrontDoorDecision::MarketingRedirect { .. }
+            ),
+            "a configured edge-to-origin host must reach the logged-out navigation flow; log: {}",
+            log.path.display()
         );
     }
 
