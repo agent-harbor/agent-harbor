@@ -124,6 +124,31 @@ export interface PlatformCapabilities {
    * Portal instead. A publishable key is safe to expose to the browser.
    */
   stripePublishableKey?: string | null;
+  /**
+   * The server-driven session-sharing scope policy (Session-Sharing WS9),
+   * mirroring the operator's `sharing.default-scope` / `sharing.max-scope`. The
+   * Share control sources its scope pre-selection and ceiling from this so the
+   * menu is driven by server config rather than an app-supplied default. Scope
+   * values are the `ShareScope` strings (`org_members` / `signed_in` /
+   * `anyone_with_link`).
+   *
+   * Optional so older/local capability payloads (which omit it) type-check; a
+   * missing value falls back to the conservative `org_members` default in the
+   * Share control.
+   */
+  sharing?: SharingCapabilities;
+}
+
+/**
+ * The session-sharing scope policy surfaced by the capabilities endpoint
+ * (Session-Sharing WS9). Mirrors the server `SharingCapabilities` shape.
+ */
+export interface SharingCapabilities {
+  /** The scope pre-selected in the Share menu (`sharing.default-scope`). */
+  defaultScope: string;
+  /** The broadest scope the operator permits; menu options cap here
+   * (`sharing.max-scope`). */
+  maxScope: string;
 }
 
 /**

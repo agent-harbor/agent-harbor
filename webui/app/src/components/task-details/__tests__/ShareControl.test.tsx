@@ -19,7 +19,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
 
-import { ShareControl, type ShareControlClient } from '../ShareControl';
+import {
+  ShareControl,
+  sharingPolicyFromCapabilities,
+  DEFAULT_POLICY,
+  type ShareControlClient,
+} from '../ShareControl';
 import type {
   ShareGrant,
   RosterEntry,
@@ -392,5 +397,64 @@ describe('ShareControl (Session-Sharing M7)', () => {
     await fireEvent.click(screen.getByTestId('share-button'));
     const branchEntry = screen.getByTestId('share-target-branch');
     expect((branchEntry as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  // ===========================================================================
+  // WS9: server-driven sharing-scope policy from the capabilities endpoint.
+  //
+  // The Share menu sources its scope ceiling/pre-selection from the platform
+  // capabilities `sharing` object (mirroring `sharing.default-scope` /
+  // `max-scope`) rather than an app-supplied default. These verify the mapping
+  // helper and that the rendered scope options reflect the mapped policy.
+  // ===========================================================================
+
+  // canonical-test: test_share_menu_consumes_server_sharing_policy
+  it('test_share_menu_consumes_server_sharing_policy', async () => {
+    // A server that permits "Anyone with the link" as the ceiling.
+    const policy = sharingPolicyFromCapabilities({
+      defaultScope: 'org_members',
+      maxScope: 'anyone_with_link',
+    });
+    expect(policy).toEqual({ defaultScope: 'org_members', maxScope: 'anyone_with_link' });
+
+    const client = mockClient();
+    render(() => <ShareControl sessionId={SESSION_ID} policy={policy} client={client} />);
+    await fireEvent.click(screen.getByTestId('share-button'));
+
+    const select = screen.getByTestId('share-scope-select') as HTMLSelectElement;
+    const values = Array.from(select.options).map(o => o.value);
+    // The ceiling opened up all three scopes, including the broadest.
+    expect(values).toEqual(['org_members', 'signed_in', 'anyone_with_link']);
+  });
+
+  // canonical-test: test_share_menu_capped_by_default_policy
+  it('test_share_menu_capped_by_default_policy', async () => {
+    // The conservative server default caps the menu at org members.
+    const policy = sharingPolicyFromCapabilities({
+      defaultScope: 'org_members',
+      maxScope: 'org_members',
+    });
+    expect(policy).toEqual({ defaultScope: 'org_members', maxScope: 'org_members' });
+
+    const client = mockClient();
+    render(() => <ShareControl sessionId={SESSION_ID} policy={policy} client={client} />);
+    await fireEvent.click(screen.getByTestId('share-button'));
+
+    const select = screen.getByTestId('share-scope-select') as HTMLSelectElement;
+    const values = Array.from(select.options).map(o => o.value);
+    expect(values).toEqual(['org_members']);
+    expect(values).not.toContain('anyone_with_link');
+  });
+
+  // canonical-test: test_sharing_policy_falls_back_when_capabilities_missing
+  it('test_sharing_policy_falls_back_when_capabilities_missing', () => {
+    // No capabilities object at all (older/local deployment, or failed fetch).
+    expect(sharingPolicyFromCapabilities(undefined)).toEqual(DEFAULT_POLICY);
+    // A malformed/unrecognized scope also falls back rather than crashing.
+    expect(
+      sharingPolicyFromCapabilities({ defaultScope: 'bogus', maxScope: 'anyone_with_link' }),
+    ).toEqual(DEFAULT_POLICY);
+    // The fallback is the conservative org-members cap.
+    expect(DEFAULT_POLICY).toEqual({ defaultScope: 'org_members', maxScope: 'org_members' });
   });
 });

@@ -190,3 +190,90 @@ async fn test_capabilities_local_mode() {
     assert_eq!(json["managedExecutors"], false);
     assert_eq!(json["pdfExport"], false);
 }
+
+/// WS9 `test_capabilities_sharing_default_conservative`: when no
+/// `sharing.default-scope` / `max-scope` is configured, the capabilities
+/// endpoint surfaces the conservative OSS default (`org_members` for both), so
+/// the WebUI Share menu is capped at org members exactly as it was under the
+/// app-supplied `DEFAULT_POLICY`.
+#[tokio::test]
+#[serial(ah_home)]
+async fn test_capabilities_sharing_default_conservative() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("port");
+    drop(listener);
+
+    let temp_dir_for_db = TempDir::new().unwrap();
+    let db_path = temp_dir_for_db.path().join("test.db");
+    let db_url = format!("sqlite:{}", db_path.display());
+
+    let config = ServerConfig {
+        bind_addr: addr,
+        enable_cors: true,
+        database_path: db_url,
+        // sharing defaults to unset default/max scopes.
+        ..Default::default()
+    };
+
+    let (base_url, _temp_dir, _handle) = spawn_test_server_with_config(config).await;
+    let client = reqwest::Client::new();
+
+    let response = client
+        .get(format!("{}/api/v1/platform/capabilities", base_url))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    let json: Value = response.json().await.unwrap();
+
+    assert_eq!(json["sharing"]["defaultScope"], "org_members");
+    assert_eq!(json["sharing"]["maxScope"], "org_members");
+}
+
+/// WS9 `test_capabilities_sharing_reflects_config`: a configured
+/// `sharing.max-scope = anyone_with_link` (with an explicit `default-scope =
+/// signed_in`) shows through the capabilities endpoint verbatim, so the WebUI
+/// Share menu's scope ceiling and pre-selection are driven by the server config.
+#[tokio::test]
+#[serial(ah_home)]
+async fn test_capabilities_sharing_reflects_config() {
+    use ah_config_types::sharing::{ShareScope, SharingConfig};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("port");
+    drop(listener);
+
+    let temp_dir_for_db = TempDir::new().unwrap();
+    let db_path = temp_dir_for_db.path().join("test.db");
+    let db_url = format!("sqlite:{}", db_path.display());
+
+    let config = ServerConfig {
+        bind_addr: addr,
+        enable_cors: true,
+        database_path: db_url,
+        sharing: SharingConfig {
+            share_base_url: None,
+            default_scope: Some(ShareScope::SignedIn),
+            max_scope: Some(ShareScope::AnyoneWithLink),
+        },
+        ..Default::default()
+    };
+
+    let (base_url, _temp_dir, _handle) = spawn_test_server_with_config(config).await;
+    let client = reqwest::Client::new();
+
+    let response = client
+        .get(format!("{}/api/v1/platform/capabilities", base_url))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    let json: Value = response.json().await.unwrap();
+
+    assert_eq!(json["sharing"]["defaultScope"], "signed_in");
+    assert_eq!(json["sharing"]["maxScope"], "anyone_with_link");
+}
