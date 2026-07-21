@@ -66,7 +66,10 @@ pub struct OrgContext {
     /// [`OrgContext::escalation_chain`] / [`OrgContext::escalation_people`].
     #[serde(default)]
     pub escalation: Option<Escalation>,
-    /// The `[spend]` block (parsed, not consumed here).
+    /// The `[spend]` block — per-role monthly spend envelopes. Resolved per
+    /// person via [`OrgContext::spend_envelope`] and consumed at the
+    /// `spend.approve` authority decision (see
+    /// [`OrgContextAuthority2::to_suggester_authority`]).
     #[serde(default)]
     pub spend: Option<Spend>,
     /// The solo-developer default: no `.ah/org/` exists, so the workspace
@@ -169,6 +172,31 @@ pub enum MonthlyUsd {
     Unlimited,
     /// A fixed monthly USD amount.
     Amount(f64),
+}
+
+impl MonthlyUsd {
+    /// Whether this envelope authorizes a single spend of `amount_usd`.
+    ///
+    /// - [`MonthlyUsd::Unlimited`] covers any spend, including one whose amount
+    ///   is unspecified (`None`) — the person may approve agent-initiated spend
+    ///   without a per-request ceiling.
+    /// - [`MonthlyUsd::Amount(cap)`](MonthlyUsd::Amount) covers a **specified**
+    ///   amount up to and including `cap`. With no amount supplied (`None`) it
+    ///   cannot confirm the spend is within the envelope, so it returns `false`
+    ///   (the decision defers to a human).
+    ///
+    /// NOTE this is a **capability** check against a static per-role envelope,
+    /// not a running-total budget check: there is no spend ledger tracking
+    /// cumulative monthly spend against the envelope, so "within authority"
+    /// means "within the single-request ceiling", not "within the remaining
+    /// monthly balance". Cumulative tracking is a follow-up (see the crate
+    /// docs / `Organizational-Context.md` §"[spend]").
+    pub fn covers(&self, amount_usd: Option<f64>) -> bool {
+        match self {
+            MonthlyUsd::Unlimited => true,
+            MonthlyUsd::Amount(cap) => matches!(amount_usd, Some(a) if a <= *cap),
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for MonthlyUsd {
@@ -352,6 +380,7 @@ impl OrgContext {
                 bound_identity: false,
                 grants: BTreeSet::new(),
                 wildcard: false,
+                spend_envelope: None,
             };
         };
 
@@ -384,13 +413,59 @@ impl OrgContext {
         }
 
         let workspace_role = derive_workspace_role(wildcard, &grants);
+        let spend_envelope = self.spend_envelope(person_id);
         OrgContextAuthority2 {
             workspace_role,
             authenticated: true,
             bound_identity: true,
             grants,
             wildcard,
+            spend_envelope,
         }
+    }
+
+    /// Resolve a person's applicable **monthly spend envelope** — their authority
+    /// for agent-initiated spending (the `spend.approve` request category;
+    /// [`specs/Public/Organizational-Context.md`] §"[spend]").
+    ///
+    /// The `[spend]` block is keyed by ROLE, so a person's envelope is resolved
+    /// from the roles they hold: the **most permissive** envelope across those
+    /// roles wins ([`MonthlyUsd::Unlimited`] beats any [`MonthlyUsd::Amount`],
+    /// and among amounts the largest cap wins). This mirrors how [`resolve`]
+    /// unions a person's role grants — a person is at least as authorized as
+    /// their most authorized role.
+    ///
+    /// Returns `None` when the person holds no role that carries a spend
+    /// envelope (the spec's "Absent = no authority"), when there is no `[spend]`
+    /// block, or when `person_id` is unknown. The solo / unrestricted context
+    /// resolves to [`MonthlyUsd::Unlimited`] (the solo developer spends under
+    /// their own authority). Spend envelopes are **not** project-scoped, so no
+    /// project context is consulted.
+    pub fn spend_envelope(&self, person_id: &str) -> Option<MonthlyUsd> {
+        if self.unrestricted {
+            return Some(MonthlyUsd::Unlimited);
+        }
+        let spend = self.spend.as_ref()?;
+        let person = self.people.iter().find(|p| p.id == person_id)?;
+        let mut best: Option<MonthlyUsd> = None;
+        for role_id in &person.roles {
+            let Some(env) = spend.0.get(role_id) else {
+                continue;
+            };
+            best = Some(match (best, &env.monthly_usd) {
+                // Unlimited on either side dominates.
+                (Some(MonthlyUsd::Unlimited), _) | (_, MonthlyUsd::Unlimited) => {
+                    MonthlyUsd::Unlimited
+                }
+                // Two amounts: the larger cap is the more permissive.
+                (Some(MonthlyUsd::Amount(a)), MonthlyUsd::Amount(b)) => {
+                    MonthlyUsd::Amount(a.max(*b))
+                }
+                // First envelope seen.
+                (None, m) => m.clone(),
+            });
+        }
+        best
     }
 
     /// Assemble the org's **people-prose preamble** for injection into an agent's
@@ -532,7 +607,9 @@ fn derive_workspace_role(wildcard: bool, grants: &BTreeSet<RequestCategory>) -> 
 /// A resolved person's org-context authority: the mint-authority role plus the
 /// typed grant set, ready to map onto the contract's share / suggestion authority
 /// types.
-#[derive(Debug, Clone, PartialEq, Eq)]
+// `Eq` is intentionally not derived: `spend_envelope` carries an `f64`
+// (`MonthlyUsd::Amount`), which is only `PartialEq`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct OrgContextAuthority2 {
     /// The mint-authority workspace role (Decision C).
     pub workspace_role: WorkspaceRole,
@@ -544,6 +621,11 @@ pub struct OrgContextAuthority2 {
     pub grants: BTreeSet<RequestCategory>,
     /// Whether a `"*"` wildcard grant applies (holds every category).
     pub wildcard: bool,
+    /// The person's resolved monthly spend envelope (their `spend.approve`
+    /// authority), or `None` when no held role carries one. Consumed at the
+    /// `spend.approve` decision by [`Self::to_suggester_authority`]. See
+    /// [`OrgContext::spend_envelope`].
+    pub spend_envelope: Option<MonthlyUsd>,
 }
 
 impl OrgContextAuthority2 {
@@ -555,12 +637,26 @@ impl OrgContextAuthority2 {
             bound_identity: true,
             grants: RequestCategory::ALL.into_iter().collect(),
             wildcard: true,
+            // The solo developer spends under their own (unlimited) authority.
+            spend_envelope: Some(MonthlyUsd::Unlimited),
         }
     }
 
     /// Whether this authority holds `cat` (directly or via the `"*"` wildcard).
     pub fn holds(&self, cat: RequestCategory) -> bool {
         self.wildcard || self.grants.contains(&cat)
+    }
+
+    /// Whether the person may auto-approve an agent-initiated spend of
+    /// `amount_usd` (an unspecified amount is `None`) **within their resolved
+    /// spend envelope**.
+    ///
+    /// `None` envelope (no held role carries one) ⇒ no spend authority. An
+    /// [`MonthlyUsd::Unlimited`] envelope authorizes any spend; an
+    /// [`MonthlyUsd::Amount`] envelope authorizes a specified amount up to its
+    /// cap and otherwise defers (see [`MonthlyUsd::covers`]).
+    pub fn within_spend_authority(&self, amount_usd: Option<f64>) -> bool {
+        self.spend_envelope.as_ref().is_some_and(|e| e.covers(amount_usd))
     }
 
     /// Map onto the contract's [`OrgContextAuthority`] (the share-mint / effective
@@ -574,12 +670,30 @@ impl OrgContextAuthority2 {
     }
 
     /// Map onto the contract's [`SuggesterAuthority`] for a specific request
-    /// category: `holds_grant` is `holds(cat)`.
+    /// category: `holds_grant` is `holds(cat)`, additionally gated by the spend
+    /// envelope for the `spend.approve` category.
+    ///
+    /// For [`RequestCategory::SpendApprove`] a proposal carries real approval
+    /// authority only when the person **both** holds the `spend.approve` grant
+    /// **and** has an adequate spend envelope: an `Unlimited` envelope is within
+    /// authority, while an `Amount` cap or a `None` envelope defers to a human
+    /// (there is no per-request amount to check against the cap yet, and no
+    /// running-total ledger — see [`OrgContext::spend_envelope`] and the crate
+    /// docs' spend-authority notes). Every other category is unaffected: a
+    /// person who holds the grant carries authority regardless of `[spend]`.
     pub fn to_suggester_authority(&self, cat: RequestCategory) -> SuggesterAuthority {
+        let holds_grant = self.holds(cat)
+            && match cat {
+                // A suggestion carries no structured spend amount today, so the
+                // capability check is made with an unspecified amount: `Unlimited`
+                // is within authority; `Amount`/`None` defer to a human.
+                RequestCategory::SpendApprove => self.within_spend_authority(None),
+                _ => true,
+            };
         SuggesterAuthority {
             authenticated: self.authenticated,
             bound_identity: self.bound_identity,
-            holds_grant: self.holds(cat),
+            holds_grant,
         }
     }
 }
@@ -767,6 +881,136 @@ default = ["lead"]
             dup.escalation_people(RequestCategory::ProductDecision),
             vec!["dana"]
         );
+    }
+
+    #[test]
+    fn spend_envelope_resolves_per_role_most_permissive() {
+        let ctx = parse(FULL).unwrap();
+
+        // A founder role carries `monthly_usd = "unlimited"`.
+        assert_eq!(ctx.spend_envelope("zahary"), Some(MonthlyUsd::Unlimited));
+
+        // A product-owner role carries `monthly_usd = 500`.
+        assert_eq!(ctx.spend_envelope("maria"), Some(MonthlyUsd::Amount(500.0)));
+
+        // sam (contributor) holds no role with a spend envelope ⇒ None
+        // (the spec's "Absent = no authority").
+        assert_eq!(ctx.spend_envelope("sam"), None);
+
+        // An unknown person resolves to None.
+        assert_eq!(ctx.spend_envelope("nobody"), None);
+
+        // The solo / unrestricted context spends under unlimited authority.
+        assert_eq!(solo().spend_envelope("anyone"), Some(MonthlyUsd::Unlimited));
+    }
+
+    #[test]
+    fn spend_envelope_picks_most_permissive_across_multiple_roles() {
+        // A person holding several spend-carrying roles gets the most permissive
+        // envelope: unlimited dominates, and among amounts the larger cap wins.
+        let doc = r#"schema = "ah.org-context.v1"
+[[roles]]
+id = "small"
+grants = ["spend.approve"]
+[[roles]]
+id = "big"
+grants = ["spend.approve"]
+[[roles]]
+id = "boundless"
+grants = ["spend.approve"]
+[[people]]
+id = "amy"
+roles = ["small", "big"]
+[[people]]
+id = "ben"
+roles = ["small", "boundless"]
+[spend]
+small = { monthly_usd = 100 }
+big = { monthly_usd = 2000 }
+boundless = { monthly_usd = "unlimited" }
+"#;
+        let ctx = parse(doc).unwrap();
+        // amy: max(100, 2000) = 2000.
+        assert_eq!(ctx.spend_envelope("amy"), Some(MonthlyUsd::Amount(2000.0)));
+        // ben: unlimited dominates the 100 amount.
+        assert_eq!(ctx.spend_envelope("ben"), Some(MonthlyUsd::Unlimited));
+    }
+
+    #[test]
+    fn monthly_usd_covers_capability_check() {
+        // Unlimited covers any spend, specified or not.
+        assert!(MonthlyUsd::Unlimited.covers(None));
+        assert!(MonthlyUsd::Unlimited.covers(Some(1_000_000.0)));
+
+        // Amount covers a specified amount up to and including the cap.
+        let cap = MonthlyUsd::Amount(500.0);
+        assert!(cap.covers(Some(499.99)));
+        assert!(cap.covers(Some(500.0)));
+        assert!(!cap.covers(Some(500.01)));
+        // With no amount to check, an Amount cap cannot confirm ⇒ defers.
+        assert!(!cap.covers(None));
+    }
+
+    #[test]
+    fn spend_approve_suggester_authority_gated_by_envelope() {
+        let ctx = parse(FULL).unwrap();
+
+        // Founder: holds spend.approve via "*" AND has an Unlimited envelope ⇒
+        // within authority (holds_grant true) on a spend.approve proposal.
+        let founder = ctx.resolve("zahary", None);
+        assert!(founder.holds(RequestCategory::SpendApprove));
+        assert_eq!(founder.spend_envelope, Some(MonthlyUsd::Unlimited));
+        assert!(
+            founder.to_suggester_authority(RequestCategory::SpendApprove).holds_grant,
+            "unlimited envelope ⇒ spend authority"
+        );
+
+        // Product-owner: holds spend.approve via "*"? No — product-owner grants
+        // are explicit and do NOT include spend.approve, but its envelope is an
+        // Amount(500). Even a person WITH the grant + an Amount envelope defers
+        // (no per-request amount), so gate a synthetic holder of the grant.
+        let doc = r#"schema = "ah.org-context.v1"
+[[roles]]
+id = "marketer"
+grants = ["spend.approve"]
+[[roles]]
+id = "intern"
+grants = ["spend.approve"]
+[[people]]
+id = "mark"
+roles = ["marketer"]
+[[people]]
+id = "ivy"
+roles = ["intern"]
+[spend]
+marketer = { monthly_usd = 500 }
+# intern has NO envelope
+"#;
+        let capped = parse(doc).unwrap();
+
+        // mark holds spend.approve + Amount(500) envelope ⇒ defers (capability
+        // check with no request amount cannot confirm within-cap).
+        let mark = capped.resolve("mark", None);
+        assert!(mark.holds(RequestCategory::SpendApprove));
+        assert_eq!(mark.spend_envelope, Some(MonthlyUsd::Amount(500.0)));
+        assert!(
+            !mark.to_suggester_authority(RequestCategory::SpendApprove).holds_grant,
+            "an Amount envelope with no per-request amount defers to a human"
+        );
+
+        // ivy holds spend.approve but has NO envelope ⇒ no spend authority.
+        let ivy = capped.resolve("ivy", None);
+        assert!(ivy.holds(RequestCategory::SpendApprove));
+        assert_eq!(ivy.spend_envelope, None);
+        assert!(
+            !ivy.to_suggester_authority(RequestCategory::SpendApprove).holds_grant,
+            "no envelope ⇒ no spend authority"
+        );
+
+        // Non-spend categories are unaffected by the envelope: mark holds
+        // spend.approve grant but not task.steer, and the gate is spend-only.
+        let sam = ctx.resolve("sam", None);
+        assert!(sam.to_suggester_authority(RequestCategory::TaskSteer).holds_grant);
     }
 
     #[test]

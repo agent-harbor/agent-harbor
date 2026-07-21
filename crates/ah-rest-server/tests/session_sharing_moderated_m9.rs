@@ -1299,6 +1299,127 @@ async fn test_message_grant_set_sourced_from_resolver_not_header() {
     );
 }
 
+// ── A3: spend.approve envelope consumption ───────────────────────────────────
+//
+// A `spend.approve` proposal auto-approves only when the resolved principal both
+// holds the `spend.approve` grant AND has an adequate `[spend]` envelope. An
+// `unlimited` envelope is within authority; a person who holds the grant but has
+// NO envelope (or only a fixed-amount cap, with no per-request amount to check)
+// defers to a human. Driven by the real `DefaultGranteeResolver` + the workspace
+// org.toml `[spend]` block — no request header.
+
+const SPEND_ORG: &str = r#"
+schema = "ah.org-context.v1"
+
+[[roles]]
+id = "founder"
+grants = ["*"]
+
+[[roles]]
+id = "marketer"
+grants = ["spend.approve"]
+
+[[people]]
+id = "fiona"
+roles = ["founder"]
+ah_user_ids = ["acct-fiona"]
+
+[[people]]
+id = "mark"
+roles = ["marketer"]
+ah_user_ids = ["acct-mark"]
+
+[spend]
+founder = { monthly_usd = "unlimited" }
+# marketer holds the spend.approve grant but carries NO spend envelope.
+"#;
+
+/// A `spend.approve` proposal from a founder with an `unlimited` envelope
+/// auto-approves; the same proposal from a person who holds the grant but has no
+/// spend envelope is held for a human — the envelope, not just the grant, is the
+/// spend authority.
+#[tokio::test]
+async fn test_spend_approve_gated_by_org_spend_envelope() {
+    let dir = tempfile::tempdir().unwrap();
+    write_org(dir.path(), SPEND_ORG);
+    let (state, controller) = build_state_real_resolver().await;
+    let session_id = create_session_with_workspace(&state, dir.path()).await;
+
+    let token = mint_grant(
+        &state,
+        &session_id,
+        serde_json::json!({
+            "mode": "suggest",
+            "scope": "org_members",
+            "approvalPolicy": "auto_within_boundary",
+        }),
+    )
+    .await;
+
+    // Fiona (founder ⇒ holds spend.approve via "*", unlimited envelope) proposes
+    // an agent-initiated spend. Within authority ⇒ auto-approved and delivered.
+    let (_s, fiona_resp) = submit_suggestion(
+        Extension(TenantContext::default()),
+        Extension(principal("acct-fiona")),
+        State(state.clone()),
+        Path(session_id.clone()),
+        Query(st_query(&token)),
+        HeaderMap::new(),
+        Json(SubmitSuggestionRequest {
+            input: "purchase $40 of API credits".into(),
+            display_name: Some("Fiona".into()),
+            category: Some("spend.approve".into()),
+        }),
+    )
+    .await
+    .map(|(s, Json(r))| (s, r))
+    .expect("fiona submit");
+    assert!(
+        fiona_resp.auto_approved,
+        "an unlimited spend envelope ⇒ within authority ⇒ auto-approved"
+    );
+    assert_eq!(fiona_resp.suggestion.status, SuggestionStatus::Approved);
+    assert!(
+        controller
+            .injected_for(&session_id)
+            .iter()
+            .any(|m| m.contains("purchase $40 of API credits")),
+        "the within-authority spend proposal is delivered"
+    );
+
+    // Mark (marketer ⇒ holds spend.approve grant but NO spend envelope) proposes
+    // the SAME category. Holding the grant is not enough without an envelope ⇒
+    // held for a human despite the identical auto-within-boundary policy.
+    let (_s2, mark_resp) = submit_suggestion(
+        Extension(TenantContext::default()),
+        Extension(principal("acct-mark")),
+        State(state.clone()),
+        Path(session_id.clone()),
+        Query(st_query(&token)),
+        HeaderMap::new(),
+        Json(SubmitSuggestionRequest {
+            input: "buy a $9000 conference booth".into(),
+            display_name: Some("Mark".into()),
+            category: Some("spend.approve".into()),
+        }),
+    )
+    .await
+    .map(|(s, Json(r))| (s, r))
+    .expect("mark submit");
+    assert!(
+        !mark_resp.auto_approved,
+        "holding spend.approve without a spend envelope defers to a human"
+    );
+    assert_eq!(mark_resp.suggestion.status, SuggestionStatus::Pending);
+    assert!(
+        !controller
+            .injected_for(&session_id)
+            .iter()
+            .any(|m| m.contains("conference booth")),
+        "the envelope-less spend proposal must not be delivered"
+    );
+}
+
 // ── A2: escalation-chain approver routing ────────────────────────────────────
 //
 // When a proposal is held for a human, the moderated-driving queue publishes a

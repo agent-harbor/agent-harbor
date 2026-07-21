@@ -412,7 +412,7 @@ durable knowledge of who it collaborates with.
   unreadable `org.toml` fails open to the original prompt (never blocks a
   launch).
 
-### Escalation consumption and the parsed-but-not-yet-consumed `[spend]` block
+### Escalation and spend-envelope consumption
 
 The `[escalation]` chain is now **consumed** for approver routing
 (Session-Sharing item A2): `OrgContext::escalation_chain(category)`
@@ -427,10 +427,39 @@ behavior is unchanged. A companion `escalation_people(category)` expands a
 role chain into the ordered, de-duplicated person ids who hold those
 roles.
 
-The `[spend]` block is still parsed and schema-checked (so it round-trips
-and is auditable) but not yet consumed: per-role spend envelopes are
-future work, tracked as `[spend]` consumption (Session-Sharing item A3),
-being actively implemented in the current campaign.
+The `[spend]` block is now **consumed** for spend authority
+(Session-Sharing item A3): `OrgContext::spend_envelope(person_id)`
+resolves a person's applicable monthly envelope from the roles they hold
+(the `[spend]` table is role-keyed), taking the **most permissive**
+envelope across those roles (`unlimited` dominates any amount; among
+amounts the largest cap wins), and returning `None` when no held role
+carries one ("Absent = no authority"). That envelope rides on the
+resolved `OrgContextAuthority2` and gates the `spend.approve` request
+category at the moderated-driving auto-approval decision
+(`OrgContextAuthority2::to_suggester_authority`): a `spend.approve`
+proposal carries real approval authority only when the requester **both**
+holds the `spend.approve` grant **and** has an adequate envelope.
+
+This is a **capability** check against the static per-role envelope, not
+a running-total budget check: an `unlimited` envelope is within authority
+and auto-approves (within the consent boundary / answering policy); a
+`None` envelope has no spend authority and defers to a human; and a
+fixed-`amount` cap authorizes a specified request amount up to that cap
+but, because a proposal today carries no structured spend amount, defers
+to a human when the amount is unspecified. The solo / no-`.ah/org/`
+default resolves to `unlimited` (the solo developer spends under their
+own authority), so single-user behavior is unchanged.
+
+**Follow-up (out of scope for A3):** cumulative monthly spend tracking. A
+true "within the remaining monthly balance" decision — and honoring a
+fixed `amount` cap for a concrete request — needs (a) a per-person spend
+ledger that accumulates agent-initiated spend against the envelope over
+the month, and (b) a structured spend amount carried on the proposal.
+Neither exists in the OSS server today (the delegated-agent
+`cost_budget_per_month_usd` ledger in `ah-rest-server` is a **separate**
+subsystem, keyed by delegated-agent id, not by org person/role), so A3
+implements the capability check and flags the ledger + per-request-amount
+plumbing as future work.
 
 ## Cross-References
 
