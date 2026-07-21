@@ -58,6 +58,19 @@ const ENV_MOUNT_POINT: &str = "AGENTFS_FUSE_MOUNT_POINT";
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const DEFAULT_RAMDISK_MB: u32 = 1024;
 
+/// Grace period for best-effort unmount RPCs during harness teardown.
+///
+/// Normal daemon requests retain their 120-second timeout. Cleanup must move
+/// promptly to process-group signals when a test-owned daemon stops replying.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CLEANUP_RPC_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const PROCESS_GROUP_TERM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const PROCESS_GROUP_KILL_REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug, Clone)]
 pub enum BackstoreSpec {
@@ -189,7 +202,8 @@ impl FuseDaemonGuard {
         };
 
         let mut errors = Vec::new();
-        let client = DaemonClient::with_socket_path(&self.socket_path);
+        let client = DaemonClient::with_socket_path(&self.socket_path)
+            .with_io_timeout(CLEANUP_RPC_IO_TIMEOUT);
         if let Err(error) = client.unmount_agentfs_interpose() {
             errors.push(format!("failed to unmount AgentFS interpose: {error}"));
         }
@@ -204,21 +218,13 @@ impl FuseDaemonGuard {
             ));
         }
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut exited = false;
-        while std::time::Instant::now() < deadline {
-            match child.try_wait() {
-                Ok(Some(_)) => {
-                    exited = true;
-                    break;
-                }
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
-                Err(error) => {
-                    errors.push(format!("failed to poll AgentFS snapshots daemon: {error}"));
-                    break;
-                }
+        let exited = match wait_for_child_exit(&mut child, PROCESS_GROUP_TERM_TIMEOUT) {
+            Ok(exited) => exited,
+            Err(error) => {
+                errors.push(format!("failed to poll AgentFS snapshots daemon: {error}"));
+                false
             }
-        }
+        };
 
         if !exited {
             if let Err(error) = signal_process_group(process_group, libc::SIGKILL) {
@@ -226,8 +232,15 @@ impl FuseDaemonGuard {
                     "failed to kill AgentFS daemon process group {process_group}: {error}"
                 ));
             }
-            if let Err(error) = child.wait() {
-                errors.push(format!("failed to reap AgentFS snapshots daemon: {error}"));
+            match wait_for_child_exit(&mut child, PROCESS_GROUP_KILL_REAP_TIMEOUT) {
+                Ok(true) => {}
+                Ok(false) => errors.push(format!(
+                    "AgentFS snapshots daemon {process_group} was not reaped within {:?} after SIGKILL",
+                    PROCESS_GROUP_KILL_REAP_TIMEOUT
+                )),
+                Err(error) => {
+                    errors.push(format!("failed to reap AgentFS snapshots daemon: {error}"));
+                }
             }
         } else {
             // The control daemon may exit before an unhealthy transport child.
@@ -259,6 +272,24 @@ impl FuseDaemonGuard {
         } else {
             Err(anyhow!(errors.join("; ")))
         }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wait_for_child_exit(child: &mut Child, timeout: std::time::Duration) -> std::io::Result<bool> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if child.try_wait()?.is_some() {
+            return Ok(true);
+        }
+
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(
+            std::time::Duration::from_millis(50).min(deadline.saturating_duration_since(now)),
+        );
     }
 }
 
@@ -981,8 +1012,30 @@ impl Drop for FuseRepoGuard {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
+    use std::io::ErrorKind;
+    use std::os::unix::net::UnixListener;
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+
+    fn create_agentfs_test_log(test_name: &str) -> PathBuf {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("test harness must be nested below the workspace root");
+        let log_dir = workspace.join("target/test-logs/fs-snapshots-test-harness");
+        std::fs::create_dir_all(&log_dir).expect("create AgentFS test log directory");
+        let path = log_dir.join(format!(
+            "{test_name}-{}-{}.log",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::write(
+            &path,
+            "starting bounded AgentFS daemon cleanup regression\n",
+        )
+        .expect("initialize AgentFS test log");
+        path
+    }
 
     #[test]
     fn mount_lock_is_exclusive_for_same_mount_point() {
@@ -1015,5 +1068,130 @@ mod tests {
             .expect("second lock acquired after first lock was released");
         release_tx.send(()).expect("release second lock");
         handle.join().expect("lock contender thread");
+    }
+
+    #[test]
+    fn daemon_cleanup_is_bounded_when_control_socket_never_replies() {
+        let log_path =
+            create_agentfs_test_log("daemon-cleanup-is-bounded-when-control-socket-never-replies");
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let socket_path = temp_dir.path().join("unresponsive-daemon.sock");
+        let listener = UnixListener::bind(&socket_path).expect("bind fake daemon socket");
+        listener.set_nonblocking(true).expect("make fake daemon nonblocking");
+
+        // Keep every accepted connection open without reading or replying. This
+        // reproduces a daemon whose socket remains reachable while its request
+        // handler is wedged.
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let fake_daemon = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut connections = Vec::new();
+            let mut stopping = false;
+            while Instant::now() < deadline {
+                if stop_rx.try_recv().is_ok() {
+                    stopping = true;
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => connections.push(stream),
+                    Err(error) if error.kind() == ErrorKind::WouldBlock && stopping => break,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("fake daemon accept failed: {error}"),
+                }
+            }
+            connections.len()
+        });
+
+        let runtime_dir = temp_dir.path().join("runtime");
+        std::fs::create_dir(&runtime_dir).expect("create fake runtime directory");
+        let mut child_command = Command::new("sh");
+        child_command
+            .arg("-c")
+            .arg("trap '' TERM; while :; do sleep 1; done")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        child_command.process_group(0);
+        let child = child_command.spawn().expect("spawn test-owned daemon process");
+        let child_pid = child.id() as libc::pid_t;
+
+        let mut guard = FuseDaemonGuard {
+            child: Some(child),
+            socket_path: socket_path.clone(),
+            log_path: log_path.clone(),
+            runtime_dir: Some(runtime_dir.clone()),
+            log_dir: None,
+        };
+
+        let started = Instant::now();
+        let shutdown_result = guard.shutdown();
+        let elapsed = started.elapsed();
+        let second_shutdown_result = guard.shutdown();
+
+        let _ = stop_tx.send(());
+        let accepted_connections = fake_daemon.join().expect("join fake daemon");
+
+        // SAFETY: signal 0 does not deliver a signal; it only checks whether the
+        // captured child PID still refers to a live process.
+        let child_probe = unsafe { libc::kill(child_pid, 0) };
+        let child_probe_error = std::io::Error::last_os_error();
+        let shutdown_error = shutdown_result.as_ref().err().map_or_else(
+            || "<cleanup unexpectedly succeeded>".to_owned(),
+            ToString::to_string,
+        );
+        let diagnostics = format!(
+            "elapsed={elapsed:?}\naccepted_connections={accepted_connections}\n\
+             shutdown_error={shutdown_error}\nsecond_shutdown={second_shutdown_result:?}\n\
+             child_probe={child_probe}\nchild_probe_error={child_probe_error}\n\
+             socket_exists={}\nruntime_exists={}\n",
+            socket_path.exists(),
+            runtime_dir.exists()
+        );
+        std::fs::write(&log_path, diagnostics).expect("write AgentFS cleanup diagnostics");
+        let log_size = std::fs::metadata(&log_path).expect("stat AgentFS test log").len();
+        let failure_context = format!("log={} size={} bytes", log_path.display(), log_size);
+
+        assert!(
+            elapsed < Duration::from_secs(12),
+            "cleanup took {elapsed:?}; {failure_context}"
+        );
+        assert!(
+            shutdown_result.is_err(),
+            "unresponsive cleanup RPCs must be reported; {failure_context}"
+        );
+        assert_eq!(
+            accepted_connections, 2,
+            "both graceful unmount attempts must reach the fake daemon; {failure_context}"
+        );
+        assert!(
+            shutdown_error.contains("failed to unmount AgentFS interpose"),
+            "interpose timeout missing from cleanup error; {failure_context}"
+        );
+        assert!(
+            shutdown_error.contains("failed to unmount AgentFS FUSE"),
+            "FUSE timeout missing from cleanup error; {failure_context}"
+        );
+        assert!(
+            second_shutdown_result.is_ok(),
+            "shutdown must be idempotent; {failure_context}"
+        );
+        assert_eq!(
+            child_probe, -1,
+            "daemon child survived cleanup; {failure_context}"
+        );
+        assert_eq!(
+            child_probe_error.raw_os_error(),
+            Some(libc::ESRCH),
+            "daemon child was not reaped; {failure_context}"
+        );
+        assert!(
+            !socket_path.exists(),
+            "socket survived cleanup; {failure_context}"
+        );
+        assert!(
+            !runtime_dir.exists(),
+            "runtime state survived cleanup; {failure_context}"
+        );
     }
 }
