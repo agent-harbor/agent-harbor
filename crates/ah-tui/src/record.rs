@@ -335,14 +335,18 @@ fn monitoring_capabilities_value(
     }
 }
 
-fn write_monitoring_capabilities_event(
-    session: &RecordingSession,
+/// Build the serialized `SessionEvent::Orchestration` payload carrying the
+/// monitoring-capabilities profile, written to the AHR as an
+/// `EVENT_TAG_SESSION_INFO` `RecAgentEvent`. Shared by the foreground
+/// `execute()` path (via [`write_monitoring_capabilities_event`]) and the
+/// headless passthrough path (via `PassthroughRecorder::write_session_info_record`).
+fn monitoring_capabilities_record_payload(
     session_id: Option<&str>,
     no_monitoring: bool,
     has_notification_socket: bool,
     secret_shielding: SecretShieldingPosture,
     session_watcher_active: bool,
-) -> Result<()> {
+) -> Result<Vec<u8>> {
     let payload = serde_json::json!({
         "monitoring": monitoring_capabilities_value(
             no_monitoring,
@@ -359,7 +363,24 @@ fn write_monitoring_capabilities_event(
             payload: Some(serde_json::to_vec(&payload)?),
             timestamp: chrono::Utc::now().timestamp() as u64,
         });
-    let record_payload = serde_json::to_vec(&event)?;
+    Ok(serde_json::to_vec(&event)?)
+}
+
+fn write_monitoring_capabilities_event(
+    session: &RecordingSession,
+    session_id: Option<&str>,
+    no_monitoring: bool,
+    has_notification_socket: bool,
+    secret_shielding: SecretShieldingPosture,
+    session_watcher_active: bool,
+) -> Result<()> {
+    let record_payload = monitoring_capabilities_record_payload(
+        session_id,
+        no_monitoring,
+        has_notification_socket,
+        secret_shielding,
+        session_watcher_active,
+    )?;
     session.append_record(ah_recorder::Record::AgentEvent(RecAgentEvent::new(
         ah_recorder::now_ns(),
         0,
@@ -3867,6 +3888,36 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         }
     };
 
+    // FM1 (passthrough): decide whether to run the agent's native session-file
+    // watcher and feed its parsed SessionEvents into the recorder's
+    // EventFusionBuffer — exactly the enrichment the foreground `execute()` path
+    // performs, so the headless-passthrough AHR also carries real
+    // tool/thought/message RecAgentEvents (not just PTY RecData + shim
+    // RecSnapshots). Only when recording to a file, monitoring is on, and the
+    // agent has a watcher we know how to parse. Computed here before
+    // `args.command`/`args.args`/`env_vars` are moved into the config.
+    let recorder_watcher_agent_type = args
+        .agent_software
+        .as_deref()
+        .and_then(|value| value.parse::<AgentSoftware>().ok())
+        .and_then(agent_software_to_watcher_agent_type);
+    let session_watcher_active = !args.no_monitoring
+        && args.out_file.is_some()
+        && recorder_watcher_agent_type
+            .as_ref()
+            .map(ah_agents::agent_has_recorder_session_watcher)
+            .unwrap_or(false);
+    // The watcher discovers the agent's native session file from the child
+    // agent's environment (CODEX_HOME/HOME/…), so hand it the same env the
+    // recorder will apply to the PTY child.
+    let watcher_env: Vec<(String, String)> = if session_watcher_active {
+        env_vars.clone()
+    } else {
+        Vec::new()
+    };
+    let passthrough_session_id = args.session_id.clone();
+    let passthrough_no_monitoring = args.no_monitoring;
+
     // Configure the passthrough recorder
     let config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
         command: args.command,
@@ -3920,8 +3971,89 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
             .context("Failed to start passthrough recorder")?,
     };
 
+    // FM1 (passthrough): when the per-agent session watcher is active, persist
+    // the monitoring-capabilities profile (carrying `event_fusion = "full"`)
+    // into the recording, spawn the watcher, and forward each parsed
+    // SessionFileEvent into the recorder's fusion buffer over the feed channel.
+    // When inactive, none of this runs and the passthrough recording is
+    // byte-identical to the pre-FM1 behavior (no regression).
+    let session_watcher_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut watcher_forward_handle: Option<tokio::task::JoinHandle<()>> = None;
+    if session_watcher_active {
+        // Persist the monitoring-capabilities profile into the passthrough AHR,
+        // mirroring the foreground `write_monitoring_capabilities_event`. This
+        // path has no LLM notification socket, so `has_notification_socket`
+        // is false and `event_fusion` is driven solely by the watcher being on.
+        match monitoring_capabilities_record_payload(
+            passthrough_session_id.as_deref(),
+            passthrough_no_monitoring,
+            false,
+            initial_secret_shielding_posture(passthrough_no_monitoring, false),
+            session_watcher_active,
+        ) {
+            Ok(payload) => {
+                if let Err(error) = recorder.write_session_info_record(0, payload) {
+                    warn!(%error, "Failed to write monitoring capabilities event to passthrough AHR");
+                }
+            }
+            Err(error) => {
+                warn!(%error, "Failed to build monitoring capabilities event for passthrough AHR");
+            }
+        }
+
+        if let Some(agent_type) = recorder_watcher_agent_type {
+            info!(
+                ?agent_type,
+                "FM1: native session-file watcher feeding passthrough recorder EventFusionBuffer"
+            );
+            if let Some(mut session_file_event_rx) = ah_agents::spawn_recorder_session_watcher(
+                agent_type,
+                watcher_env,
+                session_watcher_stop.clone(),
+            ) {
+                let feed_tx = recorder.session_event_feed_sender();
+                watcher_forward_handle = Some(tokio::spawn(async move {
+                    let mut fusion_tool_names: HashMap<String, String> = HashMap::new();
+                    while let Some(ev) = session_file_event_rx.recv().await {
+                        let Some((event, tag, tool_use_id, expects_snapshot)) =
+                            fusion_feed_from_session_file_event(&ev, &mut fusion_tool_names)
+                        else {
+                            continue;
+                        };
+                        let payload = match serde_json::to_vec(&event) {
+                            Ok(p) => p,
+                            Err(error) => {
+                                warn!(%error, "Failed to serialize native session event for passthrough fusion");
+                                continue;
+                            }
+                        };
+                        let feed = ah_recorder::passthrough_recorder::SessionEventFeed {
+                            tool_use_id,
+                            event_kind_tag: tag,
+                            payload,
+                            expects_snapshot,
+                        };
+                        if feed_tx.send(feed).is_err() {
+                            // Recorder finished draining and dropped the receiver.
+                            break;
+                        }
+                    }
+                }));
+            }
+        }
+    }
+
     // Run until completion
     let result = recorder.run().await?;
+
+    // FM1 (passthrough): stop the watcher and let the forwarding task wind down
+    // (its send loop breaks once the recorder's feed receiver is dropped).
+    if session_watcher_active {
+        session_watcher_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(handle) = watcher_forward_handle.take() {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), handle).await;
+        }
+    }
 
     // Send a terminal status event reflecting the actual exit. Bug B in
     // the 2026-05-30 platform security campaign findings: the launcher
@@ -9901,7 +10033,10 @@ mod daemon_session_client_migration_tests {
 mod fm1_recorder_fusion_tests {
     //! FM1: prove the recorder feeds native session-file events into its
     //! EventFusionBuffer so the AHR carries real tool/thought RecAgentEvents.
-    use super::{FusionConfig, HashMap, feed_session_file_event_into_fusion};
+    use super::{
+        FusionConfig, HashMap, SecretShieldingPosture, feed_session_file_event_into_fusion,
+        fusion_feed_from_session_file_event, monitoring_capabilities_record_payload,
+    };
     use ah_agents::{CodexSessionWatcher, SessionFileWatcher};
     use ah_recorder::{AhrEvent, AhrReader, AhrWriter, PtyEvent, RecordingSession, WriterConfig};
     use ah_rest_api_contract::types::SessionEvent;
@@ -10009,6 +10144,150 @@ mod fm1_recorder_fusion_tests {
         assert!(
             thoughts >= 1,
             "AHR must carry >=1 thought RecAgentEvent (got {thoughts})"
+        );
+    }
+
+    /// FM1 (passthrough): the SAME enrichment must hold on the headless
+    /// `execute_with_passthrough_api` path — a REAL `PassthroughRecorder`
+    /// running a real PTY child, with the REAL `CodexSessionWatcher` (discovered
+    /// via `spawn_recorder_session_watcher`) feeding parsed events through the
+    /// new `SessionEventFeed` channel into the recorder's OWN fusion buffer. The
+    /// resulting `.ahr` must carry real tool_use / tool_result / thought
+    /// `RecAgentEvent`s, not just PTY RecData + SESSION_INFO metadata.
+    ///
+    /// Unix-only: it spawns `/bin/sh` as the recorded child (the passthrough
+    /// recorder's PTY backend). On Windows the launch path is the piped backend,
+    /// which the same wiring feeds identically; this test just picks a portable
+    /// child.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_passthrough_recorder_fuses_session_file_events_into_ahr() {
+        use ah_recorder::passthrough_recorder::{
+            PassthroughRecorder, PassthroughRecorderConfig, SessionEventFeed,
+        };
+
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/dual_ui/codex.rollout.jsonl");
+        assert!(fixture.exists(), "fixture missing: {}", fixture.display());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sample = tmp.path().join("rollout-2026-07-15T00-00-00-fm1pt.jsonl");
+        std::fs::copy(&fixture, &sample).unwrap();
+
+        // Parse the rollout with the REAL CodexSessionWatcher — the same watcher
+        // the launcher's `spawn_recorder_session_watcher` drives (that end-to-end
+        // discovery path is covered by
+        // `crates/ah-cli/tests/fm1_recorder_fusion_e2e.rs`). Here we exercise the
+        // recorder-side feed API deterministically.
+        let events = drain_codex_events(sample).await;
+        assert!(!events.is_empty(), "codex watcher parsed no session events");
+
+        let ahr_path = tmp.path().join("out.ahr");
+        // A short-lived real PTY child so `run()` drives the real spawned event
+        // loop, whose new feed arm routes the fed events into the fusion buffer.
+        let config = PassthroughRecorderConfig {
+            command: "/bin/sh".to_string(),
+            args: vec!["-c".into(), "printf 'hello\\n'".into()],
+            out_file: Some(ahr_path.clone()),
+            session_socket_path: None,
+            session_socket_grace_period_ms: 0,
+            ..Default::default()
+        };
+
+        let mut recorder = PassthroughRecorder::start(config).await.unwrap();
+        // Persist the monitoring-capabilities profile (event_fusion=full) into
+        // the AHR before run, exactly as the launcher does when the watcher is
+        // active.
+        let caps_payload = monitoring_capabilities_record_payload(
+            None,
+            false,
+            false,
+            SecretShieldingPosture::Off,
+            true,
+        )
+        .unwrap();
+        recorder.write_session_info_record(0, caps_payload).unwrap();
+
+        // Install the feed channel BEFORE run(), exactly as the launcher does,
+        // and enqueue every watcher-parsed event through the production lowering.
+        // The spawned event loop drains and fuses these; dropping the sender lets
+        // the drain terminate cleanly.
+        let feed_tx = recorder.session_event_feed_sender();
+        let mut tool_names: HashMap<String, String> = HashMap::new();
+        for ev in &events {
+            let Some((event, tag, tool_use_id, expects_snapshot)) =
+                fusion_feed_from_session_file_event(ev, &mut tool_names)
+            else {
+                continue;
+            };
+            let payload = serde_json::to_vec(&event).unwrap();
+            feed_tx
+                .send(SessionEventFeed {
+                    tool_use_id,
+                    event_kind_tag: tag,
+                    payload,
+                    expects_snapshot,
+                })
+                .expect("feed session event into passthrough recorder");
+        }
+        drop(feed_tx);
+
+        // Drive the real recorder to completion (recorder is !Send; await it
+        // directly rather than spawning).
+        tokio::time::timeout(Duration::from_secs(30), recorder.run())
+            .await
+            .expect("recorder timed out")
+            .expect("recorder run failed");
+
+        // Read the AHR back and assert the real structured events are present.
+        let mut reader = AhrReader::new(&ahr_path).unwrap();
+        let ahr_events = reader.read_all_events().unwrap();
+
+        let mut tool_uses = 0usize;
+        let mut tool_results = 0usize;
+        let mut thoughts = 0usize;
+        let mut event_fusion_full = false;
+        for e in &ahr_events {
+            if let AhrEvent::AgentEvent { payload, .. } = e {
+                match serde_json::from_slice::<SessionEvent>(payload) {
+                    Ok(SessionEvent::ToolUse(t)) => {
+                        assert!(!t.tool_name.is_empty(), "tool_use must name a tool");
+                        tool_uses += 1;
+                    }
+                    Ok(SessionEvent::ToolResult(_)) => tool_results += 1,
+                    Ok(SessionEvent::Thought(th)) => {
+                        assert!(!th.thought.is_empty(), "thought must carry text");
+                        thoughts += 1;
+                    }
+                    Ok(SessionEvent::Orchestration(o)) if o.kind == b"monitoring_capabilities" => {
+                        if let Some(payload) = o.payload.as_ref() {
+                            let v: serde_json::Value = serde_json::from_slice(payload).unwrap();
+                            if v["monitoring"]["event_fusion"] == "full" {
+                                event_fusion_full = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        assert!(
+            tool_uses >= 1,
+            "passthrough AHR must carry >=1 tool_use RecAgentEvent (got {tool_uses}); events={}",
+            ahr_events.len()
+        );
+        assert!(
+            tool_results >= 1,
+            "passthrough AHR must carry >=1 tool_result RecAgentEvent (got {tool_results})"
+        );
+        assert!(
+            thoughts >= 1,
+            "passthrough AHR must carry >=1 thought RecAgentEvent (got {thoughts})"
+        );
+        assert!(
+            event_fusion_full,
+            "passthrough AHR monitoring capabilities must report event_fusion=full when watcher active"
         );
     }
 }

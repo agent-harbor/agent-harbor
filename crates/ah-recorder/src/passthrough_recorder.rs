@@ -1081,6 +1081,36 @@ pub struct RecorderSnapshotMoment {
     pub ts_ns: Option<u64>,
 }
 
+/// FM1 (passthrough): a native session-file event, already lowered by the
+/// caller into the exact arguments [`RecordingSession::feed_session_event`]
+/// expects, ready to route into the recorder's own [`EventFusionBuffer`].
+///
+/// The lowering (watcher [`SessionFileEvent`] → contract `SessionEvent` →
+/// serialized payload + fusion routing metadata) lives in the caller
+/// (`ah-tui`'s `record.rs`, which already depends on `ah-agents` and the
+/// contract crate). Keeping the wire type here a plain, contract-agnostic
+/// tuple-of-fields avoids an `ah-recorder → ah-agents` dependency cycle while
+/// still funnelling every event through the SINGLE fusion buffer the recorder
+/// already enables in [`PassthroughRecorder::start`] — no duplicated fusion
+/// logic.
+///
+/// See `crates/ah-tui/src/record.rs::fusion_feed_from_session_file_event` for
+/// the producer and `specs/Public/AHR-Event-Fusion.md` for the pipeline.
+#[derive(Debug, Clone)]
+pub struct SessionEventFeed {
+    /// Correlation id (tool_use_id) for snapshot fusion, when applicable.
+    pub tool_use_id: Option<String>,
+    /// Event-kind tag (`EVENT_TAG_TOOL_EXECUTION` / `_AGENT_MESSAGE` / …).
+    pub event_kind_tag: u8,
+    /// Serialized contract `SessionEvent` payload written as the
+    /// `RecAgentEvent` body once fusion emits it.
+    pub payload: Vec<u8>,
+    /// Whether this event should buffer awaiting a correlated filesystem
+    /// snapshot (`true` for `ToolUse`; `false` for message/thought/result,
+    /// which flush immediately).
+    pub expects_snapshot: bool,
+}
+
 /// Passthrough recorder for PTY command execution with session socket support
 pub struct PassthroughRecorder {
     #[allow(dead_code)]
@@ -1089,6 +1119,12 @@ pub struct PassthroughRecorder {
     pty_source: Option<PtySource>,
     inject_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     resize_rx: mpsc::UnboundedReceiver<(u16, u16)>,
+    /// FM1 (passthrough): externally-fed native session-file events, routed into
+    /// the spawned session's [`EventFusionBuffer`] by [`Self::run_spawned`].
+    /// `None` until a caller installs a sender via
+    /// [`Self::session_event_feed_sender`] before [`Self::run`]; the headless
+    /// launcher installs it when the per-agent session watcher is active.
+    session_event_rx: Option<mpsc::UnboundedReceiver<SessionEventFeed>>,
     /// Session-Sharing M16: externally-injected terminal snapshot-moments
     /// (in-VM AgentFS-snapshot correlation). `None` until a caller installs a
     /// receiver via [`PassthroughRecorder::set_snapshot_receiver`] before
@@ -1220,6 +1256,7 @@ impl PassthroughRecorder {
             inject_rx,
             resize_rx,
             snapshot_rx: None,
+            session_event_rx: None,
             running,
             shutdown_notify,
         })
@@ -1234,6 +1271,51 @@ impl PassthroughRecorder {
     /// path) consumes it.
     pub fn set_snapshot_receiver(&mut self, rx: mpsc::UnboundedReceiver<RecorderSnapshotMoment>) {
         self.snapshot_rx = Some(rx);
+    }
+
+    /// FM1 (passthrough): install a channel over which the caller feeds native
+    /// session-file events into this recorder's [`EventFusionBuffer`], and
+    /// return the sender.
+    ///
+    /// Call this after [`PassthroughRecorder::start`] and before
+    /// [`PassthroughRecorder::run`]. Each [`SessionEventFeed`] sent on the
+    /// returned handle is drained by the spawned-command event loop
+    /// ([`Self::run_spawned`]) and routed into the SAME fusion buffer the
+    /// recorder already enabled at `start` — via
+    /// [`RecordingSession::feed_session_event`] — so `ToolUse` events buffer
+    /// awaiting their correlated snapshot (`expects_snapshot = true`) and
+    /// message/thought/tool_result events flush immediately, exactly as on the
+    /// foreground `ah agent record` path. No fusion logic is duplicated here.
+    ///
+    /// The caller owns the sender's lifetime: dropping it (e.g. when the
+    /// per-agent watcher stops) closes the drain arm cleanly.
+    pub fn session_event_feed_sender(&mut self) -> mpsc::UnboundedSender<SessionEventFeed> {
+        let (tx, rx) = mpsc::unbounded_channel::<SessionEventFeed>();
+        self.session_event_rx = Some(rx);
+        tx
+    }
+
+    /// FM1 (passthrough): append a `EVENT_TAG_SESSION_INFO` `RecAgentEvent` to
+    /// the recording before the run loop starts.
+    ///
+    /// Used by the headless launcher to persist the monitoring-capabilities
+    /// profile (carrying `event_fusion = "full"` when the session watcher is
+    /// active) into the passthrough AHR, mirroring the foreground
+    /// `write_monitoring_capabilities_event` on the `execute()` path. Only the
+    /// spawned-command source carries a local `RecordingSession`; for other
+    /// sources this is a no-op.
+    pub fn write_session_info_record(&self, event_idx: u32, payload: Vec<u8>) -> Result<()> {
+        if let Some(PtySource::Spawned(session)) = self.pty_source.as_ref() {
+            session.append_record(crate::Record::AgentEvent(
+                crate::format::RecAgentEvent::new(
+                    crate::now_ns(),
+                    event_idx,
+                    crate::format::EVENT_TAG_SESSION_INFO,
+                    payload,
+                ),
+            ))?;
+        }
+        Ok(())
     }
 
     /// Return a sendable handle that can stop this recorder from another task
@@ -1473,6 +1555,7 @@ impl PassthroughRecorder {
             inject_rx,
             resize_rx,
             snapshot_rx: None,
+            session_event_rx: None,
             running,
             shutdown_notify,
         })
@@ -1649,6 +1732,7 @@ impl PassthroughRecorder {
             inject_rx,
             resize_rx,
             snapshot_rx: None,
+            session_event_rx: None,
             running,
             shutdown_notify,
         })
@@ -1715,6 +1799,18 @@ impl PassthroughRecorder {
         // AHR-local monotonic snapshot id for the RecSnapshot records this loop
         // writes; the AgentFS snapshot id it correlates with rides on the label.
         let mut next_correlated_snapshot_id: u64 = 1;
+
+        // FM1 (passthrough): native session-file events fed by the caller's
+        // per-agent watcher. Taken out of `self` so the select loop can borrow
+        // it mutably; `None` when no watcher is active (parity with the
+        // pre-FM1 passthrough behavior — nothing to drain, no regression).
+        let mut session_event_rx = self.session_event_rx.take();
+        let session_feed_active = session_event_rx.is_some();
+        // Periodically flush fusion items whose correlated snapshot never
+        // arrived (e.g. a read-only ToolUse with no shim snapshot), mirroring
+        // the foreground `fusion_flush_tick`.
+        let mut fusion_flush_tick = tokio::time::interval(Duration::from_secs(1));
+        fusion_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         // Main event loop - process PTY events, injected input, and resize events
         loop {
@@ -1809,6 +1905,43 @@ impl PassthroughRecorder {
                     }
                 }
 
+                // FM1 (passthrough): native session-file events parsed by the
+                // caller's per-agent watcher — route each into the SAME fusion
+                // buffer enabled at `start`, so the AHR gains correlated
+                // RecSnapshot + RecAgentEvent records (tool/thought/message).
+                feed = async {
+                    match session_event_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending::<Option<SessionEventFeed>>().await,
+                    }
+                } => {
+                    match feed {
+                        Some(feed) => {
+                            if let Err(e) = session.feed_session_event(
+                                feed.tool_use_id.as_deref(),
+                                feed.event_kind_tag,
+                                feed.payload,
+                                feed.expects_snapshot,
+                            ) {
+                                warn!("Failed to feed native session event into fusion buffer: {}", e);
+                            }
+                        }
+                        None => {
+                            debug!("Session-file feed channel closed; disabling feed branch");
+                            session_event_rx = None;
+                        }
+                    }
+                }
+
+                // FM1 (passthrough): periodically flush fusion items whose
+                // correlation counterpart never arrived, so they are not
+                // stranded until session end.
+                _ = fusion_flush_tick.tick(), if session_feed_active => {
+                    if let Err(e) = session.flush_fusion_timed_out() {
+                        warn!("Failed to flush timed-out fusion items: {}", e);
+                    }
+                }
+
                 // Process PTY events
                 pty_event = session.next_event() => {
                     match pty_event {
@@ -1862,6 +1995,35 @@ impl PassthroughRecorder {
                             break;
                         }
                     }
+                }
+            }
+        }
+
+        // FM1 (passthrough): drain any native session-file events the caller's
+        // watcher produced after the recorded process exited (agents often
+        // flush their session file at the very end of a turn), feeding them into
+        // the fusion buffer before the final flush — mirroring the foreground
+        // `execute()` end-of-session drain. Bounded by a short deadline so a
+        // still-running watcher cannot delay finalize indefinitely.
+        if let Some(rx) = session_event_rx.as_mut() {
+            let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(750);
+            while tokio::time::Instant::now() < drain_deadline {
+                match tokio::time::timeout(Duration::from_millis(150), rx.recv()).await {
+                    Ok(Some(feed)) => {
+                        if let Err(e) = session.feed_session_event(
+                            feed.tool_use_id.as_deref(),
+                            feed.event_kind_tag,
+                            feed.payload,
+                            feed.expects_snapshot,
+                        ) {
+                            warn!(
+                                "Failed to feed late native session event into fusion buffer: {}",
+                                e
+                            );
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => break,
                 }
             }
         }
@@ -3078,6 +3240,7 @@ mod tests {
             inject_rx,
             resize_rx,
             snapshot_rx: None,
+            session_event_rx: None,
             running,
             shutdown_notify: Arc::new(Notify::new()),
         };
