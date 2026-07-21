@@ -215,6 +215,8 @@ members = [
   # Vault sync protocol client (M4 — Platform-Login-and-Credential-Sync)
   "crates/ah-vault-sync-client",
   "crates/ah-vm",
+  # VM-powered Computer Use: RFB/VNC client (framebuffer capture + input)
+  "crates/ah-vm-computer-use",
   "crates/ah-vm-lifecycle",
   "crates/ah-vm-provision",
   "crates/ah-vm-recipe",
@@ -445,6 +447,7 @@ ah-vault = { path = "./crates/ah-vault" }
 ah-vault-crypto = { path = "./crates/ah-vault-crypto" }
 ah-vault-sync-client = { path = "./crates/ah-vault-sync-client" }
 ah-vm = { path = "./crates/ah-vm" }
+ah-vm-computer-use = { path = "./crates/ah-vm-computer-use" }
 ah-vm-lifecycle = { path = "./crates/ah-vm-lifecycle" }
 ah-vm-provision = { path = "./crates/ah-vm-provision" }
 ah-vm-recipe = { path = "./crates/ah-vm-recipe" }
@@ -508,10 +511,17 @@ blake3 = "1.8"
 cargo_metadata = "0.19"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
+# RFB/VNC authentication (ah-vm-computer-use): the VNC-auth security type
+# uses single-DES in ECB; RustCrypto's `des` + the shared `cipher` block-cipher
+# traits give a vetted, KAT-tested primitive instead of a hand-rolled S-box.
+cipher = "0.4"
 clap = { version = "4.5", features = ["derive", "env"] }
 clap_complete = "4"
 crossterm = "0.28"
 ctor = "0.2"
+# Single-DES primitive for the RFB VNC-authentication challenge/response
+# (ah-vm-computer-use). RustCrypto crate; pinned via the shared `cipher` traits.
+des = "0.8"
 dirs = "5.0"
 ethereum_ssz = "0.8"
 ethereum_ssz_derive = "0.8"

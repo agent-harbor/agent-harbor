@@ -37,33 +37,50 @@ disable` script) belongs to the SIP-off consumer (that initiative's M5). See
 
 ** VM1: RFB/VNC client — connect + framebuffer capture
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :feasible: NOW — RFB protocol codec is pure and unit-testable; the live connect is env-gated but runnable here against a booted Tart guest.
+   :completion_note: Implemented in `crates/ah-vm-computer-use`: RFB 3.8 handshake
+     (ProtocolVersion negotiation, Security selection, VNC-Auth via single-DES with
+     the RFB per-byte bit-reversal), `SetPixelFormat`/`SetEncodings`, and Raw
+     `FramebufferUpdate` → RGBA. `vnc://` URL parsing, `VncClient::connect` +
+     `capture_framebuffer`, and a macOS `tart --vnc-experimental` endpoint helper.
+     34 codec/auth/client unit tests over synthetic byte buffers (DES validated
+     against the FIPS-81 known-answer vector and against a VNC-auth vector
+     cross-computed with `openssl enc -des-ecb`), a deterministic real-`TcpStream`
+     loopback integration test, and an env-gated self-skipping live capture test.
+     DEFERRED: the efficient encoding (ZRLE/Tight). Raw is mandatory-to-implement,
+     so advertising Raw-only is spec-valid and screenshots always work; VM1 falls
+     short only of the "plus one efficient encoding" sub-item. Not yet exercised
+     against a live Virtualization.framework/Tart server (loopback-proven only).
    :END:
 
    A minimal RFB 3.8 client that connects to a VNC server and captures the guest
    framebuffer as a decoded image. The foundation the screenshot/OCR verbs build on.
 
 *** Deliverables
-    - [ ] RFB 3.8 handshake (ProtocolVersion, Security incl. VNC auth with a
+    - [-] RFB 3.8 handshake (ProtocolVersion, Security incl. VNC auth with a
       password, ServerInit) and a `FramebufferUpdateRequest` → `FramebufferUpdate`
       round-trip, decoding at least the **Raw** encoding (plus one efficient
       encoding — ZRLE or Tight — that Virtualization.framework's server uses) into
-      an RGBA image buffer + pixel dimensions.
-    - [ ] A `connect(vnc_url)` that parses a `vnc://user:pass@host:port` URL (the
+      an RGBA image buffer + pixel dimensions. (Handshake + Raw done; ZRLE/Tight
+      deferred — Raw-only is spec-valid.)
+    - [X] A `connect(vnc_url)` that parses a `vnc://user:pass@host:port` URL (the
       form Tart's `--vnc-experimental` prints) and a `capture_framebuffer()` →
       image.
-    - [ ] A Tart helper: start `tart run --vnc-experimental`, discover the printed
+    - [X] A Tart helper: start `tart run --vnc-experimental`, discover the printed
       `vnc://` endpoint, and expose it to the client (the live path).
-    - [ ] Home: a new crate `crates/ah-vm-computer-use` (or a module in an existing
+    - [X] Home: a new crate `crates/ah-vm-computer-use` (or a module in an existing
       Computer-Use crate — impl agent picks + justifies).
 *** Verification
-    - [ ] Unit tests for the RFB codec over **captured/synthetic byte sequences**:
+    - [-] Unit tests for the RFB codec over **captured/synthetic byte sequences**:
       handshake framing, VNC-auth challenge/response, pixel-format handling, and
       Raw + the chosen efficient encoding decoding to known pixels. No tautologies.
-    - [ ] A live capture test — env-gated on a reachable VNC URL / a running Tart
+      (All done except the deferred efficient-encoding decode; DES cross-checked
+      against FIPS-81 and openssl golden vectors.)
+    - [X] A live capture test — env-gated on a reachable VNC URL / a running Tart
       guest (SKIPS with a precise reason otherwise, not `#[ignore]`) — connects and
-      asserts a non-empty framebuffer of the expected dimensions.
+      asserts a non-empty framebuffer of the expected dimensions. (Plus a
+      deterministic real-`TcpStream` loopback test that runs unconditionally.)
 
 ** VM2: RFB input injection (pointer + keyboard + type)
    :PROPERTIES:
