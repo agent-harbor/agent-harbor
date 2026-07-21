@@ -416,15 +416,17 @@ impl FsCore {
     pub fn new(config: FsConfig) -> FsResult<Self> {
         // Initialize storage backend based on backstore configuration
         let storage: Arc<dyn StorageBackend> = match &config.backstore {
-            crate::config::BackstoreMode::InMemory => {
-                Arc::new(crate::storage::InMemoryBackend::new())
-            }
+            crate::config::BackstoreMode::InMemory => Arc::new(
+                crate::storage::InMemoryBackend::with_capacity(config.memory.max_bytes_in_memory),
+            ),
             crate::config::BackstoreMode::HostFs { root, .. } => {
                 Arc::new(crate::storage::HostFsBackend::new(root.clone())?)
             }
             crate::config::BackstoreMode::RamDisk { .. } => {
                 // RamDisk creates an APFS volume for backstore, but uses in-memory for core storage
-                Arc::new(crate::storage::InMemoryBackend::new())
+                Arc::new(crate::storage::InMemoryBackend::with_capacity(
+                    config.memory.max_bytes_in_memory,
+                ))
             }
             crate::config::BackstoreMode::BumpAllocator {
                 device_path,
@@ -11617,11 +11619,8 @@ impl FsCore {
         let block_size: u32 = 4096;
         let total_blocks = total_bytes / block_size as u64;
 
-        // Use the storage backend's accounting if available; otherwise
-        // assume nothing is used yet. The InMemory backstore tracks bytes
-        // already, but exposing it here would require widening the trait —
-        // a generous capacity is the higher-leverage fix.
-        let used_blocks = 0u64;
+        let used_bytes = self.storage.usage_bytes().unwrap_or(0);
+        let used_blocks = used_bytes.div_ceil(block_size as u64).min(total_blocks);
         let free_blocks = total_blocks.saturating_sub(used_blocks);
 
         // Inode accounting scales loosely with capacity (one inode per ~16KB).

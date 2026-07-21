@@ -19,6 +19,7 @@
  */
 
 import { createSignal, onCleanup, onMount, For, Show } from 'solid-js';
+import { tenantEventSourceInit, withTenantParam } from './tenant';
 
 const ACTIVITY_STATE_EVENT = 'plugin.activity.state';
 
@@ -33,6 +34,10 @@ interface ActivityCard {
 export interface LivePluginActivityProps {
   /** SSE endpoint for host-ordered `plugin.activity.state` card snapshots. */
   activityUrl: string;
+  /** The authenticated viewer's tenant (the `tenantId` from `/api/v1/user/me`);
+   * sent so the server binds this
+   * stream to the viewer's tenant. Absent ⇒ default single-tenant path. */
+  tenant?: string | undefined;
 }
 
 export default function LivePluginActivity(props: LivePluginActivityProps) {
@@ -42,7 +47,10 @@ export default function LivePluginActivity(props: LivePluginActivityProps) {
 
   onMount(() => {
     if (typeof window === 'undefined' || typeof EventSource === 'undefined') return;
-    source = new EventSource(props.activityUrl, { withCredentials: false });
+    source = new EventSource(
+      withTenantParam(props.activityUrl, props.tenant),
+      tenantEventSourceInit(props.tenant),
+    );
     source.addEventListener('open', () => setConnected(true));
     source.addEventListener(ACTIVITY_STATE_EVENT, (ev: MessageEvent) => {
       try {

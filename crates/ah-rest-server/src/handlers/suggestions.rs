@@ -791,6 +791,99 @@ async fn approve_one(
     Ok((decided, marker))
 }
 
+// ── Auto-approval-after-delay reaper (M9, item A11) ──────────────────────────
+//
+// A `suggest` grant whose [`ApprovalPolicy`] is `AutoAfterDelay` holds each
+// proposal for a human *for a bounded delay only*: if no approver acts within
+// that window, the policy vouches for the proposal and it auto-approves.
+// [`resolve_auto_approval`] records that decision at submit time by holding the
+// proposal with `hold_reason = "auto_after_delay"` (see [`submit_suggestion`]);
+// this background sweep is what finally approves it once the delay lapses. It
+// goes through the SAME [`approve_one`] path a human approve / batch-approve
+// uses — so the delivery, nested attribution, audit, and pending-guard
+// idempotency are all shared — attributed to the auto-approval **policy**, never
+// a spoofed human.
+
+/// Default delay after which an `AutoAfterDelay` proposal auto-approves if no
+/// human has acted. `ApprovalPolicy::AutoAfterDelay` carries no per-grant delay
+/// in the contract, so the server applies this single default window.
+pub const AUTO_APPROVAL_DELAY: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// How often the background reaper sweeps for due `auto_after_delay` proposals.
+pub const AUTO_APPROVAL_SWEEP_TICK: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The approver identity recorded (and rendered in `approved by …`) when the
+/// delay elapses and the policy — not a human — approves the proposal. Matches
+/// the immediate-auto-approval fallback label in [`submit_suggestion`].
+pub const AUTO_APPROVAL_APPROVER: &str = "auto-approval policy";
+
+/// Spawn the background auto-approval reaper. It ticks every
+/// [`AUTO_APPROVAL_SWEEP_TICK`] and auto-approves every pending
+/// `auto_after_delay` proposal whose [`AUTO_APPROVAL_DELAY`] has elapsed. The
+/// task lives for the lifetime of the process (`tokio::spawn` detaches it);
+/// tests drive a single deterministic tick via [`run_auto_approval_sweep_at`].
+pub fn spawn_auto_approval_reaper(state: AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(AUTO_APPROVAL_SWEEP_TICK);
+        // Skip the immediate first tick (interval fires at once).
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            run_auto_approval_sweep(&state).await;
+        }
+    })
+}
+
+/// One sweep at the current wall clock, using the default
+/// [`AUTO_APPROVAL_DELAY`]. The production entry point the reaper ticks.
+pub async fn run_auto_approval_sweep(state: &AppState) {
+    run_auto_approval_sweep_at(state, now_secs(), AUTO_APPROVAL_DELAY.as_secs() as i64).await;
+}
+
+/// One deterministic sweep: auto-approve every pending `auto_after_delay`
+/// proposal submitted at or before `now - delay_secs`. Injecting `now` /
+/// `delay_secs` lets a test seed a proposal with a past `created_at` and assert
+/// the transition without waiting on wall-clock. Store / delivery errors are
+/// logged and skipped — one bad row never wedges the sweep, and the
+/// pending-guard on [`SessionSuggestionStore::resolve`] keeps a concurrent human
+/// decision (or an overlapping sweep) from double-delivering.
+pub async fn run_auto_approval_sweep_at(state: &AppState, now: i64, delay_secs: i64) {
+    let cutoff = now.saturating_sub(delay_secs);
+    let store = SessionSuggestionStore::new(state.db.pool());
+    let due = match store.list_pending_due_auto_after_delay(cutoff).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(error = %err, "auto-approval reaper: failed to list due proposals");
+            return;
+        }
+    };
+    for rec in due {
+        let tenant_ctx = tenant_ctx_for(&rec.tenant_id);
+        match approve_one(
+            state,
+            &tenant_ctx,
+            &rec.session_id,
+            &rec.id,
+            AUTO_APPROVAL_APPROVER,
+            AUTO_APPROVAL_APPROVER,
+            None,
+        )
+        .await
+        {
+            Ok(_) => tracing::info!(
+                suggestion_id = %rec.id,
+                session_id = %rec.session_id,
+                "auto-approved proposal after delay elapsed"
+            ),
+            Err(err) => tracing::warn!(
+                suggestion_id = %rec.id,
+                error = %err,
+                "auto-approval reaper: approve skipped (lost race or delivery error)"
+            ),
+        }
+    }
+}
+
 /// Resolve one proposal to dismissed after proving that it belongs to the
 /// session named by the route.  The ownership check must happen before the
 /// pending-state transition: otherwise a batch request containing an id from

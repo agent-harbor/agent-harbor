@@ -205,6 +205,15 @@ impl Server {
         // [`crate::whatsapp_inbound::sweep_rate_limit_once`].
         let _whatsapp_sweeper = crate::whatsapp_inbound::spawn_rate_limit_sweeper(state.clone());
 
+        // Session-Sharing M9 (item A11): spawn the auto-approval-after-delay
+        // reaper.  It ticks every ~10 s and auto-approves any pending
+        // `auto_after_delay` proposal whose delay window has elapsed, through the
+        // same approve/deliver path a human approve uses.  Lives for the process
+        // lifetime; tests drive a single deterministic tick via
+        // `handlers::suggestions::run_auto_approval_sweep_at`.
+        let _auto_approval_reaper =
+            crate::handlers::suggestions::spawn_auto_approval_reaper(state.clone());
+
         // Email-Channel M3: when an email dispatcher + per-row
         // resolver are wired, spawn the multi-tenant
         // `MailboxPollSupervisor`.  One worker per active install row

@@ -66,6 +66,13 @@ export default function AnalyticsGlobalPage() {
   // never fetched (mirrors the `promptFeed`/`commercialAnalytics` gate).
   const pluginActivityEnabled = () => pluginsEnabled() && commercialEnabled();
   const pluginActivityUrl = () => capabilities().pluginActivityUrl ?? '/api/v1/plugin/activity';
+  // The authenticated viewer's tenant, resolved by `/api/v1/user/me` — the exact
+  // key the server authorizes the plugin streams against (its injected
+  // `TenantContext`). Emitted as `tenantId`; `orgId` is the same identity
+  // (`org_members.org_id` references `tenants(id)`) and kept as a fallback. Sent
+  // so the server binds these streams to the viewer's tenant; absent
+  // (single-tenant / unauthenticated) ⇒ default path unchanged.
+  const pluginTenant = () => user()?.tenantId ?? user()?.orgId;
 
   const [rollup] = createResource(() => apiClient.getAnalytics({ scope: 'global' }));
 
@@ -144,7 +151,7 @@ export default function AnalyticsGlobalPage() {
           </Show>
           <Show when={pluginActivityEnabled()}>
             <div class="px-6 pb-6">
-              <LivePluginActivity activityUrl={pluginActivityUrl()} />
+              <LivePluginActivity activityUrl={pluginActivityUrl()} tenant={pluginTenant()} />
             </div>
           </Show>
           <Show when={pluginsEnabled()}>
@@ -152,6 +159,7 @@ export default function AnalyticsGlobalPage() {
               framesUrl={pluginFramesUrl()}
               eventsUrl={pluginEventsUrl()}
               scopes={[{ tier: 'global', label: 'Global' }]}
+              tenant={pluginTenant()}
             />
           </Show>
         </div>

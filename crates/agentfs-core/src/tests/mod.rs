@@ -1438,6 +1438,86 @@ fn storage_faults_propagate_from_all_write_preparation_paths() {
     core.close(&pid, file).unwrap();
 }
 
+/// A configured in-memory capacity must be enforced by the production core,
+/// reported through statfs, and leave file contents intact after ENOSPC.
+#[test]
+fn configured_in_memory_capacity_is_enforced_without_partial_writes() {
+    use std::io::Write as _;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct FailureLog(PathBuf);
+    impl Drop for FailureLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.0).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.0.display()
+                );
+            }
+        }
+    }
+
+    let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test-logs/agentfs-core-capacity");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let log_path = log_dir.join(format!(
+        "configured-capacity-{}-{}.log",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+    ));
+    let mut log = std::fs::File::create(&log_path).unwrap();
+    let _failure_log = FailureLog(log_path);
+
+    let mut config = FsConfig::default();
+    config.memory.max_bytes_in_memory = Some(4096);
+    config.security.enforce_posix_permissions = false;
+    config.backstore = BackstoreMode::InMemory;
+    let core = FsCore::new(config).unwrap();
+    let pid = core.register_process(7171, 7171, 0, 0);
+    let handle = core.create(&pid, Path::new("/bounded"), &rw_create()).unwrap();
+    let original = vec![0x5A; 3072];
+    assert_eq!(
+        core.write(&pid, handle, 0, &original).unwrap(),
+        original.len()
+    );
+
+    let stats = core.statfs(&pid, Path::new("/")).unwrap();
+    writeln!(
+        log,
+        "after_initial_write blocks={} free={} bytes={}",
+        stats.f_blocks,
+        stats.f_bfree,
+        original.len()
+    )
+    .unwrap();
+    assert_eq!(stats.f_blocks, 1);
+    assert_eq!(stats.f_bfree, 0);
+
+    assert!(matches!(
+        core.write(&pid, handle, original.len() as u64, &vec![0xC3; 2048]),
+        Err(FsError::NoSpace)
+    ));
+    let mut actual = vec![0; 8192];
+    let read = core.read(&pid, handle, 0, &mut actual).unwrap();
+    assert_eq!(read, original.len());
+    assert_eq!(&actual[..read], original.as_slice());
+    writeln!(log, "over_capacity_write=NoSpace retained_bytes={read}").unwrap();
+
+    core.ftruncate(&pid, handle, 1024).unwrap();
+    assert_eq!(
+        core.write(&pid, handle, 1024, &vec![0xA7; 3072]).unwrap(),
+        3072
+    );
+    assert!(matches!(
+        core.write(&pid, handle, 4096, &[1]),
+        Err(FsError::NoSpace)
+    ));
+    core.close(&pid, handle).unwrap();
+}
+
 /// Verifies readdir_plus returns entries with full attributes.
 #[test]
 fn test_readdir_plus() {

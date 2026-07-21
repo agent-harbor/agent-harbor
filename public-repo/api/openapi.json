@@ -5942,6 +5942,340 @@
           }
         }
       },
+      "RecordingHistoryEvent": {
+        "type": "object",
+        "description": "A single AHR `Data`/`Resize` event exposed by the follower history and\nseek RPCs so a viewer without local history can render or extend scrollback.",
+        "required": [
+          "kind",
+          "tsNs"
+        ],
+        "properties": {
+          "cols": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Columns for `resize` events.",
+            "minimum": 0
+          },
+          "dataBase64": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Base64-encoded PTY bytes for `data` events."
+          },
+          "kind": {
+            "type": "string",
+            "description": "Event kind: `data` or `resize`."
+          },
+          "rows": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Rows for `resize` events.",
+            "minimum": 0
+          },
+          "startByteOff": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "PTY byte offset for `data` events.",
+            "minimum": 0
+          },
+          "tsNs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Event timestamp in nanoseconds since the UNIX epoch.",
+            "minimum": 0
+          }
+        }
+      },
+      "RecordingHistoryQuery": {
+        "type": "object",
+        "description": "Query parameters for `GET /api/v1/sessions/{id}/recording/history`.\n\nWhen `fromTs`/`toTs` are supplied the range filters on event timestamp;\notherwise `from`/`to` filter on PTY byte offset. Bounds are half-open\n`[from, to)`.",
+        "properties": {
+          "from": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "fromTs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "to": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "toTs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "RecordingHistoryResponse": {
+        "type": "object",
+        "description": "Response for `GET /api/v1/sessions/{id}/recording/history`.",
+        "required": [
+          "sessionId",
+          "fromByte",
+          "toByte"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecordingHistoryEvent"
+            }
+          },
+          "fromByte": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Inclusive lower byte bound actually applied.",
+            "minimum": 0
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "toByte": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Exclusive upper byte bound actually applied (total bytes when unbounded).",
+            "minimum": 0
+          }
+        }
+      },
+      "RecordingMoment": {
+        "type": "object",
+        "description": "A terminal snapshot-moment read from a session's `recording.ahr`\n(Session-Sharing M13 follower moment-index RPC).\n\nMirrors the `ah_recorder::Snapshot` a local viewer's `all_snapshots()`\nproduces after replaying the same AHR through a `TerminalState`, plus the\nAHR-level `snapshot_id` / PTY byte anchor a follower needs to align the\nmoment against the low-latency passthrough byte stream.",
+        "required": [
+          "id",
+          "index",
+          "tsNs",
+          "anchorByte",
+          "terminalLine",
+          "column"
+        ],
+        "properties": {
+          "anchorByte": {
+            "type": "integer",
+            "format": "int64",
+            "description": "PTY byte offset anchor at snapshot time (aligns to the passthrough stream).",
+            "minimum": 0
+          },
+          "column": {
+            "type": "integer",
+            "description": "Cursor column at snapshot time — matches `ah_recorder::Snapshot::column`.",
+            "minimum": 0
+          },
+          "fsSnapshotId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Session-Sharing M16: the AgentFS filesystem-snapshot id this terminal\nmoment is correlated with, when the recorder captured an AgentFS snapshot\nat this PTY byte anchor (in-VM path). A follower seeking this moment can\nbrowse the tree or diff at that moment via the `/sessions/{id}/snapshots`\nand `/diff` endpoints against this id. It is `None` for moments without\nan FS correlation (e.g. host/leader terminal-only snapshots); the\nfollower then resolves the nearest by timestamp/anchor. Backward\ncompatible: older recordings and older servers simply omit it."
+          },
+          "id": {
+            "type": "string",
+            "description": "Stable moment id (the AHR snapshot id, rendered as a string)."
+          },
+          "index": {
+            "type": "integer",
+            "description": "Zero-based ordinal of this moment within the recording's snapshot list.",
+            "minimum": 0
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-readable label, when the snapshot carried one."
+          },
+          "terminalLine": {
+            "type": "integer",
+            "description": "Absolute terminal line index (including scrollback) where the snapshot\nwas taken — matches `ah_recorder::Snapshot::line`.",
+            "minimum": 0
+          },
+          "tsNs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Snapshot timestamp in nanoseconds since the UNIX epoch.",
+            "minimum": 0
+          }
+        }
+      },
+      "RecordingMomentIndexResponse": {
+        "type": "object",
+        "description": "Response for `GET /api/v1/sessions/{id}/recording/moments`.",
+        "required": [
+          "sessionId",
+          "initialCols",
+          "initialRows",
+          "totalBytes"
+        ],
+        "properties": {
+          "initialCols": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Initial terminal dimensions used to replay the recording.",
+            "minimum": 0
+          },
+          "initialRows": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "moments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecordingMoment"
+            },
+            "description": "Ordered terminal snapshot-moments."
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "totalBytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total PTY bytes in the recording.",
+            "minimum": 0
+          }
+        }
+      },
+      "RecordingSeekRequest": {
+        "type": "object",
+        "description": "Request body for `POST /api/v1/sessions/{id}/recording/seek`.\n\nSelects a moment by (in priority order) `momentId`, `momentIndex`,\n`anchorByte`, or `tsNs`. When none are supplied the seek resolves to the\nend of the recording.",
+        "properties": {
+          "anchorByte": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "includeEvents": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Include the minimal AHR `Data`/`Resize` event range needed to render the\nstate locally (default `false`)."
+          },
+          "includeGrid": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Include the rendered plain-text terminal grid (default `true`)."
+          },
+          "momentId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "momentIndex": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "tsNs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "RecordingSeekResponse": {
+        "type": "object",
+        "description": "Response for `POST /api/v1/sessions/{id}/recording/seek`.",
+        "required": [
+          "sessionId",
+          "anchorByte",
+          "cols",
+          "rows"
+        ],
+        "properties": {
+          "anchorByte": {
+            "type": "integer",
+            "format": "int64",
+            "description": "PTY byte offset the terminal state was replayed up to.",
+            "minimum": 0
+          },
+          "cols": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Terminal dimensions of the rendered state.",
+            "minimum": 0
+          },
+          "events": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/RecordingHistoryEvent"
+            },
+            "description": "Minimal AHR `Data`/`Resize` event range needed to render the state,\nwhen requested."
+          },
+          "grid": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Rendered plain-text grid lines (scrollback + screen), when requested."
+          },
+          "moment": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RecordingMoment",
+                "description": "The resolved moment, when the seek targeted a recorded snapshot."
+              }
+            ]
+          },
+          "rows": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "sessionId": {
+            "type": "string"
+          }
+        }
+      },
       "RegisterEditorWindowRequest": {
         "type": "object",
         "description": "Request body for `PUT /api/v1/editor/windows/{id}`.",

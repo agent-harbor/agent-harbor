@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Milestones M0–M11 are implemented and committed; the OSS session-sharing product is functional end-to-end via the WebUI. M12 (CLI + TUI share surfaces) is completed — `ah session share` (mint/list/revoke) is fully wired and tested against the existing M5 origin resolution + M6 mint/list/revoke endpoints, and the TUI Share popup is reachable in the shipping binary via `ah session view <ID>`, which opens the interactive native session viewer over a live in-process follower attached to the session's recorder socket (live output + keystroke forwarding; direct-UDS or `--remote-via-daemon` tunnel) with the `RestClient` threaded in as the live Share-popup seam (remaining honest gaps: AHR snapshot-moment scrubbing over a live proxy, and the cross-machine QUIC executor leg of `--remote-via-daemon`; see M12 Outstanding Tasks). M17 (Terminal Join) is completed — the receiving counterpart to M12: `ah session join <TARGET>` opens a share minted anywhere (WebUI permalink, `agent-harbor://shared` deep-link, or bare id + `--token`/`--server`), local-first for a bare id and remote-share via the capability token (view read-only / suggest → approval queue / drive → attributed steering), and the `agent-harbor://shared/<id>?st=<token>[&host=<origin>]` URL scheme (including through `ah open`) routes to that joiner. The org-context RBAC grant resolver has now landed (org-context S1–S4): the =ah-org-context= parser + the server =GranteeResolver= resolve an authenticated principal → person → project-scoped =org.toml= grants, and the grantee authority (=task.steer= gates drive/mint), the M9 suggester + auto-approval authority, and the M3 message-policy granted-category set all read from that resolved principal instead of client =x-ah-*= headers (which are removed). Remaining tracked follow-ups (see each milestone's Outstanding Tasks): the =[escalation]=/=[spend]= blocks are parsed but not yet consumed (escalation-chain approver routing still uses a fixed role), the answering-policy/autonomy engine (M9 consumes it as a framework); M11 commercial-package backends (concurrent-viewer/driver metering, enforced-SSO enforcement, per-tenant share_policy overlay); and minor polish (M4 external redaction now landed for the SSE stream + M13 recording seek/moments grid — secrets-only by default with an operator =sharing.redact-categories= content-category opt-in, and raw recording bytes kept owner-only; the =/conversation=, =/diff=, =/snapshots=, =/files= builders carry the same redaction plumbing but stay owner-only until externally wired, and a dedicated completed-replay scrub/seek control remains follow-up; M7 scenario-harness driving of the share/roster events).
-  :last_updated: 2026-07-20
+  :next_steps: Milestones M0–M11 are implemented and committed; the OSS session-sharing product is functional end-to-end via the WebUI. M12 (CLI + TUI share surfaces) is completed — `ah session share` (mint/list/revoke) is fully wired and tested against the existing M5 origin resolution + M6 mint/list/revoke endpoints, and the TUI Share popup is reachable in the shipping binary via `ah session view <ID>`, which opens the interactive native session viewer over a live in-process follower attached to the session's recorder socket (live output + keystroke forwarding; direct-UDS or `--remote-via-daemon` tunnel) with the `RestClient` threaded in as the live Share-popup seam (remaining honest gaps: AHR snapshot-moment scrubbing over a live proxy, and the cross-machine QUIC executor leg of `--remote-via-daemon`; see M12 Outstanding Tasks). M17 (Terminal Join) is completed — the receiving counterpart to M12: `ah session join <TARGET>` opens a share minted anywhere (WebUI permalink, `agent-harbor://shared` deep-link, or bare id + `--token`/`--server`), local-first for a bare id and remote-share via the capability token (view read-only / suggest → approval queue / drive → attributed steering), and the `agent-harbor://shared/<id>?st=<token>[&host=<origin>]` URL scheme (including through `ah open`) routes to that joiner. The org-context RBAC grant resolver has now landed (org-context S1–S4): the =ah-org-context= parser + the server =GranteeResolver= resolve an authenticated principal → person → project-scoped =org.toml= grants, and the grantee authority (=task.steer= gates drive/mint), the M9 suggester + auto-approval authority, and the M3 message-policy granted-category set all read from that resolved principal instead of client =x-ah-*= headers (which are removed). Remaining tracked follow-ups (see each milestone's Outstanding Tasks): the =[escalation]=/=[spend]= blocks are parsed but not yet consumed (escalation-chain approver routing still uses a fixed role), the answering-policy/autonomy engine (M9 consumes it as a framework); M11 commercial-package backends (concurrent-viewer/driver metering, enforced-SSO enforcement, per-tenant share_policy overlay); and minor polish (M4 external redaction now landed for the SSE stream + M13 recording seek/moments grid — secrets-only by default with an operator =sharing.redact-categories= content-category opt-in, and raw recording bytes kept owner-only; the =/conversation=, =/diff=, =/snapshots=, =/files= builders carry the same redaction plumbing but stay owner-only until externally wired, and a dedicated completed-replay scrub/seek control remains follow-up; M7 scenario-harness driving of the share/roster events). These remaining open seams are now tracked as items A1–A12 and are being actively built out in the current campaign: A2 (escalation-chain approver routing replacing the fixed =session_approver= role — M9), A3 (=[spend]= consumption), A5 (M4 =/conversation=·=/diff=·=/snapshots=·=/files= redaction external wiring), A7 (M13 recording-RPC OpenAPI schema registration), A8 (M3 Directory population from live systems), A9 (M3 DB-backed notification dispatch/await), A10 (M7 scenario-harness driving of share/roster events), A11 (M9 auto-approval-after-delay reaper), and A12 (M9 WebUI approver surface). (A1 is a viewer-side follow-up tracked in Session-Viewer-UI-Extensions-Followups; A4/A6 are org-context/commercial follow-ups.)
+  :last_updated: 2026-07-21
   :current_milestone: M17
-  :executive_summary: Attributed multi-participant messaging plus read-only, moderated, and collaborative session sharing via permalinks — implemented across M0–M11; M12 adds CLI (`ah session share`) and TUI share surfaces at parity with the WebUI control, and M17 (Terminal Join) adds the receiving counterpart — `ah session join` plus `agent-harbor://shared` URL-scheme routing (through `ah open`) into the terminal joiner. M13–M16 (planned) make session **following** correct under the Auto-Daemonization leader/follower doctrine: the leader keeps its fast local path, while followers scrub AHR snapshot-moments through server RPCs that the server answers from its worldview or delegates to the executor. M3/M4/M7 carry tracked follow-ups to separate/commercial subsystems.
+  :executive_summary: Attributed multi-participant messaging plus read-only, moderated, and collaborative session sharing via permalinks — implemented across M0–M11; M12 adds CLI (`ah session share`) and TUI share surfaces at parity with the WebUI control, and M17 (Terminal Join) adds the receiving counterpart — `ah session join` plus `agent-harbor://shared` URL-scheme routing (through `ah open`) into the terminal joiner. M13–M17 (completed) make session **following** correct under the Auto-Daemonization leader/follower doctrine: the leader keeps its fast local path, while followers scrub AHR snapshot-moments through server RPCs that the server answers from its worldview or delegates to the executor. M3/M4/M7/M9/M13 carry tracked follow-ups (items A1–A12) — separate/commercial subsystems plus a set of open server-integration seams now being actively built out.
   :status: partially_completed
   :END:
 
@@ -284,12 +284,15 @@
     integration** that binds these to live data — the pieces that need running-server
     / DB access the pure, unit-testable layers deliberately do not embed:
 
-    - **Server-side cross-agent endpoint.** =POST /api/v1/sessions/{id}/messages= — the
-      handler that receives the CLI's =CrossAgentRequest=, populates the =Directory=
-      from live sources, runs =evaluate_message_policy=, and dispatches. The CLI client
-      (=HttpMessageDispatcher=) is complete and POSTs to it; the handler itself is not
-      built (mirrors how =switch-os= stops at a documented server seam).
-    - **Directory population from live systems.** =Directory::resolve= is real and
+    - **Server-side cross-agent endpoint — handler landed.** =POST /api/v1/sessions/{id}/messages=
+      is built and route-wired: =post_agent_message=
+      (=crates/ah-rest-server/src/handlers/suggestions.rs:1016=) receives the CLI's
+      =CrossAgentRequest=, runs =evaluate_message_policy=, and dispatches, and it is
+      mounted at =/sessions/:id/messages= (=crates/ah-rest-server/src/server.rs:1081-1082=).
+      The CLI client (=HttpMessageDispatcher=) POSTs to it. What is *not* yet wired at
+      this handler is the live =Directory= population (item A8) and the DB-backed
+      notification dispatch/await (item A9), both detailed below.
+    - **Directory population from live systems (item A8).** =Directory::resolve= is real and
       tested, but nothing yet snapshots it from =GET /tasks/{id}/sessions= (task-DAG
       peers), the =ah-local-db= executor-features store (=find_executors_by_feature=),
       and an org-context source. The resolver consumes those snapshots; the population
@@ -305,7 +308,7 @@
       from the resolved principal, not from a request header. (=[escalation]= /
       =[spend]= are parsed but not yet consumed; escalation-chain routing remains
       follow-up — see [[file:Organizational-Context.md][Organizational Context]] §Implementation.)
-    - **DB-backed notification dispatch + await.** The human bridge builds the real
+    - **DB-backed notification dispatch + await (item A9).** The human bridge builds the real
       =NewNotification= and the tests dispatch it through a real =Sink=; wiring the
       persistent =BasicNotificationRouter.publish_and_await= (which needs the
       notification store's Postgres) into the server handler, and driving the parked
@@ -330,7 +333,7 @@
 *** Deliverables
     - [X] Viewer shell: reuses the owner's timeline/diff components with all interactive affordances hidden and a "viewing a shared session" banner. The connected =ActivityTimeline= wrapper gained a =readOnly= mode that suppresses branch-insertion points and the hero "stop" control (no =onBranch= / =onHeroStop= reach the shared timeline view); =SharedSessionView= composes it with the reused =ModifiedFiles= / =FileDiff= diff components and the banner, and never mounts =InstructionsCard= or the Manager popup. (=webui/app/src/components/task-details/SharedSessionView.tsx=, =ActivityTimeline.tsx=; route =webui/app/src/routes/(app)/shared/[id].tsx=.)
     - [X] Live view over =GET /api/v1/sessions/{id}/events?after== with start-of-history replay for late joiners. The server SSE handler already replays history filtered by the durable 1-based cursor then chains the live broadcast (tail); the viewer subscribes through the existing SSE manager. Proven e2e over the real event stream. (=crates/ah-rest-server/src/handlers/sessions.rs= =stream_session_events=.)
-    - [ ] Completed view over AHR replay + =/conversation=, =/diff=, =/snapshots=. A terminated session replays its full recorded history through the *same* reused timeline components over the SSE stream (redaction-filtered), but wiring the content-redaction filter into the =/conversation= / =/diff= / =/snapshots= payloads and adding a dedicated scrub/seek replay control beyond the existing timeline scrubber is an Outstanding Task.
+    - [X] Completed view over AHR replay + =/conversation=, =/diff=, =/snapshots=. A terminated session replays its full recorded history through the *same* reused timeline components over the SSE stream (redaction-filtered). The content-redaction filter is now wired through the =/conversation= / =/diff= / =/snapshots= / =/files= payloads' =..._scoped= seams (item A5): each public handler resolves =?st=<token>= via =resolve_share_view_scope= / =resolve_snapshot_share_scope= (=handlers/sharing.rs=), authorizing the read under the GRANT's owning tenant and deriving the un-downgradable external =RedactionPolicy= from the grant record (secrets-only by default; whole content categories when the operator opted in), then calls the redacting =..._scoped= builder — exactly like =stream_permalink= / the M13 recording grid. Raw file bodies are governed by the =file_content= category (secrets always; full-body =[FILE_CONTENT_REDACTED]= only on opt-in), and the executor/git-worktree raw-body fallbacks are fail-closed for external callers. Owner/no-token reads stay =RedactionPolicy::None= (byte-identical). The remaining follow-up is a dedicated scrub/seek replay control beyond the existing timeline scrubber (UI). (=crates/ah-rest-server/src/handlers/{sessions,snapshots,sharing}.rs=; guard =tests/session_sharing_redaction_honesty.rs=.)
     - [X] Content-redaction filter (secrets/credentials, optional tool-output/path redaction) applied for grantee callers without affecting the owner's view. Implemented at the server layer so it is enforced regardless of client: a shared/grantee request (=?view=shared=) has every string leaf of each public event payload scrubbed by the reusable filter; the owner's stream (no param) is untouched. Consolidates the platform's canonical secret patterns. (=crates/ah-rest-api-contract/src/redaction.rs=; wired in =sessions.rs= =public_session_event_json_scoped= / =viewer_scope_redacts= on the SSE stream and events history.)
     - [X] Scenario-format events: =viewerAttach= / =viewerDetach= (mode live|completed) drive real viewer connections; =assert.redacted= asserts a grantee stream omits secrets. Added as new =TimelineEvent= variants + =ViewerMode= + =RedactedAssertion=, with the four exhaustive playback/translation matches updated. (=crates/ah-scenario-format/src/model.rs=, =playback.rs=; =crates/mock-agent/src/executor.rs=.)
 
@@ -365,15 +368,30 @@
       content categories (file paths / tool output / file content) via the
       =sharing.redact-categories= opt-in (default off), which the
       =ContentCategory= structural pass in =redaction.rs= honors field-by-field.
+      **Item A5 (resolved):** the =/sessions/{id}/conversation=, =/diff=,
+      =/snapshots=, and =/files= public handlers now WIRE the external/grantee scope
+      through their =..._scoped= redacting seams (the way the SSE stream + M13 grid
+      already do). Each takes the =?st=<token>= param and resolves it via
+      =resolve_share_view_scope= (session-path surfaces) or =resolve_snapshot_share_scope=
+      (snapshot-by-id), which reuse the same fail-closed token authorization as
+      =stream_permalink= (renamed =resolve_recording_share_policy= → =resolve_share_view_policy=):
+      a valid external grant authorizes the read under the GRANT's OWNING tenant and
+      derives the un-downgradable external =RedactionPolicy= from the grant record, so
+      =get_session_diff= → =get_session_diff_scoped(…, policy)=,
+      =list_snapshots= → =list_snapshots_scoped(&grant_tenant, …, policy)= (forced to the
+      granted session), etc. Owner/no-token reads stay =RedactionPolicy::None= (byte-identical).
+      (=crates/ah-rest-server/src/handlers/{sessions,snapshots,sharing}.rs=; guard
+      =tests/session_sharing_redaction_honesty.rs=.)
       **Raw recording bytes stay owner-only:** an external seek is GRID-ONLY
       (=include_events=false=) — the base64 PTY byte stream is never served
       externally and is *not* byte-scrubbed (byte-level secret scrubbing is
       unreliable), which resolves the AHR raw-byte scrubbing gap by gating rather
-      than scrubbing. The =/sessions/{id}/conversation=, =/diff=, =/snapshots=,
-      and =/files= builders carry the same redaction plumbing (each has a
-      =..._scoped= redacting seam) but remain owner-only until externally wired,
-      and adding a dedicated scrubbable/seekable completed-replay control beyond
-      the existing timeline scrubber is follow-up work.
+      than scrubbing; =/recording/history= likewise stays owner-only. Raw file
+      bodies from =/files/content= are governed by the =file_content= category
+      (secrets always scrubbed; full-body =[FILE_CONTENT_REDACTED]= only on opt-in),
+      and the executor/git-worktree raw-body fallbacks are fail-closed for external
+      callers. The remaining follow-up is a dedicated scrubbable/seekable
+      completed-replay control beyond the existing timeline scrubber (UI).
     - **Capability-token gating of the shared scope.** For M4 the redaction
       scope is selected by an explicit =?view=shared= request parameter so the
       filter is exercisable with an authenticated caller. The M6 permalink /
@@ -381,8 +399,14 @@
       is what *forces* the shared scope server-side for a grantee — so a grantee
       can never downgrade to the owner's unredacted view — and resolves the
       owner name / share scope the banner currently reads from the link query.
-      There is no owner-vs-grantee identity in the server yet (=TenantContext=
-      is tenant-only); that identity lands with M6.
+      Owner-vs-grantee identity has since landed: the server =GranteeResolver=
+      (=crates/ah-rest-server/src/grantee_resolver.rs=, =DefaultGranteeResolver=)
+      resolves an authenticated principal → person → project-scoped =org.toml=
+      grants (org-context S1–S4), replacing the earlier =x-ah-*= request-header seams
+      (which were removed). That resolved external scope is now threaded through the
+      four completed-view builders' =..._scoped= seams (item A5 above, resolved), so a
+      grantee reaches =/conversation=, =/diff=, =/snapshots=, and =/files= redacted and
+      can never downgrade to the owner's unredacted view.
 
 ** M5: Base-URL and Custom-Domain Configuration
    :PROPERTIES:
@@ -438,7 +462,7 @@
     - [X] =share_grant= record (mode, scope, expires_at, revoked_at, max_drivers, approval_policy). Persisted as a =share_grants= table (=crates/ah-local-db/migrations/20260714000001_add_share_grants.{up,down}.sql= + PostgreSQL copy) behind =ShareGrantStore= (=crates/ah-local-db/src/share_grants.rs=) and mirrored by the contract type =ShareGrant= (=crates/ah-rest-api-contract/src/sharing.rs=). The capability token is opaque and revocable: a random handle to the row, so revoking sets =revoked_at= without touching the session or any other grant.
     - [X] =POST/GET/DELETE /api/v1/sessions/{id}/shares= mint/list/revoke; =GET /api/v1/shared/{session_id}= resolves a permalink (=st= token authorizes; returns the scoped =SharedViewDescriptor= — mode + scope + live/completed + redacted). Handlers in =crates/ah-rest-server/src/handlers/sharing.rs=; routes wired in =crates/ah-rest-server/src/server.rs=. =POST ...?dryRun=true= returns the pre-mint preview without persisting.
     - [X] Stable =/s/<session_id>?st=<token>= route (origin from M5) resolves live then replay after end; revocation invalidates a token without touching the session or other grants. The =/s/<id>= handler validates the token, forces the grantee's redacted scope for external audiences, and reuses the exact M4 viewer SSE path via the extracted =build_session_event_sse= (=handlers/sessions.rs=): live history+tail while running, recorded history after a terminal status. The minted link uses the M5-configured origin (=resolve_origins=/=ValidatedOrigin::permalink=); =validate_share_origin_at_boot= (=server.rs=) fails boot closed on a malformed origin.
-    - [X] Baseline authorization: minting requires >= operator on the workspace (a viewer cannot re-share); an authorization *framework* where a grant's effective capability is the intersection of its mode and the grantee's org-context grants (=effective_capability=); drive/suggest scopes always require authentication (anonymous applies to view only). The pure decisions (=WorkspaceRole::can_mint_share=, =authorize_token=, =effective_capability=) live in =crates/ah-rest-api-contract/src/sharing.rs= and are unit-tested. **Framework-only, honestly:** the OSS server has no owner-vs-grantee RBAC identity (=TenantContext= is tenant-only) and the [[file:Organizational-Context.md][Organizational-Context]] =.ah/org/= role grants the intersection consumes do not exist yet (M3 confirmed), so the caller's workspace role and the grantee's org-context authority are read from request-header *seams* a real identity resolver will replace; per-mode drive/suggest *enforcement* lands with M8/M9. See Outstanding Tasks.
+    - [X] Baseline authorization: minting requires >= operator on the workspace (a viewer cannot re-share); an authorization *framework* where a grant's effective capability is the intersection of its mode and the grantee's org-context grants (=effective_capability=); drive/suggest scopes always require authentication (anonymous applies to view only). The pure decisions (=WorkspaceRole::can_mint_share=, =authorize_token=, =effective_capability=) live in =crates/ah-rest-api-contract/src/sharing.rs= and are unit-tested. **Identity resolver has since landed (org-context S1–S4):** the caller's workspace role and the grantee's org-context authority now resolve through the server =GranteeResolver= (=crates/ah-rest-server/src/grantee_resolver.rs=) from the authenticated principal + the workspace =.ah/org/org.toml= grants, replacing the former =x-ah-*= request-header seams (removed); per-mode drive/suggest *enforcement* landed with M8/M9. See Outstanding Tasks.
     - [X] Forced redaction for scopes broader than org_members, with a pre-mint visibility preview. =visibility_preview(scope)= sets =redaction_forced= for every external scope and names the redacted categories; the =/s/<id>= and =/shared/<id>= grantee paths force the M4 redaction filter (=redact = scope.is_external()=) on the stream.
     - [X] Audit of mint / open / view / revoke (extended by later modes), naming actor, grant, time, origin. =audit_share= (=handlers/sharing.rs=) records each event to the =audit_events= store with =actor=, =grant_id=, =origin=, =session_id=, and timestamp.
 
@@ -472,30 +496,32 @@
     token/authz/intersection logic and DB-layer round-trip tests for the store).
     What is deliberately framework-only or deferred, honestly:
 
-    - **Org-context intersection is a framework, not a resolver.**
+    - **Org-context intersection now has a real resolver (org-context S1–S4).**
       =effective_capability= computes the intersection of a grant's mode with an
-      =OrgContextAuthority=, but the [[file:Organizational-Context.md][
-      Organizational-Context]] =.ah/org/= role grants that would populate it do
-      not exist yet (M3 confirmed). The server passes the conservative anonymous
-      default (which correctly caps at =view=) unless the grantee's authority is
-      supplied via the header seam. A real resolver replaces the seam when
-      org-context lands.
-    - **No owner-vs-grantee RBAC identity in the OSS server.** =TenantContext= is
-      tenant-only, so the caller's workspace role (mint gate) and the grantee's
-      org authority are read from request-header seams (=x-ah-workspace-role=,
-      =x-ah-authenticated= / =x-ah-bound-identity= / =x-ah-task-steer=,
-      =x-ah-user-id=). The *decision logic* they feed is real and unit-tested;
-      the *identity source* is a seam pending a real RBAC identity. This mirrors
-      the M0 =authorize_prompt_from= seam approach.
+      =OrgContextAuthority=, and the [[file:Organizational-Context.md][
+      Organizational-Context]] =.ah/org/org.toml= role grants that populate it have
+      since landed: the server =GranteeResolver=
+      (=crates/ah-rest-server/src/grantee_resolver.rs=, =DefaultGranteeResolver=) +
+      the =ah-org-context= parser resolve an authenticated principal → person →
+      project-scoped grants and supply the grantee's =OrgContextAuthority=, replacing
+      the former header seam. An unknown/unbound principal still caps at =view=.
+    - **Owner-vs-grantee RBAC identity now resolves from org-context.** The
+      caller's workspace role (mint gate) and the grantee's org authority resolve
+      through the =GranteeResolver= from the authenticated principal + the workspace
+      =.ah/org/org.toml=; the former =x-ah-workspace-role= / =x-ah-authenticated= /
+      =x-ah-bound-identity= / =x-ah-task-steer= request-header seams **have been
+      removed**. (=x-ah-user-id= remains only as a single-user attribution header in
+      =handlers/sharing.rs=, not an authority source.) The decision logic they feed is
+      real and unit-tested and now reads a real resolved grant set.
     - **Per-mode drive/suggest enforcement is M8/M9.** M6 delivers the token
       scope/mode gate (a =view= token cannot reach a =suggest=/=drive= request)
       and the intersection framework; the actual drive-gate (=task.steer=) and
       the suggest→approval pipeline land with M8/M9 per the spec.
-    - **Operator scope-ceiling config not wired into the server.** =SharingConfig=
-      (M5) carries =max-scope=, but =ServerConfig= does not yet surface it, so the
-      mint path enforces the fail-closed *origin* rule (=check_mint=) but not an
-      operator scope ceiling. Wiring =sharing.max-scope= into =ServerConfig= is a
-      small follow-up.
+    - **Operator scope-ceiling config — wired in M11.** =SharingConfig= (M5) carries
+      =max-scope=; the mint path enforces the fail-closed *origin* rule (=check_mint=),
+      and the operator scope ceiling (=sharing.max-scope=) is now surfaced and enforced
+      as part of M11's per-tenant share-policy work. (This bullet's earlier
+      "not yet surfaced" note is superseded.)
     - **=/s/<id>= serves the SSE stream, not an HTML viewer shell.** The permalink
       route reuses the M4 viewer *event* path; composing it with the viewer UI
       shell + banner is M7 (Share Control / top-bar UI) territory.
@@ -549,7 +575,7 @@
     participant endpoints, and a scenario-format parse test). What is deliberately
     deferred or framework-only, honestly:
 
-    - **Scenario-runner harness driving of the new events is not wired.** The
+    - **Scenario-runner harness driving of the new events is not wired (item A10).** The
       =shareCreate= / =shareRevoke= / =participantJoin= / =participantControl=
       events parse and map to the real REST endpoints, but the scenario runner
       does not yet *execute* them end-to-end — same parse-only posture as M4's
@@ -676,18 +702,36 @@
     follow-up polish, not unmet M9 scope. The approver surface the deliverables
     require is the reused Notification-Routing inline card + inbox (the
     =suggestion_notifier= seam), not a bespoke task-details UI.
-    - *Bespoke WebUI approver surface not built.* The backend + REST queue is
+    - *Bespoke WebUI approver surface not built (item A12).* The backend + REST queue is
       complete and tested; a dedicated moderated-driving *approver UI* — an inline
       approval card in the task-details view (approve / edit-and-approve /
       dismiss), a suggest composer for suggest-mode grantees, and the
       presence-strip pending-proposal count — is left as a UI-layer follow-up
       (the deliverables are satisfied by reusing Notification Routing). Approvers can drive the queue through the
       REST endpoints and the (best-effort) Notification-Routing inbox item.
-    - *Auto-approval-after-delay has no background timer.* =ApprovalPolicy::AutoAfterDelay=
-      is resolved by =resolve_auto_approval= to =AutoApproveAfterDelay= and the
-      proposal is held (recorded with =hold_reason=auto_after_delay=), but no
-      scheduled job auto-approves it once the delay lapses — it stays pending for a
-      human until the delay-expiry reaper is wired.
+    - [X] *Auto-approval-after-delay background reaper (item A11) — RESOLVED.*
+      =ApprovalPolicy::AutoAfterDelay= is resolved by =resolve_auto_approval= to
+      =AutoApproveAfterDelay= and the proposal is held on submit (recorded with
+      =hold_reason=auto_after_delay=); a background reaper now auto-approves it once
+      the delay lapses. =spawn_auto_approval_reaper= (spawned at server startup
+      alongside the other sweepers in =crates/ah-rest-server/src/server.rs=) ticks
+      every =AUTO_APPROVAL_SWEEP_TICK= (10 s) and calls =run_auto_approval_sweep=,
+      which lists pending =auto_after_delay= proposals whose
+      =created_at <= now - AUTO_APPROVAL_DELAY= (300 s default; the unit variant
+      carries no per-grant delay) via
+      =SessionSuggestionStore::list_pending_due_auto_after_delay= and approves each
+      through the SAME =approve_one= path a human approve uses — delivery, nested
+      attribution =[from: X (suggested), approved by auto-approval policy]=, audit,
+      and the =resolve= pending-guard (idempotency / no double-delivery) are all
+      shared, attributed to the auto-approval **policy**, not a spoofed human. The
+      directly-callable =run_auto_approval_sweep_at(state, now, delay_secs)= makes
+      the transition deterministically testable without wall-clock waits
+      (=crates/ah-rest-server/src/handlers/suggestions.rs=). Tested by
+      =test_auto_approval_after_delay_reaper_approves_elapsed_proposal=,
+      =…_spares_pending_within_delay=, and =…_never_touches_always_human=
+      (=crates/ah-rest-server/tests/session_sharing_moderated_m9.rs=) plus
+      =list_pending_due_auto_after_delay_filters_by_marker_and_cutoff=
+      (=crates/ah-local-db/src/session_suggestions.rs=).
     - *Org-context authority now resolves from =org.toml= (org-context S1–S4); escalation
       routing is the remaining follow-up.* The effective authority
       (=task.steer=/grant-holding) and the auto-approval authority
@@ -696,9 +740,10 @@
       (=crates/ah-rest-server/src/grantee_resolver.rs= + the =ah-org-context= crate) —
       the M6/M8 client-header seams (=x-ah-*=) that formerly supplied this authority
       have been removed, so auto-approval evaluates a real resolved grant set rather
-      than a header-trusted one. What remains is approver *routing*: the fixed
-      =session_approver= notification role stands in until the =[escalation]= chain
-      (parsed but not yet consumed — [[file:Organizational-Context.md][Organizational
+      than a header-trusted one. What remains is approver *routing* (item A2): the fixed
+      =session_approver= notification role (=crates/ah-rest-server/src/handlers/suggestions.rs:436-441=)
+      stands in until the =[escalation]= chain (parsed but not yet consumed — item A3
+      covers the sibling =[spend]= block; [[file:Organizational-Context.md][Organizational
       Context]] §Implementation) is wired.
     - *Notification publish is best-effort.* The approver inline card + inbox item is
       published through an optional =AppState::suggestion_notifier= router seam that
@@ -999,17 +1044,20 @@
       file: crates/ah-rest-server/tests/session_sharing_recording_rpc_m13.rs
 
 *** Outstanding Tasks
-    - The three RPCs are wired into the server and covered by the contract/client
-      types, but the new endpoints and their =RecordingMoment= /
+    - *(Item A7 — resolved.)* The three RPCs are wired into the server and covered
+      by the contract/client types, and their =RecordingMoment= /
       =RecordingSeekRequest= / =RecordingSeekResponse= / =RecordingHistoryQuery= /
       =RecordingHistoryEvent= / =RecordingMomentIndexResponse= /
-      =RecordingHistoryResponse= schemas are **not yet registered in
-      =ah_rest_api_contract::openapi_schema()=** and therefore are absent from the
-      published =public-repo/api/openapi.json= contract. The golden OpenAPI test
-      stays green (generated == published) because the types are unregistered, but
-      the follower recording surface is undocumented in the cross-repo published
-      contract; registering the schemas + regenerating/publishing the OpenAPI
-      document is an Outstanding Task.
+      =RecordingHistoryResponse= schemas are now registered in
+      =ah_rest_api_contract::openapi_schema()= (each already derived
+      =utoipa::ToSchema=; added to the central =components(schemas(...))= list in
+      =crates/ah-rest-api-contract/src/lib.rs=). The published
+      =public-repo/api/openapi.json= was regenerated via
+      =cargo run --example dump_openapi -p ah-rest-api-contract --features utoipa=
+      so the follower recording surface is now documented in the cross-repo
+      published contract, and the golden OpenAPI test
+      (=test_generated_openapi_output_validates_current_contract_types=) validates
+      generated == published.
     - Server-aggregated (remote shared) recordings that this server does **not**
       hold locally currently return =404= at the =LocalRecording::NotHeld= seam.
       Executor delegation at that seam (so a follower can scrub a recording held on
@@ -1450,12 +1498,14 @@
 *** Outstanding Tasks
     - The joiner consumes only the existing M5 origin resolution, the M6 token/
       permalink model, and the M8/M9 drive/suggest surface; no new REST surface or
-      token model is introduced. The grantee identity rides the same =x-ah-*= header
-      seam the WebUI joiner uses; real RBAC identity (an authenticated, org-role-bound
-      person) arrives with the org-context resolver ([[file:Organizational-Context.md][Organizational Context]], M3), at which
-      point =effective_capability= caps under-authorized grantees at =suggest=/=view=.
-      Until then the single-user OSS default is fully authorized locally, so a =drive=
-      link drives out of the box.
+      token model is introduced. Grantee drive/suggest authority now resolves
+      server-side through the =GranteeResolver= from the authenticated principal +
+      the workspace =.ah/org/org.toml= grants (org-context S1–S4) — the former
+      =x-ah-*= header seam has been removed — so =effective_capability= caps
+      under-authorized grantees at =suggest=/=view=. The joiner's =--as= flag is
+      *attribution* only (who a steering action is credited to), not an authority
+      source. On the single-user OSS default the local principal is fully authorized,
+      so a =drive= link drives out of the box.
     - The =view= join renders in the Agent Activity viewer, which is TTY-bound; the
       =ah open= routing tests therefore assert at the routing level (the joiner's own
       network/no-origin errors vs. the local-only refusal) rather than driving the

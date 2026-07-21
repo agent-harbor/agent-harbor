@@ -3700,9 +3700,18 @@ pub async fn get_session_diff(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
+    Query(share): Query<crate::handlers::sharing::ShareTokenQuery>,
 ) -> ServerResult<Response> {
-    // S2: owner scope — no redaction. The redacting seam is `..._scoped`.
-    get_session_diff_scoped(&tenant_ctx, &state, session_id, RedactionPolicy::None).await
+    // A5: an external `?st=<token>` grant authorizes a REDACTED read under the
+    // grant's owning tenant; the no-token owner path stays `None` (byte-identical).
+    let (eff_tenant, policy) = crate::handlers::sharing::resolve_share_view_scope(
+        &state,
+        &session_id,
+        share.st.as_deref(),
+        &tenant_ctx,
+    )
+    .await?;
+    get_session_diff_scoped(&eff_tenant, &state, session_id, policy).await
 }
 
 /// Redaction milestone **S2**: the internal, policy-aware diff builder. The
@@ -4040,16 +4049,17 @@ pub async fn list_session_files(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(query): Query<ListSessionFilesQuery>,
+    Query(share): Query<crate::handlers::sharing::ShareTokenQuery>,
 ) -> ServerResult<Response> {
-    // S2: owner scope — no redaction. The redacting seam is `..._scoped`.
-    list_session_files_scoped(
-        &tenant_ctx,
+    // A5: external `?st=` ⇒ redacted read under the grant's tenant; owner ⇒ None.
+    let (eff_tenant, policy) = crate::handlers::sharing::resolve_share_view_scope(
         &state,
-        session_id,
-        query,
-        RedactionPolicy::None,
+        &session_id,
+        share.st.as_deref(),
+        &tenant_ctx,
     )
-    .await
+    .await?;
+    list_session_files_scoped(&eff_tenant, &state, session_id, query, policy).await
 }
 
 /// Redaction milestone **S2**: policy-aware `list_session_files` builder. The
@@ -4531,35 +4541,61 @@ pub async fn read_session_file_content(
     State(state): State<AppState>,
     Path((session_id, path)): Path<(String, String)>,
     Query(query): Query<SessionFileQuery>,
+    Query(share): Query<crate::handlers::sharing::ShareTokenQuery>,
     headers: HeaderMap,
 ) -> ServerResult<Response> {
-    // S2: owner scope — no redaction. The redacting seam is `..._scoped`.
-    read_session_file_content_scoped(
+    // A5: external `?st=` ⇒ redacted body under the grant's tenant; owner ⇒ None.
+    // The raw body scrub is governed by the `file_content` category (secrets
+    // always; full-body only when the operator opted the category in) — see
+    // `read_session_file_content_scoped`.
+    let (eff_tenant, policy) = crate::handlers::sharing::resolve_share_view_scope(
+        &state,
+        &session_id,
+        share.st.as_deref(),
         &tenant_ctx,
+    )
+    .await?;
+    read_session_file_content_scoped(
+        &eff_tenant,
         &state,
         session_id,
         path,
         query,
         headers,
-        RedactionPolicy::None,
+        policy,
     )
     .await
 }
 
 /// Redact a raw file body under `policy`, adjusting the reported size. Binary
 /// (non-UTF-8) content and the [`RedactionPolicy::None`] owner path are returned
-/// untouched (zero-overhead). Redaction milestone **S2**.
+/// untouched (zero-overhead). Redaction milestone **S2**; A5 file-content
+/// category.
+///
+/// A raw body carries no JSON field name, so the structural
+/// [`RedactionPolicy::ContentCategory`] pass (which keys off field names) cannot
+/// recognize it. The `file_content` category is therefore honored HERE: when the
+/// operator opted it in, the whole body is replaced with the
+/// [`FILE_CONTENT_REDACTED`](ah_rest_api_contract::redaction::FILE_CONTENT_REDACTED)
+/// placeholder. Otherwise (`SecretsOnly`, or a `ContentCategory` without
+/// `file_content`) only the always-on secret scrub applies — never exposing a
+/// raw un-redacted body to an external audience.
 fn maybe_redact_file_bytes(bytes: Vec<u8>, policy: RedactionPolicy) -> Vec<u8> {
-    if policy == RedactionPolicy::None {
-        return bytes;
-    }
-    match std::str::from_utf8(&bytes) {
-        Ok(text) => match ah_rest_api_contract::redaction::redact_text(text, policy) {
-            std::borrow::Cow::Borrowed(_) => bytes,
-            std::borrow::Cow::Owned(scrubbed) => scrubbed.into_bytes(),
+    use ah_rest_api_contract::redaction::{FILE_CONTENT_REDACTED, RedactionPolicy as RP};
+    match policy {
+        RP::None => bytes,
+        RP::ContentCategory(categories) if categories.file_content => {
+            // Full-body redaction: the operator opted the file_content category in.
+            FILE_CONTENT_REDACTED.as_bytes().to_vec()
+        }
+        RP::SecretsOnly | RP::ContentCategory(_) => match std::str::from_utf8(&bytes) {
+            Ok(text) => match ah_rest_api_contract::redaction::redact_text(text, policy) {
+                std::borrow::Cow::Borrowed(_) => bytes,
+                std::borrow::Cow::Owned(scrubbed) => scrubbed.into_bytes(),
+            },
+            // Binary content: no text redaction applies.
+            Err(_) => bytes,
         },
-        // Binary content: no text redaction applies.
-        Err(_) => bytes,
     }
 }
 
@@ -4579,12 +4615,14 @@ async fn read_session_file_content_scoped(
 ) -> ServerResult<Response> {
     let requested_path = normalize_session_request_path(&path)?;
     require_tenant_session(state, tenant_ctx, &session_id).await?;
-    if query.snapshot_id.is_none() {
+    // A5 fail-closed: the executor-dispatched raw body is an opaque `Response`
+    // that is NOT redaction-aware, so it is only taken on the owner path
+    // (`None`). An external (redacting) policy skips it and falls through to the
+    // AgentFS snapshot path below, which IS redacted — an un-redacted body never
+    // reaches an external audience.
+    if query.snapshot_id.is_none() && policy == RedactionPolicy::None {
         if let Some(router) = state.executor_session_router.as_ref() {
             if let Some(route) = router.route_session(&session_id).await {
-                // S2 note: the executor-dispatched raw body is an opaque
-                // `Response`; wiring its redaction is deferred with the rest of
-                // the external-scope wiring. This stage only passes `None`.
                 if let Some(response) = try_dispatch_session_file_content(
                     state,
                     &session_id,
@@ -4607,12 +4645,13 @@ async fn read_session_file_content_scoped(
         Ok(context) => context,
         Err(ServerError::NotFound(_)) if query.snapshot_id.is_none() => {
             let internal_session = require_tenant_session(state, tenant_ctx, &session_id).await?;
-            // S2 note: git-worktree fallback returns a `Response`; its redaction
-            // is deferred with the external-scope wiring (this stage passes None).
+            // A5: the git-worktree fallback is now redaction-aware (scrubs the
+            // body under a redacting policy; byte-identical on the owner path).
             return read_git_worktree_session_file_content(
                 &internal_session.session,
                 &requested_path,
                 headers,
+                policy,
             );
         }
         Err(err) => return Err(err),
@@ -4650,17 +4689,17 @@ pub async fn get_session_file_diff(
     State(state): State<AppState>,
     Path((session_id, path)): Path<(String, String)>,
     Query(query): Query<SessionFileDiffQuery>,
+    Query(share): Query<crate::handlers::sharing::ShareTokenQuery>,
 ) -> ServerResult<Response> {
-    // S2: owner scope — no redaction. The redacting seam is `..._scoped`.
-    get_session_file_diff_scoped(
-        &tenant_ctx,
+    // A5: external `?st=` ⇒ redacted diff under the grant's tenant; owner ⇒ None.
+    let (eff_tenant, policy) = crate::handlers::sharing::resolve_share_view_scope(
         &state,
-        session_id,
-        path,
-        query,
-        RedactionPolicy::None,
+        &session_id,
+        share.st.as_deref(),
+        &tenant_ctx,
     )
-    .await
+    .await?;
+    get_session_file_diff_scoped(&eff_tenant, &state, session_id, path, query, policy).await
 }
 
 /// Redaction milestone **S2**: policy-aware `get_session_file_diff` builder.
@@ -4995,6 +5034,7 @@ fn read_git_worktree_session_file_content(
     session: &Session,
     requested_path: &str,
     headers: HeaderMap,
+    policy: RedactionPolicy,
 ) -> ServerResult<Response> {
     let diff = git_worktree_session_diff(session)?;
     let stat = find_session_diff_file(&diff.files, requested_path).ok_or_else(|| {
@@ -5011,7 +5051,11 @@ fn read_git_worktree_session_file_content(
     }
 
     let workspace = git_worktree_workspace(session)?;
-    let bytes = read_git_worktree_regular_file(session, &workspace, &stat.path)?;
+    let raw = read_git_worktree_regular_file(session, &workspace, &stat.path)?;
+    // A5: never expose an un-redacted body to an external audience. `None`
+    // (owner) is byte-identical; a redacting policy scrubs secrets / honors the
+    // file_content category before the body leaves the server.
+    let bytes = maybe_redact_file_bytes(raw, policy);
     let content_type = content_type_for_bytes(&bytes);
     raw_file_response(
         &headers,
@@ -8273,16 +8317,17 @@ pub async fn export_conversation(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(query): Query<ConversationExportQuery>,
+    Query(share): Query<crate::handlers::sharing::ShareTokenQuery>,
 ) -> ServerResult<Response> {
-    // S2: owner scope — no redaction. The redacting seam is `..._scoped`.
-    export_conversation_scoped(
-        &tenant_ctx,
+    // A5: external `?st=` ⇒ redacted export under the grant's tenant; owner ⇒ None.
+    let (eff_tenant, policy) = crate::handlers::sharing::resolve_share_view_scope(
         &state,
-        session_id,
-        query,
-        RedactionPolicy::None,
+        &session_id,
+        share.st.as_deref(),
+        &tenant_ctx,
     )
-    .await
+    .await?;
+    export_conversation_scoped(&eff_tenant, &state, session_id, query, policy).await
 }
 
 /// Apply `policy` to a rendered conversation-export string. Under

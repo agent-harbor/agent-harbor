@@ -335,14 +335,18 @@ fn monitoring_capabilities_value(
     }
 }
 
-fn write_monitoring_capabilities_event(
-    session: &RecordingSession,
+/// Build the serialized `SessionEvent::Orchestration` payload carrying the
+/// monitoring-capabilities profile, written to the AHR as an
+/// `EVENT_TAG_SESSION_INFO` `RecAgentEvent`. Shared by the foreground
+/// `execute()` path (via [`write_monitoring_capabilities_event`]) and the
+/// headless passthrough path (via `PassthroughRecorder::write_session_info_record`).
+fn monitoring_capabilities_record_payload(
     session_id: Option<&str>,
     no_monitoring: bool,
     has_notification_socket: bool,
     secret_shielding: SecretShieldingPosture,
     session_watcher_active: bool,
-) -> Result<()> {
+) -> Result<Vec<u8>> {
     let payload = serde_json::json!({
         "monitoring": monitoring_capabilities_value(
             no_monitoring,
@@ -359,7 +363,24 @@ fn write_monitoring_capabilities_event(
             payload: Some(serde_json::to_vec(&payload)?),
             timestamp: chrono::Utc::now().timestamp() as u64,
         });
-    let record_payload = serde_json::to_vec(&event)?;
+    Ok(serde_json::to_vec(&event)?)
+}
+
+fn write_monitoring_capabilities_event(
+    session: &RecordingSession,
+    session_id: Option<&str>,
+    no_monitoring: bool,
+    has_notification_socket: bool,
+    secret_shielding: SecretShieldingPosture,
+    session_watcher_active: bool,
+) -> Result<()> {
+    let record_payload = monitoring_capabilities_record_payload(
+        session_id,
+        no_monitoring,
+        has_notification_socket,
+        secret_shielding,
+        session_watcher_active,
+    )?;
     session.append_record(ah_recorder::Record::AgentEvent(RecAgentEvent::new(
         ah_recorder::now_ns(),
         0,
@@ -3000,6 +3021,15 @@ fn pop_pending_cmdtrace_snapshot(
     queue.lock().ok()?.pop_front()
 }
 
+/// Peek the tool name of the request at the front of the pending queue without
+/// consuming it. Used by the Gemini TUI tool-boundary path to match a rendered
+/// `✓ <Tool>` block against the next deferred ToolResult snapshot before popping.
+fn peek_pending_cmdtrace_snapshot_tool_name(
+    queue: &SharedPendingCmdTraceSnapshots,
+) -> Option<String> {
+    queue.lock().ok()?.front()?.tool_name.clone()
+}
+
 fn process_cmdtrace_snapshot_request(
     session: &mut RecordingSession,
     hooks_active: &AtomicBool,
@@ -3273,6 +3303,12 @@ struct CodexRenderedToolBlock {
     marker_line: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GeminiRenderedToolBlock {
+    ordinal: usize,
+    marker_line: String,
+}
+
 #[derive(Debug, Default)]
 struct CopilotNativeFileToolMarkerDetector {
     visible_line: Vec<u8>,
@@ -3348,6 +3384,11 @@ struct CodexRenderedToolBlockDetector {
     emitted_completed_blocks: usize,
 }
 
+#[derive(Debug, Default)]
+struct GeminiRenderedToolBlockDetector {
+    emitted_completed_blocks: usize,
+}
+
 impl GooseRenderedToolBlockDetector {
     fn observe(&mut self, state: &TerminalState) -> Vec<GooseRenderedToolBlock> {
         let completed_blocks = completed_goose_rendered_tool_blocks(state);
@@ -3363,6 +3404,20 @@ impl GooseRenderedToolBlockDetector {
 impl CodexRenderedToolBlockDetector {
     fn observe(&self, state: &TerminalState) -> Vec<CodexRenderedToolBlock> {
         let completed_blocks = completed_codex_rendered_tool_blocks(state);
+        completed_blocks
+            .into_iter()
+            .skip(self.emitted_completed_blocks)
+            .collect::<Vec<_>>()
+    }
+
+    fn mark_emitted(&mut self, count: usize) {
+        self.emitted_completed_blocks = self.emitted_completed_blocks.saturating_add(count);
+    }
+}
+
+impl GeminiRenderedToolBlockDetector {
+    fn observe(&self, state: &TerminalState) -> Vec<GeminiRenderedToolBlock> {
+        let completed_blocks = completed_gemini_rendered_tool_blocks(state);
         completed_blocks
             .into_iter()
             .skip(self.emitted_completed_blocks)
@@ -3395,6 +3450,48 @@ fn completed_codex_rendered_tool_blocks(state: &TerminalState) -> Vec<CodexRende
         });
         if has_following_segment_boundary {
             completed_blocks.push(CodexRenderedToolBlock {
+                ordinal,
+                marker_line: content.trim_end().to_string(),
+            });
+        }
+    }
+
+    completed_blocks
+}
+
+/// Detect Gemini/Qwen TUI completed tool rows (`✓ WriteFile … → Accepted`,
+/// `✓ Shell …`) that have rendered their full block, so the deferred protocol
+/// ToolResult snapshot is captured when the durable marker is on screen rather
+/// than after a fixed wall-clock delay. Mirroring the Codex TUI detector, a
+/// completed row is only reported once a stable following boundary has rendered
+/// below it: the box bottom-border that closes the tool block, or the marker of
+/// the next completed tool operation. (A bare blank line is not a boundary —
+/// `total_output_lines()` always includes the terminal's trailing blank grid
+/// rows below the cursor.) Requiring this boundary keeps the snapshot's raw
+/// cursor within re-anchoring range of the `✓ <Tool>` marker instead of
+/// drifting far below it once the long transcript scrolls.
+fn completed_gemini_rendered_tool_blocks(state: &TerminalState) -> Vec<GeminiRenderedToolBlock> {
+    let mut completed_blocks = Vec::new();
+    let mut ordinal = 0usize;
+    let total = state.total_output_lines();
+
+    for idx in 0..total {
+        let Some(content) = state.line_content_by_line_index(LineIndex(idx)) else {
+            continue;
+        };
+        if !TerminalState::is_completed_gemini_tui_tool_marker(&content) {
+            continue;
+        }
+
+        ordinal += 1;
+        let has_following_block_terminator = ((idx + 1)..total).any(|following_idx| {
+            state.line_content_by_line_index(LineIndex(following_idx)).is_some_and(|line| {
+                TerminalState::is_tui_tool_block_bottom_border(&line)
+                    || TerminalState::is_completed_gemini_tui_tool_marker(&line)
+            })
+        });
+        if has_following_block_terminator {
+            completed_blocks.push(GeminiRenderedToolBlock {
                 ordinal,
                 marker_line: content.trim_end().to_string(),
             });
@@ -3867,6 +3964,36 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         }
     };
 
+    // FM1 (passthrough): decide whether to run the agent's native session-file
+    // watcher and feed its parsed SessionEvents into the recorder's
+    // EventFusionBuffer — exactly the enrichment the foreground `execute()` path
+    // performs, so the headless-passthrough AHR also carries real
+    // tool/thought/message RecAgentEvents (not just PTY RecData + shim
+    // RecSnapshots). Only when recording to a file, monitoring is on, and the
+    // agent has a watcher we know how to parse. Computed here before
+    // `args.command`/`args.args`/`env_vars` are moved into the config.
+    let recorder_watcher_agent_type = args
+        .agent_software
+        .as_deref()
+        .and_then(|value| value.parse::<AgentSoftware>().ok())
+        .and_then(agent_software_to_watcher_agent_type);
+    let session_watcher_active = !args.no_monitoring
+        && args.out_file.is_some()
+        && recorder_watcher_agent_type
+            .as_ref()
+            .map(ah_agents::agent_has_recorder_session_watcher)
+            .unwrap_or(false);
+    // The watcher discovers the agent's native session file from the child
+    // agent's environment (CODEX_HOME/HOME/…), so hand it the same env the
+    // recorder will apply to the PTY child.
+    let watcher_env: Vec<(String, String)> = if session_watcher_active {
+        env_vars.clone()
+    } else {
+        Vec::new()
+    };
+    let passthrough_session_id = args.session_id.clone();
+    let passthrough_no_monitoring = args.no_monitoring;
+
     // Configure the passthrough recorder
     let config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
         command: args.command,
@@ -3920,8 +4047,89 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
             .context("Failed to start passthrough recorder")?,
     };
 
+    // FM1 (passthrough): when the per-agent session watcher is active, persist
+    // the monitoring-capabilities profile (carrying `event_fusion = "full"`)
+    // into the recording, spawn the watcher, and forward each parsed
+    // SessionFileEvent into the recorder's fusion buffer over the feed channel.
+    // When inactive, none of this runs and the passthrough recording is
+    // byte-identical to the pre-FM1 behavior (no regression).
+    let session_watcher_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut watcher_forward_handle: Option<tokio::task::JoinHandle<()>> = None;
+    if session_watcher_active {
+        // Persist the monitoring-capabilities profile into the passthrough AHR,
+        // mirroring the foreground `write_monitoring_capabilities_event`. This
+        // path has no LLM notification socket, so `has_notification_socket`
+        // is false and `event_fusion` is driven solely by the watcher being on.
+        match monitoring_capabilities_record_payload(
+            passthrough_session_id.as_deref(),
+            passthrough_no_monitoring,
+            false,
+            initial_secret_shielding_posture(passthrough_no_monitoring, false),
+            session_watcher_active,
+        ) {
+            Ok(payload) => {
+                if let Err(error) = recorder.write_session_info_record(0, payload) {
+                    warn!(%error, "Failed to write monitoring capabilities event to passthrough AHR");
+                }
+            }
+            Err(error) => {
+                warn!(%error, "Failed to build monitoring capabilities event for passthrough AHR");
+            }
+        }
+
+        if let Some(agent_type) = recorder_watcher_agent_type {
+            info!(
+                ?agent_type,
+                "FM1: native session-file watcher feeding passthrough recorder EventFusionBuffer"
+            );
+            if let Some(mut session_file_event_rx) = ah_agents::spawn_recorder_session_watcher(
+                agent_type,
+                watcher_env,
+                session_watcher_stop.clone(),
+            ) {
+                let feed_tx = recorder.session_event_feed_sender();
+                watcher_forward_handle = Some(tokio::spawn(async move {
+                    let mut fusion_tool_names: HashMap<String, String> = HashMap::new();
+                    while let Some(ev) = session_file_event_rx.recv().await {
+                        let Some((event, tag, tool_use_id, expects_snapshot)) =
+                            fusion_feed_from_session_file_event(&ev, &mut fusion_tool_names)
+                        else {
+                            continue;
+                        };
+                        let payload = match serde_json::to_vec(&event) {
+                            Ok(p) => p,
+                            Err(error) => {
+                                warn!(%error, "Failed to serialize native session event for passthrough fusion");
+                                continue;
+                            }
+                        };
+                        let feed = ah_recorder::passthrough_recorder::SessionEventFeed {
+                            tool_use_id,
+                            event_kind_tag: tag,
+                            payload,
+                            expects_snapshot,
+                        };
+                        if feed_tx.send(feed).is_err() {
+                            // Recorder finished draining and dropped the receiver.
+                            break;
+                        }
+                    }
+                }));
+            }
+        }
+    }
+
     // Run until completion
     let result = recorder.run().await?;
+
+    // FM1 (passthrough): stop the watcher and let the forwarding task wind down
+    // (its send loop breaks once the recorder's feed receiver is dropped).
+    if session_watcher_active {
+        session_watcher_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(handle) = watcher_forward_handle.take() {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), handle).await;
+        }
+    }
 
     // Send a terminal status event reflecting the actual exit. Bug B in
     // the 2026-05-30 platform security campaign findings: the launcher
@@ -4572,6 +4780,28 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 )
             })
             .unwrap_or(codex_command && !codex_exec_mode);
+    // Gemini TUI defers its protocol ToolResult snapshot to the moment the
+    // completed `✓ <Tool>` block renders, mirroring the Codex TUI tool-boundary
+    // path. Default ON for the interactive TUI (like Codex): the headless
+    // `gemini --prompt` path renders no TUI transcript, so it stays on the
+    // immediate-capture path; the interactive `gemini --prompt-interactive`
+    // (or bare) TUI gets event-driven capture so the durable marker can never
+    // scroll out of re-anchoring range on a long transcript.
+    let gemini_command = Path::new(args.command.as_str())
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| matches!(name, "gemini" | "gemini.exe"));
+    let gemini_headless_mode = args.args.iter().any(|arg| arg == "--prompt");
+    let gemini_tui_tool_boundary_snapshots_enabled =
+        env::var("AH_GEMINI_TUI_TOOL_BOUNDARY_SNAPSHOTS")
+            .ok()
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            .unwrap_or(gemini_command && !gemini_headless_mode);
 
     // ── Command Trace Bridge for shim-triggered snapshots ──────────────
     //
@@ -4683,6 +4913,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     let mut terminal_marker_snapshot_id_counter: u64 = 2_000_000;
     let mut copilot_terminal_marker_detector = CopilotNativeFileToolMarkerDetector::default();
     let mut codex_rendered_tool_block_detector = CodexRenderedToolBlockDetector::default();
+    let mut gemini_rendered_tool_block_detector = GeminiRenderedToolBlockDetector::default();
     let mut goose_rendered_tool_block_detector = GooseRenderedToolBlockDetector::default();
 
     // Channel for inbound inject messages coming from task manager socket
@@ -4869,7 +5100,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         Arc::new(Mutex::new(VecDeque::new()));
     let snapshotted_tool_result_ids: SharedSnapshottedToolResultIds =
         Arc::new(Mutex::new(HashSet::new()));
-    let pending_codex_tui_tool_result_snapshots: SharedPendingCmdTraceSnapshots =
+    let pending_tui_tool_boundary_snapshots: SharedPendingCmdTraceSnapshots =
         Arc::new(Mutex::new(VecDeque::new()));
     let (llm_request_event_tx, mut llm_request_event_rx) =
         mpsc::unbounded_channel::<SessionEvent>();
@@ -4889,13 +5120,15 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         let pending = pending_expected_events.clone();
         let pending_tool_snapshots = pending_expected_tool_snapshots.clone();
         let snapshotted_result_ids = snapshotted_tool_result_ids.clone();
-        let pending_codex_tui_snapshots = pending_codex_tui_tool_result_snapshots.clone();
+        let pending_tui_boundary_snapshots = pending_tui_tool_boundary_snapshots.clone();
         let tool_result_snapshot_tx = cmdtrace_snapshot_tx.clone();
         let llm_request_event_tx = llm_request_event_tx.clone();
         let question_content_tx = question_content_tx.clone();
         let secret_shielding_degraded = secret_shielding_degraded.clone();
         let tool_result_snapshot_delay = Duration::from_millis(tool_result_snapshot_delay_ms);
         let defer_tool_results_to_codex_tui_boundaries = codex_tui_tool_boundary_snapshots_enabled;
+        let defer_tool_results_to_gemini_tui_boundaries =
+            gemini_tui_tool_boundary_snapshots_enabled;
         notification_listener_task = Some(tokio::spawn(async move {
             // Retry connection with backoff — the proxy may not be ready yet
             let mut client = None;
@@ -5122,9 +5355,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                             tool_use_id: Some(tool_use_id.clone()),
                                             expected_event_index: Some(data.event_index),
                                         };
-                                        if defer_tool_results_to_codex_tui_boundaries {
+                                        if defer_tool_results_to_codex_tui_boundaries
+                                            || defer_tool_results_to_gemini_tui_boundaries
+                                        {
                                             push_pending_cmdtrace_snapshot(
-                                                &pending_codex_tui_snapshots,
+                                                &pending_tui_boundary_snapshots,
                                                 req,
                                             );
                                         } else if tool_result_snapshot_delay.is_zero() {
@@ -6856,7 +7091,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 let mut emitted_blocks = 0usize;
                                 for block in completed_blocks {
                                     if let Some(req) = pop_pending_cmdtrace_snapshot(
-                                        &pending_codex_tui_tool_result_snapshots,
+                                        &pending_tui_tool_boundary_snapshots,
                                     ) {
                                         write_terminal_marker_trace(&format!(
                                             "CODEX_TUI_TOOL_BOUNDARY line={:?} ACCEPTED(ordinal={})",
@@ -6882,6 +7117,73 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                     }
                                 }
                                 codex_rendered_tool_block_detector.mark_emitted(emitted_blocks);
+                            }
+
+                            if !hooks_active.load(std::sync::atomic::Ordering::Relaxed)
+                                && has_notification_socket
+                                && gemini_tui_tool_boundary_snapshots_enabled
+                            {
+                                // Match each rendered `✓ <Tool>` block against the
+                                // tool name of the next deferred ToolResult
+                                // snapshot. Gemini interleaves read-only tool rows
+                                // (FindFiles/ReadFile) that never carry a deferred
+                                // snapshot, so — unlike Codex — we pop only on a
+                                // name match and consume the read-only rows that
+                                // precede it. This fires the write_file snapshot
+                                // exactly when its durable marker is on screen.
+                                let completed_blocks = {
+                                    let terminal_state = recording_terminal_state.borrow();
+                                    gemini_rendered_tool_block_detector.observe(&terminal_state)
+                                };
+
+                                let mut emitted_blocks = 0usize;
+                                for block in completed_blocks {
+                                    let Some(expected_tool) =
+                                        peek_pending_cmdtrace_snapshot_tool_name(
+                                            &pending_tui_tool_boundary_snapshots,
+                                        )
+                                    else {
+                                        // No deferred snapshot is waiting yet; stop
+                                        // and re-scan on the next PTY segment once
+                                        // the ToolResult notification has arrived.
+                                        break;
+                                    };
+
+                                    if TerminalState::completed_gemini_tui_tool_marker_matches_tool_name(
+                                        &block.marker_line,
+                                        &expected_tool,
+                                    ) {
+                                        if let Some(req) = pop_pending_cmdtrace_snapshot(
+                                            &pending_tui_tool_boundary_snapshots,
+                                        ) {
+                                            write_terminal_marker_trace(&format!(
+                                                "GEMINI_TUI_TOOL_BOUNDARY line={:?} ACCEPTED(ordinal={}, tool={})",
+                                                block.marker_line, block.ordinal, expected_tool
+                                            ));
+                                            if process_cmdtrace_snapshot_request(
+                                                &mut session,
+                                                &hooks_active,
+                                                &mut shim_snapshot_id_counter,
+                                                &mut agent_event_idx,
+                                                req,
+                                            ) {
+                                                needs_redraw = true;
+                                            }
+                                        }
+                                        emitted_blocks += 1;
+                                    } else {
+                                        // Read-only / non-matching row rendered
+                                        // before the awaited tool block: consume it
+                                        // so we don't rescan it, but keep the
+                                        // pending snapshot for its real marker.
+                                        write_terminal_marker_trace(&format!(
+                                            "GEMINI_TUI_TOOL_BOUNDARY line={:?} SKIPPED(no_tool_match, expected={})",
+                                            block.marker_line, expected_tool
+                                        ));
+                                        emitted_blocks += 1;
+                                    }
+                                }
+                                gemini_rendered_tool_block_detector.mark_emitted(emitted_blocks);
                             }
 
                             if !hooks_active.load(std::sync::atomic::Ordering::Relaxed)
@@ -7331,9 +7633,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     let drain_deadline = std::time::Instant::now() + Duration::from_millis(drain_timeout_ms);
     loop {
         let mut drained_any = false;
-        while let Some(req) =
-            pop_pending_cmdtrace_snapshot(&pending_codex_tui_tool_result_snapshots)
-        {
+        while let Some(req) = pop_pending_cmdtrace_snapshot(&pending_tui_tool_boundary_snapshots) {
             drained_any = true;
             let _ = process_cmdtrace_snapshot_request(
                 &mut session,
@@ -8301,9 +8601,9 @@ mod esc_action_tests {
 mod shim_snapshot_gate_tests {
     use super::{
         CodexRenderedToolBlockDetector, CopilotNativeFileToolMarkerDetector, DirectChildTracker,
-        ExpectedToolSnapshot, GooseRenderedToolBlockDetector, ShimSnapshotGate,
-        ShimSnapshotGateDecision, TerminalToolMarkerKind, pop_expected_tool_snapshot,
-        push_expected_tool_snapshot, scan_dir_for_shim_lib,
+        ExpectedToolSnapshot, GeminiRenderedToolBlockDetector, GooseRenderedToolBlockDetector,
+        ShimSnapshotGate, ShimSnapshotGateDecision, TerminalToolMarkerKind,
+        pop_expected_tool_snapshot, push_expected_tool_snapshot, scan_dir_for_shim_lib,
         should_defer_tool_result_to_copilot_terminal_marker,
         terminal_marker_expected_mismatch_reason, terminal_marker_matches_expected_tool_snapshot,
         tool_result_snapshot_execution_id,
@@ -8707,6 +9007,83 @@ mod shim_snapshot_gate_tests {
         assert_eq!(second_blocks.len(), 1);
         assert_eq!(second_blocks[0].ordinal, 2);
         assert_eq!(second_blocks[0].marker_line, "• Added test.txt");
+    }
+
+    #[test]
+    fn gemini_rendered_tool_block_detector_waits_for_block_terminator() {
+        let mut log =
+            TestLog::new("gemini_rendered_tool_block_detector_waits_for_block_terminator");
+        let mut state = TerminalState::new_with_scrollback(8, 100, 100);
+        let detector = GeminiRenderedToolBlockDetector::default();
+
+        // A completed `✓ WriteFile` row is not a stable boundary until its box
+        // bottom-border (or the next completed tool operation) renders below it.
+        // The diff body alone is not a terminator.
+        state.process_data("\u{2713} WriteFile Writing to strings.rs\r\n".as_bytes());
+        state.process_data("  \u{2502} + hello\r\n".as_bytes());
+        assert!(
+            detector.observe(&state).is_empty(),
+            "a completed Gemini row is not a stable boundary until its block terminator appears"
+        );
+
+        // The box bottom-border closes the block → the row becomes reportable.
+        state.process_data("  \u{2570}\u{2500}\u{2500}\u{256F}\r\n".as_bytes());
+        let blocks = detector.observe(&state);
+        let duplicate_blocks = detector.observe(&state);
+
+        let _ = writeln!(
+            log.file,
+            "blocks={blocks:?}, duplicate_blocks={duplicate_blocks:?}"
+        );
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].ordinal, 1);
+        assert!(blocks[0].marker_line.contains("WriteFile"));
+        assert_eq!(duplicate_blocks, blocks);
+    }
+
+    #[test]
+    fn gemini_rendered_tool_block_detector_reports_blocks_across_read_only_rows() {
+        let mut log = TestLog::new(
+            "gemini_rendered_tool_block_detector_reports_blocks_across_read_only_rows",
+        );
+        let mut state = TerminalState::new_with_scrollback(8, 100, 100);
+        let mut detector = GeminiRenderedToolBlockDetector::default();
+
+        // A read-only `✓ ReadFile` row precedes the awaited write. Its terminator
+        // here is the *next* completed tool operation (`✓ WriteFile`), which in
+        // turn is closed by its own bottom-border.
+        state.process_data("\u{2713} ReadFile config.toml\r\n".as_bytes());
+        state.process_data("\u{2713} WriteFile Writing to strings.rs\r\n".as_bytes());
+        state.process_data("  \u{2570}\u{2500}\u{2500}\u{256F}\r\n".as_bytes());
+
+        let blocks = detector.observe(&state);
+        let _ = writeln!(log.file, "blocks={blocks:?}");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].ordinal, 1);
+        assert!(blocks[0].marker_line.contains("ReadFile"));
+        assert_eq!(blocks[1].ordinal, 2);
+        assert!(blocks[1].marker_line.contains("WriteFile"));
+
+        // The write block's marker matches the `write_file` protocol tool name
+        // (canonical mapping), while the read-only row does not — this is what
+        // gates the deferred snapshot to the correct `✓ WriteFile` marker.
+        assert!(
+            TerminalState::completed_gemini_tui_tool_marker_matches_tool_name(
+                &blocks[1].marker_line,
+                "write_file"
+            )
+        );
+        assert!(
+            !TerminalState::completed_gemini_tui_tool_marker_matches_tool_name(
+                &blocks[0].marker_line,
+                "write_file"
+            )
+        );
+
+        // Consuming the reported blocks suppresses re-emission until a new
+        // completed tool operation renders.
+        detector.mark_emitted(blocks.len());
+        assert!(detector.observe(&state).is_empty());
     }
 
     #[test]
@@ -9901,7 +10278,10 @@ mod daemon_session_client_migration_tests {
 mod fm1_recorder_fusion_tests {
     //! FM1: prove the recorder feeds native session-file events into its
     //! EventFusionBuffer so the AHR carries real tool/thought RecAgentEvents.
-    use super::{FusionConfig, HashMap, feed_session_file_event_into_fusion};
+    use super::{
+        FusionConfig, HashMap, SecretShieldingPosture, feed_session_file_event_into_fusion,
+        fusion_feed_from_session_file_event, monitoring_capabilities_record_payload,
+    };
     use ah_agents::{CodexSessionWatcher, SessionFileWatcher};
     use ah_recorder::{AhrEvent, AhrReader, AhrWriter, PtyEvent, RecordingSession, WriterConfig};
     use ah_rest_api_contract::types::SessionEvent;
@@ -10009,6 +10389,150 @@ mod fm1_recorder_fusion_tests {
         assert!(
             thoughts >= 1,
             "AHR must carry >=1 thought RecAgentEvent (got {thoughts})"
+        );
+    }
+
+    /// FM1 (passthrough): the SAME enrichment must hold on the headless
+    /// `execute_with_passthrough_api` path — a REAL `PassthroughRecorder`
+    /// running a real PTY child, with the REAL `CodexSessionWatcher` (discovered
+    /// via `spawn_recorder_session_watcher`) feeding parsed events through the
+    /// new `SessionEventFeed` channel into the recorder's OWN fusion buffer. The
+    /// resulting `.ahr` must carry real tool_use / tool_result / thought
+    /// `RecAgentEvent`s, not just PTY RecData + SESSION_INFO metadata.
+    ///
+    /// Unix-only: it spawns `/bin/sh` as the recorded child (the passthrough
+    /// recorder's PTY backend). On Windows the launch path is the piped backend,
+    /// which the same wiring feeds identically; this test just picks a portable
+    /// child.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_passthrough_recorder_fuses_session_file_events_into_ahr() {
+        use ah_recorder::passthrough_recorder::{
+            PassthroughRecorder, PassthroughRecorderConfig, SessionEventFeed,
+        };
+
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/dual_ui/codex.rollout.jsonl");
+        assert!(fixture.exists(), "fixture missing: {}", fixture.display());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sample = tmp.path().join("rollout-2026-07-15T00-00-00-fm1pt.jsonl");
+        std::fs::copy(&fixture, &sample).unwrap();
+
+        // Parse the rollout with the REAL CodexSessionWatcher — the same watcher
+        // the launcher's `spawn_recorder_session_watcher` drives (that end-to-end
+        // discovery path is covered by
+        // `crates/ah-cli/tests/fm1_recorder_fusion_e2e.rs`). Here we exercise the
+        // recorder-side feed API deterministically.
+        let events = drain_codex_events(sample).await;
+        assert!(!events.is_empty(), "codex watcher parsed no session events");
+
+        let ahr_path = tmp.path().join("out.ahr");
+        // A short-lived real PTY child so `run()` drives the real spawned event
+        // loop, whose new feed arm routes the fed events into the fusion buffer.
+        let config = PassthroughRecorderConfig {
+            command: "/bin/sh".to_string(),
+            args: vec!["-c".into(), "printf 'hello\\n'".into()],
+            out_file: Some(ahr_path.clone()),
+            session_socket_path: None,
+            session_socket_grace_period_ms: 0,
+            ..Default::default()
+        };
+
+        let mut recorder = PassthroughRecorder::start(config).await.unwrap();
+        // Persist the monitoring-capabilities profile (event_fusion=full) into
+        // the AHR before run, exactly as the launcher does when the watcher is
+        // active.
+        let caps_payload = monitoring_capabilities_record_payload(
+            None,
+            false,
+            false,
+            SecretShieldingPosture::Off,
+            true,
+        )
+        .unwrap();
+        recorder.write_session_info_record(0, caps_payload).unwrap();
+
+        // Install the feed channel BEFORE run(), exactly as the launcher does,
+        // and enqueue every watcher-parsed event through the production lowering.
+        // The spawned event loop drains and fuses these; dropping the sender lets
+        // the drain terminate cleanly.
+        let feed_tx = recorder.session_event_feed_sender();
+        let mut tool_names: HashMap<String, String> = HashMap::new();
+        for ev in &events {
+            let Some((event, tag, tool_use_id, expects_snapshot)) =
+                fusion_feed_from_session_file_event(ev, &mut tool_names)
+            else {
+                continue;
+            };
+            let payload = serde_json::to_vec(&event).unwrap();
+            feed_tx
+                .send(SessionEventFeed {
+                    tool_use_id,
+                    event_kind_tag: tag,
+                    payload,
+                    expects_snapshot,
+                })
+                .expect("feed session event into passthrough recorder");
+        }
+        drop(feed_tx);
+
+        // Drive the real recorder to completion (recorder is !Send; await it
+        // directly rather than spawning).
+        tokio::time::timeout(Duration::from_secs(30), recorder.run())
+            .await
+            .expect("recorder timed out")
+            .expect("recorder run failed");
+
+        // Read the AHR back and assert the real structured events are present.
+        let mut reader = AhrReader::new(&ahr_path).unwrap();
+        let ahr_events = reader.read_all_events().unwrap();
+
+        let mut tool_uses = 0usize;
+        let mut tool_results = 0usize;
+        let mut thoughts = 0usize;
+        let mut event_fusion_full = false;
+        for e in &ahr_events {
+            if let AhrEvent::AgentEvent { payload, .. } = e {
+                match serde_json::from_slice::<SessionEvent>(payload) {
+                    Ok(SessionEvent::ToolUse(t)) => {
+                        assert!(!t.tool_name.is_empty(), "tool_use must name a tool");
+                        tool_uses += 1;
+                    }
+                    Ok(SessionEvent::ToolResult(_)) => tool_results += 1,
+                    Ok(SessionEvent::Thought(th)) => {
+                        assert!(!th.thought.is_empty(), "thought must carry text");
+                        thoughts += 1;
+                    }
+                    Ok(SessionEvent::Orchestration(o)) if o.kind == b"monitoring_capabilities" => {
+                        if let Some(payload) = o.payload.as_ref() {
+                            let v: serde_json::Value = serde_json::from_slice(payload).unwrap();
+                            if v["monitoring"]["event_fusion"] == "full" {
+                                event_fusion_full = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        assert!(
+            tool_uses >= 1,
+            "passthrough AHR must carry >=1 tool_use RecAgentEvent (got {tool_uses}); events={}",
+            ahr_events.len()
+        );
+        assert!(
+            tool_results >= 1,
+            "passthrough AHR must carry >=1 tool_result RecAgentEvent (got {tool_results})"
+        );
+        assert!(
+            thoughts >= 1,
+            "passthrough AHR must carry >=1 thought RecAgentEvent (got {thoughts})"
+        );
+        assert!(
+            event_fusion_full,
+            "passthrough AHR monitoring capabilities must report event_fusion=full when watcher active"
         );
     }
 }

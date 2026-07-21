@@ -419,21 +419,33 @@ over real `worker_threads`, per tenant:
   contributions in one worker **per enabled tenant**. Each emitted frame is
   tagged: a tenant-tier frame with its tenant, a shared-tier frame with the list
   of tenants the plugin is enabled for.
-- **Routing.** The `GET /api/v1/plugin/{frames,inbox,activity,tui-frames}` SSE
-  routes resolve their tenant from the `X-AH-Tenant` header (then the `?tenant=`
-  query), defaulting to `t1` when neither is present. The `PluginFrameHub` keeps
-  a **separate broadcast channel per tenant**: a tenant-tier frame is delivered
-  only to its producing tenant's channel, and a shared-tier frame is fanned to
-  exactly the channels of the tenants the plugin is enabled for. A subscriber for
-  tenant B therefore receives B's tenant-tier frames plus the shared-tier frames
-  of plugins enabled for B, and **never** another tenant's tenant-tier frames —
-  the isolation is a routing fact, not a filter the subscriber sets.
-  - REMAINING (follow-up): the authenticated WebUI / `ah-tui` clients do **not**
-    yet send `X-AH-Tenant`, so today they land on the default tenant (`t1`) — the
-    header/query resolution is exercised by the tests and headless callers, but
-    deriving the tenant from the authenticated viewer and having the production
-    clients send it is not yet wired. The routing + isolation machinery is proven;
-    the viewer→tenant client wiring lands as a follow-up.
+- **Routing + authorization ("client sends + server authorizes").** The
+  `GET /api/v1/plugin/{frames,inbox,activity,tui-frames}` SSE routes and the
+  `POST /api/v1/plugin/{events,resize}` routes resolve their tenant from the
+  authenticated viewer, then the `X-AH-Tenant` header (then the `?tenant=`
+  query), defaulting to `t1` when none is present. The **clients derive the
+  tenant from the authenticated viewer and send it**: the WebUI plugin surfaces
+  append `?tenant=<tenantId>` (the viewer's tenant from `/api/v1/user/me` — the
+  same identifier the server authorizes against; an org IS a tenant, so
+  `org_members.org_id` references `tenants(id)`) to the `EventSource` URL and
+  open it with `withCredentials: true` so the same-origin session cookie reaches
+  the server, and send `X-AH-Tenant` on the events POST;
+  the `ah-tui` dashboard sends `X-AH-Tenant` (from `AH_PLUGIN_TENANT`) on its
+  GET + POSTs. The **server then authorizes** the requested tenant: when a
+  request is genuinely authenticated (the tenant middleware injected a real,
+  non-default `TenantContext`), that session's tenant is **authoritative** and a
+  client that supplied a _different_ `?tenant=`/`X-AH-Tenant` is rejected `403`
+  (the server never silently serves the wrong — or the client's — tenant). When
+  there is no authenticated session (single-user default, tests, headless) the
+  routes fall back to the header/query/default resolution byte-identically, so
+  the single-tenant path is unchanged. The `PluginFrameHub` keeps a **separate
+  broadcast channel per tenant**: a tenant-tier frame is delivered only to its
+  producing tenant's channel, and a shared-tier frame is fanned to exactly the
+  channels of the tenants the plugin is enabled for. A subscriber for tenant B
+  therefore receives B's tenant-tier frames plus the shared-tier frames of
+  plugins enabled for B, and **never** another tenant's tenant-tier frames — the
+  isolation is a routing fact (now also a server-enforced authorization fact),
+  not a filter the subscriber sets.
 
 `scope` is an **additive, optional** manifest field: a plugin that never declares
 it behaves exactly as before (every contribution/service is `tenant`-tier),

@@ -50,8 +50,9 @@ use ah_rest_server::ServerConfig;
 use ah_rest_server::dependencies::{DefaultServerDependencies, TaskController};
 use ah_rest_server::grantee_resolver::StubGranteeResolver;
 use ah_rest_server::handlers::suggestions::{
-    InboundAgentMessageRequest, approve_suggestion, approve_suggestions_batch, dismiss_suggestion,
-    dismiss_suggestions_batch, list_suggestions, post_agent_message, submit_suggestion,
+    AUTO_APPROVAL_APPROVER, InboundAgentMessageRequest, approve_suggestion,
+    approve_suggestions_batch, dismiss_suggestion, dismiss_suggestions_batch, list_suggestions,
+    post_agent_message, run_auto_approval_sweep_at, submit_suggestion,
 };
 use ah_rest_server::middleware::tenant::RequestPrincipal;
 use ah_rest_server::state::AppState;
@@ -1295,5 +1296,186 @@ async fn test_message_grant_set_sourced_from_resolver_not_header() {
             .iter()
             .any(|m| m.contains("ship the redesign now")),
         "the granted peer message reaches the agent"
+    );
+}
+
+/// Current wall-clock seconds — the reaper sweep takes an injected `now` so a
+/// test can assert the delay transition without waiting on real time.
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock before UNIX_EPOCH")
+        .as_secs() as i64
+}
+
+/// Submit a proposal under an `auto_after_delay` grant held by a fully-authorized
+/// suggester: `resolve_auto_approval` returns `AutoApproveAfterDelay`, so it is
+/// HELD (not delivered) with `hold_reason = auto_after_delay` until the reaper
+/// runs. Returns `(session_id, suggestion_id)`.
+async fn seed_auto_after_delay_pending(
+    state: &AppState,
+    stub: &Arc<StubGranteeResolver>,
+    body: &str,
+) -> (String, String) {
+    let session_id = create_running_session(state).await;
+    let token = mint_grant(
+        state,
+        &session_id,
+        serde_json::json!({
+            "mode": "suggest",
+            "scope": "org_members",
+            "approvalPolicy": "auto_after_delay",
+        }),
+    )
+    .await;
+    // Full authority (bound + task.steer) so the trust floor is cleared and the
+    // policy — not the authority floor — is what holds the proposal.
+    stub.set_authority(StubGranteeResolver::authenticated_authority(true));
+    let (status, resp) = submit(
+        state,
+        &session_id,
+        Some(&token),
+        suggester_headers("dana"),
+        body,
+        Some("Dana"),
+    )
+    .await
+    .expect("submit auto_after_delay proposal");
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(
+        !resp.auto_approved,
+        "an auto_after_delay proposal is HELD on submit, not delivered immediately"
+    );
+    assert_eq!(resp.suggestion.status, SuggestionStatus::Pending);
+    (session_id, resp.suggestion.id)
+}
+
+/// A11: once the delay has elapsed, the background sweep auto-approves a pending
+/// `auto_after_delay` proposal through the same approve/deliver path a human
+/// approve uses — attributed to the auto-approval policy, and the delivery
+/// side-effect fires (the agent receives the message).
+#[tokio::test]
+async fn test_auto_approval_after_delay_reaper_approves_elapsed_proposal() {
+    let (state, controller, stub) = build_state().await;
+    let (session_id, suggestion_id) =
+        seed_auto_after_delay_pending(&state, &stub, "prefer the incremental rollout").await;
+
+    // Not yet delivered while pending.
+    assert!(
+        controller.injected_for(&session_id).is_empty(),
+        "a held auto_after_delay proposal must not reach the agent before the delay elapses"
+    );
+
+    // Sweep from a vantage point 10_000 s in the future with a 300 s delay → the
+    // proposal's delay has elapsed, so it auto-approves.
+    run_auto_approval_sweep_at(&state, now_secs() + 10_000, 300).await;
+
+    // It is now APPROVED, attributed to the auto-approval policy.
+    let all = list_all(&state, &session_id).await;
+    let approved = all.iter().find(|s| s.id == suggestion_id).expect("suggestion present");
+    assert_eq!(
+        approved.status,
+        SuggestionStatus::Approved,
+        "the delay-elapsed proposal auto-approves"
+    );
+    assert_eq!(
+        approved.decided_by.as_deref(),
+        Some(AUTO_APPROVAL_APPROVER),
+        "the approval is attributed to the auto-approval policy, not a spoofed human"
+    );
+
+    // The delivery side-effect fired: the agent received the message with nested
+    // attribution naming the policy as approver.
+    let injected = controller.injected_for(&session_id);
+    assert!(
+        injected.iter().any(|m| m
+            .contains("[from: Dana (suggested), approved by auto-approval policy]")
+            && m.contains("incremental rollout")),
+        "the auto-approved proposal reaches the agent, approved by the policy; got {injected:?}"
+    );
+
+    // Idempotency: a second sweep finds nothing pending — no double delivery.
+    run_auto_approval_sweep_at(&state, now_secs() + 10_000, 300).await;
+    let redelivered = controller
+        .injected_for(&session_id)
+        .iter()
+        .filter(|m| m.contains("(suggested), approved by auto-approval policy"))
+        .count();
+    assert_eq!(
+        redelivered, 1,
+        "the reaper must not re-approve or re-deliver"
+    );
+}
+
+/// A11 control: while the delay has NOT elapsed, the sweep leaves the proposal
+/// pending and undelivered.
+#[tokio::test]
+async fn test_auto_approval_after_delay_reaper_spares_pending_within_delay() {
+    let (state, controller, stub) = build_state().await;
+    let (session_id, suggestion_id) =
+        seed_auto_after_delay_pending(&state, &stub, "hold this for now").await;
+
+    // Sweep at the present moment with the default-scale 300 s delay: the
+    // just-submitted proposal is well within its window → not due.
+    run_auto_approval_sweep_at(&state, now_secs(), 300).await;
+
+    let pending = list_pending(&state, &session_id).await;
+    assert!(
+        pending
+            .iter()
+            .any(|s| s.id == suggestion_id && s.status == SuggestionStatus::Pending),
+        "a proposal still inside its delay window stays pending"
+    );
+    assert!(
+        controller.injected_for(&session_id).is_empty(),
+        "an un-elapsed proposal must not be delivered"
+    );
+}
+
+/// A11 boundary: an `AlwaysHuman` (held-for-human) proposal is never touched by
+/// the reaper, even long after any delay would have elapsed — only the
+/// `auto_after_delay` policy auto-approves.
+#[tokio::test]
+async fn test_auto_approval_after_delay_reaper_never_touches_always_human() {
+    let (state, controller, stub) = build_state().await;
+    let session_id = create_running_session(&state).await;
+    // `always_human` policy: every proposal is held for an explicit human.
+    let token = mint_grant(
+        &state,
+        &session_id,
+        serde_json::json!({
+            "mode": "suggest",
+            "scope": "org_members",
+            "approvalPolicy": "always_human",
+        }),
+    )
+    .await;
+    stub.set_authority(StubGranteeResolver::authenticated_authority(true));
+    let (_s, resp) = submit(
+        &state,
+        &session_id,
+        Some(&token),
+        suggester_headers("dana"),
+        "please never auto-approve me",
+        Some("Dana"),
+    )
+    .await
+    .expect("submit always_human proposal");
+    assert_eq!(resp.suggestion.status, SuggestionStatus::Pending);
+
+    // Sweep far past any delay: an always_human proposal is not `auto_after_delay`,
+    // so the reaper never selects it.
+    run_auto_approval_sweep_at(&state, now_secs() + 1_000_000, 0).await;
+
+    let pending = list_pending(&state, &session_id).await;
+    assert!(
+        pending
+            .iter()
+            .any(|s| s.id == resp.suggestion.id && s.status == SuggestionStatus::Pending),
+        "an always_human proposal stays pending for a human, whatever the clock says"
+    );
+    assert!(
+        controller.injected_for(&session_id).is_empty(),
+        "the reaper must never deliver an always_human proposal"
     );
 }

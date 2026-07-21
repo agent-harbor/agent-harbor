@@ -63,6 +63,13 @@ export default defineConfig({
         replacement: resolve(__dirname, '../../js-libs/sse-client/src/index.ts'),
       },
       {
+        // EXPERIMENTAL Plugin Framework: the browser-safe mini-LiveView client
+        // runtime subpath (mirrors the alias in app.config.ts) so plugin
+        // components can be unit-tested without resolving the package barrel.
+        find: '@agent-harbor/plugin-host/client-runtime',
+        replacement: resolve(__dirname, '../../js-libs/plugin-host/src/client-runtime.ts'),
+      },
+      {
         find: /^@agent-harbor\/webui-shared$/,
         replacement: resolve(sharedSourceRoot, 'index.ts'),
       },

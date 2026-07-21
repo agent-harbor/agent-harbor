@@ -34,9 +34,24 @@ pub async fn list_snapshots(
     axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Query(query): Query<ListSnapshotsQuery>,
+    Query(share): Query<crate::handlers::sharing::ShareTokenQuery>,
 ) -> ServerResult<Response> {
-    // S2: owner scope — no redaction. The redacting seam is `..._scoped`.
-    list_snapshots_scoped(&tenant_ctx, &state, query, RedactionPolicy::None).await
+    // A5: an external `?st=<token>` grant lists a REDACTED view of exactly the
+    // GRANTED session's snapshots (the token is bound to a session, so the caller
+    // MUST pass that `session_id`; the grant's owning tenant scopes the list, not
+    // the caller's). The no-token owner path stays `None` (byte-identical).
+    match share.st.as_deref() {
+        Some(token) => {
+            let session_id = query.session_id.as_deref().ok_or_else(|| {
+                ServerError::BadRequest("session_id is required with a share token".to_string())
+            })?;
+            let (grant_tenant, policy) =
+                crate::handlers::sharing::resolve_share_view_policy(&state, session_id, token)
+                    .await?;
+            list_snapshots_scoped(&grant_tenant, &state, query, policy).await
+        }
+        None => list_snapshots_scoped(&tenant_ctx, &state, query, RedactionPolicy::None).await,
+    }
 }
 
 /// Redaction milestone **S2**: policy-aware `list_snapshots` builder. The public
@@ -86,9 +101,21 @@ pub async fn get_snapshot(
     axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(share): Query<crate::handlers::sharing::ShareTokenQuery>,
 ) -> ServerResult<Response> {
-    // S2: owner scope — no redaction. The redacting seam is `..._scoped`.
-    get_snapshot_scoped(&tenant_ctx, &state, id, RedactionPolicy::None).await
+    // A5: an external `?st=<token>` grant reads a REDACTED snapshot, but only
+    // when the snapshot belongs to the token's GRANTED session (resolved from the
+    // snapshot's own `session_id`), so a per-session grant cannot fan out to the
+    // tenant's other snapshots. The no-token owner path stays `None`.
+    match share.st.as_deref() {
+        Some(token) => {
+            let (grant_tenant, policy) =
+                crate::handlers::sharing::resolve_snapshot_share_scope(&state, &[&id], token)
+                    .await?;
+            get_snapshot_scoped(&grant_tenant, &state, id, policy).await
+        }
+        None => get_snapshot_scoped(&tenant_ctx, &state, id, RedactionPolicy::None).await,
+    }
 }
 
 /// Redaction milestone **S2**: policy-aware `get_snapshot` builder. The public
@@ -120,9 +147,22 @@ pub async fn diff_snapshots(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<SnapshotDiffQuery>,
+    Query(share): Query<crate::handlers::sharing::ShareTokenQuery>,
 ) -> ServerResult<Response> {
-    // S2: owner scope — no redaction. The redacting seam is `..._scoped`.
-    diff_snapshots_scoped(&tenant_ctx, &state, id, query, RedactionPolicy::None).await
+    // A5: external `?st=` diffs REDACTED, and only when BOTH snapshots belong to
+    // the token's granted session. The no-token owner path stays `None`.
+    match share.st.as_deref() {
+        Some(token) => {
+            let (grant_tenant, policy) = crate::handlers::sharing::resolve_snapshot_share_scope(
+                &state,
+                &[&id, &query.against],
+                token,
+            )
+            .await?;
+            diff_snapshots_scoped(&grant_tenant, &state, id, query, policy).await
+        }
+        None => diff_snapshots_scoped(&tenant_ctx, &state, id, query, RedactionPolicy::None).await,
+    }
 }
 
 /// Redaction milestone **S2**: policy-aware `diff_snapshots` builder. The public

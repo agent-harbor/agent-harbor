@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
+use ah_local_db::TenantContext;
 use ah_plugin_protocol::activity::ActivityFeed;
 use ah_plugin_protocol::inbox::InboxModel;
 use ah_plugin_protocol::messages::{PanelTuiFrameParams, PanelWebFrameParams, SlotFrameParams};
@@ -30,7 +31,7 @@ use ah_plugin_protocol::relay::{
     SseEvent, activity_state_to_sse, inbox_state_to_sse, slot_frame_to_sse, tui_frame_to_sse,
 };
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::Query,
     http::{HeaderMap, StatusCode},
     response::{
@@ -57,16 +58,91 @@ pub const DEFAULT_TENANT: &str = "t1";
 /// it explicitly. Absent ⇒ [`DEFAULT_TENANT`].
 pub const TENANT_HEADER: &str = "X-AH-Tenant";
 
-/// Resolve the tenant a plugin SSE request belongs to: the `X-AH-Tenant` header
-/// first, then the `?tenant=` query, else [`DEFAULT_TENANT`].
-fn resolve_tenant(headers: &HeaderMap, query: &HashMap<String, String>) -> String {
+/// The tenant a client explicitly requested on the route: the `X-AH-Tenant`
+/// header first, then the `?tenant=` query. `None` when neither is present (or
+/// both are empty).
+fn explicit_tenant(headers: &HeaderMap, query: &HashMap<String, String>) -> Option<String> {
     headers
         .get(TENANT_HEADER)
         .and_then(|v| v.to_str().ok())
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| query.get("tenant").filter(|s| !s.is_empty()).cloned())
-        .unwrap_or_else(|| DEFAULT_TENANT.to_string())
+}
+
+/// The genuinely-AUTHENTICATED tenant carried by the request, if any.
+///
+/// The tenant middleware injects a [`TenantContext`] into every non-exempt
+/// request: `TenantContext::default()` (tenant zero, [`ah_local_db::DEFAULT_TENANT_ID`])
+/// for single-user / unauthenticated / exempt requests, and a real org-scoped
+/// context only when a JWT / hosted session actually resolved a tenant. A live
+/// multi-tenant org is never the nil UUID, so "context present AND not tenant
+/// zero" is exactly "resolved from a real session". Returns `None` when the
+/// context is absent (routes mounted without the middleware — e.g. tests /
+/// headless) or is the single-user default, so those callers fall back to the
+/// header/query/default path unchanged.
+fn authenticated_tenant(tenant_ctx: Option<&TenantContext>) -> Option<String> {
+    let id = tenant_ctx?.tenant_id().as_str();
+    if id == ah_local_db::DEFAULT_TENANT_ID {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+/// A foreign-tenant rejection: an authenticated viewer asked for a tenant other
+/// than their own session's. Rendered as a `403` by [`foreign_tenant_forbidden`]
+/// at the call site (kept as a tiny marker so the authorize helpers don't carry a
+/// large `Response` in their `Err` variant).
+struct ForeignTenant;
+
+/// The `403` returned for a [`ForeignTenant`] rejection.
+fn foreign_tenant_forbidden() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        "requested tenant is not authorized for the authenticated session",
+    )
+        .into_response()
+}
+
+/// Authorize + resolve the effective tenant for a plugin route.
+///
+/// When the request carries a genuinely [`authenticated_tenant`], THAT tenant is
+/// authoritative: a client that additionally supplied a *different* tenant via
+/// header/query is rejected (`Err(ForeignTenant)` ⇒ `403`) — a viewer must never
+/// be able to subscribe to (or post into) another tenant's channel by supplying a
+/// foreign `?tenant=` / `X-AH-Tenant`. When there is no authenticated tenant, the
+/// result is the client's [`explicit_tenant`] (or `None`), i.e. the unchanged
+/// header/query/default fallback the single-tenant deployment relies on.
+fn authorize_tenant_opt(
+    tenant_ctx: Option<&TenantContext>,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+) -> Result<Option<String>, ForeignTenant> {
+    match authenticated_tenant(tenant_ctx) {
+        Some(session_tenant) => {
+            if let Some(requested) = explicit_tenant(headers, query) {
+                if requested != session_tenant {
+                    return Err(ForeignTenant);
+                }
+            }
+            Ok(Some(session_tenant))
+        }
+        None => Ok(explicit_tenant(headers, query)),
+    }
+}
+
+/// [`authorize_tenant_opt`] for the SSE GET routes, which always subscribe to a
+/// concrete tenant: the authenticated / explicit tenant when present, else
+/// [`DEFAULT_TENANT`] (byte-identical to the pre-authorization header/query/default
+/// fallback on the unauthenticated path).
+fn authorize_tenant(
+    tenant_ctx: Option<&TenantContext>,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+) -> Result<String, ForeignTenant> {
+    authorize_tenant_opt(tenant_ctx, headers, query)
+        .map(|opt| opt.unwrap_or_else(|| DEFAULT_TENANT.to_string()))
 }
 
 /// A `contribution/event` posted back by the browser runtime (mirrors the JS
@@ -329,11 +405,15 @@ pub(crate) fn plugin_commercial_enabled() -> bool {
 pub async fn plugin_frames_sse(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
+    tenant_ctx: Option<Extension<TenantContext>>,
 ) -> Response {
     if !plugin_frames_enabled() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let tenant = resolve_tenant(&headers, &query);
+    let tenant = match authorize_tenant(tenant_ctx.as_ref().map(|e| &e.0), &headers, &query) {
+        Ok(tenant) => tenant,
+        Err(ForeignTenant) => return foreign_tenant_forbidden(),
+    };
     let rx = plugin_frame_hub().subscribe(&tenant);
     let stream = BroadcastStream::new(rx).filter_map(|result| async move {
         match result {
@@ -356,11 +436,15 @@ pub async fn plugin_frames_sse(
 pub async fn plugin_tui_frames_sse(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
+    tenant_ctx: Option<Extension<TenantContext>>,
 ) -> Response {
     if !plugin_frames_enabled() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let tenant = resolve_tenant(&headers, &query);
+    let tenant = match authorize_tenant(tenant_ctx.as_ref().map(|e| &e.0), &headers, &query) {
+        Ok(tenant) => tenant,
+        Err(ForeignTenant) => return foreign_tenant_forbidden(),
+    };
     let rx = plugin_frame_hub().subscribe_tui(&tenant);
     let stream = BroadcastStream::new(rx).filter_map(|result| async move {
         match result {
@@ -380,11 +464,15 @@ pub async fn plugin_tui_frames_sse(
 pub async fn plugin_inbox_sse(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
+    tenant_ctx: Option<Extension<TenantContext>>,
 ) -> Response {
     if !plugin_frames_enabled() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let tenant = resolve_tenant(&headers, &query);
+    let tenant = match authorize_tenant(tenant_ctx.as_ref().map(|e| &e.0), &headers, &query) {
+        Ok(tenant) => tenant,
+        Err(ForeignTenant) => return foreign_tenant_forbidden(),
+    };
     let rx = plugin_frame_hub().subscribe_inbox(&tenant);
     let stream = BroadcastStream::new(rx).filter_map(|result| async move {
         match result {
@@ -406,11 +494,15 @@ pub async fn plugin_inbox_sse(
 pub async fn plugin_activity_sse(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
+    tenant_ctx: Option<Extension<TenantContext>>,
 ) -> Response {
     if !plugin_frames_enabled() || !plugin_commercial_enabled() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let tenant = resolve_tenant(&headers, &query);
+    let tenant = match authorize_tenant(tenant_ctx.as_ref().map(|e| &e.0), &headers, &query) {
+        Ok(tenant) => tenant,
+        Err(ForeignTenant) => return foreign_tenant_forbidden(),
+    };
     let rx = plugin_frame_hub().subscribe_activity(&tenant);
     let stream = BroadcastStream::new(rx).filter_map(|result| async move {
         match result {
@@ -427,9 +519,26 @@ pub async fn plugin_activity_sse(
 
 /// `POST /api/v1/plugin/events` — a `contribution/event` from the browser
 /// runtime (the LiveView round-trip). `404` when the framework is off.
-pub async fn post_plugin_event(Json(event): Json<ContributionEventRecord>) -> Response {
+///
+/// Tenant is authorized exactly like the SSE routes: an authenticated viewer
+/// posting with a foreign `?tenant=` / `X-AH-Tenant` is rejected (`403`), and the
+/// authoritative (authenticated or explicitly-requested) tenant is stamped onto
+/// the recorded event so it lands on the right per-tenant consumer. On the
+/// unauthenticated path with no explicit tenant the record is untouched
+/// (byte-identical: a body-supplied `tenant` is preserved).
+pub async fn post_plugin_event(
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    tenant_ctx: Option<Extension<TenantContext>>,
+    Json(mut event): Json<ContributionEventRecord>,
+) -> Response {
     if !plugin_frames_enabled() {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    match authorize_tenant_opt(tenant_ctx.as_ref().map(|e| &e.0), &headers, &query) {
+        Ok(Some(tenant)) => event.tenant = Some(tenant),
+        Ok(None) => {}
+        Err(ForeignTenant) => return foreign_tenant_forbidden(),
     }
     plugin_frame_hub().record_event(event);
     StatusCode::ACCEPTED.into_response()
@@ -437,10 +546,20 @@ pub async fn post_plugin_event(Json(event): Json<ContributionEventRecord>) -> Re
 
 /// `POST /api/v1/plugin/resize` — a `contribution/resize` from the `ah-tui`
 /// dashboard (X8b): the plugin panel's host-allocated box changed size. `404`
-/// when the framework is off.
-pub async fn post_plugin_resize(Json(resize): Json<ContributionResizeRecord>) -> Response {
+/// when the framework is off. Tenant is authorized like the other routes (a
+/// foreign tenant from an authenticated viewer is rejected `403`); the resize
+/// record itself is not tenant-tagged, so a resolved tenant only gates access.
+pub async fn post_plugin_resize(
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    tenant_ctx: Option<Extension<TenantContext>>,
+    Json(resize): Json<ContributionResizeRecord>,
+) -> Response {
     if !plugin_frames_enabled() {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if authorize_tenant_opt(tenant_ctx.as_ref().map(|e| &e.0), &headers, &query).is_err() {
+        return foreign_tenant_forbidden();
     }
     plugin_frame_hub().record_resize(resize);
     StatusCode::ACCEPTED.into_response()
