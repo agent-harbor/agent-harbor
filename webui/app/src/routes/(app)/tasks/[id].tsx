@@ -55,6 +55,7 @@ import { SPAN_TERMINAL, type LinkSpan } from '@agent-harbor/webui-shared/lib/hit
 import {
   sessionFsSnapshotsToBrowserSnapshots,
   sessionFsSnapshotsToProviderStatus,
+  agentFsBranchesToBrowserBranches,
 } from '@agent-harbor/webui-shared/viewmodel/snapshot-vm';
 import { subscribeToSession } from '../../../lib/sse-manager.js';
 
@@ -2374,7 +2375,7 @@ export default function TaskDetailsPage() {
                   recordedChanges(),
                   focusedSessionId() ?? '',
                 )}
-                branches={[]}
+                branches={agentFsBranchesToBrowserBranches(branchOptions())}
                 providerStatus={sessionFsSnapshotsToProviderStatus(
                   recordedChanges(),
                   sessionFootprint()?.snapshotCount,

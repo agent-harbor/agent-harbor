@@ -25,7 +25,9 @@ import type {
   FsSnapshot,
   FsSnapshotProvider,
   FsProviderStatus,
+  FsBranch,
   SessionFsSnapshot,
+  AgentFsBranchInfo,
 } from '@agent-harbor/rest-client';
 
 // =============================================================================
@@ -207,6 +209,40 @@ export function sessionFsSnapshotsToProviderStatus(
     available: true,
     snapshotCount: snapshotCount ?? changes.length,
   };
+}
+
+// =============================================================================
+// Branch-list → SnapshotBrowser mapping (`GET /branches?sessionId=…` →
+// SnapshotBrowser `branches` view model)
+// =============================================================================
+
+/**
+ * Map a single AgentFS branch (`AgentFsBranchInfo`, the shape returned by
+ * `GET /branches?sessionId=…` / `apiClient.listAgentFsBranches`) onto the
+ * `FsBranch` view model the `SnapshotBrowser`'s side-panel renders.
+ *
+ * Extracted so the authenticated Task Details viewer and the read-only shared
+ * viewer produce identical `branches` props (no drift). The list response has no
+ * explicit snapshot count, so it is derived sensibly from the distinct snapshot
+ * references the branch carries: `1` when the head equals the base (nothing new
+ * committed on the branch yet), otherwise `2` (base + head). The branch name is
+ * optional on the wire; the branch id is used as a stable fallback label.
+ */
+export function agentFsBranchInfoToBrowserBranch(info: AgentFsBranchInfo): FsBranch {
+  return {
+    id: info.id,
+    name: info.name ?? info.id,
+    headSnapshotId: info.headSnapshot.id,
+    createdAt: info.createdAt,
+    snapshotCount: info.headSnapshot.id === info.baseSnapshot.id ? 1 : 2,
+  };
+}
+
+/** Map a branch-list response's branches onto the `SnapshotBrowser` `branches` prop. */
+export function agentFsBranchesToBrowserBranches(
+  branches: readonly AgentFsBranchInfo[],
+): FsBranch[] {
+  return branches.map(agentFsBranchInfoToBrowserBranch);
 }
 
 // =============================================================================

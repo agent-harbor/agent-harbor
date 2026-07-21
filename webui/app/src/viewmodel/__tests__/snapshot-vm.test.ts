@@ -9,7 +9,12 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import type { FsSnapshot, FsProviderStatus, SessionFsSnapshot } from '@agent-harbor/rest-client';
+import type {
+  FsSnapshot,
+  FsProviderStatus,
+  SessionFsSnapshot,
+  AgentFsBranchInfo,
+} from '@agent-harbor/rest-client';
 import {
   getProviderIcon,
   getProviderLabel,
@@ -21,6 +26,8 @@ import {
   sessionFsSnapshotToBrowserSnapshot,
   sessionFsSnapshotsToBrowserSnapshots,
   sessionFsSnapshotsToProviderStatus,
+  agentFsBranchInfoToBrowserBranch,
+  agentFsBranchesToBrowserBranches,
 } from '../snapshot-vm';
 
 // =============================================================================
@@ -410,5 +417,71 @@ describe('sessionFsSnapshotsToProviderStatus', () => {
       available: true,
       snapshotCount: 0,
     });
+  });
+});
+
+// =============================================================================
+// Branch-list → SnapshotBrowser mapping (WS14 branch side-panel; shared by the
+// authenticated and read-only viewers)
+// =============================================================================
+
+function createBranchInfo(overrides: Partial<AgentFsBranchInfo> = {}): AgentFsBranchInfo {
+  return {
+    id: 'branch-1',
+    name: 'experiment/alt-auth',
+    workspacePath: '/ws',
+    sessionId: 'session-1',
+    baseSnapshot: { kind: 'snapshot', id: 'base-snap', contentId: 'base-content' },
+    headSnapshot: { kind: 'snapshot', id: 'head-snap', contentId: 'head-content' },
+    createdAt: '2026-04-16T12:00:00Z',
+    updatedAt: '2026-04-16T13:00:00Z',
+    ...overrides,
+  };
+}
+
+describe('agentFsBranchInfoToBrowserBranch', () => {
+  it('maps an AgentFsBranchInfo onto the SnapshotBrowser FsBranch view model', () => {
+    const branch = agentFsBranchInfoToBrowserBranch(createBranchInfo());
+
+    expect(branch).toEqual({
+      id: 'branch-1',
+      name: 'experiment/alt-auth',
+      headSnapshotId: 'head-snap',
+      createdAt: '2026-04-16T12:00:00Z',
+      snapshotCount: 2,
+    });
+  });
+
+  it('falls back to the branch id when the wire name is absent', () => {
+    const { name: _name, ...nameless } = createBranchInfo({ id: 'br-x' });
+    void _name;
+    const branch = agentFsBranchInfoToBrowserBranch(nameless);
+    expect(branch.name).toBe('br-x');
+  });
+
+  it('derives snapshotCount = 1 when the head equals the base', () => {
+    const branch = agentFsBranchInfoToBrowserBranch(
+      createBranchInfo({
+        baseSnapshot: { kind: 'snapshot', id: 'same', contentId: 'c' },
+        headSnapshot: { kind: 'snapshot', id: 'same', contentId: 'c' },
+      }),
+    );
+    expect(branch.snapshotCount).toBe(1);
+  });
+});
+
+describe('agentFsBranchesToBrowserBranches', () => {
+  it('maps a listAgentFsBranches response branch list, preserving order', () => {
+    const mapped = agentFsBranchesToBrowserBranches([
+      createBranchInfo({ id: 'a', name: 'main' }),
+      createBranchInfo({ id: 'b', name: 'feature' }),
+    ]);
+
+    expect(mapped.map(b => b.id)).toEqual(['a', 'b']);
+    expect(mapped.map(b => b.name)).toEqual(['main', 'feature']);
+  });
+
+  it('maps an empty list to an empty array', () => {
+    expect(agentFsBranchesToBrowserBranches([])).toEqual([]);
   });
 });
