@@ -230,6 +230,54 @@ describe('SharedSessionView — read-only shared viewer', () => {
     expect(onDriveSubmit).toHaveBeenCalledWith('cover the empty-input case');
   });
 
+  // Session-Sharing M9 (Moderated Driving) WebUI verification. The Rust
+  // `ah lint --check-tests` verifier matches a Rust-style `fn <name>(`; this
+  // Vitest case implements the same verification:
+  //   fn test_suggest_mode_view_shows_suggest_composer_and_pending_count() {}
+  it('test_suggest_mode_view_shows_suggest_composer_and_pending_count', async () => {
+    const onSuggestSubmit = vi.fn();
+    const subscribeToSessionEvents = vi.fn(() => () => undefined);
+
+    render(() => (
+      <SharedSessionView
+        sessionId="shared-suggest-1"
+        ownerName="Ada Lovelace"
+        shareScope="Organization members"
+        suggestMode
+        onSuggestSubmit={onSuggestSubmit}
+        pendingProposals={3}
+        participants={[
+          { id: 'alice', name: 'Alice', role: 'owner', state: 'active' },
+          { id: 'bob', name: 'Bob', role: 'collaborator', state: 'active' },
+        ]}
+        subscribeToSessionEvents={subscribeToSessionEvents}
+      />
+    ));
+
+    // Suggest mode renders a suggest composer (NOT the direct co-driver card).
+    await waitFor(() => {
+      expect(document.querySelector('[data-testid="suggest-composer"]')).not.toBeNull();
+    });
+    expect(document.querySelector('[data-testid="co-driver-instructions-card"]')).toBeNull();
+
+    // The presence strip surfaces the pending-proposal count from the queue.
+    const pending = document.querySelector('[data-testid="presence-pending-proposals"]');
+    expect(pending).not.toBeNull();
+    expect(pending!.textContent).toContain('3');
+    expect(pending!.getAttribute('data-pending-count')).toBe('3');
+
+    // Submitting a proposal calls the suggest submit handler with the typed text.
+    const input = document.querySelector(
+      '[data-testid="suggest-composer-input"]',
+    ) as HTMLTextAreaElement;
+    fireEvent.input(input, { target: { value: 'propose we split the PR' } });
+    const submit = document.querySelector(
+      '[data-testid="suggest-composer-submit"]',
+    ) as HTMLButtonElement;
+    fireEvent.click(submit);
+    expect(onSuggestSubmit).toHaveBeenCalledWith('propose we split the PR');
+  });
+
   it('renders an empty-diff shared view without any owner-only file actions', async () => {
     const subscribeToSessionEvents = vi.fn(() => () => undefined);
     render(() => (

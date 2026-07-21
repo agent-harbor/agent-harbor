@@ -32,6 +32,7 @@ import {
   type SharedSessionRecordingBoundary,
 } from './SharedSessionTimeline';
 import type { ModifiedFile } from '@agent-harbor/webui-shared/components/task-details/file-types';
+import { SuggestComposer } from '@agent-harbor/webui-shared/components/task-details/SuggestComposer';
 
 /**
  * A roster entry for the shared **presence strip** (Session-Sharing M8): who is
@@ -99,6 +100,22 @@ export interface SharedSessionViewProps {
    * (optimistic, not a hard lock).
    */
   someoneElseComposing?: boolean;
+
+  // -- Session-Sharing M9: Moderated Driving (Suggest-and-Approve) --
+  /**
+   * The link is a **suggest** grant (or a drive grant capped at suggest): render
+   * the {@link SuggestComposer} so the grantee can propose an instruction. The
+   * proposal is queued for the owner to approve — it never reaches the agent
+   * directly (the trust-elevation gate).
+   */
+  suggestMode?: boolean;
+  /** Submit a proposal (posts to `POST /sessions/{id}/suggestions`). */
+  onSuggestSubmit?: (text: string) => void | Promise<void>;
+  /**
+   * Count of pending moderated-driving proposals awaiting approval, surfaced as a
+   * small indicator in the presence strip (from `GET /sessions/{id}/suggestions`).
+   */
+  pendingProposals?: number;
 }
 
 /**
@@ -106,8 +123,9 @@ export interface SharedSessionViewProps {
  * typing/driving, derived from the roster. Read-only and shown to every
  * participant (viewers, suggesters, drivers).
  */
-function PresenceStrip(props: { participants: PresenceParticipant[] }) {
+function PresenceStrip(props: { participants: PresenceParticipant[]; pendingProposals?: number }) {
   const here = () => props.participants.filter(p => p.state !== 'left');
+  const pending = () => props.pendingProposals ?? 0;
   return (
     <div
       class="flex flex-wrap items-center gap-1.5 border-b border-bdr bg-surface px-4 py-1.5 text-[11px]"
@@ -147,6 +165,20 @@ function PresenceStrip(props: { participants: PresenceParticipant[] }) {
             </span>
           )}
         </For>
+      </Show>
+      {/* Moderated-driving pending-proposal count (Session-Sharing M9). */}
+      <Show when={pending() > 0}>
+        <span aria-hidden="true" class="text-muted">
+          ·
+        </span>
+        <span
+          class="inline-flex items-center gap-1 rounded-full border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 text-cyan-300"
+          data-testid="presence-pending-proposals"
+          data-pending-count={pending()}
+          title="Proposals awaiting approval"
+        >
+          {pending()} pending {pending() === 1 ? 'proposal' : 'proposals'}
+        </span>
       </Show>
     </div>
   );
@@ -195,9 +227,19 @@ export function SharedSessionView(props: SharedSessionViewProps) {
         <span>{props.driveMode ? 'co-driving' : 'read-only'}</span>
       </div>
 
-      {/* Shared presence strip (who is here / typing / driving). */}
-      <Show when={props.participants && props.participants.length > 0}>
-        <PresenceStrip participants={props.participants!} />
+      {/* Shared presence strip (who is here / typing / driving + pending
+          moderated-driving proposal count). */}
+      <Show
+        when={
+          (props.participants && props.participants.length > 0) || (props.pendingProposals ?? 0) > 0
+        }
+      >
+        <PresenceStrip
+          participants={props.participants ?? []}
+          {...(props.pendingProposals !== undefined
+            ? { pendingProposals: props.pendingProposals }
+            : {})}
+        />
       </Show>
 
       <div class="flex min-h-0 flex-1 flex-row">
@@ -273,6 +315,13 @@ export function SharedSessionView(props: SharedSessionViewProps) {
                 </button>
               </div>
             </div>
+          </Show>
+
+          {/* Suggest composer (Session-Sharing M9) — a suggest-mode grantee
+              proposes an instruction; it is queued for the owner to approve
+              rather than reaching the agent directly. */}
+          <Show when={props.suggestMode && props.onSuggestSubmit}>
+            <SuggestComposer onSubmit={text => props.onSuggestSubmit!(text)} />
           </Show>
         </div>
 

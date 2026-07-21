@@ -156,6 +156,10 @@ import type {
   SemanticSearchResponse,
   SemanticSearchStatusResponse,
   SudoApprovalListResponse,
+  SubmitSuggestionRequest,
+  SubmitSuggestionResponse,
+  ListSuggestionsResponse,
+  ResolveSuggestionResponse,
   SendInvitationRequest,
   Session,
   SandboxRetargetRequest,
@@ -4577,6 +4581,110 @@ export class ApiClient {
       method: 'POST',
       body: JSON.stringify(request),
     });
+  }
+
+  // ===========================================================================
+  // Moderated Driving — Suggest-and-Approve (Session-Sharing M9)
+  // ===========================================================================
+
+  /**
+   * Lists the pending moderated-driving proposals for a session — the approver's
+   * queue. Backed by `GET /api/v1/sessions/{id}/suggestions` (defaults to the
+   * pending queue server-side).
+   *
+   * @param sessionId - Session ID
+   * @returns The pending proposals awaiting an approval decision
+   */
+  async listSuggestions(sessionId: string): Promise<ListSuggestionsResponse> {
+    return this.request(`/sessions/${encodeURIComponent(sessionId)}/suggestions`);
+  }
+
+  /**
+   * Submits a moderated-driving proposal (the suggest composer). The proposal is
+   * NOT delivered to the agent; it is queued for an approver (or auto-approved
+   * when the grant's answering policy vouches for it). Backed by
+   * `POST /api/v1/sessions/{id}/suggestions`.
+   *
+   * @param sessionId - Session ID
+   * @param body - The proposal content (`input`), optional display name/category
+   * @returns The persisted proposal plus whether it auto-approved
+   */
+  async submitSuggestion(
+    sessionId: string,
+    body: SubmitSuggestionRequest,
+  ): Promise<SubmitSuggestionResponse> {
+    return this.request(`/sessions/${encodeURIComponent(sessionId)}/suggestions`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  /**
+   * Approves a pending proposal, delivering it to the agent with nested
+   * attribution. Passing `editedBody` turns the approve into **edit-and-approve**
+   * (the edited text is delivered instead of the original proposal). The
+   * approver's display name (for the `approved by <name>` attribution) rides in
+   * the `x-ah-approver-name` header exactly as the M9 handler reads it. Backed by
+   * `POST /api/v1/sessions/{id}/suggestions/{sid}/approve`.
+   *
+   * @param sessionId - Session ID
+   * @param suggestionId - Proposal id to approve
+   * @param options - Optional edited body and approver display name
+   * @returns The resolved proposal plus the delivered attribution
+   */
+  async approveSuggestion(
+    sessionId: string,
+    suggestionId: string,
+    options: { editedBody?: string; approverName?: string } = {},
+  ): Promise<ResolveSuggestionResponse> {
+    const body: { editedBody?: string } = {};
+    if (options.editedBody !== undefined) {
+      body.editedBody = options.editedBody;
+    }
+    const headers: Record<string, string> = {};
+    if (options.approverName !== undefined) {
+      headers['x-ah-approver-name'] = options.approverName;
+    }
+    return this.request(
+      `/sessions/${encodeURIComponent(sessionId)}/suggestions/${encodeURIComponent(
+        suggestionId,
+      )}/approve`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+      },
+    );
+  }
+
+  /**
+   * Dismisses a pending proposal; it is never delivered to the agent. An optional
+   * `reason` is returned to the suggester. Backed by
+   * `POST /api/v1/sessions/{id}/suggestions/{sid}/dismiss`.
+   *
+   * @param sessionId - Session ID
+   * @param suggestionId - Proposal id to dismiss
+   * @param options - Optional dismiss reason
+   * @returns The resolved (dismissed) proposal
+   */
+  async dismissSuggestion(
+    sessionId: string,
+    suggestionId: string,
+    options: { reason?: string } = {},
+  ): Promise<ResolveSuggestionResponse> {
+    const body: { reason?: string } = {};
+    if (options.reason !== undefined) {
+      body.reason = options.reason;
+    }
+    return this.request(
+      `/sessions/${encodeURIComponent(sessionId)}/suggestions/${encodeURIComponent(
+        suggestionId,
+      )}/dismiss`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    );
   }
 
   // ===========================================================================

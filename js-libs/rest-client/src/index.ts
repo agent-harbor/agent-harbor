@@ -294,6 +294,15 @@ export type {
   DomainApprovalListResponse,
   ResolveDomainApprovalRequest,
   ResolveDomainApprovalResponse,
+  // Moderated-driving suggest-and-approve types (Session-Sharing M9)
+  SuggestionStatus,
+  Suggestion,
+  SubmitSuggestionRequest,
+  SubmitSuggestionResponse,
+  ListSuggestionsResponse,
+  ApproveSuggestionRequest,
+  DismissSuggestionRequest,
+  ResolveSuggestionResponse,
   // Interactive login request types
   LoginStatus,
   LoginSurfaceKind,

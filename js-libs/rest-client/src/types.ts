@@ -4555,6 +4555,115 @@ export interface ResolveDomainApprovalResponse {
 }
 
 // =============================================================================
+// Moderated Driving — Suggest-and-Approve Types (Session-Sharing M9)
+// =============================================================================
+//
+// The proposal → approval → deliver queue. A suggester (a suggest-grant grantee,
+// a drive grantee capped at suggest, or an advisor agent) submits a **proposal**;
+// it is not delivered to the agent, but recorded as a pending proposal and
+// published to the approver(s). An approver **approves**, **edits-and-approves**,
+// or **dismisses**; only on approval is the message delivered. These mirror the
+// Rust contract in `crates/ah-rest-api-contract/src/suggestions.rs`.
+
+/**
+ * Lifecycle status of a proposal in the approval queue. Mirrors the Rust
+ * `SuggestionStatus` (snake_case wire tags).
+ */
+export type SuggestionStatus = 'pending' | 'approved' | 'dismissed' | 'expired';
+
+/**
+ * A proposal in the moderated-driving approval queue, as returned to approvers /
+ * suggesters. Mirrors the Rust contract `Suggestion` (camelCase wire fields).
+ */
+export interface Suggestion {
+  /** Unique proposal id. */
+  id: string;
+  /** The session the proposal targets. */
+  sessionId: string;
+  /** The suggester's roster participant id. */
+  suggesterId: string;
+  /** The suggester's participant kind wire tag (`collaborator` | `agent` | …). */
+  suggesterKind: string;
+  /** The suggester's display name (for the nested attribution header). */
+  suggesterDisplay: string;
+  /** The proposed message body. */
+  body: string;
+  /** The org-context request category the proposal is scoped to, if named. */
+  category?: string;
+  /** Current lifecycle status. */
+  status: SuggestionStatus;
+  /** The edited body an edit-and-approve delivered instead of `body`. */
+  editedBody?: string;
+  /** Who resolved the proposal (approver / editor / dismisser), when decided. */
+  decidedBy?: string;
+  /** Dismiss reason returned to the suggester, when dismissed. */
+  reason?: string;
+  /** Creation time (unix epoch seconds). */
+  createdAt: number;
+}
+
+/**
+ * Request body for `POST /api/v1/sessions/{id}/suggestions` (submit a proposal).
+ * The suggester identity is resolved server-side (from the share token or the
+ * caller credential); the body carries only the content.
+ */
+export interface SubmitSuggestionRequest {
+  /** The proposed message. */
+  input: string;
+  /** Optional display-name override for the suggester's attribution header. */
+  displayName?: string;
+  /** Optional org-context request category the proposal is scoped to. */
+  category?: string;
+}
+
+/** Response body for a submitted proposal. */
+export interface SubmitSuggestionResponse {
+  /** The persisted proposal. */
+  suggestion: Suggestion;
+  /**
+   * `true` when the approval policy auto-approved the proposal on submit (it was
+   * delivered immediately); `false` when it is pending a decision.
+   */
+  autoApproved: boolean;
+  /** The host-generated attribution the agent saw, when auto-approved. */
+  attribution?: string;
+}
+
+/** Response body for `GET /api/v1/sessions/{id}/suggestions` (list pending). */
+export interface ListSuggestionsResponse {
+  /** The proposals matching the query (pending unless `?status=` overrides). */
+  suggestions: Suggestion[];
+}
+
+/**
+ * Request body for `POST /suggestions/{sid}/approve`. An `editedBody` turns the
+ * approve into **edit-and-approve** (deliver the edited text instead of `body`).
+ */
+export interface ApproveSuggestionRequest {
+  /** The edited message to deliver instead of the original proposal. */
+  editedBody?: string;
+}
+
+/** Request body for `POST /suggestions/{sid}/dismiss`. */
+export interface DismissSuggestionRequest {
+  /** Optional reason returned to the suggester. */
+  reason?: string;
+}
+
+/** Response body for a resolved proposal (approve / edit-and-approve / dismiss). */
+export interface ResolveSuggestionResponse {
+  /** The updated proposal. */
+  suggestion: Suggestion;
+  /**
+   * `true` when the resolution delivered a message to the agent (approve /
+   * edit-and-approve); `false` for a dismiss.
+   */
+  delivered: boolean;
+  /** The host-generated nested attribution the agent saw, when delivered. */
+  attribution?: string;
+}
+
+// =============================================================================
 // Interactive Login Request Types
 // =============================================================================
 //
