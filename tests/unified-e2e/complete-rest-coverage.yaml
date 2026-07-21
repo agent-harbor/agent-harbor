@@ -17,6 +17,8 @@ endpoints:
     scenarios: [extras_rest_lifecycle_covers_management_and_marketplace_routes]
   - endpoint: POST /api/v1/extras
     scenarios: [extras_rest_lifecycle_covers_management_and_marketplace_routes]
+  - endpoint: POST /api/v1/extras/{param}/webhook
+    scenarios: [verified_webhook_is_forwarded_unverified_is_not]
   - endpoint: GET /api/v1/extras/{param}
     scenarios: [extras_rest_lifecycle_covers_management_and_marketplace_routes]
   - endpoint: DELETE /api/v1/extras/{param}
@@ -225,6 +227,12 @@ endpoints:
     scenarios: [complete-rest-m12-time-travel-and-branch]
   - endpoint: GET /api/v1/sessions/{id}/recording
     scenarios: [complete-rest-m12-time-travel-and-branch]
+  - endpoint: GET /api/v1/sessions/{param}/recording/history
+    scenarios: [test_recording_history_range_returns_ahr_events]
+  - endpoint: GET /api/v1/sessions/{param}/recording/moments
+    scenarios: [test_recording_moment_index_lists_terminal_snapshots]
+  - endpoint: POST /api/v1/sessions/{param}/recording/seek
+    scenarios: [test_recording_seek_at_moment_renders_terminal_state]
   - endpoint: POST /api/v1/sessions/{id}/checkpoint
     scenarios:
       [
@@ -787,6 +795,10 @@ endpoints:
   - endpoint: POST /api/v1/executors/{param}/heartbeat
     scenarios: [complete-rest-executor-enrollment-m14-presence-heartbeat]
   # Executor Enrollment — Cloud-VM JWT enroll + bootstrap-pickup (Executor-Enrollment.plan.org M13)
+  - endpoint: POST /api/v1/executors/bootstrap-token
+    scenarios: [mint_uses_authenticated_tenant_and_returns_gateway_contract]
+  - endpoint: POST /api/v1/executors/{param}/revoke
+    scenarios: [revoke_is_role_and_tenant_scoped_and_persists]
   - endpoint: POST /api/v1/executors/enroll
     scenarios: [complete-rest-executor-enrollment-m13-cloud-vm-enroll]
   - endpoint: POST /api/v1/executors/bootstrap-pickup/{param}
