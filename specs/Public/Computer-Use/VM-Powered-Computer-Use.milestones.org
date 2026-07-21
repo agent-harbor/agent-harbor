@@ -84,26 +84,45 @@ disable` script) belongs to the SIP-off consumer (that initiative's M5). See
 
 ** VM2: RFB input injection (pointer + keyboard + type)
    :PROPERTIES:
-   :status: planned
+   :status: done
    :feasible: NOW — RFB input wire encoding is pure and unit-testable.
+   :completion_note: Implemented in `crates/ah-vm-computer-use`, extending VM1's
+     modules: `PointerEvent` (type 5) and `KeyEvent` (type 4) byte-buffer encoders
+     added next to VM1's client→server messages in `src/rfb/mod.rs` (with
+     `BUTTON_LEFT/MIDDLE/RIGHT` masks and a `write_u32` big-endian helper), plus a
+     new pure `src/input.rs` module: an X11 keysym table (printable ASCII → code
+     point; named keys + modifiers in the `0xff00` range), an `InputEvent` enum, and
+     sequence builders `type_text` (Shift-wraps uppercase/shifted symbols;
+     `\n`→Return, `\t`→Tab; rejects non-ASCII), `key_combo` (`mod+…+key` → press
+     mods in order, key down/up, release mods in reverse; macOS Cmd→Super_L), and
+     `move_seq`/`click_seq`/`drag_seq` (move→down→up). `VncClient` gains thin
+     `send_input`/`type_text`/`key`/`move_to`/`click`/`click_button`/`drag` wrappers.
+     18 new unit tests over synthetic buffers (exact `PointerEvent`/`KeyEvent` bytes
+     incl. button masks + big-endian keysym, the keysym+shift mapping, `type("Ab!")`
+     ordered Shift-wrapped sequence, `ctrl+c` and `cmd+shift+q` chord ordering,
+     click/move/drag composition) plus real-`TcpStream` loopback assertions that the
+     server receives the exact click→type→chord bytes. No new dependencies. The live
+     smoke (type into a guest, verify via screenshot+OCR) is a VM4 concern.
    :END:
 
    Send mouse and keyboard input to the guest over the same RFB connection.
 
 *** Deliverables
-    - [ ] `PointerEvent` (move / button mask for left/right/middle, click, drag)
+    - [X] `PointerEvent` (move / button mask for left/right/middle, click, drag)
       and `KeyEvent` (key down/up) wire encoders.
-    - [ ] A keysym map + `type(text)` that emits the correct down/up `KeyEvent`
+    - [X] A keysym map + `type(text)` that emits the correct down/up `KeyEvent`
       sequence for an ASCII string (incl. shifted characters), and `key(combo)`
       for named keys / chords (`return`, `tab`, `ctrl+c`, …).
-    - [ ] `click(x, y)` composes a move + button-down + button-up at framebuffer
-      pixels.
+    - [X] `click(x, y)` composes a move + button-down + button-up at framebuffer
+      pixels (plus `move`/`drag`).
 *** Verification
-    - [ ] Unit tests asserting the exact RFB bytes for `PointerEvent`/`KeyEvent`,
+    - [X] Unit tests asserting the exact RFB bytes for `PointerEvent`/`KeyEvent`,
       the keysym mapping (incl. shift for uppercase/symbols), and that `type`
       produces the right down/up ordering for a sample string.
-    - [ ] A live smoke — env-gated on a running guest — types into a known guest
+    - [-] A live smoke — env-gated on a running guest — types into a known guest
       field and verifies via screenshot+OCR (may ride on VM4); SKIPS otherwise.
+      (Deferred to VM4, which owns the screenshot+OCR verification path; VM2's
+      input encoders + sequencing are fully proven by unit + loopback tests.)
 
 ** VM3: OCR backend — image → text + bounding boxes
    :PROPERTIES:

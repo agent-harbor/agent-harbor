@@ -14,7 +14,7 @@ pub mod auth;
 mod io;
 
 use crate::error::{Result, RfbError};
-use io::{read_i32, read_u8, read_u16, read_u32, write_i32, write_u8, write_u16};
+use io::{read_i32, read_u8, read_u16, read_u32, write_i32, write_u8, write_u16, write_u32};
 use std::io::{Read, Write};
 
 pub use auth::{CHALLENGE_LEN, vnc_auth_response};
@@ -336,8 +336,17 @@ pub enum Encoding {
 const MSG_SET_PIXEL_FORMAT: u8 = 0;
 const MSG_SET_ENCODINGS: u8 = 2;
 const MSG_FRAMEBUFFER_UPDATE_REQUEST: u8 = 3;
+const MSG_KEY_EVENT: u8 = 4;
+const MSG_POINTER_EVENT: u8 = 5;
 
 const SMSG_FRAMEBUFFER_UPDATE: u8 = 0;
+
+/// `PointerEvent` button-mask bit for the left mouse button (RFC 6143 §7.5.5).
+pub const BUTTON_LEFT: u8 = 1 << 0;
+/// `PointerEvent` button-mask bit for the middle mouse button.
+pub const BUTTON_MIDDLE: u8 = 1 << 1;
+/// `PointerEvent` button-mask bit for the right mouse button.
+pub const BUTTON_RIGHT: u8 = 1 << 2;
 
 /// Encode a `SetPixelFormat` message asking the server to send pixels in `pf`.
 pub fn write_set_pixel_format<W: Write>(w: &mut W, pf: &PixelFormat) -> Result<()> {
@@ -375,6 +384,35 @@ pub fn write_framebuffer_update_request<W: Write>(
     write_u16(w, y)?;
     write_u16(w, width)?;
     write_u16(w, height)?;
+    Ok(())
+}
+
+/// Encode a `PointerEvent` (RFC 6143 §7.5.5): the pointer is at `(x, y)` in
+/// framebuffer pixels with the currently-pressed buttons given by `button_mask`
+/// (bit 0 = left, bit 1 = middle, bit 2 = right — see [`BUTTON_LEFT`] etc.).
+///
+/// A click is expressed as three events at the same coordinates: mask `0`
+/// (move), mask with the button bit set (press), mask `0` again (release).
+///
+/// Wire shape (6 bytes): `u8 type=5`, `u8 button-mask`, `u16 x`, `u16 y`.
+pub fn write_pointer_event<W: Write>(w: &mut W, button_mask: u8, x: u16, y: u16) -> Result<()> {
+    write_u8(w, MSG_POINTER_EVENT)?;
+    write_u8(w, button_mask)?;
+    write_u16(w, x)?;
+    write_u16(w, y)?;
+    Ok(())
+}
+
+/// Encode a `KeyEvent` (RFC 6143 §7.5.4): press (`down = true`) or release
+/// (`down = false`) the key identified by the X11 `keysym`.
+///
+/// Wire shape (8 bytes): `u8 type=4`, `u8 down-flag`, `u16 padding`,
+/// `u32 keysym` (big-endian).
+pub fn write_key_event<W: Write>(w: &mut W, down: bool, keysym: u32) -> Result<()> {
+    write_u8(w, MSG_KEY_EVENT)?;
+    write_u8(w, u8::from(down))?;
+    write_u16(w, 0)?; // padding
+    write_u32(w, keysym)?;
     Ok(())
 }
 
@@ -633,6 +671,40 @@ mod tests {
         let mut buf = Vec::new();
         write_framebuffer_update_request(&mut buf, false, 0, 0, 2, 1).unwrap();
         assert_eq!(buf, vec![3, 0, 0, 0, 0, 0, 0, 2, 0, 1]);
+    }
+
+    #[test]
+    fn pointer_event_wire_shape() {
+        // Left button pressed at (100, 200): x=0x0064, y=0x00c8, big-endian.
+        let mut buf = Vec::new();
+        write_pointer_event(&mut buf, BUTTON_LEFT, 100, 200).unwrap();
+        assert_eq!(buf, vec![5, 0x01, 0x00, 0x64, 0x00, 0xc8]);
+
+        // Right button uses bit 2 (mask 0x04); a move (no buttons) is mask 0.
+        let mut right = Vec::new();
+        write_pointer_event(&mut right, BUTTON_RIGHT, 1, 2).unwrap();
+        assert_eq!(right, vec![5, 0x04, 0x00, 0x01, 0x00, 0x02]);
+
+        let mut middle = Vec::new();
+        write_pointer_event(&mut middle, BUTTON_MIDDLE, 0, 0).unwrap();
+        assert_eq!(middle, vec![5, 0x02, 0x00, 0x00, 0x00, 0x00]);
+
+        let mut mv = Vec::new();
+        write_pointer_event(&mut mv, 0, 300, 400).unwrap();
+        assert_eq!(mv, vec![5, 0x00, 0x01, 0x2c, 0x01, 0x90]);
+    }
+
+    #[test]
+    fn key_event_wire_shape() {
+        // Key down, keysym 0x41 ('A'): down-flag=1, 2 pad bytes, keysym u32 BE.
+        let mut down = Vec::new();
+        write_key_event(&mut down, true, 0x41).unwrap();
+        assert_eq!(down, vec![4, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41]);
+
+        // Key up of a high keysym (Return, 0xff0d): down-flag=0, big-endian keysym.
+        let mut up = Vec::new();
+        write_key_event(&mut up, false, 0xff0d).unwrap();
+        assert_eq!(up, vec![4, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x0d]);
     }
 
     /// Build a Raw FramebufferUpdate for a 2x2 image in the rgba_32 format

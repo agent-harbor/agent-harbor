@@ -39,6 +39,7 @@
 
 pub mod client;
 pub mod error;
+pub mod input;
 pub mod rfb;
 pub mod url;
 
@@ -47,5 +48,6 @@ pub mod tart;
 
 pub use client::VncClient;
 pub use error::{Result, RfbError};
+pub use input::{InputEvent, MouseButton};
 pub use rfb::{Framebuffer, PixelFormat, ServerInit};
 pub use url::VncUrl;

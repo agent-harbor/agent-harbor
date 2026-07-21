@@ -9,7 +9,7 @@
 //! the in-memory unit tests) without any external hypervisor, so it runs in CI.
 
 use ah_vm_computer_use::rfb::{self, PixelFormat};
-use ah_vm_computer_use::{VncClient, VncUrl};
+use ah_vm_computer_use::{MouseButton, VncClient, VncUrl, input};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
@@ -73,6 +73,12 @@ fn tcp_loopback_handshake_and_capture() {
         ]
     );
 
+    // Drive the VM2 input verbs over the same real socket. Their exact bytes
+    // must reach the server in order.
+    client.click(3, 4).unwrap();
+    client.type_text("Hi").unwrap();
+    client.key("ctrl+c").unwrap();
+
     // Closing the socket lets the server's read_to_end return.
     drop(client);
     let client_bytes = server.join().unwrap();
@@ -84,5 +90,20 @@ fn tcp_loopback_handshake_and_capture() {
     assert!(
         client_bytes.windows(fbur.len()).any(|w| w == fbur.as_slice()),
         "client never sent the expected FramebufferUpdateRequest"
+    );
+
+    // The input bytes must be the exact click → type → chord sequence, in order,
+    // as a contiguous suffix of the client's output (nothing else follows).
+    let mut expected_input = Vec::new();
+    expected_input.extend_from_slice(&input::encode_all(&input::click_seq(
+        3,
+        4,
+        MouseButton::Left,
+    )));
+    expected_input.extend_from_slice(&input::encode_all(&input::type_text("Hi").unwrap()));
+    expected_input.extend_from_slice(&input::encode_all(&input::key_combo("ctrl+c").unwrap()));
+    assert!(
+        client_bytes.ends_with(&expected_input),
+        "client did not send the expected input-injection byte sequence"
     );
 }

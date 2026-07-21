@@ -8,6 +8,7 @@
 //! integration tests, and an in-memory duplex mock in the unit tests.
 
 use crate::error::{Result, RfbError};
+use crate::input::{self, InputEvent, MouseButton};
 use crate::rfb::{self, Encoding, Framebuffer, PixelFormat, SECURITY_VNC_AUTH, ServerInit};
 use crate::url::VncUrl;
 use std::io::{Read, Write};
@@ -99,6 +100,53 @@ impl<S: Read + Write> VncClient<S> {
         let mut fb = Framebuffer::new(width, height);
         rfb::read_framebuffer_update(&mut self.stream, &self.pixel_format, &mut fb)?;
         Ok(fb)
+    }
+
+    /// Encode an input sequence onto the stream, in order, and flush.
+    ///
+    /// This is the single thin wrapper every input verb funnels through: the
+    /// sequence itself is built by the pure functions in [`crate::input`], and
+    /// this method only writes their exact bytes.
+    pub fn send_input(&mut self, events: &[InputEvent]) -> Result<()> {
+        for event in events {
+            event.encode(&mut self.stream)?;
+        }
+        self.stream.flush()?;
+        Ok(())
+    }
+
+    /// Type `text` into the guest as a `KeyEvent` sequence (Shift-wrapping
+    /// shifted characters). See [`crate::input::type_text`].
+    pub fn type_text(&mut self, text: &str) -> Result<()> {
+        let events = input::type_text(text)?;
+        self.send_input(&events)
+    }
+
+    /// Send a key or chord (e.g. `return`, `ctrl+c`, `cmd+q`). See
+    /// [`crate::input::key_combo`].
+    pub fn key(&mut self, combo: &str) -> Result<()> {
+        let events = input::key_combo(combo)?;
+        self.send_input(&events)
+    }
+
+    /// Move the pointer to `(x, y)` (framebuffer pixels), no buttons held.
+    pub fn move_to(&mut self, x: u16, y: u16) -> Result<()> {
+        self.send_input(&input::move_seq(x, y))
+    }
+
+    /// Left-click at `(x, y)`: move → button-down → button-up.
+    pub fn click(&mut self, x: u16, y: u16) -> Result<()> {
+        self.click_button(x, y, MouseButton::Left)
+    }
+
+    /// Click `button` at `(x, y)`: move → button-down → button-up.
+    pub fn click_button(&mut self, x: u16, y: u16, button: MouseButton) -> Result<()> {
+        self.send_input(&input::click_seq(x, y, button))
+    }
+
+    /// Drag `button` from `from` to `to` (framebuffer pixels).
+    pub fn drag(&mut self, from: (u16, u16), to: (u16, u16), button: MouseButton) -> Result<()> {
+        self.send_input(&input::drag_seq(from, to, button))
     }
 
     /// Consume the client and return the underlying stream.
@@ -265,5 +313,61 @@ mod tests {
         };
         let mut client = VncClient::new(mock);
         assert!(client.capture_framebuffer().is_err());
+    }
+
+    /// A client with no server script — input verbs need no server traffic, so
+    /// we can drive them and inspect the outbound bytes directly.
+    fn input_only_client() -> VncClient<DuplexMock> {
+        VncClient::new(DuplexMock {
+            server_to_client: Cursor::new(Vec::new()),
+            client_to_server: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn click_writes_move_down_up_bytes() {
+        let mut client = input_only_client();
+        client.click(100, 200).unwrap();
+        let out = client.into_inner().client_to_server;
+        // move (mask 0), left-down (mask 1), up (mask 0), all at (100,200).
+        assert_eq!(
+            out,
+            input::encode_all(&input::click_seq(100, 200, MouseButton::Left))
+        );
+        assert_eq!(
+            out,
+            vec![
+                5, 0x00, 0x00, 0x64, 0x00, 0xc8, // move
+                5, 0x01, 0x00, 0x64, 0x00, 0xc8, // left down
+                5, 0x00, 0x00, 0x64, 0x00, 0xc8, // up
+            ]
+        );
+    }
+
+    #[test]
+    fn type_text_writes_shifted_sequence() {
+        let mut client = input_only_client();
+        client.type_text("Ab!").unwrap();
+        let out = client.into_inner().client_to_server;
+        assert_eq!(out, input::encode_all(&input::type_text("Ab!").unwrap()));
+    }
+
+    #[test]
+    fn key_combo_writes_chord() {
+        let mut client = input_only_client();
+        client.key("ctrl+c").unwrap();
+        let out = client.into_inner().client_to_server;
+        assert_eq!(out, input::encode_all(&input::key_combo("ctrl+c").unwrap()));
+    }
+
+    #[test]
+    fn drag_writes_press_move_release() {
+        let mut client = input_only_client();
+        client.drag((10, 20), (30, 40), MouseButton::Left).unwrap();
+        let out = client.into_inner().client_to_server;
+        assert_eq!(
+            out,
+            input::encode_all(&input::drag_seq((10, 20), (30, 40), MouseButton::Left))
+        );
     }
 }

@@ -42,6 +42,11 @@ pub(crate) fn write_u16<W: Write>(w: &mut W, v: u16) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn write_u32<W: Write>(w: &mut W, v: u32) -> Result<()> {
+    w.write_all(&v.to_be_bytes())?;
+    Ok(())
+}
+
 pub(crate) fn write_i32<W: Write>(w: &mut W, v: i32) -> Result<()> {
     w.write_all(&v.to_be_bytes())?;
     Ok(())
