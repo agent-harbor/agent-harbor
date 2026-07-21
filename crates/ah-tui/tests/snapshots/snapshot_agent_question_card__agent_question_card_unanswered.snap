@@ -1,5 +1,6 @@
 ---
 source: crates/ah-tui/tests/snapshot_agent_question_card.rs
+assertion_line: 95
 expression: text
 ---
  Agent Activity  question-session
@@ -21,4 +22,4 @@ expression: text
    │   ( ) 2. API key                                                       │
    │   ( ) 3. Device code                                                   │
    ╰────────────────────────────────────────────────────────────────────────╯
-  F1 Dash  F2 Ctx  Alt+↑↓ Sel  Ctrl+↑↓ Fork         Target: main   Context: 45%
+  ⛨ 0 halts prevented • ◳ 0 changes recorded · 0 MB                Context: 0%
