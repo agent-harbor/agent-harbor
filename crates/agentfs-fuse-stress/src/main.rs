@@ -145,6 +145,10 @@ enum ResourceMode {
     /// ample descriptors available.
     #[value(name = "fs_handle_limit")]
     FsHandleLimit,
+    /// Fill a deliberately capacity-limited in-memory filesystem and require
+    /// an `ENOSPC` response rather than a crash or silent short write.
+    #[value(name = "memory_capacity")]
+    MemoryCapacity,
 }
 
 #[derive(Args)]
@@ -164,6 +168,10 @@ struct ResourceArgs {
     /// Maximum number of files to attempt before declaring PASS/INCOMPLETE
     #[arg(long, default_value_t = 4096)]
     max_open_files: u64,
+
+    /// Maximum number of bytes to attempt in the memory-capacity scenario
+    #[arg(long, default_value_t = 64 * 1024 * 1024)]
+    max_write_bytes: u64,
 
     /// Optional path for writing the JSON report
     #[arg(long)]
@@ -1111,7 +1119,9 @@ struct ResourceReport {
     start_time: String,
     end_time: String,
     max_open_files: u64,
+    max_write_bytes: u64,
     opened_files: u64,
+    bytes_written: u64,
     failure_errno: Option<i32>,
     failure_label: Option<String>,
     cleanup_ms: u128,
@@ -1173,6 +1183,12 @@ fn run_resource_workload(args: ResourceArgs) -> Result<ResourceContext> {
             }
             run_fd_exhaust(&workdir, args.max_open_files, "fs_handle_limit")?
         }
+        ResourceMode::MemoryCapacity => {
+            if args.max_write_bytes == 0 {
+                bail!("--max-write-bytes must be greater than zero");
+            }
+            run_memory_capacity(&workdir, args.max_write_bytes)?
+        }
     };
     let cleanup_start = Instant::now();
     cleanup_resource_dir(&workdir)?;
@@ -1192,7 +1208,9 @@ fn run_resource_workload(args: ResourceArgs) -> Result<ResourceContext> {
         start_time: start_time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         end_time: end_time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         max_open_files: args.max_open_files,
+        max_write_bytes: args.max_write_bytes,
         opened_files: scenario.opened_files,
+        bytes_written: scenario.bytes_written,
         failure_errno: scenario.failure_errno,
         failure_label: scenario.failure_label,
         cleanup_ms,
@@ -1212,6 +1230,7 @@ fn run_resource_workload(args: ResourceArgs) -> Result<ResourceContext> {
 struct ResourceScenarioResult {
     scenario: String,
     opened_files: u64,
+    bytes_written: u64,
     failure_errno: Option<i32>,
     failure_label: Option<String>,
     fd_count_peak: u64,
@@ -1262,11 +1281,79 @@ fn run_fd_exhaust(
     Ok(ResourceScenarioResult {
         scenario: scenario.to_string(),
         opened_files: opened,
+        bytes_written: 0,
         failure_errno,
         failure_label,
         fd_count_peak: fd_peak,
         status,
     })
+}
+
+fn run_memory_capacity(workdir: &Path, max_write_bytes: u64) -> Result<ResourceScenarioResult> {
+    const CHUNK_SIZE: usize = 1024 * 1024;
+
+    let path = workdir.join("memory-capacity.bin");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("create memory-pressure file {}", path.display()))?;
+    let chunk = vec![0xA5; CHUNK_SIZE];
+    let mut written = 0u64;
+    let mut failure_errno = None;
+    let mut failure_label = None;
+
+    while written < max_write_bytes {
+        let remaining = max_write_bytes - written;
+        let requested = usize::try_from(remaining.min(CHUNK_SIZE as u64))
+            .context("memory-pressure write size does not fit usize")?;
+        match file.write(&chunk[..requested]) {
+            Ok(0) => {
+                failure_label = Some("zero_length_write".to_string());
+                break;
+            }
+            Ok(count) => {
+                written = written
+                    .checked_add(count as u64)
+                    .context("memory-pressure byte count overflow")?;
+            }
+            Err(error) => {
+                failure_errno = error.raw_os_error();
+                failure_label = Some(match failure_errno {
+                    Some(code) => format!("errno_{code}"),
+                    None => format!("{:?}", error.kind()),
+                });
+                break;
+            }
+        }
+    }
+    drop(file);
+
+    let status = memory_capacity_status(written, failure_errno, failure_label.as_deref());
+    Ok(ResourceScenarioResult {
+        scenario: "memory_capacity".to_string(),
+        opened_files: 1,
+        bytes_written: written,
+        failure_errno,
+        failure_label,
+        fd_count_peak: count_open_fds().unwrap_or_default(),
+        status: status.to_string(),
+    })
+}
+
+fn memory_capacity_status(
+    bytes_written: u64,
+    failure_errno: Option<i32>,
+    failure_label: Option<&str>,
+) -> &'static str {
+    if failure_errno == Some(libc::ENOSPC) && bytes_written > 0 {
+        "passed"
+    } else if failure_errno.is_some() || failure_label.is_some() {
+        "failed"
+    } else {
+        "incomplete"
+    }
 }
 
 #[cfg(unix)]
@@ -1821,6 +1908,26 @@ mod tests {
         let length = fs::metadata(&path).unwrap().len();
         log.record(format!("path={} length={length}", path.display()));
         assert!(length <= 1024, "file grew to {length} bytes");
+    }
+
+    /// Memory pressure passes only after making progress and receiving the
+    /// filesystem capacity error; reaching the write ceiling is incomplete.
+    #[test]
+    fn memory_capacity_requires_enospc_after_progress() {
+        let mut log = TestLog::create("memory-capacity-requires-enospc-after-progress");
+        let cases = [
+            (4096, Some(libc::ENOSPC), Some("errno_28"), "passed"),
+            (0, Some(libc::ENOSPC), Some("errno_28"), "failed"),
+            (4096, Some(libc::EIO), Some("errno_5"), "failed"),
+            (4096, None, None, "incomplete"),
+        ];
+        for (bytes, errno, label, expected) in cases {
+            let actual = memory_capacity_status(bytes, errno, label);
+            log.record(format!(
+                "bytes={bytes} errno={errno:?} label={label:?} status={actual}"
+            ));
+            assert_eq!(actual, expected);
+        }
     }
 
     /// Linux `/proc/<pid>/stat` parsing must survive spaces and right

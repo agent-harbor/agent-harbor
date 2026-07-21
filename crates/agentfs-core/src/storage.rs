@@ -62,6 +62,13 @@ pub trait StorageBackend: Send + Sync + std::any::Any {
     fn allocate(&self, initial: &[u8]) -> FsResult<ContentId>;
     fn clone_cow(&self, base: ContentId) -> FsResult<ContentId>;
 
+    /// Return currently allocated content bytes when the backend maintains
+    /// exact accounting. Backends without inexpensive accounting may return
+    /// `None`.
+    fn usage_bytes(&self) -> Option<u64> {
+        None
+    }
+
     /// Allocate a new content slot whose initial bytes are reflinked
     /// (block-cloned) from `src_path` on the host filesystem.  This is
     /// the fast path for overlay copy-up from the lower layer: when
@@ -150,6 +157,8 @@ pub trait StorageBackend: Send + Sync + std::any::Any {
 pub struct InMemoryBackend {
     next_id: Mutex<u64>,
     data: Mutex<HashMap<ContentId, Vec<u8>>>,
+    used_bytes: Mutex<u64>,
+    max_bytes: Option<u64>,
     refcounts: Mutex<HashMap<ContentId, usize>>,
     sealed: Mutex<HashMap<ContentId, bool>>,
 }
@@ -158,9 +167,17 @@ impl InMemoryBackend {
     const MAX_FILE_BYTES: u64 = 1 << 34; // 16 GiB safeguard for test environments
 
     pub fn new() -> Self {
+        Self::with_capacity(None)
+    }
+
+    /// Construct an in-memory backend with an optional aggregate byte limit.
+    /// The limit covers every retained content version, including COW clones.
+    pub fn with_capacity(max_bytes: Option<u64>) -> Self {
         Self {
             next_id: Mutex::new(1),
             data: Mutex::new(HashMap::new()),
+            used_bytes: Mutex::new(0),
+            max_bytes,
             refcounts: Mutex::new(HashMap::new()),
             sealed: Mutex::new(HashMap::new()),
         }
@@ -180,6 +197,15 @@ impl InMemoryBackend {
         id
     }
 
+    fn reserve_growth(&self, used_bytes: &mut u64, growth: u64) -> FsResult<()> {
+        let next = used_bytes.checked_add(growth).ok_or(FsError::NoSpace)?;
+        if self.max_bytes.is_some_and(|limit| next > limit) {
+            return Err(FsError::NoSpace);
+        }
+        *used_bytes = next;
+        Ok(())
+    }
+
     fn increment_refcount(&self, id: ContentId) {
         let mut refcounts = self.refcounts.lock().unwrap();
         *refcounts.entry(id).or_insert(0) += 1;
@@ -193,7 +219,10 @@ impl InMemoryBackend {
             if *count == 0 {
                 refcounts.remove(&id);
                 let mut data = self.data.lock().unwrap();
-                data.remove(&id);
+                if let Some(content) = data.remove(&id) {
+                    let mut used_bytes = self.used_bytes.lock().unwrap();
+                    *used_bytes = used_bytes.saturating_sub(content.len() as u64);
+                }
                 let mut sealed = self.sealed.lock().unwrap();
                 sealed.remove(&id);
             }
@@ -233,6 +262,9 @@ impl StorageBackend for InMemoryBackend {
 
         // Extend the content if necessary
         if end > content.len() {
+            let growth = (end - content.len()) as u64;
+            let mut used_bytes = self.used_bytes.lock().unwrap();
+            self.reserve_growth(&mut used_bytes, growth)?;
             content.resize(end, 0);
         }
 
@@ -244,14 +276,26 @@ impl StorageBackend for InMemoryBackend {
         Self::ensure_len_within_limit(new_len)?;
         let mut data = self.data.lock().unwrap();
         let content = data.get_mut(&id).ok_or(FsError::NotFound)?;
+        let old_len = content.len() as u64;
+        let mut used_bytes = self.used_bytes.lock().unwrap();
+        if new_len > old_len {
+            self.reserve_growth(&mut used_bytes, new_len - old_len)?;
+        } else {
+            *used_bytes = used_bytes.saturating_sub(old_len - new_len);
+        }
         content.resize(new_len as usize, 0);
         Ok(())
     }
 
     fn allocate(&self, initial: &[u8]) -> FsResult<ContentId> {
+        Self::ensure_len_within_limit(initial.len() as u64)?;
         let id = self.get_next_id();
         let mut data = self.data.lock().unwrap();
+        let mut used_bytes = self.used_bytes.lock().unwrap();
+        self.reserve_growth(&mut used_bytes, initial.len() as u64)?;
         data.insert(id, initial.to_vec());
+        drop(used_bytes);
+        drop(data);
         self.increment_refcount(id);
         Ok(id)
     }
@@ -262,12 +306,18 @@ impl StorageBackend for InMemoryBackend {
             data.get(&base).ok_or(FsError::NotFound)?.clone()
         };
         let id = self.get_next_id();
-        {
-            let mut data_mut = self.data.lock().unwrap();
-            data_mut.insert(id, base_content);
-        }
+        let mut data_mut = self.data.lock().unwrap();
+        let mut used_bytes = self.used_bytes.lock().unwrap();
+        self.reserve_growth(&mut used_bytes, base_content.len() as u64)?;
+        data_mut.insert(id, base_content);
+        drop(used_bytes);
+        drop(data_mut);
         self.increment_refcount(id);
         Ok(id)
+    }
+
+    fn usage_bytes(&self) -> Option<u64> {
+        Some(*self.used_bytes.lock().unwrap())
     }
 
     fn fallocate(&self, id: ContentId, mode: FallocateMode, offset: u64, len: u64) -> FsResult<()> {
@@ -278,6 +328,9 @@ impl StorageBackend for InMemoryBackend {
                 let end = offset.checked_add(len).ok_or(FsError::InvalidArgument)? as usize;
                 if end > content.len() {
                     Self::ensure_len_within_limit(end as u64)?;
+                    let growth = (end - content.len()) as u64;
+                    let mut used_bytes = self.used_bytes.lock().unwrap();
+                    self.reserve_growth(&mut used_bytes, growth)?;
                     content.resize(end, 0);
                 }
             }
@@ -319,6 +372,9 @@ impl StorageBackend for InMemoryBackend {
         let end_offset = dst_offset.checked_add(to_copy as u64).ok_or(FsError::InvalidArgument)?;
         Self::ensure_len_within_limit(end_offset)?;
         if end_offset as usize > dest_content.len() {
+            let growth = end_offset - dest_content.len() as u64;
+            let mut used_bytes = self.used_bytes.lock().unwrap();
+            self.reserve_growth(&mut used_bytes, growth)?;
             dest_content.resize(end_offset as usize, 0);
         }
         let start_dst = dst_offset as usize;
