@@ -1297,3 +1297,198 @@ async fn test_message_grant_set_sourced_from_resolver_not_header() {
         "the granted peer message reaches the agent"
     );
 }
+
+// ── WS5: escalation-approver routing (config-driven, header-free) ─────────────
+//
+// The pending-approval notification routes to the org-context `[escalation]`
+// chain's role for the PROPOSAL's request category (falling back to the
+// historical `session_approver` when there is no chain / no config / no
+// category). The category is read from the persisted proposal and the chain
+// from the session workspace's `.ah/org/org.toml` — no request header is ever
+// consulted.
+
+/// An org document with an `[escalation]` block: `product.decision` has an
+/// explicit chain whose FIRST role is `escalation-approver`; every other
+/// category falls back to the `default` chain (`ops-lead`).
+const ESCALATION_ORG: &str = r#"
+schema = "ah.org-context.v1"
+
+[[roles]]
+id = "product-owner"
+grants = ["task.steer", "product.decision"]
+
+[[roles]]
+id = "escalation-approver"
+grants = ["product.decision"]
+
+[[roles]]
+id = "ops-lead"
+grants = ["spend.approve"]
+
+[[roles]]
+id = "contributor"
+grants = ["task.create"]
+
+[[people]]
+id = "connor"
+roles = ["contributor"]
+ah_user_ids = ["acct-connor"]
+
+[escalation]
+"product.decision" = ["escalation-approver", "product-owner"]
+default = ["ops-lead"]
+"#;
+
+/// A [`NotificationRouter`] test double that records every published body so a
+/// test can assert the recipient the pending-approval alert was routed to.
+#[derive(Clone, Default)]
+struct RecordingNotifier {
+    recorded: Arc<Mutex<Vec<ah_notification_routing::NewNotification>>>,
+}
+
+#[async_trait]
+impl ah_notification_routing::NotificationRouter for RecordingNotifier {
+    async fn publish(
+        &self,
+        notif: ah_notification_routing::NewNotification,
+    ) -> Result<ah_notification_routing::Notification, ah_notification_routing::RouterError> {
+        let snapshot = notif.clone();
+        self.recorded.lock().unwrap().push(notif);
+        Ok(recorded_into_notification(&snapshot))
+    }
+
+    async fn publish_and_await(
+        &self,
+        _notif: ah_notification_routing::NewNotification,
+    ) -> Result<ah_notification_routing::ResolvedNotification, ah_notification_routing::RouterError>
+    {
+        unreachable!("the pending-suggestion publish uses publish(), not publish_and_await()")
+    }
+}
+
+/// Build a persisted-shaped [`Notification`] from a published body (the router's
+/// return value is unused by the caller; the record is what the test inspects).
+fn recorded_into_notification(
+    body: &ah_notification_routing::NewNotification,
+) -> ah_notification_routing::Notification {
+    use ah_notification_routing::NotificationRecipient;
+    ah_notification_routing::Notification {
+        id: uuid::Uuid::new_v4(),
+        tenant_id: match &body.recipient {
+            NotificationRecipient::Role { tenant_id, .. } => tenant_id.clone(),
+            _ => String::new(),
+        },
+        recipient: body.recipient.clone(),
+        kind: body.kind,
+        urgency: body.urgency,
+        source: body.source.clone(),
+        payload: body.payload.clone(),
+        expect_response: body.expect_response,
+        response_schema: body.response_schema.clone(),
+        state: ah_notification_routing::NotificationState::Completed,
+        created_at: chrono::Utc::now(),
+        expires_at: body.expires_at,
+        completed_at: Some(chrono::Utc::now()),
+        correlation_id: body.correlation_id.clone(),
+        idempotency_key: body.idempotency_key.clone(),
+    }
+}
+
+/// The `Role` recipient the single recorded notification was routed to.
+fn only_recorded_role(notifier: &RecordingNotifier) -> String {
+    use ah_notification_routing::NotificationRecipient;
+    let rec = notifier.recorded.lock().unwrap();
+    assert_eq!(
+        rec.len(),
+        1,
+        "exactly one pending notification was published"
+    );
+    match &rec[0].recipient {
+        NotificationRecipient::Role { role, .. } => role.clone(),
+        other => panic!("expected a Role recipient, got {other:?}"),
+    }
+}
+
+/// Hold Connor's proposal (he holds only `task.create`, so any other category is
+/// under-granted ⇒ held) and return the role the pending notification targeted.
+async fn route_pending_for_category(org_toml: &str, category: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    write_org(dir.path(), org_toml);
+    let (mut state, controller) = build_state_real_resolver().await;
+    let notifier = RecordingNotifier::default();
+    state.suggestion_notifier = Some(Arc::new(notifier.clone()));
+    let session_id = create_session_with_workspace(&state, dir.path()).await;
+
+    let token = mint_grant(
+        &state,
+        &session_id,
+        serde_json::json!({ "mode": "suggest", "scope": "org_members" }),
+    )
+    .await;
+
+    let (_s, resp) = submit_suggestion(
+        Extension(TenantContext::default()),
+        Extension(principal("acct-connor")),
+        State(state.clone()),
+        Path(session_id.clone()),
+        Query(st_query(&token)),
+        HeaderMap::new(),
+        Json(SubmitSuggestionRequest {
+            input: "please decide this".into(),
+            display_name: Some("Connor".into()),
+            category: Some(category.to_string()),
+        }),
+    )
+    .await
+    .map(|(s, Json(r))| (s, r))
+    .expect("submit");
+    assert_eq!(
+        resp.suggestion.status,
+        SuggestionStatus::Pending,
+        "an under-granted proposal is held, so the pending notification is published"
+    );
+    assert!(
+        controller.injected_for(&session_id).is_empty(),
+        "a held proposal is never delivered to the agent"
+    );
+
+    only_recorded_role(&notifier)
+}
+
+/// WS5: with an `[escalation]` chain configured for the proposal's category, the
+/// pending notification routes to the FIRST role in that chain — driven purely
+/// by the persisted category + the workspace `.ah/org/org.toml` (no header).
+#[tokio::test]
+async fn test_pending_notification_routes_to_escalation_chain_role() {
+    // `product.decision` has an explicit chain; its first role is the approver.
+    let role = route_pending_for_category(ESCALATION_ORG, "product.decision").await;
+    assert_eq!(
+        role, "escalation-approver",
+        "the pending alert targets the escalation chain's first role for the category"
+    );
+}
+
+/// WS5: a category with no explicit chain falls back to the `[escalation].default`
+/// chain's first role.
+#[tokio::test]
+async fn test_pending_notification_falls_back_to_default_escalation_chain() {
+    // `spend.approve` has no explicit chain ⇒ the `default` chain (`ops-lead`).
+    let role = route_pending_for_category(ESCALATION_ORG, "spend.approve").await;
+    assert_eq!(
+        role, "ops-lead",
+        "a category without an explicit chain uses the default escalation chain"
+    );
+}
+
+/// WS5 (unchanged behavior): with NO `[escalation]` config, the pending
+/// notification keeps the historical `session_approver` recipient — so existing
+/// deployments are unaffected.
+#[tokio::test]
+async fn test_pending_notification_defaults_to_session_approver_without_escalation() {
+    // `PRINCIPAL_ORG` has roles but no `[escalation]` block.
+    let role = route_pending_for_category(PRINCIPAL_ORG, "product.decision").await;
+    assert_eq!(
+        role, "session_approver",
+        "without an escalation config the recipient is the historical default role"
+    );
+}

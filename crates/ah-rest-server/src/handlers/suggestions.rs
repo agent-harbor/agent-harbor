@@ -415,6 +415,13 @@ async fn publish_pending_notification(
     let Some(router) = state.suggestion_notifier.clone() else {
         return;
     };
+    // Route the approval alert to the org-context escalation chain's role for the
+    // proposal's request category, falling back to the historical
+    // `session_approver` role. Derived ENTIRELY from the proposal's persisted
+    // `category` + the workspace `.ah/org/org.toml` — never from a request header
+    // or any client-supplied string (the same fail-closed seam the grantee
+    // resolver uses).
+    let approver_role = resolve_pending_notification_role(state, tenant_ctx, session_id, rec).await;
     use ah_notification_routing::{
         ContentFormat, NewNotification, NotificationKind, NotificationPayload,
         NotificationRecipient, NotificationSource, Urgency,
@@ -438,7 +445,7 @@ async fn publish_pending_notification(
         // moderated-driving approver scope).
         recipient: NotificationRecipient::Role {
             tenant_id: tenant_ctx.tenant_id().as_str().to_string(),
-            role: "session_approver".to_string(),
+            role: approver_role,
         },
         kind: NotificationKind::DraftApproval,
         urgency: Urgency::Medium,
@@ -464,6 +471,48 @@ async fn publish_pending_notification(
     if let Err(err) = router.publish(notif).await {
         tracing::warn!(error = %err, "failed to publish moderated-driving suggestion notification");
     }
+}
+
+/// The role the pending-approval notification should target: the FIRST role in
+/// the org-context `[escalation]` chain for the proposal's request category,
+/// falling back to the historical `session_approver` role when there is no
+/// category, no org context, no `[escalation]` config, or the chain is empty.
+///
+/// The category is read from the persisted proposal (`rec.category`, the typed
+/// [`RequestCategory`] the suggestion is scoped to) and the chain from the
+/// session workspace's `.ah/org/org.toml` — loaded the same way the grantee
+/// resolver does (`load_for_workspace` on the session's workspace root). It
+/// consults **no** request header and **no** client-supplied string, so a client
+/// cannot redirect the approval alert.
+async fn resolve_pending_notification_role(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    rec: &SessionSuggestionRecord,
+) -> String {
+    const DEFAULT_APPROVER_ROLE: &str = "session_approver";
+
+    // No category, or an unrecognized one ⇒ historical default (unchanged).
+    let Some(category) = rec.category.as_deref().and_then(RequestCategory::parse) else {
+        return DEFAULT_APPROVER_ROLE.to_string();
+    };
+
+    // Resolve the session's workspace root, then load the org context from it —
+    // the same fail-closed seam the grantee resolver uses. Any failure to resolve
+    // the session, or absent / malformed `.ah/org/`, keeps the historical
+    // default so existing deployments are unchanged.
+    let Ok(internal) = require_tenant_session(state, tenant_ctx, session_id).await else {
+        return DEFAULT_APPROVER_ROLE.to_string();
+    };
+    let workspace_root = std::path::Path::new(internal.session.workspace.mount_path.as_str());
+    let chain = match ah_org_context::load_for_workspace(workspace_root) {
+        Ok(Some(org)) => org.escalation_chain(category),
+        // No `.ah/org/` (solo), or a malformed document: do not widen or redirect
+        // routing — fall back to the historical default.
+        Ok(None) | Err(_) => Vec::new(),
+    };
+
+    chain.into_iter().next().unwrap_or_else(|| DEFAULT_APPROVER_ROLE.to_string())
 }
 
 // ── Delivery on approval ─────────────────────────────────────────────────────

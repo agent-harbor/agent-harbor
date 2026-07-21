@@ -532,6 +532,29 @@ impl OrgContext {
             .map(|p| p.id.as_str())
     }
 
+    /// The ordered role ids of the `[escalation]` chain for `category`.
+    ///
+    /// Returns the category's explicit chain when one is configured, otherwise
+    /// the `[escalation].default` fallback chain, and an empty vec when neither
+    /// is configured (no `[escalation]` block at all, or the unrestricted
+    /// solo-developer context — there is no one to escalate to).
+    ///
+    /// # Security contract
+    ///
+    /// The lookup is keyed on the typed [`RequestCategory`] the request is
+    /// scoped to and reads only validated configuration. Nothing a client sends
+    /// (a header, message content, or any request-supplied string) can reach
+    /// this method or influence which chain is returned.
+    pub fn escalation_chain(&self, category: RequestCategory) -> Vec<String> {
+        let Some(esc) = &self.escalation else {
+            return Vec::new();
+        };
+        esc.by_category
+            .get(category.as_str())
+            .cloned()
+            .unwrap_or_else(|| esc.default.clone())
+    }
+
     /// The first person any of whose `chat[channel]` equals a `(channel,
     /// platform_id)` pair — the chat-binding fallback match.
     ///
@@ -725,6 +748,53 @@ product-owner = { monthly_usd = 500 }
             spend.0.get("product-owner").unwrap().monthly_usd,
             MonthlyUsd::Amount(500.0)
         );
+    }
+
+    #[test]
+    fn escalation_chain_category_specific() {
+        let ctx = parse(FULL).unwrap();
+        // A category with an explicit chain returns that chain, in order.
+        assert_eq!(
+            ctx.escalation_chain(RequestCategory::ProductDecision),
+            vec!["product-owner".to_string(), "founder".to_string()]
+        );
+        assert_eq!(
+            ctx.escalation_chain(RequestCategory::SpendApprove),
+            vec!["founder".to_string()]
+        );
+    }
+
+    #[test]
+    fn escalation_chain_falls_back_to_default() {
+        let ctx = parse(FULL).unwrap();
+        // A category with no explicit chain falls back to the default chain.
+        assert!(!ctx.escalation.as_ref().unwrap().by_category.contains_key("task.create"));
+        assert_eq!(
+            ctx.escalation_chain(RequestCategory::TaskCreate),
+            vec!["founder".to_string()]
+        );
+    }
+
+    #[test]
+    fn escalation_chain_empty_when_unconfigured() {
+        // No `[escalation]` block at all: every category yields an empty chain.
+        let doc = r#"
+schema = "ah.org-context.v1"
+
+[[roles]]
+id = "founder"
+grants = ["*"]
+
+[[people]]
+id = "zahary"
+roles = ["founder"]
+"#;
+        let ctx = parse(doc).unwrap();
+        assert!(ctx.escalation.is_none());
+        assert!(ctx.escalation_chain(RequestCategory::ProductDecision).is_empty());
+
+        // The unrestricted solo context likewise has no one to escalate to.
+        assert!(solo().escalation_chain(RequestCategory::ProductDecision).is_empty());
     }
 
     #[test]
