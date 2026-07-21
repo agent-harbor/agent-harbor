@@ -1168,7 +1168,7 @@ impl Server {
             )
             .route(
                 "/sessions/:id/messages",
-                post(handlers::suggestions::post_agent_message),
+                post(handlers::suggestions::post_session_message),
             )
             .route(
                 "/sessions/:id/pty",

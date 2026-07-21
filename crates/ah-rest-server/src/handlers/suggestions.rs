@@ -1147,11 +1147,69 @@ pub struct InboundAgentMessageResponse {
     pub suggestion_id: Option<String>,
 }
 
-/// `POST /api/v1/sessions/{id}/messages` — route an inbound peer/advisor agent
-/// message. An **advisor** edge (`advisory` / under-granted category) is a
-/// `HoldForApproval` policy outcome (M3) and routes into the moderated-driving
-/// approval queue **instead of** reaching the agent directly; a granted,
-/// non-advisory peer message delivers directly as `[from: <peer> (agent)]`.
+/// `POST /api/v1/sessions/{id}/messages` — the single mounted handler for this
+/// path, dispatching on the **request body shape**:
+///
+/// * A [`CrossAgentRequest`](ah_rest_api_contract::cross_agent_messaging::CrossAgentRequest)
+///   (the CLI `HttpMessageDispatcher`'s outbound `ah agent command message`,
+///   carrying `from_session` + a `recipient` descriptor object) → the M3
+///   server-side cross-agent handler ([`crate::cross_agent_human::handle_cross_agent_request`]),
+///   which snapshots the live directory, runs policy against the resolved
+///   principal's grants, and dispatches on the resolved path (peer-agent deliver
+///   / human Notification-Routing await).
+/// * An [`InboundAgentMessageRequest`] (M9's inbound peer/advisor edge, camelCase
+///   `from` + `message`) → the existing [`post_agent_message`] behavior,
+///   **byte-for-byte unchanged**.
+///
+/// The two shapes are disjoint (`recipient` + `from_session` is present only on
+/// the M3 body), so the discriminator is unambiguous. Both branches forward the
+/// same authenticated [`RequestPrincipal`]; neither reads an authorization header.
+pub async fn post_session_message(
+    axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
+    axum::Extension(principal): axum::Extension<RequestPrincipal>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+    Json(raw): Json<serde_json::Value>,
+) -> ServerResult<axum::response::Response> {
+    use axum::response::IntoResponse;
+
+    let is_cross_agent = raw.get("recipient").is_some() && raw.get("from_session").is_some();
+    if is_cross_agent {
+        let request: ah_rest_api_contract::cross_agent_messaging::CrossAgentRequest =
+            serde_json::from_value(raw).map_err(|e| {
+                ServerError::BadRequest(format!("invalid CrossAgentRequest body: {e}"))
+            })?;
+        let (status, json) = crate::cross_agent_human::handle_cross_agent_request(
+            &state,
+            &tenant_ctx,
+            principal.0.as_ref(),
+            &session_id,
+            &headers,
+            request,
+        )
+        .await?;
+        Ok((status, json).into_response())
+    } else {
+        let request: InboundAgentMessageRequest = serde_json::from_value(raw)
+            .map_err(|e| ServerError::BadRequest(format!("invalid agent message body: {e}")))?;
+        let (status, json) = post_agent_message(
+            axum::Extension(tenant_ctx),
+            axum::Extension(principal),
+            State(state),
+            Path(session_id),
+            Json(request),
+        )
+        .await?;
+        Ok((status, json).into_response())
+    }
+}
+
+/// `POST /api/v1/sessions/{id}/messages` (M9 shape) — route an inbound
+/// peer/advisor agent message. An **advisor** edge (`advisory` / under-granted
+/// category) is a `HoldForApproval` policy outcome (M3) and routes into the
+/// moderated-driving approval queue **instead of** reaching the agent directly; a
+/// granted, non-advisory peer message delivers directly as `[from: <peer> (agent)]`.
 pub async fn post_agent_message(
     axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
     axum::Extension(principal): axum::Extension<RequestPrincipal>,

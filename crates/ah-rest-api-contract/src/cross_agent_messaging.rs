@@ -588,6 +588,14 @@ pub struct CrossAgentRequest {
     pub category: Option<String>,
     /// `--advisory`: force the recipient-side approval gate.
     pub advisory: bool,
+    /// The chain **hop depth** of this request — how many cross-agent hops
+    /// preceded it (0 for a message an agent originates itself). Threaded so the
+    /// server's runaway-loop guard ([`evaluate_message_policy`]'s depth cap) sees
+    /// the *real* chain depth rather than a hardcoded constant: each onward
+    /// cross-agent dispatch increments it, so an agent→agent→… loop eventually
+    /// trips `RejectReason::DepthCapExceeded`.
+    #[serde(default)]
+    pub hop_depth: u32,
 }
 
 impl CrossAgentRequest {
@@ -605,6 +613,7 @@ impl CrossAgentRequest {
             await_reply: false,
             category: None,
             advisory: false,
+            hop_depth: 0,
         }
     }
 }
