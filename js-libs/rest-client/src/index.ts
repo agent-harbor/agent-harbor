@@ -303,6 +303,18 @@ export type {
   LoginRequestListResponse,
   TransitionLoginRequest,
   TransitionLoginResponse,
+  // Session-Sharing M9 moderated-driving (suggest-and-approve) types
+  SuggestionStatus,
+  Suggestion,
+  SubmitSuggestionRequest,
+  SubmitSuggestionResponse,
+  ListSuggestionsResponse,
+  ApproveSuggestionRequest,
+  DismissSuggestionRequest,
+  ResolveSuggestionResponse,
+  BatchResolveRequest,
+  BatchFailure,
+  BatchResolveResponse,
   // Feature catalog types
   FeatureEntry,
   FeatureStatusCounts,

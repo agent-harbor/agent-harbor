@@ -1,0 +1,279 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * SuggestionCard — WebUI moderated-driving **approver** card (Session-Sharing M9,
+ * `Session-Sharing.md` §"Moderated Driving (Suggest-and-Approve)").
+ *
+ * The bespoke approver surface: it renders each `pending` proposal in the
+ * approver's task-details view with the suggester attribution, the proposed
+ * message body, and three inline actions:
+ *
+ *   - **Approve**  → deliver the proposal verbatim to the agent
+ *                    (`POST .../{sid}/approve`).
+ *   - **Edit**     → open an inline editor seeded with the body; **Approve edit**
+ *                    delivers the modified text (edit-and-approve, nested
+ *                    attribution `[from: X (suggested), approved by Y]`).
+ *   - **Dismiss**  → resolve without delivering (`POST .../{sid}/dismiss`).
+ *
+ * It is the moderated-driving analog of {@link DomainApprovalCard} /
+ * {@link LoginRequiredCard}: a thin renderer over {@link SuggestionVM} that
+ * delegates every decision to the VM and re-reads VM state after each mutation
+ * via a render tick (the established WebUI VM-binding idiom).
+ */
+
+import { For, Show, createSignal, type Accessor, type JSX } from 'solid-js';
+
+import type { Suggestion } from '@agent-harbor/rest-client';
+import { SuggestionVM, suggesterAttribution } from '../../../viewmodel/suggestion-vm.js';
+
+// =============================================================================
+// Props
+// =============================================================================
+
+export interface SuggestionCardProps {
+  /** The view model driving the card(s). */
+  vm: SuggestionVM;
+  /**
+   * Optional callback fired after a proposal is resolved (approved / dismissed),
+   * so the host can re-sync other surfaces. Receives the resolved proposal id.
+   */
+  onResolved?: (suggestionId: string) => void;
+  /**
+   * Optional reactive revision the card folds into its VM reads. The host hook
+   * passes its poll-driven `suggestions` signal so that when the backend queue
+   * changes, the card re-reads and re-renders without a re-mount. Purely a
+   * re-render trigger; the VM remains the source of truth.
+   */
+  revision?: Accessor<unknown>;
+}
+
+// =============================================================================
+// Component
+// =============================================================================
+
+export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
+  // Render tick: bump after each VM mutation so the View re-reads VM getters.
+  const [tick, setTick] = createSignal(0);
+  const bump = (): void => {
+    setTick(t => t + 1);
+  };
+  const gate = (): void => {
+    void tick();
+    void props.revision?.();
+  };
+
+  const suggestions = (): Suggestion[] => {
+    gate();
+    return props.vm.suggestions.filter(s => s.status === 'pending');
+  };
+
+  async function approve(id: string): Promise<void> {
+    await props.vm.approve(id);
+    bump();
+    props.onResolved?.(id);
+  }
+
+  async function dismiss(id: string): Promise<void> {
+    await props.vm.dismiss(id);
+    bump();
+    props.onResolved?.(id);
+  }
+
+  function beginEdit(id: string): void {
+    props.vm.beginEdit(id);
+    bump();
+  }
+
+  function cancelEdit(id: string): void {
+    props.vm.cancelEdit(id);
+    bump();
+  }
+
+  function setEditText(id: string, text: string): void {
+    props.vm.setEditText(id, text);
+    bump();
+  }
+
+  return (
+    <div data-testid="suggestion-approver-dialog">
+      <Show
+        when={suggestions().length > 0}
+        fallback={
+          <div class="text-muted py-2 text-xs" data-testid="suggestion-empty">
+            No pending suggestions.
+          </div>
+        }
+      >
+        {/* Pending-count header (the approver-surface pending-proposal count). */}
+        <div class="mb-2 flex items-center gap-2" data-testid="suggestion-pending-header">
+          <span class="text-xs font-bold tracking-wider text-cyan-300 uppercase">
+            Suggestions
+          </span>
+          <SuggestionPendingBadge count={suggestions().length} />
+        </div>
+
+        <For each={suggestions()}>
+          {suggestion => {
+            const submitting = (): boolean => {
+              gate();
+              return props.vm.isSubmitting(suggestion.id);
+            };
+            const error = (): string | undefined => {
+              gate();
+              return props.vm.getError(suggestion.id);
+            };
+            const editing = (): boolean => {
+              gate();
+              return props.vm.isEditing(suggestion.id);
+            };
+            const editText = (): string => {
+              gate();
+              return props.vm.getEditText(suggestion.id);
+            };
+            const canDecide = (): boolean => {
+              gate();
+              return props.vm.canDecide(suggestion.id);
+            };
+
+            return (
+              <div
+                class="mb-3 rounded-lg border border-cyan-500/40 bg-cyan-950/20 px-4 py-3"
+                data-testid="suggestion-item"
+                data-suggestion-id={suggestion.id}
+                data-status={suggestion.status}
+              >
+                {/* Header — SUGGESTION label + suggester attribution. */}
+                <div class="mb-2 flex items-center gap-2">
+                  <span class="h-2 w-2 flex-shrink-0 rounded-full bg-cyan-400" aria-hidden="true" />
+                  <span
+                    class="text-xs font-bold tracking-wider text-cyan-300 uppercase"
+                    data-testid="suggestion-label"
+                  >
+                    SUGGESTION
+                  </span>
+                  <span
+                    class="ml-1 rounded-full border border-bdr bg-surface-hover px-2 py-0.5 text-xs text-secondary"
+                    data-testid="suggestion-suggester"
+                  >
+                    {suggesterAttribution(suggestion)}
+                  </span>
+                </div>
+
+                {/* Proposed body — read view, or the inline editor when editing. */}
+                <Show
+                  when={editing()}
+                  fallback={
+                    <p
+                      class="mb-3 text-sm break-words whitespace-pre-wrap text-primary"
+                      data-testid="suggestion-body"
+                    >
+                      {suggestion.body}
+                    </p>
+                  }
+                >
+                  <textarea
+                    value={editText()}
+                    onInput={e => setEditText(suggestion.id, e.currentTarget.value)}
+                    rows={3}
+                    class="mb-3 w-full resize-none rounded border border-cyan-500/40 bg-transparent p-2 text-sm text-primary outline-none placeholder-muted focus:border-cyan-400"
+                    data-testid="suggestion-edit-input"
+                    aria-label="Edit suggestion before approving"
+                  />
+                </Show>
+
+                {/* Inline decision error (kept for retry). */}
+                <Show when={error()}>
+                  <p class="mb-2 text-xs text-red-400" data-testid="suggestion-error">
+                    {error()}
+                  </p>
+                </Show>
+
+                {/* Actions. */}
+                <div class="flex flex-wrap gap-2" data-testid="suggestion-actions">
+                  <Show
+                    when={editing()}
+                    fallback={
+                      <>
+                        <button
+                          type="button"
+                          disabled={!canDecide()}
+                          onClick={() => void approve(suggestion.id)}
+                          class="cursor-pointer rounded-lg border border-green-500/40 bg-green-500/20 px-3 py-1.5 text-sm font-medium text-green-300 transition-colors hover:bg-green-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+                          data-testid="suggestion-approve"
+                        >
+                          {submitting() ? 'Approving…' : 'Approve'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!canDecide()}
+                          onClick={() => beginEdit(suggestion.id)}
+                          class="cursor-pointer rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm font-medium text-secondary transition-colors hover:text-primary disabled:cursor-not-allowed disabled:opacity-50"
+                          data-testid="suggestion-edit"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!canDecide()}
+                          onClick={() => void dismiss(suggestion.id)}
+                          class="cursor-pointer rounded-lg border border-red-500/40 bg-red-500/20 px-3 py-1.5 text-sm font-medium text-red-300 transition-colors hover:bg-red-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+                          data-testid="suggestion-dismiss"
+                        >
+                          Dismiss
+                        </button>
+                      </>
+                    }
+                  >
+                    <button
+                      type="button"
+                      disabled={!canDecide()}
+                      onClick={() => void approve(suggestion.id)}
+                      class="cursor-pointer rounded-lg border border-green-500/40 bg-green-500/20 px-3 py-1.5 text-sm font-medium text-green-300 transition-colors hover:bg-green-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+                      data-testid="suggestion-approve-edit"
+                    >
+                      {submitting() ? 'Approving…' : 'Approve edit'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => cancelEdit(suggestion.id)}
+                      class="cursor-pointer rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm font-medium text-secondary transition-colors hover:text-primary"
+                      data-testid="suggestion-edit-cancel"
+                    >
+                      Cancel
+                    </button>
+                  </Show>
+                </div>
+              </div>
+            );
+          }}
+        </For>
+      </Show>
+    </div>
+  );
+}
+
+// =============================================================================
+// Pending-count badge
+// =============================================================================
+
+/**
+ * A small pending-proposal count badge — the moderated-driving pending-count
+ * indicator surfaced beside the approver surface (and reusable in the presence
+ * strip). Renders nothing when the count is zero.
+ */
+export function SuggestionPendingBadge(props: { count: number }): JSX.Element {
+  return (
+    <Show when={props.count > 0}>
+      <span
+        class="inline-flex min-w-[1.25rem] items-center justify-center rounded-full border border-cyan-500/40 bg-cyan-500/20 px-1.5 py-0.5 text-[11px] font-bold text-cyan-300"
+        data-testid="suggestion-pending-badge"
+        aria-label={`${props.count} pending suggestion${props.count === 1 ? '' : 's'}`}
+      >
+        {props.count}
+      </span>
+    </Show>
+  );
+}
+
+export default SuggestionCard;

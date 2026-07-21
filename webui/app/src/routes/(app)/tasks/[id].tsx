@@ -113,6 +113,8 @@ import { useSudoApprovals } from '../../../hooks/useSudoApprovals';
 import { SudoApprovalCard } from '../../../components/task-details/cards/SudoApprovalCard';
 import { useDomainApprovals } from '../../../hooks/useDomainApprovals';
 import { DomainApprovalCard } from '../../../components/task-details/cards/DomainApprovalCard';
+import { useSuggestions } from '../../../hooks/useSuggestions';
+import { SuggestionCard } from '../../../components/task-details/cards/SuggestionCard';
 import { useLoginRequests } from '../../../hooks/useLoginRequests';
 import { LoginRequiredCard } from '../../../components/task-details/cards/LoginRequiredCard';
 import type { StatusFilter } from '../../../viewmodel/modified-files-vm';
@@ -1541,6 +1543,14 @@ export default function TaskDetailsPage() {
   // resolved. The analog of the sudo auto-mount above.
   const domainApprovals = useDomainApprovals({ sessionId: liveFocusedSessionId });
 
+  // Moderated-driving suggestions (Session-Sharing M9 auto-mount): polls the
+  // focused session's pending suggest-and-approve queue and surfaces the
+  // `SuggestionCard` approver surface (inline approve / edit-and-approve /
+  // dismiss) whenever a suggest-mode participant proposes a message, removing it
+  // once every proposal is resolved. `suggestions.pendingCount()` feeds the
+  // pending-proposal count indicator.
+  const suggestions = useSuggestions({ sessionId: liveFocusedSessionId });
+
   // Interactive login request (M3 auto-mount): polls the durable login-request
   // stream and surfaces the blocked-bucket `LoginRequiredCard` — sorted ahead of
   // async feedback — whenever a `LoginRequest` for this task is pending, keeping
@@ -2279,6 +2289,15 @@ export default function TaskDetailsPage() {
                   <DomainApprovalCard
                     vm={domainApprovals.vm}
                     onResolved={() => domainApprovals.sync()}
+                  />
+                </div>
+              </Show>
+              <Show when={suggestions.hasPending()}>
+                <div class="border-t border-bdr px-3 py-2" data-testid="suggestion-host">
+                  <SuggestionCard
+                    vm={suggestions.vm}
+                    revision={suggestions.suggestions}
+                    onResolved={() => suggestions.sync()}
                   />
                 </div>
               </Show>

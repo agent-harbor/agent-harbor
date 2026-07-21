@@ -4676,6 +4676,136 @@ export interface TransitionLoginResponse {
   message?: string;
 }
 
+// ===========================================================================
+// Session-Sharing M9 — Moderated Driving (Suggest-and-Approve)
+// ===========================================================================
+//
+// The proposal → approval → deliver pipeline. A `suggest`-mode participant
+// submits a proposal that is NOT delivered to the agent; it is held as a
+// pending `Suggestion` for an approver, who approves (verbatim or with an
+// `editedBody`) or dismisses it. Mirrors the Rust
+// `ah_rest_api_contract::suggestions` types. See
+// `specs/Public/Session-Sharing.md` §"Moderated Driving (Suggest-and-Approve)".
+
+/**
+ * Lifecycle status of a moderated-driving proposal.
+ * - `pending`   Awaiting an approval decision; never in the agent's context.
+ * - `approved`  Approved (verbatim or edited) and delivered to the agent.
+ * - `dismissed` Dismissed by an approver; never delivered.
+ * - `expired`   The approval window lapsed without a decision.
+ */
+export type SuggestionStatus = 'pending' | 'approved' | 'dismissed' | 'expired';
+
+/**
+ * A moderated-driving proposal surfaced to REST clients. Mirrors the Rust
+ * `Suggestion` record. The WebUI approver card keys off this resource.
+ */
+export interface Suggestion {
+  /** Stable proposal id. */
+  id: string;
+  /** The session the proposal targets. */
+  sessionId: string;
+  /** Resolved suggester identity (attribution). */
+  suggesterId: string;
+  /** Suggester kind (`user` / `guest` / `agent` / …). */
+  suggesterKind: string;
+  /** Human-readable suggester display name for attribution. */
+  suggesterDisplay: string;
+  /** The proposed message body (as submitted). */
+  body: string;
+  /** Optional org-context request category the proposal is scoped to. */
+  category?: string;
+  /** Current lifecycle status. */
+  status: SuggestionStatus;
+  /** The edited body delivered instead of `body`, when edit-and-approved. */
+  editedBody?: string;
+  /** The approver who decided the proposal, when resolved. */
+  decidedBy?: string;
+  /** The dismiss reason, when dismissed. */
+  reason?: string;
+  /** Unix-epoch seconds when the proposal was created. */
+  createdAt: number;
+}
+
+/**
+ * Request body for `POST /api/v1/sessions/{id}/suggestions` (submit a
+ * proposal). The suggester identity is resolved server-side; the body carries
+ * only the content.
+ */
+export interface SubmitSuggestionRequest {
+  /** The proposed message (aliased `body` server-side for that name). */
+  input: string;
+  /** Optional display-name override for the suggester's attribution. */
+  displayName?: string;
+  /** Optional org-context request category the proposal is scoped to. */
+  category?: string;
+}
+
+/** Response body for a submitted proposal. */
+export interface SubmitSuggestionResponse {
+  /** The persisted proposal. */
+  suggestion: Suggestion;
+  /** `true` when the policy auto-approved on submit (delivered immediately). */
+  autoApproved: boolean;
+  /** The host-generated attribution the agent saw, when auto-approved. */
+  attribution?: string;
+}
+
+/** Response body for `GET /api/v1/sessions/{id}/suggestions` (list). */
+export interface ListSuggestionsResponse {
+  /** The proposals matching the query (pending unless `?status=` overrides). */
+  suggestions: Suggestion[];
+}
+
+/**
+ * Request body for `POST /suggestions/{sid}/approve`. An `editedBody` turns the
+ * approve into **edit-and-approve** (deliver the edited text instead).
+ */
+export interface ApproveSuggestionRequest {
+  /** The edited message to deliver instead of the original proposal. */
+  editedBody?: string;
+}
+
+/** Request body for `POST /suggestions/{sid}/dismiss`. */
+export interface DismissSuggestionRequest {
+  /** Optional reason returned to the suggester. */
+  reason?: string;
+}
+
+/** Response body for a resolved proposal (approve / edit-and-approve / dismiss). */
+export interface ResolveSuggestionResponse {
+  /** The updated proposal. */
+  suggestion: Suggestion;
+  /** `true` when the resolution delivered a message to the agent. */
+  delivered: boolean;
+  /** The host-generated nested attribution the agent saw, when delivered. */
+  attribution?: string;
+}
+
+/** Request body for the batch approve / dismiss endpoints. */
+export interface BatchResolveRequest {
+  /** The proposal ids to resolve. */
+  ids: string[];
+  /** A shared dismiss reason (dismiss batch only). */
+  reason?: string;
+}
+
+/** One failed entry in a batch resolve. */
+export interface BatchFailure {
+  /** The proposal id that failed. */
+  id: string;
+  /** A short human-readable reason. */
+  reason: string;
+}
+
+/** Response body for a batch approve / dismiss. */
+export interface BatchResolveResponse {
+  /** The proposals successfully resolved. */
+  resolved: Suggestion[];
+  /** Ids that could not be resolved, paired with a short reason. */
+  failed: BatchFailure[];
+}
+
 /**
  * Metadata for one feedback content file.
  */
