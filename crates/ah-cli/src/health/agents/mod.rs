@@ -3,6 +3,7 @@
 
 //! Agent health check implementations
 
+mod agy;
 mod amp;
 mod claude;
 mod codex;
@@ -11,6 +12,7 @@ mod cursor;
 mod gemini;
 mod grok;
 
+pub use agy::check_agy_health;
 pub use amp::check_amp_health;
 pub use claude::check_claude_health;
 pub use codex::check_codex_health;
@@ -42,6 +44,7 @@ pub async fn collect_agent_health(supported_agents: Option<&[String]>) -> Vec<Ag
             "gemini" => check_gemini_health().await,
             "grok" => check_grok_health().await,
             "amp" => check_amp_health().await,
+            "agy" => check_agy_health().await,
             other => {
                 warn!(agent_type = %other, "Unknown agent type requested");
                 Some(
@@ -93,6 +96,7 @@ fn get_agents_to_check(supported_agents: Option<&[String]>) -> Vec<String> {
             "gemini".to_string(),
             "grok".to_string(),
             "amp".to_string(),
+            "agy".to_string(),
         ]
     }
 }
@@ -113,6 +117,15 @@ mod tests {
         assert!(
             agents.iter().any(|agent| agent == "grok"),
             "default health agent probes should include Grok Build"
+        );
+    }
+
+    #[test]
+    fn default_agent_health_checks_include_agy() {
+        let agents = get_agents_to_check(None);
+        assert!(
+            agents.iter().any(|agent| agent == "agy"),
+            "default health agent probes should include AntiGravity"
         );
     }
 }

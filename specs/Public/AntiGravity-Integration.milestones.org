@@ -5,7 +5,7 @@
   :next_steps: M1 — PoC Experimentation with LLM API Proxy & session artifact capture
   :last_updated: 2026-07-21
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
-  :current_milestone: M15
+  :current_milestone: M17
   :executive_summary: Full AntiGravity CLI (`agy`) parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
   :END:
 
@@ -414,22 +414,23 @@
 
 ** M15: Nix Packaging, Health, Catalog, and UI Surfaces
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-07-21
    :depends_on: M5 M6
    :END:
 
    Ensure `agy` is available in Nix devshell, discoverable by health probes, and listed in catalogs.
 
 *** Deliverables
-    - [ ] Add `agy` binary to `nix/package-sets/tools.nix` devshell.
-    - [ ] Implement `crates/ah-cli/src/health/agents/agy.rs` probe.
-    - [ ] Register AntiGravity in agent catalog (`crates/ah-core/src/agent_catalog.rs`).
-    - [ ] Update TUI agent selector priority.
+    - [X] Add `agy` binary to `nix/package-sets/tools.nix` devshell.
+    - [X] Implement `crates/ah-cli/src/health/agents/agy.rs` probe.
+    - [X] Register AntiGravity in agent catalog (`crates/ah-core/src/agent_catalog.rs`).
+    - [X] Update TUI agent selector priority.
 
 *** Verification
     - test_name: test_available_agents_includes_agy
       description: available_agents() returns agy when feature enabled
-      status: pending
+      status: done
 
 ** M17: Transparent MITM, LLM Request Capture, and AHR Event Fusion
    :PROPERTIES:

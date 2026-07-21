@@ -362,6 +362,7 @@ impl RemoteAgentCatalog {
             "cursor-cli" => AgentSoftware::CursorCli,
             "goose" => AgentSoftware::Goose,
             "grok" => AgentSoftware::Grok,
+            "agy" | "antigravity" => AgentSoftware::AntiGravity,
             _ => return None,
         };
 
@@ -860,6 +861,33 @@ impl RemoteAgentCatalog {
                 },
                 default_model: "default".to_string(),
                 acp_stdio_launch_command: None,
+            },
+            // AntiGravity CLI
+            ah_domain_types::AgentMetadata {
+                agent: ah_domain_types::AgentSoftwareBuild {
+                    software: AgentSoftware::AntiGravity,
+                    version: "latest".to_string(),
+                },
+                display_name: "AntiGravity CLI".to_string(),
+                description: "AntiGravity CLI agent with headless, native TUI, and ACP modes."
+                    .to_string(),
+                experimental: false,
+                capabilities: ah_domain_types::AgentCapabilities {
+                    supported_models: vec!["default".to_string()],
+                    supports_multi_instance: true,
+                    supports_custom_settings: true,
+                    capabilities: vec![
+                        ah_domain_types::AgentCapability::CodeGeneration,
+                        ah_domain_types::AgentCapability::FileEditing,
+                        ah_domain_types::AgentCapability::TerminalAccess,
+                        ah_domain_types::AgentCapability::AutonomousExecution,
+                    ],
+                },
+                default_model: "default".to_string(),
+                acp_stdio_launch_command: Some(AcpLaunchCommand {
+                    binary: "agy".into(),
+                    args: vec!["acp".to_string()],
+                }),
             },
         ]);
 
@@ -1476,6 +1504,14 @@ impl LocalAgentCatalog {
                 }],
                 None,
             ),
+            AgentSoftware::AntiGravity => (
+                vec![ModelInfo {
+                    model_id: "default".to_string(),
+                    name: "Default".to_string(),
+                    description: Some("AntiGravity CLI agent".to_string()),
+                }],
+                self.get_acp_launch_command(software),
+            ),
             _ => (
                 vec![ModelInfo {
                     model_id: "default".to_string(),
@@ -1525,6 +1561,10 @@ impl LocalAgentCatalog {
                 binary: "grok".into(),
                 args: vec!["agent".to_string(), "stdio".to_string()],
             }),
+            AgentSoftware::AntiGravity => Some(AcpLaunchCommand {
+                binary: "agy".into(),
+                args: vec!["acp".to_string()],
+            }),
             _ => None,
         }
     }
@@ -1548,6 +1588,7 @@ impl LocalAgentCatalog {
             AgentSoftware::Goose,
             AgentSoftware::Grok,
             AgentSoftware::Amp,
+            AgentSoftware::AntiGravity,
         ]
         .iter()
         {
@@ -1701,6 +1742,21 @@ impl LocalAgentCatalog {
                     ],
                     None,
                 ),
+                AgentSoftware::AntiGravity => (
+                    "AntiGravity CLI".to_string(),
+                    "AntiGravity CLI agent with headless, native TUI, and ACP modes.".to_string(),
+                    false,
+                    vec![
+                        AgentCapability::CodeGeneration,
+                        AgentCapability::FileEditing,
+                        AgentCapability::TerminalAccess,
+                        AgentCapability::AutonomousExecution,
+                    ],
+                    Some(AcpLaunchCommand {
+                        binary: "agy".into(),
+                        args: vec!["acp".to_string()],
+                    }),
+                ),
                 _ => (
                     format!("{:?}", software),
                     format!("{} agent", software),
@@ -1775,6 +1831,10 @@ impl LocalAgentCatalog {
             AgentSoftware::Grok => match model.as_str() {
                 "grok-build" => "Grok Build".to_string(),
                 "grok-composer-2.5-fast" => "Grok Composer 2.5 Fast".to_string(),
+                _ => format!("{} {}", base_display_name, model),
+            },
+            AgentSoftware::AntiGravity => match model.as_str() {
+                "default" => "AntiGravity CLI".to_string(),
                 _ => format!("{} {}", base_display_name, model),
             },
             _ => format!("{} {}", base_display_name, model),

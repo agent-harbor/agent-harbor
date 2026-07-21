@@ -561,6 +561,19 @@ mod tests {
         assert_eq!(agent.name(), "grok");
     }
 
+    /// Verifies AntiGravity is exposed by the public agent registry.
+    #[test]
+    fn test_available_agents_includes_agy() {
+        let agents = available_agents();
+        assert!(
+            agents.contains(&"agy"),
+            "available_agents() must include agy"
+        );
+
+        let agent = agent_by_name("agy").expect("agent_by_name(\"agy\") should resolve");
+        assert_eq!(agent.name(), "agy");
+    }
+
     /// Verifies claude() returns agent with correct name.
     #[cfg(feature = "claude")]
     #[test]
