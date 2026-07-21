@@ -1285,6 +1285,159 @@ fn max_open_handles_is_an_atomic_filesystem_wide_limit() {
     assert_eq!(core.stats().open_handles, 0);
 }
 
+/// Storage capacity and I/O failures must be returned to callers instead of
+/// panicking in lazy stream allocation or copy-on-write preparation.
+#[test]
+fn storage_faults_propagate_from_all_write_preparation_paths() {
+    use crate::storage::InMemoryBackend;
+    use crate::testing::mock_storage::{
+        FailureBehavior, MockStorageBackend, eio_error, enospc_error,
+    };
+    use std::io::Write as _;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct FailureLog(PathBuf);
+    impl Drop for FailureLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.0).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.0.display()
+                );
+            }
+        }
+    }
+
+    let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let log_path = log_dir.join(format!(
+        "agentfs-core-storage-fault-propagation-{}-{}.log",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+    ));
+    let mut log = std::fs::File::create(&log_path).unwrap();
+    let _failure_log = FailureLog(log_path);
+
+    let config = FsConfig {
+        enable_ads: true,
+        security: crate::config::SecurityPolicy {
+            enforce_posix_permissions: false,
+            ..crate::config::SecurityPolicy::default()
+        },
+        ..FsConfig::default()
+    };
+    let backend = Arc::new(MockStorageBackend::new(Arc::new(InMemoryBackend::new())));
+    let core = FsCore::new_with_storage(config, backend.clone()).unwrap();
+    let pid = core.register_process(5150, 5150, 0, 0);
+
+    backend.set_behavior(FailureBehavior::AlwaysFail {
+        op: "allocate",
+        error_fn: Arc::new(enospc_error),
+    });
+    assert!(matches!(
+        core.create(&pid, Path::new("/full"), &rw_create()),
+        Err(FsError::NoSpace)
+    ));
+    assert!(matches!(
+        core.getattr(&pid, Path::new("/full")),
+        Err(FsError::NotFound)
+    ));
+    writeln!(
+        log,
+        "create allocation failure returned NoSpace without creating a file"
+    )
+    .unwrap();
+
+    backend.set_behavior(FailureBehavior::AlwaysSucceed);
+    let file = core.create(&pid, Path::new("/file"), &rw_create()).unwrap();
+    core.snapshot_create(Some("cow-write-base")).unwrap();
+
+    backend.set_behavior(FailureBehavior::AlwaysFail {
+        op: "clone_cow",
+        error_fn: Arc::new(eio_error),
+    });
+    assert!(matches!(
+        core.write(&pid, file, 0, b"stable"),
+        Err(FsError::Io(_))
+    ));
+    writeln!(log, "write COW failure returned Io without panicking").unwrap();
+
+    backend.set_behavior(FailureBehavior::AlwaysSucceed);
+    assert_eq!(core.write(&pid, file, 0, b"stable").unwrap(), 6);
+
+    let source = core.create(&pid, Path::new("/source"), &rw_create()).unwrap();
+    assert_eq!(core.write(&pid, source, 0, b"source").unwrap(), 6);
+    core.snapshot_create(Some("cow-copy-base")).unwrap();
+    backend.set_behavior(FailureBehavior::AlwaysFail {
+        op: "clone_cow",
+        error_fn: Arc::new(eio_error),
+    });
+    assert!(matches!(
+        core.copy_file_range(&pid, source, file, 0, 0, 6),
+        Err(FsError::Io(_))
+    ));
+    writeln!(
+        log,
+        "copy_file_range COW failure returned Io without panicking"
+    )
+    .unwrap();
+
+    backend.set_behavior(FailureBehavior::AlwaysFail {
+        op: "write",
+        error_fn: Arc::new(enospc_error),
+    });
+    assert!(matches!(
+        core.write(&pid, file, 6, b"lost"),
+        Err(FsError::NoSpace)
+    ));
+    writeln!(log, "backend write failure returned NoSpace").unwrap();
+
+    backend.set_behavior(FailureBehavior::AlwaysFail {
+        op: "read",
+        error_fn: Arc::new(eio_error),
+    });
+    let mut data = [0_u8; 16];
+    assert!(matches!(
+        core.read(&pid, file, 0, &mut data),
+        Err(FsError::Io(_))
+    ));
+    writeln!(log, "backend read failure returned Io").unwrap();
+
+    backend.set_behavior(FailureBehavior::AlwaysSucceed);
+    let ads = core
+        .open(
+            &pid,
+            Path::new("/file"),
+            &OpenOptions {
+                stream: Some("fault-stream".into()),
+                ..rw()
+            },
+        )
+        .unwrap();
+    backend.set_behavior(FailureBehavior::AlwaysFail {
+        op: "allocate",
+        error_fn: Arc::new(enospc_error),
+    });
+    assert!(matches!(
+        core.fallocate(&pid, ads, FallocateMode::Allocate, 0, 4096),
+        Err(FsError::NoSpace)
+    ));
+    writeln!(
+        log,
+        "lazy stream allocation failure returned NoSpace without panicking"
+    )
+    .unwrap();
+
+    backend.set_behavior(FailureBehavior::AlwaysSucceed);
+    core.close(&pid, ads).unwrap();
+    core.close(&pid, source).unwrap();
+    core.close(&pid, file).unwrap();
+}
+
 /// Verifies readdir_plus returns entries with full attributes.
 #[test]
 fn test_readdir_plus() {

@@ -7803,13 +7803,14 @@ impl FsCore {
 
             match &mut node.kind {
                 NodeKind::File { streams } => {
-                    let entry = streams.entry(stream_name.clone()).or_insert_with(|| {
-                        let new_content_id = self.storage.allocate(&[]).unwrap();
-                        StreamState::new(new_content_id, 0)
-                    });
+                    if !streams.contains_key(&stream_name) {
+                        let new_content_id = self.storage.allocate(&[])?;
+                        streams.insert(stream_name.clone(), StreamState::new(new_content_id, 0));
+                    }
+                    let entry = streams.get_mut(&stream_name).ok_or(FsError::NotFound)?;
 
                     if self.is_content_shared(entry) {
-                        let new_content_id = self.storage.clone_cow(entry.content_id).unwrap();
+                        let new_content_id = self.storage.clone_cow(entry.content_id)?;
                         entry.content_id = new_content_id;
                     }
                     entry.mark_dirty();
@@ -7903,12 +7904,13 @@ impl FsCore {
             let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
             match &mut node.kind {
                 NodeKind::File { streams } => {
-                    let entry = streams.entry(stream_name.clone()).or_insert_with(|| {
-                        let new_content_id = self.storage.allocate(&[]).unwrap();
-                        StreamState::new(new_content_id, 0)
-                    });
+                    if !streams.contains_key(&stream_name) {
+                        let new_content_id = self.storage.allocate(&[])?;
+                        streams.insert(stream_name.clone(), StreamState::new(new_content_id, 0));
+                    }
+                    let entry = streams.get_mut(&stream_name).ok_or(FsError::NotFound)?;
                     if self.is_content_shared(entry) {
-                        let new_content_id = self.storage.clone_cow(entry.content_id).unwrap();
+                        let new_content_id = self.storage.clone_cow(entry.content_id)?;
                         entry.content_id = new_content_id;
                     }
                     entry.mark_dirty();
@@ -8048,7 +8050,7 @@ impl FsCore {
                 NodeKind::File { streams } => {
                     let entry = streams.get_mut(&dst_info.1).ok_or(FsError::NotFound)?;
                     if self.is_content_shared(entry) {
-                        let new_content_id = self.storage.clone_cow(entry.content_id).unwrap();
+                        let new_content_id = self.storage.clone_cow(entry.content_id)?;
                         entry.content_id = new_content_id;
                     }
                     entry.mark_dirty();

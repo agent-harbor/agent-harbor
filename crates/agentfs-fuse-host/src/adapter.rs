@@ -2906,8 +2906,7 @@ impl fuser::Filesystem for AgentFsFuse {
                     stats.f_frsize,
                 );
             }
-            Err(FsError::NotFound) => reply.error(ENOENT),
-            Err(_) => reply.error(EIO),
+            Err(err) => reply.error(errno_from_fs_error(&err)),
         }
     }
 
@@ -3085,7 +3084,7 @@ impl fuser::Filesystem for AgentFsFuse {
                     ?err,
                     "open failed"
                 );
-                reply.error(EIO);
+                reply.error(errno_from_fs_error(&err));
             }
         }
     }
@@ -3209,8 +3208,7 @@ impl fuser::Filesystem for AgentFsFuse {
             Err(FsError::AccessDenied) => reply.error(EACCES),
             Err(FsError::InvalidArgument) => reply.error(EINVAL),
             Err(FsError::Unsupported) => reply.error(ENOSYS),
-            Err(FsError::NotFound) => reply.error(ENOENT),
-            Err(_) => reply.error(EIO),
+            Err(err) => reply.error(errno_from_fs_error(&err)),
         }
     }
 
@@ -3240,8 +3238,7 @@ impl fuser::Filesystem for AgentFsFuse {
                 buf.truncate(bytes_read);
                 reply.data(&buf);
             }
-            Err(FsError::NotFound) => reply.error(ENOENT),
-            Err(_) => reply.error(EIO),
+            Err(err) => reply.error(errno_from_fs_error(&err)),
         }
     }
 
@@ -3524,7 +3521,7 @@ impl fuser::Filesystem for AgentFsFuse {
                     }
                     Err(FsError::NotFound) => reply.error(ENOENT),
                     Err(FsError::NotADirectory) => reply.error(ENOTDIR),
-                    Err(_) => reply.error(EIO),
+                    Err(err) => reply.error(errno_from_fs_error(&err)),
                 }
             }
             ResolvedPath::BranchRoot(branch_id) => {
@@ -3858,10 +3855,7 @@ impl fuser::Filesystem for AgentFsFuse {
                     Err(_) => reply.error(EIO),
                 }
             }
-            Err(FsError::NotFound) => reply.error(ENOENT),
-            Err(FsError::AlreadyExists) => reply.error(EEXIST),
-            Err(FsError::AccessDenied) => reply.error(EACCES),
-            Err(_) => reply.error(EIO),
+            Err(err) => reply.error(errno_from_fs_error(&err)),
         }
     }
 
@@ -4314,10 +4308,7 @@ impl fuser::Filesystem for AgentFsFuse {
 
         match self.core.fsync(&client_pid, handle_id, datasync) {
             Ok(()) => reply.ok(),
-            Err(FsError::AccessDenied) => reply.error(EACCES),
-            Err(FsError::InvalidArgument) => reply.error(EINVAL),
-            Err(FsError::NotFound) => reply.error(ENOENT),
-            Err(_) => reply.error(EIO),
+            Err(err) => reply.error(errno_from_fs_error(&err)),
         }
     }
 
@@ -4546,10 +4537,7 @@ impl fuser::Filesystem for AgentFsFuse {
                 length as u64,
             ) {
                 Ok(()) => reply.ok(),
-                Err(FsError::AccessDenied) => reply.error(EACCES),
-                Err(FsError::InvalidArgument) => reply.error(EINVAL),
-                Err(FsError::Unsupported) => reply.error(libc::ENOTSUP),
-                Err(_) => reply.error(EIO),
+                Err(err) => reply.error(errno_from_fs_error(&err)),
             }
         }
     }
@@ -4602,10 +4590,7 @@ impl fuser::Filesystem for AgentFsFuse {
                     reply.written(bytes as u32);
                 }
             }
-            Err(FsError::AccessDenied) => reply.error(EACCES),
-            Err(FsError::InvalidArgument) => reply.error(EINVAL),
-            Err(FsError::Unsupported) => reply.error(libc::ENOSYS),
-            Err(_) => reply.error(EIO),
+            Err(err) => reply.error(errno_from_fs_error(&err)),
         }
     }
 
@@ -4647,15 +4632,7 @@ impl fuser::Filesystem for AgentFsFuse {
             if let Some(fh_val) = fh {
                 let h = HandleId(fh_val);
                 if let Err(e) = self.core.ftruncate(&client_pid, h, new_size) {
-                    reply.error(match e {
-                        FsError::NotFound => ENOENT,
-                        FsError::AccessDenied => EACCES,
-
-                        FsError::OperationNotPermitted => EPERM,
-                        FsError::InvalidArgument => EINVAL,
-                        FsError::Unsupported => libc::ENOTSUP,
-                        _ => EIO,
-                    });
+                    reply.error(errno_from_fs_error(&e));
                     return;
                 }
                 metadata_changed = true;
@@ -4668,28 +4645,14 @@ impl fuser::Filesystem for AgentFsFuse {
                 match self.branch_open(&client_pid, path, &opts) {
                     Ok(h) => {
                         if let Err(e) = self.core.ftruncate(&client_pid, h, new_size) {
-                            reply.error(match e {
-                                FsError::NotFound => ENOENT,
-                                FsError::AccessDenied => EACCES,
-
-                                FsError::OperationNotPermitted => EPERM,
-                                FsError::InvalidArgument => EINVAL,
-                                FsError::Unsupported => libc::ENOTSUP,
-                                _ => EIO,
-                            });
+                            reply.error(errno_from_fs_error(&e));
                             return;
                         }
                         let _ = self.core.close(&client_pid, h);
                         metadata_changed = true;
                     }
                     Err(e) => {
-                        reply.error(match e {
-                            FsError::NotFound => ENOENT,
-                            FsError::AccessDenied => EACCES,
-
-                            FsError::OperationNotPermitted => EPERM,
-                            _ => EIO,
-                        });
+                        reply.error(errno_from_fs_error(&e));
                         return;
                     }
                 }
@@ -5104,10 +5067,48 @@ mod tests {
     }
 
     #[test]
-    fn readlink_access_denied_uses_shared_errno_mapper() {
+    fn storage_and_handle_errors_use_posix_errnos() {
+        use std::io::Write as _;
+        use std::path::PathBuf;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct FailureLog(PathBuf);
+        impl Drop for FailureLog {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let size = std::fs::metadata(&self.0).map(|meta| meta.len()).unwrap_or(0);
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "test log: {} ({size} bytes)",
+                        self.0.display()
+                    );
+                }
+            }
+        }
+
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let log_path = log_dir.join(format!(
+            "agentfs-fuse-host-errno-mapping-{}-{}.log",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        let mut log = std::fs::File::create(&log_path).unwrap();
+        let _failure_log = FailureLog(log_path);
+
         assert_eq!(errno_from_fs_error(&FsError::AccessDenied), EACCES);
         assert_eq!(errno_from_fs_error(&FsError::NotFound), ENOENT);
         assert_eq!(errno_from_fs_error(&FsError::InvalidArgument), EINVAL);
+        assert_eq!(
+            errno_from_fs_error(&FsError::TooManyOpenFiles),
+            libc::EMFILE
+        );
+        assert_eq!(errno_from_fs_error(&FsError::NoSpace), libc::ENOSPC);
+        assert_eq!(
+            errno_from_fs_error(&FsError::Io(std::io::Error::other("injected"))),
+            EIO
+        );
+        writeln!(log, "AccessDenied=EACCES NotFound=ENOENT InvalidArgument=EINVAL TooManyOpenFiles=EMFILE NoSpace=ENOSPC Io=EIO").unwrap();
     }
 
     #[test]
