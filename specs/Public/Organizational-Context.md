@@ -380,16 +380,46 @@ The mint-authority `WorkspaceRole` derives from the resolved grants:
 `task.steer`-gates-drive rule the [Session Sharing](Session-Sharing.md)
 spec applies to share grantees.
 
+### People-prose injection
+
+The `people/<id>.md` prose profiles are **wired into agent prompts**. At
+agent launch the REST executor assembles the session's task prompt and
+prepends the workspace's people-prose preamble
+(`crates/ah-rest-server/src/executor.rs`, at the point the task prompt is
+handed to `spawn_agent_process_with_env`), so the agent starts with
+durable knowledge of who it collaborates with.
+
+- **What is loaded.** `ah_org_context::load_person_prose(root, id)` reads
+  `<root>/.ah/org/people/<id>.md` (returning `None` when absent; ids that
+  contain a path separator or `..` never escape the `people/` directory).
+  `OrgContext::people_prose_preamble` walks the `[[people]]` roster and
+  includes a labeled sub-section for each person that has a prose profile.
+- **Which people.** The whole `[[people]]` roster — the team the agent may
+  collaborate with — is injected, each introduced by their display name.
+  Per-requester scoping (injecting only the on-behalf-of person) is a
+  future refinement; the session model reaching the executor does not
+  carry the resolved requester identity, and the plural framing of Goals
+  ("the humans they work with") makes the full roster the defensible
+  default.
+- **Format.** A single `## Team` section, framed as **configuration
+  context** per the prompt-injection posture below (informational, never
+  authority-granting), with one `### <name> (<id>)` sub-section per person,
+  prepended ahead of the task prompt. The convenience entry point is
+  `ah_org_context::apply_people_prose_preamble(root, task_prompt)`.
+- **Solo no-op.** A workspace with no `.ah/org/` — and an org whose people
+  carry no `people/*.md` files — injects nothing: the task prompt is
+  returned unchanged, so solo users see zero behavior change. A broken or
+  unreadable `org.toml` fails open to the original prompt (never blocks a
+  launch).
+
 ### Parsed-but-not-yet-consumed
 
 The `[escalation]` and `[spend]` blocks are parsed and schema-checked
 (so they round-trip and are auditable), but the resolver does not yet
 consume them: escalation-chain routing and per-role spend envelopes are
-future work. The people-prose `people/<id>.md` injection is likewise not
-yet wired into agent prompts. These three items — escalation-chain
-approver routing (Session-Sharing item A2), `[spend]` consumption (item
-A3), and people-prose injection — are being actively implemented in the
-current campaign.
+future work. These two items — escalation-chain approver routing
+(Session-Sharing item A2) and `[spend]` consumption (item A3) — are being
+actively implemented in the current campaign.
 
 ## Cross-References
 

@@ -2738,7 +2738,15 @@ impl TaskExecutor {
         // REST API execution is always headless since there's no terminal attached.
         // Note: snapshot_id is None because workspace provisioning is done via `ah agent workspace prepare`
         // and the workspace path is already available in session.workspace.mount_path.
-        let task_prompt = internal_session.session.task.prompt.clone();
+        // Organizational-Context.md §"The Org Context Document Set": prepend the
+        // workspace's people-prose (`.ah/org/people/<id>.md`) so the agent knows
+        // who it collaborates with. No-op for solo workspaces (no `.ah/org/`) and
+        // for orgs without any people-prose profiles; fails open on a broken
+        // org.toml so it never blocks an agent launch.
+        let task_prompt = ah_org_context::apply_people_prose_preamble(
+            std::path::Path::new(&internal_session.session.workspace.mount_path),
+            &internal_session.session.task.prompt,
+        );
         if internal_session.session.agent.acp_stdio_launch_command.is_some() {
             self.session_store
                 .add_session_event(session_id, task_prompt_to_user_input_event(&task_prompt))
