@@ -384,6 +384,15 @@ impl Server {
         state.scheduled_tasks_wakeup_tx = Some(scheduled_tasks_wakeup_tx);
         *state.scheduled_tasks_shutdown_tx.lock().unwrap() = Some(scheduled_tasks_shutdown_tx);
         start_branch_maintenance_worker_from_state(&mut state);
+        // Session-Sharing M11 (WS15): on the real-hosted boot path the cell carries
+        // the commercial share backends (concurrency metering + enforced-SSO gate)
+        // built over the forced-RLS serving pool. Install them into the OSS metering
+        // / grantee-SSO seams via the trait adapters in `hosted_share_backends`. The
+        // OSS / non-hosted path has no `HostedCell`, so both seams stay `None` (the
+        // inert OSS default).
+        if let Some(cell) = hosted_cell.as_ref() {
+            crate::hosted_share_backends::install_share_backends(&mut state, &cell.share_backends);
+        }
         let state = state;
 
         let acp_gateway = AcpGateway::bind(config.acp.clone(), state.clone()).await?;
