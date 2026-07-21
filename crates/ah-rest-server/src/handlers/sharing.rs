@@ -564,11 +564,13 @@ async fn resolve_token(
     Ok(rec)
 }
 
-/// Resolve an external `st` share token for a follower **recording** RPC
-/// (`recording/moments`, `recording/seek`), reusing [`resolve_token`] — the same
-/// fail-closed token authorization the SSE permalink uses (revoked / expired /
-/// session-mismatch all reject). Returns the grant's OWNING tenant context and
-/// the [`RedactionPolicy`] derived from the grant scope, exactly like
+/// Resolve an external `st` share token for a read-only **viewer** surface —
+/// the follower recording RPCs (`recording/moments`, `recording/seek`) and the
+/// M4 completed-view builders (`/diff`, `/snapshots`, `/conversation`,
+/// `/files`) — reusing [`resolve_token`], the same fail-closed token
+/// authorization the SSE permalink uses (revoked / expired / session-mismatch
+/// all reject). Returns the grant's OWNING tenant context and the
+/// [`RedactionPolicy`] derived from the grant scope, exactly like
 /// [`stream_permalink`]: external scope ⇒ [`RedactionPolicy::SecretsOnly`] (or
 /// [`RedactionPolicy::ContentCategory`] when the operator opted extra categories
 /// in via `sharing.redact-categories`), internal ⇒ [`RedactionPolicy::None`].
@@ -577,7 +579,11 @@ async fn resolve_token(
 /// cannot pass a param to downgrade redaction. Streaming/replay is a view
 /// capability, so a valid token of any mode authorizes it (resolved at
 /// [`ShareMode::View`]).
-pub(crate) async fn resolve_recording_share_policy(
+///
+/// Callers authorize the resource (session membership / snapshot access) under
+/// the returned OWNING tenant, not the caller's own tenant — the token is the
+/// authorization.
+pub(crate) async fn resolve_share_view_policy(
     state: &AppState,
     session_id: &str,
     token: &str,
@@ -589,6 +595,69 @@ pub(crate) async fn resolve_recording_share_policy(
     // opted in (`sharing.redact-categories`); internal ⇒ None (owner invariant).
     let policy = external_share_policy(&state.config.sharing, grant_scope.is_external());
     Ok((grant_tenant, policy))
+}
+
+/// Query extractor carrying only the optional `?st=<token>` share token. Used
+/// alongside a handler's typed `Query` (axum re-parses the full query string per
+/// extractor; the typed query ignores the unknown `st` field, and this ignores
+/// the rest). This is the single param every read-only viewer handler consults
+/// to detect an external grant.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ShareTokenQuery {
+    /// The capability share token minted by `POST /sessions/{id}/shares`.
+    #[serde(default)]
+    pub st: Option<String>,
+}
+
+/// The shared scope-resolution seam every session-scoped read-only viewer
+/// surface (`/diff`, `/conversation`, `/files`, and `/snapshots` filtered by a
+/// session) routes through so `?st=` is honored identically.
+///
+/// - With an external `?st=<token>` grant present, the grant IS the
+///   authorization: its OWNING tenant + the un-downgradable external
+///   [`RedactionPolicy`] are returned. The caller then authorizes the resource
+///   (`require_tenant_session` / snapshot access) under that returned tenant —
+///   exactly like [`stream_permalink`] / the recording RPCs.
+/// - With no token, the caller's own tenant + [`RedactionPolicy::None`] are
+///   returned (the owner path, byte-identical and zero-overhead).
+pub(crate) async fn resolve_share_view_scope(
+    state: &AppState,
+    session_id: &str,
+    st_token: Option<&str>,
+    tenant_ctx: &TenantContext,
+) -> ServerResult<(TenantContext, RedactionPolicy)> {
+    match st_token {
+        Some(token) => resolve_share_view_policy(state, session_id, token).await,
+        None => Ok((tenant_ctx.clone(), RedactionPolicy::None)),
+    }
+}
+
+/// Resolve `?st=` for a snapshot addressed by ID (`GET /snapshots/{id}`,
+/// `/snapshots/{id}/diff`). Unlike the session-path surfaces, the grant's
+/// session is not in the request — it is derived from each snapshot's own
+/// `session_id` metadata. Every referenced snapshot MUST belong to the token's
+/// granted session (fail-closed `SessionMismatch` otherwise), so a per-session
+/// external grant cannot fan out to the tenant's other sessions' snapshots. On
+/// success returns the grant's OWNING tenant + external policy; the caller then
+/// authorizes snapshot access under that tenant.
+pub(crate) async fn resolve_snapshot_share_scope(
+    state: &AppState,
+    snapshot_ids: &[&str],
+    token: &str,
+) -> ServerResult<(TenantContext, RedactionPolicy)> {
+    let mut resolved: Option<(TenantContext, RedactionPolicy)> = None;
+    for id in snapshot_ids {
+        // The snapshot's own session is the session the grant must authorize.
+        let meta = state.agentfs_snapshots.get_snapshot(id)?;
+        let session_id = meta.session_id.as_deref().ok_or_else(|| {
+            ServerError::Forbidden(
+                "share token does not authorize this snapshot (no session)".to_string(),
+            )
+        })?;
+        let scope = resolve_share_view_policy(state, session_id, token).await?;
+        resolved = Some(scope);
+    }
+    resolved.ok_or_else(|| ServerError::BadRequest("no snapshot to authorize".to_string()))
 }
 
 fn reject_to_error(rej: TokenRejection) -> ServerError {

@@ -1,41 +1,46 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Redaction milestone **S1** — regression guard for the *honesty* of external
-//! share tokens.
+//! Redaction milestone **S1 → A5** — regression guard for the *honesty* of
+//! external share tokens.
 //!
-//! Invariant this test locks in:
+//! Invariant this test locks in (updated at A5):
 //!
-//!   External share tokens (`st=`) authorize ONLY the sharing handlers + the
-//!   redacted SSE permalink (`/s/{id}?st=`). The un-redacted owner data
-//!   surfaces — `/diff`, `/snapshots`, `/conversation`, `/files`, and
-//!   `/recording/history` — remain owner-tenant-only until a redacting builder
-//!   is wired to external scope (redaction milestone S2/S3).
+//!   An external share token (`st=`) authorizes a REDACTED read of the completed
+//!   viewer surfaces — `/diff`, `/snapshots`, `/conversation`, `/files` — under
+//!   the GRANT's owning tenant (never the caller's), exactly like the redacted
+//!   SSE permalink (`/s/{id}?st=`) and the M13 recording grid. The scope comes
+//!   from the grant record server-side, so a client cannot downgrade it. The raw
+//!   `/recording/history` PTY bytes stay owner-tenant-only (gated, never scrubbed).
 //!
-//! Why it matters: `stream_permalink` streams external (`view`) shares with
-//! `redact = grant_scope.is_external()`, so the permalink is safe to expose to
-//! *Anyone with the link*. The other data surfaces authorize via
-//! `require_tenant_session` (the caller's tenant must OWN the session) and have
-//! NO redaction plumbing on the external-scope path. If a future change wired
-//! the `st` token into any of them WITHOUT a redacting builder, an external
-//! grantee would exfiltrate un-redacted secrets. This test fails loudly if that
-//! happens.
+//! Why it matters: an external grant is "Anyone with the link", so every byte it
+//! can reach MUST be scrubbed (secrets always; whole content categories when the
+//! operator opted in). Before A5 these four builders passed `RedactionPolicy::None`
+//! on the external path, so the `st` token was deliberately kept OUT of them.
+//! A5 wires the grant-derived policy through each `..._scoped` seam. This test
+//! proves three things at once:
+//!
+//!   1. an external `st` grant (presented with *any* authenticated JWT — here a
+//!      NON-owner tenant B, since the grant, not the JWT, authorizes the session)
+//!      NOW reaches these surfaces and the response is redacted;
+//!   2. the SAME caller WITHOUT the token is refused (owner-tenant-only auth);
+//!   3. the owner (their own tenant, no token) still sees the un-redacted view.
+//!
+//! The `st`-token-ALONE (no JWT) path is STILL rejected (401) by the tenant
+//! middleware before any handler runs — an external audience must present an
+//! authenticated identity in addition to the link, and the grant supplies the
+//! session authority.
 //!
 //! The test runs over the REAL HTTP router in **MultiTenant** mode (single-user
 //! collapses every caller to the default tenant, so tenant isolation is only
-//! genuinely exercised in multi-tenant): a session is owned by tenant A, an
-//! external `view` grant is minted on it, and each owner-only surface is probed
-//! with the `st` token but WITHOUT tenant A's authority — first with no JWT
-//! (the tenant middleware rejects `st`-only callers with 401), then with a
-//! tenant **B** JWT (the handler's `require_tenant_session` rejects the
-//! non-owning tenant). The positive control proves the same token DOES stream
-//! the intended surface (`/s/{id}?st=` → 200) and that the external stream is
-//! redacted.
+//! genuinely exercised in multi-tenant).
 //!
 //! References:
-//! - crates/ah-rest-server/src/handlers/sharing.rs (`stream_permalink`,
-//!   `resolve_shared` — the only `st` consumers)
-//! - crates/ah-rest-server/src/handlers/sessions.rs (`require_tenant_session`)
+//! - crates/ah-rest-server/src/handlers/sharing.rs (`resolve_share_view_scope`,
+//!   `resolve_share_view_policy`, `resolve_snapshot_share_scope`, `stream_permalink`)
+//! - crates/ah-rest-server/src/handlers/sessions.rs (`get_session_diff`,
+//!   `export_conversation`, `list_session_files`, `read_session_file_content`)
+//! - crates/ah-rest-server/src/handlers/snapshots.rs (`list_snapshots`)
 //! - specs/Public/Session-Sharing.md §"Access Control"
 //!
 //! @tag session-sharing redaction security e2e
@@ -44,6 +49,8 @@ mod common;
 
 use std::sync::Arc;
 use std::{collections::HashMap, net::TcpListener, time::Duration};
+#[cfg(unix)]
+use std::{path::Path as StdPath, process::Command};
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
@@ -199,6 +206,18 @@ fn create_owned_session(
     tenant_id: &str,
     prompt: &str,
 ) -> (String, TenantKey) {
+    create_owned_session_at(mock_control, tenant_id, prompt, "/tmp")
+}
+
+/// Like [`create_owned_session`] but pins the session's workspace `mount_path`,
+/// so a test can point it at a real git worktree and drive the completed-view
+/// `/diff` / `/files` builders over actual content.
+fn create_owned_session_at(
+    mock_control: &MockControlState,
+    tenant_id: &str,
+    prompt: &str,
+    mount_path: &str,
+) -> (String, TenantKey) {
     let session_id = Uuid::new_v4().to_string();
     let tenant_key = TenantKey::new(tenant_id.to_string(), None);
 
@@ -229,7 +248,7 @@ fn create_owned_session(
         },
         workspace: WorkspaceInfo {
             snapshot_provider: "git".to_string(),
-            mount_path: "/tmp".to_string(),
+            mount_path: mount_path.to_string(),
             host: None,
             devcontainer_details: None,
             snapshot_preference: vec![],
@@ -355,17 +374,16 @@ async fn collect_sse_messages(
     messages
 }
 
-/// The S1 honesty guard. See the module doc comment for the invariant.
+/// The S1 → A5 honesty guard. See the module doc comment for the invariant.
 #[tokio::test]
 #[serial(m9_sse)]
-async fn external_share_token_cannot_reach_owner_only_surfaces() {
+async fn external_share_token_reaches_redacted_surfaces() {
     let (base, handle, _sock, mock_control, _stub) = spawn_multi_tenant_server().await;
     let client = Client::new();
 
     // (1) A session owned by tenant A, whose prompt AND event stream carry
-    // recognizable secrets. If a future bug wired `st` into an owner-only
-    // surface, those secrets would leak verbatim (the owner-only handlers have
-    // NO redaction on the external path).
+    // recognizable secrets. An external grantee may now reach the completed-view
+    // surfaces, so every one of those bytes MUST be scrubbed for them.
     let (session_id, tenant_a_key) = create_owned_session(
         &mock_control,
         TENANT_A,
@@ -402,9 +420,9 @@ async fn external_share_token_cannot_reach_owner_only_surfaces() {
     );
     let token = minted["token"].as_str().expect("share token").to_string();
 
-    // (3) The owner-only, un-redacted data surfaces. Each is probed with the
-    // `st` token but without tenant A's authority.
-    let session_scoped: Vec<(&str, String)> = vec![
+    // The completed-view surfaces the grant now redacts, plus the still
+    // owner-only raw `/recording/history` bytes, probed with the `st` token.
+    let with_token: Vec<(&str, String)> = vec![
         (
             "diff",
             format!("{}/api/v1/sessions/{}/diff?st={}", base, session_id, token),
@@ -428,88 +446,168 @@ async fn external_share_token_cannot_reach_owner_only_surfaces() {
             ),
         ),
     ];
-    // `/snapshots` is tenant-scoped by query, not by path; it is listed in the
-    // owner-only set. It is probed separately because a wrong-tenant caller sees
-    // its OWN (empty) list rather than a 404.
+    // `/snapshots` is scoped by query (`session_id`), not by path. The grant
+    // binds the token to that session, so a grantee MUST pass it.
     let snapshots_url = format!(
-        "{}/api/v1/snapshots?st={}&session_id={}",
+        "{}/api/v1/snapshots?st={}&sessionId={}",
         base, token, session_id
     );
 
     let leaks = |body: &str| body.contains(AWS_KEY) || body.contains(GITHUB_TOKEN);
 
-    // (3a) NO JWT — the `st` token is not consulted by the tenant middleware, so
-    // an `st`-only caller is rejected (401) before any handler runs. This is the
-    // load-bearing guard: the share token ALONE cannot reach these surfaces.
-    for (name, url) in &session_scoped {
+    // (3a) `st`-ALONE (no JWT) is STILL rejected (401) by the tenant middleware
+    // before any handler runs — the link alone is not an authenticated identity.
+    for (name, url) in &with_token {
         let resp = client.get(url).send().await.expect("no-jwt request");
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         assert_eq!(
             status,
             reqwest::StatusCode::UNAUTHORIZED,
-            "SECURITY: `st`-only (no JWT) reached owner-only /{name} (status {status}); \
-             an external share token must NOT authorize this surface. body={body}"
+            "SECURITY: `st`-only (no JWT) must be rejected on /{name} (status {status}); body={body}"
         );
         assert!(
             !leaks(&body),
-            "SECURITY: owner-only /{name} leaked a secret to an `st`-only caller: {body}"
+            "SECURITY: /{name} leaked a secret to an `st`-only caller: {body}"
         );
     }
     {
         let resp = client.get(&snapshots_url).send().await.expect("no-jwt snapshots");
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
         assert_eq!(
-            status,
+            resp.status(),
             reqwest::StatusCode::UNAUTHORIZED,
-            "SECURITY: `st`-only (no JWT) reached owner-only /snapshots (status {status}); body={body}"
+            "SECURITY: `st`-only (no JWT) must be rejected on /snapshots"
         );
-        assert!(
-            !leaks(&body),
-            "SECURITY: owner-only /snapshots leaked a secret to an `st`-only caller: {body}"
-        );
+        let body = resp.text().await.unwrap_or_default();
+        assert!(!leaks(&body));
     }
 
-    // (3b) A DIFFERENT tenant's JWT (tenant B) — the middleware admits the valid
-    // JWT, but the handler's `require_tenant_session` refuses a session tenant B
-    // does not own. It must NOT return tenant A's data.
-    for (name, url) in &session_scoped {
+    // (3b) A wrong-tenant JWT (tenant B) WITHOUT the token is refused — the grant,
+    // not the JWT, is what authorizes tenant A's session. Probe token-less URLs.
+    let notoken: Vec<(&str, String)> = vec![
+        (
+            "diff",
+            format!("{}/api/v1/sessions/{}/diff", base, session_id),
+        ),
+        (
+            "conversation",
+            format!("{}/api/v1/sessions/{}/conversation", base, session_id),
+        ),
+        (
+            "files",
+            format!("{}/api/v1/sessions/{}/files", base, session_id),
+        ),
+    ];
+    for (name, url) in &notoken {
         let resp = client
             .get(url)
             .header("Authorization", format!("Bearer {}", token_b))
             .send()
             .await
-            .expect("tenant-b request");
+            .expect("tenant-b no-token request");
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         assert_ne!(
             status,
             reqwest::StatusCode::OK,
-            "SECURITY: tenant B + `st` reached owner-only /{name} (status {status}); \
-             a non-owning tenant must NOT read tenant A's data. body={body}"
+            "SECURITY: tenant B WITHOUT the token reached /{name} (status {status}); body={body}"
         );
         assert!(
             matches!(status.as_u16(), 401 | 403 | 404),
-            "owner-only /{name} for a wrong-tenant caller should be 401/403/404; got {status}"
+            "tenant B WITHOUT token on /{name} should be 401/403/404; got {status}"
         );
         assert!(
             !leaks(&body),
-            "SECURITY: owner-only /{name} leaked tenant A's secret to tenant B: {body}"
+            "SECURITY: /{name} leaked tenant A's secret to tenant B: {body}"
         );
     }
+
+    // (3c) The external grant NOW REACHES `/conversation` REDACTED. `/conversation`
+    // renders tenant A's prompt (which carries a secret) — the grantee (tenant B
+    // JWT + `st`) gets a 200 with the secret scrubbed; the owner (tenant A, no
+    // token) still sees it. This is the concrete "external now reaches redacted"
+    // proof for a session-scoped completed-view surface.
     {
-        // Snapshots: tenant B sees its OWN (empty) list, never tenant A's data.
+        let url = format!(
+            "{}/api/v1/sessions/{}/conversation?st={}",
+            base, session_id, token
+        );
+        let resp = client
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", token_b))
+            .send()
+            .await
+            .expect("grantee conversation");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::OK,
+            "external grant must reach /conversation (200) under the grant's tenant"
+        );
+        let body = resp.text().await.unwrap_or_default();
+        assert!(
+            !leaks(&body),
+            "SECURITY: external /conversation MUST scrub the planted secrets; got {body}"
+        );
+
+        // Owner (tenant A, no token) sees the un-redacted prompt.
+        let owner_url = format!("{}/api/v1/sessions/{}/conversation", base, session_id);
+        let owner = client
+            .get(&owner_url)
+            .header("Authorization", format!("Bearer {}", token_a))
+            .send()
+            .await
+            .expect("owner conversation");
+        assert_eq!(owner.status(), reqwest::StatusCode::OK);
+        let owner_body = owner.text().await.unwrap_or_default();
+        assert!(
+            owner_body.contains(GITHUB_TOKEN),
+            "owner's own /conversation MUST keep the secret (None policy); got {owner_body}"
+        );
+    }
+
+    // (3d) The external grant reaches `/snapshots` (200, its own empty list under
+    // the grant's tenant) without leaking — the auth wiring is live.
+    {
         let resp = client
             .get(&snapshots_url)
             .header("Authorization", format!("Bearer {}", token_b))
             .send()
             .await
-            .expect("tenant-b snapshots");
+            .expect("grantee snapshots");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::OK,
+            "external grant must reach /snapshots (200) under the grant's tenant"
+        );
         let body = resp.text().await.unwrap_or_default();
+        assert!(!leaks(&body), "external /snapshots leaked a secret: {body}");
+    }
+
+    // (3e) `/recording/history` stays OWNER-ONLY: the raw PTY byte stream is not
+    // scrubbable, so it is gated, never served to an external audience. A grantee
+    // (tenant B JWT + `st`) is refused because `recording_history` does not
+    // consult the token — it requires the caller to OWN the session.
+    {
+        let url = format!(
+            "{}/api/v1/sessions/{}/recording/history?st={}",
+            base, session_id, token
+        );
+        let resp = client
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", token_b))
+            .send()
+            .await
+            .expect("grantee recording history");
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        assert_ne!(
+            status,
+            reqwest::StatusCode::OK,
+            "SECURITY: `/recording/history` must stay owner-only; grantee got {status}"
+        );
         assert!(
             !leaks(&body),
-            "SECURITY: /snapshots leaked tenant A's secret to tenant B: {body}"
+            "raw recording history leaked a secret: {body}"
         );
     }
 
@@ -722,6 +820,200 @@ async fn content_category_file_paths_redacts_external_but_owner_keeps_path() {
     assert!(
         !ext2.contains(AWS_KEY),
         "secrets are ALWAYS scrubbed for an external audience; got {ext2}"
+    );
+    handle2.abort();
+}
+
+/// Initialize a git worktree at `dir` with `deploy.sh` committed benign, then a
+/// working-tree change that adds a line carrying `secret`. `git diff HEAD` /
+/// `status` then surface `deploy.sh` as modified with the secret in the hunk —
+/// exactly the content the completed-view `/diff` / `/files` builders read.
+#[cfg(unix)]
+fn seed_git_worktree(dir: &StdPath, secret: &str) {
+    let run = |args: &[&str]| {
+        let ok = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("run git")
+            .success();
+        assert!(ok, "git {args:?} failed");
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test"]);
+    std::fs::write(dir.join("deploy.sh"), "echo start\n").expect("write base");
+    run(&["add", "-A"]);
+    run(&["commit", "-q", "-m", "base"]);
+    // Working-tree change (uncommitted) introduces the secret into the diff.
+    std::fs::write(
+        dir.join("deploy.sh"),
+        format!("echo start\nexport AWS_KEY={secret}\n"),
+    )
+    .expect("write secret change");
+}
+
+/// A5 per-endpoint content redaction over REAL git-worktree content: an external
+/// grantee (tenant B JWT + `st`) reaches `/diff`, `/files`, and `/files/content`
+/// with the planted secret scrubbed, while the owner (no token) sees it; and the
+/// operator `file_paths` opt-in escalates the path to `[FILE_PATH_REDACTED]`.
+#[cfg(unix)]
+#[tokio::test]
+#[serial(m9_sse)]
+async fn external_grant_redacts_diff_files_and_content() {
+    let client = Client::new();
+    let token_a = create_jwt_token(TENANT_A);
+    let token_b = create_jwt_token(TENANT_B);
+
+    // ── secrets-only default: secret scrubbed, path structure visible ──────────
+    let repo = tempfile::tempdir().expect("repo dir");
+    seed_git_worktree(repo.path(), AWS_KEY);
+
+    let (base, handle, _sock, mock_control, _stub) = spawn_multi_tenant_server().await;
+    let (session_id, _tenant_a_key) = create_owned_session_at(
+        &mock_control,
+        TENANT_A,
+        "content redaction",
+        &repo.path().to_string_lossy(),
+    );
+    let minted = mint(
+        &client,
+        &base,
+        &token_a,
+        &session_id,
+        json!({ "mode": "view", "scope": "anyone_with_link" }),
+    )
+    .await;
+    let token = minted["token"].as_str().expect("token").to_string();
+
+    // Owner sees the real secret in the diff (None policy).
+    let owner_diff = client
+        .get(format!("{}/api/v1/sessions/{}/diff", base, session_id))
+        .header("Authorization", format!("Bearer {}", token_a))
+        .send()
+        .await
+        .expect("owner diff");
+    assert_eq!(owner_diff.status(), reqwest::StatusCode::OK);
+    let owner_diff_body = owner_diff.text().await.unwrap_or_default();
+    assert!(
+        owner_diff_body.contains(AWS_KEY),
+        "owner /diff MUST show the real secret; got {owner_diff_body}"
+    );
+
+    // Grantee (tenant B JWT + st) reaches /diff REDACTED.
+    let ext_diff = client
+        .get(format!(
+            "{}/api/v1/sessions/{}/diff?st={}",
+            base, session_id, token
+        ))
+        .header("Authorization", format!("Bearer {}", token_b))
+        .send()
+        .await
+        .expect("grantee diff");
+    assert_eq!(
+        ext_diff.status(),
+        reqwest::StatusCode::OK,
+        "external grant must reach /diff (200) under the grant's tenant"
+    );
+    let ext_diff_body = ext_diff.text().await.unwrap_or_default();
+    assert!(
+        !ext_diff_body.contains(AWS_KEY),
+        "SECURITY: external /diff MUST scrub the secret in the hunk; got {ext_diff_body}"
+    );
+    assert!(
+        ext_diff_body.contains("deploy.sh"),
+        "secrets-only external /diff keeps the (non-secret) file path; got {ext_diff_body}"
+    );
+
+    // Grantee /files: path visible, no secret.
+    let ext_files = client
+        .get(format!(
+            "{}/api/v1/sessions/{}/files?st={}",
+            base, session_id, token
+        ))
+        .header("Authorization", format!("Bearer {}", token_b))
+        .send()
+        .await
+        .expect("grantee files");
+    assert_eq!(ext_files.status(), reqwest::StatusCode::OK);
+    let ext_files_body = ext_files.text().await.unwrap_or_default();
+    assert!(
+        !ext_files_body.contains(AWS_KEY),
+        "external /files leaked a secret: {ext_files_body}"
+    );
+    assert!(
+        ext_files_body.contains("deploy.sh"),
+        "secrets-only external /files keeps the path; got {ext_files_body}"
+    );
+
+    // Grantee /files/content: the raw body is scrubbed (git-worktree fallback,
+    // now redaction-aware).
+    let ext_content = client
+        .get(format!(
+            "{}/api/v1/sessions/{}/files/content/deploy.sh?st={}",
+            base, session_id, token
+        ))
+        .header("Authorization", format!("Bearer {}", token_b))
+        .send()
+        .await
+        .expect("grantee file content");
+    assert_eq!(
+        ext_content.status(),
+        reqwest::StatusCode::OK,
+        "external grant must reach /files/content (200)"
+    );
+    let ext_content_body = ext_content.text().await.unwrap_or_default();
+    assert!(
+        !ext_content_body.contains(AWS_KEY),
+        "SECURITY: external raw file body MUST be scrubbed; got {ext_content_body}"
+    );
+    handle.abort();
+
+    // ── file_paths opt-in ON: the path escalates to the category placeholder ───
+    let sharing_on = ah_config_types::sharing::SharingConfig {
+        redact_categories: ah_config_types::sharing::RedactCategories {
+            file_paths: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let repo2 = tempfile::tempdir().expect("repo dir 2");
+    seed_git_worktree(repo2.path(), AWS_KEY);
+    let (base2, handle2, _sock2, mc2, _stub2) =
+        spawn_multi_tenant_server_with_sharing(sharing_on).await;
+    let (session_id2, _k2) = create_owned_session_at(
+        &mc2,
+        TENANT_A,
+        "path category",
+        &repo2.path().to_string_lossy(),
+    );
+    let minted2 = mint(
+        &client,
+        &base2,
+        &token_a,
+        &session_id2,
+        json!({ "mode": "view", "scope": "anyone_with_link" }),
+    )
+    .await;
+    let token2 = minted2["token"].as_str().expect("token2").to_string();
+    let ext_files2 = client
+        .get(format!(
+            "{}/api/v1/sessions/{}/files?st={}",
+            base2, session_id2, token2
+        ))
+        .header("Authorization", format!("Bearer {}", token_b))
+        .send()
+        .await
+        .expect("grantee files category");
+    assert_eq!(ext_files2.status(), reqwest::StatusCode::OK);
+    let ext_files2_body = ext_files2.text().await.unwrap_or_default();
+    assert!(
+        ext_files2_body.contains("[FILE_PATH_REDACTED]"),
+        "external /files MUST category-redact the path when opted in; got {ext_files2_body}"
+    );
+    assert!(
+        !ext_files2_body.contains(AWS_KEY),
+        "secrets are ALWAYS scrubbed; got {ext_files2_body}"
     );
     handle2.abort();
 }

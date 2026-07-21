@@ -333,7 +333,7 @@
 *** Deliverables
     - [X] Viewer shell: reuses the owner's timeline/diff components with all interactive affordances hidden and a "viewing a shared session" banner. The connected =ActivityTimeline= wrapper gained a =readOnly= mode that suppresses branch-insertion points and the hero "stop" control (no =onBranch= / =onHeroStop= reach the shared timeline view); =SharedSessionView= composes it with the reused =ModifiedFiles= / =FileDiff= diff components and the banner, and never mounts =InstructionsCard= or the Manager popup. (=webui/app/src/components/task-details/SharedSessionView.tsx=, =ActivityTimeline.tsx=; route =webui/app/src/routes/(app)/shared/[id].tsx=.)
     - [X] Live view over =GET /api/v1/sessions/{id}/events?after== with start-of-history replay for late joiners. The server SSE handler already replays history filtered by the durable 1-based cursor then chains the live broadcast (tail); the viewer subscribes through the existing SSE manager. Proven e2e over the real event stream. (=crates/ah-rest-server/src/handlers/sessions.rs= =stream_session_events=.)
-    - [ ] Completed view over AHR replay + =/conversation=, =/diff=, =/snapshots=. A terminated session replays its full recorded history through the *same* reused timeline components over the SSE stream (redaction-filtered), but wiring the content-redaction filter into the =/conversation= / =/diff= / =/snapshots= / =/files= payloads' =..._scoped= seams (they still pass =RedactionPolicy::None=) and adding a dedicated scrub/seek replay control beyond the existing timeline scrubber is Outstanding Task item A5.
+    - [X] Completed view over AHR replay + =/conversation=, =/diff=, =/snapshots=. A terminated session replays its full recorded history through the *same* reused timeline components over the SSE stream (redaction-filtered). The content-redaction filter is now wired through the =/conversation= / =/diff= / =/snapshots= / =/files= payloads' =..._scoped= seams (item A5): each public handler resolves =?st=<token>= via =resolve_share_view_scope= / =resolve_snapshot_share_scope= (=handlers/sharing.rs=), authorizing the read under the GRANT's owning tenant and deriving the un-downgradable external =RedactionPolicy= from the grant record (secrets-only by default; whole content categories when the operator opted in), then calls the redacting =..._scoped= builder — exactly like =stream_permalink= / the M13 recording grid. Raw file bodies are governed by the =file_content= category (secrets always; full-body =[FILE_CONTENT_REDACTED]= only on opt-in), and the executor/git-worktree raw-body fallbacks are fail-closed for external callers. Owner/no-token reads stay =RedactionPolicy::None= (byte-identical). The remaining follow-up is a dedicated scrub/seek replay control beyond the existing timeline scrubber (UI). (=crates/ah-rest-server/src/handlers/{sessions,snapshots,sharing}.rs=; guard =tests/session_sharing_redaction_honesty.rs=.)
     - [X] Content-redaction filter (secrets/credentials, optional tool-output/path redaction) applied for grantee callers without affecting the owner's view. Implemented at the server layer so it is enforced regardless of client: a shared/grantee request (=?view=shared=) has every string leaf of each public event payload scrubbed by the reusable filter; the owner's stream (no param) is untouched. Consolidates the platform's canonical secret patterns. (=crates/ah-rest-api-contract/src/redaction.rs=; wired in =sessions.rs= =public_session_event_json_scoped= / =viewer_scope_redacts= on the SSE stream and events history.)
     - [X] Scenario-format events: =viewerAttach= / =viewerDetach= (mode live|completed) drive real viewer connections; =assert.redacted= asserts a grantee stream omits secrets. Added as new =TimelineEvent= variants + =ViewerMode= + =RedactedAssertion=, with the four exhaustive playback/translation matches updated. (=crates/ah-scenario-format/src/model.rs=, =playback.rs=; =crates/mock-agent/src/executor.rs=.)
 
@@ -368,23 +368,30 @@
       content categories (file paths / tool output / file content) via the
       =sharing.redact-categories= opt-in (default off), which the
       =ContentCategory= structural pass in =redaction.rs= honors field-by-field.
-      **Remaining item A5 (open):** the =/sessions/{id}/conversation=, =/diff=,
-      =/snapshots=, and =/files= builders each carry a =..._scoped= redacting seam but
-      their *public* handlers still pass =RedactionPolicy::None= (owner-only) — e.g.
-      =get_session_diff= → =get_session_diff_scoped(…, RedactionPolicy::None)= and
-      =list_snapshots= → =list_snapshots_scoped(…, RedactionPolicy::None)=
-      (=crates/ah-rest-server/src/handlers/sessions.rs=, =handlers/snapshots.rs=). Wiring
-      the external/grantee scope through these seams (the way the SSE stream + M13 grid
-      already are) is the open A5 work.
+      **Item A5 (resolved):** the =/sessions/{id}/conversation=, =/diff=,
+      =/snapshots=, and =/files= public handlers now WIRE the external/grantee scope
+      through their =..._scoped= redacting seams (the way the SSE stream + M13 grid
+      already do). Each takes the =?st=<token>= param and resolves it via
+      =resolve_share_view_scope= (session-path surfaces) or =resolve_snapshot_share_scope=
+      (snapshot-by-id), which reuse the same fail-closed token authorization as
+      =stream_permalink= (renamed =resolve_recording_share_policy= → =resolve_share_view_policy=):
+      a valid external grant authorizes the read under the GRANT's OWNING tenant and
+      derives the un-downgradable external =RedactionPolicy= from the grant record, so
+      =get_session_diff= → =get_session_diff_scoped(…, policy)=,
+      =list_snapshots= → =list_snapshots_scoped(&grant_tenant, …, policy)= (forced to the
+      granted session), etc. Owner/no-token reads stay =RedactionPolicy::None= (byte-identical).
+      (=crates/ah-rest-server/src/handlers/{sessions,snapshots,sharing}.rs=; guard
+      =tests/session_sharing_redaction_honesty.rs=.)
       **Raw recording bytes stay owner-only:** an external seek is GRID-ONLY
       (=include_events=false=) — the base64 PTY byte stream is never served
       externally and is *not* byte-scrubbed (byte-level secret scrubbing is
       unreliable), which resolves the AHR raw-byte scrubbing gap by gating rather
-      than scrubbing. The =/sessions/{id}/conversation=, =/diff=, =/snapshots=,
-      and =/files= builders carry the same redaction plumbing (each has a
-      =..._scoped= redacting seam) but remain owner-only until externally wired,
-      and adding a dedicated scrubbable/seekable completed-replay control beyond
-      the existing timeline scrubber is follow-up work.
+      than scrubbing; =/recording/history= likewise stays owner-only. Raw file
+      bodies from =/files/content= are governed by the =file_content= category
+      (secrets always scrubbed; full-body =[FILE_CONTENT_REDACTED]= only on opt-in),
+      and the executor/git-worktree raw-body fallbacks are fail-closed for external
+      callers. The remaining follow-up is a dedicated scrubbable/seekable
+      completed-replay control beyond the existing timeline scrubber (UI).
     - **Capability-token gating of the shared scope.** For M4 the redaction
       scope is selected by an explicit =?view=shared= request parameter so the
       filter is exercisable with an authenticated caller. The M6 permalink /
@@ -396,8 +403,10 @@
       (=crates/ah-rest-server/src/grantee_resolver.rs=, =DefaultGranteeResolver=)
       resolves an authenticated principal → person → project-scoped =org.toml=
       grants (org-context S1–S4), replacing the earlier =x-ah-*= request-header seams
-      (which were removed). What remains for M4 is threading that resolved external
-      scope through the four completed-view builders' =..._scoped= seams — item A5 above.
+      (which were removed). That resolved external scope is now threaded through the
+      four completed-view builders' =..._scoped= seams (item A5 above, resolved), so a
+      grantee reaches =/conversation=, =/diff=, =/snapshots=, and =/files= redacted and
+      can never downgrade to the owner's unredacted view.
 
 ** M5: Base-URL and Custom-Domain Configuration
    :PROPERTIES:

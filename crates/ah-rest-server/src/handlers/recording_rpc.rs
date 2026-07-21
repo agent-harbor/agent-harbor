@@ -94,7 +94,7 @@ async fn recording_redaction_policy(
             // fail-closed authorizes the `st` grant and derives the un-downgradable
             // external policy from the grant scope.
             let (grant_tenant, policy) =
-                crate::handlers::sharing::resolve_recording_share_policy(state, session_id, token)
+                crate::handlers::sharing::resolve_share_view_policy(state, session_id, token)
                     .await?;
             // Authorize session membership under the grant's owning tenant.
             require_tenant_session(state, &grant_tenant, session_id).await?;
