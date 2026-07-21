@@ -1,0 +1,13 @@
+{
+  "id": "ci-watch",
+  "version": "0.1.0",
+  "experimental": true,
+  "main": "index.mjs",
+  "surfaces": ["web"],
+  "consumes": [{ "interface": "ci.provider", "version": "^1", "cardinality": "many" }],
+  "contributes": {
+    "panels": [{ "id": "ci-events", "title": "Live CI Events" }],
+    "inboxItems": [{ "id": "ci-event", "kinds": ["run.started", "run.completed", "job.completed"] }]
+  },
+  "capabilities": { "data": ["read"] }
+}

@@ -36,6 +36,14 @@ function durationMs(startIso, endIso) {
   return Number.isFinite(d) && d >= 0 ? d : undefined;
 }
 
+/** Normalize a GitHub Actions webhook `repository` object to the frozen RepoRef. */
+export function normalizeRepo(raw) {
+  const owner = raw.owner?.login ?? raw.full_name?.split('/')[0];
+  const ref = { provider: 'github', owner, name: raw.name };
+  if (raw.id != null) ref.id = String(raw.id);
+  return ref;
+}
+
 export function normalizeRun(raw, repo) {
   const startedAt = raw.run_started_at ?? raw.created_at;
   const completedAt = raw.status === 'completed' ? raw.updated_at : undefined;
@@ -93,6 +101,39 @@ export function currentStatusFromRuns(runs, ref) {
   }
   out.sort((a, b) => String(a.project).localeCompare(String(b.project)));
   return out;
+}
+
+/**
+ * Normalize a RECORDED GitHub Actions **webhook** payload (F3 Round 2) into frozen
+ * `ci.provider@1` `CiEvent`s (see specs/Public/Forge-CI-Provider-Contracts.md
+ * §Events). Pure — no I/O, no token. Delivered by GitHub with
+ * `X-GitHub-Event: workflow_run` / `workflow_job`. Returns the payload's `repo`
+ * (from `repository`, for subscription matching) plus the emitted events:
+ *
+ *   - `workflow_run` `completed`               → `run.completed` (final conclusion);
+ *   - `workflow_run` `requested`/`in_progress` → `run.started` (queued/running);
+ *   - `workflow_job` `completed`               → `job.completed` (with duration).
+ *
+ * Anything else (a non-completed job, an unmodeled event) yields an empty `events`
+ * list — the payload is dropped, not an error. Reuses the SAME `normalizeRun` /
+ * `normalizeJob` that pin the REST golden, so push and pull emit the identical shape.
+ */
+export function normalizeWebhookEvent(eventType, payload) {
+  const repo = payload?.repository ? normalizeRepo(payload.repository) : undefined;
+  const events = [];
+  if (eventType === 'workflow_run' || payload?.workflow_run) {
+    const wr = payload.workflow_run ?? {};
+    const run = normalizeRun(wr, repo);
+    if (payload.action === 'completed') events.push({ kind: 'run.completed', run });
+    else if (payload.action === 'requested' || payload.action === 'in_progress')
+      events.push({ kind: 'run.started', run });
+  } else if (eventType === 'workflow_job' || payload?.workflow_job) {
+    const wj = payload.workflow_job ?? {};
+    if (payload.action === 'completed') {
+      events.push({ kind: 'job.completed', job: normalizeJob(wj, wj.run_id, wj.workflow_name) });
+    }
+  }
+  return { repo, events };
 }
 
 /** Parse one `.ah/metrics/*.jsonl` blob into validated MetricRecords. */

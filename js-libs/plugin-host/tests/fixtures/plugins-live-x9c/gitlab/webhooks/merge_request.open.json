@@ -1,0 +1,25 @@
+{
+  "object_kind": "merge_request",
+  "event_type": "merge_request",
+  "user": { "id": 41, "username": "frank", "name": "Frank Ort" },
+  "project": {
+    "id": 456,
+    "name": "core",
+    "namespace": "acme",
+    "path_with_namespace": "acme/core",
+    "web_url": "https://gitlab.com/acme/core"
+  },
+  "object_attributes": {
+    "id": 9001,
+    "iid": 5,
+    "title": "Add pagination",
+    "state": "opened",
+    "action": "open",
+    "url": "https://gitlab.com/acme/core/-/merge_requests/5",
+    "created_at": "2026-07-14 09:00:00 UTC",
+    "updated_at": "2026-07-14 09:00:00 UTC",
+    "source_branch": "feature/pagination",
+    "target_branch": "main"
+  },
+  "reviewers": [{ "id": 43, "username": "grace", "name": "Grace Hopper" }]
+}

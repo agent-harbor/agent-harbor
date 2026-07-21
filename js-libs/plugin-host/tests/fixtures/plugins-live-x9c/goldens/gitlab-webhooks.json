@@ -1,0 +1,83 @@
+{
+  "merge_request.open": {
+    "event": "Merge Request Hook",
+    "repo": { "provider": "gitlab", "owner": "acme", "name": "core", "id": "456" },
+    "events": [
+      {
+        "kind": "pr.opened",
+        "pr": {
+          "number": 5,
+          "title": "Add pagination",
+          "url": "https://gitlab.com/acme/core/-/merge_requests/5",
+          "author": { "login": "frank", "kind": "human", "displayName": "Frank Ort" },
+          "state": "open",
+          "createdAt": "2026-07-14T09:00:00Z",
+          "updatedAt": "2026-07-14T09:00:00Z",
+          "reviewDecision": "pending",
+          "requestedReviewers": [
+            { "login": "grace", "kind": "human", "displayName": "Grace Hopper" }
+          ]
+        }
+      }
+    ]
+  },
+  "merge_request.merge": {
+    "event": "Merge Request Hook",
+    "repo": { "provider": "gitlab", "owner": "acme", "name": "core", "id": "456" },
+    "events": [
+      {
+        "kind": "pr.merged",
+        "prNumber": 4,
+        "at": "2026-07-10T12:00:00Z",
+        "mergedBy": { "login": "heidi", "kind": "human", "displayName": "Heidi Klum" }
+      }
+    ]
+  },
+  "merge_request.close": {
+    "event": "Merge Request Hook",
+    "repo": { "provider": "gitlab", "owner": "acme", "name": "core", "id": "456" },
+    "events": [{ "kind": "pr.closed", "prNumber": 6, "at": "2026-07-12T15:00:00Z" }]
+  },
+  "merge_request.review_requested": {
+    "event": "Merge Request Hook",
+    "repo": { "provider": "gitlab", "owner": "acme", "name": "core", "id": "456" },
+    "events": [
+      {
+        "kind": "pr.review_requested",
+        "prNumber": 7,
+        "reviewer": { "login": "grace", "kind": "human", "displayName": "Grace Hopper" },
+        "at": "2026-07-13T08:30:00Z"
+      }
+    ]
+  },
+  "merge_request.approved": {
+    "event": "Merge Request Hook",
+    "repo": { "provider": "gitlab", "owner": "acme", "name": "core", "id": "456" },
+    "events": [
+      {
+        "kind": "pr.review_submitted",
+        "review": {
+          "prNumber": 4,
+          "reviewer": { "login": "grace", "kind": "human", "displayName": "Grace Hopper" },
+          "decision": "approved",
+          "submittedAt": "2026-07-10T10:00:00Z"
+        }
+      }
+    ]
+  },
+  "note.merge_request": {
+    "event": "Note Hook",
+    "repo": { "provider": "gitlab", "owner": "acme", "name": "core", "id": "456" },
+    "events": [
+      {
+        "kind": "pr.review_submitted",
+        "review": {
+          "prNumber": 4,
+          "reviewer": { "login": "grace", "kind": "human", "displayName": "Grace Hopper" },
+          "decision": "commented",
+          "submittedAt": "2026-07-10T09:30:00Z"
+        }
+      }
+    ]
+  }
+}

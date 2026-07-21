@@ -15,15 +15,28 @@ import {
   normalizeMergeRequest,
   normalizeRepo,
   normalizeReviews,
+  normalizeWebhookEvent,
 } from './normalize.mjs';
 
 const CAPABILITIES = {
   reviews: true,
   reviewRequests: true,
-  events: false,
+  events: true, // F3 Round 2: LIVE webhook-driven subscription (Merge Request / Note Hook)
   mergedBy: true,
   lineStats: false,
 };
+
+/** Whether a subscribed `repo` matches an event's `repo` (owner + name; provider if set). */
+function repoMatches(sub, evRepo) {
+  if (!sub || !evRepo) return false;
+  if (
+    sub.provider !== undefined &&
+    evRepo.provider !== undefined &&
+    sub.provider !== evRepo.provider
+  )
+    return false;
+  return sub.owner === evRepo.owner && sub.name === evRepo.name;
+}
 
 function resolveRepo(args) {
   const repo = args?.repo;
@@ -35,6 +48,10 @@ function resolveRepo(args) {
 
 export function createProvider({ transport, token, baseUrl }) {
   const client = createGitlabClient({ transport, token, baseUrl });
+
+  // F3: live subscriptions. Each `subscribe(repo, sink)` records a `(repo, sink)`
+  // binding; a delivered webhook is normalized and fanned to the matching sinks.
+  const subscriptions = [];
 
   async function collectMergeRequests(projectId) {
     const rawMrs = await client.listMergeRequestsRaw(projectId);
@@ -78,6 +95,34 @@ export function createProvider({ transport, token, baseUrl }) {
       const repo = resolveRepo(args);
       return { items: await collectReviews(repo.id) };
     },
+
+    // --- F3: live events ---
+    subscribe(repo, sink) {
+      const entry = { repo, sink };
+      subscriptions.push(entry);
+      return () => {
+        const i = subscriptions.indexOf(entry);
+        if (i >= 0) subscriptions.splice(i, 1);
+      };
+    },
+    /**
+     * Deliver a verified inbound GitLab webhook: normalize it into ForgeEvents and
+     * emit each to every subscription whose repo matches the payload's repo. Returns
+     * the number of (event → sink) deliveries. No sink match ⇒ no-op.
+     */
+    deliverWebhook(eventType, payload) {
+      const { repo, events } = normalizeWebhookEvent(eventType, payload);
+      let delivered = 0;
+      for (const ev of events) {
+        for (const s of subscriptions) {
+          if (repoMatches(s.repo, repo)) {
+            s.sink(ev);
+            delivered += 1;
+          }
+        }
+      }
+      return delivered;
+    },
   };
 }
 
@@ -106,4 +151,14 @@ export function activate(ctx) {
         throw new Error(`unknown forge method ${method}`);
     }
   });
+
+  // F3: register the live-event seam. `onSubscribe` binds a consumer's sink to a
+  // repo; `onWebhook` feeds a verified inbound payload through normalization and
+  // emits to the matching sinks — all in THIS provider worker.
+  if (typeof ctx.onSubscribe === 'function') {
+    ctx.onSubscribe((repo, sink) => provider.subscribe(repo, sink));
+  }
+  if (typeof ctx.onWebhook === 'function') {
+    ctx.onWebhook((eventType, payload) => provider.deliverWebhook(eventType, payload));
+  }
 }

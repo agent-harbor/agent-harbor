@@ -17,11 +17,12 @@ import {
   currentStatusFromRuns,
   normalizeJob,
   normalizeRun,
+  normalizeWebhookEvent,
   parseMetricsJsonl,
 } from './normalize.mjs';
 import { unzip } from './zip.mjs';
 
-const CAPABILITIES = { jobTiming: true, customMetrics: true, events: false, perProject: true };
+const CAPABILITIES = { jobTiming: true, customMetrics: true, events: true, perProject: true };
 const METRICS_ARTIFACT = 'ah-metrics';
 
 function parseRepoSpec(spec) {
@@ -29,9 +30,25 @@ function parseRepoSpec(spec) {
   return { provider: 'github', owner, name };
 }
 
+/** Whether a subscribed `repo` matches an event's `repo` (owner + name; provider if set). */
+function repoMatches(sub, evRepo) {
+  if (!sub || !evRepo) return false;
+  if (
+    sub.provider !== undefined &&
+    evRepo.provider !== undefined &&
+    sub.provider !== evRepo.provider
+  )
+    return false;
+  return sub.owner === evRepo.owner && sub.name === evRepo.name;
+}
+
 export function createProvider({ transport, token, baseUrl, defaultRepo }) {
   const client = createActionsClient({ transport, token, baseUrl });
   const fallback = typeof defaultRepo === 'string' ? parseRepoSpec(defaultRepo) : defaultRepo;
+
+  // F3: live subscriptions. Each `subscribe(repo, sink)` records a `(repo, sink)`
+  // binding; a delivered webhook is normalized into CiEvents and fanned to matches.
+  const subscriptions = [];
 
   function resolveRepo(args) {
     const repo = args?.repo ?? fallback;
@@ -95,6 +112,34 @@ export function createProvider({ transport, token, baseUrl, defaultRepo }) {
       }
       return { items: out };
     },
+
+    // --- F3: live events ---
+    subscribe(repo, sink) {
+      const entry = { repo, sink };
+      subscriptions.push(entry);
+      return () => {
+        const i = subscriptions.indexOf(entry);
+        if (i >= 0) subscriptions.splice(i, 1);
+      };
+    },
+    /**
+     * Deliver a verified inbound GitHub Actions webhook: normalize it into CiEvents
+     * and emit each to every subscription whose repo matches. Returns the number of
+     * (event → sink) deliveries. No sink match ⇒ no-op.
+     */
+    deliverWebhook(eventType, payload) {
+      const { repo, events } = normalizeWebhookEvent(eventType, payload);
+      let delivered = 0;
+      for (const ev of events) {
+        for (const s of subscriptions) {
+          if (repoMatches(s.repo, repo)) {
+            s.sink(ev);
+            delivered += 1;
+          }
+        }
+      }
+      return delivered;
+    },
   };
 }
 
@@ -139,4 +184,14 @@ export function activate(ctx) {
         throw new Error(`unknown ci method ${method}`);
     }
   });
+
+  // F3: register the live-event seam. `onSubscribe` binds a consumer's sink to a
+  // repo; `onWebhook` feeds a verified inbound payload through CI normalization and
+  // emits to the matching sinks — all in THIS provider worker.
+  if (typeof ctx.onSubscribe === 'function') {
+    ctx.onSubscribe((repo, sink) => provider.subscribe(repo, sink));
+  }
+  if (typeof ctx.onWebhook === 'function') {
+    ctx.onWebhook((eventType, payload) => provider.deliverWebhook(eventType, payload));
+  }
 }

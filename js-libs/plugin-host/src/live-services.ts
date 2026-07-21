@@ -218,6 +218,18 @@ export class LiveServiceHost {
   private readonly windows = new Map<string, RateWindow>();
   private readonly log: BrokeredCall[] = [];
   private callSeq = 0;
+  /**
+   * Live event subscriptions (F3), keyed by a HOST-minted, globally-unique `subId`.
+   * The subId is minted here — never by a consumer worker — so two tenants' consumers
+   * can never collide, and a provider worker's emitted `providerEvent` is routed only
+   * to the one consumer that owns that subId.
+   */
+  private readonly subscriptions = new Map<
+    string,
+    { consumer: WorkerRec; provider: WorkerRec; tenant: string }
+  >();
+  private subSeq = 0;
+  private deliverySeq = 0;
 
   constructor(opts: LiveServiceHostOptions) {
     this.caps = opts.caps;
@@ -259,6 +271,24 @@ export class LiveServiceHost {
       throw new Error(`no live consumer worker ${pluginId}`);
     }
     this.post(rec, { type: 'event', event });
+  }
+
+  /**
+   * Deliver a verified inbound forge webhook (F3) to the provider worker for
+   * `(tenant, pluginId)`. The provider normalizes it and emits to any live sinks;
+   * events flow back through {@link onWorkerMessage} to the subscribed consumers of
+   * THIS tenant only. Returns whether a matching provider worker was found (so the
+   * caller/test can assert the delivery landed on a running provider). Tenant is
+   * the security boundary: a webhook for tenant A is delivered only to A's provider
+   * worker, whose sinks belong to A's consumers — B's provider worker is never
+   * touched, so B can never observe A's event.
+   */
+  deliverWebhook(pluginId: string, tenant: string, event: string, payload: unknown): boolean {
+    const provider = this.findWorker(pluginId, tenant);
+    if (!provider || provider.role !== 'provider') return false;
+    const deliveryId = `wh${this.deliverySeq++}`;
+    this.post(provider, { type: 'webhookDeliver', deliveryId, event, payload });
+    return true;
   }
 
   /** Store a secret value the host may inject into a granted provider worker. */
@@ -503,9 +533,82 @@ export class LiveServiceHost {
         }
         break;
       }
+      // --- F3: live event subscriptions ---
+      case 'subscribe':
+        this.openSubscription(rec, m.reqId, m.interface, m.provider, m.repo);
+        break;
+      case 'unsubscribe': {
+        const sub = this.subscriptions.get(m.subId);
+        // Only the consumer that owns the subscription may cancel it.
+        if (sub && sub.consumer === rec) {
+          this.subscriptions.delete(m.subId);
+          this.post(sub.provider, { type: 'providerUnsubscribe', subId: m.subId });
+        }
+        break;
+      }
+      case 'providerEvent': {
+        // A provider worker emitted a normalized event for a live subscription.
+        const sub = this.subscriptions.get(m.subId);
+        // Route ONLY if this event came from the provider worker that owns the
+        // subscription (same plugin AND same tenant) — defense in depth against a
+        // provider worker addressing another tenant's subscription.
+        if (sub && sub.provider === rec && sub.consumer.ctx.tenant === sub.tenant) {
+          this.post(sub.consumer, { type: 'forgeEvent', subId: m.subId, event: m.event });
+        }
+        break;
+      }
       default:
         break;
     }
+  }
+
+  /**
+   * Open a live subscription (F3): validate it exactly like a brokered call
+   * (consumer enabled, consumes the interface, a provider of the SAME tenant
+   * exists), mint a host-unique subId, activate it in the provider worker, and
+   * answer the consumer. Denied subscriptions never mint a subId, so a delivered
+   * webhook can reach no consumer that was not authorized.
+   */
+  private openSubscription(
+    consumer: WorkerRec,
+    reqId: string,
+    iface: string,
+    providerId: string,
+    repo: RepoRef,
+  ): void {
+    const fail = (error: string) =>
+      this.post(consumer, { type: 'subscribeResponse', reqId, ok: false, error });
+
+    const tenant = consumer.ctx.tenant;
+    if (tenant === undefined) {
+      return fail(
+        `shared-tier consumer ${consumer.pluginId} cannot subscribe to tenant-scoped events`,
+      );
+    }
+    if (!this.caps.isEnabled(tenant, consumer.pluginId)) {
+      return fail(`consumer ${consumer.pluginId} not enabled`);
+    }
+    // The consumer must consume this interface.
+    const binding = (consumer.consumes ?? []).find(c => c.interface === iface);
+    if (!binding) {
+      return fail(`consumer ${consumer.pluginId} does not consume ${iface}`);
+    }
+    // A provider of the SAME tenant with a negotiable version.
+    const provider = this.findWorker(providerId, tenant);
+    if (
+      !provider ||
+      provider.role !== 'provider' ||
+      provider.ctx.tenant !== tenant ||
+      !provider.interface ||
+      provider.interface.name !== iface ||
+      !negotiateInterface(binding.req, provider.interface.version)
+    ) {
+      return fail(`no provider ${providerId} for ${iface}`);
+    }
+    const subId = `sub${this.subSeq++}`;
+    this.subscriptions.set(subId, { consumer, provider, tenant });
+    this.post(provider, { type: 'providerSubscribe', subId, repo });
+    this.post(consumer, { type: 'subscribeResponse', reqId, subId, ok: true });
   }
 
   /** The providers of `iface` a consumer is bound to, negotiated + repo-filtered. */

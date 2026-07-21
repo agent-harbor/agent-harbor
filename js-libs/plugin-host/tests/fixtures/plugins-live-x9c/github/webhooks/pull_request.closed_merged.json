@@ -1,0 +1,25 @@
+{
+  "action": "closed",
+  "number": 101,
+  "pull_request": {
+    "number": 101,
+    "title": "Add router",
+    "html_url": "https://github.com/acme/core/pull/101",
+    "state": "closed",
+    "user": { "login": "alice", "id": 11, "type": "User" },
+    "created_at": "2026-07-10T07:00:00Z",
+    "updated_at": "2026-07-10T12:00:00Z",
+    "merged": true,
+    "merged_at": "2026-07-10T12:00:00Z",
+    "merged_by": { "login": "maria", "id": 22, "type": "User" },
+    "closed_at": "2026-07-10T12:00:00Z",
+    "requested_reviewers": []
+  },
+  "repository": {
+    "id": 123,
+    "name": "core",
+    "full_name": "acme/core",
+    "owner": { "login": "acme", "id": 1, "type": "Organization" }
+  },
+  "sender": { "login": "maria", "id": 22, "type": "User" }
+}

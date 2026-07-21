@@ -1,0 +1,79 @@
+{
+  "workflow_run.completed": {
+    "event": "workflow_run",
+    "repo": { "provider": "github", "owner": "acme", "name": "core", "id": "123" },
+    "events": [
+      {
+        "kind": "run.completed",
+        "run": {
+          "id": "601",
+          "url": "https://github.com/acme/core/actions/runs/601",
+          "repo": { "provider": "github", "owner": "acme", "name": "core", "id": "123" },
+          "ref": "main",
+          "project": "CI",
+          "conclusion": "success",
+          "startedAt": "2026-07-15T16:00:00Z",
+          "commitSha": "c0ffee1",
+          "completedAt": "2026-07-15T16:05:00Z",
+          "durationMs": 300000
+        }
+      }
+    ]
+  },
+  "workflow_run.requested": {
+    "event": "workflow_run",
+    "repo": { "provider": "github", "owner": "acme", "name": "core", "id": "123" },
+    "events": [
+      {
+        "kind": "run.started",
+        "run": {
+          "id": "602",
+          "url": "https://github.com/acme/core/actions/runs/602",
+          "repo": { "provider": "github", "owner": "acme", "name": "core", "id": "123" },
+          "ref": "main",
+          "project": "CI",
+          "conclusion": "queued",
+          "startedAt": "2026-07-15T17:00:00Z",
+          "commitSha": "c0ffee2"
+        }
+      }
+    ]
+  },
+  "workflow_run.in_progress": {
+    "event": "workflow_run",
+    "repo": { "provider": "github", "owner": "acme", "name": "core", "id": "123" },
+    "events": [
+      {
+        "kind": "run.started",
+        "run": {
+          "id": "603",
+          "url": "https://github.com/acme/core/actions/runs/603",
+          "repo": { "provider": "github", "owner": "acme", "name": "core", "id": "123" },
+          "ref": "main",
+          "project": "WebUI",
+          "conclusion": "running",
+          "startedAt": "2026-07-15T18:00:00Z",
+          "commitSha": "c0ffee3"
+        }
+      }
+    ]
+  },
+  "workflow_job.completed": {
+    "event": "workflow_job",
+    "repo": { "provider": "github", "owner": "acme", "name": "core", "id": "123" },
+    "events": [
+      {
+        "kind": "job.completed",
+        "job": {
+          "runId": "601",
+          "name": "test",
+          "conclusion": "failure",
+          "startedAt": "2026-07-15T16:02:00Z",
+          "project": "CI",
+          "completedAt": "2026-07-15T16:07:00Z",
+          "durationMs": 300000
+        }
+      }
+    ]
+  }
+}
