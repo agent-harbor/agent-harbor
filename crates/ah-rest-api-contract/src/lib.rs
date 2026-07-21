@@ -276,6 +276,14 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             RecordingAppendResponse,
             RecordingFinalizeRequest,
             RecordingFinalizeResponse,
+            // Session-Sharing M13 — follower recording RPCs
+            RecordingMoment,
+            RecordingMomentIndexResponse,
+            RecordingHistoryEvent,
+            RecordingSeekRequest,
+            RecordingSeekResponse,
+            RecordingHistoryQuery,
+            RecordingHistoryResponse,
             // M7 — AgentFS task-management snapshots
             ListSnapshotsQuery,
             CreateSnapshotRequest,
