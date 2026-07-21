@@ -77,7 +77,11 @@ webhooks**, not polling. The delivery path (F3), end to end:
    tenant whose secret verifies is the delivery's sole target. Because HMAC is a
    keyed MAC, a payload signed with tenant A's secret verifies against A's secret
    alone — so a webhook can never fan to a tenant that did not subscribe, and an
-   unverifiable one is rejected `401` before any tenant or host sees it.
+   unverifiable one is rejected `401` before any tenant or host sees it. Should two
+   tenants misconfigure the _same_ secret for `P`, a signed payload still routes to
+   exactly one of them (the first candidate that verifies, deterministically), never
+   to both — so this misconfiguration is an availability quirk (a webhook may land on
+   the wrong single tenant), never a leak or a duplicate delivery.
 3. **Normalize + emit (provider).** The host delivers the payload to the subscribed
    provider's worker; the provider normalizes it into `ForgeEvent`s and calls the
    `sink` registered by each matching `subscribe(repo, sink)`.
@@ -87,11 +91,32 @@ webhooks**, not polling. The delivery path (F3), end to end:
    providers of its own tenant, so the push path carries the same tenant isolation
    as the pull (`invokeService`) path.
 
-**Status (Round 1).** `github` is LIVE: `events:true`, `subscribe`, and
-`pull_request` (opened/closed/merged) + `pull_request_review` (submitted)
-normalization. `gitlab` and `github-actions` remain poll-only (`events:false`)
-pending Round 2. A real smoke test against `api.github.com` needs live credentials
-and is deferred.
+**Status (F3 complete — all three providers LIVE).** Every X9c provider now
+declares `events:true`, implements `subscribe`, and normalizes verified inbound
+webhooks:
+
+- `github` — `pull_request` (opened/closed/merged) + `pull_request_review`
+  (submitted), `X-GitHub-Event`, into `ForgeEvent`.
+- `gitlab` (Round 2) — **Merge Request Hook** (`object_kind:"merge_request"`;
+  `open`/`reopen` → `pr.opened`, `merge` → `pr.merged`, `close` → `pr.closed`,
+  `update` with a reviewers change → `pr.review_requested`, `approved` →
+  `pr.review_submitted`) and **Note Hook** on a MergeRequest → `pr.review_submitted`
+  (commented), `X-Gitlab-Event`. GitLab's very different webhook shapes
+  (`object_attributes`, space-separated `… UTC` timestamps) collapse to the SAME
+  frozen `ForgeEvent` as `github`.
+- `github-actions` (Round 2) — `workflow_run` (`completed` → `run.completed`,
+  `requested`/`in_progress` → `run.started`) and `workflow_job` (`completed` →
+  `job.completed`), `X-GitHub-Event`, into the frozen `CiEvent`. The provider
+  distinguishes CI events from forge events by its own plugin id in the webhook URL
+  (`/extras/github-actions/webhook`) and by only normalizing the `workflow_*`
+  events; the same `X-GitHub-Event` header carries both.
+
+The server's event-type forwarding is forge-agnostic — it extracts whichever of
+`X-GitHub-Event` / `X-Gitlab-Event` / `X-AH-Plugin-Event` is present — and the host
+broker + worker subscribe/emit path are provider-agnostic, so GitLab and
+github-actions reuse the Round-1 mechanism unchanged. A real smoke test against the
+live services needs credentials + a real repo webhook and is deferred; the
+recorded-payload goldens pin each normalization deterministically instead.
 
 ## Common types
 

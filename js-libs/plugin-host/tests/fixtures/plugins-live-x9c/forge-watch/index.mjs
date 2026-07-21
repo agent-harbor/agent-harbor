@@ -9,7 +9,14 @@
 // sees a token, a network call, or the provider's peer. This is the push analog of
 // the X5 repo-stats aggregator's pull composition.
 
-const REPO = { provider: 'github', owner: 'acme', name: 'core' };
+// The repos this consumer watches — one per forge. `listProviders` for a repo
+// whose forge has no running provider simply returns [], so watching several
+// forges is inert until that forge's provider is enabled (F3 Round 2 adds the
+// gitlab repo; a github-only deployment is unaffected).
+const REPOS = [
+  { provider: 'github', owner: 'acme', name: 'core' },
+  { provider: 'gitlab', owner: 'acme', name: 'core' },
+];
 const PANEL = 'forge-watch:forge-events';
 const INBOX = 'forge-watch:forge-event';
 
@@ -34,24 +41,26 @@ export async function activate(ctx) {
   const seen = [];
   let seq = 0;
 
-  const providers = await ctx.listProviders('forge.provider', REPO);
-  for (const p of providers) {
-    await ctx.subscribeService('forge.provider', p.plugin, REPO, ev => {
-      const line = summarize(ev);
-      seen.push(line);
-      // Contribute an actionable inbox card for the live event…
-      ctx.upsertInbox(INBOX, {
-        id: `evt-${seq++}`,
-        kind: ev.kind,
-        title: line,
-        urgency: 'normal',
-        state: 'pending',
-        actions: [],
-        ts: seq,
+  for (const repo of REPOS) {
+    const providers = await ctx.listProviders('forge.provider', repo);
+    for (const p of providers) {
+      await ctx.subscribeService('forge.provider', p.plugin, repo, ev => {
+        const line = summarize(ev);
+        seen.push(line);
+        // Contribute an actionable inbox card for the live event…
+        ctx.upsertInbox(INBOX, {
+          id: `evt-${seq++}`,
+          kind: ev.kind,
+          title: line,
+          urgency: 'normal',
+          state: 'pending',
+          actions: [],
+          ts: seq,
+        });
+        // …and re-render the panel with the running event log.
+        ctx.pushWebFrame(PANEL, `<ul>${seen.map(s => `<li>${s}</li>`).join('')}</ul>`, 'outer');
       });
-      // …and re-render the panel with the running event log.
-      ctx.pushWebFrame(PANEL, `<ul>${seen.map(s => `<li>${s}</li>`).join('')}</ul>`, 'outer');
-    });
+    }
   }
 
   // Initial (empty) panel so the surface exists before any event arrives.

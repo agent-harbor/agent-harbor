@@ -33,6 +33,8 @@ import _Ajv2020 from 'ajv/dist/2020.js';
 import { replayTransport } from './fixtures/plugins-live-x9c/github/http.mjs';
 import { createProvider as createGithub } from './fixtures/plugins-live-x9c/github/index.mjs';
 import { normalizeWebhookEvent } from './fixtures/plugins-live-x9c/github/normalize.mjs';
+import { normalizeWebhookEvent as normalizeGitlabWebhook } from './fixtures/plugins-live-x9c/gitlab/normalize.mjs';
+import { normalizeWebhookEvent as normalizeCiWebhook } from './fixtures/plugins-live-x9c/github-actions/normalize.mjs';
 import { createProvider as createGitlab } from './fixtures/plugins-live-x9c/gitlab/index.mjs';
 import { createProvider as createCi } from './fixtures/plugins-live-x9c/github-actions/index.mjs';
 import { CapabilityBroker } from '../src/capabilities.js';
@@ -557,6 +559,361 @@ describe('F3 tenant isolation: a webhook for tenant A never reaches tenant B', (
     expect(b).toBeTruthy();
     // Tenant A never received B's event.
     expect(inbox.filter(i => i.tenant === 'tenant-a').every(i => i.kind === 'pr.opened')).toBe(
+      true,
+    );
+  });
+});
+
+// ===========================================================================
+// F3 (Round 2) — the SAME live webhook mechanism extended to the GitLab
+// (forge.provider) and github-actions (ci.provider) providers. GitLab's Merge
+// Request / Note Hook shapes normalize to the SAME frozen ForgeEvent as GitHub;
+// github-actions' workflow_run / workflow_job normalize to the frozen CiEvent.
+// The server routing + host broker + worker wiring are provider-agnostic and
+// unchanged from Round 1 — only the providers gained events:true + subscribe.
+// ===========================================================================
+
+function gitlabWebhookPayload(name: string): any {
+  return JSON.parse(readFileSync(`${X9C}/gitlab/webhooks/${name}.json`, 'utf8'));
+}
+function ciWebhookPayload(name: string): any {
+  return JSON.parse(readFileSync(`${X9C}/github-actions/webhooks/${name}.json`, 'utf8'));
+}
+const GITLAB_WEBHOOK_GOLDEN: Record<string, { event: string; repo: unknown; events: any[] }> =
+  golden('gitlab-webhooks');
+const CI_WEBHOOK_GOLDEN: Record<string, { event: string; repo: unknown; events: any[] }> =
+  golden('github-actions-webhooks');
+
+const GITLAB_WATCH_REPO = { provider: 'gitlab', owner: 'acme', name: 'core' };
+const CI_WATCH_REPO = { provider: 'github', owner: 'acme', name: 'core' };
+
+// ---- GitLab (forge.provider) ------------------------------------------------
+
+describe('F3 gitlab webhook normalization (producer golden)', () => {
+  for (const name of Object.keys(GITLAB_WEBHOOK_GOLDEN)) {
+    it(`normalizes ${name} to the golden ForgeEvent(s), schema-valid`, () => {
+      const g = GITLAB_WEBHOOK_GOLDEN[name]!;
+      const result = normalizeGitlabWebhook(g.event, gitlabWebhookPayload(name));
+      expect(result).toEqual({ repo: g.repo, events: g.events });
+      // GitLab collapses to the IDENTICAL frozen shape as GitHub (T0).
+      for (const ev of result.events as any[]) {
+        if (ev.kind === 'pr.opened') expectAllValid('PullRequest', [ev.pr]);
+        if (ev.kind === 'pr.review_submitted') expectAllValid('Review', [ev.review]);
+      }
+    });
+  }
+
+  it('declares events:true and drops an unmodeled GitLab hook', () => {
+    const { provider } = gitlabForge();
+    expect(provider.capabilities().events).toBe(true);
+    // A Push Hook (we do not model it) yields no events, not an error.
+    expect(
+      normalizeGitlabWebhook('Push Hook', { object_kind: 'push', project: { id: 456 } }).events,
+    ).toEqual([]);
+  });
+
+  it('emits NOTHING for a bare update with no reviewer delta (no spurious events)', () => {
+    // A Merge Request Hook `update` that only touches the title / labels — the most
+    // frequent GitLab webhook — carries a `changes` object WITHOUT a `reviewers`
+    // delta. It must not synthesize a pr.review_requested (or any other) event.
+    const base = gitlabWebhookPayload('merge_request.review_requested');
+    const titleEdit = {
+      ...base,
+      object_attributes: { ...base.object_attributes, action: 'update' },
+      changes: {
+        title: { previous: 'Refactor store', current: 'Refactor the store' },
+        labels: { previous: [], current: [{ id: 1, title: 'wip' }] },
+      },
+    };
+    delete titleEdit.reviewers;
+    expect(normalizeGitlabWebhook('Merge Request Hook', titleEdit).events).toEqual([]);
+
+    // An update whose reviewers changed but only by REMOVAL (current ⊂ previous)
+    // adds no reviewer, so still nothing is emitted.
+    const reviewerRemoved = {
+      ...base,
+      object_attributes: { ...base.object_attributes, action: 'update' },
+      changes: {
+        reviewers: {
+          previous: [{ id: 43, username: 'grace', name: 'Grace Hopper' }],
+          current: [],
+        },
+      },
+    };
+    expect(normalizeGitlabWebhook('Merge Request Hook', reviewerRemoved).events).toEqual([]);
+  });
+});
+
+describe('F3 gitlab provider subscribe(repo, sink) → deliverWebhook emits', () => {
+  it('emits the normalized event to a matching sink and honors the Unsubscribe', () => {
+    const { provider } = gitlabForge();
+    const got: any[] = [];
+    const unsub = provider.subscribe(GITLAB_WATCH_REPO, (ev: unknown) => got.push(ev));
+
+    const delivered = provider.deliverWebhook(
+      'Merge Request Hook',
+      gitlabWebhookPayload('merge_request.open'),
+    );
+    expect(delivered).toBe(1);
+    expect(got).toEqual(GITLAB_WEBHOOK_GOLDEN['merge_request.open']!.events);
+
+    // A payload for a DIFFERENT project reaches no sink.
+    provider.deliverWebhook('Merge Request Hook', {
+      ...gitlabWebhookPayload('merge_request.open'),
+      project: { id: 999, name: 'other', path_with_namespace: 'acme/other' },
+    });
+    expect(got.length).toBe(1);
+
+    // After unsubscribe, nothing is delivered.
+    unsub();
+    provider.deliverWebhook('Merge Request Hook', gitlabWebhookPayload('merge_request.open'));
+    expect(got.length).toBe(1);
+  });
+});
+
+describe('F3 host: a delivered GitLab webhook surfaces LIVE on the subscribing consumer', () => {
+  it('routes a Merge Request Hook through the real broker/worker path to the consumer sink', async () => {
+    const caps = new CapabilityBroker();
+    caps.installFromManifest(TENANT, 'gitlab', {
+      network: ['gitlab.com'],
+      secrets: ['gitlab_token'],
+      webhook: true,
+    });
+    caps.installFromManifest(TENANT, 'forge-watch', { data: ['read'] });
+
+    const inbox: { tenant?: string; item: any }[] = [];
+    const h = new LiveServiceHost({
+      caps,
+      onConsumerInbox: (_p, item, origin) => inbox.push({ tenant: origin.tenant, item: item.item }),
+    });
+    host = h;
+    h.setSecret(TENANT, 'gitlab_token', GL_SECRET);
+    await h.startProvider(x9cDir('gitlab'), TENANT);
+    await h.startConsumer(x9cDir('forge-watch'), TENANT);
+
+    const delivered = h.deliverWebhook(
+      'gitlab',
+      TENANT,
+      'Merge Request Hook',
+      gitlabWebhookPayload('merge_request.open'),
+    );
+    expect(delivered).toBe(true);
+
+    const got = await waitFor(() => inbox.find(i => i.item?.kind === 'pr.opened'));
+    expect(got.tenant).toBe(TENANT);
+    expect(got.item.title).toContain('PR #5 opened');
+    expect(JSON.stringify(inbox)).not.toContain(GL_SECRET);
+  });
+});
+
+describe('F3 gitlab tenant isolation: a webhook for tenant A never reaches tenant B', () => {
+  it('delivers only to the subscribing tenant; B reaches only B', async () => {
+    const caps = new CapabilityBroker();
+    for (const t of ['tenant-a', 'tenant-b']) {
+      caps.installFromManifest(t, 'gitlab', {
+        network: ['gitlab.com'],
+        secrets: ['gitlab_token'],
+        webhook: true,
+      });
+      caps.installFromManifest(t, 'forge-watch', { data: ['read'] });
+    }
+
+    const inbox: { tenant?: string; kind: string }[] = [];
+    const h = new LiveServiceHost({
+      caps,
+      onConsumerInbox: (_p, item, origin) =>
+        inbox.push({ tenant: origin.tenant, kind: (item.item as any).kind }),
+    });
+    host = h;
+    for (const t of ['tenant-a', 'tenant-b']) {
+      h.setSecret(t, 'gitlab_token', GL_SECRET);
+      await h.startProvider(x9cDir('gitlab'), t);
+      await h.startConsumer(x9cDir('forge-watch'), t);
+    }
+
+    // A webhook routed for tenant A ONLY.
+    expect(
+      h.deliverWebhook(
+        'gitlab',
+        'tenant-a',
+        'Merge Request Hook',
+        gitlabWebhookPayload('merge_request.open'),
+      ),
+    ).toBe(true);
+    const a = await waitFor(() =>
+      inbox.find(i => i.tenant === 'tenant-a' && i.kind === 'pr.opened'),
+    );
+    expect(a).toBeTruthy();
+    // Give any cross-tenant leak a generous window, then prove B is silent.
+    await new Promise(r => setTimeout(r, 250));
+    expect(inbox.some(i => i.tenant === 'tenant-b')).toBe(false);
+
+    // B's OWN webhook (a merge) reaches only B.
+    expect(
+      h.deliverWebhook(
+        'gitlab',
+        'tenant-b',
+        'Merge Request Hook',
+        gitlabWebhookPayload('merge_request.merge'),
+      ),
+    ).toBe(true);
+    const b = await waitFor(() =>
+      inbox.find(i => i.tenant === 'tenant-b' && i.kind === 'pr.merged'),
+    );
+    expect(b).toBeTruthy();
+    // Tenant A never received B's event.
+    expect(inbox.filter(i => i.tenant === 'tenant-a').every(i => i.kind === 'pr.opened')).toBe(
+      true,
+    );
+  });
+});
+
+// ---- github-actions (ci.provider) ------------------------------------------
+
+describe('F3 github-actions webhook normalization (producer golden)', () => {
+  for (const name of Object.keys(CI_WEBHOOK_GOLDEN)) {
+    it(`normalizes ${name} to the golden CiEvent(s), schema-valid`, () => {
+      const g = CI_WEBHOOK_GOLDEN[name]!;
+      const result = normalizeCiWebhook(g.event, ciWebhookPayload(name));
+      expect(result).toEqual({ repo: g.repo, events: g.events });
+      for (const ev of result.events as any[]) {
+        if (ev.kind === 'run.started' || ev.kind === 'run.completed')
+          expectAllValid('CiRun', [ev.run]);
+        if (ev.kind === 'job.completed') expectAllValid('CiJob', [ev.job]);
+      }
+    });
+  }
+
+  it('declares events:true and drops unmodeled / non-terminal CI events', () => {
+    const { provider } = ciProvider();
+    expect(provider.capabilities().events).toBe(true);
+    // An unmodeled event type yields nothing…
+    expect(normalizeCiWebhook('check_run', { repository: { name: 'core' } }).events).toEqual([]);
+    // …and a still-running job (only `completed` maps to job.completed) drops too.
+    expect(
+      normalizeCiWebhook('workflow_job', {
+        action: 'in_progress',
+        workflow_job: { run_id: 1, name: 'test', workflow_name: 'CI' },
+        repository: { id: 123, name: 'core', owner: { login: 'acme' } },
+      }).events,
+    ).toEqual([]);
+  });
+});
+
+describe('F3 github-actions provider subscribe(repo, sink) → deliverWebhook emits CiEvents', () => {
+  it('emits the normalized CiEvent to a matching sink and honors the Unsubscribe', () => {
+    const { provider } = ciProvider();
+    const got: any[] = [];
+    const unsub = provider.subscribe(CI_WATCH_REPO, (ev: unknown) => got.push(ev));
+
+    const delivered = provider.deliverWebhook(
+      'workflow_run',
+      ciWebhookPayload('workflow_run.completed'),
+    );
+    expect(delivered).toBe(1);
+    expect(got).toEqual(CI_WEBHOOK_GOLDEN['workflow_run.completed']!.events);
+
+    // A payload for a DIFFERENT repo reaches no sink.
+    provider.deliverWebhook('workflow_run', {
+      ...ciWebhookPayload('workflow_run.completed'),
+      repository: { id: 999, name: 'other', owner: { login: 'acme' } },
+    });
+    expect(got.length).toBe(1);
+
+    unsub();
+    provider.deliverWebhook('workflow_run', ciWebhookPayload('workflow_run.completed'));
+    expect(got.length).toBe(1);
+  });
+});
+
+describe('F3 host: a delivered github-actions webhook surfaces LIVE on the CI consumer', () => {
+  it('routes a workflow_run webhook through the real broker/worker path to ci-watch', async () => {
+    const caps = new CapabilityBroker();
+    caps.installFromManifest(TENANT, 'github-actions', {
+      network: ['api.github.com'],
+      secrets: ['github_token'],
+      webhook: true,
+    });
+    caps.installFromManifest(TENANT, 'ci-watch', { data: ['read'] });
+
+    const inbox: { tenant?: string; item: any }[] = [];
+    const h = new LiveServiceHost({
+      caps,
+      onConsumerInbox: (_p, item, origin) => inbox.push({ tenant: origin.tenant, item: item.item }),
+    });
+    host = h;
+    h.setSecret(TENANT, 'github_token', GH_SECRET);
+    await h.startProvider(x9cDir('github-actions'), TENANT);
+    await h.startConsumer(x9cDir('ci-watch'), TENANT);
+
+    const delivered = h.deliverWebhook(
+      'github-actions',
+      TENANT,
+      'workflow_run',
+      ciWebhookPayload('workflow_run.completed'),
+    );
+    expect(delivered).toBe(true);
+
+    const got = await waitFor(() => inbox.find(i => i.item?.kind === 'run.completed'));
+    expect(got.tenant).toBe(TENANT);
+    expect(got.item.title).toContain('run 601');
+    expect(JSON.stringify(inbox)).not.toContain(GH_SECRET);
+  });
+});
+
+describe('F3 github-actions tenant isolation: a CI webhook for tenant A never reaches tenant B', () => {
+  it('delivers only to the subscribing tenant; B reaches only B', async () => {
+    const caps = new CapabilityBroker();
+    for (const t of ['tenant-a', 'tenant-b']) {
+      caps.installFromManifest(t, 'github-actions', {
+        network: ['api.github.com'],
+        secrets: ['github_token'],
+        webhook: true,
+      });
+      caps.installFromManifest(t, 'ci-watch', { data: ['read'] });
+    }
+
+    const inbox: { tenant?: string; kind: string }[] = [];
+    const h = new LiveServiceHost({
+      caps,
+      onConsumerInbox: (_p, item, origin) =>
+        inbox.push({ tenant: origin.tenant, kind: (item.item as any).kind }),
+    });
+    host = h;
+    for (const t of ['tenant-a', 'tenant-b']) {
+      h.setSecret(t, 'github_token', GH_SECRET);
+      await h.startProvider(x9cDir('github-actions'), t);
+      await h.startConsumer(x9cDir('ci-watch'), t);
+    }
+
+    expect(
+      h.deliverWebhook(
+        'github-actions',
+        'tenant-a',
+        'workflow_run',
+        ciWebhookPayload('workflow_run.completed'),
+      ),
+    ).toBe(true);
+    const a = await waitFor(() =>
+      inbox.find(i => i.tenant === 'tenant-a' && i.kind === 'run.completed'),
+    );
+    expect(a).toBeTruthy();
+    await new Promise(r => setTimeout(r, 250));
+    expect(inbox.some(i => i.tenant === 'tenant-b')).toBe(false);
+
+    expect(
+      h.deliverWebhook(
+        'github-actions',
+        'tenant-b',
+        'workflow_run',
+        ciWebhookPayload('workflow_run.requested'),
+      ),
+    ).toBe(true);
+    const b = await waitFor(() =>
+      inbox.find(i => i.tenant === 'tenant-b' && i.kind === 'run.started'),
+    );
+    expect(b).toBeTruthy();
+    expect(inbox.filter(i => i.tenant === 'tenant-a').every(i => i.kind === 'run.completed')).toBe(
       true,
     );
   });

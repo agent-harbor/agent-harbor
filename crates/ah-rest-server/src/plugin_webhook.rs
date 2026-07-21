@@ -236,6 +236,39 @@ mod tests {
         );
     }
 
+    /// The event-type header forwarding is forge-agnostic (F3 Round 2): GitHub's
+    /// `X-GitHub-Event` (used by both the `github` forge and `github-actions` CI —
+    /// e.g. `workflow_run`), GitLab's `X-Gitlab-Event` (`Merge Request Hook`), and
+    /// the generic `X-AH-Plugin-Event` are each extracted verbatim so the provider
+    /// worker normalizes the right event kind. This is the only server-side change
+    /// Round 2 needs — tenant routing + verification are untouched.
+    #[test]
+    fn extracts_forge_event_type_header_for_every_provider() {
+        use axum::http::HeaderValue;
+
+        let mut gh = HeaderMap::new();
+        gh.insert("x-github-event", HeaderValue::from_static("pull_request"));
+        assert_eq!(extract_event_type(&gh), "pull_request");
+
+        let mut actions = HeaderMap::new();
+        actions.insert("x-github-event", HeaderValue::from_static("workflow_run"));
+        assert_eq!(extract_event_type(&actions), "workflow_run");
+
+        let mut gl = HeaderMap::new();
+        gl.insert(
+            "x-gitlab-event",
+            HeaderValue::from_static("Merge Request Hook"),
+        );
+        assert_eq!(extract_event_type(&gl), "Merge Request Hook");
+
+        let mut generic = HeaderMap::new();
+        generic.insert("x-ah-plugin-event", HeaderValue::from_static("custom"));
+        assert_eq!(extract_event_type(&generic), "custom");
+
+        // No forge header ⇒ empty (the provider drops it as unmodeled).
+        assert_eq!(extract_event_type(&HeaderMap::new()), "");
+    }
+
     /// Full handler: env-configured per-tenant secrets, a valid signature is
     /// forwarded to the hub (202) tagged with the SIGNING tenant only; a tampered
     /// signature is refused (401) and NOTHING is forwarded. Serialized against the
