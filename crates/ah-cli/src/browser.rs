@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use ah_automation_sessions::{
     Entity, EntityKind, NewEntity, ProcessRef, Registry, read_process_info,
 };
+use ah_domain_types::multi_os::OperatingSystem;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use chrono::Utc;
@@ -386,6 +387,18 @@ pub struct RunScriptArgs {
     /// Per-command timeout in seconds
     #[arg(long, default_value_t = DEFAULT_COMMAND_TIMEOUT_SECS)]
     pub timeout: u64,
+
+    /// Operating system the script runs against. When set to an OS other than
+    /// the host's (e.g. `linux` on macOS), the script is dispatched to a named
+    /// reusable guest VM instead of the local runtime. Omitted (or equal to
+    /// the host OS) runs locally.
+    #[arg(long = "os", value_enum, value_name = "linux|macos|windows")]
+    pub os: Option<OperatingSystem>,
+
+    /// Name of the reusable guest VM to run in when `--os` selects a remote
+    /// guest. Defaults to `ah-browser-linux` for Linux guests.
+    #[arg(long)]
+    pub label: Option<String>,
 
     /// Emit JSON
     #[arg(long)]
@@ -929,6 +942,14 @@ impl DoctorArgs {
 
 impl RunScriptArgs {
     async fn run(self) -> Result<()> {
+        // Remote-guest dispatch: when `--os` names an OS other than the host's,
+        // run the script inside a named reusable guest VM instead of the local
+        // runtime. When `--os` is absent or equals the host OS, fall through to
+        // the unchanged local path below.
+        if let Some(guest_os) = crate::browser_guest::guest_dispatch_target(self.os) {
+            return run_script_in_guest(self, guest_os).await;
+        }
+
         let timeout = validate_command_timeout(self.timeout)?;
         let service = self.service.clone();
         let user_script = read_user_script(self.script_path.as_deref())?;
@@ -960,6 +981,216 @@ impl RunScriptArgs {
             vec![format!("artifacts_dir={}", output_dir.display())],
         )
     }
+}
+
+/// Result of running `ah browser run-script` inside a guest VM.
+struct GuestRunOutcome {
+    exit_code: i32,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Dispatch `ah browser run-script` to a named reusable guest VM.
+///
+/// Ensures the guest is running, copies the (unwrapped) user script in, runs
+/// `ah browser run-script` inside the guest against the Playwright backend, and
+/// copies the produced artifacts back to the host `--output-dir`. The guest's
+/// captured stdout/stderr and exit code are surfaced to the host caller.
+async fn run_script_in_guest(args: RunScriptArgs, guest_os: OperatingSystem) -> Result<()> {
+    if guest_os != OperatingSystem::Linux {
+        bail!(
+            "`ah browser run-script --os {}` is not supported yet; only `--os linux` \
+             dispatches to a guest VM",
+            match guest_os {
+                OperatingSystem::Linux => "linux",
+                OperatingSystem::Macos => "macos",
+                OperatingSystem::Windows => "windows",
+            }
+        );
+    }
+    // Validate the timeout on the host so bad input fails fast and identically
+    // to the local path.
+    let timeout = validate_command_timeout(args.timeout)?;
+    let user_script = read_user_script(args.script_path.as_deref())?;
+    let host_output_dir = args.output_dir.clone().unwrap_or_else(default_artifact_output_dir);
+    fs::create_dir_all(&host_output_dir).with_context(|| {
+        format!(
+            "creating host artifact output dir {}",
+            host_output_dir.display()
+        )
+    })?;
+
+    let guest_name = args
+        .label
+        .clone()
+        .unwrap_or_else(|| crate::browser_guest::DEFAULT_LINUX_GUEST_NAME.to_string());
+    let profile = args.profile.clone();
+    let service = args.service.clone();
+    let headed = args.headed;
+    let json = args.json;
+    let viewport = args.viewport_size;
+    let timeout_secs = args.timeout;
+    let out_dir = host_output_dir.clone();
+
+    // All VM-orchestrator calls are synchronous and may use blocking clients,
+    // so run the whole guest interaction off the async runtime (mirrors
+    // `AgentStartArgs::run`'s `spawn_blocking` orchestration).
+    let outcome = tokio::task::spawn_blocking(move || -> Result<GuestRunOutcome> {
+        run_script_in_guest_blocking(
+            &guest_name,
+            &user_script,
+            profile.as_deref(),
+            service.as_deref(),
+            headed,
+            json,
+            viewport,
+            timeout_secs,
+            timeout,
+            &out_dir,
+        )
+    })
+    .await
+    .map_err(|e| anyhow!("browser guest task panicked: {e}"))??;
+
+    // Surface the guest's output to the host caller (mirror the local path,
+    // which prints the JSON/text produced by the runtime).
+    if !outcome.stdout.is_empty() {
+        std::io::stdout().write_all(&outcome.stdout).ok();
+        std::io::stdout().flush().ok();
+    }
+    if !outcome.stderr.is_empty() {
+        std::io::stderr().write_all(&outcome.stderr).ok();
+        std::io::stderr().flush().ok();
+    }
+    if outcome.exit_code != 0 {
+        bail!(
+            "in-guest `ah browser run-script` exited with status {}",
+            outcome.exit_code
+        );
+    }
+    println!("artifacts_dir={}", host_output_dir.display());
+    Ok(())
+}
+
+/// Synchronous body of [`run_script_in_guest`]: everything that touches the VM
+/// orchestrator. Runs on a blocking thread.
+#[allow(clippy::too_many_arguments)]
+fn run_script_in_guest_blocking(
+    guest_name: &str,
+    user_script: &str,
+    profile: Option<&str>,
+    service: Option<&str>,
+    headed: bool,
+    json: bool,
+    viewport: Option<BrowserViewport>,
+    timeout_secs: u64,
+    timeout: Duration,
+    host_output_dir: &Path,
+) -> Result<GuestRunOutcome> {
+    use ah_vm::ExecOptions;
+
+    let (orchestrator, vm_id) = crate::browser_guest::ensure_linux_guest(guest_name)?;
+
+    let run_id = uuid::Uuid::now_v7().simple().to_string();
+    let guest_work = format!("/tmp/ah-browser-run-{run_id}");
+    let guest_script = format!("{guest_work}/script.js");
+    let guest_out = format!("{guest_work}/out");
+
+    // Create the guest working + output directories.
+    orchestrator
+        .exec(
+            &vm_id,
+            &["mkdir", "-p", &guest_out],
+            &ExecOptions::default(),
+        )
+        .with_context(|| format!("creating guest working dir {guest_work}"))?;
+
+    // Stage the raw (un-wrapped) user script on the host, then copy it in. The
+    // guest's own `ah browser run-script` re-applies `prepare_browser_script`
+    // (via `--service`), so we must not wrap it twice here.
+    let host_script = std::env::temp_dir().join(format!("ah-browser-guest-script-{run_id}.js"));
+    fs::write(&host_script, user_script)
+        .with_context(|| format!("staging guest script at {}", host_script.display()))?;
+    let copy_result = orchestrator
+        .copy_to_vm(&vm_id, &host_script, &guest_script)
+        .with_context(|| format!("copying script into guest at {guest_script}"));
+    let _ = fs::remove_file(&host_script);
+    copy_result?;
+
+    // Build the in-guest command. Note: `--os` is intentionally omitted so the
+    // guest runs locally (no recursive dispatch).
+    let timeout_str = timeout_secs.to_string();
+    let viewport_str = viewport.map(|vp| format!("{}x{}", vp.width, vp.height));
+    let mut cmd: Vec<&str> = vec![
+        "ah",
+        "browser",
+        "run-script",
+        &guest_script,
+        "--output-dir",
+        &guest_out,
+        "--timeout",
+        &timeout_str,
+    ];
+    if let Some(profile) = profile {
+        cmd.push("--profile");
+        cmd.push(profile);
+    }
+    if let Some(service) = service {
+        cmd.push("--service");
+        cmd.push(service);
+    }
+    if headed {
+        cmd.push("--headed");
+    }
+    if let Some(viewport_str) = viewport_str.as_deref() {
+        cmd.push("--viewport-size");
+        cmd.push(viewport_str);
+    }
+    if json {
+        cmd.push("--json");
+    }
+
+    // Force the Playwright backend inside the guest. The guest image provides
+    // chromium + PLAYWRIGHT_CHROMIUM_EXECUTABLE via its Phase-1 defaults.
+    let mut env = std::collections::HashMap::new();
+    env.insert("AH_BROWSER_SCRIPT_BACKEND", "playwright");
+
+    // Run through a LOGIN shell (`bash -lc`) so the guest's Phase-1 environment
+    // — `NODE_PATH` (the playwright node package), `PLAYWRIGHT_BROWSERS_PATH`,
+    // etc., exported from `/etc/profile` / `/etc/set-environment` — is in scope.
+    // A bare `limactl shell`/SSH exec is not a login shell and would not source
+    // those, so `require('playwright')` inside the guest would fail. Each arg is
+    // single-quoted (with embedded quotes escaped) so paths/args pass verbatim.
+    let quoted: Vec<String> =
+        cmd.iter().map(|a| format!("'{}'", a.replace('\'', "'\\''"))).collect();
+    let login_cmd = format!("exec {}", quoted.join(" "));
+    let shell_cmd: Vec<&str> = vec!["bash", "-lc", &login_cmd];
+
+    let exec_opts = ExecOptions {
+        cwd: Some(&guest_work),
+        env,
+        user: None,
+        // Give the in-guest command a little headroom over the script timeout.
+        timeout: Some(timeout + ELECTRON_WORKER_TIMEOUT_GRACE),
+    };
+    let result = orchestrator
+        .exec(&vm_id, &shell_cmd, &exec_opts)
+        .with_context(|| "running `ah browser run-script` inside guest".to_string())?;
+
+    // Copy artifacts back regardless of the exit code so failures still yield
+    // whatever partial output the guest produced.
+    if let Err(err) = orchestrator.copy_from_vm(&vm_id, &guest_out, host_output_dir) {
+        tracing::warn!(error = %err, guest_out = %guest_out, "copying guest artifacts back to host failed");
+    }
+
+    // Best-effort cleanup of the guest working directory.
+    let _ = orchestrator.exec(&vm_id, &["rm", "-rf", &guest_work], &ExecOptions::default());
+
+    Ok(GuestRunOutcome {
+        exit_code: result.exit_code,
+        stdout: result.stdout,
+        stderr: result.stderr,
+    })
 }
 
 impl ScreenshotArgs {
@@ -3245,6 +3476,65 @@ mod tests {
             let size = fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
             format!("log={} size={} bytes", self.path.display(), size)
         }
+    }
+
+    #[test]
+    fn test_browser_os_flag_parses() {
+        use clap::Parser;
+
+        // `RunScriptArgs` is a clap `Args`; wrap it so it can be parsed
+        // standalone in the test.
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: RunScriptArgs,
+        }
+
+        // `--os linux` parses into the shared value-enum and routes to the
+        // guest when the host is not Linux.
+        let parsed = Wrapper::try_parse_from(["run-script", "script.js", "--os", "linux"])
+            .expect("`--os linux` must parse");
+        assert_eq!(parsed.args.os, Some(OperatingSystem::Linux));
+        assert_eq!(
+            crate::browser_guest::guest_dispatch_target(parsed.args.os),
+            crate::browser_guest::guest_dispatch_target(Some(OperatingSystem::Linux)),
+            "dispatch decision must be derived solely from --os vs host OS"
+        );
+
+        // `--os <host>` and no `--os` route to the local path (dispatch=None).
+        let host = crate::browser_guest::host_operating_system();
+        let host_str = match host {
+            OperatingSystem::Linux => "linux",
+            OperatingSystem::Macos => "macos",
+            OperatingSystem::Windows => "windows",
+        };
+        let parsed_host =
+            Wrapper::try_parse_from(["run-script", "script.js", "--os", host_str]).unwrap();
+        assert_eq!(
+            crate::browser_guest::guest_dispatch_target(parsed_host.args.os),
+            None,
+            "--os equal to the host OS must run locally"
+        );
+
+        let parsed_none = Wrapper::try_parse_from(["run-script", "script.js"]).unwrap();
+        assert_eq!(parsed_none.args.os, None);
+        assert_eq!(
+            crate::browser_guest::guest_dispatch_target(parsed_none.args.os),
+            None,
+            "omitted --os must run locally"
+        );
+
+        // `--label` is accepted alongside `--os`.
+        let parsed_label = Wrapper::try_parse_from([
+            "run-script",
+            "script.js",
+            "--os",
+            "linux",
+            "--label",
+            "my-guest",
+        ])
+        .expect("`--label` must parse");
+        assert_eq!(parsed_label.args.label.as_deref(), Some("my-guest"));
     }
 
     #[test]
