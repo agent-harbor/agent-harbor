@@ -3,7 +3,9 @@
 
 //! Server side of the TaskManager RPC over the control socket.
 
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -51,6 +53,50 @@ pub type SessionSocketResolver = Arc<
         + Sync
         + 'static,
 >;
+
+/// M13e2 (WS16): where a session's executor lives, as resolved for an
+/// `OpenSessionSocketTunnel` request. The daemon bridges the follower to
+/// either a **local** session-socket UDS (same-host executor, the original
+/// N6a path) or a **remote** pre-connected byte stream (the executor lives
+/// behind another `ah serve`, reached over the enrollment QUIC connection —
+/// see [`ah_connectivity::session_tunnel::open_session_socket_tunnel`]).
+pub enum TunnelEndpoint {
+    /// Same-host executor: connect this UDS and bridge.
+    Local(PathBuf),
+    /// Cross-machine executor: an already-connected duplex byte stream to the
+    /// remote session socket (typically a QUIC bidi stream). Bridged verbatim.
+    Remote(BoxedIpcStream),
+}
+
+/// M13e2 (WS16): the richer resolver the daemon consults for an
+/// `OpenSessionSocketTunnel` request. Unlike [`SessionSocketResolver`] (which
+/// can only name a local UDS path), this returns a [`TunnelEndpoint`], so the
+/// remote/cross-machine leg can hand back a live QUIC-backed byte stream.
+///
+/// A `SessionSocketResolver` is adapted into this shape (always yielding
+/// [`TunnelEndpoint::Local`]) by [`serve_control_socket_with_tunnel`], so the
+/// existing same-host callers and tests keep working unchanged.
+pub type SessionTunnelResolver = Arc<
+    dyn Fn(&str, &str) -> Pin<Box<dyn Future<Output = Result<TunnelEndpoint, String>> + Send>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// Adapt a local-only [`SessionSocketResolver`] into a [`SessionTunnelResolver`]
+/// that always yields [`TunnelEndpoint::Local`]. Keeps the same-host tunnel
+/// callers (`serve_control_socket_with_tunnel`, the daemon runtime resolver)
+/// working verbatim while the bridge itself is now remote-capable.
+fn path_resolver_as_tunnel(resolver: SessionSocketResolver) -> SessionTunnelResolver {
+    Arc::new(move |session_id: &str, execution_id: &str| {
+        let resolver = resolver.clone();
+        let session_id = session_id.to_string();
+        let execution_id = execution_id.to_string();
+        Box::pin(
+            async move { resolver(&session_id, &execution_id).await.map(TunnelEndpoint::Local) },
+        )
+    })
+}
 
 const REMOTE_WORKSPACE_PREPARE_PATH: &str = "/api/v1/workspaces/prepare";
 const REMOTE_WORKSPACE_CLEANUP_PATH: &str = "/api/v1/workspaces/cleanup";
@@ -182,6 +228,24 @@ pub async fn serve_control_socket_with_tunnel<TM: TaskManager + ?Sized + 'static
     stream: impl IpcStream + 'static,
     resolver: Option<SessionSocketResolver>,
 ) -> Result<()> {
+    serve_control_socket_inner(
+        task_manager,
+        Box::new(stream),
+        resolver.map(path_resolver_as_tunnel),
+        None,
+    )
+    .await
+}
+
+/// M13e2 (WS16): same as [`serve_control_socket_with_tunnel`] but takes the
+/// remote-capable [`SessionTunnelResolver`], so an `OpenSessionSocketTunnel`
+/// request can be bridged to a **cross-machine** executor (over the enrollment
+/// QUIC connection) as well as a same-host UDS.
+pub async fn serve_control_socket_with_tunnel_resolver<TM: TaskManager + ?Sized + 'static>(
+    task_manager: Arc<TM>,
+    stream: impl IpcStream + 'static,
+    resolver: Option<SessionTunnelResolver>,
+) -> Result<()> {
     serve_control_socket_inner(task_manager, Box::new(stream), resolver, None).await
 }
 
@@ -196,13 +260,33 @@ pub async fn serve_control_socket_with_remote_and_tunnel<TM: TaskManager + ?Size
     remote_workspace: Option<RemoteWorkspaceProxy>,
     resolver: Option<SessionSocketResolver>,
 ) -> Result<()> {
+    serve_control_socket_inner(
+        task_manager,
+        Box::new(stream),
+        resolver.map(path_resolver_as_tunnel),
+        remote_workspace,
+    )
+    .await
+}
+
+/// M13e2 (WS16): same as [`serve_control_socket_with_remote_and_tunnel`] but
+/// takes the remote-capable [`SessionTunnelResolver`] so the production daemon
+/// can bridge `OpenSessionSocketTunnel` to a cross-machine executor.
+pub async fn serve_control_socket_with_remote_and_tunnel_resolver<
+    TM: TaskManager + ?Sized + 'static,
+>(
+    task_manager: Arc<TM>,
+    stream: impl IpcStream + 'static,
+    remote_workspace: Option<RemoteWorkspaceProxy>,
+    resolver: Option<SessionTunnelResolver>,
+) -> Result<()> {
     serve_control_socket_inner(task_manager, Box::new(stream), resolver, remote_workspace).await
 }
 
 async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
     task_manager: Arc<TM>,
     stream: BoxedIpcStream,
-    resolver: Option<SessionSocketResolver>,
+    resolver: Option<SessionTunnelResolver>,
     remote_workspace: Option<RemoteWorkspaceProxy>,
 ) -> Result<()> {
     let (mut reader, writer) = tokio::io::split(stream);
@@ -232,13 +316,31 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
             let session_id = String::from_utf8_lossy(&r.session_id).to_string();
             let execution_id = String::from_utf8_lossy(&r.execution_id).to_string();
 
-            let resolve_result: Result<PathBuf, String> = match &resolver {
+            // M13e2 (WS16): resolve the session's executor location, then turn
+            // it into a connected byte stream *before* we ack. Doing the
+            // connect/open first means a local-UDS connect failure OR a remote
+            // QUIC-tunnel open failure both surface as `ok=false` (a clean
+            // error the follower sees) rather than a half-open, silently-dead
+            // tunnel.
+            let endpoint_result: Result<TunnelEndpoint, String> = match &resolver {
                 Some(resolve) => resolve(&session_id, &execution_id).await,
                 None => Err("session-socket tunnel resolver not configured".to_string()),
             };
+            let target: Result<BoxedIpcStream, String> = match endpoint_result {
+                Ok(TunnelEndpoint::Local(uds_path)) => {
+                    ah_ipc::connect(&uds_path).await.map_err(|err| {
+                        format!(
+                            "connect executor session socket {}: {err}",
+                            uds_path.display()
+                        )
+                    })
+                }
+                Ok(TunnelEndpoint::Remote(stream)) => Ok(stream),
+                Err(err) => Err(err),
+            };
 
-            match resolve_result {
-                Ok(uds_path) => {
+            match target {
+                Ok(target) => {
                     // Tell the client we're switching to tunnel mode. We
                     // must finish writing this response *before* releasing
                     // the writer and reuniting the stream halves.
@@ -269,33 +371,23 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
                     };
                     let control_stream: BoxedIpcStream = reader.unsplit(writer);
 
-                    // Open the executor's session-socket and bridge bytes.
-                    // Either direction closing tears down the tunnel.
-                    let uds = match ah_ipc::connect(&uds_path).await {
-                        Ok(s) => s,
-                        Err(err) => {
-                            warn!(
-                                ?err,
-                                path = %uds_path.display(),
-                                "session-socket tunnel: failed to connect to executor UDS"
-                            );
-                            return Ok(());
-                        }
-                    };
-
+                    // Bridge bytes between the follower (control stream) and
+                    // the resolved executor session socket — a local UDS or a
+                    // remote QUIC bidi stream, transparently. Either direction
+                    // closing tears down the tunnel.
                     let (mut ctrl_r, mut ctrl_w) = tokio::io::split(control_stream);
-                    let (mut uds_r, mut uds_w) = tokio::io::split(uds);
+                    let (mut exec_r, mut exec_w) = tokio::io::split(target);
 
-                    let c_to_u = async move {
-                        let _ = tokio::io::copy(&mut ctrl_r, &mut uds_w).await;
-                        let _ = uds_w.shutdown().await;
+                    let c_to_e = async move {
+                        let _ = tokio::io::copy(&mut ctrl_r, &mut exec_w).await;
+                        let _ = exec_w.shutdown().await;
                     };
-                    let u_to_c = async move {
-                        let _ = tokio::io::copy(&mut uds_r, &mut ctrl_w).await;
+                    let e_to_c = async move {
+                        let _ = tokio::io::copy(&mut exec_r, &mut ctrl_w).await;
                         let _ = ctrl_w.shutdown().await;
                     };
 
-                    tokio::join!(c_to_u, u_to_c);
+                    tokio::join!(c_to_e, e_to_c);
                     return Ok(());
                 }
                 Err(err) => {

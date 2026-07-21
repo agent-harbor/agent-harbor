@@ -15,6 +15,7 @@
 //! tenant, preventing cross-tenant task assignment and data leakage.
 
 pub mod control_messages;
+pub mod session_tunnel;
 
 use ah_domain_types::TransportMethod;
 use ah_identity_provider::PeerPolicy;

@@ -239,9 +239,13 @@ pub struct CleanupWorkspaceResponse {
 ///
 /// Local-mode resolution uses an injected resolver that maps
 /// `(session_id, execution_id)` to a local UDS path. Remote-mode (where
-/// the executor lives behind a remote `ah serve`) is stubbed today: the
-/// daemon returns `ok=false` with a "remote tunnel not yet implemented"
-/// error. The local-mode path is sufficient for N6a–N6e.
+/// the executor lives behind a remote `ah serve`) is served by the same RPC
+/// via the richer `SessionTunnelResolver` (M13e2 / WS16): the daemon opens a
+/// bidirectional stream over the executor's enrollment QUIC connection
+/// (`ah_connectivity::session_tunnel::open_session_socket_tunnel`), the remote
+/// executor resolves ITS local session socket and bridges, and bytes pipe
+/// end-to-end. When no executor route exists the daemon returns the genuine
+/// `ok=false` no-route error (not a blanket "unimplemented" stub).
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
 pub struct OpenSessionSocketTunnelRequest {
     pub request_id: u64,

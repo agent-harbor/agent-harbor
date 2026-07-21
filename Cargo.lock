@@ -1623,10 +1623,12 @@ dependencies = [
 name = "ah-daemon"
 version = "0.4.0"
 dependencies = [
+ "ah-connectivity",
  "ah-core",
  "ah-domain-types",
  "ah-ipc",
  "ah-local-db",
+ "ah-passthrough-protocol",
  "ah-recorder",
  "ah-rest-api-contract",
  "ah-rest-client",
@@ -1640,12 +1642,16 @@ dependencies = [
  "fs2",
  "futures-util",
  "libc",
+ "quinn",
+ "rcgen",
+ "rustls 0.23.40",
  "serde",
  "serde_json",
  "serial_test",
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "windows-sys 0.60.2",
 ]
 
