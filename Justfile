@@ -2062,7 +2062,10 @@ test-fuse-performance-release:
     FUSE_BUILD_PROFILE=release AGENTFS_FUSE_HOST_BIN="target/release/agentfs-fuse-host" ./scripts/test-fuse-performance.sh
 
 # Stress + fault-injection harness (F7)
-test-fuse-stress:
+test-fuse-stress-contract:
+    ./scripts/test-fuse-stress-harness-contract.sh
+
+test-fuse-stress: test-fuse-stress-contract
     ./scripts/test-fuse-stress.sh
 
 # Security permission matrix harness (F10.3)
