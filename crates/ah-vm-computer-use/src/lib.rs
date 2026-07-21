@@ -46,6 +46,7 @@ pub mod error;
 pub mod input;
 pub mod ocr;
 pub mod rfb;
+pub mod screen;
 pub mod url;
 
 #[cfg(target_os = "macos")]
@@ -56,4 +57,5 @@ pub use error::{Result, RfbError};
 pub use input::{InputEvent, MouseButton};
 pub use ocr::{BoundingBox, Ocr, TextObservation, default_backend, vision_norm_to_pixel};
 pub use rfb::{Framebuffer, PixelFormat, ServerInit};
+pub use screen::{Clock, Desktop, ManualClock, MatchStrategy, Screen, SystemClock, WaitConfig};
 pub use url::VncUrl;

@@ -57,4 +57,32 @@ pub enum RfbError {
     /// The OCR backend failed, or none is available on this platform (VM3).
     #[error("ocr backend error: {0}")]
     Ocr(String),
+
+    /// `click_text`/`find_text` (VM4) found no on-screen text matching the query.
+    #[error("no on-screen text matched query {query:?}")]
+    TextNotFound {
+        /// The query that matched nothing.
+        query: String,
+    },
+
+    /// `click_text` (VM4) with the `Unique` strategy found more than one match and
+    /// refuses to guess which one to click (ambiguous → defined error, never a
+    /// silent wrong click).
+    #[error("query {query:?} matched {count} on-screen regions; refusing to click ambiguously")]
+    AmbiguousText {
+        /// The ambiguous query.
+        query: String,
+        /// How many regions matched.
+        count: usize,
+    },
+
+    /// `wait_text` (VM4) polled screenshot+OCR until the timeout without the query
+    /// ever appearing.
+    #[error("timed out after {elapsed_ms} ms waiting for on-screen text {query:?}")]
+    WaitTimeout {
+        /// The query that never appeared.
+        query: String,
+        /// Total elapsed virtual/real time before giving up, in milliseconds.
+        elapsed_ms: u128,
+    },
 }

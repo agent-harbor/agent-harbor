@@ -177,29 +177,73 @@ disable` script) belongs to the SIP-off consumer (that initiative's M5). See
 
 ** VM4: `ah desktop` VM-target session + locate-and-click orchestration
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :feasible: PARTIAL — orchestration unit-testable now with mocked screen+OCR; the live end-to-end runs against a booted Tart guest (env-gated, runnable here).
+   :completion_note: Implemented in `crates/ah-vm-computer-use`, new module
+     `src/screen.rs`: a `Screen` trait (the exact `capture()` + input-verb subset
+     VM4 needs), so the orchestration is written against an injectable seam, not a
+     concrete `VncClient`. Blanket impls make every live `VncClient<S: Read+Write>`
+     (and any `&mut Screen`) a `Screen` for free — production drives a real socket,
+     unit tests drive an in-memory mock. `Desktop<S: Screen, C: Clock>` bundles the
+     screen, a `Box<dyn Ocr>` (VM3 `default_backend()`), and a `Clock`. Composite
+     verbs: `click_text` = capture → OCR `locate` → select → click box center, with
+     a documented `MatchStrategy` (default `Unique`: exactly one match required —
+     **ambiguous → `RfbError::AmbiguousText`, absent → `RfbError::TextNotFound`,
+     never a guessed click**; plus `First` in reading order and `NearestTo(x,y)`
+     hint); `wait_text` polls capture+OCR until present or `WaitConfig` timeout
+     (`RfbError::WaitTimeout`), driven by the injected clock so a `ManualClock`
+     (advances virtual time on `sleep`, never blocks) makes "text appears after N
+     polls" deterministic and instant. 10 new mock-driven unit tests: unique match →
+     exact click coords; absent → error + no click; ambiguous → error + no click;
+     First/NearestTo disambiguation; wait present-immediately / appears-after-3-polls
+     (asserts poll count) / never-appears → timeout; and that a `VncClient` is a
+     `Screen`. A thin dependency-free CLI (`src/main.rs`, new `[[bin]]`) exposes
+     `screenshot`/`ocr`/`click`/`move`/`click-text`/`type`/`key`/`wait-text` against
+     `--vnc-url <vnc://…>` (all hosts) or `--vm <tart-name>` (macOS: `tart run
+     --vnc-experimental`, scrape endpoint, connect, stop VM on exit); screenshots
+     save as dependency-free PPM. No new deps; `cargo build --locked` clean.
+     DEFERRED (named gaps, honest): (1) the `ah desktop` **session-backend / MCP**
+     wiring — the existing `crates/ah-cli/src/use_cmd/desktop/` surface is the
+     accessibility-first substrate (Appium/WebDriver/RustDesk/wayvnc providers, a
+     `DesktopSessionBackend` Real/Mock enum) whose visual-only session registry is
+     itself unbuilt (Computer-Use M0.c/M0.d are `planned`); registering a
+     `VmVncTarget` there is exactly the substrate this milestone says NOT to fake, so
+     the library + CLI land now and the `ah desktop --vm`/MCP-tool wiring lands when
+     that substrate exists. (2) The live E2E is a legitimate env-gated,
+     self-skipping cell (`tests/live_click_text.rs`), NOT live-run: the host's Tart
+     VM limit was already saturated by three pre-existing user VMs, so booting a
+     fourth `--vnc-experimental` guest was refused ("number of VMs exceeds the system
+     limit") and I did not disturb the running VMs. The cell runs the full
+     screenshot→OCR→`click_text`→re-OCR loop when pointed at `AH_VM4_LIVE_VNC_URL` or
+     `AH_VM4_LIVE_TART_VM`.
    :END:
 
    Wire VM1–VM3 into the `ah desktop` visual verbs against a VM target, plus the
    composite locate-and-click helpers the recovery script needs.
 
 *** Deliverables
-    - [ ] A VM-target session backend for `ah desktop` (`VmVncTarget`) reusing the
+    - [-] A VM-target session backend for `ah desktop` (`VmVncTarget`) reusing the
       existing session lifecycle; the visual verbs (`screenshot`, `ocr`, `click`,
       `type`, `key`) operate on it. Accessibility-tree tools are N/A and not offered.
-    - [ ] `click_text(query)` (screenshot → OCR → unique/nearest match → click box
+      (The injectable `Screen` backend + all visual verbs exist as a library and a
+      CLI; wiring them into the `ah desktop` **session registry / MCP** surface is
+      DEFERRED until that visual-only session substrate exists — see completion note.)
+    - [X] `click_text(query)` (screenshot → OCR → unique/nearest match → click box
       center) and `wait_text(query, timeout)` (poll screenshot+OCR until present).
-    - [ ] CLI/MCP surface consistent with the existing desktop primitives, with the
-      target selected via a VM name / VNC URL.
+    - [-] CLI/MCP surface consistent with the existing desktop primitives, with the
+      target selected via a VM name / VNC URL. (Standalone `ah-vm-computer-use` CLI
+      done with `--vm`/`--vnc-url`; the MCP-tool surface is DEFERRED with the session
+      backend above.)
 *** Verification
-    - [ ] Unit tests for `click_text`/`wait_text` orchestration with a **mocked**
+    - [X] Unit tests for `click_text`/`wait_text` orchestration with a **mocked**
       screen source + OCR (match found → correct click coords; ambiguous/absent →
       defined behavior; timeout path). No tautologies, no `#[ignore]`.
-    - [ ] A live E2E — env-gated on a booted Tart guest — screenshots the guest,
+    - [-] A live E2E — env-gated on a booted Tart guest — screenshots the guest,
       OCRs a known on-screen string, `click_text`s it, and verifies the effect via
       a follow-up screenshot+OCR. SKIPS (never fails) without a guest; this is the
-      proof the mechanism works end to end on real VM pixels.
+      proof the mechanism works end to end on real VM pixels. (Cell implemented and
+      self-skipping in `tests/live_click_text.rs`; NOT yet live-run — the host's Tart
+      VM limit was saturated by pre-existing VMs, see completion note.)
 
 * Cross-references
   - [[file:VM-Powered-Computer-Use.md]] — the design.
