@@ -833,9 +833,7 @@
       # still *evaluates* a package that then fails to *build* — fall back to the
       # install-note stub so evaluation AND the devshell build stay non-fatal.
       grok-build =
-        if pkgs.stdenv.hostPlatform.isx86_64
-        then (inputs'.llm-agents.packages.grok or null)
-        else null;
+        if pkgs.stdenv.hostPlatform.isx86_64 then (inputs'.llm-agents.packages.grok or null) else null;
 
       # Fallback for systems where numtide's `llm-agents.nix` does not provide a
       # `grok` package (e.g. darwin): document the user-level install path
@@ -1113,13 +1111,14 @@
 
         # VA-API support for hardware-accelerated video encoding (Linux-only)
         # Required for wl-screenrec and other hardware-accelerated video tools
-        vaapiSupport = pkgs.lib.optionals isLinux [
-          pkgs.libva # VA-API library
-          pkgs.libva-utils # vainfo and other VA-API utilities
-        ]
-        # Intel VAAPI driver is an x86_64-only package (Intel GPUs); on
-        # aarch64-linux it evaluates but fails to build, so gate it by arch.
-        ++ pkgs.lib.optional (isLinux && pkgs.stdenv.hostPlatform.isx86_64) pkgs.intel-media-driver;
+        vaapiSupport =
+          pkgs.lib.optionals isLinux [
+            pkgs.libva # VA-API library
+            pkgs.libva-utils # vainfo and other VA-API utilities
+          ]
+          # Intel VAAPI driver is an x86_64-only package (Intel GPUs); on
+          # aarch64-linux it evaluates but fails to build, so gate it by arch.
+          ++ pkgs.lib.optional (isLinux && pkgs.stdenv.hostPlatform.isx86_64) pkgs.intel-media-driver;
 
         # GUI testing tools for headless environments (Linux-only)
         # These packages require Linux-specific features: X11 server, Wayland compositors, VAAPI
