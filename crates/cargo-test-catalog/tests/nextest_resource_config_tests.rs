@@ -74,6 +74,8 @@ const AH_AGENTS_SANDBOX_TERMINAL_TESTS_FILTER: &str = concat!(
     ")$/)"
 );
 const AH_AGENTS_ACP_SESSION_TERMINAL_TESTS_FILTER: &str = "test(/acp_session::tests::terminal_/)";
+const AH_TUI_PTY_BINARIES_FILTER: &str = "dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel";
+const AH_CLI_PTY_BINARIES_FILTER: &str = "acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|fm1_recorder_fusion_e2e|passthrough_recorder_multi_follower|show_execution_remote_via_daemon";
 
 const REQUIRED_FILTER_FRAGMENTS: &[&str] = &[
     "package(ah-mux)",
@@ -86,10 +88,10 @@ const REQUIRED_FILTER_FRAGMENTS: &[&str] = &[
     "binary(region_monitoring_test)",
     "package(ah-core) & test(/local_task_manager::tests::tmux_/)",
     "package(ah-tui)",
-    "dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests",
+    AH_TUI_PTY_BINARIES_FILTER,
     "test(/session_viewer_model::tests::dashboard_switch_(command_resolves_target_and_uses_explicit_client|ignores_stale_session_option)$/)",
     "package(ah-cli)",
-    "acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|passthrough_recorder_multi_follower|show_execution_remote_via_daemon",
+    AH_CLI_PTY_BINARIES_FILTER,
     "test(integration_test_agent_start_with_screenshots)",
     "test(create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target)",
     "test(/server::in_vm_local_services::tests::/)",
@@ -284,10 +286,7 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
     },
     CoveredPtySource {
         path: "crates/ah-tui/src/record.rs",
-        filter_fragments: &[
-            "package(ah-tui)",
-            "dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests",
-        ],
+        filter_fragments: &["package(ah-tui)", AH_TUI_PTY_BINARIES_FILTER],
     },
     CoveredPtySource {
         path: "crates/mock-agent/tests/acp_integration.rs",
@@ -295,49 +294,31 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
     },
     CoveredPtySource {
         path: "crates/ah-tui/tests/dashboard_integration_tests.rs",
-        filter_fragments: &[
-            "package(ah-tui)",
-            "dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests",
-        ],
+        filter_fragments: &["package(ah-tui)", AH_TUI_PTY_BINARIES_FILTER],
     },
     CoveredPtySource {
         // Unix-only tests that drive the real `Command::new("tmux")` spawn path
         // via a fake-tmux script on PATH; terminal-heavy under nextest scheduling.
         path: "crates/ah-tui/tests/prd_input_tests.rs",
-        filter_fragments: &[
-            "package(ah-tui)",
-            "dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests",
-        ],
+        filter_fragments: &["package(ah-tui)", AH_TUI_PTY_BINARIES_FILTER],
     },
     CoveredPtySource {
         // Unix-only file that substitutes a fake-tmux script on PATH and drives
         // the real `Command::new("tmux")` spawn path.
         path: "crates/ah-tui/tests/task_window_focus_keyboard_tests.rs",
-        filter_fragments: &[
-            "package(ah-tui)",
-            "dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests",
-        ],
+        filter_fragments: &["package(ah-tui)", AH_TUI_PTY_BINARIES_FILTER],
     },
     CoveredPtySource {
         path: "crates/ah-tui/tests/pty_input_integration_tests.rs",
-        filter_fragments: &[
-            "package(ah-tui)",
-            "dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests",
-        ],
+        filter_fragments: &["package(ah-tui)", AH_TUI_PTY_BINARIES_FILTER],
     },
     CoveredPtySource {
         path: "crates/ah-tui/tests/scenario_render.rs",
-        filter_fragments: &[
-            "package(ah-tui)",
-            "dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests",
-        ],
+        filter_fragments: &["package(ah-tui)", AH_TUI_PTY_BINARIES_FILTER],
     },
     CoveredPtySource {
         path: "crates/ah-tui/tests/snapshot_indicator_integration.rs",
-        filter_fragments: &[
-            "package(ah-tui)",
-            "dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests",
-        ],
+        filter_fragments: &["package(ah-tui)", AH_TUI_PTY_BINARIES_FILTER],
     },
     CoveredPtySource {
         // Click-to-open E2E drives the session-viewer harness under a real
@@ -345,6 +326,12 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         // editor; PTY-heavy under nextest scheduling.
         path: "crates/ah-tui/tests/e2e_click_to_open.rs",
         filter_fragments: &["package(ah-tui)", "e2e_click_to_open"],
+    },
+    CoveredPtySource {
+        // Drives the production dashboard loop and its live plugin host through
+        // a real `TestedTerminalProgram` PTY.
+        path: "crates/ah-tui/tests/tui_dashboard_pty_plugin_panel.rs",
+        filter_fragments: &["package(ah-tui)", "binary(tui_dashboard_pty_plugin_panel)"],
     },
     CoveredPtySource {
         path: "crates/ah-tui/src/view_model/session_viewer_model.rs",
@@ -355,10 +342,13 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
     },
     CoveredPtySource {
         path: "crates/ah-cli/tests/passthrough_recorder_multi_follower.rs",
-        filter_fragments: &[
-            "package(ah-cli)",
-            "acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|passthrough_recorder_multi_follower|show_execution_remote_via_daemon",
-        ],
+        filter_fragments: &["package(ah-cli)", AH_CLI_PTY_BINARIES_FILTER],
+    },
+    CoveredPtySource {
+        // Exercises the headless `ah agent record --passthrough` launch path,
+        // which allocates a real recorder PTY even though no TUI is displayed.
+        path: "crates/ah-cli/tests/fm1_recorder_fusion_e2e.rs",
+        filter_fragments: &["package(ah-cli)", "fm1_recorder_fusion_e2e"],
     },
     CoveredPtySource {
         // Branch M14 drives a real tmux session to prove the composed branch,
@@ -368,10 +358,7 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
     },
     CoveredPtySource {
         path: "crates/ah-cli/tests/show_execution_remote_via_daemon.rs",
-        filter_fragments: &[
-            "package(ah-cli)",
-            "acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|passthrough_recorder_multi_follower|show_execution_remote_via_daemon",
-        ],
+        filter_fragments: &["package(ah-cli)", AH_CLI_PTY_BINARIES_FILTER],
     },
     CoveredPtySource {
         path: "crates/ah-cli/tests/remote_agent_matrix.rs",
