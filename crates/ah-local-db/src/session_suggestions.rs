@@ -274,6 +274,37 @@ impl<'a> SessionSuggestionStore<'a> {
             .ok_or_else(|| Error::generic("session suggestion disappeared mid-decision"))
     }
 
+    /// List **pending** proposals across a tenant that were held under a given
+    /// `hold_reason` and created at or before `created_at_max` (unix epoch
+    /// seconds). Used by the M9 auto-approval-after-delay reaper to find
+    /// proposals whose delay has lapsed (`created_at + delay <= now`, i.e.
+    /// `created_at <= now - delay`). Tenant-scoped; never crosses tenants.
+    /// Oldest first so a sweep processes the longest-waiting proposals first.
+    pub async fn list_pending_held(
+        &self,
+        tenant_id: &str,
+        hold_reason: &str,
+        created_at_max: i64,
+    ) -> Result<Vec<SessionSuggestionRecord>> {
+        let sql = portable(
+            self.pool,
+            &format!(
+                "SELECT {SELECT_COLS} FROM session_suggestions \
+                 WHERE tenant_id = ? AND status = 'pending' AND hold_reason = ? \
+                 AND created_at <= ? \
+                 ORDER BY created_at ASC, id ASC"
+            ),
+        )
+        .await?;
+        let rows = sqlx::query(&sql)
+            .bind(tenant_id)
+            .bind(hold_reason)
+            .bind(created_at_max)
+            .fetch_all(self.pool)
+            .await?;
+        rows.iter().map(Self::row_to_record).collect()
+    }
+
     /// Count a session's pending proposals (the approver presence-strip badge).
     pub async fn count_pending(&self, session_id: &str, tenant_id: &str) -> Result<i64> {
         let sql = portable(
@@ -377,6 +408,51 @@ mod tests {
 
         let all = store.list_for_session("S1", "t1", None).await.unwrap();
         assert_eq!(all.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn list_pending_held_filters_by_reason_and_age() {
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = SessionSuggestionStore::new(db.pool());
+        // Two auto_after_delay proposals: one old (lapsed), one fresh.
+        let mut old = sample("old", "S1", "t1");
+        old.hold_reason = Some("auto_after_delay".to_string());
+        old.created_at = 1000;
+        store.create(&old).await.unwrap();
+        let mut fresh = sample("fresh", "S1", "t1");
+        fresh.hold_reason = Some("auto_after_delay".to_string());
+        fresh.created_at = 5000;
+        store.create(&fresh).await.unwrap();
+        // An always-hold proposal at the same age as `old` must be excluded.
+        let mut human = sample("human", "S1", "t1");
+        human.hold_reason = Some("await_human".to_string());
+        human.created_at = 1000;
+        store.create(&human).await.unwrap();
+
+        // Cutoff at 2000: only `old` (auto_after_delay, created_at <= 2000) is due.
+        let due = store.list_pending_held("t1", "auto_after_delay", 2000).await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, "old");
+
+        // A later cutoff picks up both auto_after_delay rows, still excluding the
+        // always-hold one.
+        let due_all = store.list_pending_held("t1", "auto_after_delay", 9000).await.unwrap();
+        assert_eq!(
+            due_all.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["old", "fresh"]
+        );
+
+        // Once resolved, a proposal drops out of the due set.
+        store.resolve("old", "t1", "approved", "sys", None, None, 3000).await.unwrap();
+        let due_after = store.list_pending_held("t1", "auto_after_delay", 9000).await.unwrap();
+        assert_eq!(
+            due_after.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["fresh"]
+        );
+
+        // Tenant scope holds.
+        let due_other = store.list_pending_held("t2", "auto_after_delay", 9000).await.unwrap();
+        assert!(due_other.is_empty());
     }
 
     #[tokio::test]

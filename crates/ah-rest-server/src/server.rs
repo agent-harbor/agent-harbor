@@ -340,15 +340,44 @@ impl Server {
             tracing::warn!(error = %err, "audit-log reaper seeding failed; daily sweep will not run until resolved");
         }
 
+        // WS10: seed the canonical Session-Sharing M9 auto-approval-after-delay
+        // reaper so its sentinel-payload fires route to the in-process handler
+        // wired below. Idempotent on restart, same as the audit-log reaper.
+        if let Err(err) = crate::scheduled_task_system_handlers::ensure_auto_approval_reap_seeded(
+            state.db.pool(),
+            crate::scheduled_task_system_handlers::AUTO_APPROVAL_REAP_DEFAULT_DELAY_SECS,
+        )
+        .await
+        {
+            tracing::warn!(error = %err, "auto-approval reaper seeding failed; delay-lapsed proposals will stay pending until resolved");
+        }
+
         let (scheduled_tasks_wakeup_tx, scheduled_tasks_shutdown_tx) = {
             let pool = state.db.pool().clone();
-            // Phase F.13: attach the system-task handler so the
-            // dispatcher routes audit-log-reap sentinel payloads to the
-            // in-process reaper instead of POSTing to /api/v1/tasks.
-            let system_task_handler: std::sync::Arc<
+            // Phase F.13 + WS10: attach the system-task handler so the
+            // dispatcher routes sentinel payloads to the matching in-process
+            // reaper instead of POSTing to /api/v1/tasks. A composite
+            // multiplexes both reapers (audit-log by `system.audit_log_reap`,
+            // auto-approval-after-delay by `system.auto_approval_reap`); each
+            // returns NotHandled for the other's kind, so the composite falls
+            // through to the regular REST dispatch for real user tasks.
+            let audit_log_handler: std::sync::Arc<
                 dyn ah_scheduled_tasks_runtime::fire_dispatcher::SystemTaskHandler,
             > = std::sync::Arc::new(
                 crate::scheduled_task_system_handlers::AuditLogReapHandler::new(pool.clone()),
+            );
+            let auto_approval_handler: std::sync::Arc<
+                dyn ah_scheduled_tasks_runtime::fire_dispatcher::SystemTaskHandler,
+            > = std::sync::Arc::new(
+                crate::scheduled_task_system_handlers::AutoApprovalReapHandler::new(state.clone()),
+            );
+            let system_task_handler: std::sync::Arc<
+                dyn ah_scheduled_tasks_runtime::fire_dispatcher::SystemTaskHandler,
+            > = std::sync::Arc::new(
+                crate::scheduled_task_system_handlers::CompositeSystemTaskHandler::new(vec![
+                    audit_log_handler,
+                    auto_approval_handler,
+                ]),
             );
             let dispatcher = ah_scheduled_tasks_runtime::RestFireDispatcher::new(
                 format!("http://127.0.0.1:{}/api/v1", state.server_port.unwrap_or(0)),

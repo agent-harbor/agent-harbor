@@ -785,8 +785,24 @@ pub async fn list_suggestions(
     }))
 }
 
-/// Resolve one proposal to approved (verbatim or edited) and deliver it.
-async fn approve_one(
+/// The approver identity recorded for a proposal auto-approved by the
+/// delay-expiry reaper (`ApprovalPolicy::AutoAfterDelay`, delay lapsed with no
+/// human intervention). The system itself vouches for the delivery. Prefixed
+/// with the same "auto-approval policy" phrase the immediate-approve-on-submit
+/// path uses, so downstream attribution reads consistently.
+pub(crate) const AUTO_AFTER_DELAY_APPROVER: &str = "auto-approval policy (after delay)";
+
+/// The shared **resolve → deliver** core used by the human approve handler, the
+/// immediate auto-approve on submit, and the delay-expiry reaper. It records the
+/// terminal decision first (pending-guarded, so a concurrent decision loses the
+/// race and we never double-deliver) and then delivers the approved proposal
+/// through the single [`deliver_approved`] path (nested attribution, join
+/// announcement, framing marker, `Session::deliver`). It does NOT write the
+/// lifecycle audit event — each caller records its own action label
+/// (`suggest:approve` vs. `suggest:auto_approve`). Returns the pre-decision
+/// pending record (for audit originator), the decided record, and the
+/// host-generated attribution marker.
+async fn resolve_and_deliver(
     state: &AppState,
     tenant_ctx: &TenantContext,
     session_id: &str,
@@ -794,7 +810,7 @@ async fn approve_one(
     approver_id: &str,
     approver_name: &str,
     edited_body: Option<&str>,
-) -> ServerResult<(SessionSuggestionRecord, String)> {
+) -> ServerResult<(SessionSuggestionRecord, SessionSuggestionRecord, String)> {
     let store = SessionSuggestionStore::new(state.db.pool());
     let pending = store
         .get(suggestion_id, tenant_ctx.tenant_id().as_str())
@@ -819,6 +835,29 @@ async fn approve_one(
         .map_err(|e| ServerError::Conflict(format!("cannot approve suggestion: {e}")))?;
 
     let marker = deliver_approved(state, tenant_ctx, session_id, &decided, approver_name).await?;
+    Ok((pending, decided, marker))
+}
+
+/// Resolve one proposal to approved (verbatim or edited) and deliver it.
+async fn approve_one(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    suggestion_id: &str,
+    approver_id: &str,
+    approver_name: &str,
+    edited_body: Option<&str>,
+) -> ServerResult<(SessionSuggestionRecord, String)> {
+    let (pending, decided, marker) = resolve_and_deliver(
+        state,
+        tenant_ctx,
+        session_id,
+        suggestion_id,
+        approver_id,
+        approver_name,
+        edited_body,
+    )
+    .await?;
 
     audit_suggestion(
         state,
@@ -838,6 +877,52 @@ async fn approve_one(
     .await;
 
     Ok((decided, marker))
+}
+
+/// Auto-approve + deliver a single proposal whose `AutoAfterDelay` delay has
+/// lapsed with no human decision — the delay-expiry reaper's per-proposal action
+/// (WS10 / M9). Reuses the exact [`resolve_and_deliver`] path the human approve
+/// handler uses (so there is a single delivery path with identical
+/// host-generated nested attribution), then records the auto-approval in the
+/// audit trail with the system as approver. The reaper is a background system
+/// task with no HTTP caller, so this reads NO request header: the decision rests
+/// solely on the persisted `auto_after_delay` policy the operator configured and
+/// the elapsed delay. Returns the decided record.
+pub(crate) async fn auto_approve_after_delay(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    suggestion_id: &str,
+) -> ServerResult<SessionSuggestionRecord> {
+    let (pending, decided, _marker) = resolve_and_deliver(
+        state,
+        tenant_ctx,
+        session_id,
+        suggestion_id,
+        AUTO_AFTER_DELAY_APPROVER,
+        AUTO_AFTER_DELAY_APPROVER,
+        None,
+    )
+    .await?;
+
+    audit_suggestion(
+        state,
+        tenant_ctx,
+        "suggest:auto_approve",
+        session_id,
+        suggestion_id,
+        Some(AUTO_AFTER_DELAY_APPROVER),
+        serde_json::json!({
+            "originator": pending.suggester_id,
+            "approver": AUTO_AFTER_DELAY_APPROVER,
+            "auto": true,
+            "after_delay": true,
+        }),
+        true,
+    )
+    .await;
+
+    Ok(decided)
 }
 
 /// Resolve one proposal to dismissed after proving that it belongs to the

@@ -38,26 +38,31 @@ use ah_local_db::{DEFAULT_TENANT_ID, ScheduledTasksStore};
 use ah_rest_server::Server;
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
+use ah_rest_server::scheduled_task_system_handlers::AUTO_APPROVAL_REAP_TASK_ID;
 use chrono::Utc;
 use serde_json::{Value, json};
 
 static DB_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Return the list `items` excluding the built-in system-managed task.
+/// Return the list `items` excluding the built-in system-managed tasks.
 ///
-/// The REST server seeds a `system.audit_log_reap.daily` scheduled task
-/// under the default tenant at startup (Scheduled-Tasks spec F.13;
-/// `ensure_audit_log_reap_seeded`, idempotent via the fixed id
-/// `system-audit-log-reap-daily`). These tests assert on the user-created
-/// rows under the default tenant, so the system row must be filtered out
-/// before counting or indexing — otherwise every default-tenant list is
-/// off by one.
+/// The REST server seeds system-managed scheduled tasks under the default
+/// tenant at startup: `system.audit_log_reap.daily` (Scheduled-Tasks spec
+/// F.13; `ensure_audit_log_reap_seeded`, fixed id `system-audit-log-reap-daily`)
+/// and `system.auto_approval_reap.periodic` (Session-Sharing M9 WS10;
+/// `ensure_auto_approval_reap_seeded`, fixed id `system-auto-approval-reap`).
+/// These tests assert on the user-created rows under the default tenant, so the
+/// system rows must be filtered out before counting or indexing — otherwise
+/// every default-tenant list is off by the seeded-row count.
 fn user_items(body: &Value) -> Vec<&Value> {
     body["items"]
         .as_array()
         .expect("items")
         .iter()
-        .filter(|item| item["id"].as_str() != Some(AUDIT_LOG_REAP_TASK_ID))
+        .filter(|item| {
+            let id = item["id"].as_str();
+            id != Some(AUDIT_LOG_REAP_TASK_ID) && id != Some(AUTO_APPROVAL_REAP_TASK_ID)
+        })
         .collect()
 }
 
