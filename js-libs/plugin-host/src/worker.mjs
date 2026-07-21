@@ -1,0 +1,196 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+/**
+ * Per-plugin worker entry. Each plugin runs in its own worker thread so its CPU
+ * and crashes are contained. The worker loads the plugin module, hands it a
+ * deterministic context, and relays its registrations/frames up to the host.
+ *
+ * X1 makes the loop **live**: after activation the worker stays alive and
+ * dispatches `contribution/event`s the host forwards down to a plugin-registered
+ * `onEvent` handler, which updates state and pushes new frames — the LiveView
+ * round-trip. Plugin code runs only here, never in the browser.
+ *
+ * X5 makes it **composable**: a plugin may `provide` a service (answering
+ * host-brokered `service/invoke` calls in this worker with its own secrets) and/or
+ * `consume` one (asking the host broker to enumerate providers and invoke their
+ * methods over a real `service/invoke` → `service/result` round-trip). All calls
+ * are mediated by the host — there is no peer-to-peer channel between workers.
+ *
+ * Written as plain ESM JavaScript (not TypeScript) so it can be spawned directly
+ * as a worker_threads entry without a TypeScript loader.
+ */
+
+import { parentPort, workerData, threadId } from 'node:worker_threads';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+/** The plugin's registered event handler, if any. */
+let eventHandler;
+/** The plugin's registered `service/invoke` handler, if any (provider role). */
+let serviceHandler;
+/** Pending consumer round-trips, keyed by callId / queryId. */
+const pendingCalls = new Map();
+const pendingQueries = new Map();
+let seq = 0;
+
+async function run() {
+  const { pluginDir, main, pluginId, clock, secrets, tenant, scope } = workerData;
+  const ownSecrets = secrets ?? {};
+
+  const modUrl = pathToFileURL(join(pluginDir, main)).href;
+  const mod = await import(modUrl);
+  const activate = mod.activate ?? (mod.default && mod.default.activate);
+  if (typeof activate !== 'function') {
+    throw new Error(`plugin ${pluginId} does not export an activate(ctx) function`);
+  }
+
+  const ctx = {
+    pluginId,
+    clock,
+    threadId,
+    // X9b-2: the tenancy tier this worker runs in. `scope === 'shared'` is the
+    // ONE tenant-agnostic execution (no `tenant`); `scope === 'tenant'` is a
+    // per-tenant execution bound to `tenant`. A scope-aware plugin emits its
+    // shared-scope contributions in the shared execution and its tenant-scope
+    // contributions per tenant; a plugin that ignores `scope` (the default,
+    // pre-X9b behavior) simply runs per tenant.
+    tenant,
+    scope: scope ?? 'tenant',
+    registerPanel(panel) {
+      parentPort.postMessage({ type: 'registerPanel', pluginId, panel });
+      return `${pluginId}:${panel.id}`;
+    },
+    pushWebFrame(contributionId, html, morph = 'outer') {
+      parentPort.postMessage({ type: 'webFrame', contributionId, html, morph });
+    },
+    pushTuiFrame(contributionId, ansi) {
+      parentPort.postMessage({ type: 'tuiFrame', contributionId, ansi });
+    },
+    pushSlotFrame(contributionId, slot) {
+      parentPort.postMessage({
+        type: 'slotFrame',
+        contributionId,
+        location: slot.location,
+        web: slot.web,
+        tui: slot.tui,
+        box: slot.box,
+      });
+    },
+    onEvent(handler) {
+      eventHandler = handler;
+    },
+    // --- X5: services & composition ---
+    onServiceInvoke(handler) {
+      serviceHandler = handler;
+    },
+    secret(name) {
+      return ownSecrets[name];
+    },
+    upsertInbox(contributionId, item) {
+      parentPort.postMessage({ type: 'inboxUpsert', contributionId, item });
+    },
+    retractInbox(contributionId, itemId) {
+      parentPort.postMessage({ type: 'inboxRetract', contributionId, itemId });
+    },
+    pushActivity(contributionId, item) {
+      parentPort.postMessage({ type: 'activityItem', contributionId, item });
+    },
+    listProviders(iface, repo) {
+      const queryId = `q${pluginId}-${seq++}`;
+      return new Promise(resolve => {
+        pendingQueries.set(queryId, resolve);
+        parentPort.postMessage({ type: 'listProviders', queryId, interface: iface, repo });
+      });
+    },
+    invokeService(iface, provider, method, args) {
+      const callId = `c${pluginId}-${seq++}`;
+      return new Promise((resolve, reject) => {
+        pendingCalls.set(callId, { resolve, reject });
+        parentPort.postMessage({
+          type: 'serviceCall',
+          callId,
+          interface: iface,
+          provider,
+          method,
+          args,
+        });
+      });
+    },
+  };
+
+  // Listen for messages the host forwards down. Registered before `ready` so no
+  // message can race activation; the listener also keeps the worker thread alive.
+  parentPort.on('message', msg => {
+    if (!msg || typeof msg !== 'object') return;
+    switch (msg.type) {
+      case 'event':
+        if (typeof eventHandler === 'function') {
+          Promise.resolve()
+            .then(() => eventHandler(msg.event))
+            .catch(reportError);
+        }
+        break;
+      case 'serviceInvoke':
+        // Provider role: answer a brokered service/invoke in THIS worker.
+        Promise.resolve()
+          .then(() => {
+            if (typeof serviceHandler !== 'function') {
+              throw new Error(`plugin ${pluginId} provides no service handler`);
+            }
+            return serviceHandler(msg.method, msg.args);
+          })
+          .then(value => {
+            parentPort.postMessage({ type: 'serviceResult', requestId: msg.requestId, value });
+          })
+          .catch(err => {
+            parentPort.postMessage({
+              type: 'serviceResult',
+              requestId: msg.requestId,
+              error: String(err && err.message ? err.message : err),
+            });
+          });
+        break;
+      case 'serviceResponse': {
+        // Consumer role: a brokered call resolved.
+        const pending = pendingCalls.get(msg.callId);
+        if (pending) {
+          pendingCalls.delete(msg.callId);
+          if (msg.ok) pending.resolve(msg.value);
+          else pending.reject(new Error(msg.error ?? 'service call denied'));
+        }
+        break;
+      }
+      case 'providersList': {
+        const resolve = pendingQueries.get(msg.queryId);
+        if (resolve) {
+          pendingQueries.delete(msg.queryId);
+          resolve(msg.providers ?? []);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  });
+
+  await activate(ctx);
+  parentPort.postMessage({ type: 'ready' });
+}
+
+function reportError(err) {
+  try {
+    parentPort.postMessage({
+      type: 'error',
+      message: String(err && err.message ? err.message : err),
+    });
+  } catch {
+    // parentPort may be gone; ignore.
+  }
+}
+
+run().catch(err => {
+  reportError(err);
+  // A non-zero exit signals a crash the host supervisor restarts with backoff.
+  process.exit(1);
+});

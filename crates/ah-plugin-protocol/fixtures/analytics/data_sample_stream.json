@@ -1,0 +1,102 @@
+{
+  "contributionId": "repo-stats:overview",
+  "samples": [
+    {
+      "bucket": "role=implementation;project=core",
+      "metric": "context_occupancy",
+      "timestamp": 3,
+      "value": 0.386
+    },
+    {
+      "bucket": "role=implementation;project=core",
+      "metric": "context_occupancy",
+      "timestamp": 103,
+      "value": 0.359
+    },
+    {
+      "bucket": "role=implementation;project=webui",
+      "metric": "context_occupancy",
+      "timestamp": 203,
+      "value": 0.214
+    },
+    {
+      "bucket": "role=implementation;project=webui",
+      "metric": "context_occupancy",
+      "timestamp": 303,
+      "value": 0.302
+    },
+    {
+      "bucket": "",
+      "metric": "idle_ms",
+      "timestamp": 4,
+      "value": 10000.0
+    },
+    {
+      "bucket": "",
+      "metric": "idle_ms",
+      "timestamp": 104,
+      "value": 10000.0
+    },
+    {
+      "bucket": "",
+      "metric": "idle_ms",
+      "timestamp": 204,
+      "value": 10000.0
+    },
+    {
+      "bucket": "",
+      "metric": "idle_ms",
+      "timestamp": 304,
+      "value": 10000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "timestamp": 0,
+      "value": 4000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "timestamp": 14,
+      "value": 6000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "timestamp": 100,
+      "value": 4000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "timestamp": 114,
+      "value": 6000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "timestamp": 200,
+      "value": 4000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "timestamp": 214,
+      "value": 6000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "timestamp": 300,
+      "value": 4000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "timestamp": 314,
+      "value": 6000.0
+    }
+  ],
+  "scope": "global"
+}

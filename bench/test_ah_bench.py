@@ -4,17 +4,77 @@
 
 from __future__ import annotations
 
+import io
+import stat
 import sys
 import tempfile
 import unittest
+import uuid
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import ah_bench  # noqa: E402
 
 
-class InterposeStatusTests(unittest.TestCase):
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+class LoggedBenchTestCase(unittest.TestCase):
+    """Give every benchmark-harness test a durable, unique diagnostic log."""
+
+    def setUp(self) -> None:
+        log_dir = REPO_ROOT / "target" / "test-logs" / "bench-ah-bench"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        self.log_path = log_dir / f"{self._testMethodName}-{uuid.uuid4().hex}.log"
+        self._log_file = self.log_path.open("w", encoding="utf-8", buffering=1)
+        self._log_file.write(f"test={self.id()}\n")
+        self._output_capture = ExitStack()
+        self._output_capture.enter_context(redirect_stdout(self._log_file))
+        self._output_capture.enter_context(redirect_stderr(self._log_file))
+
+    def log(self, message: str) -> None:
+        self._log_file.write(message)
+        if not message.endswith("\n"):
+            self._log_file.write("\n")
+        self._log_file.flush()
+
+    def failure_hint(self) -> str:
+        self._log_file.flush()
+        return f"log={self.log_path} size={self.log_path.stat().st_size}"
+
+    def tearDown(self) -> None:
+        result = self._outcome.result
+        failed = any(
+            error
+            for test, error in result.errors + result.failures
+            if test is self or getattr(test, "test_case", None) is self
+        )
+        self._output_capture.close()
+        self._log_file.close()
+        if failed:
+            print(
+                f"BENCH_TEST_LOG log={self.log_path} "
+                f"size={self.log_path.stat().st_size}"
+            )
+
+
+class TestLogContractTests(LoggedBenchTestCase):
+    def test_log_captures_test_stdout_and_stderr(self) -> None:
+        stdout_marker = f"stdout-marker-{uuid.uuid4().hex}"
+        stderr_marker = f"stderr-marker-{uuid.uuid4().hex}"
+        print(stdout_marker)
+        print(stderr_marker, file=sys.stderr)
+        self._log_file.flush()
+
+        contents = self.log_path.read_text(encoding="utf-8")
+        self.assertIn(stdout_marker, contents, self.failure_hint())
+        self.assertIn(stderr_marker, contents, self.failure_hint())
+
+
+class InterposeStatusTests(LoggedBenchTestCase):
     def test_interpose_status_matches_expected_running_repo(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp).resolve()
@@ -88,7 +148,7 @@ class InterposeStatusTests(unittest.TestCase):
         )
 
 
-class NimBootstrapScriptTests(unittest.TestCase):
+class NimBootstrapScriptTests(LoggedBenchTestCase):
     @staticmethod
     def _script() -> str:
         return (
@@ -119,22 +179,32 @@ class NimBootstrapScriptTests(unittest.TestCase):
         self.assertNotIn("--clang.linkerexe:cc", script)
 
 
-class ConfigSelectionTests(unittest.TestCase):
+class ConfigSelectionTests(LoggedBenchTestCase):
     def test_custom_script_matrix_honors_config_filter(self) -> None:
-        matrix = ah_bench._build_script_matrix(
-            sandbox="both",
-            fs_arg="disable,agentfs-interpose",
-        )
+        with patch.object(
+            ah_bench,
+            "_snapshot_supervisor_availability",
+            return_value=(True, "test supervisor"),
+        ):
+            matrix = ah_bench._build_script_matrix(
+                sandbox="both",
+                fs_arg="disable,agentfs-interpose",
+            )
 
         filtered = ah_bench._filter_configs(matrix, "in-place")
 
         self.assertEqual([config.name for config in filtered], ["in-place"])
 
     def test_config_filter_preserves_matrix_order(self) -> None:
-        matrix = ah_bench._build_script_matrix(
-            sandbox="both",
-            fs_arg="disable,agentfs-interpose",
-        )
+        with patch.object(
+            ah_bench,
+            "_snapshot_supervisor_availability",
+            return_value=(True, "test supervisor"),
+        ):
+            matrix = ah_bench._build_script_matrix(
+                sandbox="both",
+                fs_arg="disable,agentfs-interpose",
+            )
 
         filtered = ah_bench._filter_configs(
             matrix,
@@ -147,7 +217,7 @@ class ConfigSelectionTests(unittest.TestCase):
         )
 
 
-class CellNamePlatformGateTests(unittest.TestCase):
+class CellNamePlatformGateTests(LoggedBenchTestCase):
     """The `sandbox-agentfs-fuse*` cell labels advertise POSIX FUSE semantics;
     on Windows the underlying transport is WinFsp, which the matrix
     surfaces separately as `sandbox-agentfs-winfsp*`. Guard the gate so a
@@ -178,6 +248,749 @@ class CellNamePlatformGateTests(unittest.TestCase):
         gates = ah_bench._CELL_NAME_PLATFORM_GATES
         self.assertNotIn("agentfs-winfsp", gates)
         self.assertNotIn("agentfs-winfsp-in-memory", gates)
+
+
+class BuiltinRecipeProviderTests(LoggedBenchTestCase):
+    def test_bench_nim_uses_posix_fuse_labels_off_windows(self) -> None:
+        with patch.object(ah_bench, "IS_WINDOWS", False):
+            providers = ah_bench._script_fs_providers("bench-nim")
+
+        self.log(f"providers={providers!r}")
+        self.assertEqual(
+            providers,
+            [
+                "disable",
+                "zfs",
+                "btrfs",
+                "agentfs-fuse",
+                "agentfs-fuse-in-memory",
+                "agentfs-fskit",
+                "agentfs-interpose",
+            ],
+            self.failure_hint(),
+        )
+        self.assertNotIn("agentfs-winfsp", providers, self.failure_hint())
+
+    def test_bench_nim_uses_windows_native_winfsp_labels(self) -> None:
+        with patch.object(ah_bench, "IS_WINDOWS", True):
+            providers = ah_bench._script_fs_providers("bench-nim")
+
+        self.log(f"providers={providers!r}")
+        self.assertEqual(
+            providers,
+            [
+                "disable",
+                "zfs",
+                "btrfs",
+                "agentfs-winfsp",
+                "agentfs-winfsp-in-memory",
+                "agentfs-fskit",
+                "agentfs-interpose",
+            ],
+            self.failure_hint(),
+        )
+        self.assertNotIn("agentfs-fuse", providers, self.failure_hint())
+
+    def test_builtin_recipes_use_platform_native_provider_axes(self) -> None:
+        justfile = (REPO_ROOT / "Justfile").read_text(encoding="utf-8")
+        nim_recipe = justfile.split("bench-nim *args:", 1)[1].split(
+            "\n# Subset of LLVM", 1,
+        )[0]
+        llvm_recipe = justfile.split("bench-llvm-subset *args:", 1)[1].split(
+            "\n# Chromium", 1,
+        )[0]
+
+        self.log(f"nim_recipe:\n{nim_recipe}\nllvm_recipe:\n{llvm_recipe}")
+        self.assertIn("--fs bench-nim", nim_recipe, self.failure_hint())
+        self.assertIn(
+            "--fs {{ BENCH_FS_PROVIDERS }}", llvm_recipe, self.failure_hint(),
+        )
+        self.assertNotIn("--fs disable,agentfs", llvm_recipe, self.failure_hint())
+
+
+class ProviderRuntimeAvailabilityTests(LoggedBenchTestCase):
+    def test_linux_zfs_requires_detected_benchmark_root(self) -> None:
+        with (
+            patch.object(ah_bench, "IS_LINUX", True),
+            patch.object(ah_bench, "IS_MACOS", False),
+            patch.object(ah_bench, "IS_WINDOWS", False),
+            patch.object(ah_bench.shutil, "which", return_value="/run/current-system/sw/bin/zfs"),
+        ):
+            available, reason = ah_bench._provider_availability(
+                "zfs", test_fs_roots={},
+            )
+
+        self.log(f"available={available}\nreason={reason}")
+        self.assertFalse(available, self.failure_hint())
+        self.assertIn("AH_test_zfs/test_dataset", reason, self.failure_hint())
+        self.assertIn("just create-test-filesystems", reason, self.failure_hint())
+
+    def test_detected_root_must_exist_and_be_writable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing-zfs-root"
+            with (
+                patch.object(ah_bench, "IS_LINUX", True),
+                patch.object(ah_bench, "IS_MACOS", False),
+                patch.object(ah_bench, "IS_WINDOWS", False),
+                patch.object(ah_bench.shutil, "which", return_value="/usr/bin/zfs"),
+            ):
+                available, reason = ah_bench._provider_availability(
+                    "zfs", test_fs_roots={"zfs": missing},
+                )
+
+        self.log(f"available={available}\nreason={reason}")
+        self.assertFalse(available, self.failure_hint())
+        self.assertIn("not a directory", reason, self.failure_hint())
+        self.assertIn(str(missing), reason, self.failure_hint())
+
+    def test_stale_btrfs_mount_directory_is_not_runtime_available(self) -> None:
+        ext4_stat = ah_bench.subprocess.CompletedProcess(
+            args=[], returncode=0, stdout="ext2/ext3\n", stderr="",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            stale_mount = Path(tmp) / "test_subvol"
+            stale_mount.mkdir()
+            with (
+                patch.object(ah_bench, "IS_LINUX", True),
+                patch.object(ah_bench, "IS_MACOS", False),
+                patch.object(ah_bench, "IS_WINDOWS", False),
+                patch.object(ah_bench.shutil, "which", return_value="/usr/bin/btrfs"),
+                patch.object(ah_bench.subprocess, "run", return_value=ext4_stat),
+            ):
+                available, reason = ah_bench._provider_availability(
+                    "btrfs", test_fs_roots={"btrfs": stale_mount},
+                )
+
+        self.log(f"available={available}\nreason={reason}")
+        self.assertFalse(available, self.failure_hint())
+        self.assertIn("not mounted as Btrfs", reason)
+        self.assertIn("ext2/ext3", reason)
+
+    def test_list_providers_reports_actual_root_absence(self) -> None:
+        output = io.StringIO()
+        with (
+            patch.object(ah_bench, "IS_LINUX", True),
+            patch.object(ah_bench, "IS_MACOS", False),
+            patch.object(ah_bench, "IS_WINDOWS", False),
+            patch.object(ah_bench, "_bench_nim_fs_providers", return_value=["zfs"]),
+            patch.object(ah_bench.shutil, "which", return_value="/usr/bin/zfs"),
+            redirect_stdout(output),
+        ):
+            ah_bench._print_provider_availability({})
+
+        rendered = output.getvalue()
+        self.log(rendered)
+        self.assertIn("Detected benchmark roots: none", rendered, self.failure_hint())
+        self.assertIn("✗ zfs", rendered, self.failure_hint())
+        self.assertIn("just create-test-filesystems", rendered, self.failure_hint())
+        self.assertIn(
+            "Currently runnable cells: ['in-place', 'vanilla-worktree']", rendered,
+        )
+        self.assertIn(
+            "Unavailable requested cells that block `just bench-nim`: "
+            "['sandbox-zfs']",
+            rendered,
+        )
+        run_line = next(
+            line
+            for line in rendered.splitlines()
+            if line.startswith("Currently runnable cells:")
+        )
+        self.assertNotIn("sandbox-zfs", run_line)
+
+    def test_interpose_requires_responsive_snapshots_supervisor(self) -> None:
+        with (
+            patch.object(ah_bench, "IS_LINUX", True),
+            patch.object(ah_bench, "IS_MACOS", False),
+            patch.object(ah_bench, "IS_WINDOWS", False),
+            patch.object(ah_bench, "find_binary", return_value=None),
+        ):
+            available, reason = ah_bench._provider_availability(
+                "agentfs-interpose", test_fs_roots={},
+            )
+
+        self.log(f"available={available}\nreason={reason}")
+        self.assertFalse(available, self.failure_hint())
+        self.assertIn("ah-fs-snapshots-daemonctl", reason)
+        self.assertIn("just start-ah-fs-snapshots-daemon", reason)
+
+    def test_interpose_accepts_responsive_snapshots_supervisor(self) -> None:
+        completed = ah_bench.subprocess.CompletedProcess(
+            args=[], returncode=0, stdout="pong\n", stderr="",
+        )
+        with (
+            patch.object(ah_bench, "IS_LINUX", True),
+            patch.object(ah_bench, "IS_MACOS", False),
+            patch.object(ah_bench, "IS_WINDOWS", False),
+            patch.object(ah_bench, "find_binary", return_value=Path("/fake/daemonctl")),
+            patch.object(ah_bench.subprocess, "run", return_value=completed),
+        ):
+            available, reason = ah_bench._provider_availability(
+                "agentfs-interpose", test_fs_roots={},
+            )
+
+        self.log(f"available={available}\nreason={reason}")
+        self.assertTrue(available, self.failure_hint())
+        self.assertIn("responded", reason)
+
+    def test_agentfs_auto_requires_explicit_transport(self) -> None:
+        with (
+            patch.object(ah_bench, "IS_LINUX", True),
+            patch.object(ah_bench, "IS_MACOS", False),
+            patch.object(ah_bench, "IS_WINDOWS", False),
+        ):
+            available, reason = ah_bench._provider_availability(
+                "agentfs", test_fs_roots={},
+            )
+
+        self.log(f"available={available}\nreason={reason}")
+        self.assertFalse(available, self.failure_hint())
+        self.assertIn("explicit AgentFS transport", reason)
+
+    def test_system_wide_rejects_posix_fuse_repo_outside_mount(self) -> None:
+        with (
+            patch.object(ah_bench, "IS_LINUX", True),
+            patch.object(ah_bench, "IS_MACOS", False),
+            patch.object(ah_bench, "IS_WINDOWS", False),
+        ):
+            available, reason = ah_bench._provider_availability(
+                "agentfs-fuse",
+                test_fs_roots={},
+                system_wide=True,
+            )
+
+        self.log(f"available={available}\nreason={reason}")
+        self.assertFalse(available, self.failure_hint())
+        self.assertIn("source repo must live below", reason)
+        self.assertIn("omit `--system-wide`", reason)
+
+
+class RequestedScriptCellTests(LoggedBenchTestCase):
+    def test_bench_nim_axis_makes_supported_missing_provider_blocking(self) -> None:
+        with (
+            patch.object(ah_bench, "IS_LINUX", True),
+            patch.object(ah_bench, "IS_MACOS", False),
+            patch.object(ah_bench, "IS_WINDOWS", False),
+            patch.object(
+                ah_bench, "_bench_nim_fs_providers", return_value=["disable", "zfs"],
+            ),
+            patch.object(ah_bench.shutil, "which", return_value="/usr/bin/zfs"),
+        ):
+            failures = ah_bench._requested_unavailable_script_cells(
+                sandbox="both",
+                fs_arg="bench-nim",
+                selected_names=None,
+                test_fs_roots={},
+                system_wide=False,
+            )
+
+        self.log(f"failures={failures!r}")
+        self.assertEqual([name for name, _ in failures], ["sandbox-zfs"])
+
+    def test_explicit_supported_cell_without_root_is_preflight_failure(self) -> None:
+        with (
+            patch.object(ah_bench, "IS_LINUX", True),
+            patch.object(ah_bench, "IS_MACOS", False),
+            patch.object(ah_bench, "IS_WINDOWS", False),
+            patch.object(ah_bench.shutil, "which", return_value="/usr/bin/zfs"),
+        ):
+            failures = ah_bench._requested_unavailable_script_cells(
+                sandbox="both",
+                fs_arg="disable,zfs",
+                selected_names=None,
+                test_fs_roots={},
+                system_wide=False,
+            )
+
+        self.log(f"failures={failures!r}")
+        self.assertEqual(len(failures), 1, self.failure_hint())
+        self.assertEqual(failures[0][0], "sandbox-zfs", self.failure_hint())
+        self.assertIn("just create-test-filesystems", failures[0][1])
+
+    def test_all_available_keeps_missing_runtime_cell_as_surfaced_skip(self) -> None:
+        with (
+            patch.object(ah_bench, "IS_LINUX", True),
+            patch.object(ah_bench, "IS_MACOS", False),
+            patch.object(ah_bench, "IS_WINDOWS", False),
+            patch.object(ah_bench.shutil, "which", return_value="/usr/bin/zfs"),
+        ):
+            failures = ah_bench._requested_unavailable_script_cells(
+                sandbox="yes",
+                fs_arg="all",
+                selected_names=None,
+                test_fs_roots={},
+                system_wide=False,
+            )
+            output = io.StringIO()
+            with redirect_stdout(output):
+                matrix = ah_bench._build_script_matrix(
+                    sandbox="yes",
+                    fs_arg="zfs",
+                    test_fs_roots={},
+                )
+
+        self.log(f"failures={failures!r}\nmatrix={matrix!r}\n{output.getvalue()}")
+        self.assertEqual(failures, [], self.failure_hint())
+        self.assertEqual(matrix, [], self.failure_hint())
+        self.assertIn("Skipping sandbox-zfs", output.getvalue(), self.failure_hint())
+        self.assertIn("just create-test-filesystems", output.getvalue())
+
+    def test_explicit_config_selection_makes_all_mode_cell_required(self) -> None:
+        with (
+            patch.object(ah_bench, "IS_LINUX", True),
+            patch.object(ah_bench, "IS_MACOS", False),
+            patch.object(ah_bench, "IS_WINDOWS", False),
+            patch.object(ah_bench.shutil, "which", return_value="/usr/bin/zfs"),
+        ):
+            failures = ah_bench._requested_unavailable_script_cells(
+                sandbox="both",
+                fs_arg="all",
+                selected_names="in-place,sandbox-zfs",
+                test_fs_roots={},
+                system_wide=False,
+            )
+
+        self.log(f"failures={failures!r}")
+        self.assertEqual([cell for cell, _ in failures], ["sandbox-zfs"])
+
+    def test_cross_platform_only_cell_remains_non_fatal_skip(self) -> None:
+        with (
+            patch.object(ah_bench, "IS_LINUX", True),
+            patch.object(ah_bench, "IS_MACOS", False),
+            patch.object(ah_bench, "IS_WINDOWS", False),
+        ):
+            failures = ah_bench._requested_unavailable_script_cells(
+                sandbox="yes",
+                fs_arg="agentfs-fskit",
+                selected_names=None,
+                test_fs_roots={},
+                system_wide=False,
+            )
+
+        self.log(f"failures={failures!r}")
+        self.assertEqual(failures, [], self.failure_hint())
+
+    def test_config_outside_requested_fs_matrix_is_preflight_failure(self) -> None:
+        failures = ah_bench._requested_unavailable_script_cells(
+            sandbox="yes",
+            fs_arg="disable",
+            selected_names="sandbox-zfs",
+            test_fs_roots={},
+            system_wide=False,
+        )
+
+        self.log(f"failures={failures!r}")
+        self.assertEqual([name for name, _ in failures], ["sandbox-zfs"])
+        self.assertIn("not part of the requested", failures[0][1])
+
+    def test_unknown_custom_config_selection_is_preflight_failure(self) -> None:
+        failures = ah_bench._requested_unavailable_script_cells(
+            sandbox="both",
+            fs_arg="disable",
+            selected_names="vanilla-worktree,sandbox-typo",
+            test_fs_roots={},
+            system_wide=False,
+        )
+
+        self.log(f"failures={failures!r}")
+        self.assertEqual([name for name, _ in failures], ["sandbox-typo"])
+        self.assertIn("available selections", failures[0][1])
+
+
+class RequestedStandardConfigTests(LoggedBenchTestCase):
+    def test_explicit_unavailable_standard_config_is_preflight_failure(self) -> None:
+        with (
+            patch.object(ah_bench, "IS_LINUX", True),
+            patch.object(ah_bench, "IS_MACOS", False),
+            patch.object(ah_bench, "IS_WINDOWS", False),
+            patch.object(ah_bench.shutil, "which", return_value="/usr/bin/zfs"),
+        ):
+            failures = ah_bench._requested_unavailable_standard_configs(
+                "ah-zfs",
+                test_fs_roots={},
+                system_wide=False,
+            )
+
+        self.log(f"failures={failures!r}")
+        self.assertEqual([name for name, _ in failures], ["ah-zfs"])
+        self.assertIn("AH_test_zfs/test_dataset", failures[0][1])
+        self.assertIn("just create-test-filesystems", failures[0][1])
+
+    def test_explicit_unknown_standard_config_is_preflight_failure(self) -> None:
+        failures = ah_bench._requested_unavailable_standard_configs(
+            "vanilla,ah-does-not-exist",
+            test_fs_roots={},
+            system_wide=False,
+        )
+
+        self.log(f"failures={failures!r}")
+        self.assertEqual([name for name, _ in failures], ["ah-does-not-exist"])
+        self.assertIn("unknown config", failures[0][1])
+
+    def test_default_standard_matrix_does_not_make_optional_configs_required(self) -> None:
+        failures = ah_bench._requested_unavailable_standard_configs(
+            None,
+            test_fs_roots={},
+            system_wide=False,
+        )
+
+        self.log(f"failures={failures!r}")
+        self.assertEqual(failures, [], self.failure_hint())
+
+
+class BenchRuntimeSweepTests(LoggedBenchTestCase):
+    def test_main_acquires_global_lock_before_ensuring_binary(self) -> None:
+        class StopAfterEnsure(RuntimeError):
+            pass
+
+        events: list[str] = []
+        lock_handle = object()
+
+        def acquire_lock(_lock_dir: Path) -> object:
+            events.append("lock")
+            return lock_handle
+
+        def register_cleanup(_callback: object, registered_handle: object) -> None:
+            self.assertIs(registered_handle, lock_handle)
+            events.append("register-lock-cleanup")
+
+        def ensure_binary(_name: str, _override: str | None = None) -> Path:
+            events.append("ensure-binary")
+            return Path("/fake/ah")
+
+        def stop_loading(_catalog_path: Path) -> dict[str, ah_bench.ProjectDef]:
+            events.append("load-projects")
+            raise StopAfterEnsure
+
+        with (
+            patch.object(ah_bench.sys, "argv", ["ah_bench.py", "--no-rebuild"]),
+            patch.object(ah_bench, "_SKIP_REBUILD", False),
+            patch.object(
+                ah_bench, "_acquire_benchmark_lock", side_effect=acquire_lock,
+            ),
+            patch.object(ah_bench.atexit, "register", side_effect=register_cleanup),
+            patch.object(ah_bench, "ensure_binary", side_effect=ensure_binary),
+            patch.object(ah_bench, "load_projects", side_effect=stop_loading),
+            self.assertRaises(StopAfterEnsure),
+        ):
+            ah_bench.main()
+
+        self.log(f"events={events!r}")
+        self.assertEqual(
+            events,
+            ["lock", "register-lock-cleanup", "ensure-binary", "load-projects"],
+            self.failure_hint(),
+        )
+
+    def test_real_process_liveness_detects_current_process(self) -> None:
+        alive = ah_bench._process_is_alive(ah_bench.os.getpid())
+
+        self.log(f"pid={ah_bench.os.getpid()} alive={alive}")
+        self.assertTrue(alive, self.failure_hint())
+
+    def test_process_liveness_tracks_real_child_lifecycle(self) -> None:
+        child = ah_bench.subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=ah_bench.subprocess.PIPE,
+            stderr=ah_bench.subprocess.PIPE,
+        )
+        try:
+            live_before_wait = ah_bench._process_is_alive(child.pid)
+        finally:
+            child.terminate()
+            try:
+                stdout, stderr = child.communicate(timeout=5)
+            except ah_bench.subprocess.TimeoutExpired:
+                child.kill()
+                stdout, stderr = child.communicate(timeout=5)
+
+        live_after_wait = ah_bench._process_is_alive(child.pid)
+        self.log(
+            f"pid={child.pid}\nlive_before_wait={live_before_wait}\n"
+            f"live_after_wait={live_after_wait}\nstdout={stdout!r}\nstderr={stderr!r}"
+        )
+        self.assertTrue(live_before_wait, self.failure_hint())
+        self.assertFalse(live_after_wait, self.failure_hint())
+
+    def test_global_lock_rejects_distinct_worktree_harness(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock_dir = root / "global-user-lock"
+            worktree_a_runtime = root / "worktree-a" / "tmp" / "bench-runtime"
+            worktree_b_runtime = root / "worktree-b" / "tmp" / "bench-runtime"
+            worktree_a_runtime.mkdir(parents=True)
+            worktree_b_runtime.mkdir(parents=True)
+            ready = root / "child-ready"
+            release = root / "child-release"
+            child_code = """
+import sys
+import time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import ah_bench
+lock = ah_bench._acquire_benchmark_lock(Path(sys.argv[2]))
+Path(sys.argv[3]).write_text("ready\\n")
+deadline = time.monotonic() + 10
+while not Path(sys.argv[4]).exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
+ah_bench._release_benchmark_lock(lock)
+"""
+            child = ah_bench.subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    child_code,
+                    str(Path(__file__).resolve().parent),
+                    str(lock_dir),
+                    str(ready),
+                    str(release),
+                ],
+                stdout=ah_bench.subprocess.PIPE,
+                stderr=ah_bench.subprocess.PIPE,
+                text=True,
+            )
+            raised = None
+            stdout = ""
+            stderr = ""
+            ready_observed = False
+            try:
+                deadline = ah_bench.time.monotonic() + 5
+                while not ready.exists() and ah_bench.time.monotonic() < deadline:
+                    if child.poll() is not None:
+                        break
+                    ah_bench.time.sleep(0.02)
+                ready_observed = ready.exists()
+                if ready_observed:
+                    with self.assertRaises(
+                        ah_bench.BenchmarkAlreadyRunningError,
+                    ) as raised:
+                        ah_bench._acquire_benchmark_lock(lock_dir)
+            finally:
+                release.write_text("release\n")
+                if child.poll() is None:
+                    try:
+                        stdout, stderr = child.communicate(timeout=5)
+                    except ah_bench.subprocess.TimeoutExpired:
+                        child.kill()
+                        stdout, stderr = child.communicate(timeout=5)
+                else:
+                    stdout, stderr = child.communicate(timeout=5)
+
+            replacement = ah_bench._acquire_benchmark_lock(lock_dir)
+            ah_bench._release_benchmark_lock(replacement)
+
+        self.log(
+            f"worktree_a_runtime={worktree_a_runtime}\n"
+            f"worktree_b_runtime={worktree_b_runtime}\n"
+            f"ready_observed={ready_observed}\n"
+            f"contention_error={raised.exception if raised else None}\n"
+            f"child_stdout={stdout}\nchild_stderr={stderr}"
+        )
+        self.assertTrue(ready_observed, self.failure_hint())
+        self.assertIsNotNone(raised, self.failure_hint())
+        self.assertIn("another benchmark harness", str(raised.exception))
+        self.assertIn("Wait for it to finish", str(raised.exception))
+
+    def test_global_lock_metadata_is_private_and_excludes_arguments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_dir = Path(tmp) / "per-user-benchmark-lock"
+            sensitive_argument = "--token=must-not-be-persisted"
+            with patch.object(
+                ah_bench.sys, "argv", ["ah_bench.py", sensitive_argument],
+            ):
+                handle = ah_bench._acquire_benchmark_lock(lock_dir)
+            try:
+                lock_path = lock_dir / ah_bench._BENCH_RUNTIME_LOCK_FILE
+                contents = lock_path.read_text(encoding="utf-8")
+                owner = ah_bench.json.loads(contents)
+                directory_mode = stat.S_IMODE(lock_dir.stat().st_mode)
+                lock_mode = stat.S_IMODE(lock_path.stat().st_mode)
+            finally:
+                ah_bench._release_benchmark_lock(handle)
+
+        self.log(
+            f"owner={owner!r}\ndirectory_mode={directory_mode:o}\n"
+            f"lock_mode={lock_mode:o}"
+        )
+        self.assertEqual(set(owner), {"pid", "started_ns"}, self.failure_hint())
+        self.assertNotIn(sensitive_argument, contents, self.failure_hint())
+        if not ah_bench.IS_WINDOWS:
+            self.assertEqual(directory_mode, 0o700, self.failure_hint())
+            self.assertEqual(lock_mode, 0o600, self.failure_hint())
+
+    def test_sweep_removes_only_owned_run_with_dead_process(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp) / "bench-runtime"
+            parent.mkdir()
+            live = parent / "ah-bench-live"
+            stale = parent / "ah-bench-stale"
+            unowned = parent / "ah-bench-legacy"
+            malformed = parent / "ah-bench-malformed"
+            unrelated = parent / "other-tool-state"
+            for child in (live, stale, unowned, malformed, unrelated):
+                child.mkdir()
+            (live / ah_bench._BENCH_RUNTIME_OWNER_FILE).write_text('{"pid": 101}\n')
+            (stale / ah_bench._BENCH_RUNTIME_OWNER_FILE).write_text('{"pid": 202}\n')
+            (malformed / ah_bench._BENCH_RUNTIME_OWNER_FILE).write_text("not-json\n")
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with (
+                patch.object(ah_bench, "_process_is_alive", side_effect=lambda pid: pid == 101),
+                redirect_stdout(stdout),
+                redirect_stderr(stderr),
+            ):
+                removed = ah_bench._sweep_stale_bench_runtime(parent)
+
+            self.log(f"stdout:\n{stdout.getvalue()}\nstderr:\n{stderr.getvalue()}")
+            self.log(f"removed={removed!r}")
+            self.assertEqual(removed, [stale], self.failure_hint())
+            self.assertTrue(parent.is_dir(), self.failure_hint())
+            self.assertTrue(live.is_dir(), self.failure_hint())
+            self.assertFalse(stale.exists(), self.failure_hint())
+            self.assertTrue(unowned.is_dir(), self.failure_hint())
+            self.assertTrue(malformed.is_dir(), self.failure_hint())
+            self.assertTrue(unrelated.is_dir(), self.failure_hint())
+            self.assertIn("Retaining unowned", stderr.getvalue())
+            self.assertIn("invalid owner marker", stderr.getvalue())
+
+    def test_new_run_root_does_not_remove_live_sibling_or_shared_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace_tmp = Path(tmp)
+            parent = workspace_tmp / "bench-runtime"
+            parent.mkdir()
+            shared_hostfs = workspace_tmp / "agentfs-hostfs"
+            shared_hostfs.mkdir()
+            (shared_hostfs / "active-content").write_text("must survive\n")
+            live = parent / "ah-bench-existing-live-run"
+            live.mkdir()
+            (live / ah_bench._BENCH_RUNTIME_OWNER_FILE).write_text('{"pid": 303}\n')
+
+            with patch.object(ah_bench, "_process_is_alive", return_value=True):
+                run_root = ah_bench._create_bench_runtime_root(parent)
+
+            owner = ah_bench.json.loads(
+                (run_root / ah_bench._BENCH_RUNTIME_OWNER_FILE).read_text()
+            )
+            self.log(
+                f"parent={parent}\nlive={live}\nrun_root={run_root}\nowner={owner!r}"
+            )
+            self.assertTrue(parent.is_dir(), self.failure_hint())
+            self.assertEqual(
+                (shared_hostfs / "active-content").read_text(),
+                "must survive\n",
+                self.failure_hint(),
+            )
+            self.assertTrue(live.is_dir(), self.failure_hint())
+            self.assertTrue(run_root.is_dir(), self.failure_hint())
+            self.assertNotEqual(run_root, live, self.failure_hint())
+            self.assertEqual(owner["pid"], ah_bench.os.getpid(), self.failure_hint())
+            self.assertTrue(run_root.name.startswith(ah_bench._BENCH_RUNTIME_PREFIX))
+
+    def test_keep_clones_marker_survives_later_dead_owner_sweep(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp) / "bench-runtime"
+            parent.mkdir()
+            run_root = ah_bench._create_bench_runtime_root(parent)
+            ah_bench._mark_bench_runtime_retained(run_root)
+
+            with patch.object(ah_bench, "_process_is_alive", return_value=False):
+                removed = ah_bench._sweep_stale_bench_runtime(parent)
+
+            owner = ah_bench.json.loads(
+                (run_root / ah_bench._BENCH_RUNTIME_OWNER_FILE).read_text()
+            )
+            self.log(f"run_root={run_root}\nowner={owner!r}\nremoved={removed!r}")
+            self.assertEqual(removed, [], self.failure_hint())
+            self.assertTrue(run_root.is_dir(), self.failure_hint())
+            self.assertIs(owner.get("keep"), True, self.failure_hint())
+
+
+class FailedRunArtifactTests(LoggedBenchTestCase):
+    def test_snapshot_artifacts_are_mode_identifiable_and_collision_safe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp)
+            diagnostic_output = io.StringIO()
+            with (
+                patch.object(ah_bench, "REPO_ROOT", fake_root),
+                patch.object(ah_bench.time, "strftime", return_value="20260716-120000"),
+                patch.object(ah_bench.time, "time_ns", return_value=123456789),
+                redirect_stderr(diagnostic_output),
+            ):
+                none_paths = ah_bench.save_failed_run_logs(
+                    "nim.bootstrap",
+                    "sandbox-agentfs-fuse",
+                    "none stdout",
+                    "none stderr",
+                    snapshot_mode="none",
+                )
+                taken_paths = ah_bench.save_failed_run_logs(
+                    "nim.bootstrap",
+                    "sandbox-agentfs-fuse",
+                    "taken stdout",
+                    "taken stderr",
+                    snapshot_mode="taken",
+                )
+                repeated_none_paths = ah_bench.save_failed_run_logs(
+                    "nim.bootstrap",
+                    "sandbox-agentfs-fuse",
+                    "second none stdout",
+                    "second none stderr",
+                    snapshot_mode="none",
+                )
+
+            all_paths = [*none_paths, *taken_paths, *repeated_none_paths]
+            self.log(diagnostic_output.getvalue())
+            self.log("\n".join(str(path) for path in all_paths))
+            self.assertEqual(len(set(all_paths)), 6, self.failure_hint())
+            self.assertTrue(all(path.exists() for path in all_paths), self.failure_hint())
+            self.assertTrue(all("snap-none" in path.name for path in none_paths))
+            self.assertTrue(all("snap-taken" in path.name for path in taken_paths))
+            self.assertNotEqual(none_paths[0], repeated_none_paths[0])
+            self.assertEqual(none_paths[0].read_text(), "none stderr")
+            self.assertEqual(none_paths[1].read_text(), "none stdout")
+            self.assertTrue(all(path.name.startswith("nim.bootstrap-") for path in all_paths))
+
+    def test_custom_script_forwards_snapshot_mode_to_failed_artifacts(self) -> None:
+        completed = ah_bench.subprocess.CompletedProcess(
+            args=[], returncode=17, stdout=b"script stdout", stderr=b"script stderr",
+        )
+        config = ah_bench.BenchConfig(
+            name="sandbox-agentfs-fuse",
+            description="test",
+            fs_snapshots="agentfs-fuse",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "workload.sh"
+            script.write_text("#!/usr/bin/env bash\nexit 17\n", encoding="utf-8")
+            with (
+                patch.object(ah_bench.subprocess, "run", return_value=completed),
+                patch.object(ah_bench, "_find_daemon_socket", return_value=None),
+                patch.object(ah_bench, "check_workspace_clean", return_value=None),
+                patch.object(ah_bench, "save_failed_run_logs") as save_logs,
+            ):
+                result = ah_bench.run_custom_script(
+                    script,
+                    root,
+                    config,
+                    Path("/fake/ah"),
+                    root / "work",
+                    snapshot_mode="taken",
+                )
+
+        self.log(
+            f"result={result!r}\n"
+            f"save_call={save_logs.call_args!r}"
+        )
+        self.assertEqual(result.exit_code, 17, self.failure_hint())
+        save_logs.assert_called_once_with(
+            root.name,
+            config.name,
+            "script stdout",
+            "script stderr",
+            snapshot_mode="taken",
+        )
 
 
 if __name__ == "__main__":

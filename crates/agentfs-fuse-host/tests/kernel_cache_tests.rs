@@ -26,64 +26,32 @@
 //! Tests use multi-process patterns to verify kernel-level cache behavior, as single-process
 //! tests cannot properly validate kernel VFS caching semantics.
 //!
-//! ## Current Limitations
-//!
-//! The tests currently have a limitation with branch creation through the control interface:
-//! - The control file (/.agentfs/control) requires ioctl operations for communication
-//! - Standard file I/O (write/read) returns permission denied
-//! - Proper ioctl usage from Rust tests requires unsafe FFI and platform-specific code
-//!
-//! ## Future Improvements
-//!
-//! To make these tests fully functional, one of the following approaches should be implemented:
-//!
-//! 1. **Use agentfs-client library**: Create a test helper that uses the AgentFsClient to
-//!    interact with a running FUSE mount through its control interface
-//!
-//! 2. **Implement ioctl wrapper**: Add a safe Rust wrapper around the control file ioctl
-//!    interface for use in tests
-//!
-//! 3. **Alternative test approach**: Use the agentfs-concurrency-stress-tests framework
-//!    which already handles branch creation properly
-//!
-//! 4. **Manual testing**: Run tests against a pre-configured FUSE mount with branches
-//!    already created via the ah-cli tool or control interface
-//!
 //! ## Running the Tests
 //!
-//! Currently, these tests will skip if they cannot create branches. To run them successfully:
-//!
 //! ```bash
-//! # Option 1: Use the full integration test suite (future work)
-//! just test-rust-integration
-//!
-//! # Option 2: Manual setup (for verification)
-//! # 1. Mount AgentFS in one terminal
-//! cargo run --bin agentfs-fuse-host -- /tmp/agentfs-mount
-//!
-//! # 2. Create snapshots and branches in another terminal
-//! # (requires control interface tool or ah-cli)
-//!
-//! # 3. Run tests with manual verification
-//! cargo test -p agentfs-fuse-host --test kernel_cache_tests
+//! just test-rust-package-focused agentfs-fuse-host \
+//!   --features fuse --test kernel_cache_tests
 //! ```
 
-// Test code may use eprintln! for skip messages per Logging Guidelines
+// Test code reports its retained log path only after a failure.
 #![allow(clippy::disallowed_methods)]
 
 #[cfg(all(feature = "fuse", any(target_os = "linux", target_os = "macos")))]
 mod fuse_tests {
     use agentfs_proto::{Request, Response};
     use ssz::{Decode, Encode};
-    use std::fs::{self, File};
-    use std::io::{Read, Write};
+    use std::fs::{self, File, OpenOptions};
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
-    use std::sync::{Arc, Barrier};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use tempfile::TempDir;
+
+    const AGENTFS_IOCTL_CMD: libc::c_ulong = 0xD000_4146;
+    const IOCTL_BUFFER_SIZE: usize = 4096;
 
     /// Test fixture for FUSE-based kernel cache tests.
     ///
@@ -97,8 +65,8 @@ mod fuse_tests {
         mount_path: PathBuf,
         /// Child process running the FUSE host
         fuse_process: std::process::Child,
-        /// Created branches for testing
-        branches: Vec<String>,
+        /// Unique, retained host log for this test process
+        log_path: PathBuf,
     }
 
     impl FuseTestFixture {
@@ -109,92 +77,159 @@ mod fuse_tests {
         /// 2. Spawns the agentfs-fuse-host binary with a test configuration
         /// 3. Waits for the mount to be ready
         fn new() -> Result<Self, String> {
-            // Find the agentfs-fuse-host binary
             let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
             let workspace_root =
                 crate_dir.parent().and_then(|p| p.parent()).expect("workspace root");
-            let bin_path = workspace_root.join("target").join("debug").join("agentfs-fuse-host");
+            let bin_path = PathBuf::from(env!("CARGO_BIN_EXE_agentfs-fuse-host"));
 
             if !bin_path.exists() {
                 return Err(format!(
-                    "agentfs-fuse-host binary not found at {}. Build with: cargo build -p agentfs-fuse-host",
+                    "Cargo-provided agentfs-fuse-host binary not found at {}",
                     bin_path.display()
                 ));
             }
 
-            // Create temporary mount directory
             let mount_dir = tempfile::Builder::new()
                 .prefix("agentfs-kernel-cache-test-")
                 .tempdir()
-                .map_err(|e| format!("Failed to create temp dir: {}", e))?;
+                .map_err(|e| format!("create mount tempdir: {e}"))?;
             let mount_path = mount_dir.path().to_path_buf();
 
-            // Spawn the FUSE host process
-            let fuse_process = Command::new(&bin_path)
+            let config_path = mount_dir.path().join("agentfs-test-config.json");
+            let config = serde_json::json!({
+                "cache": {
+                    "attr_ttl_ms": 1000,
+                    "entry_ttl_ms": 1000,
+                    "negative_ttl_ms": 1000,
+                    "enable_readdir_plus": true,
+                    "auto_cache": true,
+                    "writeback_cache": false,
+                    "direct_io": false,
+                    "enable_passthrough": false
+                },
+                "security": {
+                    "enforce_posix_permissions": true,
+                    "default_uid": unsafe { libc::geteuid() },
+                    "default_gid": unsafe { libc::getegid() },
+                    "enable_windows_acl_compat": false,
+                    "root_bypass_permissions": false
+                }
+            });
+            fs::write(
+                &config_path,
+                serde_json::to_vec_pretty(&config).map_err(|e| format!("serialize config: {e}"))?,
+            )
+            .map_err(|e| format!("write config: {e}"))?;
+
+            let log_dir = workspace_root.join("target/test-logs/agentfs-fuse-host");
+            fs::create_dir_all(&log_dir).map_err(|e| format!("create log directory: {e}"))?;
+            let log_path = log_dir.join(format!(
+                "kernel-cache-fuse-{}-{}.log",
+                std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+            ));
+            let mut log = File::create(&log_path).map_err(|e| format!("create test log: {e}"))?;
+            writeln!(log, "binary={}", bin_path.display())
+                .map_err(|e| format!("write test log: {e}"))?;
+            let stdout = log.try_clone().map_err(|e| format!("clone test log: {e}"))?;
+
+            let mut fuse_process = Command::new(&bin_path)
                 .arg(&mount_path)
                 .arg("--auto-unmount")
+                .arg("--config")
+                .arg(&config_path)
+                .env("RUST_LOG", "info")
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
+                .stdout(Stdio::from(stdout))
+                .stderr(Stdio::from(log))
                 .spawn()
-                .map_err(|e| format!("Failed to spawn FUSE host: {}", e))?;
+                .map_err(|e| format!("spawn FUSE host: {e}"))?;
 
-            // Wait for mount to be ready by checking for the branches directory
-            let branches_dir = mount_path.join("branches");
-            let start = std::time::Instant::now();
-            let timeout = Duration::from_secs(10);
+            let control_path = mount_path.join(".agentfs/control");
+            let deadline = Instant::now() + Duration::from_secs(10);
             loop {
-                if start.elapsed() > timeout {
-                    return Err("Timeout waiting for FUSE mount".to_string());
-                }
-                if branches_dir.exists() {
+                if control_path.exists() {
                     break;
                 }
-                thread::sleep(Duration::from_millis(100));
+                if let Some(status) =
+                    fuse_process.try_wait().map_err(|e| format!("poll FUSE host: {e}"))?
+                {
+                    return Err(format!(
+                        "FUSE host exited before mount readiness with {status}; log: {}",
+                        log_path.display()
+                    ));
+                }
+                if Instant::now() > deadline {
+                    let _ = fuse_process.kill();
+                    let _ = fuse_process.wait();
+                    return Err(format!(
+                        "timed out waiting for FUSE control file; log: {}",
+                        log_path.display()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(50));
             }
 
             Ok(Self {
                 _mount_dir: mount_dir,
                 mount_path,
                 fuse_process,
-                branches: Vec::new(),
+                log_path,
             })
+        }
+
+        fn send_request(&self, request: Request) -> Result<Response, String> {
+            let payload = request.as_ssz_bytes();
+            if payload.len() + 4 > IOCTL_BUFFER_SIZE {
+                return Err(format!(
+                    "control request too large: {} bytes",
+                    payload.len()
+                ));
+            }
+
+            let mut frame = Vec::with_capacity(IOCTL_BUFFER_SIZE);
+            frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            frame.extend_from_slice(&payload);
+            frame.resize(IOCTL_BUFFER_SIZE, 0);
+
+            let control_path = self.mount_path.join(".agentfs/control");
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&control_path)
+                .map_err(|e| format!("open control file {}: {e}", control_path.display()))?;
+            let result = unsafe {
+                libc::ioctl(
+                    file.as_raw_fd(),
+                    AGENTFS_IOCTL_CMD as _,
+                    frame.as_mut_ptr().cast::<libc::c_void>(),
+                )
+            };
+            if result < 0 {
+                return Err(format!(
+                    "control ioctl failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+
+            let response_len =
+                u32::from_le_bytes(frame[..4].try_into().map_err(|_| "truncated response length")?)
+                    as usize;
+            if response_len == 0 || response_len + 4 > frame.len() {
+                return Err(format!("invalid control response length: {response_len}"));
+            }
+            Response::from_ssz_bytes(&frame[4..4 + response_len])
+                .map_err(|e| format!("decode control response: {e:?}"))
         }
 
         /// Create a snapshot first (needed for branch creation).
         ///
         /// Uses the control file interface to create a snapshot and returns the snapshot ID.
         fn create_snapshot(&self, label: Option<&str>) -> Result<String, String> {
-            let control_path = self.mount_path.join(".agentfs").join("control");
-
-            // Build the SnapshotCreate request
-            let request = Request::snapshot_create(label.map(|s| s.to_string()), None);
-            let request_bytes = request.as_ssz_bytes();
-
-            // Write request to control file
-            let mut control_file = fs::OpenOptions::new()
-                .write(true)
-                .open(&control_path)
-                .map_err(|e| format!("Failed to open control file: {}", e))?;
-
-            control_file
-                .write_all(&request_bytes)
-                .map_err(|e| format!("Failed to write to control file: {}", e))?;
-
-            control_file
-                .flush()
-                .map_err(|e| format!("Failed to flush control file: {}", e))?;
-
-            drop(control_file);
-
-            // Read response from control file
-            let response_bytes = fs::read(&control_path)
-                .map_err(|e| format!("Failed to read control file response: {}", e))?;
-
-            let response = Response::from_ssz_bytes(&response_bytes)
-                .map_err(|e| format!("Failed to decode response: {:?}", e))?;
-
-            match response {
+            match self.send_request(Request::snapshot_create(
+                label.map(ToString::to_string),
+                None,
+            ))? {
                 Response::SnapshotCreate(resp) => {
                     Ok(String::from_utf8_lossy(&resp.snapshot.id).to_string())
                 }
@@ -209,46 +244,13 @@ mod fuse_tests {
         /// Create a new branch from a snapshot.
         ///
         /// Uses the control file interface to create a branch and returns the branch ID string.
-        fn create_branch(
-            &mut self,
-            from_snapshot: &str,
-            name: Option<&str>,
-        ) -> Result<String, String> {
-            let control_path = self.mount_path.join(".agentfs").join("control");
-
-            // Build the BranchCreate request
-            let request =
-                Request::branch_create(from_snapshot.to_string(), name.map(|s| s.to_string()));
-            let request_bytes = request.as_ssz_bytes();
-
-            // Write request to control file
-            let mut control_file = fs::OpenOptions::new()
-                .write(true)
-                .open(&control_path)
-                .map_err(|e| format!("Failed to open control file: {}", e))?;
-
-            control_file
-                .write_all(&request_bytes)
-                .map_err(|e| format!("Failed to write to control file: {}", e))?;
-
-            control_file
-                .flush()
-                .map_err(|e| format!("Failed to flush control file: {}", e))?;
-
-            drop(control_file);
-
-            // Read response from control file
-            let response_bytes = fs::read(&control_path)
-                .map_err(|e| format!("Failed to read control file response: {}", e))?;
-
-            let response = Response::from_ssz_bytes(&response_bytes)
-                .map_err(|e| format!("Failed to decode response: {:?}", e))?;
-
-            match response {
+        fn create_branch(&self, from_snapshot: &str, name: Option<&str>) -> Result<String, String> {
+            match self.send_request(Request::branch_create(
+                from_snapshot.to_string(),
+                name.map(ToString::to_string),
+            ))? {
                 Response::BranchCreate(resp) => {
-                    let branch_id = String::from_utf8_lossy(&resp.branch.id).to_string();
-                    self.branches.push(branch_id.clone());
-                    Ok(branch_id)
+                    Ok(String::from_utf8_lossy(&resp.branch.id).to_string())
                 }
                 Response::Error(err) => Err(format!(
                     "Branch creation failed: {}",
@@ -256,6 +258,13 @@ mod fuse_tests {
                 )),
                 _ => Err("Unexpected response from branch_create".to_string()),
             }
+        }
+
+        fn create_two_branches(&self) -> Result<(String, String), String> {
+            let snapshot = self.create_snapshot(Some("kernel-cache-base"))?;
+            let branch_a = self.create_branch(&snapshot, Some("branch-a"))?;
+            let branch_b = self.create_branch(&snapshot, Some("branch-b"))?;
+            Ok((branch_a, branch_b))
         }
 
         /// Get the path to a file within a specific branch.
@@ -281,7 +290,11 @@ mod fuse_tests {
             let _ = self.fuse_process.wait();
 
             // Give the system time to unmount
-            thread::sleep(Duration::from_millis(500));
+            thread::sleep(Duration::from_millis(200));
+            if thread::panicking() {
+                let size = fs::metadata(&self.log_path).map(|metadata| metadata.len()).unwrap_or(0);
+                eprintln!("test log: {} ({size} bytes)", self.log_path.display());
+            }
         }
     }
 
@@ -300,113 +313,76 @@ mod fuse_tests {
     /// 5. Verify Process B reads "content-B" (not cached "content-A")
     #[test]
     fn test_branch_cache_dentry_isolation() {
-        // Check if FUSE infrastructure is available
-        let mut fixture = match FuseTestFixture::new() {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("Skipping test_branch_cache_dentry_isolation: {}", e);
-                return;
-            }
-        };
-
-        // Create a snapshot first
-        let snapshot_id = match fixture.create_snapshot(Some("test-snapshot")) {
-            Ok(id) => id,
-            Err(e) => {
-                eprintln!(
-                    "Skipping test_branch_cache_dentry_isolation: Cannot create snapshot: {}",
-                    e
-                );
-                eprintln!(
-                    "Note: Control file requires ioctl operations. See test module documentation for details."
-                );
-                return;
-            }
-        };
-
-        // Create two branches from the snapshot
-        let branch_a = match fixture.create_branch(&snapshot_id, Some("branch-a")) {
-            Ok(id) => id,
-            Err(e) => {
-                eprintln!(
-                    "Skipping test_branch_cache_dentry_isolation: Cannot create branch A: {}",
-                    e
-                );
-                return;
-            }
-        };
-        let branch_b = match fixture.create_branch(&snapshot_id, Some("branch-b")) {
-            Ok(id) => id,
-            Err(e) => {
-                eprintln!(
-                    "Skipping test_branch_cache_dentry_isolation: Cannot create branch B: {}",
-                    e
-                );
-                return;
-            }
-        };
+        let fixture = FuseTestFixture::new().expect("mount kernel-cache FUSE fixture");
+        let (branch_a, branch_b) =
+            fixture.create_two_branches().expect("create isolated branches through ioctl");
 
         // Get paths for test.txt in both branches
         let path_a = fixture.branch_path(&branch_a, "test.txt");
         let path_b = fixture.branch_path(&branch_b, "test.txt");
 
-        // Use a barrier to synchronize the processes
-        let barrier = Arc::new(Barrier::new(3)); // Parent + 2 child processes
+        assert!(
+            !path_a.exists(),
+            "branch A must begin with a negative dentry"
+        );
+        assert!(
+            !path_b.exists(),
+            "branch B must begin with a negative dentry"
+        );
 
-        // Clone paths and barrier for child processes
-        let path_a_clone = path_a.clone();
-        let path_b_clone = path_b.clone();
-        let barrier_a = barrier.clone();
-        let barrier_b = barrier.clone();
+        // Use separate processes so the kernel cannot satisfy both clients
+        // through a single process-local descriptor or stdio buffer.
+        let writer_a = Command::new("sh")
+            .args([
+                "-c",
+                "printf %s \"$2\" > \"$1\"",
+                "writer",
+                &path_a.to_string_lossy(),
+            ])
+            .arg("content-A")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn branch A writer");
+        let writer_b = Command::new("sh")
+            .args([
+                "-c",
+                "printf %s \"$2\" > \"$1\"",
+                "writer",
+                &path_b.to_string_lossy(),
+            ])
+            .arg("content-B")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn branch B writer");
+        let output_a = writer_a.wait_with_output().expect("wait for branch A writer");
+        let output_b = writer_b.wait_with_output().expect("wait for branch B writer");
+        assert!(
+            output_a.status.success(),
+            "branch A writer failed: {}",
+            String::from_utf8_lossy(&output_a.stderr)
+        );
+        assert!(
+            output_b.status.success(),
+            "branch B writer failed: {}",
+            String::from_utf8_lossy(&output_b.stderr)
+        );
 
-        // Spawn Process A
-        let handle_a = thread::spawn(move || {
-            // Write "content-A" to branch A
-            fs::write(&path_a_clone, b"content-A").expect("Process A: Failed to write to branch A");
-
-            // Wait for both processes to finish writing
-            barrier_a.wait();
-
-            // Read back from branch A
-            let content =
-                fs::read_to_string(&path_a_clone).expect("Process A: Failed to read from branch A");
-
-            assert_eq!(
-                content, "content-A",
-                "Process A: Expected to read 'content-A' from branch A, but got '{}'",
-                content
-            );
-
-            content
-        });
-
-        // Spawn Process B
-        let handle_b = thread::spawn(move || {
-            // Write "content-B" to branch B
-            fs::write(&path_b_clone, b"content-B").expect("Process B: Failed to write to branch B");
-
-            // Wait for both processes to finish writing
-            barrier_b.wait();
-
-            // Read back from branch B
-            let content =
-                fs::read_to_string(&path_b_clone).expect("Process B: Failed to read from branch B");
-
-            assert_eq!(
-                content, "content-B",
-                "Process B: Expected to read 'content-B' from branch B, but got '{}'",
-                content
-            );
-
-            content
-        });
-
-        // Parent waits at barrier
-        barrier.wait();
-
-        // Wait for both processes to complete
-        let _content_a = handle_a.join().expect("Process A panicked");
-        let _content_b = handle_b.join().expect("Process B panicked");
+        let reader_a = Command::new("cat").arg(&path_a).output().expect("run branch A reader");
+        let reader_b = Command::new("cat").arg(&path_b).output().expect("run branch B reader");
+        assert!(
+            reader_a.status.success(),
+            "branch A reader failed: {}",
+            String::from_utf8_lossy(&reader_a.stderr)
+        );
+        assert!(
+            reader_b.status.success(),
+            "branch B reader failed: {}",
+            String::from_utf8_lossy(&reader_b.stderr)
+        );
+        assert_eq!(reader_a.stdout, b"content-A");
+        assert_eq!(reader_b.stdout, b"content-B");
 
         // Final verification from parent process
         let parent_read_a =
@@ -423,10 +399,6 @@ mod fuse_tests {
             parent_read_b, "content-B",
             "Parent: Branch B should contain 'content-B', got '{}'",
             parent_read_b
-        );
-
-        println!(
-            "✓ Dentry cache isolation verified: Processes correctly isolated content across branches"
         );
     }
 
@@ -445,51 +417,9 @@ mod fuse_tests {
     /// 6. Verify mmap from branch B reads "BBBBBB"
     #[test]
     fn test_branch_cache_page_isolation() {
-        // Check if FUSE infrastructure is available
-        let mut fixture = match FuseTestFixture::new() {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("Skipping test_branch_cache_page_isolation: {}", e);
-                return;
-            }
-        };
-
-        // Create a snapshot first
-        let snapshot_id = match fixture.create_snapshot(Some("test-snapshot")) {
-            Ok(id) => id,
-            Err(e) => {
-                eprintln!(
-                    "Skipping test_branch_cache_page_isolation: Cannot create snapshot: {}",
-                    e
-                );
-                eprintln!(
-                    "Note: Control file requires ioctl operations. See test module documentation for details."
-                );
-                return;
-            }
-        };
-
-        // Create two branches from the snapshot
-        let branch_a = match fixture.create_branch(&snapshot_id, Some("branch-a")) {
-            Ok(id) => id,
-            Err(e) => {
-                eprintln!(
-                    "Skipping test_branch_cache_page_isolation: Cannot create branch A: {}",
-                    e
-                );
-                return;
-            }
-        };
-        let branch_b = match fixture.create_branch(&snapshot_id, Some("branch-b")) {
-            Ok(id) => id,
-            Err(e) => {
-                eprintln!(
-                    "Skipping test_branch_cache_page_isolation: Cannot create branch B: {}",
-                    e
-                );
-                return;
-            }
-        };
+        let fixture = FuseTestFixture::new().expect("mount kernel-cache FUSE fixture");
+        let (branch_a, branch_b) =
+            fixture.create_two_branches().expect("create isolated branches through ioctl");
 
         let path_a = fixture.branch_path(&branch_a, "test.txt");
         let path_b = fixture.branch_path(&branch_b, "test.txt");
@@ -500,91 +430,41 @@ mod fuse_tests {
         fs::write(&path_a, content_a).expect("Failed to write to branch A");
         fs::write(&path_b, content_b).expect("Failed to write to branch B");
 
-        // mmap and verify content from branch A
-        let file_a = File::open(&path_a).expect("Failed to open file in branch A");
-        let metadata_a = file_a.metadata().expect("Failed to get metadata for branch A");
-        let len_a = metadata_a.len() as usize;
-
-        assert_eq!(len_a, content_a.len(), "File size mismatch in branch A");
-
-        // Use a direct read to verify (mmap through libc would require unsafe)
-        // For the purpose of this test, we'll verify the read path which goes through
-        // the page cache similarly to mmap
-        let mut buffer_a = vec![0u8; len_a];
-        let mut file_a = File::open(&path_a).expect("Failed to reopen file in branch A");
-        file_a.read_exact(&mut buffer_a).expect("Failed to read branch A");
-
-        assert_eq!(
-            &buffer_a[..],
-            content_a,
-            "Branch A: Expected to read {:?}, got {:?}",
-            std::str::from_utf8(content_a).unwrap(),
-            std::str::from_utf8(&buffer_a).unwrap()
+        let mmap_program = concat!(
+            "import mmap, pathlib, sys; ",
+            "p=pathlib.Path(sys.argv[1]); ",
+            "f=p.open('rb'); ",
+            "m=mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ); ",
+            "sys.stdout.buffer.write(m[:]); m.close(); f.close()"
         );
-
-        // mmap and verify content from branch B
-        let file_b = File::open(&path_b).expect("Failed to open file in branch B");
-        let metadata_b = file_b.metadata().expect("Failed to get metadata for branch B");
-        let len_b = metadata_b.len() as usize;
-
-        assert_eq!(len_b, content_b.len(), "File size mismatch in branch B");
-
-        let mut buffer_b = vec![0u8; len_b];
-        let mut file_b = File::open(&path_b).expect("Failed to reopen file in branch B");
-        file_b.read_exact(&mut buffer_b).expect("Failed to read branch B");
-
-        assert_eq!(
-            &buffer_b[..],
-            content_b,
-            "Branch B: Expected to read {:?}, got {:?}",
-            std::str::from_utf8(content_b).unwrap(),
-            std::str::from_utf8(&buffer_b).unwrap()
+        let reader_a = Command::new("python3")
+            .args(["-c", mmap_program])
+            .arg(&path_a)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn branch A mmap reader");
+        let reader_b = Command::new("python3")
+            .args(["-c", mmap_program])
+            .arg(&path_b)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn branch B mmap reader");
+        let output_a = reader_a.wait_with_output().expect("wait for branch A mmap reader");
+        let output_b = reader_b.wait_with_output().expect("wait for branch B mmap reader");
+        assert!(
+            output_a.status.success(),
+            "branch A mmap reader failed: {}",
+            String::from_utf8_lossy(&output_a.stderr)
         );
-
-        // Multi-threaded verification to ensure page cache isolation
-        let path_a_clone = path_a.clone();
-        let path_b_clone = path_b.clone();
-        let barrier = Arc::new(Barrier::new(2));
-        let barrier_a = barrier.clone();
-        let barrier_b = barrier.clone();
-
-        let handle_a = thread::spawn(move || {
-            let mut buf = vec![0u8; 6];
-            let mut file = File::open(&path_a_clone).expect("Thread A: Failed to open file");
-            file.read_exact(&mut buf).expect("Thread A: Failed to read");
-            barrier_a.wait();
-            buf
-        });
-
-        let handle_b = thread::spawn(move || {
-            let mut buf = vec![0u8; 6];
-            let mut file = File::open(&path_b_clone).expect("Thread B: Failed to open file");
-            file.read_exact(&mut buf).expect("Thread B: Failed to read");
-            barrier_b.wait();
-            buf
-        });
-
-        let result_a = handle_a.join().expect("Thread A panicked");
-        let result_b = handle_b.join().expect("Thread B panicked");
-
-        assert_eq!(
-            &result_a[..],
-            content_a,
-            "Thread A: Page cache isolation failed, expected {:?}, got {:?}",
-            std::str::from_utf8(content_a).unwrap(),
-            std::str::from_utf8(&result_a).unwrap()
+        assert!(
+            output_b.status.success(),
+            "branch B mmap reader failed: {}",
+            String::from_utf8_lossy(&output_b.stderr)
         );
-        assert_eq!(
-            &result_b[..],
-            content_b,
-            "Thread B: Page cache isolation failed, expected {:?}, got {:?}",
-            std::str::from_utf8(content_b).unwrap(),
-            std::str::from_utf8(&result_b).unwrap()
-        );
-
-        println!(
-            "✓ Page cache isolation verified: mmap operations correctly isolated across branches"
-        );
+        assert_eq!(output_a.stdout, content_a);
+        assert_eq!(output_b.stdout, content_b);
     }
 
     /// M11.3: Inode isolation test
@@ -601,51 +481,9 @@ mod fuse_tests {
     /// 5. Verify they have different inode numbers
     #[test]
     fn test_branch_inode_isolation() {
-        // Check if FUSE infrastructure is available
-        let mut fixture = match FuseTestFixture::new() {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("Skipping test_branch_inode_isolation: {}", e);
-                return;
-            }
-        };
-
-        // Create a snapshot first
-        let snapshot_id = match fixture.create_snapshot(Some("test-snapshot")) {
-            Ok(id) => id,
-            Err(e) => {
-                eprintln!(
-                    "Skipping test_branch_inode_isolation: Cannot create snapshot: {}",
-                    e
-                );
-                eprintln!(
-                    "Note: Control file requires ioctl operations. See test module documentation for details."
-                );
-                return;
-            }
-        };
-
-        // Create two branches from the snapshot
-        let branch_a = match fixture.create_branch(&snapshot_id, Some("branch-a")) {
-            Ok(id) => id,
-            Err(e) => {
-                eprintln!(
-                    "Skipping test_branch_inode_isolation: Cannot create branch A: {}",
-                    e
-                );
-                return;
-            }
-        };
-        let branch_b = match fixture.create_branch(&snapshot_id, Some("branch-b")) {
-            Ok(id) => id,
-            Err(e) => {
-                eprintln!(
-                    "Skipping test_branch_inode_isolation: Cannot create branch B: {}",
-                    e
-                );
-                return;
-            }
-        };
+        let fixture = FuseTestFixture::new().expect("mount kernel-cache FUSE fixture");
+        let (branch_a, branch_b) =
+            fixture.create_two_branches().expect("create isolated branches through ioctl");
 
         let path_a = fixture.branch_path(&branch_a, "test.txt");
         let path_b = fixture.branch_path(&branch_b, "test.txt");
@@ -662,9 +500,6 @@ mod fuse_tests {
         let inode_a = metadata_a.ino();
         let inode_b = metadata_b.ino();
 
-        println!("Branch A inode: {}", inode_a);
-        println!("Branch B inode: {}", inode_b);
-
         // Verify that inodes are different
         assert_ne!(
             inode_a, inode_b,
@@ -676,27 +511,18 @@ mod fuse_tests {
         let branch_root_a = fixture.branches_dir().join(&branch_a);
         let branch_root_b = fixture.branches_dir().join(&branch_b);
 
-        // Ensure branch directories exist (they should be created automatically)
-        if !branch_root_a.exists() || !branch_root_b.exists() {
-            eprintln!(
-                "Warning: Branch root directories do not exist, skipping branch root inode test"
-            );
-        } else {
-            let root_meta_a = fs::metadata(&branch_root_a).expect("Failed to stat branch A root");
-            let root_meta_b = fs::metadata(&branch_root_b).expect("Failed to stat branch B root");
+        assert!(branch_root_a.exists(), "branch A root must be visible");
+        assert!(branch_root_b.exists(), "branch B root must be visible");
+        let root_meta_a = fs::metadata(&branch_root_a).expect("Failed to stat branch A root");
+        let root_meta_b = fs::metadata(&branch_root_b).expect("Failed to stat branch B root");
 
-            let root_inode_a = root_meta_a.ino();
-            let root_inode_b = root_meta_b.ino();
-
-            println!("Branch A root inode: {}", root_inode_a);
-            println!("Branch B root inode: {}", root_inode_b);
-
-            assert_ne!(
-                root_inode_a, root_inode_b,
-                "Branch root inode isolation failed: /branches/{} and /branches/{} have the same inode ({})",
-                branch_a, branch_b, root_inode_a
-            );
-        }
+        let root_inode_a = root_meta_a.ino();
+        let root_inode_b = root_meta_b.ino();
+        assert_ne!(
+            root_inode_a, root_inode_b,
+            "Branch root inode isolation failed: /branches/{} and /branches/{} have the same inode ({})",
+            branch_a, branch_b, root_inode_a
+        );
 
         // Verify that the same file path stat'd multiple times returns the same inode
         // (cache consistency check)
@@ -706,10 +532,6 @@ mod fuse_tests {
             metadata_a.ino(),
             metadata_a2.ino(),
             "Inode changed between stat calls for the same file in branch A"
-        );
-
-        println!(
-            "✓ Inode isolation verified: Different branches have different inodes for same relative path"
         );
     }
 }

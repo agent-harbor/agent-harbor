@@ -897,69 +897,78 @@ impl Database {
     /// - PostgreSQL: `postgres://user:pass@host/db` or `postgresql://user:pass@host/db`
     ///
     /// If the path doesn't exist (for SQLite), the database will be created.
-    pub async fn open(url: &str, config: &PoolConfig) -> crate::Result<Self> {
-        // Ensure sqlx::any drivers are installed
-        ensure_drivers_installed();
+    pub fn open(
+        url: &str,
+        config: &PoolConfig,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::Result<Self>> + Send + 'static>>
+    {
+        let url = url.to_string();
+        let config = config.clone();
+        Box::pin(async move {
+            let url = url.as_str();
+            let config = &config;
+            // Ensure sqlx::any drivers are installed
+            ensure_drivers_installed();
 
-        // Validate configuration
-        config.validate()?;
+            // Validate configuration
+            config.validate()?;
 
-        // Detect backend
-        let backend = DatabaseBackend::from_url(url)
-            .ok_or_else(|| crate::Error::generic(format!("Unsupported database URL: {}", url)))?;
+            // Detect backend
+            let backend = DatabaseBackend::from_url(url).ok_or_else(|| {
+                crate::Error::generic(format!("Unsupported database URL: {}", url))
+            })?;
 
-        // For SQLite file paths, ensure parent directory exists
-        if backend == DatabaseBackend::Sqlite && !url.ends_with(":memory:") {
-            if let Some(path_str) = url.strip_prefix("sqlite:") {
-                let path = Path::new(path_str);
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| {
-                        crate::Error::generic(format!(
-                            "Failed to create database directory {}: {}",
-                            parent.display(),
-                            e
-                        ))
-                    })?;
+            // For SQLite file paths, ensure parent directory exists
+            if backend == DatabaseBackend::Sqlite && !url.ends_with(":memory:") {
+                if let Some(path_str) = url.strip_prefix("sqlite:") {
+                    let path = Path::new(path_str);
+                    if let Some(parent) = path.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            crate::Error::generic(format!(
+                                "Failed to create database directory {}: {}",
+                                parent.display(),
+                                e
+                            ))
+                        })?;
+                    }
                 }
             }
-        }
 
-        // For SQLite, we need to run migrations on a SQLite-specific pool first,
-        // then open the AnyPool connection. This is because sqlx::migrate! macro
-        // doesn't work with AnyPool.
-        //
-        // For in-memory databases, we use SQLite's shared memory mode to ensure
-        // the database persists across connections. The format is:
-        // "sqlite:file::memory:?mode=memory&cache=shared"
-        let is_in_memory = backend == DatabaseBackend::Sqlite && sqlite_url_is_memory(url);
+            // For SQLite, we need to run migrations on a SQLite-specific pool first,
+            // then open the AnyPool connection. This is because sqlx::migrate! macro
+            // doesn't work with AnyPool.
+            //
+            // For in-memory databases, we use SQLite's shared memory mode to ensure
+            // the database persists across connections. The format is:
+            // "sqlite:file::memory:?mode=memory&cache=shared"
+            let is_in_memory = backend == DatabaseBackend::Sqlite && sqlite_url_is_memory(url);
 
-        let migration_url = if backend == DatabaseBackend::Sqlite {
-            if is_in_memory {
-                // Use one named shared-memory database per open. A stable
-                // `file::memory:?cache=shared` name makes every in-process
-                // test database share the same cache; a unique name still lets
-                // the migration pool and runtime AnyPool share this database
-                // without leaking rows across independent server instances.
-                if url.ends_with(":memory:") {
-                    unique_sqlite_memory_url()
+            let migration_url = if backend == DatabaseBackend::Sqlite {
+                if is_in_memory {
+                    // Use one named shared-memory database per open. A stable
+                    // `file::memory:?cache=shared` name makes every in-process
+                    // test database share the same cache; a unique name still lets
+                    // the migration pool and runtime AnyPool share this database
+                    // without leaking rows across independent server instances.
+                    if url.ends_with(":memory:") {
+                        unique_sqlite_memory_url()
+                    } else {
+                        url.to_string()
+                    }
                 } else {
                     url.to_string()
                 }
             } else {
                 url.to_string()
-            }
-        } else {
-            url.to_string()
-        };
+            };
 
-        let _sqlite_migration_lock = if backend == DatabaseBackend::Sqlite && !is_in_memory {
-            acquire_sqlite_migration_lock(&migration_url).await?
-        } else {
-            None
-        };
+            let _sqlite_migration_lock = if backend == DatabaseBackend::Sqlite && !is_in_memory {
+                acquire_sqlite_migration_lock(&migration_url).await?
+            } else {
+                None
+            };
 
-        let sqlite_pool_keeper =
-            if backend == DatabaseBackend::Sqlite {
+            let sqlite_pool_keeper = if backend == DatabaseBackend::Sqlite {
                 // Create a SQLite pool for migrations.
                 //
                 // File databases are transitioned to WAL explicitly below,
@@ -1056,87 +1065,87 @@ impl Database {
                 None
             };
 
-        // Now create the AnyPool connection
-        // Use the same migration URL to ensure we connect to the same database
-        let final_url = if backend == DatabaseBackend::Sqlite && url.ends_with(":memory:") {
-            &migration_url
-        } else {
-            url
-        };
+            // Now create the AnyPool connection
+            // Use the same migration URL to ensure we connect to the same database
+            let final_url = if backend == DatabaseBackend::Sqlite && url.ends_with(":memory:") {
+                &migration_url
+            } else {
+                url
+            };
 
-        let mut connect_options = AnyConnectOptions::from_str(final_url)
-            .map_err(|e| crate::Error::generic(format!("Invalid database URL: {}", e)))?;
+            let mut connect_options = AnyConnectOptions::from_str(final_url)
+                .map_err(|e| crate::Error::generic(format!("Invalid database URL: {}", e)))?;
 
-        // Disable statement logging for better performance
-        connect_options = connect_options.disable_statement_logging();
+            // Disable statement logging for better performance
+            connect_options = connect_options.disable_statement_logging();
 
-        // Configure pool
-        let mut pool_options = AnyPoolOptions::new()
-            .min_connections(config.min_connections)
-            .max_connections(config.max_connections)
-            .acquire_timeout(Duration::from_secs(config.connect_timeout));
+            // Configure pool
+            let mut pool_options = AnyPoolOptions::new()
+                .min_connections(config.min_connections)
+                .max_connections(config.max_connections)
+                .acquire_timeout(Duration::from_secs(config.connect_timeout));
 
-        if let Some(max_lifetime) = config.max_lifetime {
-            pool_options = pool_options.max_lifetime(Duration::from_secs(max_lifetime));
-        }
+            if let Some(max_lifetime) = config.max_lifetime {
+                pool_options = pool_options.max_lifetime(Duration::from_secs(max_lifetime));
+            }
 
-        if let Some(idle_timeout) = config.idle_timeout {
-            pool_options = pool_options.idle_timeout(Duration::from_secs(idle_timeout));
-        }
+            if let Some(idle_timeout) = config.idle_timeout {
+                pool_options = pool_options.idle_timeout(Duration::from_secs(idle_timeout));
+            }
 
-        // SQLite per-connection PRAGMA hook.
-        //
-        // `busy_timeout`, `synchronous`, and `wal_autocheckpoint` are
-        // per-connection settings. WAL itself is deliberately absent here:
-        // file databases inherit the persistent mode established under the
-        // migration lock, while in-memory databases retain MEMORY mode.
-        //
-        // The earlier attempt to set this via URL query string
-        // (`?_busy_timeout=5000&_journal_mode=WAL`, commit 8fbc74d0d) was
-        // rejected by `AnyConnectOptions::from_str`'s strict allowlist —
-        // sqlx::any does not forward SQLite-specific query params to
-        // `SqliteConnectOptions` — and had to be reverted (745dbf6aa).
-        // The correct mechanism, called out in that revert as a follow-up, is
-        // the `after_connect` hook. Raw SQL is required because SQLx's Any
-        // connection options do not expose SQLite-specific structured options.
-        //
-        // `wal_autocheckpoint` must also be set here, on the *runtime* pool —
-        // not only on the migration keeper above. For on-disk databases the
-        // keeper is closed right after migrations, so the keeper's
-        // `wal_autocheckpoint(100)` no longer applies once requests start; the
-        // AnyPool connections that actually serve traffic would otherwise use
-        // SQLite's default 1,000-page threshold, allowing the WAL to grow much
-        // larger during sustained writes.
-        if backend == DatabaseBackend::Sqlite {
-            use sqlx::Executor;
-            pool_options = pool_options.after_connect(|conn, _meta| {
-                Box::pin(async move {
-                    // Install the busy handler first so any subsequent pragma
-                    // that touches database state observes the production
-                    // contention budget.
-                    for (name, statement) in SQLITE_RUNTIME_CONNECTION_PRAGMAS {
-                        conn.execute(statement).await.map_err(|error| {
-                            sqlx::Error::Protocol(format!(
-                                "failed to configure SQLite runtime {name}: {error}"
-                            ))
-                        })?;
-                    }
-                    Ok(())
-                })
-            });
-        }
+            // SQLite per-connection PRAGMA hook.
+            //
+            // `busy_timeout`, `synchronous`, and `wal_autocheckpoint` are
+            // per-connection settings. WAL itself is deliberately absent here:
+            // file databases inherit the persistent mode established under the
+            // migration lock, while in-memory databases retain MEMORY mode.
+            //
+            // The earlier attempt to set this via URL query string
+            // (`?_busy_timeout=5000&_journal_mode=WAL`, commit 8fbc74d0d) was
+            // rejected by `AnyConnectOptions::from_str`'s strict allowlist —
+            // sqlx::any does not forward SQLite-specific query params to
+            // `SqliteConnectOptions` — and had to be reverted (745dbf6aa).
+            // The correct mechanism, called out in that revert as a follow-up, is
+            // the `after_connect` hook. Raw SQL is required because SQLx's Any
+            // connection options do not expose SQLite-specific structured options.
+            //
+            // `wal_autocheckpoint` must also be set here, on the *runtime* pool —
+            // not only on the migration keeper above. For on-disk databases the
+            // keeper is closed right after migrations, so the keeper's
+            // `wal_autocheckpoint(100)` no longer applies once requests start; the
+            // AnyPool connections that actually serve traffic would otherwise use
+            // SQLite's default 1,000-page threshold, allowing the WAL to grow much
+            // larger during sustained writes.
+            if backend == DatabaseBackend::Sqlite {
+                use sqlx::Executor;
+                pool_options = pool_options.after_connect(|conn, _meta| {
+                    Box::pin(async move {
+                        // Install the busy handler first so any subsequent pragma
+                        // that touches database state observes the production
+                        // contention budget.
+                        for (name, statement) in SQLITE_RUNTIME_CONNECTION_PRAGMAS {
+                            conn.execute(statement).await.map_err(|error| {
+                                sqlx::Error::Protocol(format!(
+                                    "failed to configure SQLite runtime {name}: {error}"
+                                ))
+                            })?;
+                        }
+                        Ok(())
+                    })
+                });
+            }
 
-        // Create pool
-        let pool = pool_options
-            .connect_with(connect_options)
-            .await
-            .map_err(|e| crate::Error::generic(format!("Failed to connect to database: {}", e)))?;
+            // Create pool
+            let pool = pool_options.connect_with(connect_options).await.map_err(|e| {
+                crate::Error::generic(format!("Failed to connect to database: {}", e))
+            })?;
 
-        Ok(Self {
-            pool,
-            backend,
-            reader_pool: None,
-            _sqlite_pool_keeper: sqlite_pool_keeper,
+            Ok(Self {
+                pool,
+                backend,
+                reader_pool: None,
+                _sqlite_pool_keeper: sqlite_pool_keeper,
+            })
         })
     }
 

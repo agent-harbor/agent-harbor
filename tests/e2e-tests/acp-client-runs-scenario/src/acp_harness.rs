@@ -50,7 +50,6 @@ use crate::agent_launcher::AgentLauncher;
 use crate::agent_types::AgentType;
 use crate::client::TestAcpClient;
 use crate::orchestrator::TestOrchestrator;
-use crate::port_allocator::allocate_port;
 use crate::test_harness::{HarnessConfig, TestEvent, TestHarness, TestState};
 use crate::{TestConfig, TestContext};
 use agent_client_protocol as acp;
@@ -376,7 +375,11 @@ impl AcpHarnessBuilder {
         self
     }
 
-    /// Set the proxy port (auto-allocates if not specified)
+    /// Set a fixed proxy port.
+    ///
+    /// When omitted, the proxy binds port 0 itself and reports the OS-assigned
+    /// port after it owns the listener. Prefer that default for concurrent tests;
+    /// a separately allocated numeric port cannot be reserved across child spawn.
     pub fn proxy_port(mut self, port: u16) -> Self {
         self.proxy_port = Some(port);
         self
@@ -504,26 +507,30 @@ impl AcpHarnessBuilder {
                 .with_spawn_timeout(Duration::from_secs(30))
                 .with_health_check_timeout(Duration::from_secs(10));
 
-            let port = if let Some(port) = self.proxy_port {
-                port
+            // Let the proxy bind port 0 atomically by default. Allocating a port
+            // with a temporary listener and dropping it before child startup
+            // leaves a TOCTOU window in which another parallel test can claim it.
+            let requested_port = self.proxy_port.unwrap_or(0);
+            if requested_port == 0 {
+                info!("Requesting an OS-assigned proxy port");
             } else {
-                allocate_port().await.context("Failed to allocate port")?
-            };
-            info!("Allocated port: {}", port);
+                info!("Requesting fixed proxy port: {}", requested_port);
+            }
 
             info!("Spawning LLM API Proxy for {:?}...", agent_type);
-            let _proxy = orchestrator
-                .spawn_proxy_for_agent(&scenario_path, port, agent_type, None)
+            let proxy = orchestrator
+                .spawn_proxy_for_agent(&scenario_path, requested_port, agent_type, None)
                 .await
                 .context("Failed to spawn proxy")?;
-            info!("Proxy spawned successfully");
+            let effective_port = proxy.port();
+            info!("Proxy spawned successfully on port {}", effective_port);
 
             info!("Spawning agent {:?}...", agent_type);
             let agent = orchestrator
-                .spawn_agent_by_type(agent_type, port)
+                .spawn_agent_by_type(agent_type, effective_port)
                 .await
                 .context("Failed to spawn agent")?;
-            (agent, Some(orchestrator), Some(port))
+            (agent, Some(orchestrator), Some(effective_port))
         };
         info!("Agent spawned with PID: {}", agent.pid());
 
@@ -760,6 +767,11 @@ mod tests {
         assert_eq!(builder.timeout, Duration::from_secs(30));
         assert!(builder.agent_type.is_none());
         assert!(builder.scenario_path.is_none());
+        assert_eq!(
+            builder.proxy_port.unwrap_or(0),
+            0,
+            "default harness startup must delegate port allocation to the proxy child"
+        );
     }
 
     /// Tests setting agent type, scenario path, timeout, and proxy port.

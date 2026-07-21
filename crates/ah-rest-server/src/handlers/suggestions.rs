@@ -791,6 +791,59 @@ async fn approve_one(
     Ok((decided, marker))
 }
 
+/// Resolve one proposal to dismissed after proving that it belongs to the
+/// session named by the route.  The ownership check must happen before the
+/// pending-state transition: otherwise a batch request containing an id from
+/// another session could mutate that other session even though the response
+/// reports the item as failed.
+async fn dismiss_one(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    suggestion_id: &str,
+    approver_id: &str,
+    reason: Option<&str>,
+) -> ServerResult<SessionSuggestionRecord> {
+    let store = SessionSuggestionStore::new(state.db.pool());
+    let existing = store
+        .get(suggestion_id, tenant_ctx.tenant_id().as_str())
+        .await
+        .map_err(|e| ServerError::Internal(format!("failed to load suggestion: {e}")))?
+        .filter(|s| s.session_id == session_id)
+        .ok_or_else(|| ServerError::NotFound(format!("suggestion {suggestion_id}")))?;
+
+    let decided = store
+        .resolve(
+            suggestion_id,
+            tenant_ctx.tenant_id().as_str(),
+            "dismissed",
+            approver_id,
+            None,
+            reason,
+            now_secs(),
+        )
+        .await
+        .map_err(|e| ServerError::Conflict(format!("cannot dismiss suggestion: {e}")))?;
+
+    audit_suggestion(
+        state,
+        tenant_ctx,
+        "suggest:dismiss",
+        session_id,
+        suggestion_id,
+        Some(approver_id),
+        serde_json::json!({
+            "originator": existing.suggester_id,
+            "approver": approver_id,
+            "reason": decided.reason,
+        }),
+        true,
+    )
+    .await;
+
+    Ok(decided)
+}
+
 /// `POST /api/v1/sessions/{id}/suggestions/{sid}/approve` — approve / edit-and-approve.
 pub async fn approve_suggestion(
     axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
@@ -838,42 +891,15 @@ pub async fn dismiss_suggestion(
     let reason = body.and_then(|Json(b)| b.reason);
     let (approver_id, _) = approver_identity(&principal, &headers);
 
-    let store = SessionSuggestionStore::new(state.db.pool());
-    let existing = store
-        .get(&suggestion_id, tenant_ctx.tenant_id().as_str())
-        .await
-        .map_err(|e| ServerError::Internal(format!("failed to load suggestion: {e}")))?
-        .filter(|s| s.session_id == session_id)
-        .ok_or_else(|| ServerError::NotFound(format!("suggestion {suggestion_id}")))?;
-
-    let decided = store
-        .resolve(
-            &suggestion_id,
-            tenant_ctx.tenant_id().as_str(),
-            "dismissed",
-            &approver_id,
-            None,
-            reason.as_deref(),
-            now_secs(),
-        )
-        .await
-        .map_err(|e| ServerError::Conflict(format!("cannot dismiss suggestion: {e}")))?;
-
-    audit_suggestion(
+    let decided = dismiss_one(
         &state,
         &tenant_ctx,
-        "suggest:dismiss",
         &session_id,
         &suggestion_id,
-        Some(&approver_id),
-        serde_json::json!({
-            "originator": existing.suggester_id,
-            "approver": approver_id,
-            "reason": decided.reason,
-        }),
-        true,
+        &approver_id,
+        reason.as_deref(),
     )
-    .await;
+    .await?;
 
     Ok(Json(ResolveSuggestionResponse {
         suggestion: record_to_contract(decided),
@@ -929,41 +955,20 @@ pub async fn dismiss_suggestions_batch(
 ) -> ServerResult<Json<BatchResolveResponse>> {
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
     let (approver_id, _) = approver_identity(&principal, &headers);
-    let store = SessionSuggestionStore::new(state.db.pool());
-
     let mut resolved = Vec::new();
     let mut failed = Vec::new();
     for id in &req.ids {
-        match store
-            .resolve(
-                id,
-                tenant_ctx.tenant_id().as_str(),
-                "dismissed",
-                &approver_id,
-                None,
-                req.reason.as_deref(),
-                now_secs(),
-            )
-            .await
+        match dismiss_one(
+            &state,
+            &tenant_ctx,
+            &session_id,
+            id,
+            &approver_id,
+            req.reason.as_deref(),
+        )
+        .await
         {
-            Ok(rec) if rec.session_id == session_id => {
-                audit_suggestion(
-                    &state,
-                    &tenant_ctx,
-                    "suggest:dismiss",
-                    &session_id,
-                    id,
-                    Some(&approver_id),
-                    serde_json::json!({ "originator": rec.suggester_id, "approver": approver_id }),
-                    true,
-                )
-                .await;
-                resolved.push(record_to_contract(rec));
-            }
-            Ok(_) => failed.push(BatchFailure {
-                id: id.clone(),
-                reason: "suggestion belongs to a different session".to_string(),
-            }),
+            Ok(rec) => resolved.push(record_to_contract(rec)),
             Err(e) => failed.push(BatchFailure {
                 id: id.clone(),
                 reason: e.to_string(),

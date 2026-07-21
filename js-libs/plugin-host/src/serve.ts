@@ -1,0 +1,397 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+/**
+ * The Plugin Host **serve** mode (Plugin-Framework X8a / X9b-2): the long-lived
+ * child process a DEPLOYED `ah-rest-server` spawns and supervises so the production
+ * server can auto-feed live plugin frames without any test pushing.
+ *
+ * The server owns the pipe: this process speaks the versioned Plugin Protocol as
+ * newline-delimited JSON (NDJSON) over **stdio** — the simplest supervised-child
+ * transport. It:
+ *
+ *   - loads the configured plugin set from `AH_PLUGIN_HOST_PLUGINS_DIR` and runs
+ *     each plugin in its own real `worker_thread` (reusing {@link LiveServiceHost}:
+ *     providers + a consumer composed ONLY through the host broker), and
+ *   - STREAMS each live artifact to the parent on **stdout**, one JSON
+ *     `{ method, params, … }` envelope per line, TENANT-TAGGED (X9b-2):
+ *       * `panel/web/frame`  — a `PanelWebFrameParams` HTML frame,
+ *       * `inbox/upsert` / `inbox/retract` — actionable inbox items,
+ *       * `activity/item`    — a (commercial-tier) activity item, and
+ *   - applies inbound `contribution/event` envelopes read from **stdin**,
+ *     forwarding each to the still-live consumer worker (the LiveView round-trip).
+ *
+ * **Multi-tenant execution (X9b-2).** Enablement is per `(tenant, plugin)`, read
+ * from the `AH_PLUGIN_HOST_ENABLEMENT_FILE` the supervisor writes (absent ⇒ the
+ * single-tenant default: every discovered plugin enabled for the default tenant).
+ * The host realizes {@link planExecutions} over real worker threads:
+ *
+ *   - a plugin's **shared-scope** contributions run in ONE shared execution (no
+ *     tenant context); each emitted frame is tagged `scope:"shared"` with the list
+ *     of tenants the plugin is enabled for, and the supervisor fans it to each; and
+ *   - a plugin's **tenant-scope** contributions run once **per enabled tenant**;
+ *     each emitted frame is tagged with that tenant, and the supervisor routes it
+ *     ONLY to that tenant's channel — tenant B never receives tenant A's frames.
+ *
+ * Plugin code runs ONLY here (in the host / its workers), never in the parent or
+ * the browser. The whole thing is inert unless the server's `experimental.plugins`
+ * gate is on (the server never spawns this otherwise).
+ */
+
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+import { join } from 'node:path';
+import { CapabilityBroker } from './capabilities.js';
+import { deploymentAdmitsPlugin } from './extension-points.js';
+import type { PluginManifest } from './host.js';
+import { LiveServiceHost, type CollectedFrame, type FrameOrigin } from './live-services.js';
+import type { ContributionEvent } from './plugin-api.js';
+import { scopedUnits } from './scope.js';
+import { parseConsumes, parseProvides } from './services.js';
+
+/** The default tenant a single-tenant (pre-X9b) deployment runs under. */
+const DEFAULT_TENANT = 't1';
+
+/** Routing metadata attached to each emitted envelope (X9b-2). */
+type Routing = { scope: 'tenant'; tenant: string } | { scope: 'shared'; tenants: string[] };
+
+/** Emit one Plugin Protocol envelope to the parent as an NDJSON line on stdout. */
+function emit(method: string, params: unknown, routing?: Routing): void {
+  process.stdout.write(`${JSON.stringify({ method, params, ...(routing ?? {}) })}\n`);
+}
+
+/** Log to stderr — never stdout, which is the protocol channel. */
+function logErr(msg: string): void {
+  process.stderr.write(`[plugin-host serve] ${msg}\n`);
+}
+
+interface Discovered {
+  id: string;
+  dir: string;
+  manifest: Record<string, unknown>;
+  provides: boolean;
+  consumes: boolean;
+  hasShared: boolean;
+  hasTenant: boolean;
+}
+
+/** Discover plugin packages (a subdir with an `ah-plugin.json`) in `dir`. */
+function discover(dir: string): Discovered[] {
+  const out: Discovered[] = [];
+  for (const entry of readdirSync(dir)) {
+    const pdir = join(dir, entry);
+    if (!statSync(pdir).isDirectory()) continue;
+    const manifestPath = join(pdir, 'ah-plugin.json');
+    if (!existsSync(manifestPath)) continue;
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
+    const units = scopedUnits(manifest);
+    const hasShared = units.some(u => u.scope === 'shared');
+    // A plugin with no shared units runs entirely in the tenant tier (the safe,
+    // pre-X9b default); one that mixes scopes runs its tenant units per tenant.
+    const hasTenant = units.length === 0 || units.some(u => u.scope === 'tenant');
+    out.push({
+      id: String(manifest['id']),
+      dir: pdir,
+      manifest,
+      provides: parseProvides(manifest).length > 0,
+      consumes: parseConsumes(manifest).length > 0,
+      hasShared,
+      hasTenant,
+    });
+  }
+  out.sort((a, b) => a.id.localeCompare(b.id));
+  return out;
+}
+
+/** Per-`(tenant, plugin)` enablement: which plugins each tenant has enabled. */
+type Enablement = Map<string, Set<string>>;
+
+/**
+ * Load the per-tenant enablement the supervisor wrote (X9b-2). Absent/empty ⇒ the
+ * single-tenant default: every discovered plugin enabled for {@link DEFAULT_TENANT},
+ * so a pre-X9b deployment behaves exactly as it did before.
+ */
+function loadEnablement(discoveredIds: string[]): Enablement {
+  const file = process.env['AH_PLUGIN_HOST_ENABLEMENT_FILE'];
+  if (file && existsSync(file)) {
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8')) as {
+        tenants?: Record<string, string[]>;
+      };
+      const map: Enablement = new Map();
+      for (const [tenant, plugins] of Object.entries(parsed.tenants ?? {})) {
+        map.set(tenant, new Set(Array.isArray(plugins) ? plugins : []));
+      }
+      return map;
+    } catch (err) {
+      logErr(`failed to read enablement file ${file}: ${String(err)}; using default`);
+    }
+  }
+  return new Map([[DEFAULT_TENANT, new Set(discoveredIds)]]);
+}
+
+async function main(): Promise<void> {
+  const pluginsDir = process.env['AH_PLUGIN_HOST_PLUGINS_DIR'];
+  if (!pluginsDir || !existsSync(pluginsDir)) {
+    logErr(`AH_PLUGIN_HOST_PLUGINS_DIR is not set or does not exist: ${pluginsDir ?? '(unset)'}`);
+    process.exit(1);
+  }
+  const commercial = process.env['AH_PLUGIN_COMMERCIAL'] === '1';
+  const deployment: 'oss' | 'commercial' = commercial ? 'commercial' : 'oss';
+
+  const discovered = discover(pluginsDir);
+  if (discovered.length === 0) {
+    logErr(`no plugin packages found under ${pluginsDir}`);
+  }
+
+  // Tier gate (X3): drop commercial-tier plugins on an OSS deployment BEFORE any
+  // worker is spawned — a commercial plugin (one targeting the `activity-feed`
+  // point) is never loaded, fetched, or rendered on OSS. On the commercial
+  // platform every discovered plugin is admitted. This mirrors the frozen
+  // `ah_plugin_protocol::extensions` tier catalog.
+  const admitted = discovered.filter(d => {
+    const ok = deploymentAdmitsPlugin(deployment, d.manifest as unknown as PluginManifest);
+    if (!ok) logErr(`tier-gated: dropping commercial plugin ${d.id} on OSS deployment`);
+    return ok;
+  });
+
+  const enablement = loadEnablement(admitted.map(d => d.id));
+  const allTenants = [...enablement.keys()];
+  /** The tenants a plugin is enabled for, in stable tenant order. */
+  const enabledTenants = (pluginId: string): string[] =>
+    allTenants.filter(t => enablement.get(t)?.has(pluginId));
+
+  // The shared-tier fan-out targets for each plugin that runs a shared execution:
+  // the tenants a shared frame must be broadcast to. Captured at activation so the
+  // origin-tagged emit can attach the tenant list (the host owns enablement).
+  const sharedTargets = new Map<string, string[]>();
+
+  /** Attach the routing metadata for a frame produced by `origin`. */
+  const routingFor = (pluginId: string, origin: FrameOrigin): Routing =>
+    origin.scope === 'shared'
+      ? { scope: 'shared', tenants: sharedTargets.get(pluginId) ?? [] }
+      : { scope: 'tenant', tenant: origin.tenant ?? DEFAULT_TENANT };
+
+  // Install every enabled plugin per tenant (+ shared tier for plugins with shared
+  // units), wiring a placeholder value for each declared secret into its OWN worker.
+  // Provider workers authenticate their (recorded-fixture) calls with a token
+  // injected ONLY into their own worker; the consumer worker receives none.
+  const caps = new CapabilityBroker();
+  const host = new LiveServiceHost({
+    caps,
+    onConsumerFrame: (pluginId, frame: CollectedFrame, origin) => {
+      emit(
+        'panel/web/frame',
+        {
+          contributionId: frame.contributionId,
+          viewer: 'fixed-viewer',
+          html: frame.html ?? '',
+          morph: 'outer',
+        },
+        routingFor(pluginId, origin),
+      );
+    },
+    onConsumerTuiFrame: (pluginId, frame: CollectedFrame, origin) => {
+      // The X8b TUI auto-feed: stream the ANSI panel frame up to the server so the
+      // ah-tui dashboard composites it through the frozen VT compositor.
+      emit(
+        'panel/tui/frame',
+        {
+          contributionId: frame.contributionId,
+          viewer: 'fixed-viewer',
+          ansi: frame.ansi ?? '',
+        },
+        routingFor(pluginId, origin),
+      );
+    },
+    onConsumerSlotFrame: (pluginId, slot, origin) => {
+      // The X8b host-managed status-bar slot: stream the tiny typed slot frame up
+      // to the server; the consuming surface places + clamps it.
+      emit(
+        'slot/frame',
+        {
+          contributionId: slot.contributionId,
+          location: slot.location,
+          ...(slot.web !== undefined ? { web: slot.web } : {}),
+          ...(slot.tui !== undefined ? { tui: slot.tui } : {}),
+          box: slot.box,
+        },
+        routingFor(pluginId, origin),
+      );
+    },
+    onConsumerInbox: (pluginId, up, origin) => {
+      emit(
+        'inbox/upsert',
+        { contributionId: up.contributionId, item: up.item },
+        routingFor(pluginId, origin),
+      );
+    },
+    onConsumerInboxRetract: (pluginId, r, origin) => {
+      emit(
+        'inbox/retract',
+        { contributionId: r.contributionId, itemId: r.itemId },
+        routingFor(pluginId, origin),
+      );
+    },
+    onConsumerActivity: (pluginId, a, origin) => {
+      // The commercial-tier activity feed. On OSS the host never loads a
+      // commercial plugin so this never fires; the parent additionally gates the
+      // activity route on the commercial tier.
+      if (commercial) {
+        emit(
+          'activity/item',
+          { contributionId: a.contributionId, item: a.item },
+          routingFor(pluginId, origin),
+        );
+      }
+    },
+  });
+
+  for (const d of admitted) {
+    const capabilities = (d.manifest['capabilities'] as unknown) ?? {};
+    const tenants = enabledTenants(d.id);
+    for (const tenant of tenants) {
+      caps.installFromManifest(tenant, d.id, capabilities);
+      const secrets = (capabilities as { secrets?: unknown }).secrets;
+      if (Array.isArray(secrets)) {
+        for (const name of secrets) {
+          if (typeof name === 'string') {
+            host.setSecret(tenant, name, `${name}_provider_only_secret`);
+          }
+        }
+      }
+    }
+    // A plugin with shared-scope units gets a shared-tier install too (keyed by
+    // plugin only). The shared tier is tenant-blind: `authorize` denies it every
+    // tenant-scoped capability regardless of what its grants say.
+    if (d.hasShared && tenants.length > 0) {
+      caps.installSharedFromManifest(d.id, capabilities);
+    }
+  }
+
+  // Providers first so a consumer resolving providers mid-activation sees them.
+  // Providers run per enabled tenant (tenant-tier), matching the single-tenant
+  // default (one execution for the default tenant).
+  const providers = admitted.filter(d => d.provides);
+  const consumers = admitted.filter(d => !d.provides);
+  for (const p of providers) {
+    for (const tenant of enabledTenants(p.id)) {
+      try {
+        await host.startProvider(p.dir, tenant, 'tenant');
+      } catch (err) {
+        logErr(`provider ${p.id} failed to start for tenant ${tenant}: ${String(err)}`);
+      }
+    }
+  }
+
+  // Consumers: realize planExecutions over real worker threads — ONE shared
+  // execution (no tenant) for shared-scope units, one per enabled tenant for the
+  // tenant-scope units.
+  const consumerIds: string[] = [];
+  for (const c of consumers) {
+    const tenants = enabledTenants(c.id);
+    if (tenants.length === 0) continue;
+    if (c.hasShared) {
+      // Exactly one shared execution, regardless of how many tenants are enabled.
+      sharedTargets.set(c.id, tenants);
+      try {
+        await host.startConsumer(c.dir, undefined, 'shared');
+        consumerIds.push(c.id);
+      } catch (err) {
+        logErr(`shared consumer ${c.id} failed to start: ${String(err)}`);
+      }
+    }
+    if (c.hasTenant) {
+      for (const tenant of tenants) {
+        try {
+          await host.startConsumer(c.dir, tenant, 'tenant');
+          if (!consumerIds.includes(c.id)) consumerIds.push(c.id);
+        } catch (err) {
+          logErr(`consumer ${c.id} failed to start for tenant ${tenant}: ${String(err)}`);
+        }
+      }
+    }
+  }
+
+  // Announce readiness AFTER activation, so the parent knows the initial frame /
+  // inbox / activity state has been streamed.
+  emit('ready', {
+    plugins: admitted.map(d => d.id),
+    consumers: consumerIds,
+    tenants: allTenants,
+  });
+
+  // Inbound `contribution/event`s from the parent (the LiveView round-trip): route
+  // each to the consumer named by the contribution id's `{pluginId}:...` prefix,
+  // for the tenant the parent tagged it with (X9b-2).
+  const rl = createInterface({ input: process.stdin });
+  rl.on('line', (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let msg: { method?: string; params?: Record<string, unknown>; tenant?: string };
+    try {
+      msg = JSON.parse(trimmed) as {
+        method?: string;
+        params?: Record<string, unknown>;
+        tenant?: string;
+      };
+    } catch {
+      return;
+    }
+    if (
+      (msg.method !== 'contribution/event' && msg.method !== 'contribution/resize') ||
+      !msg.params
+    ) {
+      return;
+    }
+    const p = msg.params;
+    const contributionId =
+      typeof p['contributionId'] === 'string' ? p['contributionId'] : undefined;
+    if (!contributionId) return;
+    const pluginId = contributionId.includes(':')
+      ? contributionId.slice(0, contributionId.indexOf(':'))
+      : contributionId;
+    if (!consumerIds.includes(pluginId)) return;
+    const tenant = typeof msg.tenant === 'string' ? msg.tenant : undefined;
+    const surface = typeof p['surface'] === 'string' && p['surface'] === 'tui' ? 'tui' : 'web';
+    let event: ContributionEvent;
+    if (msg.method === 'contribution/resize') {
+      // The X8b TUI resize round-trip: the plugin's panel box changed size. Deliver
+      // it to the still-live consumer worker as a typed `resize` contribution event
+      // carrying the new box so the plugin can re-render.
+      event = {
+        contributionId,
+        surface,
+        type: 'resize',
+        value: p['box'],
+      };
+    } else {
+      const ev = (p['event'] as Record<string, unknown> | undefined) ?? p;
+      event = {
+        contributionId,
+        surface,
+        type: typeof ev['type'] === 'string' ? (ev['type'] as string) : 'action',
+        ...(typeof ev['name'] === 'string' ? { name: ev['name'] as string } : {}),
+        ...(ev['value'] !== undefined ? { value: ev['value'] } : {}),
+      };
+    }
+    try {
+      host.sendConsumerEvent(pluginId, event, tenant);
+    } catch (err) {
+      logErr(`event routing to ${pluginId} failed: ${String(err)}`);
+    }
+  });
+
+  const shutdown = async (): Promise<void> => {
+    rl.close();
+    await host.shutdown();
+    process.exit(0);
+  };
+  process.on('SIGTERM', () => void shutdown());
+  process.on('SIGINT', () => void shutdown());
+}
+
+main().catch(err => {
+  logErr(`fatal: ${String(err)}`);
+  process.exit(1);
+});

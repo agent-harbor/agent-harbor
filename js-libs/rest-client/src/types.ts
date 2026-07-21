@@ -1289,8 +1289,12 @@ export interface LinkSpansEvent {
   source: number;
   /** The resolved link spans (source-map entries). */
   spans: LinkSpanWire[];
-  /** Unix timestamp. */
-  timestamp: number;
+  /**
+   * Unix timestamp. Canonical servers serialize this as decimal text so
+   * nanoseconds survive JSON parsing; numbers remain accepted for older
+   * servers and millisecond fixtures.
+   */
+  timestamp: string | number;
 }
 
 /**

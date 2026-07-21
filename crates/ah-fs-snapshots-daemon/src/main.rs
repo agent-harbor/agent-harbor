@@ -7,15 +7,21 @@ use crate::server::get_log_directory;
 use ah_logging::CliLogLevel;
 use anyhow::Result;
 #[cfg(unix)]
+use anyhow::anyhow;
+#[cfg(unix)]
 use clap::Parser;
 #[cfg(unix)]
 use ssz::{Decode, Encode};
+#[cfg(unix)]
+use std::future::Future;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::Arc;
 #[cfg(unix)]
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 #[cfg(unix)]
 use tracing::{debug, error, info};
 
@@ -29,6 +35,8 @@ mod interpose_manager;
 mod operations;
 #[cfg(unix)]
 mod server;
+#[cfg(unix)]
+mod supervisor_process;
 #[cfg(unix)]
 mod types;
 
@@ -82,6 +90,64 @@ struct Args {
 
     #[command(flatten)]
     logging: ah_logging::CliLoggingArgs,
+}
+
+#[cfg(unix)]
+struct PidFileGuard {
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl PidFileGuard {
+    fn create(path: PathBuf) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, std::process::id().to_string())?;
+        Ok(Self { path })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PidFileGuard {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    error = %error,
+                    path = %self.path.display(),
+                    "Failed to remove daemon PID file"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+struct ShutdownSignals {
+    sigint: Signal,
+    sigterm: Signal,
+    sighup: Signal,
+}
+
+#[cfg(unix)]
+impl ShutdownSignals {
+    fn install() -> Result<Self> {
+        debug!(
+            operation = "signal_handlers_setup",
+            "Setting up SIGINT, SIGTERM, and SIGHUP signal handlers"
+        );
+        let signals = Self {
+            sigint: signal(SignalKind::interrupt())?,
+            sigterm: signal(SignalKind::terminate())?,
+            sighup: signal(SignalKind::hangup())?,
+        };
+        debug!(
+            operation = "signal_handlers_ready",
+            "Signal handlers configured successfully"
+        );
+        Ok(signals)
+    }
 }
 
 #[cfg(unix)]
@@ -222,14 +288,17 @@ async fn main() -> Result<()> {
         default_hook(info);
     }));
 
-    // Write a PID file next to the socket for debugging.
+    // Keep the PID sidecar scoped to the daemon process. The guard removes it
+    // on every ordinary return path, including server and transport cleanup
+    // errors that previously bypassed the unlink below `run_socket_mode`.
     let pid_file = socket_path.with_extension("pid");
-    if let Some(parent) = pid_file.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Err(e) = std::fs::write(&pid_file, std::process::id().to_string()) {
-        tracing::warn!(error = %e, path = %pid_file.display(), "Failed to write PID file");
-    }
+    let _pid_file_guard = match PidFileGuard::create(pid_file.clone()) {
+        Ok(guard) => Some(guard),
+        Err(error) => {
+            tracing::warn!(error = %error, path = %pid_file.display(), "Failed to write PID file");
+            None
+        }
+    };
 
     // Create a new session so the daemon doesn't receive signals
     // intended for the parent shell's process group (e.g., Ctrl-C in the
@@ -276,17 +345,20 @@ async fn main() -> Result<()> {
         operation = "daemon_state_init",
         "Daemon state initialized successfully"
     );
+    // Install handlers before either transport creates resources. If signal
+    // registration itself fails, the PID guard is the only cleanup required.
+    let signals = ShutdownSignals::install()?;
 
     if args.stdin_mode {
         info!("Running in stdin mode");
-        run_stdin_mode(daemon_state.clone()).await?;
+        run_stdin_mode(daemon_state.clone(), signals).await?;
     } else {
         info!(
             operation = "start_daemon",
             socket_path = %socket_path.display(),
             "Running in socket mode"
         );
-        run_socket_mode(socket_path, daemon_state).await?;
+        run_socket_mode(socket_path, daemon_state, signals).await?;
     }
 
     Ok(())
@@ -363,7 +435,72 @@ fn notify_ready() {
 }
 
 #[cfg(unix)]
-async fn run_socket_mode(socket_path: PathBuf, state: Arc<DaemonState>) -> Result<()> {
+fn log_shutdown_signal(signal_name: &str) {
+    // On Linux, capture enough process context to diagnose unexpected signal
+    // routing without dumping the full process status into normal logs.
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if line.starts_with("PPid:") || line.starts_with("TracerPid:") {
+                tracing::info!(
+                    operation = "signal_context",
+                    signal = signal_name,
+                    detail = line.trim(),
+                    "Process status at signal receipt"
+                );
+            }
+        }
+    }
+
+    info!(
+        operation = "shutdown",
+        signal = signal_name,
+        pid = std::process::id(),
+        "Received {signal_name}, shutting down"
+    );
+}
+
+/// Poll one long-lived operation until it completes or a shutdown signal
+/// arrives. The operation future remains pinned across ignored SIGHUPs; this
+/// matters for the socket listener and gives stdin identical signal semantics.
+#[cfg(unix)]
+async fn run_until_shutdown<F>(
+    operation: F,
+    mut signals: ShutdownSignals,
+) -> (Result<()>, Option<&'static str>)
+where
+    F: Future<Output = Result<()>>,
+{
+    tokio::pin!(operation);
+    loop {
+        tokio::select! {
+            result = &mut operation => return (result, None),
+            Some(()) = signals.sigint.recv() => {
+                log_shutdown_signal("SIGINT");
+                return (Ok(()), Some("SIGINT"));
+            }
+            Some(()) = signals.sigterm.recv() => {
+                log_shutdown_signal("SIGTERM");
+                return (Ok(()), Some("SIGTERM"));
+            }
+            Some(()) = signals.sighup.recv() => {
+                info!(
+                    operation = "signal_ignored",
+                    signal = "SIGHUP",
+                    pid = std::process::id(),
+                    "Received SIGHUP, ignoring (daemon is a background service)"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn run_socket_mode(
+    socket_path: PathBuf,
+    state: Arc<DaemonState>,
+    signals: ShutdownSignals,
+) -> Result<()> {
     debug!(operation = "server_init", socket_path = %socket_path.display(), "Initializing daemon server");
 
     let mut server = if let Some(listener) = try_systemd_listener() {
@@ -376,98 +513,39 @@ async fn run_socket_mode(socket_path: PathBuf, state: Arc<DaemonState>) -> Resul
 
     notify_ready();
 
-    // Set up signal handlers for graceful shutdown.
-    // SIGHUP is explicitly ignored so that terminal disconnects don't kill
-    // the daemon (it's a long-running background service).
-    debug!(
-        operation = "signal_handlers_setup",
-        "Setting up SIGINT, SIGTERM, and SIGHUP signal handlers"
-    );
-    let mut sigint = signal(SignalKind::interrupt())?;
-    let mut sigterm = signal(SignalKind::terminate())?;
-    let mut sighup = signal(SignalKind::hangup())?;
-    debug!(
-        operation = "signal_handlers_ready",
-        "Signal handlers configured successfully"
-    );
-
     debug!(
         operation = "server_run_loop_start",
         "Entering server run loop with signal handling"
     );
 
-    // Helper to log signal details — captures /proc/self/status for debugging.
-    let log_signal = |sig_name: &str| {
-        // On Linux, try to read /proc/self/status for SigPnd/SigBlk info.
-        #[cfg(target_os = "linux")]
-        {
-            if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-                for line in status.lines() {
-                    if line.starts_with("PPid:") || line.starts_with("TracerPid:") {
-                        tracing::info!(
-                            operation = "signal_context",
-                            signal = sig_name,
-                            detail = line.trim(),
-                            "Process status at signal receipt"
-                        );
-                    }
-                }
-            }
-        }
-        tracing::info!(
-            operation = "shutdown",
-            signal = sig_name,
-            pid = std::process::id(),
-            "Received {sig_name}, shutting down"
-        );
-    };
+    // `DaemonServer::run` takes ownership of the listener the first time it is
+    // polled. Keep that one future alive across ignored SIGHUPs; recreating it
+    // would drop the listener and make the next call fail as uninitialized.
+    let (serve_result, shutdown_signal) = run_until_shutdown(server.run(), signals).await;
 
-    loop {
-        tokio::select! {
-            result = server.run() => {
-                if let Err(e) = result {
-                    error!(error = %e, operation = "server_run", "Server error during execution");
-                    return Err(e);
-                } else {
-                    debug!(operation = "server_run", "Server run completed normally");
-                }
-                break;
-            }
-            _ = sigint.recv() => {
-                log_signal("SIGINT");
-                server.shutdown().await?;
-                debug!(operation = "shutdown_completed", signal = "SIGINT", "Graceful shutdown completed");
-                break;
-            }
-            _ = sigterm.recv() => {
-                log_signal("SIGTERM");
-                server.shutdown().await?;
-                debug!(operation = "shutdown_completed", signal = "SIGTERM", "Graceful shutdown completed");
-                break;
-            }
-            _ = sighup.recv() => {
-                // Ignore SIGHUP — daemon should survive terminal disconnects.
-                info!(
-                    operation = "signal_ignored",
-                    signal = "SIGHUP",
-                    pid = std::process::id(),
-                    "Received SIGHUP, ignoring (daemon is a background service)"
-                );
-                // Continue the loop — don't shut down.
-                continue;
-            }
+    if let Err(error) = &serve_result {
+        error!(error = %error, operation = "server_run", "Server error during execution");
+    } else if shutdown_signal.is_none() {
+        debug!(operation = "server_run", "Server run completed normally");
+    }
+
+    // Shutdown is unconditional: normal listener completion and serve errors
+    // own the same transport/process cleanup obligations as SIGINT/SIGTERM.
+    let shutdown_result = server.shutdown().await;
+    if let Some(signal) = shutdown_signal {
+        if shutdown_result.is_ok() {
+            debug!(
+                operation = "shutdown_completed",
+                signal, "Graceful shutdown completed"
+            );
         }
     }
 
-    // Clean up PID file.
-    let pid_file = socket_path.with_extension("pid");
-    let _ = std::fs::remove_file(&pid_file);
-
-    Ok(())
+    combine_results(serve_result, shutdown_result, "socket server shutdown")
 }
 
 #[cfg(unix)]
-async fn run_stdin_mode(state: Arc<DaemonState>) -> Result<()> {
+async fn run_stdin_mode(state: Arc<DaemonState>, signals: ShutdownSignals) -> Result<()> {
     use server::ActiveSessions;
     use types::Request;
 
@@ -484,57 +562,169 @@ async fn run_stdin_mode(state: Arc<DaemonState>) -> Result<()> {
     let active_sessions = ActiveSessions::new();
 
     // Read length-prefixed binary SSZ requests from stdin.
-    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    let stdin = async_stdin()?;
     let mut stdout = tokio::io::stdout();
     let mut request_count = 0;
 
-    loop {
-        // Read [4-byte BE length][SSZ bytes]
-        let mut len_buf = [0u8; 4];
-        match tokio::io::AsyncReadExt::read_exact(&mut stdin, &mut len_buf).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break, // EOF
-            Err(e) => return Err(e.into()),
+    let processing = async {
+        loop {
+            // Read [4-byte BE length][SSZ bytes]
+            let mut len_buf = [0u8; 4];
+            match read_exact_async_fd(&stdin, &mut len_buf).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(error) => return Err(error.into()),
+            }
+            let req_len = u32::from_be_bytes(len_buf) as usize;
+
+            let mut request_bytes = vec![0u8; req_len];
+            read_exact_async_fd(&stdin, &mut request_bytes).await?;
+
+            request_count += 1;
+            debug!(operation = "stdin_request_received", request_count = %request_count, bytes_len = %req_len, "Received binary SSZ request from stdin");
+
+            let request: Request = Request::from_ssz_bytes(&request_bytes).map_err(|error| {
+                debug!(operation = "stdin_ssz_decode_error", request_count = %request_count, error = ?error, "SSZ decode error");
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("SSZ decode error: {error:?}"),
+                )
+            })?;
+            debug!(operation = "stdin_request_parsed", request_count = %request_count, "Successfully parsed SSZ request");
+
+            // Process the request
+            let response = state
+                .process_request(
+                    request,
+                    "stdin-session".to_string(),
+                    Vec::new(),
+                    active_sessions.clone(),
+                    None,
+                )
+                .await;
+            debug!(operation = "stdin_request_processed", request_count = %request_count, "Request processed by daemon state");
+
+            // Write response: [4-byte BE length][SSZ bytes]
+            let response_bytes = Encode::as_ssz_bytes(&response);
+            let resp_len_bytes = (response_bytes.len() as u32).to_be_bytes();
+            tokio::io::AsyncWriteExt::write_all(&mut stdout, &resp_len_bytes).await?;
+            tokio::io::AsyncWriteExt::write_all(&mut stdout, &response_bytes).await?;
+            tokio::io::AsyncWriteExt::flush(&mut stdout).await?;
+            debug!(operation = "stdin_response_sent", request_count = %request_count, response_bytes_len = %response_bytes.len(), "Response sent as binary SSZ");
         }
-        let req_len = u32::from_be_bytes(len_buf) as usize;
 
-        let mut request_bytes = vec![0u8; req_len];
-        tokio::io::AsyncReadExt::read_exact(&mut stdin, &mut request_bytes).await?;
+        debug!(operation = "stdin_mode_complete", total_requests = %request_count, "Stdin mode processing completed");
+        Ok(())
+    };
 
-        request_count += 1;
-        debug!(operation = "stdin_request_received", request_count = %request_count, bytes_len = %req_len, "Received binary SSZ request from stdin");
+    // Leave the reader blocked on the next frame while still responding to
+    // SIGINT/SIGTERM. SIGHUP is ignored without recreating or dropping the
+    // in-flight processing future.
+    let (processing_result, shutdown_signal) = run_until_shutdown(processing, signals).await;
 
-        let request: Request = Request::from_ssz_bytes(&request_bytes).map_err(|e| {
-            debug!(operation = "stdin_ssz_decode_error", request_count = %request_count, error = ?e, "SSZ decode error");
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("SSZ decode error: {:?}", e),
-            )
-        })?;
-        debug!(operation = "stdin_request_parsed", request_count = %request_count, "Successfully parsed SSZ request");
+    state.begin_shutdown();
+    // Both cleanup branches are unconditional. A failed session kill must not
+    // prevent managed filesystem transports from receiving their own shutdown.
+    let session_result = active_sessions.shutdown(std::time::Duration::from_secs(30)).await;
+    let transport_result = state.shutdown_agentfs_transports().await;
+    let shutdown_result = combine_results(
+        session_result,
+        transport_result,
+        "stdin active-session and AgentFS transport cleanup",
+    );
+    if let Some(signal) = shutdown_signal {
+        if shutdown_result.is_ok() {
+            debug!(
+                operation = "shutdown_completed",
+                signal, "Graceful stdin-mode shutdown completed"
+            );
+        }
+    }
+    combine_results(processing_result, shutdown_result, "stdin daemon shutdown")
+}
 
-        // Process the request
-        let response = state
-            .process_request(
-                request,
-                "stdin-session".to_string(),
-                Vec::new(),
-                active_sessions.clone(),
-                None,
-            )
-            .await;
-        debug!(operation = "stdin_request_processed", request_count = %request_count, "Request processed by daemon state");
+/// Duplicate stdin and make the duplicate nonblocking before registering it
+/// with Tokio's readiness reactor.
+///
+/// Tokio's portable [`tokio::io::stdin`] uses a blocking thread for regular
+/// pipes. Dropping an in-flight read does not stop that thread, so runtime
+/// shutdown can wait indefinitely while a parent keeps the pipe open. A Unix
+/// `AsyncFd` read is cancellation-safe and lets SIGINT/SIGTERM actually finish
+/// the process while stdin is idle.
+#[cfg(unix)]
+fn async_stdin() -> std::io::Result<tokio::io::unix::AsyncFd<OwnedFd>> {
+    // SAFETY: F_DUPFD_CLOEXEC duplicates the process-owned stdin descriptor and
+    // returns a new descriptor whose ownership is transferred to OwnedFd.
+    let duplicated = unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_DUPFD_CLOEXEC, 0) };
+    if duplicated == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `duplicated` is a newly created descriptor not owned elsewhere.
+    let stdin = unsafe { OwnedFd::from_raw_fd(duplicated) };
 
-        // Write response: [4-byte BE length][SSZ bytes]
-        let response_bytes = Encode::as_ssz_bytes(&response);
-        let resp_len_bytes = (response_bytes.len() as u32).to_be_bytes();
-        tokio::io::AsyncWriteExt::write_all(&mut stdout, &resp_len_bytes).await?;
-        tokio::io::AsyncWriteExt::write_all(&mut stdout, &response_bytes).await?;
-        tokio::io::AsyncWriteExt::flush(&mut stdout).await?;
-        debug!(operation = "stdin_response_sent", request_count = %request_count, response_bytes_len = %response_bytes.len(), "Response sent as binary SSZ");
+    // SAFETY: fcntl reads and updates only the status flags of this valid fd.
+    let flags = unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_GETFL) };
+    if flags == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the descriptor is valid and O_NONBLOCK is a supported status
+    // flag for the pipe/socket inputs used by stdin mode.
+    if unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(std::io::Error::last_os_error());
     }
 
-    debug!(operation = "stdin_mode_complete", total_requests = %request_count, "Stdin mode processing completed");
+    tokio::io::unix::AsyncFd::new(stdin)
+}
 
+#[cfg(unix)]
+async fn read_exact_async_fd(
+    input: &tokio::io::unix::AsyncFd<OwnedFd>,
+    buffer: &mut [u8],
+) -> std::io::Result<()> {
+    let mut offset = 0;
+    while offset < buffer.len() {
+        let mut readiness = input.readable().await?;
+        let read_result = readiness.try_io(|input| {
+            let remaining = buffer.len() - offset;
+            // SAFETY: the descriptor is valid, and the pointer addresses
+            // `remaining` writable bytes in `buffer` for the duration of read.
+            let read = unsafe {
+                libc::read(
+                    input.get_ref().as_raw_fd(),
+                    buffer[offset..].as_mut_ptr().cast(),
+                    remaining,
+                )
+            };
+            if read == -1 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(read as usize)
+            }
+        });
+
+        match read_result {
+            Ok(Ok(0)) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "stdin closed before the complete frame was read",
+                ));
+            }
+            Ok(Ok(read)) => offset += read,
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Ok(Err(error)) => return Err(error),
+            Err(_would_block) => {}
+        }
+    }
     Ok(())
+}
+
+#[cfg(unix)]
+fn combine_results(primary: Result<()>, cleanup: Result<()>, context: &str) -> Result<()> {
+    match (primary, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(primary_error), Err(cleanup_error)) => Err(anyhow!(
+            "{context}: primary operation failed: {primary_error}; cleanup failed: {cleanup_error}"
+        )),
+    }
 }

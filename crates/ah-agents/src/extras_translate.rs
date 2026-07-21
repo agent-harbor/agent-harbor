@@ -552,7 +552,7 @@ fn derive_skill_name(rel_path: &str, dir: &Path, extra: &str) -> Result<String, 
 }
 
 /// Extract a `name:` value from a leading `--- … ---` YAML front-matter block.
-fn front_matter_name(content: &str) -> Option<String> {
+pub(crate) fn front_matter_name(content: &str) -> Option<String> {
     let rest = content.strip_prefix("---")?;
     // The front-matter body ends at the next line that is exactly `---`.
     let mut body = String::new();
@@ -662,7 +662,7 @@ fn plan_credential(credential: &Credential, extra: &str) -> PlannedCredential {
 
 /// The root directory skill files are written under for an agent, or `None`
 /// when the agent has no skill surface.
-fn skills_root_for(agent: AgentSoftware, root: &Path) -> Option<PathBuf> {
+pub(crate) fn skills_root_for(agent: AgentSoftware, root: &Path) -> Option<PathBuf> {
     match agent {
         AgentSoftware::Claude => Some(root.join(".claude").join("skills")),
         AgentSoftware::Codex => Some(root.join(".codex").join("skills")),
@@ -758,21 +758,21 @@ fn toml_escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn create_dir_all(path: &Path) -> Result<(), TranslationError> {
+pub(crate) fn create_dir_all(path: &Path) -> Result<(), TranslationError> {
     std::fs::create_dir_all(path).map_err(|e| TranslationError::Materialize {
         path: path.to_path_buf(),
         message: format!("failed to create directory: {e}"),
     })
 }
 
-fn write_file(path: &Path, bytes: &[u8]) -> Result<(), TranslationError> {
+pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> Result<(), TranslationError> {
     std::fs::write(path, bytes).map_err(|e| TranslationError::Materialize {
         path: path.to_path_buf(),
         message: format!("failed to write file: {e}"),
     })
 }
 
-fn remove_file(path: &Path) -> Result<(), TranslationError> {
+pub(crate) fn remove_file(path: &Path) -> Result<(), TranslationError> {
     std::fs::remove_file(path).map_err(|e| TranslationError::Materialize {
         path: path.to_path_buf(),
         message: format!("failed to remove file: {e}"),

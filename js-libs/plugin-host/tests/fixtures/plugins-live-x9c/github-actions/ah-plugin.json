@@ -1,0 +1,19 @@
+{
+  "id": "github-actions",
+  "version": "1.0.0",
+  "experimental": true,
+  "main": "index.mjs",
+  "provides": [
+    {
+      "interface": "ci.provider",
+      "version": "1.0",
+      "impl": "GithubActionsCi",
+      "scope": "tenant"
+    }
+  ],
+  "config": { "defaultRepo": "acme/core" },
+  "capabilities": {
+    "network": ["api.github.com"],
+    "secrets": ["github_token"]
+  }
+}

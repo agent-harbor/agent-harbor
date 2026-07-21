@@ -1,0 +1,42 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-vm-computer-use"
+description = "VM-powered Computer Use substrate (VM1): a minimal, unit-testable RFB 3.8 / VNC client that connects to a hypervisor's VNC server (Tart `--vnc-experimental`) and captures the guest framebuffer as a decoded RGBA image."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "ah_vm_computer_use"
+path = "src/lib.rs"
+
+# A thin CLI (VM4) over the library: screenshot / ocr / click / type / key /
+# click-text / wait-text against a `--vm <tart-name>` or `--vnc-url <url>` target.
+[[bin]]
+name = "ah-vm-computer-use"
+path = "src/main.rs"
+
+[dependencies]
+# Structured error type for the codec + client.
+thiserror = { workspace = true }
+
+# RFB VNC-authentication (security type 2) is single-DES/ECB with an RFB-specific
+# per-byte bit-reversal of the password key. RustCrypto's `des` provides the
+# vetted, known-answer-tested cipher core; `cipher` supplies the block traits +
+# `GenericArray` so we never hand-roll the S-boxes.
+cipher = { workspace = true }
+des = { workspace = true }
+
+# Parse the `vnc://user:pass@host:port` URL that Tart prints. The `url` crate
+# handles userinfo + percent-decoding so the client never re-implements it.
+url = { workspace = true }
+
+[build-dependencies]
+# VM3 (macOS only): build.rs compiles the Objective-C Apple Vision OCR shim
+# (csrc/ocr_shim.m) and links Vision/CoreGraphics/CoreText/Foundation. On other
+# hosts the compile is skipped. Same `cc` shim recipe as ah-es-observer.
+cc = "1.0"

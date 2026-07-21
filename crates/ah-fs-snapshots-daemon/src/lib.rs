@@ -16,6 +16,8 @@ pub mod interpose_manager;
 pub mod operations;
 #[cfg(unix)]
 pub mod server;
+#[cfg(unix)]
+mod supervisor_process;
 pub mod types;
 
 #[cfg(all(test, unix))]

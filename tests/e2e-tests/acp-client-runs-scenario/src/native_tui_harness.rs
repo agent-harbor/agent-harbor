@@ -212,7 +212,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -727,8 +727,20 @@ pub struct NativeTuiHarness {
     /// LLM API Proxy handle (if using proxy)
     proxy: Mutex<Option<ProxyHandle>>,
 
-    /// Proxy port
-    proxy_port: u16,
+    /// Port requested from the internally managed proxy.
+    ///
+    /// Zero delegates selection to the proxy child so the listening socket is
+    /// bound atomically. Keep this separate from `effective_proxy_port`: a
+    /// cleaned-up harness must request a fresh ephemeral port when initialized
+    /// again rather than trying to reuse its previous child-assigned port.
+    requested_proxy_port: u16,
+
+    /// Port currently used by agent configuration.
+    ///
+    /// This starts at the requested value for fixed and external proxies. For an
+    /// internally managed dynamic proxy, `start_proxy` publishes the port
+    /// announced by the successfully bound child before the agent is spawned.
+    effective_proxy_port: AtomicU16,
 
     /// PTY master handle (wrapped in Mutex for Sync bound)
     pty_master: Mutex<Option<Box<dyn MasterPty + Send>>>,
@@ -861,7 +873,7 @@ impl NativeTuiHarness {
         working_dir: PathBuf,
         timeout: Duration,
         idle_timeout: Duration,
-        proxy_port: u16,
+        requested_proxy_port: u16,
         capture_terminal_output: bool,
         seeded_session_id: Option<String>,
         use_recorder: bool,
@@ -884,7 +896,8 @@ impl NativeTuiHarness {
             timeout,
             idle_timeout,
             proxy: Mutex::new(None),
-            proxy_port,
+            requested_proxy_port,
+            effective_proxy_port: AtomicU16::new(requested_proxy_port),
             pty_master: Mutex::new(None),
             pty_child: Mutex::new(None),
             pty_writer: Mutex::new(None),
@@ -924,6 +937,11 @@ impl NativeTuiHarness {
     /// the builder; only takes effect with `use_recorder`.
     pub fn set_native_tui_auto_answer(&mut self, enabled: bool) {
         self.native_tui_auto_answer = enabled;
+    }
+
+    /// Return the port that downstream agent configuration must use.
+    fn effective_proxy_port(&self) -> u16 {
+        self.effective_proxy_port.load(Ordering::Acquire)
     }
 
     /// Override the recorder PTY geometry used when spawning under `ah agent
@@ -1067,7 +1085,7 @@ impl NativeTuiHarness {
         } else if self.external_proxy {
             info!(
                 "Skipping internal proxy spawn; using external proxy on port {}",
-                self.proxy_port
+                self.effective_proxy_port()
             );
         }
 
@@ -1084,11 +1102,19 @@ impl NativeTuiHarness {
 
     /// Start the LLM API Proxy in test-server mode.
     async fn start_proxy(&self) -> Result<()> {
-        info!(
-            "Starting LLM API Proxy on port {} with scenario: {}",
-            self.proxy_port,
-            self.scenario_path.display()
-        );
+        let requested_proxy_port = self.requested_proxy_port;
+        if requested_proxy_port == 0 {
+            info!(
+                "Starting LLM API Proxy on an OS-assigned port with scenario: {}",
+                self.scenario_path.display()
+            );
+        } else {
+            info!(
+                "Starting LLM API Proxy on fixed port {} with scenario: {}",
+                requested_proxy_port,
+                self.scenario_path.display()
+            );
+        }
 
         // Resolve the FRESHLY-BUILT workspace `llm-api-proxy` (target/debug),
         // NOT a bare `$PATH` lookup: a stale PATH proxy predates newer scenario
@@ -1102,7 +1128,7 @@ impl NativeTuiHarness {
         std_cmd
             .arg("test-server")
             .arg("--port")
-            .arg(self.proxy_port.to_string())
+            .arg(requested_proxy_port.to_string())
             .arg("--scenario-file")
             .arg(&self.scenario_path)
             .arg("--agent-type")
@@ -1171,12 +1197,14 @@ impl NativeTuiHarness {
 
         // Spawn the proxy
         let proxy =
-            ProxyHandle::spawn(std_cmd, self.proxy_port, self.scenario_path.clone()).await?;
+            ProxyHandle::spawn(std_cmd, requested_proxy_port, self.scenario_path.clone()).await?;
 
         // Wait for proxy to be ready
         proxy.wait_ready().await?;
 
-        info!("LLM API Proxy ready on port {}", self.proxy_port);
+        let effective_proxy_port = proxy.port();
+        self.effective_proxy_port.store(effective_proxy_port, Ordering::Release);
+        info!("LLM API Proxy ready on port {}", effective_proxy_port);
         *self.proxy.lock().unwrap() = Some(proxy);
 
         Ok(())
@@ -1522,6 +1550,7 @@ impl NativeTuiHarness {
     /// Build the command for launching the agent in native TUI mode.
     fn build_agent_command(&self) -> Result<CommandBuilder> {
         let mut cmd = CommandBuilder::new(self.agent_type.binary_name());
+        let proxy_port = self.effective_proxy_port();
 
         // Configure based on agent type
         // Note: We do NOT use acp_args() here because we want native TUI mode
@@ -1545,7 +1574,7 @@ impl NativeTuiHarness {
                 let config_path = config_gen::generate_opencode_config_with_options(
                     &self.working_dir,
                     &config_gen::ConfigOptions::new()
-                        .with_proxy_port(self.proxy_port)
+                        .with_proxy_port(proxy_port)
                         .with_session_id(uuid::Uuid::new_v4().to_string())
                         .with_api_style(api_style)
                         .with_gate_permissions(gate_permissions),
@@ -1558,7 +1587,7 @@ impl NativeTuiHarness {
             }
             AgentType::Codex => {
                 // Codex native mode
-                let base_url = format!("http://localhost:{}/v1", self.proxy_port);
+                let base_url = format!("http://localhost:{proxy_port}/v1");
                 let codex_home = self.working_dir.join(".codex");
                 fs::create_dir_all(&codex_home).context("Failed to create CODEX_HOME directory")?;
                 cmd.env("OPENAI_BASE_URL", &base_url);
@@ -1572,7 +1601,7 @@ impl NativeTuiHarness {
             AgentType::ClaudeCode => {
                 // Claude Code native mode - use native `claude` binary
                 // Note: claude-agent-acp is the ACP wrapper, native is just `claude`
-                let base_url = format!("http://localhost:{}", self.proxy_port);
+                let base_url = format!("http://localhost:{proxy_port}");
                 // Pre-populate `.claude.json` in the per-test HOME so claude
                 // skips the interactive onboarding / trust-dialog /
                 // API-key-approval screens. Without this, claude under PTY
@@ -1628,7 +1657,7 @@ impl NativeTuiHarness {
             }
             AgentType::Goose => {
                 // Goose native mode
-                let host = format!("http://localhost:{}", self.proxy_port);
+                let host = format!("http://localhost:{proxy_port}");
                 cmd.env("GOOSE_PROVIDER", "openai");
                 cmd.env("GOOSE_MODEL", "gpt-4o");
                 cmd.env("OPENAI_HOST", &host);
@@ -1636,7 +1665,7 @@ impl NativeTuiHarness {
             }
             AgentType::Grok => {
                 // Grok native TUI mode with isolated state and local proxy auth.
-                let proxy_base_url = format!("http://localhost:{}/v1", self.proxy_port);
+                let proxy_base_url = format!("http://localhost:{proxy_port}/v1");
                 let grok_home = self.prepare_grok_home()?;
                 cmd.env("GROK_CLI_CHAT_PROXY_BASE_URL", &proxy_base_url);
                 cmd.env("GROK_MODELS_BASE_URL", &proxy_base_url);
@@ -1656,7 +1685,7 @@ impl NativeTuiHarness {
             AgentType::Gemini => {
                 // Gemini native TUI: point at the mock proxy, isolate config under
                 // the per-test HOME, and skip onboarding + workspace trust.
-                let base_url = format!("http://localhost:{}", self.proxy_port);
+                let base_url = format!("http://localhost:{proxy_port}");
                 if let Err(e) = write_gemini_onboarding_skip(&self.working_dir) {
                     warn!("Failed to pre-write gemini onboarding-skip settings: {}", e);
                 }
@@ -1676,7 +1705,7 @@ impl NativeTuiHarness {
                 // `/chat/completions`): the mock proxy serves `/v1/chat/completions`
                 // (and aliases qwen/DashScope's `/compatible-mode/v1/...`), so a bare
                 // host yields 404s (mirrors Codex's `.../v1`).
-                let base_url = format!("http://localhost:{}/v1", self.proxy_port);
+                let base_url = format!("http://localhost:{proxy_port}/v1");
                 if let Err(e) = write_qwen_onboarding_skip(&self.working_dir) {
                     warn!("Failed to pre-write qwen onboarding-skip settings: {}", e);
                 }
@@ -1697,7 +1726,7 @@ impl NativeTuiHarness {
                 // launched WITHOUT --allow-all-tools so its on-screen tool-approval
                 // prompt renders for the recorder pipe to recognize + answer; only
                 // --allow-all-paths is set to skip the file-path gate.
-                let base_url = format!("http://localhost:{}/v1", self.proxy_port);
+                let base_url = format!("http://localhost:{proxy_port}/v1");
                 if let Err(e) = write_copilot_onboarding_skip(&self.working_dir) {
                     warn!("Failed to pre-write copilot onboarding-skip config: {}", e);
                 }
@@ -1719,7 +1748,7 @@ impl NativeTuiHarness {
                 // dirs under it. The proxy leases a `Bash: touch <marker>` tool over
                 // the thread-actor protocol, so real amp renders its native
                 // "Approval Required" dialog for the recorder pipe to answer.
-                let amp_url = format!("http://localhost:{}", self.proxy_port);
+                let amp_url = format!("http://localhost:{proxy_port}");
                 let settings_path = write_amp_settings(&self.working_dir, &amp_url)
                     .context("write amp settings")?;
                 cmd = CommandBuilder::new("amp");
@@ -1775,6 +1804,7 @@ impl NativeTuiHarness {
     /// - **Goose**: Uses `goose-local` with OpenAI-style environment variables
     /// - **MockAgent**: Returns an error (native TUI mode not supported)
     fn build_agent_command_string(&self) -> Result<String> {
+        let proxy_port = self.effective_proxy_port();
         match self.agent_type {
             AgentType::OpenCode => {
                 // OpenCode needs its config file, which was generated in build_agent_command
@@ -1831,7 +1861,7 @@ impl NativeTuiHarness {
                         e
                     );
                 }
-                let base_url = format!("http://localhost:{}", self.proxy_port);
+                let base_url = format!("http://localhost:{proxy_port}");
                 let home_str = self.working_dir.to_string_lossy().to_string();
                 let config_dir_str = config_dir.to_string_lossy().to_string();
                 let executable_env =
@@ -1875,7 +1905,7 @@ impl NativeTuiHarness {
                 Ok(cmd)
             }
             AgentType::Codex => {
-                let base_url = format!("http://localhost:{}/v1", self.proxy_port);
+                let base_url = format!("http://localhost:{proxy_port}/v1");
                 if self.native_tui_auto_answer {
                     // Native-TUI question path (Agent-Question-Automation M12): launch
                     // the REAL native `codex` interactive TUI (NOT `codex-acp`, which
@@ -1952,7 +1982,7 @@ impl NativeTuiHarness {
                 // (`recognize_goose_tool_confirmation`) + answers. In the plain
                 // native path (no recorder) goose keeps its default mode so the
                 // session completes without a dialog.
-                let host = format!("http://localhost:{}", self.proxy_port);
+                let host = format!("http://localhost:{proxy_port}");
                 if self.use_recorder && self.native_tui_auto_answer {
                     // RA-Goose consent round-trip. First-hand from goose 1.28.0
                     // (goose-cli/src/session/mod.rs): the on-screen cliclack
@@ -2023,7 +2053,7 @@ impl NativeTuiHarness {
                 }
             }
             AgentType::Grok => {
-                let proxy_base_url = format!("http://localhost:{}/v1", self.proxy_port);
+                let proxy_base_url = format!("http://localhost:{proxy_port}/v1");
                 let grok_home = self.prepare_grok_home()?;
                 let home_str = self.working_dir.to_string_lossy().to_string();
                 let mut env_parts = vec![
@@ -2076,7 +2106,7 @@ impl NativeTuiHarness {
                 // so the round-trip's continuation (notes.md write) is deterministic.
                 // (The earlier "yolo auto-answers ask_user" observation predated the
                 // `kind`→`type` args fix, when `ask_user` could not render in ANY mode.)
-                let base_url = format!("http://localhost:{}", self.proxy_port);
+                let base_url = format!("http://localhost:{proxy_port}");
                 if let Err(e) = write_gemini_onboarding_skip(&self.working_dir) {
                     warn!("Failed to pre-write gemini onboarding-skip settings: {}", e);
                 }
@@ -2108,7 +2138,7 @@ impl NativeTuiHarness {
                 // Base URL MUST include `/v1` (OpenAI clients append
                 // `/chat/completions`); the proxy serves `/v1/chat/completions`,
                 // so a bare host 404s. Mirrors Codex's `.../v1`.
-                let base_url = format!("http://localhost:{}/v1", self.proxy_port);
+                let base_url = format!("http://localhost:{proxy_port}/v1");
                 if let Err(e) = write_qwen_onboarding_skip(&self.working_dir) {
                     warn!("Failed to pre-write qwen onboarding-skip settings: {}", e);
                 }
@@ -2131,7 +2161,7 @@ impl NativeTuiHarness {
                 // prompt renders for the recorder pipe to recognize + answer; only
                 // --allow-all-paths skips the file-path gate. --no-color keeps the
                 // vt100 stream clean for the recognizer.
-                let base_url = format!("http://localhost:{}/v1", self.proxy_port);
+                let base_url = format!("http://localhost:{proxy_port}/v1");
                 if let Err(e) = write_copilot_onboarding_skip(&self.working_dir) {
                     warn!("Failed to pre-write copilot onboarding-skip config: {}", e);
                 }
@@ -2154,7 +2184,7 @@ impl NativeTuiHarness {
                 // TUI. The proxy leases a `Bash: touch <marker>` tool over the
                 // thread-actor protocol so real amp renders its native "Approval
                 // Required" dialog for the recorder pipe to recognize + answer.
-                let amp_url = format!("http://localhost:{}", self.proxy_port);
+                let amp_url = format!("http://localhost:{proxy_port}");
                 let settings_path = write_amp_settings(&self.working_dir, &amp_url)
                     .context("write amp settings")?;
                 let home_str = self.working_dir.to_string_lossy().to_string();
@@ -2265,7 +2295,7 @@ impl NativeTuiHarness {
                 // so nothing escapes to the real provider. Derived from the single
                 // source of truth (AgentSoftware::provider_model), mirroring the ACP
                 // matrix's `capture_routes`.
-                let backend = format!("http://127.0.0.1:{}", self.proxy_port);
+                let backend = format!("http://127.0.0.1:{proxy_port}");
                 let routes = AgentSoftware::CursorCli
                     .provider_model()
                     .connect_redirect_hosts()
@@ -2402,7 +2432,7 @@ impl NativeTuiHarness {
             .with_context(|| format!("Failed to create GROK_HOME at {}", grok_home.display()))?;
 
         let config_path = grok_home.join("config.toml");
-        let proxy_base_url = format!("http://localhost:{}/v1", self.proxy_port);
+        let proxy_base_url = format!("http://localhost:{}/v1", self.effective_proxy_port());
         let config = format!(
             "{GROK_MINIMAL_CONFIG_TOML}\n\
              [endpoints]\n\
@@ -3730,7 +3760,7 @@ impl NativeTuiHarness {
         info!("Sending prompt via grok -p: {}", prompt);
 
         let grok_home = self.prepare_grok_home()?;
-        let proxy_base_url = format!("http://localhost:{}/v1", self.proxy_port);
+        let proxy_base_url = format!("http://localhost:{}/v1", self.effective_proxy_port());
         let grok_path = crate::agent_types::AgentType::Grok
             .resolve_binary()
             .context("grok not on PATH")?;
@@ -4226,6 +4256,11 @@ impl TestHarness for NativeTuiHarness {
         // Kill the proxy
         self.kill_proxy().await?;
 
+        // A dynamically assigned port belongs to the terminated child. Restore
+        // the requested value so any later initialization starts from port 0
+        // rather than exposing or attempting to reuse a stale ephemeral port.
+        self.effective_proxy_port.store(self.requested_proxy_port, Ordering::Release);
+
         self.initialized.store(false, Ordering::Relaxed);
 
         info!("NativeTuiHarness cleanup complete");
@@ -4419,7 +4454,12 @@ impl NativeTuiHarnessBuilder {
         self
     }
 
-    /// Set the proxy port.
+    /// Set a proxy port explicitly.
+    ///
+    /// When omitted, an internally managed proxy binds port 0 and reports the
+    /// OS-assigned port after it owns the listener. A nonzero explicit port
+    /// retains fixed-port behavior; explicitly passing zero also requests a
+    /// child-assigned port.
     pub fn proxy_port(mut self, port: u16) -> Self {
         self.proxy_port = Some(port);
         self
@@ -4534,11 +4574,11 @@ impl NativeTuiHarnessBuilder {
             .working_dir
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-        // Find an available port for the proxy
-        let proxy_port = self.proxy_port.unwrap_or_else(|| {
-            // Find a random available port
-            portpicker::pick_unused_port().unwrap_or(18090)
-        });
+        // Let an internally managed proxy bind port 0 itself by default. Picking
+        // and releasing a temporary listener here creates a TOCTOU window where
+        // another full-suite test can claim the selected port before the child
+        // starts.
+        let requested_proxy_port = self.proxy_port.unwrap_or(0);
 
         // On Windows, always use the recorder wrapper to work around ConPTY EOF
         // issues where the PTY reader returns immediately.  The `ah agent record`
@@ -4577,7 +4617,7 @@ impl NativeTuiHarnessBuilder {
             working_dir,
             self.timeout,
             self.idle_timeout,
-            proxy_port,
+            requested_proxy_port,
             self.capture_terminal_output,
             seeded_session_id,
             use_recorder,
@@ -4599,6 +4639,44 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    struct NativeTuiTestLog {
+        path: PathBuf,
+    }
+
+    impl NativeTuiTestLog {
+        fn new(test_name: &str) -> Result<Self> {
+            let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join("test-logs")
+                .join("native_tui_harness");
+            fs::create_dir_all(&log_dir)
+                .with_context(|| format!("create test log directory {}", log_dir.display()))?;
+            let path = log_dir.join(format!("{test_name}-{}.log", uuid::Uuid::new_v4()));
+            let mut file = std::fs::File::create(&path)
+                .with_context(|| format!("create unique test log {}", path.display()))?;
+            std::io::Write::write_all(&mut file, format!("test={test_name}\n").as_bytes())
+                .with_context(|| format!("initialize test log {}", path.display()))?;
+            Ok(Self { path })
+        }
+
+        fn append(&self, line: impl AsRef<str>) -> Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&self.path)
+                .with_context(|| format!("open test log {}", self.path.display()))?;
+            std::io::Write::write_all(&mut file, line.as_ref().as_bytes())
+                .with_context(|| format!("append test log {}", self.path.display()))?;
+            std::io::Write::write_all(&mut file, b"\n")
+                .with_context(|| format!("finish test log line {}", self.path.display()))?;
+            Ok(())
+        }
+
+        fn failure_hint(&self) -> String {
+            let size = fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+            format!("log={} ({} bytes)", self.path.display(), size)
+        }
+    }
+
     fn scenarios_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -4609,6 +4687,172 @@ mod tests {
             .unwrap()
             .join("tests")
             .join("scenarios")
+    }
+
+    fn command_environment_value(command: &str, key: &str) -> Result<Option<String>> {
+        let prefix = format!("{key}=");
+        Ok(shell_words::split(command)?
+            .into_iter()
+            .find_map(|token| token.strip_prefix(&prefix).map(str::to_owned)))
+    }
+
+    /// Regression for a full-suite race in which the portpicker-selected port
+    /// was released before `llm-api-proxy` could bind it. The internally managed
+    /// proxy must own an OS-assigned port before that value reaches agent config;
+    /// explicitly fixed and externally managed ports retain their old semantics.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn default_internal_proxy_publishes_child_bound_port_before_agent_configuration()
+    -> Result<()> {
+        let log = NativeTuiTestLog::new(
+            "default_internal_proxy_publishes_child_bound_port_before_agent_configuration",
+        )?;
+        let temp_dir = TempDir::new().context("create native-TUI proxy regression workspace")?;
+        let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
+        log.append(format!("scenario={}", scenario_path.display()))?;
+        anyhow::ensure!(
+            scenario_path.exists(),
+            "test scenario does not exist: {}; {}",
+            scenario_path.display(),
+            log.failure_hint()
+        );
+
+        let dynamic_dir = temp_dir.path().join("dynamic");
+        fs::create_dir_all(&dynamic_dir).context("create dynamic proxy workspace")?;
+        let mut dynamic_harness = NativeTuiHarnessBuilder::new(scenario_path.clone())
+            .agent_type(AgentType::Codex)
+            .working_dir(dynamic_dir)
+            .build()
+            .await
+            .with_context(|| format!("build dynamic harness; {}", log.failure_hint()))?;
+        log.append(format!(
+            "dynamic_before_start requested={} effective={}",
+            dynamic_harness.requested_proxy_port,
+            dynamic_harness.effective_proxy_port()
+        ))?;
+        anyhow::ensure!(
+            dynamic_harness.requested_proxy_port == 0,
+            "default internal proxy must request child-owned port 0; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            dynamic_harness.effective_proxy_port() == 0,
+            "dynamic effective port must remain unpublished before startup; {}",
+            log.failure_hint()
+        );
+
+        dynamic_harness
+            .start_proxy()
+            .await
+            .with_context(|| format!("start dynamic proxy; {}", log.failure_hint()))?;
+        let effective_port = dynamic_harness.effective_proxy_port();
+        let owned_port = dynamic_harness
+            .proxy
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(ProxyHandle::port)
+            .unwrap_or(0);
+        let command = dynamic_harness
+            .build_agent_command_string()
+            .with_context(|| format!("build Codex command; {}", log.failure_hint()))?;
+        log.append(format!(
+            "dynamic_after_start effective={effective_port} owned={owned_port}"
+        ))?;
+        log.append(format!("dynamic_codex_command={command}"))?;
+
+        let dynamic_verification = (|| -> Result<()> {
+            anyhow::ensure!(
+                effective_port > 0,
+                "proxy child did not publish a real port; {}",
+                log.failure_hint()
+            );
+            anyhow::ensure!(
+                effective_port == owned_port,
+                "harness effective port {effective_port} differs from owned proxy port \
+                 {owned_port}; {}",
+                log.failure_hint()
+            );
+            let expected_url = format!("http://localhost:{effective_port}/v1");
+            let configured_url = command_environment_value(&command, "OPENAI_BASE_URL")
+                .with_context(|| format!("parse Codex command; {}", log.failure_hint()))?;
+            anyhow::ensure!(
+                configured_url.as_deref() == Some(expected_url.as_str()),
+                "Codex command proxy URL {configured_url:?} does not equal {expected_url}; {}",
+                log.failure_hint()
+            );
+            anyhow::ensure!(
+                !command.contains("localhost:0/"),
+                "Codex command retained the requested port 0; {}",
+                log.failure_hint()
+            );
+            Ok(())
+        })();
+
+        let cleanup_result = dynamic_harness
+            .cleanup()
+            .await
+            .with_context(|| format!("clean up dynamic harness; {}", log.failure_hint()));
+        log.append(format!(
+            "dynamic_after_cleanup effective={}",
+            dynamic_harness.effective_proxy_port()
+        ))?;
+        dynamic_verification?;
+        cleanup_result?;
+        anyhow::ensure!(
+            dynamic_harness.effective_proxy_port() == 0,
+            "cleanup did not restore the dynamic requested port; {}",
+            log.failure_hint()
+        );
+
+        let fixed_dir = temp_dir.path().join("fixed");
+        fs::create_dir_all(&fixed_dir).context("create fixed proxy workspace")?;
+        let fixed_harness = NativeTuiHarnessBuilder::new(scenario_path.clone())
+            .agent_type(AgentType::Codex)
+            .working_dir(fixed_dir)
+            .proxy_port(12_346)
+            .build()
+            .await
+            .with_context(|| format!("build fixed-port harness; {}", log.failure_hint()))?;
+        let fixed_command = fixed_harness
+            .build_agent_command_string()
+            .with_context(|| format!("build fixed Codex command; {}", log.failure_hint()))?;
+        let fixed_url = command_environment_value(&fixed_command, "OPENAI_BASE_URL")
+            .with_context(|| format!("parse fixed Codex command; {}", log.failure_hint()))?;
+        log.append(format!("fixed_codex_command={fixed_command}"))?;
+        anyhow::ensure!(
+            fixed_harness.requested_proxy_port == 12_346
+                && fixed_harness.effective_proxy_port() == 12_346
+                && fixed_url.as_deref() == Some("http://localhost:12346/v1"),
+            "explicit fixed proxy port semantics changed; {}",
+            log.failure_hint()
+        );
+
+        let external_dir = temp_dir.path().join("external");
+        fs::create_dir_all(&external_dir).context("create external proxy workspace")?;
+        let external_harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Codex)
+            .working_dir(external_dir)
+            .with_external_proxy(12_347)
+            .build()
+            .await
+            .with_context(|| format!("build external-proxy harness; {}", log.failure_hint()))?;
+        let external_command = external_harness
+            .build_agent_command_string()
+            .with_context(|| format!("build external Codex command; {}", log.failure_hint()))?;
+        let external_url = command_environment_value(&external_command, "OPENAI_BASE_URL")
+            .with_context(|| format!("parse external Codex command; {}", log.failure_hint()))?;
+        log.append(format!("external_codex_command={external_command}"))?;
+        anyhow::ensure!(
+            external_harness.external_proxy
+                && external_harness.requested_proxy_port == 12_347
+                && external_harness.effective_proxy_port() == 12_347
+                && external_url.as_deref() == Some("http://localhost:12347/v1"),
+            "external proxy port semantics changed; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+
+        Ok(())
     }
 
     /// Tests NativeTuiHarnessBuilder sets agent type and timeout.
@@ -4635,7 +4879,8 @@ mod tests {
         assert_eq!(harness.agent_type, AgentType::OpenCode);
         assert_eq!(harness.timeout, Duration::from_secs(10));
         assert_eq!(harness.idle_timeout, Duration::from_secs(2));
-        assert_eq!(harness.proxy_port, 18099);
+        assert_eq!(harness.requested_proxy_port, 18099);
+        assert_eq!(harness.effective_proxy_port(), 18099);
         assert!(harness.working_dir.exists());
 
         Ok(())

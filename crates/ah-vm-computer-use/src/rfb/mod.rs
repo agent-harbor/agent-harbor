@@ -1,0 +1,798 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The RFB 3.8 wire codec: handshake, pixel format, client/server messages, and
+//! Raw framebuffer decoding.
+//!
+//! Every function here reads from a [`std::io::Read`] or writes to a
+//! [`std::io::Write`] and never touches a socket directly, so the whole
+//! protocol is exercised in unit tests by feeding synthetic byte buffers
+//! through an in-memory [`std::io::Cursor`]. [`crate::client::VncClient`]
+//! sequences these functions over a live stream.
+
+pub mod auth;
+mod io;
+
+use crate::error::{Result, RfbError};
+use io::{read_i32, read_u8, read_u16, read_u32, write_i32, write_u8, write_u16, write_u32};
+use std::io::{Read, Write};
+
+pub use auth::{CHALLENGE_LEN, vnc_auth_response};
+
+// ---------------------------------------------------------------------------
+// ProtocolVersion
+// ---------------------------------------------------------------------------
+
+/// The RFB protocol version this client speaks (3.8, RFC 6143).
+pub const RFB_VERSION: (u8, u8) = (3, 8);
+
+/// Read the 12-byte `RFB 003.0xx\n` ProtocolVersion string a server sends first.
+///
+/// Returns the `(major, minor)` version. Errors if the bytes are not a
+/// well-formed `RFB 003.NNN\n` banner.
+pub fn read_protocol_version<R: Read>(r: &mut R) -> Result<(u8, u8)> {
+    let mut buf = [0u8; 12];
+    r.read_exact(&mut buf)?;
+    parse_protocol_version(&buf)
+}
+
+fn parse_protocol_version(buf: &[u8; 12]) -> Result<(u8, u8)> {
+    let s = std::str::from_utf8(buf).map_err(|_| RfbError::ProtocolVersion(format!("{buf:?}")))?;
+    // Expected exactly: "RFB 003.008\n"
+    let bad = || RfbError::ProtocolVersion(s.to_string());
+    let rest = s.strip_prefix("RFB ").ok_or_else(bad)?;
+    let rest = rest.strip_suffix('\n').ok_or_else(bad)?;
+    let (major, minor) = rest.split_once('.').ok_or_else(bad)?;
+    let major: u8 = major.parse().map_err(|_| bad())?;
+    let minor: u16 = minor.parse().map_err(|_| bad())?;
+    let minor = u8::try_from(minor).map_err(|_| bad())?;
+    Ok((major, minor))
+}
+
+/// Write our `RFB 003.008\n` ProtocolVersion reply.
+pub fn write_protocol_version<W: Write>(w: &mut W, version: (u8, u8)) -> Result<()> {
+    let banner = format!("RFB {:03}.{:03}\n", version.0, version.1);
+    w.write_all(banner.as_bytes())?;
+    Ok(())
+}
+
+/// Given the server's advertised version, choose the version to reply with.
+///
+/// We speak 3.8 but never claim to be newer than the server. VM1 requires the
+/// list-based security handshake introduced in 3.7 (Tart's
+/// Virtualization.framework VNC is 3.8); older 3.3 servers are rejected with a
+/// clear error rather than silently mis-handshaking.
+pub fn choose_protocol_version(server: (u8, u8)) -> Result<(u8, u8)> {
+    if server.0 != 3 || server.1 < 7 {
+        return Err(RfbError::ProtocolVersion(format!(
+            "server offered RFB {:03}.{:03}; VM1 requires >= 3.7",
+            server.0, server.1
+        )));
+    }
+    let minor = server.1.min(RFB_VERSION.1);
+    Ok((RFB_VERSION.0, minor))
+}
+
+// ---------------------------------------------------------------------------
+// Security handshake
+// ---------------------------------------------------------------------------
+
+/// RFB security type: no authentication.
+pub const SECURITY_NONE: u8 = 1;
+/// RFB security type: VNC (DES challenge/response) authentication.
+pub const SECURITY_VNC_AUTH: u8 = 2;
+
+/// Read the server's list of security types (RFB 3.7+ form).
+///
+/// If the count is `0`, the server is refusing the connection and follows with
+/// a reason string, surfaced as [`RfbError::SecurityHandshakeFailed`].
+pub fn read_security_types<R: Read>(r: &mut R) -> Result<Vec<u8>> {
+    let count = read_u8(r)?;
+    if count == 0 {
+        let reason = read_string_u32(r)?;
+        return Err(RfbError::SecurityHandshakeFailed(reason));
+    }
+    let mut types = vec![0u8; count as usize];
+    r.read_exact(&mut types)?;
+    Ok(types)
+}
+
+/// Pick the security type to use from the server's offer.
+///
+/// Prefers None when available and no password is supplied; otherwise selects
+/// VNC-Auth if the server offers it. Returns the chosen type byte.
+pub fn select_security_type(offered: &[u8], have_password: bool) -> Result<u8> {
+    if !have_password && offered.contains(&SECURITY_NONE) {
+        return Ok(SECURITY_NONE);
+    }
+    if offered.contains(&SECURITY_VNC_AUTH) {
+        return Ok(SECURITY_VNC_AUTH);
+    }
+    if offered.contains(&SECURITY_NONE) {
+        return Ok(SECURITY_NONE);
+    }
+    Err(RfbError::UnsupportedSecurity(offered.to_vec()))
+}
+
+/// Write the client's chosen security-type byte.
+pub fn write_security_type<W: Write>(w: &mut W, ty: u8) -> Result<()> {
+    write_u8(w, ty)
+}
+
+/// Read the server's 16-byte VNC-Auth challenge.
+pub fn read_vnc_challenge<R: Read>(r: &mut R) -> Result<[u8; CHALLENGE_LEN]> {
+    let mut challenge = [0u8; CHALLENGE_LEN];
+    r.read_exact(&mut challenge)?;
+    Ok(challenge)
+}
+
+/// Read the `SecurityResult` word. `0` is success; anything else is an auth
+/// failure (RFB 3.8 appends a reason string, which we surface).
+pub fn read_security_result<R: Read>(r: &mut R) -> Result<()> {
+    let result = read_u32(r)?;
+    if result == 0 {
+        return Ok(());
+    }
+    // RFB 3.8: failure is followed by a reason string. Some servers close the
+    // stream instead; treat an absent reason as empty rather than erroring on
+    // the read.
+    let reason = read_string_u32(r).unwrap_or_default();
+    Err(RfbError::AuthFailed(if reason.is_empty() {
+        format!("SecurityResult = {result}")
+    } else {
+        reason
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// ClientInit / ServerInit
+// ---------------------------------------------------------------------------
+
+/// Write ClientInit (a single shared-desktop flag).
+pub fn write_client_init<W: Write>(w: &mut W, shared: bool) -> Result<()> {
+    write_u8(w, u8::from(shared))
+}
+
+/// The `ServerInit` message: framebuffer geometry, the server's native pixel
+/// format, and the desktop name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerInit {
+    /// Framebuffer width in pixels.
+    pub width: u16,
+    /// Framebuffer height in pixels.
+    pub height: u16,
+    /// The server's native pixel format (before any `SetPixelFormat`).
+    pub pixel_format: PixelFormat,
+    /// Desktop name (UTF-8, best effort).
+    pub name: String,
+}
+
+/// Read the ServerInit message.
+pub fn read_server_init<R: Read>(r: &mut R) -> Result<ServerInit> {
+    let width = read_u16(r)?;
+    let height = read_u16(r)?;
+    let pixel_format = PixelFormat::read(r)?;
+    let name = read_string_u32(r)?;
+    Ok(ServerInit {
+        width,
+        height,
+        pixel_format,
+        name,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// PixelFormat
+// ---------------------------------------------------------------------------
+
+/// An RFB `PIXEL_FORMAT` (16 bytes on the wire).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PixelFormat {
+    /// Bits per pixel (8, 16 or 32).
+    pub bits_per_pixel: u8,
+    /// Colour depth (significant bits per pixel).
+    pub depth: u8,
+    /// `true` if multi-byte pixels are big-endian on the wire.
+    pub big_endian: bool,
+    /// `true` for direct-colour (RGB); palette mode is not supported by VM1.
+    pub true_color: bool,
+    /// Maximum value of the red channel (e.g. 255 for 8 bits).
+    pub red_max: u16,
+    /// Maximum value of the green channel.
+    pub green_max: u16,
+    /// Maximum value of the blue channel.
+    pub blue_max: u16,
+    /// Right-shift to isolate red within a pixel word.
+    pub red_shift: u8,
+    /// Right-shift to isolate green.
+    pub green_shift: u8,
+    /// Right-shift to isolate blue.
+    pub blue_shift: u8,
+}
+
+impl PixelFormat {
+    /// The 32-bpp true-colour format VM1 requests via `SetPixelFormat`, chosen
+    /// so decoding is a trivial channel extraction. Little-endian, with
+    /// R,G,B at shifts 16,8,0 (memory order B,G,R,X).
+    pub fn rgba_32() -> Self {
+        PixelFormat {
+            bits_per_pixel: 32,
+            depth: 24,
+            big_endian: false,
+            true_color: true,
+            red_max: 255,
+            green_max: 255,
+            blue_max: 255,
+            red_shift: 16,
+            green_shift: 8,
+            blue_shift: 0,
+        }
+    }
+
+    /// Bytes occupied by one pixel on the wire.
+    pub fn bytes_per_pixel(&self) -> usize {
+        (self.bits_per_pixel as usize).div_ceil(8)
+    }
+
+    /// Read a 16-byte PixelFormat (4 fields + 3 maxima + 3 shifts + 3 padding).
+    pub fn read<R: Read>(r: &mut R) -> Result<Self> {
+        let bits_per_pixel = read_u8(r)?;
+        let depth = read_u8(r)?;
+        let big_endian = read_u8(r)? != 0;
+        let true_color = read_u8(r)? != 0;
+        let red_max = read_u16(r)?;
+        let green_max = read_u16(r)?;
+        let blue_max = read_u16(r)?;
+        let red_shift = read_u8(r)?;
+        let green_shift = read_u8(r)?;
+        let blue_shift = read_u8(r)?;
+        let mut _padding = [0u8; 3];
+        r.read_exact(&mut _padding)?;
+        Ok(PixelFormat {
+            bits_per_pixel,
+            depth,
+            big_endian,
+            true_color,
+            red_max,
+            green_max,
+            blue_max,
+            red_shift,
+            green_shift,
+            blue_shift,
+        })
+    }
+
+    /// Write the 16-byte PixelFormat.
+    pub fn write<W: Write>(&self, w: &mut W) -> Result<()> {
+        write_u8(w, self.bits_per_pixel)?;
+        write_u8(w, self.depth)?;
+        write_u8(w, u8::from(self.big_endian))?;
+        write_u8(w, u8::from(self.true_color))?;
+        write_u16(w, self.red_max)?;
+        write_u16(w, self.green_max)?;
+        write_u16(w, self.blue_max)?;
+        write_u8(w, self.red_shift)?;
+        write_u8(w, self.green_shift)?;
+        write_u8(w, self.blue_shift)?;
+        w.write_all(&[0u8; 3])?;
+        Ok(())
+    }
+
+    /// Assemble one pixel's raw word from its `bytes_per_pixel` wire bytes,
+    /// honouring the endianness flag.
+    fn assemble(&self, bytes: &[u8]) -> u32 {
+        let mut word: u32 = 0;
+        if self.big_endian {
+            for &b in bytes {
+                word = (word << 8) | u32::from(b);
+            }
+        } else {
+            for &b in bytes.iter().rev() {
+                word = (word << 8) | u32::from(b);
+            }
+        }
+        word
+    }
+
+    /// Decode one raw pixel word into 8-bit `(r, g, b)`, scaling each channel
+    /// from its `*_max` range up to `0..=255`.
+    fn to_rgb(&self, word: u32) -> (u8, u8, u8) {
+        (
+            scale_channel(word >> self.red_shift, self.red_max),
+            scale_channel(word >> self.green_shift, self.green_max),
+            scale_channel(word >> self.blue_shift, self.blue_max),
+        )
+    }
+}
+
+fn scale_channel(shifted: u32, max: u16) -> u8 {
+    if max == 0 {
+        return 0;
+    }
+    let raw = shifted & u32::from(max);
+    // Scale raw in 0..=max to 0..=255 with rounding.
+    ((raw * 255 + u32::from(max) / 2) / u32::from(max)) as u8
+}
+
+// ---------------------------------------------------------------------------
+// Encodings
+// ---------------------------------------------------------------------------
+
+/// A framebuffer encoding number. VM1 implements **Raw** only; the efficient
+/// encodings are enumerated for `SetEncodings` documentation but intentionally
+/// deferred (a server MUST implement Raw, so Raw-only always works).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum Encoding {
+    /// Uncompressed pixels, row-major. Mandatory-to-implement (RFC 6143 §7.7.1).
+    Raw = 0,
+    // ZRLE(16) and Tight(7) are deferred — see the module docs.
+}
+
+// ---------------------------------------------------------------------------
+// Client -> Server messages
+// ---------------------------------------------------------------------------
+
+const MSG_SET_PIXEL_FORMAT: u8 = 0;
+const MSG_SET_ENCODINGS: u8 = 2;
+const MSG_FRAMEBUFFER_UPDATE_REQUEST: u8 = 3;
+const MSG_KEY_EVENT: u8 = 4;
+const MSG_POINTER_EVENT: u8 = 5;
+
+const SMSG_FRAMEBUFFER_UPDATE: u8 = 0;
+
+/// `PointerEvent` button-mask bit for the left mouse button (RFC 6143 §7.5.5).
+pub const BUTTON_LEFT: u8 = 1 << 0;
+/// `PointerEvent` button-mask bit for the middle mouse button.
+pub const BUTTON_MIDDLE: u8 = 1 << 1;
+/// `PointerEvent` button-mask bit for the right mouse button.
+pub const BUTTON_RIGHT: u8 = 1 << 2;
+
+/// Encode a `SetPixelFormat` message asking the server to send pixels in `pf`.
+pub fn write_set_pixel_format<W: Write>(w: &mut W, pf: &PixelFormat) -> Result<()> {
+    write_u8(w, MSG_SET_PIXEL_FORMAT)?;
+    w.write_all(&[0u8; 3])?; // padding
+    pf.write(w)?;
+    Ok(())
+}
+
+/// Encode a `SetEncodings` message advertising the given encodings, in order of
+/// preference.
+pub fn write_set_encodings<W: Write>(w: &mut W, encodings: &[Encoding]) -> Result<()> {
+    write_u8(w, MSG_SET_ENCODINGS)?;
+    write_u8(w, 0)?; // padding
+    write_u16(w, encodings.len() as u16)?;
+    for e in encodings {
+        write_i32(w, *e as i32)?;
+    }
+    Ok(())
+}
+
+/// Encode a `FramebufferUpdateRequest`. Set `incremental = false` for a full
+/// refresh (the first request after connecting must be non-incremental).
+pub fn write_framebuffer_update_request<W: Write>(
+    w: &mut W,
+    incremental: bool,
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+) -> Result<()> {
+    write_u8(w, MSG_FRAMEBUFFER_UPDATE_REQUEST)?;
+    write_u8(w, u8::from(incremental))?;
+    write_u16(w, x)?;
+    write_u16(w, y)?;
+    write_u16(w, width)?;
+    write_u16(w, height)?;
+    Ok(())
+}
+
+/// Encode a `PointerEvent` (RFC 6143 §7.5.5): the pointer is at `(x, y)` in
+/// framebuffer pixels with the currently-pressed buttons given by `button_mask`
+/// (bit 0 = left, bit 1 = middle, bit 2 = right — see [`BUTTON_LEFT`] etc.).
+///
+/// A click is expressed as three events at the same coordinates: mask `0`
+/// (move), mask with the button bit set (press), mask `0` again (release).
+///
+/// Wire shape (6 bytes): `u8 type=5`, `u8 button-mask`, `u16 x`, `u16 y`.
+pub fn write_pointer_event<W: Write>(w: &mut W, button_mask: u8, x: u16, y: u16) -> Result<()> {
+    write_u8(w, MSG_POINTER_EVENT)?;
+    write_u8(w, button_mask)?;
+    write_u16(w, x)?;
+    write_u16(w, y)?;
+    Ok(())
+}
+
+/// Encode a `KeyEvent` (RFC 6143 §7.5.4): press (`down = true`) or release
+/// (`down = false`) the key identified by the X11 `keysym`.
+///
+/// Wire shape (8 bytes): `u8 type=4`, `u8 down-flag`, `u16 padding`,
+/// `u32 keysym` (big-endian).
+pub fn write_key_event<W: Write>(w: &mut W, down: bool, keysym: u32) -> Result<()> {
+    write_u8(w, MSG_KEY_EVENT)?;
+    write_u8(w, u8::from(down))?;
+    write_u16(w, 0)?; // padding
+    write_u32(w, keysym)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Framebuffer + Server -> Client FramebufferUpdate
+// ---------------------------------------------------------------------------
+
+/// A decoded framebuffer: `width * height` pixels of **RGBA** (`alpha = 255`),
+/// row-major, top-left origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Framebuffer {
+    /// Width in pixels.
+    pub width: u16,
+    /// Height in pixels.
+    pub height: u16,
+    /// `width * height * 4` bytes, RGBA order.
+    pub rgba: Vec<u8>,
+}
+
+impl Framebuffer {
+    /// Allocate a zeroed (opaque black) framebuffer of the given size.
+    pub fn new(width: u16, height: u16) -> Self {
+        let mut rgba = vec![0u8; width as usize * height as usize * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 255; // opaque
+        }
+        Framebuffer {
+            width,
+            height,
+            rgba,
+        }
+    }
+
+    /// Write one RGBA pixel at `(x, y)` (no-op if out of bounds).
+    fn put(&mut self, x: u16, y: u16, r: u8, g: u8, b: u8) {
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        let idx = (y as usize * self.width as usize + x as usize) * 4;
+        self.rgba[idx] = r;
+        self.rgba[idx + 1] = g;
+        self.rgba[idx + 2] = b;
+        self.rgba[idx + 3] = 255;
+    }
+}
+
+/// A single rectangle header inside a `FramebufferUpdate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RectHeader {
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+    encoding: i32,
+}
+
+fn read_rect_header<R: Read>(r: &mut R) -> Result<RectHeader> {
+    Ok(RectHeader {
+        x: read_u16(r)?,
+        y: read_u16(r)?,
+        width: read_u16(r)?,
+        height: read_u16(r)?,
+        encoding: read_i32(r)?,
+    })
+}
+
+/// Read a `FramebufferUpdate` message and apply every Raw rectangle into `fb`,
+/// decoding pixels according to `pf`.
+///
+/// Returns the number of rectangles applied. A rectangle using any encoding
+/// other than Raw yields [`RfbError::UnsupportedEncoding`] (VM1 advertises Raw
+/// only, so this only fires against a non-conforming server or a deferred
+/// encoding).
+pub fn read_framebuffer_update<R: Read>(
+    r: &mut R,
+    pf: &PixelFormat,
+    fb: &mut Framebuffer,
+) -> Result<u16> {
+    let msg_type = read_u8(r)?;
+    if msg_type != SMSG_FRAMEBUFFER_UPDATE {
+        return Err(RfbError::Malformed(format!(
+            "expected FramebufferUpdate (0), got server message type {msg_type}"
+        )));
+    }
+    let _padding = read_u8(r)?;
+    let num_rects = read_u16(r)?;
+    for _ in 0..num_rects {
+        let header = read_rect_header(r)?;
+        if header.encoding != Encoding::Raw as i32 {
+            return Err(RfbError::UnsupportedEncoding(header.encoding));
+        }
+        decode_raw_rect(r, pf, &header, fb)?;
+    }
+    Ok(num_rects)
+}
+
+/// Decode a single Raw-encoded rectangle into `fb`.
+fn decode_raw_rect<R: Read>(
+    r: &mut R,
+    pf: &PixelFormat,
+    header: &RectHeader,
+    fb: &mut Framebuffer,
+) -> Result<()> {
+    let bpp = pf.bytes_per_pixel();
+    if bpp == 0 || bpp > 4 {
+        return Err(RfbError::Malformed(format!(
+            "unsupported bits_per_pixel {}",
+            pf.bits_per_pixel
+        )));
+    }
+    let mut row = vec![0u8; header.width as usize * bpp];
+    for dy in 0..header.height {
+        r.read_exact(&mut row)?;
+        for (dx, chunk) in row.chunks_exact(bpp).enumerate() {
+            let word = pf.assemble(chunk);
+            let (red, green, blue) = pf.to_rgb(word);
+            fb.put(
+                header.x.wrapping_add(dx as u16),
+                header.y.wrapping_add(dy),
+                red,
+                green,
+                blue,
+            );
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+/// Read a `u32`-length-prefixed UTF-8 string (used for names and reason texts).
+fn read_string_u32<R: Read>(r: &mut R) -> Result<String> {
+    let len = read_u32(r)? as usize;
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn protocol_version_roundtrip() {
+        let mut buf = Vec::new();
+        write_protocol_version(&mut buf, (3, 8)).unwrap();
+        assert_eq!(&buf, b"RFB 003.008\n");
+        let mut c = Cursor::new(buf);
+        assert_eq!(read_protocol_version(&mut c).unwrap(), (3, 8));
+    }
+
+    #[test]
+    fn protocol_version_rejects_garbage() {
+        let mut c = Cursor::new(b"NOPE 003.008".to_vec());
+        assert!(read_protocol_version(&mut c).is_err());
+    }
+
+    #[test]
+    fn choose_version_caps_at_3_8_and_rejects_3_3() {
+        assert_eq!(choose_protocol_version((3, 8)).unwrap(), (3, 8));
+        assert_eq!(choose_protocol_version((3, 7)).unwrap(), (3, 7));
+        // A hypothetical newer server: we still only speak 3.8.
+        assert_eq!(choose_protocol_version((3, 9)).unwrap(), (3, 8));
+        assert!(choose_protocol_version((3, 3)).is_err());
+    }
+
+    #[test]
+    fn security_types_list_parsed() {
+        let wire = [0x02u8, SECURITY_NONE, SECURITY_VNC_AUTH];
+        let mut c = Cursor::new(wire.to_vec());
+        assert_eq!(
+            read_security_types(&mut c).unwrap(),
+            vec![SECURITY_NONE, SECURITY_VNC_AUTH]
+        );
+    }
+
+    #[test]
+    fn security_types_zero_count_is_failure_with_reason() {
+        // count=0, then u32 len=5, "hello"
+        let mut wire = vec![0x00u8, 0, 0, 0, 5];
+        wire.extend_from_slice(b"hello");
+        let mut c = Cursor::new(wire);
+        match read_security_types(&mut c) {
+            Err(RfbError::SecurityHandshakeFailed(msg)) => assert_eq!(msg, "hello"),
+            other => panic!("expected SecurityHandshakeFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn select_security_prefers_none_without_password() {
+        assert_eq!(
+            select_security_type(&[SECURITY_NONE, SECURITY_VNC_AUTH], false).unwrap(),
+            SECURITY_NONE
+        );
+        assert_eq!(
+            select_security_type(&[SECURITY_NONE, SECURITY_VNC_AUTH], true).unwrap(),
+            SECURITY_VNC_AUTH
+        );
+        assert!(select_security_type(&[99], false).is_err());
+    }
+
+    #[test]
+    fn security_result_ok_and_fail() {
+        let mut ok = Cursor::new(vec![0u8, 0, 0, 0]);
+        assert!(read_security_result(&mut ok).is_ok());
+
+        let mut wire = vec![0u8, 0, 0, 1]; // result = 1
+        wire.extend_from_slice(&(4u32.to_be_bytes())); // reason len
+        wire.extend_from_slice(b"nope");
+        let mut c = Cursor::new(wire);
+        match read_security_result(&mut c) {
+            Err(RfbError::AuthFailed(m)) => assert_eq!(m, "nope"),
+            other => panic!("expected AuthFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pixel_format_roundtrip() {
+        let pf = PixelFormat::rgba_32();
+        let mut buf = Vec::new();
+        pf.write(&mut buf).unwrap();
+        assert_eq!(buf.len(), 16);
+        let mut c = Cursor::new(buf);
+        assert_eq!(PixelFormat::read(&mut c).unwrap(), pf);
+    }
+
+    #[test]
+    fn server_init_parsed() {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&640u16.to_be_bytes());
+        wire.extend_from_slice(&480u16.to_be_bytes());
+        PixelFormat::rgba_32().write(&mut wire).unwrap();
+        wire.extend_from_slice(&(3u32.to_be_bytes()));
+        wire.extend_from_slice(b"vm1");
+        let mut c = Cursor::new(wire);
+        let si = read_server_init(&mut c).unwrap();
+        assert_eq!(si.width, 640);
+        assert_eq!(si.height, 480);
+        assert_eq!(si.name, "vm1");
+        assert_eq!(si.pixel_format, PixelFormat::rgba_32());
+    }
+
+    #[test]
+    fn set_encodings_wire_shape() {
+        let mut buf = Vec::new();
+        write_set_encodings(&mut buf, &[Encoding::Raw]).unwrap();
+        // type=2, pad=0, count=1 (u16 BE), encoding=0 (i32 BE)
+        assert_eq!(buf, vec![2, 0, 0, 1, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn framebuffer_update_request_wire_shape() {
+        let mut buf = Vec::new();
+        write_framebuffer_update_request(&mut buf, false, 0, 0, 2, 1).unwrap();
+        assert_eq!(buf, vec![3, 0, 0, 0, 0, 0, 0, 2, 0, 1]);
+    }
+
+    #[test]
+    fn pointer_event_wire_shape() {
+        // Left button pressed at (100, 200): x=0x0064, y=0x00c8, big-endian.
+        let mut buf = Vec::new();
+        write_pointer_event(&mut buf, BUTTON_LEFT, 100, 200).unwrap();
+        assert_eq!(buf, vec![5, 0x01, 0x00, 0x64, 0x00, 0xc8]);
+
+        // Right button uses bit 2 (mask 0x04); a move (no buttons) is mask 0.
+        let mut right = Vec::new();
+        write_pointer_event(&mut right, BUTTON_RIGHT, 1, 2).unwrap();
+        assert_eq!(right, vec![5, 0x04, 0x00, 0x01, 0x00, 0x02]);
+
+        let mut middle = Vec::new();
+        write_pointer_event(&mut middle, BUTTON_MIDDLE, 0, 0).unwrap();
+        assert_eq!(middle, vec![5, 0x02, 0x00, 0x00, 0x00, 0x00]);
+
+        let mut mv = Vec::new();
+        write_pointer_event(&mut mv, 0, 300, 400).unwrap();
+        assert_eq!(mv, vec![5, 0x00, 0x01, 0x2c, 0x01, 0x90]);
+    }
+
+    #[test]
+    fn key_event_wire_shape() {
+        // Key down, keysym 0x41 ('A'): down-flag=1, 2 pad bytes, keysym u32 BE.
+        let mut down = Vec::new();
+        write_key_event(&mut down, true, 0x41).unwrap();
+        assert_eq!(down, vec![4, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41]);
+
+        // Key up of a high keysym (Return, 0xff0d): down-flag=0, big-endian keysym.
+        let mut up = Vec::new();
+        write_key_event(&mut up, false, 0xff0d).unwrap();
+        assert_eq!(up, vec![4, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x0d]);
+    }
+
+    /// Build a Raw FramebufferUpdate for a 2x2 image in the rgba_32 format
+    /// (little-endian, memory order B,G,R,X) and check the decoded RGBA.
+    #[test]
+    fn raw_framebuffer_update_decodes_to_rgba() {
+        let pf = PixelFormat::rgba_32();
+        // Four pixels: red, green, blue, white.
+        let pixels: [(u8, u8, u8); 4] = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 255)];
+        let mut wire = Vec::new();
+        wire.push(0); // FramebufferUpdate
+        wire.push(0); // padding
+        wire.extend_from_slice(&1u16.to_be_bytes()); // 1 rectangle
+        wire.extend_from_slice(&0u16.to_be_bytes()); // x
+        wire.extend_from_slice(&0u16.to_be_bytes()); // y
+        wire.extend_from_slice(&2u16.to_be_bytes()); // width
+        wire.extend_from_slice(&2u16.to_be_bytes()); // height
+        wire.extend_from_slice(&0i32.to_be_bytes()); // Raw
+        for (r, g, b) in pixels {
+            // rgba_32: word = R<<16 | G<<8 | B, little-endian bytes = B,G,R,0
+            wire.extend_from_slice(&[b, g, r, 0]);
+        }
+
+        let mut fb = Framebuffer::new(2, 2);
+        let mut c = Cursor::new(wire);
+        let rects = read_framebuffer_update(&mut c, &pf, &mut fb).unwrap();
+        assert_eq!(rects, 1);
+        assert_eq!(
+            fb.rgba,
+            vec![
+                255, 0, 0, 255, // red
+                0, 255, 0, 255, // green
+                0, 0, 255, 255, // blue
+                255, 255, 255, 255, // white
+            ]
+        );
+    }
+
+    /// A 16-bit 565 format must scale channels up to 8 bits.
+    #[test]
+    fn raw_decode_16bit_565() {
+        let pf = PixelFormat {
+            bits_per_pixel: 16,
+            depth: 16,
+            big_endian: false,
+            true_color: true,
+            red_max: 31,
+            green_max: 63,
+            blue_max: 31,
+            red_shift: 11,
+            green_shift: 5,
+            blue_shift: 0,
+        };
+        // Pure red at max: word = 31 << 11 = 0xF800, little-endian [0x00, 0xF8].
+        let mut wire = Vec::new();
+        wire.push(0);
+        wire.push(0);
+        wire.extend_from_slice(&1u16.to_be_bytes());
+        wire.extend_from_slice(&0u16.to_be_bytes());
+        wire.extend_from_slice(&0u16.to_be_bytes());
+        wire.extend_from_slice(&1u16.to_be_bytes());
+        wire.extend_from_slice(&1u16.to_be_bytes());
+        wire.extend_from_slice(&0i32.to_be_bytes());
+        wire.extend_from_slice(&[0x00, 0xF8]);
+
+        let mut fb = Framebuffer::new(1, 1);
+        let mut c = Cursor::new(wire);
+        read_framebuffer_update(&mut c, &pf, &mut fb).unwrap();
+        assert_eq!(fb.rgba, vec![255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn unsupported_encoding_is_rejected() {
+        let pf = PixelFormat::rgba_32();
+        let mut wire = Vec::new();
+        wire.push(0);
+        wire.push(0);
+        wire.extend_from_slice(&1u16.to_be_bytes());
+        wire.extend_from_slice(&0u16.to_be_bytes());
+        wire.extend_from_slice(&0u16.to_be_bytes());
+        wire.extend_from_slice(&1u16.to_be_bytes());
+        wire.extend_from_slice(&1u16.to_be_bytes());
+        wire.extend_from_slice(&16i32.to_be_bytes()); // ZRLE — deferred
+        let mut fb = Framebuffer::new(1, 1);
+        let mut c = Cursor::new(wire);
+        match read_framebuffer_update(&mut c, &pf, &mut fb) {
+            Err(RfbError::UnsupportedEncoding(16)) => {}
+            other => panic!("expected UnsupportedEncoding(16), got {other:?}"),
+        }
+    }
+}

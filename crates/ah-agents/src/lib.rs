@@ -138,6 +138,7 @@ pub mod command_trace_bridge;
 pub mod credential_acquisition;
 pub mod credentials;
 pub mod extras_fixture;
+pub mod extras_install;
 pub mod extras_translate;
 pub mod mcp_config;
 pub mod message_rewriter;
@@ -212,6 +213,12 @@ pub mod common;
 pub use traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
     SkillConfig,
+};
+
+// Re-export the Plugin-Framework ExtraBundle → agent-skill landing (X7d)
+pub use extras_install::{
+    LandedAgentSkill, install_extra_agent_skills, skill_capable_agents,
+    uninstall_extra_agent_skills,
 };
 
 // Re-export the Extras per-agent translation layer (EX2)

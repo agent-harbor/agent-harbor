@@ -1365,7 +1365,7 @@ impl TaskExecutor {
 
     async fn build_layer4_on_launch_miss(
         &self,
-        store: &StartingPointStore<'_>,
+        store: &StartingPointStore,
         session: &Session,
         repo_url: &str,
         mode: &str,
@@ -6948,7 +6948,7 @@ async fn compute_source_only_workspace_delta(
 }
 
 async fn resolve_specific_starting_point(
-    store: &StartingPointStore<'_>,
+    store: &StartingPointStore,
     selector: &str,
     session: &Session,
 ) -> Result<ResolvedStartingPointLaunch> {

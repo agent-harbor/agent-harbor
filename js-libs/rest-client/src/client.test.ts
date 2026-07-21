@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiClient } from './client.js';
 import type {
@@ -33,6 +36,18 @@ class TestEventSource {
 }
 
 const originalEventSource = globalThis.EventSource;
+
+function writeTestLog(name: string, body: string): string {
+  const logDir = resolve(process.cwd(), '../../target/test-logs/rest-client');
+  mkdirSync(logDir, { recursive: true });
+  const path = resolve(logDir, `${name}-${Date.now()}-${randomUUID()}.log`);
+  writeFileSync(path, body);
+  return path;
+}
+
+function testLogHint(path: string): string {
+  return `test log: ${path} (${statSync(path).size} bytes)`;
+}
 
 describe('ApiClient', () => {
   afterEach(() => {
@@ -400,6 +415,37 @@ describe('ApiClient', () => {
     TestEventSource.instances[0]!.onerror?.(new Event('error'));
 
     expect(error).toHaveBeenCalledWith('SSE connection closed with error:', expect.any(Event));
+  });
+
+  it('preserves decimal link-span nanoseconds across the SSE JSON boundary', () => {
+    globalThis.EventSource = TestEventSource as unknown as typeof EventSource;
+    const onEvent = vi.fn();
+    const client = new ApiClient({ baseUrl: 'http://example.test/api/v1' });
+    const source = client.subscribeToSessionEvents(
+      'session-1',
+      onEvent,
+    ) as unknown as TestEventSource;
+    const timestamp = '1784203800000000200';
+    const payload = JSON.stringify({
+      type: 'link_spans',
+      source: 0,
+      spans: [],
+      timestamp,
+    });
+    const listener = source.addEventListener.mock.calls.find(
+      ([type]) => type === 'session',
+    )?.[1] as ((event: MessageEvent<string>) => void) | undefined;
+    const logPath = writeTestLog(
+      'rest-client-link-spans-sse-nanoseconds',
+      `payload=${payload}\nlistener_registered=${String(listener !== undefined)}\n`,
+    );
+    const hint = testLogHint(logPath);
+
+    expect(listener, hint).toBeDefined();
+    listener?.({ data: payload } as MessageEvent<string>);
+    expect(onEvent, hint).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'link_spans', timestamp }),
+    );
   });
 
   // ===========================================================================

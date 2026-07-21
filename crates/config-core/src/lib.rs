@@ -551,6 +551,55 @@ multiplexer = "zellij"
         );
     }
 
+    /// Verifies that the experimental Plugin Framework gate is off unless a
+    /// config layer explicitly opts in, and that opting in flows through the
+    /// full load pipeline and typed extraction.
+    #[test]
+    fn test_experimental_plugins_flag_pipeline() {
+        // 1. Absent ⇒ the typed section is None and the gate reads disabled.
+        let empty = serde_json::json!({});
+        let section: Option<ah_config_types::experimental::ExperimentalConfig> =
+            extract::get_at(&empty, "experimental").ok();
+        assert!(section.is_none(), "no experimental section when unset");
+        // The empty-config schema validates (the new section is optional).
+        assert!(loader::validate_against_schema(&empty).is_ok());
+
+        // 2. Explicit opt-in flows through the full load_all pipeline.
+        let temp_dir = TempDir::new().unwrap();
+        let user_config_path = temp_dir.path().join("user_config.toml");
+        std::fs::write(
+            &user_config_path,
+            r#"
+[experimental]
+plugins = true
+"#,
+        )
+        .unwrap();
+
+        let paths = paths::Paths {
+            system: temp_dir.path().join("system_config.toml"),
+            user: user_config_path,
+            repo: None,
+            repo_user: None,
+            cli_config: None,
+        };
+
+        let resolved = load_all(&paths, None).unwrap();
+        assert_eq!(resolved.json["experimental"]["plugins"], true);
+        // Extract just the experimental subsection (the full root can carry
+        // deprecated env-only keys from the ambient shell, which is unrelated).
+        let section: ah_config_types::experimental::ExperimentalConfig =
+            extract::get_at(&resolved.json, "experimental").unwrap();
+        assert!(
+            section.plugins_enabled(),
+            "experimental.plugins should be enabled after opt-in"
+        );
+
+        // 3. The opt-in config validates against the generated schema too.
+        let optin = serde_json::json!({ "experimental": { "plugins": true } });
+        assert!(loader::validate_against_schema(&optin).is_ok());
+    }
+
     /// Verifies that [[llm-provider]] preset blocks are correctly parsed and validated.
     #[test]
     fn test_llm_provider_presets_parsing() {

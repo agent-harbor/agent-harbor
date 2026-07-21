@@ -829,17 +829,20 @@ impl<'a> RuntimeStore<'a> {
 /// Database operations for sessions.
 ///
 /// All operations are automatically scoped to the tenant specified in TenantContext.
-pub struct SessionStore<'a> {
-    pool: &'a AnyPool,
-    tenant: &'a crate::tenant::TenantContext,
+pub struct SessionStore {
+    pool: AnyPool,
+    tenant: crate::tenant::TenantContext,
 }
 
-impl<'a> SessionStore<'a> {
+impl SessionStore {
     /// Create a new SessionStore with the given database pool and tenant context.
     ///
     /// All operations will be automatically scoped to the tenant in the context.
-    pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
-        Self { pool, tenant }
+    pub fn new(pool: &AnyPool, tenant: &crate::tenant::TenantContext) -> Self {
+        Self {
+            pool: pool.clone(),
+            tenant: tenant.clone(),
+        }
     }
 
     /// Look up the tenant that owns a session ID without returning session data.
@@ -873,7 +876,7 @@ impl<'a> SessionStore<'a> {
         // session in either order. Use a portable, tenant-fenced UPSERT: unlike
         // SQLite's INSERT OR REPLACE it works on Postgres and does not delete the
         // existing row (which could trigger cascades).
-        let tenant_id_expression = tenant_id_bind_expression(self.pool).await?;
+        let tenant_id_expression = tenant_id_bind_expression(&self.pool).await?;
         let template = format!(
             r#"
             INSERT INTO sessions (
@@ -922,7 +925,7 @@ impl<'a> SessionStore<'a> {
             WHERE sessions.tenant_id = excluded.tenant_id
             "#
         );
-        let sql = portable(self.pool, &template).await?;
+        let sql = portable(&self.pool, &template).await?;
         let result = sqlx::query(&sql)
             .bind(&record.id)
             .bind(self.tenant.tenant_id().as_str())
@@ -957,7 +960,7 @@ impl<'a> SessionStore<'a> {
             .bind(&record.starting_point_selection_kind)
             .bind(&record.starting_point_artifact_identity)
             .bind(&record.starting_point_fallback_reason)
-            .execute(self.pool)
+            .execute(&self.pool)
             .await?;
         if result.rows_affected() != 1 {
             return Err(crate::Error::generic(
@@ -972,7 +975,7 @@ impl<'a> SessionStore<'a> {
     /// Only returns the session if it belongs to the current tenant.
     pub async fn get(&self, session_id: &str) -> crate::Result<Option<SessionRecord>> {
         let sql = portable(
-            self.pool,
+            &self.pool,
             r#"
             SELECT id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
@@ -988,7 +991,7 @@ impl<'a> SessionStore<'a> {
         let row = sqlx::query(&sql)
             .bind(session_id)
             .bind(self.tenant.tenant_id().as_str())
-            .fetch_optional(self.pool)
+            .fetch_optional(&self.pool)
             .await?;
 
         match row {
@@ -1002,7 +1005,7 @@ impl<'a> SessionStore<'a> {
     /// Only returns sessions that belong to the current tenant.
     pub async fn list_by_task(&self, task_id: &TaskId) -> crate::Result<Vec<SessionRecord>> {
         let sql = portable(
-            self.pool,
+            &self.pool,
             r#"
             SELECT id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
@@ -1019,7 +1022,7 @@ impl<'a> SessionStore<'a> {
         let rows = sqlx::query(&sql)
             .bind(&task_id.0)
             .bind(self.tenant.tenant_id().as_str())
-            .fetch_all(self.pool)
+            .fetch_all(&self.pool)
             .await?;
 
         let mut result = Vec::new();
@@ -1074,7 +1077,7 @@ impl<'a> SessionStore<'a> {
         ended_at: Option<&str>,
     ) -> crate::Result<()> {
         let sql = portable(
-            self.pool,
+            &self.pool,
             r#"
             UPDATE sessions
             SET status = ?, ended_at = ?
@@ -1087,7 +1090,7 @@ impl<'a> SessionStore<'a> {
             .bind(ended_at)
             .bind(session_id)
             .bind(self.tenant.tenant_id().as_str())
-            .execute(self.pool)
+            .execute(&self.pool)
             .await?;
         Ok(())
     }
@@ -1100,7 +1103,7 @@ impl<'a> SessionStore<'a> {
     /// stale rows left behind by an unclean shutdown.
     pub async fn mark_running_sessions_stopped(&self, ended_at: &str) -> crate::Result<u64> {
         let sql = portable(
-            self.pool,
+            &self.pool,
             r#"
             UPDATE sessions
             SET status = 'stopped',
@@ -1113,7 +1116,7 @@ impl<'a> SessionStore<'a> {
         let result = sqlx::query(&sql)
             .bind(ended_at)
             .bind(self.tenant.tenant_id().as_str())
-            .execute(self.pool)
+            .execute(&self.pool)
             .await?;
         Ok(result.rows_affected())
     }
@@ -1127,7 +1130,7 @@ impl<'a> SessionStore<'a> {
     /// no longer progress to a truthful terminal state.
     pub async fn mark_active_vm_sessions_failed(&self, ended_at: &str) -> crate::Result<u64> {
         let sql = portable(
-            self.pool,
+            &self.pool,
             r#"
             UPDATE sessions
             SET status = 'failed',
@@ -1141,7 +1144,7 @@ impl<'a> SessionStore<'a> {
         let result = sqlx::query(&sql)
             .bind(ended_at)
             .bind(self.tenant.tenant_id().as_str())
-            .execute(self.pool)
+            .execute(&self.pool)
             .await?;
         Ok(result.rows_affected())
     }
@@ -1151,7 +1154,7 @@ impl<'a> SessionStore<'a> {
     /// Only updates the session if it belongs to the current tenant.
     pub async fn update(&self, record: &SessionRecord) -> crate::Result<()> {
         let sql = portable(
-            self.pool,
+            &self.pool,
             r#"
             UPDATE sessions
             SET task_id = ?, role = ?, project_id = ?, repo_id = ?, workspace_id = ?, agent_id = ?, runtime_id = ?,
@@ -1202,7 +1205,7 @@ impl<'a> SessionStore<'a> {
             .bind(&record.starting_point_fallback_reason)
             .bind(&record.id)
             .bind(self.tenant.tenant_id().as_str())
-            .execute(self.pool)
+            .execute(&self.pool)
             .await?;
         Ok(())
     }
@@ -1212,14 +1215,14 @@ impl<'a> SessionStore<'a> {
     /// Only deletes the session if it belongs to the current tenant.
     pub async fn delete(&self, session_id: &str) -> crate::Result<()> {
         let sql = portable(
-            self.pool,
+            &self.pool,
             "DELETE FROM sessions WHERE id = ? AND CAST(tenant_id AS TEXT) = ?",
         )
         .await?;
         sqlx::query(&sql)
             .bind(session_id)
             .bind(self.tenant.tenant_id().as_str())
-            .execute(self.pool)
+            .execute(&self.pool)
             .await?;
         Ok(())
     }
@@ -1229,7 +1232,7 @@ impl<'a> SessionStore<'a> {
     /// Only returns sessions that belong to the current tenant.
     pub async fn list(&self) -> crate::Result<Vec<SessionRecord>> {
         let sql = portable(
-            self.pool,
+            &self.pool,
             r#"
             SELECT id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
@@ -1246,7 +1249,7 @@ impl<'a> SessionStore<'a> {
         .await?;
         let rows = sqlx::query(&sql)
             .bind(self.tenant.tenant_id().as_str())
-            .fetch_all(self.pool)
+            .fetch_all(&self.pool)
             .await?;
 
         let mut result = Vec::new();
@@ -1263,7 +1266,7 @@ impl<'a> SessionStore<'a> {
     /// monitoring paths that commonly ask for only active sessions.
     pub async fn list_by_status(&self, status: &str) -> crate::Result<Vec<SessionRecord>> {
         let sql = portable(
-            self.pool,
+            &self.pool,
             r#"
             SELECT id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
@@ -1281,7 +1284,7 @@ impl<'a> SessionStore<'a> {
         let rows = sqlx::query(&sql)
             .bind(self.tenant.tenant_id().as_str())
             .bind(status)
-            .fetch_all(self.pool)
+            .fetch_all(&self.pool)
             .await?;
 
         let mut result = Vec::new();
@@ -1295,7 +1298,7 @@ impl<'a> SessionStore<'a> {
     /// starting-point record id.
     pub async fn starting_point_in_use(&self, starting_point_id: &str) -> crate::Result<bool> {
         let sql = portable(
-            self.pool,
+            &self.pool,
             r#"
             SELECT COUNT(*)
             FROM sessions
@@ -1308,7 +1311,7 @@ impl<'a> SessionStore<'a> {
         let count: i64 = sqlx::query_scalar(&sql)
             .bind(self.tenant.tenant_id().as_str())
             .bind(starting_point_id)
-            .fetch_one(self.pool)
+            .fetch_one(&self.pool)
             .await?;
         Ok(count > 0)
     }
@@ -1320,7 +1323,7 @@ impl<'a> SessionStore<'a> {
         artifact_identity: &str,
     ) -> crate::Result<bool> {
         let sql = portable(
-            self.pool,
+            &self.pool,
             r#"
             SELECT COUNT(*)
             FROM sessions
@@ -1333,7 +1336,7 @@ impl<'a> SessionStore<'a> {
         let count: i64 = sqlx::query_scalar(&sql)
             .bind(self.tenant.tenant_id().as_str())
             .bind(artifact_identity)
-            .fetch_one(self.pool)
+            .fetch_one(&self.pool)
             .await?;
         Ok(count > 0)
     }
@@ -6719,17 +6722,20 @@ pub struct StartingPointFilter {
 /// `StartingPointRecord` entities. All queries are tenant-scoped. Read operations
 /// automatically exclude tombstoned records; use `get_including_tombstoned` when the
 /// caller needs to inspect a record regardless of its status.
-pub struct StartingPointStore<'a> {
-    pool: &'a AnyPool,
-    tenant: &'a crate::tenant::TenantContext,
+pub struct StartingPointStore {
+    pool: AnyPool,
+    tenant: crate::tenant::TenantContext,
 }
 
-impl<'a> StartingPointStore<'a> {
+impl StartingPointStore {
     /// Create a new StartingPointStore with the given database pool and tenant context.
     ///
     /// All operations will be automatically scoped to the tenant in the context.
-    pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
-        Self { pool, tenant }
+    pub fn new(pool: &AnyPool, tenant: &crate::tenant::TenantContext) -> Self {
+        Self {
+            pool: pool.clone(),
+            tenant: tenant.clone(),
+        }
     }
 
     /// Record a successful Layer-3 project image build in the unified
@@ -7002,7 +7008,7 @@ impl<'a> StartingPointStore<'a> {
         )
         .bind(artifact_identity)
         .bind(self.tenant.tenant_id().as_str())
-        .fetch_optional(self.pool)
+        .fetch_optional(&self.pool)
         .await?;
 
         match row {
@@ -7128,7 +7134,7 @@ impl<'a> StartingPointStore<'a> {
         )
         .bind(params.artifact.as_ref().map(|artifact| artifact.artifact_use_count))
         .bind(params.artifact.as_ref().map(|artifact| artifact.retention_class.as_str()))
-        .execute(self.pool)
+        .execute(&self.pool)
         .await?;
 
         self.get(&id)
@@ -7158,7 +7164,7 @@ impl<'a> StartingPointStore<'a> {
         )
         .bind(id)
         .bind(self.tenant.tenant_id().as_str())
-        .fetch_optional(self.pool)
+        .fetch_optional(&self.pool)
         .await?;
 
         match row {
@@ -7191,7 +7197,7 @@ impl<'a> StartingPointStore<'a> {
         )
         .bind(id)
         .bind(self.tenant.tenant_id().as_str())
-        .fetch_optional(self.pool)
+        .fetch_optional(&self.pool)
         .await?;
 
         match row {
@@ -7245,7 +7251,7 @@ impl<'a> StartingPointStore<'a> {
             query = query.bind(kind);
         }
 
-        let rows = query.fetch_all(self.pool).await?;
+        let rows = query.fetch_all(&self.pool).await?;
 
         let mut result = Vec::new();
         for row in rows {
@@ -7276,7 +7282,7 @@ impl<'a> StartingPointStore<'a> {
         )
         .bind(self.tenant.tenant_id().as_str())
         .bind(repo_url)
-        .fetch_all(self.pool)
+        .fetch_all(&self.pool)
         .await?;
 
         let mut result = Vec::new();
@@ -7308,7 +7314,7 @@ impl<'a> StartingPointStore<'a> {
             "#,
         )
         .bind(self.tenant.tenant_id().as_str())
-        .fetch_all(self.pool)
+        .fetch_all(&self.pool)
         .await?;
 
         let mut result = Vec::new();
@@ -7343,7 +7349,7 @@ impl<'a> StartingPointStore<'a> {
             "#,
         )
         .bind(self.tenant.tenant_id().as_str())
-        .fetch_all(self.pool)
+        .fetch_all(&self.pool)
         .await?;
 
         let mut result = Vec::new();
@@ -7361,7 +7367,7 @@ impl<'a> StartingPointStore<'a> {
         sqlx::query("DELETE FROM starting_points WHERE id = ? AND tenant_id = ?")
             .bind(id)
             .bind(self.tenant.tenant_id().as_str())
-            .execute(self.pool)
+            .execute(&self.pool)
             .await?;
         Ok(())
     }
@@ -7386,7 +7392,7 @@ impl<'a> StartingPointStore<'a> {
         .bind(&now)
         .bind(id)
         .bind(self.tenant.tenant_id().as_str())
-        .execute(self.pool)
+        .execute(&self.pool)
         .await?;
         Ok(())
     }
@@ -7416,7 +7422,7 @@ impl<'a> StartingPointStore<'a> {
         )
         .bind(self.tenant.tenant_id().as_str())
         .bind(&cutoff)
-        .execute(self.pool)
+        .execute(&self.pool)
         .await?;
 
         Ok(result.rows_affected())
@@ -7483,7 +7489,7 @@ impl<'a> StartingPointStore<'a> {
         .bind(created_at)
         .bind(id)
         .bind(self.tenant.tenant_id().as_str())
-        .execute(self.pool)
+        .execute(&self.pool)
         .await?;
         Ok(())
     }
@@ -7501,7 +7507,7 @@ impl<'a> StartingPointStore<'a> {
         .bind(tombstoned_at)
         .bind(id)
         .bind(self.tenant.tenant_id().as_str())
-        .execute(self.pool)
+        .execute(&self.pool)
         .await?;
         Ok(())
     }
@@ -7538,7 +7544,7 @@ impl<'a> StartingPointStore<'a> {
         .bind(&now)
         .bind(id)
         .bind(self.tenant.tenant_id().as_str())
-        .execute(self.pool)
+        .execute(&self.pool)
         .await?;
 
         Ok(())

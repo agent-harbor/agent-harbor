@@ -78,7 +78,6 @@ pub mod matrix_runner;
 pub mod mock_multiplexer;
 pub mod native_tui_harness;
 pub mod orchestrator;
-pub mod port_allocator;
 pub mod prerequisites;
 pub mod proxy_handle;
 pub mod recorder_handle;

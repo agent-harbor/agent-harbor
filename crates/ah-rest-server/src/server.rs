@@ -57,6 +57,15 @@ pub struct Server {
     /// [`Self::bind`] time so [`Self::with_chat_handler`] can still
     /// install a custom message handler before any per-bot worker spawns.
     pending_state: AppState,
+    /// Plugin-Framework X8a: the supervised plugin-host subprocess, spawned only
+    /// when `experimental.plugins` is on. `None` on the default (flag-off)
+    /// product, so no host is spawned and the plugin routes stay `404`. Parked on
+    /// [`BoundServer`] at [`Self::bind`] time; dropped on `serve()` exit, which
+    /// terminates the child (no orphan). Held as an `Arc` so the X8d install /
+    /// disable endpoints can reach the running host via a `Weak` registration
+    /// without keeping the child alive past teardown.
+    plugin_host_supervisor:
+        Option<std::sync::Arc<crate::plugin_host_supervisor::PluginHostSupervisor>>,
 }
 
 /// A server that has been bound to a socket but not yet started serving.
@@ -99,6 +108,11 @@ pub struct BoundServer {
     /// Handle for the tracked-ref branch-maintenance worker shutdown channel.
     branch_maintenance_shutdown_tx:
         std::sync::Arc<std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+    /// Plugin-Framework X8a: the supervised plugin-host subprocess (X8a). Parked
+    /// here so its lifetime matches the serving future; dropped on `serve()` exit,
+    /// which cleanly terminates the child so no orphan survives the server.
+    plugin_host_supervisor:
+        Option<std::sync::Arc<crate::plugin_host_supervisor::PluginHostSupervisor>>,
 }
 
 impl Server {
@@ -371,12 +385,29 @@ impl Server {
         let _ = state.irc_supervisor.as_ref();
         let _ = state.zulip_supervisor.as_ref();
         let _ = state.matrix_sync_worker.as_ref();
+        // Plugin-Framework X8a: behind `experimental.plugins`, spawn + supervise
+        // ONE plugin-host subprocess that streams live frames into the shared
+        // `PluginFrameHub` the plugin SSE routes serve from. `from_env()` yields
+        // `None` when no plugins directory is configured, and `spawn_if_enabled`
+        // yields `None` when the gate is off — so the default product spawns
+        // nothing and the routes stay `404`.
+        let plugin_host_supervisor = crate::plugin_host_supervisor::PluginHostConfig::from_env()
+            .and_then(crate::plugin_host_supervisor::PluginHostSupervisor::spawn_if_enabled)
+            .map(std::sync::Arc::new);
+        // X8d: register the running host so the flag-gated plugin install / disable
+        // endpoints can activate a plugin against THIS supervised host. Registered
+        // via a `Weak`, so it never keeps the child alive past `serve()` teardown.
+        if let Some(supervisor) = &plugin_host_supervisor {
+            crate::plugin_install::register_host_supervisor(supervisor);
+        }
+
         Ok(Self {
             config: config.clone(),
             app,
             acp_gateway: config.acp.enabled.then_some(acp_gateway),
             pending_handler: None,
             pending_state: state,
+            plugin_host_supervisor,
         })
     }
 
@@ -579,6 +610,35 @@ impl Server {
             )
             .route("/extras/install", post(handlers::extras::install_extra))
             .route("/extras/publish", post(handlers::extras::publish_extra))
+            // Plugin Framework (EXPERIMENTAL): the signature-verified inbound
+            // webhook route for the `webhook` capability. Inert unless
+            // `experimental.plugins` is enabled; delegates HMAC verification to
+            // the fast ah-plugin-protocol crate (see plugin_webhook.rs).
+            .route(
+                "/extras/:plugin/webhook",
+                post(crate::plugin_webhook::handle_plugin_webhook),
+            )
+            // Plugin Framework (EXPERIMENTAL): the browser-facing panel frame
+            // transport — `GET /plugin/frames` (the multiplexed panel/web/frame
+            // SSE stream the mini-LiveView runtime subscribes to, mounting the
+            // frozen plugin_frame_relay seam) and `POST /plugin/events` (the
+            // contribution/event round-trip). Both 404 unless
+            // `experimental.plugins` is enabled. See plugin_frames.rs.
+            .merge(crate::plugin_frames::routes())
+            // Plugin Framework (EXPERIMENTAL) X8d: the flag-gated production install
+            // activation endpoints — `POST /plugin/extras/install` (resolve an extra
+            // bundle, stage + activate its plugin in the RUNNING supervised host, land
+            // its agent skills) and `POST /plugin/extras/disable` (reverse it). Both
+            // 404 unless `experimental.plugins` is enabled. This is DISTINCT from the
+            // legacy env-setup `/extras/install` installer above, which is untouched.
+            // See plugin_install.rs.
+            .merge(crate::plugin_install::routes())
+            // Plugin Framework (EXPERIMENTAL) X9b-2: per-tenant enablement control
+            // plane — `POST /plugin/{enable,disable}` scope a plugin to a tenant on
+            // the running host (rewrite the enablement file + reload), so a plugin
+            // enabled for tenant A streams for A only. Both 404 unless
+            // `experimental.plugins` is enabled. See plugin_tenancy.rs.
+            .merge(crate::plugin_tenancy::routes())
             // Marketplace catalog browse (D10) — enumerate a registry's
             // published Extras + their declared-capability audit surface.
             .route(
@@ -2199,6 +2259,29 @@ impl Server {
             );
         }
 
+        self.finish_bind(listener).await
+    }
+
+    /// Attach a listener that the caller has already bound.
+    ///
+    /// This preserves atomic dynamic-port allocation when a lifecycle owner
+    /// must discover the concrete address before constructing the server. The
+    /// configured address must exactly match the listener so security and URL
+    /// derivation never describe a different interface than the one served.
+    pub async fn bind_with_listener(self, listener: TcpListener) -> ServerResult<BoundServer> {
+        let configured_addr = self.config.bind_addr;
+        let actual_addr = listener.local_addr()?;
+        if actual_addr != configured_addr {
+            return Err(ServerError::Internal(format!(
+                "pre-bound listener address {actual_addr} does not match configured server address {configured_addr}"
+            )));
+        }
+
+        info!("Using pre-bound server listener on {actual_addr}");
+        self.finish_bind(listener).await
+    }
+
+    async fn finish_bind(self, listener: TcpListener) -> ServerResult<BoundServer> {
         // Start the M3 supervisor after binding so per-bot workers come
         // up with a live REST server (any future webhook reverse-path
         // can dial back into the just-bound socket).
@@ -2219,6 +2302,7 @@ impl Server {
             bot_supervisor,
             scheduled_tasks_shutdown_tx,
             branch_maintenance_shutdown_tx,
+            plugin_host_supervisor: self.plugin_host_supervisor,
         })
     }
 
@@ -2715,6 +2799,11 @@ impl BoundServer {
         // gets aborted.
         let _supervisor_guard = self.bot_supervisor;
 
+        // X8a: park the plugin-host supervisor for the server's lifetime. When
+        // `serve` exits, the guard drops and the supervised child is terminated
+        // (no orphan). `None` on the default flag-off product.
+        let _plugin_host_guard = self.plugin_host_supervisor;
+
         if let Some(acp_gateway) = self.acp_gateway {
             tokio::try_join!(
                 async move {
@@ -3077,6 +3166,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn bind_with_listener_preserves_prebound_socket() {
+        let mut log = TestLog::new("bind_with_listener_preserves_prebound_socket");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dynamic test listener");
+        let expected_addr = listener.local_addr().expect("read test listener address");
+        log.record(&format!("prebound_addr={expected_addr}"));
+
+        let config = ServerConfig {
+            bind_addr: expected_addr,
+            ..ServerConfig::default()
+        };
+        let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
+        let server = Server::with_state(config, deps.into_state()).await.expect("server");
+
+        let bound = server
+            .bind_with_listener(listener)
+            .await
+            .expect("attach pre-bound listener without rebinding");
+        log.record(&format!("bound_addr={}", bound.local_addr()));
+        assert_eq!(bound.local_addr(), expected_addr);
+    }
+
+    #[tokio::test]
+    async fn bind_with_listener_rejects_configured_address_mismatch() {
+        let mut log = TestLog::new("bind_with_listener_rejects_configured_address_mismatch");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dynamic test listener");
+        let actual_addr = listener.local_addr().expect("read test listener address");
+        log.record(&format!("prebound_addr={actual_addr}"));
+
+        let configured_addr = "127.0.0.1:0".parse().expect("parse configured address");
+        let config = ServerConfig {
+            bind_addr: configured_addr,
+            ..ServerConfig::default()
+        };
+        let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
+        let server = Server::with_state(config, deps.into_state()).await.expect("server");
+
+        let error = match server.bind_with_listener(listener).await {
+            Ok(_) => panic!("mismatched listener must be rejected"),
+            Err(error) => error,
+        };
+        log.record(&format!("error={error}"));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Internal server error: pre-bound listener address {actual_addr} does not match configured server address {configured_addr}"
+            )
+        );
     }
 
     /// Verifies ACP gateway binds when enabled in config.

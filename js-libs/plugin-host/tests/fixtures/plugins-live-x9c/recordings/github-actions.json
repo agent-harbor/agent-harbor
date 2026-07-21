@@ -1,0 +1,195 @@
+[
+  {
+    "method": "GET",
+    "url": "https://api.github.com/repos/acme/core/actions/runs?per_page=100",
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "total_count": 3,
+      "workflow_runs": [
+        {
+          "id": 502,
+          "name": "WebUI",
+          "display_title": "WebUI",
+          "html_url": "https://github.com/acme/core/actions/runs/502",
+          "head_sha": "c0ffee3",
+          "head_branch": "main",
+          "status": "completed",
+          "conclusion": "success",
+          "run_started_at": "2026-07-12T13:00:00Z",
+          "updated_at": "2026-07-12T13:01:30Z",
+          "path": ".github/workflows/webui.yml"
+        },
+        {
+          "id": 501,
+          "name": "CI",
+          "display_title": "CI",
+          "html_url": "https://github.com/acme/core/actions/runs/501",
+          "head_sha": "c0ffee2",
+          "head_branch": "main",
+          "status": "completed",
+          "conclusion": "failure",
+          "run_started_at": "2026-07-11T16:00:00Z",
+          "updated_at": "2026-07-11T16:07:00Z",
+          "path": ".github/workflows/ci.yml"
+        },
+        {
+          "id": 500,
+          "name": "CI",
+          "display_title": "CI",
+          "html_url": "https://github.com/acme/core/actions/runs/500",
+          "head_sha": "c0ffee1",
+          "head_branch": "main",
+          "status": "completed",
+          "conclusion": "success",
+          "run_started_at": "2026-07-10T13:00:00Z",
+          "updated_at": "2026-07-10T13:06:00Z",
+          "path": ".github/workflows/ci.yml"
+        }
+      ]
+    }
+  },
+  {
+    "method": "GET",
+    "url": "https://api.github.com/repos/acme/core/actions/runs/500/jobs?per_page=100",
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "total_count": 1,
+      "jobs": [
+        {
+          "id": 8000,
+          "run_id": 500,
+          "name": "build",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-07-10T13:00:00Z",
+          "completed_at": "2026-07-10T13:02:00Z"
+        }
+      ]
+    }
+  },
+  {
+    "method": "GET",
+    "url": "https://api.github.com/repos/acme/core/actions/runs/501/jobs?per_page=100",
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "total_count": 2,
+      "jobs": [
+        {
+          "id": 8010,
+          "run_id": 501,
+          "name": "build",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-07-11T16:00:00Z",
+          "completed_at": "2026-07-11T16:02:00Z"
+        },
+        {
+          "id": 8011,
+          "run_id": 501,
+          "name": "test",
+          "status": "completed",
+          "conclusion": "failure",
+          "started_at": "2026-07-11T16:02:00Z",
+          "completed_at": "2026-07-11T16:07:00Z"
+        }
+      ]
+    }
+  },
+  {
+    "method": "GET",
+    "url": "https://api.github.com/repos/acme/core/actions/runs/502/jobs?per_page=100",
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "total_count": 1,
+      "jobs": [
+        {
+          "id": 8020,
+          "run_id": 502,
+          "name": "bundle",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-07-12T13:00:00Z",
+          "completed_at": "2026-07-12T13:01:30Z"
+        }
+      ]
+    }
+  },
+  {
+    "method": "GET",
+    "url": "https://api.github.com/repos/acme/core/actions/runs/500/artifacts?per_page=100",
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "total_count": 0,
+      "artifacts": []
+    }
+  },
+  {
+    "method": "GET",
+    "url": "https://api.github.com/repos/acme/core/actions/runs/501/artifacts?per_page=100",
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "total_count": 1,
+      "artifacts": [
+        {
+          "id": 7001,
+          "name": "ah-metrics",
+          "archive_download_url": "https://api.github.com/repos/acme/core/actions/artifacts/7001/zip"
+        }
+      ]
+    }
+  },
+  {
+    "method": "GET",
+    "url": "https://api.github.com/repos/acme/core/actions/runs/502/artifacts?per_page=100",
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "total_count": 1,
+      "artifacts": [
+        {
+          "id": 7002,
+          "name": "ah-metrics",
+          "archive_download_url": "https://api.github.com/repos/acme/core/actions/artifacts/7002/zip"
+        }
+      ]
+    }
+  },
+  {
+    "method": "GET",
+    "url": "https://api.github.com/repos/acme/core/actions/artifacts/7001/zip",
+    "status": 200,
+    "headers": {
+      "content-type": "application/zip"
+    },
+    "bodyBase64": "UEsDBBQAAAAIAAAAAAB9/QHoggAAABABAAAaAAAALmFoL21ldHJpY3MvY292ZXJhZ2UuanNvbmy1jrEOwiAURXc/484UgWjb8B1ObkieBoPQPGgX0n+XuDk5uZ5zc3MaXlQ5eFj4vBG7B8kYEkFgc3El2HmSJ4E1hdo3C7GnVLu9h9glCvsj57USSy4dR3ejWGAbFs5P8vVzzIRdoHYOo8w4qGnQ+qJHq85WqSv2Q/vdMUv9jw7z1fEGUEsBAhQAFAAAAAgAAAAAAH39AeiCAAAAEAEAABoAAAAAAAAAAAAAAAAAAAAAAC5haC9tZXRyaWNzL2NvdmVyYWdlLmpzb25sUEsFBgAAAAABAAEASAAAALoAAAAAAA=="
+  },
+  {
+    "method": "GET",
+    "url": "https://api.github.com/repos/acme/core/actions/artifacts/7002/zip",
+    "status": 200,
+    "headers": {
+      "content-type": "application/zip"
+    },
+    "bodyBase64": "UEsDBBQAAAAIAAAAAAAiMTaKeAAAAJIAAAAYAAAALmFoL21ldHJpY3MvYnVuZGxlLmpzb25sNcrJDsIgFAXQvZ9x120Z6hS+w5U7KM+EBpGUh0Oa/rttoutzZtyJpzDAwNXkI3Xuw1TQ4GljJRi1P2vVN6gp8JZ+egtxRbzI1SBszsKHwiIkT+9u3EK0jmKBmZGnx0gD/zeWBrwCtNTHVp5apS+qN/JgpLxi2X0BUEsBAhQAFAAAAAgAAAAAACIxNop4AAAAkgAAABgAAAAAAAAAAAAAAAAAAAAAAC5haC9tZXRyaWNzL2J1bmRsZS5qc29ubFBLBQYAAAAAAQABAEYAAACuAAAAAAA="
+  }
+]

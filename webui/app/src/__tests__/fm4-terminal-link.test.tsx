@@ -45,7 +45,10 @@ interface CapturedLink {
   activate(event: MouseEvent, text: string): void;
 }
 interface CapturedProvider {
-  provideLinks(bufferLineNumber: number, callback: (links: CapturedLink[] | undefined) => void): void;
+  provideLinks(
+    bufferLineNumber: number,
+    callback: (links: CapturedLink[] | undefined) => void,
+  ): void;
 }
 
 // A mock xterm terminal: captures the link provider and models the cursor
@@ -110,7 +113,14 @@ class FakeTerminalSocket implements TerminalSocket {
 }
 
 function target(path: string, modified: boolean): LinkTargetWire {
-  return { path, exists: true, is_dir: false, modified_in_session: modified, line: null, col: null };
+  return {
+    path,
+    exists: true,
+    is_dir: false,
+    modified_in_session: modified,
+    line: null,
+    col: null,
+  };
 }
 
 describe('FM4 WebUI terminal click-to-open-file', () => {

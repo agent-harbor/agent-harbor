@@ -59,7 +59,6 @@
 
 use crate::access_point_handle::AccessPointHandle;
 use crate::access_point_handle::AccessPointStream;
-use crate::port_allocator::allocate_port;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -160,12 +159,6 @@ impl FullStackBuilder {
             "Starting full stack orchestrator with scenario: {}",
             scenario_file.display()
         );
-
-        // Note: We allocate a port for potential future use, but mock-agent doesn't
-        // actually connect to an LLM endpoint. Mock-agent has the responses built into
-        // the scenario file. This is a simplification for M33.
-        let proxy_port = allocate_port().await.context("Failed to allocate port for future use")?;
-        debug!("Allocated port {} (not used by mock-agent)", proxy_port);
 
         // Create unique socket path for access-point.
         // Use a short ID to stay under the macOS sun_path limit (104 bytes).

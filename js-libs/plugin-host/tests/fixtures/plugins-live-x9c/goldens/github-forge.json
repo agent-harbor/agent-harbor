@@ -1,0 +1,115 @@
+{
+  "repos": [
+    {
+      "provider": "github",
+      "owner": "acme",
+      "name": "core",
+      "id": "123"
+    }
+  ],
+  "commits": [
+    {
+      "sha": "c0ffee1",
+      "author": {
+        "login": "alice",
+        "kind": "human",
+        "displayName": "Alice",
+        "id": "11"
+      },
+      "committedAt": "2026-07-10T09:00:00Z",
+      "mergedAt": "2026-07-10T09:00:00Z"
+    },
+    {
+      "sha": "c0ffee2",
+      "author": {
+        "login": "bob",
+        "kind": "human",
+        "displayName": "Bob",
+        "id": "12"
+      },
+      "committedAt": "2026-07-11T09:00:00Z",
+      "mergedAt": "2026-07-11T09:00:00Z"
+    },
+    {
+      "sha": "c0ffee3",
+      "author": {
+        "login": "alice",
+        "kind": "human",
+        "displayName": "Alice",
+        "id": "11"
+      },
+      "committedAt": "2026-07-12T09:00:00Z",
+      "mergedAt": "2026-07-12T09:00:00Z"
+    }
+  ],
+  "pullRequests": [
+    {
+      "number": 101,
+      "title": "Add router",
+      "url": "https://github.com/acme/core/pull/101",
+      "author": {
+        "login": "alice",
+        "kind": "human",
+        "id": "11"
+      },
+      "state": "merged",
+      "createdAt": "2026-07-10T07:00:00Z",
+      "updatedAt": "2026-07-10T12:00:00Z",
+      "reviewDecision": "approved",
+      "requestedReviewers": [],
+      "mergedAt": "2026-07-10T12:00:00Z",
+      "mergedBy": {
+        "login": "maria",
+        "kind": "human",
+        "id": "22"
+      },
+      "closedAt": "2026-07-10T12:00:00Z",
+      "reviewRequestedAt": "2026-07-10T08:00:00Z",
+      "firstReviewAt": "2026-07-10T10:00:00Z"
+    },
+    {
+      "number": 102,
+      "title": "Refactor store",
+      "url": "https://github.com/acme/core/pull/102",
+      "author": {
+        "login": "bob",
+        "kind": "human",
+        "id": "12"
+      },
+      "state": "open",
+      "createdAt": "2026-07-13T08:00:00Z",
+      "updatedAt": "2026-07-13T09:00:00Z",
+      "reviewDecision": "pending",
+      "requestedReviewers": [
+        {
+          "login": "carol",
+          "kind": "human",
+          "id": "13"
+        }
+      ],
+      "reviewRequestedAt": "2026-07-13T08:30:00Z"
+    }
+  ],
+  "reviews": [
+    {
+      "prNumber": 101,
+      "reviewer": {
+        "login": "carol",
+        "kind": "human",
+        "id": "13"
+      },
+      "decision": "approved",
+      "submittedAt": "2026-07-10T10:00:00Z"
+    },
+    {
+      "prNumber": 101,
+      "reviewer": {
+        "login": "dependabot[bot]",
+        "kind": "bot",
+        "id": "99"
+      },
+      "decision": "commented",
+      "submittedAt": "2026-07-10T10:05:00Z"
+    }
+  ]
+}

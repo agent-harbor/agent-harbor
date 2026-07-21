@@ -1,0 +1,19 @@
+{
+  "runs": [
+    {
+      "id": "run-1", "pipeline": "core", "sha": "a2", "status": "failed", "started_at": "2026-07-11T16:00:00Z", "duration_ms": 420000,
+      "jobs": [
+        { "name": "build", "status": "success", "duration_ms": 120000 },
+        { "name": "test", "status": "failed", "duration_ms": 300000 }
+      ]
+    },
+    {
+      "id": "run-0", "pipeline": "core", "sha": "a1", "status": "success", "started_at": "2026-07-10T13:00:00Z", "duration_ms": 360000,
+      "jobs": [{ "name": "build", "status": "success", "duration_ms": 110000 }]
+    },
+    {
+      "id": "run-2", "pipeline": "webui", "sha": "a3", "status": "success", "started_at": "2026-07-12T13:00:00Z", "duration_ms": 90000,
+      "jobs": [{ "name": "bundle", "status": "success", "duration_ms": 90000 }]
+    }
+  ]
+}

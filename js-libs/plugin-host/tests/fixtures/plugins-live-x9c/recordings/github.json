@@ -1,0 +1,128 @@
+[
+  {
+    "method": "GET",
+    "url": "https://api.github.com/user/repos?per_page=100&sort=full_name",
+    "status": 200,
+    "headers": { "content-type": "application/json" },
+    "body": [
+      { "id": 123, "name": "core", "full_name": "acme/core", "owner": { "login": "acme", "id": 1, "type": "Organization" } }
+    ]
+  },
+  {
+    "method": "GET",
+    "url": "https://api.github.com/repos/acme/core/commits?per_page=2",
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "link": "<https://api.github.com/repos/acme/core/commits?per_page=2&page=2>; rel=\"next\", <https://api.github.com/repos/acme/core/commits?per_page=2&page=2>; rel=\"last\"",
+      "x-ratelimit-remaining": "58"
+    },
+    "body": [
+      {
+        "sha": "c0ffee1",
+        "commit": { "author": { "name": "Alice", "email": "alice@acme.dev", "date": "2026-07-10T09:00:00Z" }, "message": "Add router" },
+        "author": { "login": "alice", "id": 11, "type": "User" }
+      },
+      {
+        "sha": "c0ffee2",
+        "commit": { "author": { "name": "Bob", "email": "bob@acme.dev", "date": "2026-07-11T09:00:00Z" }, "message": "Refactor store" },
+        "author": { "login": "bob", "id": 12, "type": "User" }
+      }
+    ]
+  },
+  {
+    "method": "GET",
+    "url": "https://api.github.com/repos/acme/core/commits?per_page=2&page=2",
+    "status": 403,
+    "headers": {
+      "content-type": "application/json",
+      "x-ratelimit-remaining": "0",
+      "x-ratelimit-reset": "1752570000",
+      "retry-after": "1"
+    },
+    "body": { "message": "API rate limit exceeded for installation ID 42.", "documentation_url": "https://docs.github.com/rest/overview/rate-limits-for-the-rest-api" }
+  },
+  {
+    "method": "GET",
+    "url": "https://api.github.com/repos/acme/core/commits?per_page=2&page=2",
+    "status": 200,
+    "headers": { "content-type": "application/json", "x-ratelimit-remaining": "59" },
+    "body": [
+      {
+        "sha": "c0ffee3",
+        "commit": { "author": { "name": "Alice", "email": "alice@acme.dev", "date": "2026-07-12T09:00:00Z" }, "message": "Tidy imports" },
+        "author": { "login": "alice", "id": 11, "type": "User" }
+      }
+    ]
+  },
+  {
+    "method": "GET",
+    "url": "https://api.github.com/repos/acme/core/pulls?state=all&per_page=100&sort=updated&direction=desc",
+    "status": 200,
+    "headers": { "content-type": "application/json" },
+    "body": [
+      {
+        "number": 101,
+        "title": "Add router",
+        "html_url": "https://github.com/acme/core/pull/101",
+        "state": "closed",
+        "user": { "login": "alice", "id": 11, "type": "User" },
+        "created_at": "2026-07-10T07:00:00Z",
+        "updated_at": "2026-07-10T12:00:00Z",
+        "merged_at": "2026-07-10T12:00:00Z",
+        "closed_at": "2026-07-10T12:00:00Z",
+        "merged_by": { "login": "maria", "id": 22, "type": "User" },
+        "requested_reviewers": []
+      },
+      {
+        "number": 102,
+        "title": "Refactor store",
+        "html_url": "https://github.com/acme/core/pull/102",
+        "state": "open",
+        "user": { "login": "bob", "id": 12, "type": "User" },
+        "created_at": "2026-07-13T08:00:00Z",
+        "updated_at": "2026-07-13T09:00:00Z",
+        "merged_at": null,
+        "closed_at": null,
+        "merged_by": null,
+        "requested_reviewers": [{ "login": "carol", "id": 13, "type": "User" }]
+      }
+    ]
+  },
+  {
+    "method": "GET",
+    "url": "https://api.github.com/repos/acme/core/pulls/101/reviews?per_page=100",
+    "status": 200,
+    "headers": { "content-type": "application/json" },
+    "body": [
+      { "id": 9001, "user": { "login": "carol", "id": 13, "type": "User" }, "state": "APPROVED", "submitted_at": "2026-07-10T10:00:00Z" },
+      { "id": 9002, "user": { "login": "dependabot[bot]", "id": 99, "type": "Bot" }, "state": "COMMENTED", "submitted_at": "2026-07-10T10:05:00Z" }
+    ]
+  },
+  {
+    "method": "GET",
+    "url": "https://api.github.com/repos/acme/core/pulls/102/reviews?per_page=100",
+    "status": 200,
+    "headers": { "content-type": "application/json" },
+    "body": []
+  },
+  {
+    "method": "GET",
+    "url": "https://api.github.com/repos/acme/core/issues/101/timeline?per_page=100",
+    "status": 200,
+    "headers": { "content-type": "application/json" },
+    "body": [
+      { "event": "review_requested", "created_at": "2026-07-10T08:00:00Z", "requested_reviewer": { "login": "carol", "id": 13, "type": "User" } },
+      { "event": "reviewed", "created_at": "2026-07-10T10:00:00Z", "state": "approved" }
+    ]
+  },
+  {
+    "method": "GET",
+    "url": "https://api.github.com/repos/acme/core/issues/102/timeline?per_page=100",
+    "status": 200,
+    "headers": { "content-type": "application/json" },
+    "body": [
+      { "event": "review_requested", "created_at": "2026-07-13T08:30:00Z", "requested_reviewer": { "login": "carol", "id": 13, "type": "User" } }
+    ]
+  }
+]

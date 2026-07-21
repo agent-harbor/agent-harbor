@@ -1,0 +1,146 @@
+{
+  "status": [
+    {
+      "repo": {
+        "provider": "github",
+        "owner": "acme",
+        "name": "core"
+      },
+      "ref": "main",
+      "project": "CI",
+      "conclusion": "failure",
+      "updatedAt": "2026-07-11T16:07:00Z"
+    },
+    {
+      "repo": {
+        "provider": "github",
+        "owner": "acme",
+        "name": "core"
+      },
+      "ref": "main",
+      "project": "WebUI",
+      "conclusion": "success",
+      "updatedAt": "2026-07-12T13:01:30Z"
+    }
+  ],
+  "runs": [
+    {
+      "id": "502",
+      "url": "https://github.com/acme/core/actions/runs/502",
+      "repo": {
+        "provider": "github",
+        "owner": "acme",
+        "name": "core"
+      },
+      "ref": "main",
+      "project": "WebUI",
+      "conclusion": "success",
+      "startedAt": "2026-07-12T13:00:00Z",
+      "commitSha": "c0ffee3",
+      "completedAt": "2026-07-12T13:01:30Z",
+      "durationMs": 90000
+    },
+    {
+      "id": "501",
+      "url": "https://github.com/acme/core/actions/runs/501",
+      "repo": {
+        "provider": "github",
+        "owner": "acme",
+        "name": "core"
+      },
+      "ref": "main",
+      "project": "CI",
+      "conclusion": "failure",
+      "startedAt": "2026-07-11T16:00:00Z",
+      "commitSha": "c0ffee2",
+      "completedAt": "2026-07-11T16:07:00Z",
+      "durationMs": 420000
+    },
+    {
+      "id": "500",
+      "url": "https://github.com/acme/core/actions/runs/500",
+      "repo": {
+        "provider": "github",
+        "owner": "acme",
+        "name": "core"
+      },
+      "ref": "main",
+      "project": "CI",
+      "conclusion": "success",
+      "startedAt": "2026-07-10T13:00:00Z",
+      "commitSha": "c0ffee1",
+      "completedAt": "2026-07-10T13:06:00Z",
+      "durationMs": 360000
+    }
+  ],
+  "jobs": [
+    {
+      "runId": "502",
+      "name": "bundle",
+      "conclusion": "success",
+      "startedAt": "2026-07-12T13:00:00Z",
+      "project": "WebUI",
+      "completedAt": "2026-07-12T13:01:30Z",
+      "durationMs": 90000
+    },
+    {
+      "runId": "501",
+      "name": "build",
+      "conclusion": "success",
+      "startedAt": "2026-07-11T16:00:00Z",
+      "project": "CI",
+      "completedAt": "2026-07-11T16:02:00Z",
+      "durationMs": 120000
+    },
+    {
+      "runId": "501",
+      "name": "test",
+      "conclusion": "failure",
+      "startedAt": "2026-07-11T16:02:00Z",
+      "project": "CI",
+      "completedAt": "2026-07-11T16:07:00Z",
+      "durationMs": 300000
+    },
+    {
+      "runId": "500",
+      "name": "build",
+      "conclusion": "success",
+      "startedAt": "2026-07-10T13:00:00Z",
+      "project": "CI",
+      "completedAt": "2026-07-10T13:02:00Z",
+      "durationMs": 120000
+    }
+  ],
+  "metrics": [
+    {
+      "metric": "bundle.bytes",
+      "value": 148213,
+      "unit": "bytes",
+      "file": "webui/app/dist/index.js",
+      "labels": {
+        "project": "webui"
+      },
+      "ts": "2026-07-12T13:05:00Z"
+    },
+    {
+      "metric": "coverage.line",
+      "value": 87.4,
+      "unit": "percent",
+      "file": "src/router.rs",
+      "labels": {
+        "project": "core"
+      },
+      "ts": "2026-07-11T16:05:00Z"
+    },
+    {
+      "metric": "coverage.line",
+      "value": 88.1,
+      "unit": "percent",
+      "file": "src/router.rs",
+      "labels": {
+        "project": "core"
+      },
+      "ts": "2026-07-12T16:05:00Z"
+    }
+  ]
+}

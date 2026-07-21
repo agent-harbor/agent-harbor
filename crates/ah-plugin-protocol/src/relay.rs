@@ -1,0 +1,319 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Relaying a plugin's WebUI HTML frame over the existing SSE / WS fan-out.
+//!
+//! `ah-rest-server` already multiplexes a single SSE/WS connection to every
+//! browser client. A plugin `panel/web/frame` is turned into one SSE event whose
+//! payload is keyed by `contributionId`, so the browser runtime can **demux** the
+//! stream and route each frame to the right contribution box. In X0 the frame is
+//! static; the live morph is X1. Keeping this as a pure function lets the giant
+//! `ah-rest-server` crate call it without embedding any plugin logic.
+
+use crate::activity::ActivityFeed;
+use crate::inbox::{InboxActionKind, InboxModel};
+use crate::messages::{PanelTuiFrameParams, PanelWebFrameParams, SlotFrameParams};
+use serde::{Deserialize, Serialize};
+
+/// The SSE event name used for plugin web frames on the shared fan-out.
+pub const WEB_FRAME_EVENT: &str = "plugin.panel.web.frame";
+
+/// The SSE event name used for plugin **TUI** (ANSI) panel frames on the shared
+/// fan-out — the `ah-tui` dashboard demuxes these by `contributionId` and
+/// re-composites each through the frozen VT compositor (X8b).
+pub const TUI_FRAME_EVENT: &str = "plugin.panel.tui.frame";
+
+/// The SSE event name used for host-managed inline **slot** frames on the shared
+/// fan-out — the consuming surface (`ah-tui`) places + clamps each via
+/// [`crate::slot::place_slot`] into its host-managed status-bar location (X8b).
+pub const SLOT_FRAME_EVENT: &str = "plugin.slot.frame";
+
+/// The SSE event name carrying a host-ordered inbox card **snapshot** (X7b). The
+/// browser renders the cards in the given order — the host owns ordering + the
+/// card render; the plugin only ever supplied typed item data.
+pub const INBOX_STATE_EVENT: &str = "plugin.inbox.state";
+
+/// The SSE event name carrying a host-ordered, host-sanitized activity card
+/// **snapshot** (X7b, commercial-tier). Never emitted on an OSS deployment.
+pub const ACTIVITY_STATE_EVENT: &str = "plugin.activity.state";
+
+/// A single Server-Sent Event ready to be written to the shared fan-out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SseEvent {
+    /// The SSE `event:` field — clients subscribe/dispatch by this name.
+    pub event: String,
+    /// The SSE `data:` field — a JSON payload demuxed by `contributionId`.
+    pub data: String,
+}
+
+/// The demux payload carried in the SSE `data:` field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebFramePayload {
+    /// The contribution whose box this frame targets (the demux key).
+    pub contribution_id: String,
+    /// The HTML fragment to morph into that box.
+    pub html: String,
+    /// How to morph: `outer` (default) or `inner`.
+    pub morph: String,
+}
+
+/// Relay a `panel/web/frame` into an SSE event for the shared fan-out.
+pub fn web_frame_to_sse(params: &PanelWebFrameParams) -> SseEvent {
+    let payload = WebFramePayload {
+        contribution_id: params.contribution_id.clone(),
+        html: params.html.clone(),
+        morph: params.morph.clone().unwrap_or_else(|| "outer".to_string()),
+    };
+    SseEvent {
+        event: WEB_FRAME_EVENT.to_string(),
+        data: serde_json::to_string(&payload).expect("web frame payload serializes"),
+    }
+}
+
+/// The demux payload carried by a [`TUI_FRAME_EVENT`]: an ANSI terminal frame
+/// keyed by `contributionId` (the `ah-tui` dashboard re-composites it through
+/// the frozen VT compositor).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TuiFramePayload {
+    /// The contribution whose box this frame targets (the demux key).
+    pub contribution_id: String,
+    /// The raw ANSI terminal byte stream to composite into that box.
+    pub ansi: String,
+}
+
+/// Relay a `panel/tui/frame` into an SSE event for the shared fan-out. The frame
+/// is keyed by `contributionId` so the `ah-tui` dashboard demuxes the stream and
+/// routes each ANSI frame to the right panel box.
+pub fn tui_frame_to_sse(params: &PanelTuiFrameParams) -> SseEvent {
+    let payload = TuiFramePayload {
+        contribution_id: params.contribution_id.clone(),
+        ansi: params.ansi.clone().unwrap_or_default(),
+    };
+    SseEvent {
+        event: TUI_FRAME_EVENT.to_string(),
+        data: serde_json::to_string(&payload).expect("tui frame payload serializes"),
+    }
+}
+
+/// The demux payload carried by a [`SLOT_FRAME_EVENT`]: a host-managed inline
+/// slot frame the consuming surface places + clamps via [`crate::slot::place_slot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotFramePayload {
+    /// The contribution the slot belongs to (the demux key).
+    pub contribution_id: String,
+    /// The host-managed inline location (`status-bar` / `task-card-badge` / …).
+    pub location: String,
+    /// The requested box width, in cells (clamped to the location's max by the host).
+    pub box_w: u16,
+    /// The requested box height, in cells.
+    pub box_h: u16,
+    /// The TUI (ANSI/plain-text) slot content, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tui: Option<String>,
+    /// The web (HTML) slot content, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web: Option<String>,
+}
+
+/// Relay a `slot/frame` into an SSE event for the shared fan-out. The consuming
+/// surface reconstructs a [`SlotFrameParams`] and calls [`crate::slot::place_slot`]
+/// to clamp + sanitize it into its host-managed location.
+pub fn slot_frame_to_sse(params: &SlotFrameParams) -> SseEvent {
+    let payload = SlotFramePayload {
+        contribution_id: params.contribution_id.clone(),
+        location: params.location.clone(),
+        box_w: params.box_size.w,
+        box_h: params.box_size.h,
+        tui: params.tui.clone(),
+        web: params.web.clone(),
+    };
+    SseEvent {
+        event: SLOT_FRAME_EVENT.to_string(),
+        data: serde_json::to_string(&payload).expect("slot frame payload serializes"),
+    }
+}
+
+/// A single resolved inbox action button in a snapshot card (typed, host-owned).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxCardAction {
+    pub id: String,
+    pub label: String,
+    /// The resolved closed-vocabulary kind (`open`/`approve`/`snooze`/`dismiss`).
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub href: Option<String>,
+}
+
+/// A single host-owned inbox card in a snapshot. The browser renders the card
+/// from these typed fields — never from plugin markup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxCard {
+    pub key: String,
+    pub contribution_id: String,
+    pub item_id: String,
+    /// `agent` or the attributed plugin id (keeps plugin items visibly distinct).
+    pub source: String,
+    pub is_plugin: bool,
+    pub kind: String,
+    pub title: String,
+    pub urgency: String,
+    pub actions: Vec<InboxCardAction>,
+}
+
+/// The demux payload carried by an [`INBOX_STATE_EVENT`]: a host-ordered snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxSnapshot {
+    pub items: Vec<InboxCard>,
+}
+
+/// Render a host-ordered inbox snapshot from the frozen [`InboxModel`] — the
+/// same ordering (urgency desc, agent-before-plugin, ts asc) and closed action
+/// vocabulary the X3 model owns.
+pub fn inbox_state_to_sse(model: &InboxModel) -> SseEvent {
+    let items = model
+        .rendered()
+        .into_iter()
+        .map(|held| {
+            let actions = held
+                .item
+                .actions
+                .iter()
+                .filter_map(|a| {
+                    InboxActionKind::parse(&a.kind).map(|kind| InboxCardAction {
+                        id: a.id.clone(),
+                        label: a.label.clone(),
+                        kind: kind.as_str().to_string(),
+                        href: a.href.clone(),
+                    })
+                })
+                .collect();
+            InboxCard {
+                key: format!("{}:{}", held.contribution_id, held.item.id),
+                contribution_id: held.contribution_id.clone(),
+                item_id: held.item.id.clone(),
+                source: held.source.attribution(),
+                is_plugin: held.source.is_plugin(),
+                kind: held.item.kind.clone(),
+                title: held.item.title.clone(),
+                urgency: held.item.urgency.clone(),
+                actions,
+            }
+        })
+        .collect();
+    let payload = InboxSnapshot { items };
+    SseEvent {
+        event: INBOX_STATE_EVENT.to_string(),
+        data: serde_json::to_string(&payload).expect("inbox snapshot serializes"),
+    }
+}
+
+/// A single host-sanitized activity card in a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityCard {
+    pub id: String,
+    pub contribution_id: String,
+    pub kind: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+}
+
+/// The demux payload carried by an [`ACTIVITY_STATE_EVENT`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivitySnapshot {
+    pub items: Vec<ActivityCard>,
+}
+
+/// Render a host-ordered, host-sanitized activity snapshot from the frozen
+/// [`ActivityFeed`] (already built commercial-only + sanitized + ordered).
+pub fn activity_state_to_sse(feed: &ActivityFeed) -> SseEvent {
+    let items = feed
+        .items()
+        .iter()
+        .map(|it| ActivityCard {
+            id: it.id.clone(),
+            contribution_id: it.contribution_id.clone(),
+            kind: it.kind.clone(),
+            title: it.title.clone(),
+            body: it.body.clone(),
+        })
+        .collect();
+    let payload = ActivitySnapshot { items };
+    SseEvent {
+        event: ACTIVITY_STATE_EVENT.to_string(),
+        data: serde_json::to_string(&payload).expect("activity snapshot serializes"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::BoxSize;
+
+    /// `tui_frame_to_sse` emits the frozen TUI event name and a `contributionId`-
+    /// keyed payload carrying the raw ANSI byte stream verbatim (X8b relay seam).
+    #[test]
+    fn tui_frame_to_sse_keys_by_contribution_and_carries_ansi() {
+        let params = PanelTuiFrameParams {
+            contribution_id: "repo-stats:repo-overview".to_string(),
+            viewer: Some("v1".to_string()),
+            ansi: Some("\u{1b}[1mRepository Stats\u{1b}[0m".to_string()),
+            extra: Default::default(),
+        };
+        let ev = tui_frame_to_sse(&params);
+        assert_eq!(ev.event, TUI_FRAME_EVENT);
+        let payload: TuiFramePayload = serde_json::from_str(&ev.data).unwrap();
+        assert_eq!(payload.contribution_id, "repo-stats:repo-overview");
+        assert_eq!(payload.ansi, "\u{1b}[1mRepository Stats\u{1b}[0m");
+    }
+
+    /// A `panel/tui/frame` with no `ansi` relays an empty ANSI string (never a
+    /// panic / missing field), so the compositor gets a clean empty frame.
+    #[test]
+    fn tui_frame_to_sse_defaults_absent_ansi_to_empty() {
+        let params = PanelTuiFrameParams {
+            contribution_id: "x:panel".to_string(),
+            viewer: None,
+            ansi: None,
+            extra: Default::default(),
+        };
+        let payload: TuiFramePayload =
+            serde_json::from_str(&tui_frame_to_sse(&params).data).unwrap();
+        assert_eq!(payload.ansi, "");
+    }
+
+    /// `slot_frame_to_sse` emits the frozen slot event name and a payload carrying
+    /// the host-managed location, the requested box size, and the tui/web content
+    /// (with absent web omitted from the wire) — the X8b slot relay seam.
+    #[test]
+    fn slot_frame_to_sse_carries_location_box_and_content() {
+        let params = SlotFrameParams {
+            contribution_id: "repo-stats:badge".to_string(),
+            location: "status-bar".to_string(),
+            web: None,
+            tui: Some("repo-stats: 3 PRs".to_string()),
+            box_size: BoxSize::new(24, 1),
+            extra: Default::default(),
+        };
+        let ev = slot_frame_to_sse(&params);
+        assert_eq!(ev.event, SLOT_FRAME_EVENT);
+        // Absent `web` must be omitted from the serialized payload.
+        assert!(
+            !ev.data.contains("\"web\""),
+            "absent web omitted: {}",
+            ev.data
+        );
+        let payload: SlotFramePayload = serde_json::from_str(&ev.data).unwrap();
+        assert_eq!(payload.contribution_id, "repo-stats:badge");
+        assert_eq!(payload.location, "status-bar");
+        assert_eq!((payload.box_w, payload.box_h), (24, 1));
+        assert_eq!(payload.tui.as_deref(), Some("repo-stats: 3 PRs"));
+        assert_eq!(payload.web, None);
+    }
+}

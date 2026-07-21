@@ -22,9 +22,52 @@ if [[ -z "$repo_root" ]]; then
 fi
 repo_hash="$(printf '%s' "$repo_root" | md5sum | cut -c1-8)"
 
+proc_source() {
+  local comm_path pid comm ppid args key value
+
+  # Reading every process command line through procps can block indefinitely
+  # when an unrelated task is stuck in an uninterruptible kernel operation.
+  # `/proc/<pid>/comm` is a small kernel-owned field, so narrow the scan to the
+  # executable names that this cleanup routine can possibly own before reading
+  # their command lines. Linux truncates `comm` to 15 bytes; keep the matching
+  # names below in that representation.
+  for comm_path in /proc/[0-9]*/comm; do
+    [[ -r "$comm_path" ]] || continue
+    if ! IFS= read -r comm <"$comm_path"; then
+      continue
+    fi
+    case "$comm" in
+    ah | llm-api-proxy | ah-fs-snapshot* | agentfs-daemon | wezterm-mux-ser) ;;
+    *) continue ;;
+    esac
+
+    pid=${comm_path#/proc/}
+    pid=${pid%/comm}
+    [[ "$pid" == "$$" ]] && continue
+
+    ppid=""
+    while read -r key value _; do
+      if [[ "$key" == "PPid:" ]]; then
+        ppid="$value"
+        break
+      fi
+    done <"/proc/$pid/status" 2>/dev/null || true
+    [[ -n "$ppid" ]] || continue
+
+    if ! args="$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)"; then
+      continue
+    fi
+    args=${args% }
+    [[ -n "$args" ]] || continue
+    printf '%s %s %s\n' "$pid" "$ppid" "$args"
+  done
+}
+
 ps_source() {
   if [[ -n "${AH_TEST_CLEANUP_PS_FIXTURE:-}" ]]; then
     cat "$AH_TEST_CLEANUP_PS_FIXTURE"
+  elif [[ -d /proc/self ]]; then
+    proc_source
   else
     ps -axo pid=,ppid=,args=
   fi

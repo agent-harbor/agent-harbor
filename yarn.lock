@@ -146,6 +146,18 @@ __metadata:
   languageName: unknown
   linkType: soft
 
+"@agent-harbor/plugin-host@workspace:js-libs/plugin-host":
+  version: 0.0.0-use.local
+  resolution: "@agent-harbor/plugin-host@workspace:js-libs/plugin-host"
+  dependencies:
+    "@types/node": "npm:^24.10.1"
+    ajv: "npm:^8.17.1"
+    jsdom: "npm:^27.0.0"
+    typescript: "npm:5.9.3"
+    vitest: "npm:^3.1.4"
+  languageName: unknown
+  linkType: soft
+
 "@agent-harbor/rest-client@workspace:*, @agent-harbor/rest-client@workspace:js-libs/rest-client":
   version: 0.0.0-use.local
   resolution: "@agent-harbor/rest-client@workspace:js-libs/rest-client"

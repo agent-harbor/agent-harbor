@@ -168,7 +168,7 @@ pub fn render(
     // Session-Analytics M5: when the Analytics screen is open it takes over the
     // whole viewport (opened from the header action or a SessionViewer
     // deep-link). Render it and return before the dashboard layout runs.
-    if let Some(analytics) = view_model.analytics_screen.as_ref() {
+    if let Some(analytics) = view_model.analytics_screen.as_mut() {
         crate::view::analytics_view::render_analytics_screen(frame, analytics, size, theme);
         return;
     }

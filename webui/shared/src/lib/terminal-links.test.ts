@@ -104,7 +104,9 @@ describe('terminalGridLinksForBufferLine', () => {
     };
     const noTargets = terminalSpan({ start: 0, end: 5, line: 0, targets: [] });
     const empty = terminalSpan({ start: 3, end: 3, line: 0 });
-    expect(terminalGridLinksForBufferLine([activity, noTargets, empty], 0, lineForNone)).toEqual([]);
+    expect(terminalGridLinksForBufferLine([activity, noTargets, empty], 0, lineForNone)).toEqual(
+      [],
+    );
   });
 
   it('carries all ranked targets so the handler can open the top one', () => {

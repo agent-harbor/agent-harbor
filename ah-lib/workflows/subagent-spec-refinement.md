@@ -49,13 +49,13 @@ shared `ah` session surface.** This dogfoods the tooling and keeps review
 dispatch, triage, ledger bookkeeping, and status rendering exercised end to end.
 The specific tools you use:
 
-| Action                                            | Command                                                       |
-| ------------------------------------------------- | ------------------------------------------------------------- |
-| Dispatch independent reviewers for one subsystem  | `ah spec refine <project> --review-only --reviewers <lenses>` |
-| Inspect the ledger dashboard                      | `ah spec status --project-name <project>`                     |
-| Send guidance to a running review session         | `ah session prompt <id> --message "<message>"`                |
-| Inspect what a reviewer sub-agent found           | `ah session logs/show/diff/tail <id>`                         |
-| Stop a session that is off-track                  | `ah session stop <id>`                                        |
+| Action                                           | Command                                                       |
+| ------------------------------------------------ | ------------------------------------------------------------- |
+| Dispatch independent reviewers for one subsystem | `ah spec refine <project> --review-only --reviewers <lenses>` |
+| Inspect the ledger dashboard                     | `ah spec status --project-name <project>`                     |
+| Send guidance to a running review session        | `ah session prompt <id> --message "<message>"`                |
+| Inspect what a reviewer sub-agent found          | `ah session logs/show/diff/tail <id>`                         |
+| Stop a session that is off-track                 | `ah session stop <id>`                                        |
 
 `--review-only` dispatches the INDEPENDENT reviewers and writes their findings
 to the typed-org `<bundle>.findings.org`; it does NOT apply anything. YOU are the
@@ -242,7 +242,7 @@ fits.
 - `ah spec refine --loop=agentic` (the default) selects this driver.
 - Requires a capable agent with shell access to the `ah` binary and file-edit
   tools. The agent dispatches independent reviewers via `ah spec refine
-  --review-only`, inspects state via `ah spec status`, JUDGES the findings, and
+--review-only`, inspects state via `ah spec status`, JUDGES the findings, and
   applies the survivors by editing the spec files directly — it does not need a
   native sub-agent-spawn API, because the `ah` CLI provides the review surface.
 

@@ -74,6 +74,49 @@ export interface PlatformCapabilities {
    */
   sessionSharingPolicy?: boolean;
   /**
+   * Whether the EXPERIMENTAL Plugin Framework is enabled (`experimental.plugins`).
+   * Gates the mini-LiveView plugin panel container on the Analytics screen
+   * (Plugin-Framework X7a). Off by default in every deployment — when absent or
+   * `false` no plugin runtime is loaded, no panel is mounted, and no plugin
+   * frame stream is opened, so the default Analytics product is byte-for-byte
+   * unchanged. Sourced from the host's merged config, surfaced through the
+   * capabilities endpoint the same way the other feature flags are.
+   *
+   * Optional so payloads that omit it type-check; a missing flag is `false`.
+   */
+  experimentalPlugins?: boolean;
+  /**
+   * The origin-relative (or absolute) URL the plugin panel runtime subscribes to
+   * for its multiplexed `panel/web/frame` SSE stream. Defaults to the
+   * `ah-rest-server` route `/api/v1/plugin/frames` (proxied to the access-point
+   * daemon in production). Overridable so a deployment — or an e2e harness whose
+   * plugin host runs out-of-process — can point the browser at wherever the host
+   * serves frames. Only consulted when {@link experimentalPlugins} is on.
+   */
+  pluginFramesUrl?: string;
+  /**
+   * The URL the plugin panel runtime POSTs `contribution/event`s to (the
+   * LiveView round-trip). Defaults to `/api/v1/plugin/events`. Overridable
+   * alongside {@link pluginFramesUrl}; only consulted when the flag is on.
+   */
+  pluginEventsUrl?: string;
+  /**
+   * The SSE URL the dashboard inbox subscribes to for host-ordered plugin
+   * `inbox-item` card snapshots (Plugin-Framework X7b). Defaults to the
+   * `ah-rest-server` route `/api/v1/plugin/inbox`. Overridable so an e2e harness
+   * whose plugin host runs out-of-process can point the browser at it. Only
+   * consulted when {@link experimentalPlugins} is on.
+   */
+  pluginInboxUrl?: string;
+  /**
+   * The SSE URL the per-user activity feed subscribes to for host-ordered,
+   * host-sanitized plugin `activity-feed` card snapshots (Plugin-Framework X7b,
+   * COMMERCIAL-tier). Defaults to `/api/v1/plugin/activity`. Only consulted when
+   * {@link experimentalPlugins} is on AND the deployment is commercial
+   * ({@link commercialAnalytics}); on OSS the payload is never fetched.
+   */
+  pluginActivityUrl?: string;
+  /**
    * Stripe publishable key for the hosted billing UI (M7). Surfaced by the
    * access point so the subscription page can initialise Stripe.js / Elements
    * for the add-payment-method flow. Absent when Stripe is not configured, in
@@ -130,6 +173,7 @@ const DEFAULT_CAPABILITIES: PlatformCapabilities = {
   commercialAnalytics: false,
   promptFeed: false,
   sessionSharingPolicy: false,
+  experimentalPlugins: false,
 };
 
 interface PlatformContextValue {

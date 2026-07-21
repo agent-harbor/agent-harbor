@@ -1,0 +1,166 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * LivePluginInbox — the dashboard Input-Required inbox surface for plugin
+ * `inbox-item` contributions (Plugin-Framework X7b, OSS tier).
+ *
+ * The host owns everything here: a plugin only ever supplies typed item DATA
+ * (title, urgency, the closed `actions[]` vocabulary), never markup. This
+ * component subscribes to the host's `plugin.inbox.state` SSE stream (a
+ * host-ORDERED card snapshot — urgency desc, agent-before-plugin, ts asc) and
+ * renders each card from typed fields, source-attributed so plugin items are
+ * visibly distinct from agent task cards. An action click round-trips to the host
+ * as a `contribution/event`; the host applies the action's terminal semantics
+ * (dismiss/approve → the item drops out) and re-broadcasts the snapshot.
+ *
+ * Trust boundary: plugin code never runs in the browser — the browser only ever
+ * receives host-owned, typed card data. The whole surface only mounts behind
+ * `experimental.plugins`; with the flag off nothing here loads, connects, or
+ * renders.
+ */
+
+import { createSignal, onCleanup, onMount, For, Show } from 'solid-js';
+
+const INBOX_STATE_EVENT = 'plugin.inbox.state';
+
+interface InboxCardAction {
+  id: string;
+  label: string;
+  kind: 'open' | 'approve' | 'snooze' | 'dismiss';
+  href?: string;
+}
+
+interface InboxCard {
+  key: string;
+  contributionId: string;
+  itemId: string;
+  source: string;
+  isPlugin: boolean;
+  kind: string;
+  title: string;
+  body?: string;
+  urgency: string;
+  actions: InboxCardAction[];
+}
+
+export interface LivePluginInboxProps {
+  /** SSE endpoint for host-ordered `plugin.inbox.state` card snapshots. */
+  inboxUrl: string;
+  /** Endpoint the runtime POSTs inbox action `contribution/event`s to. */
+  eventsUrl: string;
+}
+
+const URGENCY_CLASS: Record<string, string> = {
+  critical: 'bg-red-500/20 text-red-400',
+  high: 'bg-amber-500/20 text-amber-400',
+  normal: 'bg-cyan-500/20 text-cyan-400',
+  low: 'bg-surface-hover text-muted',
+};
+
+export default function LivePluginInbox(props: LivePluginInboxProps) {
+  const [cards, setCards] = createSignal<InboxCard[]>([]);
+  const [connected, setConnected] = createSignal(false);
+  let source: EventSource | undefined;
+
+  const send = (card: InboxCard, action: InboxCardAction): void => {
+    void fetch(props.eventsUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contributionId: card.contributionId,
+        itemId: card.itemId,
+        actionId: action.id,
+        surface: 'web',
+        type: 'action',
+        name: action.id,
+      }),
+      credentials: 'omit',
+    }).catch(() => {
+      /* a transient event-post failure must never crash the WebUI */
+    });
+    // `open` additionally follows its link (host-declared navigation semantics).
+    if (action.kind === 'open' && action.href && typeof window !== 'undefined') {
+      window.open(action.href, '_blank', 'noopener');
+    }
+  };
+
+  onMount(() => {
+    if (typeof window === 'undefined' || typeof EventSource === 'undefined') return;
+    source = new EventSource(props.inboxUrl, { withCredentials: false });
+    source.addEventListener('open', () => setConnected(true));
+    source.addEventListener(INBOX_STATE_EVENT, (ev: MessageEvent) => {
+      try {
+        const payload = JSON.parse(ev.data) as { items: InboxCard[] };
+        setCards(Array.isArray(payload.items) ? payload.items : []);
+      } catch {
+        /* a malformed snapshot is dropped; the list keeps its last good state */
+      }
+    });
+  });
+
+  onCleanup(() => {
+    source?.close();
+    source = undefined;
+  });
+
+  return (
+    <section
+      class="flex flex-col gap-2 px-6 py-4"
+      data-testid="plugin-inbox"
+      data-plugin-inbox-connected={connected() ? 'true' : 'false'}
+    >
+      <Show when={cards().length > 0}>
+        <h2 class="text-[10px] font-bold uppercase tracking-wider text-muted">Input Required</h2>
+        <div class="flex flex-col gap-2" data-testid="plugin-inbox-list">
+          <For each={cards()}>
+            {card => (
+              <article
+                class="rounded-lg border border-bdr bg-surface-page px-3 py-2.5"
+                data-testid="plugin-inbox-card"
+                data-plugin-inbox-source={card.source}
+                data-plugin-inbox-kind={card.kind}
+                data-plugin-inbox-item={card.itemId}
+                data-plugin-inbox-attributed={card.isPlugin ? 'plugin' : 'agent'}
+              >
+                <div class="mb-1 flex items-center gap-1.5">
+                  <span
+                    class={`rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${URGENCY_CLASS[card.urgency] ?? URGENCY_CLASS['normal']}`}
+                  >
+                    {card.urgency}
+                  </span>
+                  <span
+                    class="rounded bg-surface-hover px-1.5 py-0.5 text-[9px] text-secondary"
+                    data-testid="plugin-inbox-source-badge"
+                  >
+                    {card.isPlugin ? `plugin · ${card.source}` : 'agent'}
+                  </span>
+                </div>
+                <p class="text-[11px] leading-relaxed text-primary" data-testid="plugin-inbox-title">
+                  {card.title}
+                </p>
+                <Show when={card.actions.length > 0}>
+                  <div class="mt-2 flex flex-wrap gap-1.5">
+                    <For each={card.actions}>
+                      {action => (
+                        <button
+                          type="button"
+                          class="rounded bg-surface-hover px-2 py-1 text-[9px] text-secondary hover:text-primary"
+                          data-ah-inbox-action={action.id}
+                          data-ah-inbox-action-kind={action.kind}
+                          onClick={() => send(card, action)}
+                        >
+                          {action.label}
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+              </article>
+            )}
+          </For>
+        </div>
+      </Show>
+    </section>
+  );
+}

@@ -1,0 +1,12 @@
+{
+  "repos": [{ "owner": "acme", "name": "tools" }],
+  "commits": [
+    { "sha": "t1", "author": { "login": "heidi", "kind": "human" }, "created": "2026-07-14T09:00:00Z", "landed": "2026-07-14T12:00:00Z" }
+  ],
+  "prs": [
+    { "index": 7, "title": "CLI polish", "url": "https://gitea.example.com/acme/tools/pulls/7", "poster": { "login": "heidi", "kind": "human" }, "merged": true, "merged_at": "2026-07-14T12:00:00Z", "review_requested_at": "2026-07-14T09:30:00Z" }
+  ],
+  "reviews": [
+    { "pr": 7, "user": { "login": "ivan", "kind": "human" }, "verdict": "approved", "at": "2026-07-14T11:00:00Z" }
+  ]
+}

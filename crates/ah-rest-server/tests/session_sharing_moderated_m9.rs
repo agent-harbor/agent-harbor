@@ -20,6 +20,7 @@
 //! - `test_drive_capped_to_suggest_without_task_steer`
 //! - `test_auto_approval_follows_answering_policy_and_role`
 //! - `e2e_agent_collaborator_advisor_routes_to_approval_queue`
+//! - `test_batch_suggestion_decisions_are_isolated_to_requested_session`
 //!
 //! @tag session-sharing
 //! @tag multi-participant
@@ -28,13 +29,18 @@
 //! @spec specs/Public/Session-Sharing.milestones.org
 
 use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::TenantContext;
 use ah_rest_api_contract::sharing::MintShareRequest;
 use ah_rest_api_contract::suggestions::{
-    ApproveSuggestionRequest, DismissSuggestionRequest, SubmitSuggestionRequest, SuggestionStatus,
+    ApproveSuggestionRequest, BatchResolveRequest, DismissSuggestionRequest,
+    SubmitSuggestionRequest, SuggestionStatus,
 };
 use ah_rest_api_contract::{
     CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
@@ -44,8 +50,8 @@ use ah_rest_server::ServerConfig;
 use ah_rest_server::dependencies::{DefaultServerDependencies, TaskController};
 use ah_rest_server::grantee_resolver::StubGranteeResolver;
 use ah_rest_server::handlers::suggestions::{
-    InboundAgentMessageRequest, approve_suggestion, dismiss_suggestion, list_suggestions,
-    post_agent_message, submit_suggestion,
+    InboundAgentMessageRequest, approve_suggestion, approve_suggestions_batch, dismiss_suggestion,
+    dismiss_suggestions_batch, list_suggestions, post_agent_message, submit_suggestion,
 };
 use ah_rest_server::middleware::tenant::RequestPrincipal;
 use ah_rest_server::state::AppState;
@@ -57,6 +63,48 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::{Extension, Json};
 use serde_json::Value;
+
+/// Per-test diagnostic log.  Successful runs stay quiet; a panic reports the
+/// path and size while preserving every recorded request and response.
+struct TestLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(test_name: &str) -> Self {
+        let dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/ah-rest-server");
+        fs::create_dir_all(&dir).expect("create test log directory");
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before UNIX_EPOCH")
+            .as_nanos();
+        let path = dir.join(format!("{test_name}-{}-{stamp}.log", std::process::id()));
+        let file = File::create(&path).expect("create test log");
+        Self { path, file }
+    }
+
+    fn record(&mut self, message: impl std::fmt::Display) {
+        writeln!(self.file, "{message}").expect("write test log");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        let _ = self.file.flush();
+        if std::thread::panicking() {
+            let size = self.file.metadata().map(|m| m.len()).unwrap_or(0);
+            let stderr = io::stderr();
+            let mut stderr = stderr.lock();
+            let _ = writeln!(
+                stderr,
+                "test failed; log: {} ({size} bytes)",
+                self.path.display()
+            );
+        }
+    }
+}
 
 /// A recording live-delivery backend: captures every `inject_message` per
 /// session id so the test can prove exactly what reaches (and does NOT reach)
@@ -259,6 +307,21 @@ async fn list_pending(
     )
     .await
     .expect("list");
+    resp.suggestions
+}
+
+async fn list_all(
+    state: &AppState,
+    session_id: &str,
+) -> Vec<ah_rest_api_contract::suggestions::Suggestion> {
+    let Json(resp) = list_suggestions(
+        Extension(TenantContext::default()),
+        State(state.clone()),
+        Path(session_id.to_string()),
+        Query(HashMap::from([("status".to_string(), "all".to_string())])),
+    )
+    .await
+    .expect("list all");
     resp.suggestions
 }
 
@@ -632,6 +695,149 @@ async fn e2e_agent_collaborator_advisor_routes_to_approval_queue() {
             .any(|m| m.contains("build passed on windows")),
         "a granted, non-advisory peer message delivers directly"
     );
+}
+
+/// Batch decisions preserve request order, deliver only approvals, tolerate
+/// per-item failures, and never mutate a proposal owned by another session.
+#[tokio::test]
+async fn test_batch_suggestion_decisions_are_isolated_to_requested_session() {
+    let mut log = TestLog::new("test_batch_suggestion_decisions_are_isolated_to_requested_session");
+    let (state, controller, stub) = build_state().await;
+    stub.set_authority(StubGranteeResolver::authenticated_authority(false));
+    let session_id = create_running_session(&state).await;
+    let other_session_id = create_running_session(&state).await;
+    log.record(format!(
+        "session={session_id} other_session={other_session_id}"
+    ));
+
+    let token = mint_grant(
+        &state,
+        &session_id,
+        serde_json::json!({ "mode": "suggest", "scope": "org_members" }),
+    )
+    .await;
+    let other_token = mint_grant(
+        &state,
+        &other_session_id,
+        serde_json::json!({ "mode": "suggest", "scope": "org_members" }),
+    )
+    .await;
+
+    let mut submitted = Vec::new();
+    for body in ["approve first", "approve second", "dismiss third"] {
+        let (_, response) = submit(
+            &state,
+            &session_id,
+            Some(&token),
+            suggester_headers("carol"),
+            body,
+            Some("Carol"),
+        )
+        .await
+        .expect("submit batch candidate");
+        log.record(format!(
+            "submitted id={} body={body:?}",
+            response.suggestion.id
+        ));
+        submitted.push(response.suggestion);
+    }
+    let (_, other) = submit(
+        &state,
+        &other_session_id,
+        Some(&other_token),
+        suggester_headers("mallory"),
+        "must remain pending",
+        Some("Mallory"),
+    )
+    .await
+    .expect("submit other-session candidate");
+    log.record(format!("other_session_suggestion={}", other.suggestion.id));
+
+    let approve_ids = vec![
+        submitted[0].id.clone(),
+        submitted[1].id.clone(),
+        "missing-approve-id".to_string(),
+    ];
+    let Json(approved) = approve_suggestions_batch(
+        Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
+        State(state.clone()),
+        Path(session_id.clone()),
+        approver_headers("alice", "Alice"),
+        Json(BatchResolveRequest {
+            ids: approve_ids.clone(),
+            reason: None,
+        }),
+    )
+    .await
+    .expect("batch approve");
+    log.record(format!("approve_response={approved:?}"));
+
+    assert_eq!(
+        approved.resolved.iter().map(|s| &s.id).collect::<Vec<_>>(),
+        approve_ids[..2].iter().collect::<Vec<_>>(),
+        "successful approvals retain request order"
+    );
+    assert!(approved.resolved.iter().all(|s| s.status == SuggestionStatus::Approved));
+    assert_eq!(approved.failed.len(), 1);
+    assert_eq!(approved.failed[0].id, "missing-approve-id");
+
+    let injected = controller.injected_for(&session_id);
+    log.record(format!("delivered_after_approve={injected:?}"));
+    assert_eq!(injected.len(), 2, "each approved item is delivered once");
+    assert!(injected[0].contains("approve first"));
+    assert!(injected[1].contains("approve second"));
+
+    let dismiss_ids = vec![
+        submitted[2].id.clone(),
+        other.suggestion.id.clone(),
+        "missing-dismiss-id".to_string(),
+    ];
+    let Json(dismissed) = dismiss_suggestions_batch(
+        Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
+        State(state.clone()),
+        Path(session_id.clone()),
+        approver_headers("alice", "Alice"),
+        Json(BatchResolveRequest {
+            ids: dismiss_ids.clone(),
+            reason: Some("not selected".to_string()),
+        }),
+    )
+    .await
+    .expect("batch dismiss");
+    log.record(format!("dismiss_response={dismissed:?}"));
+
+    assert_eq!(dismissed.resolved.len(), 1);
+    assert_eq!(dismissed.resolved[0].id, submitted[2].id);
+    assert_eq!(dismissed.resolved[0].status, SuggestionStatus::Dismissed);
+    assert_eq!(
+        dismissed.resolved[0].reason.as_deref(),
+        Some("not selected")
+    );
+    assert_eq!(
+        dismissed.failed.iter().map(|failure| &failure.id).collect::<Vec<_>>(),
+        dismiss_ids[1..].iter().collect::<Vec<_>>(),
+        "cross-session and unknown ids are reported in request order"
+    );
+
+    let other_rows = list_all(&state, &other_session_id).await;
+    log.record(format!("other_session_after_dismiss={other_rows:?}"));
+    let untouched = other_rows
+        .iter()
+        .find(|suggestion| suggestion.id == other.suggestion.id)
+        .expect("other-session suggestion remains visible");
+    assert_eq!(
+        untouched.status,
+        SuggestionStatus::Pending,
+        "a cross-session id must be rejected before any state transition"
+    );
+    assert_eq!(
+        controller.injected_for(&session_id).len(),
+        2,
+        "dismissed and failed items are never delivered"
+    );
+    assert!(controller.injected_for(&other_session_id).is_empty());
 }
 
 // ── Scenario: propose → edit → submit (moderated driving) ────────────────────

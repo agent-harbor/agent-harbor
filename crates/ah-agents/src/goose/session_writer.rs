@@ -560,7 +560,8 @@ impl GooseSessionWriter {
         })
     }
 
-    /// Read `(session_id, Vec<(role, content_json)>)` from a goose `sessions.db`.
+    /// Read the session identifier, working directory, and ordered messages
+    /// from a goose `sessions.db`.
     /// Used by [`Self::trim_session_file`] / [`Self::inject_message`] to rebuild
     /// a database from an existing one.
     fn read_database(db_bytes: &[u8]) -> AhResult<GooseDbContents> {

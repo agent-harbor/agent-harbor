@@ -306,7 +306,11 @@ test.describe('Complete REST M12 Session Time Travel', () => {
 
       const marker = page.getByTestId(`moment-marker-${midpoint.id}`);
       await expect(marker).toBeVisible();
-      expect(await marker.evaluate(element => (element as HTMLButtonElement).disabled)).toBe(false);
+      // The scrubber renders from `resource.latest` while a client-side
+      // timeline request may still be settling. Its markers intentionally stay
+      // disabled during that transition, so wait for the product's interactive
+      // readiness state before exercising the same enabled-state requirement.
+      await expect(marker).toBeEnabled();
       await marker.evaluate(element =>
         element.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })),
       );

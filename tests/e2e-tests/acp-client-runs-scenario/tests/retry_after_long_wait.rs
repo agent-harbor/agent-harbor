@@ -45,7 +45,6 @@
 
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::native_tui_harness::NativeTuiHarnessBuilder;
-use acp_client_runs_scenario::port_allocator::allocate_port;
 use acp_client_runs_scenario::proxy_handle::ProxyHandle;
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness};
 use anyhow::{Context as AnyhowContext, Result};
@@ -190,12 +189,11 @@ async fn probe_proxy_honors_upstream_retry_after_direct_http() -> Result<()> {
     let middle_log = temp_dir.path().join("middle-requests.jsonl");
 
     // Upstream.
-    let upstream_port = allocate_port().await?;
     let mut upstream_cmd = Command::new("llm-api-proxy");
     upstream_cmd
         .arg("test-server")
         .arg("--port")
-        .arg(upstream_port.to_string())
+        .arg("0")
         .arg("--scenario-file")
         .arg(&scenario_path)
         .arg("--agent-type")
@@ -204,13 +202,14 @@ async fn probe_proxy_honors_upstream_retry_after_direct_http() -> Result<()> {
         .arg(&upstream_log)
         .arg("--log-body")
         .arg("--log-responses");
-    let upstream = ProxyHandle::spawn(upstream_cmd, upstream_port, scenario_path.clone()).await?;
+    let upstream = ProxyHandle::spawn(upstream_cmd, 0, scenario_path.clone()).await?;
     upstream.wait_ready().await?;
+    let upstream_port = upstream.port();
     info!("Upstream proxy ready on port {upstream_port}");
 
     // Middle.
-    let middle_port = allocate_port().await?;
-    let middle = spawn_middle_proxy(middle_port, scenario_path.clone(), &middle_log).await?;
+    let middle = spawn_middle_proxy(0, scenario_path.clone(), &middle_log).await?;
+    let middle_port = middle.port();
     info!("Middle proxy ready on port {middle_port}");
 
     register_session_route(middle_port, upstream_port).await?;
@@ -348,12 +347,11 @@ async fn probe_retry_after_30s_tolerates_ttfb() -> Result<()> {
     let middle_log = temp_dir.path().join("middle-requests.jsonl");
 
     // ── Upstream proxy: test-server mode, serves the scenario. ────────────
-    let upstream_port = allocate_port().await?;
     let mut upstream_cmd = Command::new("llm-api-proxy");
     upstream_cmd
         .arg("test-server")
         .arg("--port")
-        .arg(upstream_port.to_string())
+        .arg("0")
         .arg("--scenario-file")
         .arg(&scenario_path)
         .arg("--agent-type")
@@ -363,13 +361,14 @@ async fn probe_retry_after_30s_tolerates_ttfb() -> Result<()> {
         .arg("--log-headers")
         .arg("--log-body")
         .arg("--log-responses");
-    let upstream = ProxyHandle::spawn(upstream_cmd, upstream_port, scenario_path.clone()).await?;
+    let upstream = ProxyHandle::spawn(upstream_cmd, 0, scenario_path.clone()).await?;
     upstream.wait_ready().await?;
+    let upstream_port = upstream.port();
     info!("Upstream proxy ready on port {upstream_port}");
 
     // ── Middle proxy: production routing path (with new overload retry). ──
-    let middle_port = allocate_port().await?;
-    let middle = spawn_middle_proxy(middle_port, scenario_path.clone(), &middle_log).await?;
+    let middle = spawn_middle_proxy(0, scenario_path.clone(), &middle_log).await?;
+    let middle_port = middle.port();
     info!("Middle proxy ready on port {middle_port}");
 
     // Register a session route on the middle proxy so the harness's baked

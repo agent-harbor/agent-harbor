@@ -40,7 +40,6 @@
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::native_tui_harness::write_claude_onboarding_skip;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
-use acp_client_runs_scenario::port_allocator::allocate_port;
 use ah_agents::claude_code::{ClaudeContent, ClaudeContentBlock, ClaudeSessionEntry};
 use ah_agents::gemini_session::GeminiSessionWriter;
 use ah_agents::goose::GooseSessionWriter;
@@ -2378,7 +2377,6 @@ async fn run_resume_from_ahr_claude_code_impl(
         );
     }
 
-    let port = allocate_port().await?;
     let request_log = resume_dir.path().join("captured-requests.jsonl");
 
     let mut orchestrator = TestOrchestrator::new()
@@ -2389,7 +2387,7 @@ async fn run_resume_from_ahr_claude_code_impl(
     let proxy = orchestrator
         .spawn_proxy_for_agent_with_options(
             &resume_scenario_path,
-            port,
+            0,
             AgentType::ClaudeCode,
             None,
             Some(request_log.as_path()),
@@ -2607,7 +2605,6 @@ async fn run_resume_from_ahr_codex_impl(
         );
     }
 
-    let port = allocate_port().await?;
     let request_log = resume_dir.path().join("captured-requests.jsonl");
 
     let mut orchestrator = TestOrchestrator::new()
@@ -2618,7 +2615,7 @@ async fn run_resume_from_ahr_codex_impl(
     let proxy = orchestrator
         .spawn_proxy_for_agent_with_options(
             &resume_scenario_path,
-            port,
+            0,
             AgentType::Codex,
             None,
             Some(request_log.as_path()),
@@ -2982,7 +2979,6 @@ async fn run_resume_from_ahr_goose_impl(
         );
     }
 
-    let port = allocate_port().await?;
     let request_log = resume_dir.path().join("captured-requests.jsonl");
 
     let mut orchestrator = TestOrchestrator::new()
@@ -2993,7 +2989,7 @@ async fn run_resume_from_ahr_goose_impl(
     let proxy = orchestrator
         .spawn_proxy_for_agent_with_options(
             &resume_scenario_path,
-            port,
+            0,
             AgentType::Goose,
             None,
             Some(request_log.as_path()),
@@ -3420,7 +3416,6 @@ async fn run_resume_from_ahr_opencode_impl(
         );
     }
 
-    let port = allocate_port().await?;
     let request_log = resume_dir.path().join("captured-requests.jsonl");
 
     let mut orchestrator = TestOrchestrator::new()
@@ -3431,7 +3426,7 @@ async fn run_resume_from_ahr_opencode_impl(
     let proxy = orchestrator
         .spawn_proxy_for_agent_with_options(
             &resume_scenario_path,
-            port,
+            0,
             AgentType::OpenCode,
             None,
             Some(request_log.as_path()),
@@ -3937,7 +3932,6 @@ async fn run_resume_from_ahr_gemini_impl(
         );
     }
 
-    let port = allocate_port().await?;
     let request_log = resume_dir.path().join("captured-requests.jsonl");
 
     let mut orchestrator = TestOrchestrator::new()
@@ -3948,7 +3942,7 @@ async fn run_resume_from_ahr_gemini_impl(
     let proxy = orchestrator
         .spawn_proxy_for_agent_with_options(
             &resume_scenario_path,
-            port,
+            0,
             AgentType::Gemini,
             None,
             Some(request_log.as_path()),
@@ -4328,7 +4322,6 @@ async fn run_resume_from_ahr_qwen_impl(
         );
     }
 
-    let port = allocate_port().await?;
     let request_log = resume_dir.path().join("captured-requests.jsonl");
 
     let mut orchestrator = TestOrchestrator::new()
@@ -4339,7 +4332,7 @@ async fn run_resume_from_ahr_qwen_impl(
     let proxy = orchestrator
         .spawn_proxy_for_agent_with_options(
             &resume_scenario_path,
-            port,
+            0,
             AgentType::Qwen,
             None,
             Some(request_log.as_path()),
@@ -4517,7 +4510,6 @@ async fn e2e_grok_resume_from_checkpoint() -> Result<()> {
         );
     }
 
-    let port = allocate_port().await?;
     let request_log = resume_dir.path().join("captured-requests.jsonl");
 
     let mut orchestrator = TestOrchestrator::new()
@@ -4528,7 +4520,7 @@ async fn e2e_grok_resume_from_checkpoint() -> Result<()> {
     let proxy = orchestrator
         .spawn_proxy_for_agent_with_options(
             &resume_scenario_path,
-            port,
+            0,
             AgentType::Grok,
             None,
             Some(request_log.as_path()),

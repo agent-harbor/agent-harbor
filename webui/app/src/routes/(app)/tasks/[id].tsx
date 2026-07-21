@@ -1269,6 +1269,18 @@ export default function TaskDetailsPage() {
     return events;
   });
 
+  // Bind the event array to the resource that produced it. `link_spans` and
+  // several durable timeline projections intentionally omit a session ID, so
+  // the consumer cannot safely infer ownership from event contents alone when
+  // focus changes before the replacement resource value arrives.
+  const initialActivityEventsOwnerSessionId = createMemo((): string | undefined => {
+    const focusedId = focusedSessionId();
+    if (!focusedId) return undefined;
+    const timelineOwnsBatch = sessionTimelineData.latest?.sessionId === focusedId;
+    const taskOwnsBatch = task()?.id === focusedId;
+    return timelineOwnsBatch || taskOwnsBatch ? focusedId : undefined;
+  });
+
   // Session-Analytics M4: derive the Task Details header health chips.
   //
   // - changes-recorded + disk footprint come from the fs-snapshots endpoint
@@ -2212,6 +2224,7 @@ export default function TaskDetailsPage() {
                       sessionId={focusedSessionId()!}
                       sessionStatus={focusedSessionStatus()!}
                       initialEvents={initialActivityEvents}
+                      initialEventsOwnerSessionId={initialActivityEventsOwnerSessionId}
                       class="min-h-0 flex-1"
                       onHeroStop={handleStopFocusedSession}
                       onSessionTerminal={() =>

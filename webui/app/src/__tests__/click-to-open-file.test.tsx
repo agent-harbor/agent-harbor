@@ -50,7 +50,7 @@ function linkSpansEvent(
   return {
     type: 'link_spans',
     source: 0,
-    timestamp: 1_752_400_000_000,
+    timestamp: 1_784_023_200_000,
     spans: spans.map(s => ({
       kind: 0,
       start: s.start,

@@ -192,14 +192,14 @@ impl ResourceIntent {
 /// Operates over an [`AnyPool`] (SQLite locally, PostgreSQL in the HA fleet)
 /// exactly like the other durable stores in this crate.
 #[derive(Clone)]
-pub struct ResourceIntentStore<'a> {
-    pool: &'a AnyPool,
+pub struct ResourceIntentStore {
+    pool: AnyPool,
 }
 
-impl<'a> ResourceIntentStore<'a> {
+impl ResourceIntentStore {
     /// Create a new store over the given pool.
-    pub fn new(pool: &'a AnyPool) -> Self {
-        Self { pool }
+    pub fn new(pool: &AnyPool) -> Self {
+        Self { pool: pool.clone() }
     }
 
     /// Commit the branch (ownership root) row if it does not already exist.
@@ -208,9 +208,9 @@ impl<'a> ResourceIntentStore<'a> {
     /// resource intent (branch-before-resource). Re-calling it for an existing
     /// branch refreshes `last_seen` without disturbing `created_at`.
     pub async fn ensure_branch(&self, branch_id: &str) -> Result<()> {
-        let now = db_now(self.pool).await?;
+        let now = db_now(&self.pool).await?;
         let sql = portable(
-            self.pool,
+            &self.pool,
             r#"
             INSERT INTO resource_branches (id, created_at, last_seen)
             VALUES (?, ?, ?)
@@ -222,7 +222,7 @@ impl<'a> ResourceIntentStore<'a> {
             .bind(branch_id)
             .bind(&now)
             .bind(&now)
-            .execute(self.pool)
+            .execute(&self.pool)
             .await?;
         Ok(())
     }
@@ -230,11 +230,11 @@ impl<'a> ResourceIntentStore<'a> {
     /// Whether the branch (ownership root) has been committed.
     pub async fn branch_exists(&self, branch_id: &str) -> Result<bool> {
         let sql = portable(
-            self.pool,
+            &self.pool,
             "SELECT 1 FROM resource_branches WHERE id = ? LIMIT 1",
         )
         .await?;
-        Ok(sqlx::query(&sql).bind(branch_id).fetch_optional(self.pool).await?.is_some())
+        Ok(sqlx::query(&sql).bind(branch_id).fetch_optional(&self.pool).await?.is_some())
     }
 
     /// **R1: persist intent before allocation.** Commit a `creating`-state
@@ -258,11 +258,11 @@ impl<'a> ResourceIntentStore<'a> {
         }
 
         let id = uuid::Uuid::new_v4().to_string();
-        let now = db_now(self.pool).await?;
+        let now = db_now(&self.pool).await?;
         // Idempotent by token: a re-issue with the same token is a no-op insert,
         // so no second intent row is ever created.
         let insert = portable(
-            self.pool,
+            &self.pool,
             r#"
             INSERT INTO resource_intents (
                 id, branch_id, provider, resource_kind, planned_name,
@@ -282,7 +282,7 @@ impl<'a> ResourceIntentStore<'a> {
             .bind(&plan.idempotency_token)
             .bind(&now)
             .bind(&now)
-            .execute(self.pool)
+            .execute(&self.pool)
             .await?;
 
         // Return whichever row now owns the token (freshly inserted, or the
@@ -295,9 +295,9 @@ impl<'a> ResourceIntentStore<'a> {
     /// **R2: record the association as soon as it is known.** Write the resolved
     /// substrate identity back to the intent row and advance it to `running`.
     pub async fn record_identity(&self, intent_id: &str, identity: &str) -> Result<ResourceIntent> {
-        let now = db_now(self.pool).await?;
+        let now = db_now(&self.pool).await?;
         let sql = portable(
-            self.pool,
+            &self.pool,
             r#"
             UPDATE resource_intents
             SET resource_identity = ?, state = 'running', last_seen = ?
@@ -309,7 +309,7 @@ impl<'a> ResourceIntentStore<'a> {
             .bind(identity)
             .bind(&now)
             .bind(intent_id)
-            .execute(self.pool)
+            .execute(&self.pool)
             .await?;
         if result.rows_affected() == 0 {
             return Err(Error::generic(format!(
@@ -395,9 +395,9 @@ impl<'a> ResourceIntentStore<'a> {
         intent_id: &str,
         state: ResourceIntentState,
     ) -> Result<ResourceIntent> {
-        let now = db_now(self.pool).await?;
+        let now = db_now(&self.pool).await?;
         let sql = portable(
-            self.pool,
+            &self.pool,
             "UPDATE resource_intents SET state = ?, last_seen = ? WHERE id = ?",
         )
         .await?;
@@ -405,7 +405,7 @@ impl<'a> ResourceIntentStore<'a> {
             .bind(state.as_db_str())
             .bind(&now)
             .bind(intent_id)
-            .execute(self.pool)
+            .execute(&self.pool)
             .await?;
         if result.rows_affected() == 0 {
             return Err(Error::generic(format!(
@@ -419,30 +419,30 @@ impl<'a> ResourceIntentStore<'a> {
 
     /// Fetch a single intent by id.
     pub async fn get(&self, intent_id: &str) -> Result<Option<ResourceIntent>> {
-        let sql = portable(self.pool, &format!("{SELECT_INTENT} WHERE id = ?")).await?;
-        let row = sqlx::query(&sql).bind(intent_id).fetch_optional(self.pool).await?;
+        let sql = portable(&self.pool, &format!("{SELECT_INTENT} WHERE id = ?")).await?;
+        let row = sqlx::query(&sql).bind(intent_id).fetch_optional(&self.pool).await?;
         row.as_ref().map(map_intent_row).transpose()
     }
 
     /// Fetch a single intent by its idempotency token.
     pub async fn get_by_token(&self, token: &str) -> Result<Option<ResourceIntent>> {
         let sql = portable(
-            self.pool,
+            &self.pool,
             &format!("{SELECT_INTENT} WHERE idempotency_token = ?"),
         )
         .await?;
-        let row = sqlx::query(&sql).bind(token).fetch_optional(self.pool).await?;
+        let row = sqlx::query(&sql).bind(token).fetch_optional(&self.pool).await?;
         row.as_ref().map(map_intent_row).transpose()
     }
 
     /// List every intent for a branch, oldest first.
     pub async fn list_for_branch(&self, branch_id: &str) -> Result<Vec<ResourceIntent>> {
         let sql = portable(
-            self.pool,
+            &self.pool,
             &format!("{SELECT_INTENT} WHERE branch_id = ? ORDER BY created_at ASC, id ASC"),
         )
         .await?;
-        let rows = sqlx::query(&sql).bind(branch_id).fetch_all(self.pool).await?;
+        let rows = sqlx::query(&sql).bind(branch_id).fetch_all(&self.pool).await?;
         rows.iter().map(map_intent_row).collect()
     }
 
@@ -452,7 +452,7 @@ impl<'a> ResourceIntentStore<'a> {
     /// are excluded (their lifecycle is closed). Oldest first.
     pub async fn list_active(&self, provider: ResourceProvider) -> Result<Vec<ResourceIntent>> {
         let sql = portable(
-            self.pool,
+            &self.pool,
             &format!(
                 "{SELECT_INTENT} WHERE provider = ? \
                  AND state IN ('creating', 'running', 'terminating') \
@@ -460,7 +460,7 @@ impl<'a> ResourceIntentStore<'a> {
             ),
         )
         .await?;
-        let rows = sqlx::query(&sql).bind(provider.as_db_str()).fetch_all(self.pool).await?;
+        let rows = sqlx::query(&sql).bind(provider.as_db_str()).fetch_all(&self.pool).await?;
         rows.iter().map(map_intent_row).collect()
     }
 
@@ -471,13 +471,13 @@ impl<'a> ResourceIntentStore<'a> {
     /// not reconcile passes — see [`ensure_branch`](Self::ensure_branch)), so
     /// the salvage window can still expire for a genuinely abandoned branch.
     pub async fn renew_last_seen(&self, intent_id: &str) -> Result<()> {
-        let now = db_now(self.pool).await?;
+        let now = db_now(&self.pool).await?;
         let sql = portable(
-            self.pool,
+            &self.pool,
             "UPDATE resource_intents SET last_seen = ? WHERE id = ?",
         )
         .await?;
-        sqlx::query(&sql).bind(&now).bind(intent_id).execute(self.pool).await?;
+        sqlx::query(&sql).bind(&now).bind(intent_id).execute(&self.pool).await?;
         Ok(())
     }
 
@@ -487,11 +487,11 @@ impl<'a> ResourceIntentStore<'a> {
     /// an owner that is gone/abandoned, and is reaped (§4).
     pub async fn branch_last_seen(&self, branch_id: &str) -> Result<Option<String>> {
         let sql = portable(
-            self.pool,
+            &self.pool,
             "SELECT last_seen FROM resource_branches WHERE id = ? LIMIT 1",
         )
         .await?;
-        let row = sqlx::query(&sql).bind(branch_id).fetch_optional(self.pool).await?;
+        let row = sqlx::query(&sql).bind(branch_id).fetch_optional(&self.pool).await?;
         match row {
             Some(r) => Ok(Some(r.try_get::<String, _>("last_seen")?)),
             None => Ok(None),
@@ -504,11 +504,11 @@ impl<'a> ResourceIntentStore<'a> {
     /// `last_seen` ascending (least-recently-active first).
     pub async fn list_branches(&self) -> Result<Vec<BranchRecord>> {
         let sql = portable(
-            self.pool,
+            &self.pool,
             "SELECT id, created_at, last_seen FROM resource_branches ORDER BY last_seen ASC",
         )
         .await?;
-        let rows = sqlx::query(&sql).fetch_all(self.pool).await?;
+        let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
         rows.iter()
             .map(|r| {
                 Ok(BranchRecord {

@@ -1,0 +1,614 @@
+{
+  "counters": [
+    {
+      "bucket": "model=claude-opus",
+      "metric": "model_requests",
+      "scope_id": "",
+      "scope_tier": "global",
+      "value": 4
+    },
+    {
+      "bucket": "model=claude-sonnet",
+      "metric": "model_requests",
+      "scope_id": "",
+      "scope_tier": "global",
+      "value": 2
+    },
+    {
+      "bucket": "model=gpt-5",
+      "metric": "model_requests",
+      "scope_id": "",
+      "scope_tier": "global",
+      "value": 2
+    },
+    {
+      "bucket": "",
+      "metric": "non_idle_ms",
+      "scope_id": "",
+      "scope_tier": "global",
+      "value": 40000
+    },
+    {
+      "bucket": "input",
+      "metric": "tokens",
+      "scope_id": "",
+      "scope_tier": "global",
+      "value": 2428
+    },
+    {
+      "bucket": "output",
+      "metric": "tokens",
+      "scope_id": "",
+      "scope_tier": "global",
+      "value": 503
+    },
+    {
+      "bucket": "model=claude-opus",
+      "metric": "model_requests",
+      "scope_id": "core",
+      "scope_tier": "project",
+      "value": 2
+    },
+    {
+      "bucket": "model=claude-sonnet",
+      "metric": "model_requests",
+      "scope_id": "core",
+      "scope_tier": "project",
+      "value": 2
+    },
+    {
+      "bucket": "",
+      "metric": "non_idle_ms",
+      "scope_id": "core",
+      "scope_tier": "project",
+      "value": 20000
+    },
+    {
+      "bucket": "input",
+      "metric": "tokens",
+      "scope_id": "core",
+      "scope_tier": "project",
+      "value": 1382
+    },
+    {
+      "bucket": "output",
+      "metric": "tokens",
+      "scope_id": "core",
+      "scope_tier": "project",
+      "value": 249
+    },
+    {
+      "bucket": "model=claude-opus",
+      "metric": "model_requests",
+      "scope_id": "webui",
+      "scope_tier": "project",
+      "value": 2
+    },
+    {
+      "bucket": "model=gpt-5",
+      "metric": "model_requests",
+      "scope_id": "webui",
+      "scope_tier": "project",
+      "value": 2
+    },
+    {
+      "bucket": "",
+      "metric": "non_idle_ms",
+      "scope_id": "webui",
+      "scope_tier": "project",
+      "value": 20000
+    },
+    {
+      "bucket": "input",
+      "metric": "tokens",
+      "scope_id": "webui",
+      "scope_tier": "project",
+      "value": 1046
+    },
+    {
+      "bucket": "output",
+      "metric": "tokens",
+      "scope_id": "webui",
+      "scope_tier": "project",
+      "value": 254
+    },
+    {
+      "bucket": "model=claude-opus",
+      "metric": "model_requests",
+      "scope_id": "s1",
+      "scope_tier": "session",
+      "value": 2
+    },
+    {
+      "bucket": "",
+      "metric": "non_idle_ms",
+      "scope_id": "s1",
+      "scope_tier": "session",
+      "value": 10000
+    },
+    {
+      "bucket": "input",
+      "metric": "tokens",
+      "scope_id": "s1",
+      "scope_tier": "session",
+      "value": 679
+    },
+    {
+      "bucket": "output",
+      "metric": "tokens",
+      "scope_id": "s1",
+      "scope_tier": "session",
+      "value": 130
+    },
+    {
+      "bucket": "model=claude-sonnet",
+      "metric": "model_requests",
+      "scope_id": "s2",
+      "scope_tier": "session",
+      "value": 2
+    },
+    {
+      "bucket": "",
+      "metric": "non_idle_ms",
+      "scope_id": "s2",
+      "scope_tier": "session",
+      "value": 10000
+    },
+    {
+      "bucket": "input",
+      "metric": "tokens",
+      "scope_id": "s2",
+      "scope_tier": "session",
+      "value": 703
+    },
+    {
+      "bucket": "output",
+      "metric": "tokens",
+      "scope_id": "s2",
+      "scope_tier": "session",
+      "value": 119
+    },
+    {
+      "bucket": "model=claude-opus",
+      "metric": "model_requests",
+      "scope_id": "s3",
+      "scope_tier": "session",
+      "value": 2
+    },
+    {
+      "bucket": "",
+      "metric": "non_idle_ms",
+      "scope_id": "s3",
+      "scope_tier": "session",
+      "value": 10000
+    },
+    {
+      "bucket": "input",
+      "metric": "tokens",
+      "scope_id": "s3",
+      "scope_tier": "session",
+      "value": 445
+    },
+    {
+      "bucket": "output",
+      "metric": "tokens",
+      "scope_id": "s3",
+      "scope_tier": "session",
+      "value": 142
+    },
+    {
+      "bucket": "model=gpt-5",
+      "metric": "model_requests",
+      "scope_id": "s4",
+      "scope_tier": "session",
+      "value": 2
+    },
+    {
+      "bucket": "",
+      "metric": "non_idle_ms",
+      "scope_id": "s4",
+      "scope_tier": "session",
+      "value": 10000
+    },
+    {
+      "bucket": "input",
+      "metric": "tokens",
+      "scope_id": "s4",
+      "scope_tier": "session",
+      "value": 601
+    },
+    {
+      "bucket": "output",
+      "metric": "tokens",
+      "scope_id": "s4",
+      "scope_tier": "session",
+      "value": 112
+    }
+  ],
+  "samples": [
+    {
+      "bucket": "role=implementation;project=core",
+      "metric": "context_occupancy",
+      "scope_id": "",
+      "scope_tier": "global",
+      "timestamp": 3,
+      "value": 0.386
+    },
+    {
+      "bucket": "role=implementation;project=core",
+      "metric": "context_occupancy",
+      "scope_id": "",
+      "scope_tier": "global",
+      "timestamp": 103,
+      "value": 0.359
+    },
+    {
+      "bucket": "role=implementation;project=webui",
+      "metric": "context_occupancy",
+      "scope_id": "",
+      "scope_tier": "global",
+      "timestamp": 203,
+      "value": 0.214
+    },
+    {
+      "bucket": "role=implementation;project=webui",
+      "metric": "context_occupancy",
+      "scope_id": "",
+      "scope_tier": "global",
+      "timestamp": 303,
+      "value": 0.302
+    },
+    {
+      "bucket": "",
+      "metric": "idle_ms",
+      "scope_id": "",
+      "scope_tier": "global",
+      "timestamp": 4,
+      "value": 10000.0
+    },
+    {
+      "bucket": "",
+      "metric": "idle_ms",
+      "scope_id": "",
+      "scope_tier": "global",
+      "timestamp": 104,
+      "value": 10000.0
+    },
+    {
+      "bucket": "",
+      "metric": "idle_ms",
+      "scope_id": "",
+      "scope_tier": "global",
+      "timestamp": 204,
+      "value": 10000.0
+    },
+    {
+      "bucket": "",
+      "metric": "idle_ms",
+      "scope_id": "",
+      "scope_tier": "global",
+      "timestamp": 304,
+      "value": 10000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "scope_id": "",
+      "scope_tier": "global",
+      "timestamp": 0,
+      "value": 4000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "scope_id": "",
+      "scope_tier": "global",
+      "timestamp": 14,
+      "value": 6000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "scope_id": "",
+      "scope_tier": "global",
+      "timestamp": 100,
+      "value": 4000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "scope_id": "",
+      "scope_tier": "global",
+      "timestamp": 114,
+      "value": 6000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "scope_id": "",
+      "scope_tier": "global",
+      "timestamp": 200,
+      "value": 4000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "scope_id": "",
+      "scope_tier": "global",
+      "timestamp": 214,
+      "value": 6000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "scope_id": "",
+      "scope_tier": "global",
+      "timestamp": 300,
+      "value": 4000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "scope_id": "",
+      "scope_tier": "global",
+      "timestamp": 314,
+      "value": 6000.0
+    },
+    {
+      "bucket": "role=implementation;project=core",
+      "metric": "context_occupancy",
+      "scope_id": "core",
+      "scope_tier": "project",
+      "timestamp": 3,
+      "value": 0.386
+    },
+    {
+      "bucket": "role=implementation;project=core",
+      "metric": "context_occupancy",
+      "scope_id": "core",
+      "scope_tier": "project",
+      "timestamp": 103,
+      "value": 0.359
+    },
+    {
+      "bucket": "",
+      "metric": "idle_ms",
+      "scope_id": "core",
+      "scope_tier": "project",
+      "timestamp": 4,
+      "value": 10000.0
+    },
+    {
+      "bucket": "",
+      "metric": "idle_ms",
+      "scope_id": "core",
+      "scope_tier": "project",
+      "timestamp": 104,
+      "value": 10000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "scope_id": "core",
+      "scope_tier": "project",
+      "timestamp": 0,
+      "value": 4000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "scope_id": "core",
+      "scope_tier": "project",
+      "timestamp": 14,
+      "value": 6000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "scope_id": "core",
+      "scope_tier": "project",
+      "timestamp": 100,
+      "value": 4000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "scope_id": "core",
+      "scope_tier": "project",
+      "timestamp": 114,
+      "value": 6000.0
+    },
+    {
+      "bucket": "role=implementation;project=webui",
+      "metric": "context_occupancy",
+      "scope_id": "webui",
+      "scope_tier": "project",
+      "timestamp": 203,
+      "value": 0.214
+    },
+    {
+      "bucket": "role=implementation;project=webui",
+      "metric": "context_occupancy",
+      "scope_id": "webui",
+      "scope_tier": "project",
+      "timestamp": 303,
+      "value": 0.302
+    },
+    {
+      "bucket": "",
+      "metric": "idle_ms",
+      "scope_id": "webui",
+      "scope_tier": "project",
+      "timestamp": 204,
+      "value": 10000.0
+    },
+    {
+      "bucket": "",
+      "metric": "idle_ms",
+      "scope_id": "webui",
+      "scope_tier": "project",
+      "timestamp": 304,
+      "value": 10000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "scope_id": "webui",
+      "scope_tier": "project",
+      "timestamp": 200,
+      "value": 4000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "scope_id": "webui",
+      "scope_tier": "project",
+      "timestamp": 214,
+      "value": 6000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "scope_id": "webui",
+      "scope_tier": "project",
+      "timestamp": 300,
+      "value": 4000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "scope_id": "webui",
+      "scope_tier": "project",
+      "timestamp": 314,
+      "value": 6000.0
+    },
+    {
+      "bucket": "role=implementation;project=core",
+      "metric": "context_occupancy",
+      "scope_id": "s1",
+      "scope_tier": "session",
+      "timestamp": 3,
+      "value": 0.386
+    },
+    {
+      "bucket": "",
+      "metric": "idle_ms",
+      "scope_id": "s1",
+      "scope_tier": "session",
+      "timestamp": 4,
+      "value": 10000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "scope_id": "s1",
+      "scope_tier": "session",
+      "timestamp": 0,
+      "value": 4000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "scope_id": "s1",
+      "scope_tier": "session",
+      "timestamp": 14,
+      "value": 6000.0
+    },
+    {
+      "bucket": "role=implementation;project=core",
+      "metric": "context_occupancy",
+      "scope_id": "s2",
+      "scope_tier": "session",
+      "timestamp": 103,
+      "value": 0.359
+    },
+    {
+      "bucket": "",
+      "metric": "idle_ms",
+      "scope_id": "s2",
+      "scope_tier": "session",
+      "timestamp": 104,
+      "value": 10000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "scope_id": "s2",
+      "scope_tier": "session",
+      "timestamp": 100,
+      "value": 4000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "scope_id": "s2",
+      "scope_tier": "session",
+      "timestamp": 114,
+      "value": 6000.0
+    },
+    {
+      "bucket": "role=implementation;project=webui",
+      "metric": "context_occupancy",
+      "scope_id": "s3",
+      "scope_tier": "session",
+      "timestamp": 203,
+      "value": 0.214
+    },
+    {
+      "bucket": "",
+      "metric": "idle_ms",
+      "scope_id": "s3",
+      "scope_tier": "session",
+      "timestamp": 204,
+      "value": 10000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "scope_id": "s3",
+      "scope_tier": "session",
+      "timestamp": 200,
+      "value": 4000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "scope_id": "s3",
+      "scope_tier": "session",
+      "timestamp": 214,
+      "value": 6000.0
+    },
+    {
+      "bucket": "role=implementation;project=webui",
+      "metric": "context_occupancy",
+      "scope_id": "s4",
+      "scope_tier": "session",
+      "timestamp": 303,
+      "value": 0.302
+    },
+    {
+      "bucket": "",
+      "metric": "idle_ms",
+      "scope_id": "s4",
+      "scope_tier": "session",
+      "timestamp": 304,
+      "value": 10000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "scope_id": "s4",
+      "scope_tier": "session",
+      "timestamp": 300,
+      "value": 4000.0
+    },
+    {
+      "bucket": "",
+      "metric": "turn_ms",
+      "scope_id": "s4",
+      "scope_tier": "session",
+      "timestamp": 314,
+      "value": 6000.0
+    }
+  ]
+}

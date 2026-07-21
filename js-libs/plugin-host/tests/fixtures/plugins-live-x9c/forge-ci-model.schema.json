@@ -1,0 +1,146 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-harbor.dev/schemas/forge-ci-model-v1.json",
+  "title": "forge.provider@1 / ci.provider@1 normalized model",
+  "$defs": {
+    "UserRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["login", "kind"],
+      "properties": {
+        "login": { "type": "string" },
+        "displayName": { "type": "string" },
+        "id": { "type": "string" },
+        "kind": { "enum": ["human", "bot"] }
+      }
+    },
+    "RepoRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "owner", "name"],
+      "properties": {
+        "provider": { "type": "string" },
+        "owner": { "type": "string" },
+        "name": { "type": "string" },
+        "id": { "type": "string" }
+      }
+    },
+    "Commit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sha", "author", "committedAt"],
+      "properties": {
+        "sha": { "type": "string" },
+        "author": { "$ref": "#/$defs/UserRef" },
+        "committedAt": { "type": "string" },
+        "mergedAt": { "type": "string" },
+        "prNumber": { "type": "number" },
+        "additions": { "type": "number" },
+        "deletions": { "type": "number" }
+      }
+    },
+    "PrState": { "enum": ["open", "merged", "closed"] },
+    "ReviewDecision": { "enum": ["pending", "approved", "changes_requested", "commented"] },
+    "PullRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "number",
+        "title",
+        "url",
+        "author",
+        "state",
+        "createdAt",
+        "updatedAt",
+        "reviewDecision",
+        "requestedReviewers"
+      ],
+      "properties": {
+        "number": { "type": "number" },
+        "title": { "type": "string" },
+        "url": { "type": "string" },
+        "author": { "$ref": "#/$defs/UserRef" },
+        "state": { "$ref": "#/$defs/PrState" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "mergedAt": { "type": "string" },
+        "mergedBy": { "$ref": "#/$defs/UserRef" },
+        "closedAt": { "type": "string" },
+        "reviewDecision": { "$ref": "#/$defs/ReviewDecision" },
+        "requestedReviewers": { "type": "array", "items": { "$ref": "#/$defs/UserRef" } },
+        "reviewRequestedAt": { "type": "string" },
+        "firstReviewAt": { "type": "string" }
+      }
+    },
+    "Review": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["prNumber", "reviewer", "decision", "submittedAt"],
+      "properties": {
+        "prNumber": { "type": "number" },
+        "reviewer": { "$ref": "#/$defs/UserRef" },
+        "decision": { "$ref": "#/$defs/ReviewDecision" },
+        "submittedAt": { "type": "string" }
+      }
+    },
+    "CiConclusion": {
+      "enum": ["success", "failure", "cancelled", "timed_out", "running", "queued"]
+    },
+    "CiStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo", "ref", "conclusion", "updatedAt"],
+      "properties": {
+        "repo": { "$ref": "#/$defs/RepoRef" },
+        "ref": { "type": "string" },
+        "project": { "type": "string" },
+        "conclusion": { "$ref": "#/$defs/CiConclusion" },
+        "updatedAt": { "type": "string" }
+      }
+    },
+    "CiRun": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "url", "repo", "ref", "conclusion", "startedAt"],
+      "properties": {
+        "id": { "type": "string" },
+        "url": { "type": "string" },
+        "repo": { "$ref": "#/$defs/RepoRef" },
+        "ref": { "type": "string" },
+        "project": { "type": "string" },
+        "commitSha": { "type": "string" },
+        "conclusion": { "$ref": "#/$defs/CiConclusion" },
+        "startedAt": { "type": "string" },
+        "completedAt": { "type": "string" },
+        "durationMs": { "type": "number" }
+      }
+    },
+    "CiJob": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runId", "name", "conclusion", "startedAt"],
+      "properties": {
+        "runId": { "type": "string" },
+        "name": { "type": "string" },
+        "project": { "type": "string" },
+        "conclusion": { "$ref": "#/$defs/CiConclusion" },
+        "startedAt": { "type": "string" },
+        "completedAt": { "type": "string" },
+        "durationMs": { "type": "number" }
+      }
+    },
+    "MetricRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["metric", "value"],
+      "properties": {
+        "metric": { "type": "string" },
+        "value": { "type": "number" },
+        "unit": { "type": "string" },
+        "file": { "type": "string" },
+        "labels": { "type": "object", "additionalProperties": { "type": "string" } },
+        "ts": { "type": "string" }
+      }
+    }
+  }
+}

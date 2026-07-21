@@ -1,0 +1,10 @@
+{
+  "id": "github",
+  "version": "1.2.0",
+  "experimental": true,
+  "main": "index.mjs",
+  "provides": [
+    { "interface": "forge.provider", "version": "1.2", "impl": "GithubForge", "forge": "github" }
+  ],
+  "capabilities": { "network": ["api.github.com"], "secrets": ["forge_token"], "webhook": true }
+}

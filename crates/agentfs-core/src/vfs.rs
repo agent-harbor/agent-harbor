@@ -721,6 +721,21 @@ impl FsCore {
         HandleId::new(self.next_handle_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
 
+    /// Register a newly allocated file or directory handle without allowing
+    /// concurrent opens to exceed the configured filesystem-wide limit.
+    ///
+    /// The limit check and insertion deliberately happen while holding the
+    /// same mutex. A separate preflight check would allow several callers to
+    /// observe spare capacity and collectively oversubscribe the table.
+    fn insert_handle(&self, handle: Handle) -> FsResult<()> {
+        let mut handles = self.handles.lock().unwrap();
+        if handles.len() >= self.config.limits.max_open_handles as usize {
+            return Err(FsError::TooManyOpenFiles);
+        }
+        handles.insert(handle.id, handle);
+        Ok(())
+    }
+
     fn current_timestamp() -> i64 {
         Self::current_time_components().0
     }
@@ -5752,7 +5767,7 @@ impl FsCore {
             },
         };
 
-        self.handles.lock().unwrap().insert(handle_id, handle);
+        self.insert_handle(handle)?;
 
         // Clear any whiteout at this path since we're creating a new file here
         self.clear_whiteout(pid, path);
@@ -5831,7 +5846,7 @@ impl FsCore {
             },
         };
 
-        self.handles.lock().unwrap().insert(handle_id, handle);
+        self.insert_handle(handle)?;
 
         // Emit event (lazy — skips the path-to-string allocation when
         // event tracking is disabled).
@@ -5920,7 +5935,7 @@ impl FsCore {
                     },
                 };
 
-                self.handles.lock().unwrap().insert(handle_id, handle);
+                self.insert_handle(handle)?;
                 Ok(handle_id)
             }
             Err(FsError::NotFound) => {
@@ -6061,7 +6076,7 @@ impl FsCore {
                     },
                 };
 
-                self.handles.lock().unwrap().insert(handle_id, handle);
+                self.insert_handle(handle)?;
                 Ok(handle_id)
             }
             Err(FsError::NotFound) => {
@@ -6124,7 +6139,7 @@ impl FsCore {
                         deleted: false,
                     },
                 };
-                self.handles.lock().unwrap().insert(handle_id, handle);
+                self.insert_handle(handle)?;
                 Ok(handle_id)
             }
             Err(e) => Err(e),
@@ -7679,7 +7694,7 @@ impl FsCore {
                 deleted: false,
             },
         };
-        self.handles.lock().unwrap().insert(handle_id, handle);
+        self.insert_handle(handle)?;
         Ok(handle_id)
     }
 
@@ -7788,13 +7803,14 @@ impl FsCore {
 
             match &mut node.kind {
                 NodeKind::File { streams } => {
-                    let entry = streams.entry(stream_name.clone()).or_insert_with(|| {
-                        let new_content_id = self.storage.allocate(&[]).unwrap();
-                        StreamState::new(new_content_id, 0)
-                    });
+                    if !streams.contains_key(&stream_name) {
+                        let new_content_id = self.storage.allocate(&[])?;
+                        streams.insert(stream_name.clone(), StreamState::new(new_content_id, 0));
+                    }
+                    let entry = streams.get_mut(&stream_name).ok_or(FsError::NotFound)?;
 
                     if self.is_content_shared(entry) {
-                        let new_content_id = self.storage.clone_cow(entry.content_id).unwrap();
+                        let new_content_id = self.storage.clone_cow(entry.content_id)?;
                         entry.content_id = new_content_id;
                     }
                     entry.mark_dirty();
@@ -7888,12 +7904,13 @@ impl FsCore {
             let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
             match &mut node.kind {
                 NodeKind::File { streams } => {
-                    let entry = streams.entry(stream_name.clone()).or_insert_with(|| {
-                        let new_content_id = self.storage.allocate(&[]).unwrap();
-                        StreamState::new(new_content_id, 0)
-                    });
+                    if !streams.contains_key(&stream_name) {
+                        let new_content_id = self.storage.allocate(&[])?;
+                        streams.insert(stream_name.clone(), StreamState::new(new_content_id, 0));
+                    }
+                    let entry = streams.get_mut(&stream_name).ok_or(FsError::NotFound)?;
                     if self.is_content_shared(entry) {
-                        let new_content_id = self.storage.clone_cow(entry.content_id).unwrap();
+                        let new_content_id = self.storage.clone_cow(entry.content_id)?;
                         entry.content_id = new_content_id;
                     }
                     entry.mark_dirty();
@@ -8033,7 +8050,7 @@ impl FsCore {
                 NodeKind::File { streams } => {
                     let entry = streams.get_mut(&dst_info.1).ok_or(FsError::NotFound)?;
                     if self.is_content_shared(entry) {
-                        let new_content_id = self.storage.clone_cow(entry.content_id).unwrap();
+                        let new_content_id = self.storage.clone_cow(entry.content_id)?;
                         entry.content_id = new_content_id;
                     }
                     entry.mark_dirty();
@@ -9284,7 +9301,7 @@ impl FsCore {
                         },
                     };
 
-                    self.handles.lock().unwrap().insert(handle_id, handle);
+                    self.insert_handle(handle)?;
                     return Ok(handle_id);
                 }
                 PathCategory::Workspace => {
@@ -9348,7 +9365,7 @@ impl FsCore {
             },
         };
 
-        self.handles.lock().unwrap().insert(handle_id, handle);
+        self.insert_handle(handle)?;
         Ok(handle_id)
     }
 
@@ -13187,7 +13204,7 @@ impl FsCore {
             },
         };
 
-        self.handles.lock().unwrap().insert(handle_id, handle);
+        self.insert_handle(handle)?;
         Ok(handle_id)
     }
 

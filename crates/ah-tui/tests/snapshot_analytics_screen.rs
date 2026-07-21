@@ -94,7 +94,7 @@ fn view_model() -> AnalyticsViewModel {
     )
 }
 
-fn render(vm: &AnalyticsViewModel) -> Buffer {
+fn render(vm: &mut AnalyticsViewModel) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("terminal");
     let area = ratatui::layout::Rect::new(0, 0, WIDTH, HEIGHT);
     terminal
@@ -118,21 +118,21 @@ fn buffer_text(buffer: &Buffer) -> String {
 
 #[test]
 fn snapshot_tui_analytics_screen_session() {
-    let vm = view_model();
+    let mut vm = view_model();
     assert_eq!(vm.selected_tier(), AnalyticsScopeTier::Session);
-    insta::assert_snapshot!("analytics_screen_session", buffer_text(&render(&vm)));
+    insta::assert_snapshot!("analytics_screen_session", buffer_text(&render(&mut vm)));
 }
 
 #[test]
 fn snapshot_tui_analytics_screen_project() {
     let mut vm = view_model();
     vm.select_tier(AnalyticsScopeTier::Project);
-    insta::assert_snapshot!("analytics_screen_project", buffer_text(&render(&vm)));
+    insta::assert_snapshot!("analytics_screen_project", buffer_text(&render(&mut vm)));
 }
 
 #[test]
 fn snapshot_tui_analytics_screen_global() {
     let mut vm = view_model();
     vm.select_tier(AnalyticsScopeTier::Global);
-    insta::assert_snapshot!("analytics_screen_global", buffer_text(&render(&vm)));
+    insta::assert_snapshot!("analytics_screen_global", buffer_text(&render(&mut vm)));
 }

@@ -18,6 +18,7 @@ pub mod auto_answer;
 pub mod branch;
 pub mod browser;
 pub(crate) mod browser_engine;
+pub mod browser_guest;
 pub mod browser_profiles;
 pub mod bundle;
 pub mod cloud_coding;

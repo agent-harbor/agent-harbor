@@ -41,9 +41,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 BENCH_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BENCH_DIR))
@@ -346,8 +347,20 @@ def save_failed_run_logs(
     config_name: str,
     stdout_text: str,
     stderr_text: str,
-) -> None:
-    """Persist captured failed-run output for post-run debugging."""
+    *,
+    snapshot_mode: str | None = None,
+) -> tuple[Path, Path]:
+    """Persist captured failed-run output for post-run debugging.
+
+    The optional snapshot mode is part of the artifact name because custom
+    script matrices can execute the same project/config pair in ``none`` and
+    ``taken`` mode back-to-back.  A nanosecond timestamp plus a random nonce
+    keeps repeated failures collision-safe even when they occur within the
+    same wall-clock second or in concurrent benchmark processes.
+
+    Returns ``(stderr_path, stdout_path)`` so focused tests and callers that
+    surface artifacts elsewhere can report the exact files.
+    """
     import re
 
     log_dir = REPO_ROOT / "bench" / "failed-runs"
@@ -355,13 +368,22 @@ def save_failed_run_logs(
     stamp = time.strftime("%Y%m%d-%H%M%S")
     safe_project = re.sub(r"[^A-Za-z0-9_.-]+", "-", project_name)
     safe_config = re.sub(r"[^A-Za-z0-9_.-]+", "-", config_name)
-    base = log_dir / f"{safe_project}-{safe_config}-{stamp}"
-    base.with_suffix(".stderr.log").write_text(stderr_text, encoding="utf-8")
-    base.with_suffix(".stdout.log").write_text(stdout_text, encoding="utf-8")
+    components = [safe_project, safe_config]
+    if snapshot_mode is not None:
+        safe_snapshot_mode = re.sub(r"[^A-Za-z0-9_.-]+", "-", snapshot_mode)
+        components.append(f"snap-{safe_snapshot_mode}")
+    unique_suffix = f"{time.time_ns()}-{uuid.uuid4().hex}"
+    base_name = "-".join([*components, stamp, unique_suffix])
+    stderr_path = log_dir / f"{base_name}.stderr.log"
+    stdout_path = log_dir / f"{base_name}.stdout.log"
+    stderr_path.write_text(stderr_text, encoding="utf-8")
+    stdout_path.write_text(stdout_text, encoding="utf-8")
     print(
-        f"    [Full stderr/stdout saved to {base}.{{stderr,stdout}}.log]",
+        f"    [Full stderr/stdout saved to "
+        f"{log_dir / base_name}.{{stderr,stdout}}.log]",
         file=sys.stderr,
     )
+    return stderr_path, stdout_path
 
 
 # ---------------------------------------------------------------------------
@@ -1045,16 +1067,11 @@ def run_vanilla(
 
         if result.returncode != 0:
             try:
-                _logdir = REPO_ROOT / "bench" / "failed-runs"
-                _logdir.mkdir(parents=True, exist_ok=True)
-                _stamp = time.strftime("%Y%m%d-%H%M%S")
-                _base = _logdir / f"{project.name}-vanilla-{_stamp}"
-                _base.with_suffix(".stderr.log").write_bytes(result.stderr or b"")
-                _base.with_suffix(".stdout.log").write_bytes(result.stdout or b"")
-                print(
-                    f"    [Full stderr/stdout saved to "
-                    f"{_base}.{{stderr,stdout}}.log]",
-                    file=sys.stderr,
+                save_failed_run_logs(
+                    project.name,
+                    "vanilla",
+                    (result.stdout or b"").decode(errors="replace"),
+                    (result.stderr or b"").decode(errors="replace"),
                 )
             except Exception as _e:
                 print(f"    (could not save failed-run logs: {_e})", file=sys.stderr)
@@ -1200,16 +1217,8 @@ def run_ah_sandbox(
             # errors, missing binaries, sandbox-internal traces) aren't
             # silently lost.
             try:
-                _logdir = REPO_ROOT / "bench" / "failed-runs"
-                _logdir.mkdir(parents=True, exist_ok=True)
-                _stamp = time.strftime("%Y%m%d-%H%M%S")
-                _base = _logdir / f"{project.name}-{config.name}-{_stamp}"
-                _base.with_suffix(".stderr.log").write_text(stderr_text)
-                _base.with_suffix(".stdout.log").write_text(stdout_text)
-                print(
-                    f"    [Full stderr/stdout saved to "
-                    f"{_base}.{{stderr,stdout}}.log]",
-                    file=sys.stderr,
+                save_failed_run_logs(
+                    project.name, config.name, stdout_text, stderr_text,
                 )
             except Exception as _e:
                 print(f"    (could not save failed-run logs: {_e})", file=sys.stderr)
@@ -1267,6 +1276,7 @@ def run_custom_script(
     work_dir: Path,
     show_output: bool = False,
     extra_env: dict[str, str] | None = None,
+    snapshot_mode: str | None = None,
 ) -> RunResult:
     """Run a custom user script in a project repo via ah agent sandbox.
 
@@ -1278,6 +1288,11 @@ def run_custom_script(
     config path. Used by --snapshot-modes to toggle AH_BENCH_TAKE_SNAPSHOTS=1
     so the same script run twice produces both with-snapshot and
     without-snapshot measurements without duplicating the script.
+
+    ``snapshot_mode`` is the user-facing mode label used to disambiguate
+    failed-run artifacts. It is deliberately separate from ``extra_env`` so
+    log names describe the matrix cell rather than infer policy from an
+    implementation-detail environment value.
     """
     script_abs = script_path.resolve()
     extra_env = extra_env or {}
@@ -1491,7 +1506,13 @@ def run_custom_script(
                 for line in err_lines[-3:]:
                     print(f"      {ansi.sub('', line).strip()}", file=sys.stderr)
             try:
-                save_failed_run_logs(repo_dir.name, config.name, stdout_text, stderr_text)
+                save_failed_run_logs(
+                    repo_dir.name,
+                    config.name,
+                    stdout_text,
+                    stderr_text,
+                    snapshot_mode=snapshot_mode,
+                )
             except Exception as e:
                 print(f"    (could not save failed-run logs: {e})", file=sys.stderr)
 
@@ -2133,6 +2154,263 @@ def _run_quiet(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[byt
     return subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
 
 
+_BENCH_RUNTIME_PREFIX = "ah-bench-"
+_BENCH_RUNTIME_OWNER_FILE = ".owner.json"
+_BENCH_RUNTIME_LOCK_FILE = ".benchmark.lock"
+
+
+class BenchmarkAlreadyRunningError(RuntimeError):
+    """Raised when shared benchmark state is already owned by another run."""
+
+
+def _global_benchmark_lock_dir() -> Path:
+    """Return one per-user lock directory shared by every git worktree."""
+    override = os.environ.get("AH_BENCH_LOCK_DIR")
+    if override:
+        return Path(override).expanduser()
+    if IS_WINDOWS:
+        base = Path(os.environ.get("LOCALAPPDATA", tempfile.gettempdir()))
+        return base / "AgentHarbor" / "bench-harness"
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        return Path(runtime) / "agent-harbor" / "bench-harness"
+    return Path.home() / ".cache" / "agent-harbor" / "bench-harness"
+
+
+def _acquire_benchmark_lock(lock_dir: Path) -> BinaryIO:
+    """Acquire the cross-process lock protecting shared benchmark state.
+
+    Although per-run work directories are isolated, provider daemons, repo
+    caches, FUSE mounts, interpose state, and default report paths are shared.
+    Concurrent harnesses therefore cannot produce trustworthy results. The
+    lock is advisory but all harness entry points acquire it before sweeping or
+    creating runtime state.
+    """
+    lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not IS_WINDOWS:
+        # The fallback lives below ~/.cache, whose default permissions are
+        # often world-readable. Keep both the owner metadata and the lock
+        # itself private even when the parent cache directory is not.
+        lock_dir.chmod(0o700)
+    lock_path = lock_dir / _BENCH_RUNTIME_LOCK_FILE
+    open_flags = os.O_RDWR | os.O_CREAT
+    if hasattr(os, "O_BINARY"):
+        open_flags |= os.O_BINARY
+    if not IS_WINDOWS and hasattr(os, "O_NOFOLLOW"):
+        # The per-user directory already prevents other users from replacing
+        # the entry. O_NOFOLLOW additionally avoids clobbering a symlink left
+        # by an earlier local process or a manually configured override.
+        open_flags |= os.O_NOFOLLOW
+    descriptor = os.open(lock_path, open_flags, 0o600)
+    if not IS_WINDOWS:
+        os.fchmod(descriptor, 0o600)
+    handle = os.fdopen(descriptor, "r+b", buffering=0)
+    try:
+        if IS_WINDOWS:
+            import msvcrt
+
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        try:
+            handle.seek(0)
+            owner = json.loads(
+                handle.read().decode(errors="replace").strip("\0\r\n ")
+            )
+            if not isinstance(owner, dict):
+                owner = {}
+        except (OSError, ValueError):
+            owner = {}
+        handle.close()
+        details: list[str] = []
+        owner_pid = owner.get("pid")
+        owner_started_ns = owner.get("started_ns")
+        if isinstance(owner_pid, int) and not isinstance(owner_pid, bool):
+            details.append(f"pid={owner_pid}")
+        if isinstance(owner_started_ns, int) and not isinstance(owner_started_ns, bool):
+            details.append(f"started_ns={owner_started_ns}")
+        detail = f" Current owner: {', '.join(details)}." if details else ""
+        raise BenchmarkAlreadyRunningError(
+            f"another benchmark harness is already using shared state under "
+            f"{lock_dir}.{detail} Wait for it to finish before retrying."
+        ) from e
+
+    owner = {
+        "pid": os.getpid(),
+        "started_ns": time.time_ns(),
+    }
+    handle.seek(0)
+    handle.truncate()
+    handle.write((json.dumps(owner) + "\n").encode())
+    handle.flush()
+    return handle
+
+
+def _release_benchmark_lock(handle: BinaryIO) -> None:
+    """Release a handle returned by ``_acquire_benchmark_lock``."""
+    if handle.closed:
+        return
+    try:
+        if IS_WINDOWS:
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
+def _process_is_alive(pid: int) -> bool:
+    """Conservatively determine whether an owner PID still exists.
+
+    A false positive merely retains a stale directory for another cleanup
+    pass; a false negative could delete a live benchmark's workspace. Errors
+    and permission denials therefore resolve to ``True``.
+    """
+    if pid <= 0:
+        return False
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            process_query_limited_information = 0x1000
+            still_active = 259
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, wintypes.LPDWORD]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+            if not handle:
+                error = ctypes.get_last_error()
+                # ERROR_INVALID_PARAMETER is what OpenProcess reports for a
+                # PID that does not exist. Access denial and unknown failures
+                # remain conservative live results.
+                return error != 87
+            try:
+                exit_code = wintypes.DWORD()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return True
+                return exit_code.value == still_active
+            finally:
+                kernel32.CloseHandle(handle)
+        except (AttributeError, OSError):
+            return True
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _sweep_stale_bench_runtime(runtime_parent: Path) -> list[Path]:
+    """Remove only dead, harness-owned run directories below ``runtime_parent``.
+
+    Older harness versions removed the shared parent recursively at startup,
+    which could delete another concurrently running benchmark. Every new run
+    owns a unique ``ah-bench-*`` child with a PID marker. Live, unmarked, and
+    malformed children are retained conservatively; only a well-formed child
+    whose owner is confirmed dead is eligible for removal.
+    """
+    removed: list[Path] = []
+    try:
+        children = list(runtime_parent.iterdir())
+    except FileNotFoundError:
+        return removed
+
+    for child in children:
+        if (
+            not child.name.startswith(_BENCH_RUNTIME_PREFIX)
+            or child.is_symlink()
+            or not child.is_dir()
+        ):
+            continue
+        owner_path = child / _BENCH_RUNTIME_OWNER_FILE
+        try:
+            owner = json.loads(owner_path.read_text(encoding="utf-8"))
+            pid = owner.get("pid") if isinstance(owner, dict) else None
+            if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+                raise ValueError("owner marker must contain a positive integer pid")
+        except FileNotFoundError:
+            print(
+                f"  Retaining unowned benchmark runtime directory: {child}",
+                file=sys.stderr,
+            )
+            continue
+        except (OSError, ValueError) as e:
+            print(
+                f"  Retaining benchmark runtime directory with invalid owner "
+                f"marker {owner_path}: {e}",
+                file=sys.stderr,
+            )
+            continue
+
+        if owner.get("keep") is True:
+            continue
+        if _process_is_alive(pid):
+            continue
+
+        print(f"  Sweeping stale benchmark runtime: {child}")
+        try:
+            shutil.rmtree(child)
+        except FileNotFoundError:
+            pass  # Another concurrent sweeper removed the same dead run.
+        except OSError as e:
+            print(f"    WARNING: could not remove {child}: {e}", file=sys.stderr)
+            continue
+        removed.append(child)
+
+    return removed
+
+
+def _create_bench_runtime_root(runtime_parent: Path) -> Path:
+    """Sweep dead owned runs, then create and mark this process's run root."""
+    _sweep_stale_bench_runtime(runtime_parent)
+    run_root = Path(tempfile.mkdtemp(prefix=_BENCH_RUNTIME_PREFIX, dir=str(runtime_parent)))
+    owner_path = run_root / _BENCH_RUNTIME_OWNER_FILE
+    try:
+        owner_path.write_text(
+            json.dumps({"pid": os.getpid(), "created_ns": time.time_ns()}) + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        shutil.rmtree(run_root, ignore_errors=True)
+        raise
+    return run_root
+
+
+def _mark_bench_runtime_retained(run_root: Path) -> None:
+    """Make a ``--keep-clones`` run durable across later startup sweeps."""
+    owner_path = run_root / _BENCH_RUNTIME_OWNER_FILE
+    owner = json.loads(owner_path.read_text(encoding="utf-8"))
+    if not isinstance(owner, dict):
+        raise ValueError(f"invalid benchmark runtime owner marker: {owner_path}")
+    owner["keep"] = True
+    owner["retained_ns"] = time.time_ns()
+    replacement = owner_path.with_suffix(".json.new")
+    replacement.write_text(json.dumps(owner) + "\n", encoding="utf-8")
+    replacement.replace(owner_path)
+
+
 # Map each config to the test filesystem root it needs.
 # None means any filesystem works (no special requirement).
 _CONFIG_FS_ROOTS: dict[str, str | None] = {
@@ -2288,18 +2566,13 @@ def _find_fuse_mount() -> Path | None:
 
 
 def _zfs_available() -> bool:
-    """Return True if the `zfs` userland is installed on this host.
+    """Return True when a supported host has the ``zfs`` userland.
 
-    On Linux ZFS is always considered available (the bench-host
-    invariant — if `zfs` is missing the cell skips on its own via
-    `_detect_test_fs_roots`). On macOS OpenZFS is a separate install,
-    so probe for the binary before advertising the config as runnable.
+    Kernel/OS support alone is not runtime availability: the provider invokes
+    the ``zfs`` CLI and the benchmark additionally needs its dedicated test
+    dataset. The dataset is checked separately by ``_provider_availability``.
     """
-    if IS_LINUX:
-        return True
-    if IS_MACOS:
-        return shutil.which("zfs") is not None
-    return False
+    return (IS_LINUX or IS_MACOS) and shutil.which("zfs") is not None
 
 
 def _agentfs_fuse_available() -> tuple[bool, str]:
@@ -2406,12 +2679,10 @@ def _agentfs_fskit_available() -> tuple[bool, str]:
     """Return (available, reason) for the FSKit transport.
 
     FSKit is Apple's native filesystem framework, macOS 15.4+ only,
-    and requires the `AgentHarborFS` system extension to be installed
-    and activated. The exact activation check requires querying
-    `systemextensionsctl list` which is heavyweight; for the
-    user-facing matrix we just gate on macOS 15.4+. The real
-    `AgentFsProvider` will surface a clear error if the extension
-    isn't installed when a cell tries to run.
+    and requires the `AgentHarborFS` extension to be installed and activated.
+    Availability probes must be read-only because they run before the global
+    benchmark lock; ``pluginkit`` provides the same registration check used by
+    ``scripts/check-test-filesystems.sh`` without mounting a smoke workspace.
     """
     if not IS_MACOS:
         return False, f"FSKit is macOS-only (current OS: {platform.system()})"
@@ -2422,48 +2693,27 @@ def _agentfs_fskit_available() -> tuple[bool, str]:
         major, minor = (int(x) for x in version.split(".")[:2])
         if (major, minor) < (15, 4):
             return False, f"FSKit requires macOS 15.4+, found {version}"
-        ah_binary = REPO_ROOT / "target" / "release" / "ah"
-        if not ah_binary.exists():
-            resolved = shutil.which("ah")
-            if resolved:
-                ah_binary = Path(resolved)
-        if ah_binary.exists():
-            import tempfile
-
-            with tempfile.TemporaryDirectory(prefix="ah-bench-fskit-smoke-") as tmp:
-                smoke_root = Path(tmp)
-                (smoke_root / "marker.txt").write_text("fskit-smoke\n")
-                result = subprocess.run(
-                    [
-                        str(ah_binary),
-                        "agent",
-                        "sandbox",
-                        "--fs-snapshots",
-                        "agentfs-fskit",
-                        "--allow-network",
-                        "yes",
-                        "--",
-                        "sh",
-                        "-lc",
-                        "find . -maxdepth 1 -type f -name marker.txt | grep -qx './marker.txt'",
-                    ],
-                    cwd=str(smoke_root),
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                    timeout=20,
-                )
-                if result.returncode != 0:
-                    stderr = result.stderr.decode(errors="replace").strip().splitlines()
-                    detail = stderr[-1] if stderr else f"exit={result.returncode}"
-                    return False, (
-                        "FSKit smoke failed: branch root did not expose the source "
-                        f"workspace ({detail})"
-                    )
-        return True, f"macOS {version} supports FSKit and smoke check passed"
+        pluginkit = shutil.which("pluginkit")
+        if pluginkit is None:
+            return False, "`pluginkit` is unavailable, so FSKit registration cannot be verified"
+        result = subprocess.run(
+            [pluginkit, "-m", "-p", "com.apple.fskit.fsmodule"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        extension_id = "com.agentharbor.AgentHarbor.AgentHarborFS"
+        if result.returncode != 0 or extension_id not in result.stdout:
+            return False, (
+                "AgentHarborFS is not registered with pluginkit; activate it in "
+                "System Settings → General → Login Items & Extensions → File "
+                "System Extensions"
+            )
+        return True, f"macOS {version} supports FSKit; AgentHarborFS is registered"
     except (ValueError, IndexError) as e:
         return False, f"could not parse macOS version: {e}"
     except (subprocess.TimeoutExpired, OSError) as e:
-        return False, f"FSKit smoke failed: {e}"
+        return False, f"FSKit registration probe failed: {e}"
 
 
 def _agentfs_interpose_available() -> tuple[bool, str]:
@@ -2477,65 +2727,64 @@ def _agentfs_interpose_available() -> tuple[bool, str]:
     return False, f"interpose not supported on this platform ({platform.system()})"
 
 
-def _provider_availability(name: str) -> tuple[bool, str]:
-    """Return (available, reason) for a snapshot provider name.
+def _provider_platform_support(name: str) -> tuple[bool, str]:
+    """Return whether a provider is meaningful on the current platform.
 
-    Single source of truth shared by `_is_config_available` and the
-    `--list-providers` debug entry so the bench and the just recipe
-    that prints availability never disagree.
+    This deliberately answers only the static compatibility question. Runtime
+    prerequisites (CLI tools, activated transports, and writable benchmark
+    roots) belong to ``_provider_availability``. Keeping the two concepts
+    separate lets cross-platform matrices skip genuinely inapplicable cells
+    while treating a missing prerequisite for a supported, explicitly
+    requested cell as a benchmark configuration failure.
     """
     if name in ("disable", "git"):
-        return True, "always available"
+        return True, "platform-independent"
     if name == "zfs":
-        if IS_LINUX:
-            return True, "Linux kernel ZFS"
-        if IS_MACOS:
-            if _zfs_available():
-                return True, "OpenZFS on macOS (`zfs` on PATH)"
-            return False, (
-                "OpenZFS not installed — install via "
-                "`brew install --cask openzfs` to enable zfs on macOS"
-            )
+        if IS_LINUX or IS_MACOS:
+            return True, f"ZFS is supported on {platform.system()}"
         return False, f"zfs not supported on this platform ({platform.system()})"
     if name == "btrfs":
         if IS_LINUX:
-            return True, "Linux kernel Btrfs"
+            return True, "Btrfs is supported on Linux"
         return False, f"btrfs is Linux-only (current OS: {platform.system()})"
     if name == "agentfs-fuse":
-        return _agentfs_fuse_available()
+        if IS_LINUX or IS_MACOS or IS_WINDOWS:
+            return True, f"AgentFS kernel overlay is supported on {platform.system()}"
+        return False, f"agentfs-fuse not supported on this platform ({platform.system()})"
     if name == "agentfs-winfsp":
-        # WinFsp is the Windows kernel-mount transport for AgentFS —
-        # the same role libfuse plays on Linux and macFUSE plays on
-        # macOS. `_FS_PROVIDER_ALIASES` rewrites the canonical
-        # provider name to `agentfs-fuse` at cell-emit time so the
-        # ah CLI (which does not know the alias) still receives a
-        # valid `--fs-snapshots` value, but the availability probe is
-        # the WinFsp installer check.
-        if not IS_WINDOWS:
-            return False, f"agentfs-winfsp is Windows-only (current OS: {platform.system()})"
-        return _agentfs_fuse_available()
+        if IS_WINDOWS:
+            return True, "WinFsp transport is supported on Windows"
+        return False, f"agentfs-winfsp is Windows-only (current OS: {platform.system()})"
     if name == "agentfs-fskit":
-        return _agentfs_fskit_available()
+        if not IS_MACOS:
+            return False, f"FSKit is macOS-only (current OS: {platform.system()})"
+        try:
+            version = platform.mac_ver()[0]
+            if not version:
+                return False, "could not determine macOS version"
+            major, minor = (int(x) for x in version.split(".")[:2])
+            if (major, minor) < (15, 4):
+                return False, f"FSKit requires macOS 15.4+, found {version}"
+            return True, f"FSKit is supported on macOS {version}"
+        except (ValueError, IndexError) as e:
+            return False, f"could not parse macOS version: {e}"
     if name == "agentfs-interpose":
-        return _agentfs_interpose_available()
+        if IS_LINUX or IS_MACOS or IS_WINDOWS:
+            return True, f"AgentFS interpose is supported on {platform.system()}"
+        return False, f"interpose not supported on this platform ({platform.system()})"
     if name == "agentfs":
-        # Auto-select picks whichever transport is available. Order matters:
-        # on Windows `agentfs-winfsp` is the correct label for the kernel
-        # overlay transport (WinFsp) — probe it first so the auto-select
-        # picks the Windows-native label instead of the POSIX `agentfs-fuse`
-        # one.
-        for variant in ("agentfs-winfsp", "agentfs-fuse", "agentfs-fskit", "agentfs-interpose"):
-            ok, reason = _provider_availability(variant)
+        for variant in (
+            "agentfs-winfsp",
+            "agentfs-fuse",
+            "agentfs-fskit",
+            "agentfs-interpose",
+        ):
+            ok, reason = _provider_platform_support(variant)
             if ok:
-                return True, f"auto-selects {variant}: {reason}"
-        return False, "no agentfs transport available on this platform"
+                return True, f"auto-select can use {variant}: {reason}"
+        return False, "no AgentFS transport is supported on this platform"
     if name == "agentfs-interpose-in-memory":
         return False, "supervised AgentFS interpose currently supports HostFs backstores only"
-    # Backstore-mode suffixes on the AgentFS providers: just delegate
-    # to the base provider's check. The bench harness translates the
-    # suffix into an `AH_AGENTFS_BACKSTORE` env var where the provider
-    # supports it. Interpose is intentionally excluded above because
-    # ah-fs-snapshots-daemon launches `agentfs-daemon --backstore-mode HostFs`.
     for suffix in ("-in-memory", "-hostfs"):
         if name.endswith(suffix) and name.startswith("agentfs-"):
             base = name[: -len(suffix)]
@@ -2544,19 +2793,235 @@ def _provider_availability(name: str) -> tuple[bool, str]:
                     False,
                     "supervised AgentFS interpose currently supports HostFs backstores only",
                 )
-            ok, reason = _provider_availability(base)
-            if ok:
-                bs = suffix[1:]  # strip leading hyphen
-                return True, f"{reason}; backstore={bs}"
-            return ok, reason
+            return _provider_platform_support(base)
     return False, f"unknown provider '{name}'"
 
 
-def _is_config_available(config: BenchConfig) -> bool:
-    """Check whether a config can run on this platform."""
+_TEST_FS_ROOT_DESCRIPTIONS: dict[str, tuple[str, str]] = {
+    "zfs": (
+        "ZFS benchmark dataset `AH_test_zfs/test_dataset`",
+        "run `just create-test-filesystems`, then `just check-test-filesystems`",
+    ),
+    "btrfs": (
+        "Btrfs benchmark subvolume `~/.cache/agent-harbor/btrfs_mount/test_subvol`",
+        "run `just create-test-filesystems`, then `just check-test-filesystems`",
+    ),
+    "fuse": (
+        "live AgentFS mount exposing `.agentfs/control`",
+        "run `just bench-ah-mount-fuse`, then `just check-test-filesystems`",
+    ),
+}
+
+
+def _provider_required_fs_key(name: str) -> str | None:
+    """Return the dedicated benchmark-root key required by a provider."""
+    normalized = name
+    for suffix in ("-in-memory", "-hostfs"):
+        if normalized.endswith(suffix) and normalized.startswith("agentfs-"):
+            normalized = normalized[: -len(suffix)]
+            break
+    normalized = _FS_PROVIDER_ALIASES.get(normalized, normalized)
+    if normalized == "zfs":
+        return "zfs"
+    if normalized == "btrfs":
+        return "btrfs"
+    if normalized == "agentfs-fuse" and not IS_WINDOWS:
+        return "fuse"
+    return None
+
+
+def _test_fs_root_availability(
+    fs_key: str,
+    test_fs_roots: dict[str, Path],
+) -> tuple[bool, str]:
+    """Validate that a detected benchmark root is usable by clone/run cells."""
+    description, setup_hint = _TEST_FS_ROOT_DESCRIPTIONS[fs_key]
+    root = test_fs_roots.get(fs_key)
+    if root is None:
+        return False, f"required {description} was not detected; {setup_hint}"
+    try:
+        if not root.is_dir():
+            return False, f"required {description} is not a directory at {root}; {setup_hint}"
+        if not os.access(root, os.W_OK):
+            return False, f"required {description} is not writable at {root}; {setup_hint}"
+        if fs_key == "btrfs":
+            fs_type = subprocess.run(
+                ["stat", "-f", "-c", "%T", str(root)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            detected_type = fs_type.stdout.strip().lower()
+            if fs_type.returncode != 0 or detected_type != "btrfs":
+                detail = detected_type or fs_type.stderr.strip() or f"exit={fs_type.returncode}"
+                return False, (
+                    f"configured Btrfs root {root} is not mounted as Btrfs "
+                    f"(detected {detail}); {setup_hint}"
+                )
+            subvolume = subprocess.run(
+                ["btrfs", "subvolume", "show", str(root)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if subvolume.returncode != 0:
+                detail = subvolume.stderr.strip() or f"exit={subvolume.returncode}"
+                return False, (
+                    f"configured Btrfs root {root} is not a usable subvolume "
+                    f"({detail}); {setup_hint}"
+                )
+        if fs_key == "fuse" and not (root / ".agentfs" / "control").exists():
+            return False, (
+                f"AgentFS root {root} does not expose `.agentfs/control`; {setup_hint}"
+            )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f"could not inspect required {description} at {root}: {e}; {setup_hint}"
+    return True, f"benchmark root={root}"
+
+
+def _snapshot_supervisor_availability() -> tuple[bool, str]:
+    """Probe the snapshots supervisor required by POSIX daemon providers."""
+    if IS_WINDOWS:
+        return True, "Windows providers do not use the snapshots supervisor"
+    daemonctl = find_binary("ah-fs-snapshots-daemonctl")
+    if daemonctl is None:
+        return False, (
+            "`ah-fs-snapshots-daemonctl` is unavailable; build the snapshots "
+            "daemon and run `just start-ah-fs-snapshots-daemon`"
+        )
+    try:
+        result = subprocess.run(
+            [str(daemonctl), "ping"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            cwd=str(REPO_ROOT),
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, (
+            f"snapshots supervisor ping failed: {e}; run "
+            "`just start-ah-fs-snapshots-daemon`"
+        )
+    output = (result.stdout + result.stderr).strip()
+    if result.returncode != 0 or "pong" not in output.lower():
+        detail = output.splitlines()[-1] if output else f"exit={result.returncode}"
+        return False, (
+            f"snapshots supervisor is not responding ({detail}); run "
+            "`just start-ah-fs-snapshots-daemon`"
+        )
+    return True, f"snapshots supervisor responded via {daemonctl}"
+
+
+def _provider_availability(
+    name: str,
+    test_fs_roots: dict[str, Path] | None = None,
+    system_wide: bool = False,
+) -> tuple[bool, str]:
+    """Return actual runtime availability for a snapshot provider.
+
+    The result is the single source of truth for matrix selection and
+    ``--list-providers``. On the default isolated benchmark path, a provider
+    that needs a dedicated test filesystem is available only when that root
+    has actually been detected and is writable. ``--system-wide`` explicitly
+    opts out of the test-root requirement.
+    """
+    supported, support_reason = _provider_platform_support(name)
+    if not supported:
+        return False, support_reason
+
+    # Resolve backstore suffixes for transport-specific runtime probes while
+    # preserving the suffix in the final reason.
+    base_name = name
+    backstore: str | None = None
+    for suffix in ("-in-memory", "-hostfs"):
+        if base_name.endswith(suffix) and base_name.startswith("agentfs-"):
+            base_name = base_name[: -len(suffix)]
+            backstore = suffix[1:]
+            break
+
+    if base_name in ("disable", "git"):
+        runtime_reason = "always available"
+    elif base_name == "zfs":
+        if not _zfs_available():
+            if IS_MACOS:
+                return False, (
+                    "OpenZFS userland is missing; install it with "
+                    "`brew install --cask openzfs`, then run "
+                    "`just create-test-filesystems`"
+                )
+            return False, (
+                "`zfs` is not on PATH; install the ZFS userland, then run "
+                "`just create-test-filesystems`"
+            )
+        runtime_reason = "`zfs` userland is on PATH"
+    elif base_name == "btrfs":
+        if shutil.which("btrfs") is None:
+            return False, (
+                "`btrfs` is not on PATH; install btrfs-progs, then run "
+                "`just create-test-filesystems`"
+            )
+        runtime_reason = "`btrfs` userland is on PATH"
+    elif base_name in ("agentfs-fuse", "agentfs-winfsp"):
+        ok, runtime_reason = _agentfs_fuse_available()
+        if not ok:
+            return False, runtime_reason
+    elif base_name == "agentfs-fskit":
+        ok, runtime_reason = _agentfs_fskit_available()
+        if not ok:
+            return False, runtime_reason
+    elif base_name == "agentfs-interpose":
+        ok, runtime_reason = _agentfs_interpose_available()
+        if not ok:
+            return False, runtime_reason
+    elif base_name == "agentfs":
+        return False, (
+            "the benchmark requires an explicit AgentFS transport so it can "
+            "place the source repo on the correct filesystem; choose "
+            "`agentfs-fuse`, `agentfs-fskit`, or `agentfs-interpose`"
+        )
+    else:
+        return False, f"unknown provider '{name}'"
+
+    fs_key = _provider_required_fs_key(name)
+    if fs_key == "fuse" and system_wide:
+        return False, (
+            "`--system-wide` cannot run POSIX agentfs-fuse cells because the "
+            "source repo must live below a root exposing `.agentfs/control`; "
+            "omit `--system-wide` and run `just bench-ah-mount-fuse`"
+        )
+    if fs_key is not None and not system_wide:
+        roots = test_fs_roots if test_fs_roots is not None else _detect_test_fs_roots()
+        root_ok, root_reason = _test_fs_root_availability(fs_key, roots)
+        if not root_ok:
+            return False, root_reason
+        runtime_reason = f"{runtime_reason}; {root_reason}"
+    elif fs_key is not None:
+        runtime_reason = f"{runtime_reason}; using system-wide filesystem"
+
+    if base_name in ("zfs", "btrfs", "agentfs-fuse", "agentfs-interpose"):
+        supervisor_ok, supervisor_reason = _snapshot_supervisor_availability()
+        if not supervisor_ok:
+            return False, supervisor_reason
+        runtime_reason = f"{runtime_reason}; {supervisor_reason}"
+
+    if backstore is not None:
+        runtime_reason = f"{runtime_reason}; backstore={backstore}"
+    return True, runtime_reason
+
+
+def _is_config_available(
+    config: BenchConfig,
+    test_fs_roots: dict[str, Path] | None = None,
+    system_wide: bool = False,
+) -> bool:
+    """Check whether a config has all runtime prerequisites."""
     if config.fs_snapshots is None:
         return True
-    return _provider_availability(config.fs_snapshots)[0]
+    return _provider_availability(
+        config.fs_snapshots,
+        test_fs_roots=test_fs_roots,
+        system_wide=system_wide,
+    )[0]
 
 
 def _filter_configs(
@@ -2576,50 +3041,117 @@ def _filter_configs(
     return [config for config in configs if config.name in selected]
 
 
-def _print_provider_availability() -> None:
+def _requested_unavailable_standard_configs(
+    selected_names: str | None,
+    test_fs_roots: dict[str, Path],
+    system_wide: bool,
+) -> list[tuple[str, str]]:
+    """Return explicit standard config selections that cannot execute.
+
+    The default standard matrix means "all available" and may omit optional
+    providers. Once a caller names a config via ``--configs``, silently
+    filtering it would turn an empty or partial run into a false pass, so both
+    unknown names and missing runtime prerequisites are hard preflight errors.
+    """
+    if selected_names is None:
+        return []
+
+    configs_by_name = {config.name: config for config in CONFIGS}
+    failures: list[tuple[str, str]] = []
+    for name in (part.strip() for part in selected_names.split(",")):
+        if not name:
+            continue
+        config = configs_by_name.get(name)
+        if config is None:
+            choices = ", ".join(configs_by_name)
+            failures.append((name, f"unknown config; expected one of: {choices}"))
+            continue
+        if config.fs_snapshots is None:
+            continue
+        available, reason = _provider_availability(
+            config.fs_snapshots,
+            test_fs_roots=test_fs_roots,
+            system_wide=system_wide,
+        )
+        if not available:
+            failures.append((name, reason))
+    return failures
+
+
+def _print_provider_availability(
+    test_fs_roots: dict[str, Path] | None = None,
+    system_wide: bool = False,
+) -> None:
     """Pretty-print the per-provider availability matrix for this host.
 
-    Wired up via `--list-providers`. The output is exactly the set the
-    default `just bench-nim` matrix will run on the current host, with
-    a one-line reason for each available/unavailable entry so a user
-    can quickly see what to install to unlock a missing provider.
+    Wired up via `--list-providers`. The output is exactly the provider axis
+    requested by ``just bench-nim``. Platform-inapplicable entries are normal
+    cross-platform skips, while a missing runtime prerequisite on a supported
+    provider is identified as a blocking preflight failure.
     """
+    roots = (
+        test_fs_roots
+        if test_fs_roots is not None
+        else (_detect_test_fs_roots() if not system_wide else {})
+    )
     print(f"Host: {platform.system()} ({platform.release()}, {platform.machine()})")
+    if system_wide:
+        print("Filesystem mode: system-wide (dedicated test roots not required)")
+    else:
+        detected = ", ".join(f"{key}={path}" for key, path in roots.items()) or "none"
+        print(f"Detected benchmark roots: {detected}")
     print(f"Provider availability for `just bench-nim`:")
     print()
     available: list[str] = []
-    unavailable: list[str] = []
-    for name in _ALL_FS_PROVIDERS:
+    platform_skips: list[str] = []
+    blocking: list[str] = []
+    for name in _bench_nim_fs_providers():
         gate_reason = _cell_name_gate_reason(name)
         if gate_reason is not None:
             marker = "✗"
             line = f"  {marker} {name:<22} gated on {platform.system()}: {gate_reason}"
-            unavailable.append(name)
+            platform_skips.append(name)
             print(line)
             continue
-        ok, reason = _provider_availability(name)
+        supported, support_reason = _provider_platform_support(name)
+        if not supported:
+            print(f"  ✗ {name:<22} {support_reason}")
+            platform_skips.append(name)
+            continue
+        ok, reason = _provider_availability(
+            name, test_fs_roots=roots, system_wide=system_wide,
+        )
         marker = "✓" if ok else "✗"
         line = f"  {marker} {name:<22} {reason}"
         if ok:
             available.append(name)
         else:
-            unavailable.append(name)
+            blocking.append(name)
         print(line)
     print()
-    # in-place + vanilla-worktree always run regardless of FS provider
-    # — surface them so the printout matches what the user sees in the
-    # actual matrix header line ("Config matrix: [...]").
+    # In-place and vanilla worktrees are intrinsically runnable, but an
+    # explicit recipe with any blocking provider exits before executing the
+    # matrix. Call these cells "currently runnable" rather than promising that
+    # a partially available recipe will silently execute them.
     extra_configs = ["in-place", "vanilla-worktree"]
-    sandboxed = [f"sandbox-{p}" if p != "disable" else "sandbox-only" for p in available]
-    print(f"Cells that will run: {extra_configs + sandboxed}")
-    if unavailable:
-        print(f"Cells that will be skipped: {[f'sandbox-{p}' for p in unavailable]}")
+    sandboxed = [_script_cell_name(provider) for provider in available]
+    print(f"Currently runnable cells: {extra_configs + sandboxed}")
+    if platform_skips:
+        print(
+            f"Platform-inapplicable cells that will be skipped: "
+            f"{[_script_cell_name(provider) for provider in platform_skips]}"
+        )
+    if blocking:
+        print(
+            f"Unavailable requested cells that block `just bench-nim`: "
+            f"{[_script_cell_name(provider) for provider in blocking]}"
+        )
 
 
 def _fs_key_for_config(config: BenchConfig) -> str | None:
     """Return the test-filesystem key a config needs, or None for any FS.
 
-    Cross-OS subtlety: ``agentfs`` / ``agentfs-fuse`` on Linux/macOS uses
+    Cross-OS subtlety: ``agentfs-fuse`` on Linux/macOS uses
     a "source repo lives inside the FUSE/FSKit mount" launch pattern, so
     those configs need ``test_fs_roots["fuse"]`` to point at the mount.
     On Windows the same provider name uses ``subst`` / ``DefineDosDevice``
@@ -2643,7 +3175,7 @@ def _fs_key_for_config(config: BenchConfig) -> str | None:
         return "zfs"
     if config.fs_snapshots == "btrfs":
         return "btrfs"
-    if config.fs_snapshots in ("agentfs", "agentfs-fuse"):
+    if config.fs_snapshots == "agentfs-fuse":
         if IS_WINDOWS:
             # Windows uses subst, not "repo lives inside the mount"; the
             # provider auto-spawns the WinFsp host on demand. No
@@ -2911,6 +3443,23 @@ _FS_PROVIDER_ALIASES: dict[str, str] = {
 }
 
 
+def _bench_nim_fs_providers() -> list[str]:
+    """Return the exact provider axis used by the ``just bench-nim`` recipe.
+
+    The kernel-overlay transport has a platform-native public name: FUSE on
+    POSIX hosts and WinFsp on Windows. Keeping this choice here lets both the
+    recipe and ``--list-providers`` use one source of truth instead of claiming
+    that a differently labelled cell will run.
+    """
+    providers = ["disable", "zfs", "btrfs"]
+    if IS_WINDOWS:
+        providers.extend(("agentfs-winfsp", "agentfs-winfsp-in-memory"))
+    else:
+        providers.extend(("agentfs-fuse", "agentfs-fuse-in-memory"))
+    providers.extend(("agentfs-fskit", "agentfs-interpose"))
+    return providers
+
+
 # Per-platform cell-label gates. A cell whose *user-facing name*
 # advertises a POSIX kernel API (FUSE) has no business running on
 # Windows even when the underlying provider probe (WinFsp) would
@@ -2955,9 +3504,104 @@ def _cell_name_gate_reason(provider: str) -> str | None:
     return gates.get(platform.system())
 
 
+def _script_fs_providers(fs_arg: str | None) -> list[str]:
+    """Parse the custom-script provider axis without losing request order."""
+    if fs_arg is None or fs_arg == "all":
+        return list(_ALL_FS_PROVIDERS)
+    if fs_arg == "bench-nim":
+        return _bench_nim_fs_providers()
+    return [provider.strip() for provider in fs_arg.split(",") if provider.strip()]
+
+
+def _script_cell_name(provider: str) -> str:
+    """Return the user-facing matrix cell for a provider argument."""
+    return "sandbox-only" if provider == "disable" else f"sandbox-{provider}"
+
+
+def _requested_unavailable_script_cells(
+    *,
+    sandbox: str,
+    fs_arg: str | None,
+    selected_names: str | None,
+    test_fs_roots: dict[str, Path],
+    system_wide: bool,
+) -> list[tuple[str, str]]:
+    """Return explicitly requested cells missing runtime prerequisites.
+
+    ``--fs all`` means "all available" and cross-platform recipes include
+    provider names that are statically inapplicable on some hosts. Those cells
+    remain informative skips. In contrast, a platform-supported provider named
+    by an explicit ``--fs`` list (or selected explicitly via ``--configs``)
+    must have its runtime prerequisites; otherwise a non-zero preflight failure
+    prevents an incomplete matrix from being reported as passing.
+    """
+    selected: set[str] | None = None
+    if selected_names is not None:
+        selected = {name.strip() for name in selected_names.split(",") if name.strip()}
+    explicit_fs = fs_arg is not None and fs_arg != "all"
+    failures: list[tuple[str, str]] = []
+
+    providers = (
+        _script_fs_providers(fs_arg) if sandbox in ("yes", "both") else []
+    )
+    matrix_names: set[str] = set()
+    if sandbox in ("no", "both"):
+        matrix_names.update(("in-place", "vanilla-worktree"))
+    if sandbox in ("yes", "both"):
+        matrix_names.update(_script_cell_name(provider) for provider in providers)
+    if selected is not None:
+        for name in sorted(selected - matrix_names):
+            available_names = ", ".join(sorted(matrix_names)) or "none"
+            failures.append(
+                (
+                    name,
+                    "config is not part of the requested --sandbox/--fs matrix; "
+                    f"available selections: {available_names}",
+                )
+            )
+
+    for provider in providers:
+        cell_name = _script_cell_name(provider)
+        explicitly_requested = (
+            cell_name in selected if selected is not None else explicit_fs
+        )
+        if not explicitly_requested:
+            continue
+
+        gate_reason = _cell_name_gate_reason(provider)
+        if gate_reason is not None:
+            # The label itself is inapplicable on this OS (for example a FUSE
+            # cell on Windows). Cross-platform recipes intentionally contain
+            # these and receive the normal surfaced skip from matrix building.
+            if selected is not None and cell_name in selected:
+                failures.append((cell_name, gate_reason))
+            continue
+
+        supported, support_reason = _provider_platform_support(provider)
+        if not supported:
+            if (
+                support_reason.startswith("unknown provider")
+                or (selected is not None and cell_name in selected)
+            ):
+                failures.append((cell_name, support_reason))
+            continue
+
+        available, reason = _provider_availability(
+            provider,
+            test_fs_roots=test_fs_roots,
+            system_wide=system_wide,
+        )
+        if not available:
+            failures.append((cell_name, reason))
+
+    return failures
+
+
 def _build_script_matrix(
     sandbox: str = "both",
     fs_arg: str | None = None,
+    test_fs_roots: dict[str, Path] | None = None,
+    system_wide: bool = False,
 ) -> list[BenchConfig]:
     """Build a list of BenchConfigs from --sandbox and --fs flags.
 
@@ -2974,11 +3618,7 @@ def _build_script_matrix(
     """
     configs: list[BenchConfig] = []
 
-    # Parse fs providers.
-    if fs_arg is None or fs_arg == "all":
-        fs_providers = list(_ALL_FS_PROVIDERS)
-    else:
-        fs_providers = [p.strip() for p in fs_arg.split(",")]
+    fs_providers = _script_fs_providers(fs_arg)
 
     # Non-sandboxed configs.
     if sandbox in ("no", "both"):
@@ -3007,7 +3647,13 @@ def _build_script_matrix(
                 # a POSIX-named cell disappeared on Windows (or vice versa).
                 print(f"  Skipping sandbox-{provider}: {gate_reason}")
                 continue
-            if not _provider_availability(provider)[0]:
+            available, reason = _provider_availability(
+                provider,
+                test_fs_roots=test_fs_roots,
+                system_wide=system_wide,
+            )
+            if not available:
+                print(f"  Skipping {_script_cell_name(provider)}: {reason}")
                 continue
             backstore_override: str | None = None
             real_provider = provider
@@ -3023,7 +3669,7 @@ def _build_script_matrix(
             # cell label) at the alias so report output reads
             # "sandbox-agentfs-winfsp" on Windows.
             real_provider = _FS_PROVIDER_ALIASES.get(real_provider, real_provider)
-            name = f"sandbox-{provider}" if provider != "disable" else "sandbox-only"
+            name = _script_cell_name(provider)
             desc = f"AH sandbox, fs-snapshots={real_provider}"
             if backstore_override:
                 desc += f", backstore={backstore_override}"
@@ -3236,7 +3882,9 @@ def main() -> None:
         "--fs", default=None,
         help="Comma-separated snapshot providers for --run-script "
              "(e.g. 'disable,git,zfs,agentfs-fuse'). "
-             "Use 'all' for all available. Default: all.",
+             "Use 'all' for all available, or 'bench-nim' for the exact "
+             "platform-native provider axis used by `just bench-nim`. "
+             "Default: all.",
     )
     parser.add_argument(
         "--warmup-script", action="append", default=[], metavar="SCRIPT",
@@ -3288,17 +3936,30 @@ def main() -> None:
         action="store_true",
         help=(
             "Print the per-provider availability matrix for this host "
-            "and exit. Use this to see which `--fs` providers `just "
-            "bench-nim` will actually run on the current machine, with "
-            "a one-line reason for each available/unavailable entry."
+            "and exit. Use this to see which `just bench-nim` providers are "
+            "runnable, platform-inapplicable skips, or blocking on a missing "
+            "runtime prerequisite."
         ),
     )
 
     args = parser.parse_args()
 
     if args.list_providers:
-        _print_provider_availability()
+        roots = _detect_test_fs_roots() if not args.system_wide else {}
+        _print_provider_availability(roots, system_wide=args.system_wide)
         return
+
+    # Serialize before any potentially expensive rebuild. A second harness
+    # compiling release binaries while another run is timing would consume
+    # CPU and disk bandwidth and invalidate the active benchmark even if the
+    # second process were rejected later. Provider listing above remains an
+    # intentionally lock-free, read-only diagnostic.
+    try:
+        benchmark_lock = _acquire_benchmark_lock(_global_benchmark_lock_dir())
+    except BenchmarkAlreadyRunningError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+    atexit.register(_release_benchmark_lock, benchmark_lock)
 
     global _SKIP_REBUILD
     _SKIP_REBUILD = args.no_rebuild
@@ -3323,16 +3984,80 @@ def main() -> None:
         allowed_tiers = tier_levels.get(args.tier, {"ci", "report", "full"})
         projects = {n: p for n, p in projects.items() if p.tier in allowed_tiers}
 
-    # Filter configs.
-    configs = _filter_configs(
-        [c for c in CONFIGS if _is_config_available(c)],
-        args.configs,
-    )
-
     # Detect test filesystem roots.
     test_fs_roots = _detect_test_fs_roots() if not args.system_wide else {}
     if not args.system_wide:
         print(f"Test filesystems: {', '.join(f'{k}={v}' for k, v in test_fs_roots.items()) or 'none'}")
+
+    if not args.run_script:
+        unavailable_standard = _requested_unavailable_standard_configs(
+            args.configs,
+            test_fs_roots=test_fs_roots,
+            system_wide=args.system_wide,
+        )
+        if unavailable_standard:
+            print(
+                "Error: requested benchmark configs are unavailable:",
+                file=sys.stderr,
+            )
+            for config_name, reason in unavailable_standard:
+                print(f"  {config_name}: {reason}", file=sys.stderr)
+            print(
+                "Provision the listed prerequisites and rerun, or remove "
+                "those configs from the explicit selection. No benchmark "
+                "runtime state was created.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+    # Filter standard benchmark configs using actual runtime prerequisites,
+    # not merely OS support. Custom-script matrices perform an additional
+    # explicit-request preflight below because their provider axis comes from
+    # ``--fs`` rather than the static CONFIGS table.
+    configs = _filter_configs(
+        [
+            config
+            for config in CONFIGS
+            if _is_config_available(
+                config,
+                test_fs_roots=test_fs_roots,
+                system_wide=args.system_wide,
+            )
+        ],
+        args.configs,
+    )
+
+    # Validate custom-script selections before creating or sweeping any
+    # benchmark runtime state. A missing provider root is a configuration
+    # error, so no clone/work directory should be touched before it is
+    # reported to the caller.
+    script_path: Path | None = None
+    if args.run_script:
+        script_path = Path(args.run_script).resolve()
+        if not script_path.exists():
+            print(f"Error: script not found: {script_path}", file=sys.stderr)
+            sys.exit(1)
+        unavailable_requested = _requested_unavailable_script_cells(
+            sandbox=args.sandbox or "both",
+            fs_arg=args.fs,
+            selected_names=args.configs,
+            test_fs_roots=test_fs_roots,
+            system_wide=args.system_wide,
+        )
+        if unavailable_requested:
+            print(
+                "Error: requested benchmark cells are unavailable:",
+                file=sys.stderr,
+            )
+            for cell_name, reason in unavailable_requested:
+                print(f"  {cell_name}: {reason}", file=sys.stderr)
+            print(
+                "Provision the listed prerequisites and rerun, or remove "
+                "those cells from the explicit selection. No benchmark "
+                "runtime state was created.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
 
     print(f"Projects: {list(projects.keys())}")
     print(f"Configs: {[c.name for c in configs]}")
@@ -3363,7 +4088,7 @@ def main() -> None:
             f"using fallback tempdir {fallback}"
         )
         _bench_tmp_parent = fallback
-    tmp_root = Path(tempfile.mkdtemp(prefix="ah-bench-", dir=str(_bench_tmp_parent)))
+    tmp_root = _create_bench_runtime_root(_bench_tmp_parent)
     # Repo cache: default to resources/bench-repos/ in the main checkout.
     # This persists across runs and is shared with worktrees.
     if args.repo_cache:
@@ -3373,42 +4098,31 @@ def main() -> None:
     repo_cache.mkdir(parents=True, exist_ok=True)
     print(f"Repo cache: {repo_cache}")
 
-    # Sweep stale worktree-scoped bench state at start-of-run.  The bench
-    # writes into a small number of fixed, worktree-scoped paths under
-    # REPO_ROOT.  These accumulate across runs (a failed bench can leave a
-    # 20 GB clone or HostFs backstore behind) and there is no other reaper.
-    # `resources/bench-repos/` is *not* swept — those clones are deliberately
-    # persistent (git --reference cache, warm builds).
-    _sweep_paths: list[Path] = [
-        REPO_ROOT / "tmp" / "agentfs-hostfs",
-        REPO_ROOT / "tmp" / "bench-runtime",
-    ]
-    # Sweep accidentally-nested bench-repos under any project clone (would
-    # only exist if the bench was previously launched from inside a clone, a
-    # known footgun — see `_get_repo_dir_for_config` / `clone_project`).
-    bench_repos_root = repo_cache
-    if bench_repos_root.is_dir():
-        for project_clone in bench_repos_root.iterdir():
-            nested = project_clone / "resources" / "bench-repos"
-            if nested.is_dir():
-                _sweep_paths.append(nested)
-            nested_tmp = project_clone / "tmp" / "agentfs-hostfs"
-            if nested_tmp.is_dir():
-                _sweep_paths.append(nested_tmp)
-    for p in _sweep_paths:
-        if p.exists():
-            print(f"  Sweeping stale bench state: {p}")
-            try:
-                shutil.rmtree(str(p))
-            except Exception as e:
-                print(f"    WARNING: could not remove {p}: {e}", file=sys.stderr)
+    # Only PID-owned children below ``tmp/bench-runtime`` are safe to reap at
+    # startup. Fixed paths such as ``tmp/agentfs-hostfs`` can remain mounted
+    # in the long-lived snapshots daemon after the benchmark process exits,
+    # and persistent/nested repo caches may belong to another concurrent run.
+    # Never recursively sweep those shared paths here; their owning lifecycle
+    # or explicit maintenance commands must clean them.
 
     work_dir = tmp_root / "work"
     work_dir.mkdir(parents=True, exist_ok=True)
 
     def cleanup() -> None:
-        if not args.keep_clones and tmp_root.exists():
-            shutil.rmtree(str(tmp_root), ignore_errors=True)
+        if not tmp_root.exists():
+            return
+        if args.keep_clones:
+            try:
+                _mark_bench_runtime_retained(tmp_root)
+                print(f"Retained benchmark runtime: {tmp_root}")
+            except (OSError, ValueError) as e:
+                print(
+                    f"WARNING: could not mark retained benchmark runtime "
+                    f"{tmp_root}: {e}",
+                    file=sys.stderr,
+                )
+            return
+        shutil.rmtree(str(tmp_root), ignore_errors=True)
     atexit.register(cleanup)
 
     # Resolve proxy binary for agent mode.
@@ -3422,15 +4136,14 @@ def main() -> None:
 
     # --- Custom script mode ---
     if args.run_script:
-        script_path = Path(args.run_script).resolve()
-        if not script_path.exists():
-            print(f"Error: script not found: {script_path}", file=sys.stderr)
-            sys.exit(1)
+        assert script_path is not None
 
         # Build the config matrix from --sandbox and --fs flags.
         script_configs = _build_script_matrix(
             sandbox=args.sandbox or "both",
             fs_arg=args.fs,
+            test_fs_roots=test_fs_roots,
+            system_wide=args.system_wide,
         )
         script_configs = _filter_configs(script_configs, args.configs)
 
@@ -3473,7 +4186,11 @@ def main() -> None:
             default_repo_dir = clone_project(project, repo_cache)
             cloned_fs_dirs: dict[str, Path] = {"default": default_repo_dir}
             for config in script_configs:
-                if not _is_config_available(config):
+                if not _is_config_available(
+                    config,
+                    test_fs_roots=test_fs_roots,
+                    system_wide=args.system_wide,
+                ):
                     continue
                 fs_key = _fs_key_for_config(config) or "default"
                 if fs_key in cloned_fs_dirs:
@@ -3511,7 +4228,11 @@ def main() -> None:
                     if len(snapshot_modes) > 1:
                         print(f"  -- Snapshot mode: {snap_name} --")
                     for config in script_configs:
-                        if not _is_config_available(config):
+                        if not _is_config_available(
+                            config,
+                            test_fs_roots=test_fs_roots,
+                            system_wide=args.system_wide,
+                        ):
                             continue
 
                         fs_key = _fs_key_for_config(config) or "default"
@@ -3538,6 +4259,7 @@ def main() -> None:
                         result = run_custom_script(
                             script_path, repo_dir, config, ah_binary,
                             work_dir, args.show_output, extra_env=snap_env,
+                            snapshot_mode=snap_name,
                         )
                         key = f"{project_name}/{warmup.name}/{snap_name}/{config.name}"
                         all_script_results[key] = result

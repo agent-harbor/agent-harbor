@@ -1,0 +1,8 @@
+{
+  "method": "panel/tui/frame",
+  "params": {
+    "contributionId": "hello-panel:hello",
+    "viewer": "fixed-viewer",
+    "ansi": "\u001b[1mHello\u001b[0m Panel"
+  }
+}

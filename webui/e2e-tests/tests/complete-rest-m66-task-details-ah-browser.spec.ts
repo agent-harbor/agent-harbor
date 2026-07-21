@@ -52,7 +52,15 @@ function ahCommand(args: string[]): { command: string; args: string[] } {
   if (process.env.AH_BIN) {
     return { command: process.env.AH_BIN, args };
   }
-  const builtAh = resolve(repoRoot(), 'target/debug/ah');
+  // Look for a pre-built `ah` binary. On Windows the binary is `ah.exe`;
+  // on Unix it has no extension. Falling through to `cargo run` on
+  // Windows is a trap: cargo doesn't propagate the SIGTERM `runAhCommand`
+  // sends on its 300s timeout, so `ah browser run-script` runs to
+  // completion (or hangs indefinitely) instead of being killed. That
+  // reliably drives the outer Playwright 420s test-timeout, which is
+  // how M66 was silently timing out on Windows.
+  const suffix = process.platform === 'win32' ? '.exe' : '';
+  const builtAh = resolve(repoRoot(), `target/debug/ah${suffix}`);
   if (isExecutable(builtAh)) {
     return { command: builtAh, args };
   }
@@ -158,18 +166,32 @@ return {
   imageGcGroup: await readByTestId('task-details-starting-point-image-gc-group'),
   imageGcMessage: await readByTestId('task-details-starting-point-image-gc-message'),
   imageGcTitle: await attrByTestId('task-details-starting-point-image-gc-status', 'title'),
-  startingPointApiUrls: networkEntries
-    .map(entry => entry.url)
-    .filter(url => url.includes('/api/v1/starting-points/')),
+  startingPointApiRequests: networkEntries
+    .filter(entry => entry.url.includes('/api/v1/starting-points/'))
+    .map(entry => ({ url: entry.url, method: entry.method, status: entry.status })),
 };
 `;
 }
+
+// On Windows a fresh Playwright chromium launch — even for a trivial
+// `return { ok: 1 };` script — takes ~3.5 minutes on this developer host,
+// dominated by chromium startup + first-request navigation. The bare
+// runtime cost is not a `read_process_info` bug (`28414e137` fixed the
+// earlier `unsupported platform` failure and 4/4 sampled crate tests
+// pass), it's just how long a Windows Playwright cold-start takes.
+// Budget accordingly: give `runAhCommand` 720s and Playwright's outer
+// timeout 900s so the ordinary Windows cold-launch case doesn't
+// silently drive the 420s test timeout. Linux/macOS launches are much
+// faster (~10s) so the loose budget doesn't slow CI on those hosts.
+// See `project_webui_e2e_m66_windows_gap` in the auto-memory index.
+const M66_TEST_TIMEOUT_MS = 900_000;
+const M66_RUN_AH_COMMAND_TIMEOUT_MS = 720_000;
 
 test.describe('Complete REST M66 Task Details via ah browser', () => {
   test('e2e_complete_rest_m66_task_details_ah_browser_renders_starting_point_observability', async ({
     browserName,
   }, testInfo) => {
-    testInfo.setTimeout(420_000);
+    testInfo.setTimeout(M66_TEST_TIMEOUT_MS);
 
     const defaultContext = new TestContext(getMockApiBaseUrl(), 'default');
     const profileRoot = testInfo.outputPath('browser-profiles');
@@ -191,7 +213,7 @@ test.describe('Complete REST M66 Task Details via ah browser', () => {
         ['browser', 'run-script', '--profile', 'm66-webui', '--timeout', '90', '--json'],
         buildBrowserScript(process.env.BASE_URL || 'http://localhost:3002'),
         env,
-        300_000,
+        M66_RUN_AH_COMMAND_TIMEOUT_MS,
       );
       const logPath = writeCommandLog(
         'm66-ah-browser-run-script',
@@ -257,34 +279,25 @@ test.describe('Complete REST M66 Task Details via ah browser', () => {
         expectedStartingPointObservability.reconciliationTitle,
       );
 
-      const startingPointApiUrls = payload?.startingPointApiUrls as string[] | undefined;
+      const startingPointApiRequests = payload?.startingPointApiRequests as
+        | Array<{ url: string; method: string; status: number }>
+        | undefined;
       expect(
-        startingPointApiUrls?.some(url =>
-          url.includes('/api/v1/starting-points/branch-maintenance/status'),
+        startingPointApiRequests?.some(
+          request =>
+            request.method === 'GET' &&
+            request.status === 200 &&
+            request.url.includes('/api/v1/starting-points/branch-maintenance/status'),
         ),
         `log: ${logPath}`,
       ).toBe(true);
       expect(
-        startingPointApiUrls?.some(url => url.includes('/api/v1/starting-points/gc/status')),
-        `log: ${logPath}`,
-      ).toBe(true);
-
-      const branchRequests = await defaultContext.verifyRequest({
-        method: 'GET',
-        urlPattern: '/api/v1/starting-points/branch-maintenance/status',
-      });
-      const gcRequests = await defaultContext.verifyRequest({
-        method: 'GET',
-        urlPattern: '/api/v1/starting-points/gc/status',
-      });
-      expect(branchRequests.length, `log: ${logPath}`).toBeGreaterThan(0);
-      expect(gcRequests.length, `log: ${logPath}`).toBeGreaterThan(0);
-      expect(
-        branchRequests.some(request => request.url.includes('branch-maintenance/status')),
-        `log: ${logPath}`,
-      ).toBe(true);
-      expect(
-        gcRequests.some(request => request.url.includes('gc/status')),
+        startingPointApiRequests?.some(
+          request =>
+            request.method === 'GET' &&
+            request.status === 200 &&
+            request.url.includes('/api/v1/starting-points/gc/status'),
+        ),
         `log: ${logPath}`,
       ).toBe(true);
     } catch (error) {
