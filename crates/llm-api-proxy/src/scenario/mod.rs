@@ -144,6 +144,80 @@ use ah_scenario_format::{
 use chrono::Utc;
 use uuid::Uuid;
 
+/// Cross-session synchronization for `holdUntilInterrupt` roles.
+///
+/// A disposable child spawned solely so a parent agent can exercise
+/// `interrupt_agent` must still be live when the parent cancels it — codex
+/// 0.144.1 turns interrupt into a no-op (emitting no manager-tool result) when
+/// its target has already finished. Such a child never runs a scripted tool, so
+/// its liveness cannot be marker-synchronized from the scenario. Instead the
+/// mock holds the child's first response here until the parent's
+/// `interrupt_agent` turn has been served, then releases it.
+#[derive(Debug, Default)]
+pub struct CleanupChildHold {
+    /// The parent's `interrupt_agent` turn has been served to the client.
+    interrupt_served: std::sync::atomic::AtomicBool,
+    /// A parent turn AFTER the interrupt turn has been served, i.e. the agent
+    /// has finished executing the interrupt and moved on. Held children are
+    /// released at this point.
+    released: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl CleanupChildHold {
+    /// Hold a disposable child's response until the parent has both served AND
+    /// moved past its `interrupt_agent` turn (so the interrupt executes against
+    /// this still-live child), or until `timeout` elapses. Returns immediately
+    /// once released. The `notified()` future is created before the flag re-check
+    /// so a concurrent `notify_waiters()` cannot be lost.
+    pub async fn hold_until_released(&self, timeout: std::time::Duration) {
+        let notified = self.notify.notified();
+        if self.released.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let _ = tokio::time::timeout(timeout, notified).await;
+    }
+
+    /// Record that a parent turn was served and, once the turn AFTER the
+    /// interrupt is seen, release any held children. `serves_interrupt` is true
+    /// for the turn that emits the `interrupt_agent` call itself.
+    fn note_parent_turn(&self, serves_interrupt: bool) {
+        use std::sync::atomic::Ordering;
+        if serves_interrupt {
+            self.interrupt_served.store(true, Ordering::Release);
+            return;
+        }
+        if self.interrupt_served.load(Ordering::Acquire)
+            && !self.released.swap(true, Ordering::AcqRel)
+        {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+/// Whether a served [`ProxyResponse`] emits an `interrupt_agent` manager-tool
+/// call. The name appears only in a generated function-call item, never in the
+/// tool catalog echoed on ordinary requests, so matching the response body is
+/// sufficient and specific.
+fn response_serves_interrupt_agent(response: &ProxyResponse) -> bool {
+    const NEEDLE: &str = "interrupt_agent";
+    if response
+        .sse_data
+        .as_deref()
+        .is_some_and(|sse| sse.contains(NEEDLE))
+    {
+        return true;
+    }
+    serde_json::to_string(&response.payload)
+        .map(|body| body.contains(NEEDLE))
+        .unwrap_or(false)
+}
+
+/// Safety cap on how long a `holdUntilInterrupt` response is held if the
+/// parent's `interrupt_agent` turn is never served (keeps a wedged scenario
+/// from hanging the child request indefinitely).
+pub const CLEANUP_HOLD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Scenario player for deterministic playback
 pub struct ScenarioPlayer {
     config: Arc<RwLock<ProxyConfig>>,
@@ -153,6 +227,7 @@ pub struct ScenarioPlayer {
     observed_declared_tools: HashMap<String, tool_profiles::DeclaredTools>,
     prompt_cache_roles: HashMap<String, String>,
     tool_profiles: Arc<tool_profiles::ToolProfiles>,
+    cleanup_hold: Arc<CleanupChildHold>,
 }
 
 /// Extract the system prompt from an API request.
@@ -718,6 +793,7 @@ impl ScenarioPlayer {
             observed_declared_tools: HashMap::new(),
             prompt_cache_roles: HashMap::new(),
             tool_profiles,
+            cleanup_hold: Arc::new(CleanupChildHold::default()),
         })
     }
 
@@ -853,10 +929,72 @@ impl ScenarioPlayer {
         // Process the request using the full algorithm
         let response = session.process_request(request, &scenario).await?;
 
+        // Drive the `holdUntilInterrupt` release state machine. A held child is
+        // released only once the parent has served the turn AFTER its
+        // `interrupt_agent` call — by then the agent has executed the interrupt
+        // against the still-held (live) child. The `interrupt_agent` function
+        // name appears in a served response only when the mock actually emits
+        // the interrupt, never on the tool catalog echoed by ordinary requests.
+        if !self.cleanup_hold.released.load(std::sync::atomic::Ordering::Acquire) {
+            self.cleanup_hold.note_parent_turn(response_serves_interrupt_agent(&response));
+        }
+
         // Log response for debugging and tool changes tracking
         self.log_response(request, &response).await?;
 
         Ok(response)
+    }
+
+    /// Snapshot of the cross-session cleanup-child hold (cheap `Arc` clone), so
+    /// the transport layer can await it WITHOUT holding the scenario-player
+    /// write lock (which `play_request` needs to serve the parent's interrupt).
+    pub fn cleanup_hold_handle(&self) -> Arc<CleanupChildHold> {
+        self.cleanup_hold.clone()
+    }
+
+    /// Whether `request` is routed to a role that opts into
+    /// [`RoleConfig::hold_until_interrupt`] and the parent's `interrupt_agent`
+    /// turn has not yet been served. Matched by the role's `promptContains`
+    /// marker so the mechanism stays scenario-driven rather than hard-coding a
+    /// particular prompt.
+    pub fn request_awaits_interrupt_hold(&self, request: &ProxyRequest) -> bool {
+        if self.cleanup_hold.released.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let Some(scenario) = self.scenario_for_request_lookup(request) else {
+            return false;
+        };
+        let Some(server) = &scenario.server else {
+            return false;
+        };
+        let Some(roles) = &server.roles else {
+            return false;
+        };
+        let system_prompt = extract_system_prompt_from_request(request);
+        let prompt_candidates = extract_prompt_candidates_from_request(request);
+        roles.values().any(|role_config| {
+            if role_config.hold_until_interrupt != Some(true) {
+                return false;
+            }
+            let Some(marker) = role_config.prompt_contains.as_deref() else {
+                return false;
+            };
+            system_prompt.as_deref().is_some_and(|sys| sys.contains(marker))
+                || prompt_candidates.iter().any(|candidate| candidate.contains(marker))
+        })
+    }
+
+    /// Best-effort scenario lookup mirroring [`Self::find_scenario_for_request`]
+    /// without its async signature, for the synchronous hold decision.
+    fn scenario_for_request_lookup(&self, request: &ProxyRequest) -> Option<&Scenario> {
+        if let Some(scenario_name) = request.headers.get("x-scenario-name") {
+            if let Some(record) =
+                self.scenarios.iter().find(|record| record.scenario.name == *scenario_name)
+            {
+                return Some(&record.scenario);
+            }
+        }
+        self.scenarios.first().map(|record| &record.scenario)
     }
 
     /// Determine agent type from request or configuration
@@ -6683,6 +6821,7 @@ timeline:
             observed_declared_tools: HashMap::new(),
             prompt_cache_roles: HashMap::new(),
             tool_profiles: Arc::new(tool_profiles::ToolProfiles::new()),
+            cleanup_hold: Arc::new(CleanupChildHold::default()),
         }
     }
 

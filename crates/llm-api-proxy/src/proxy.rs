@@ -2137,6 +2137,20 @@ impl LlmApiProxy {
             message: "Scenario playback not enabled".to_string(),
         })?;
 
+        // `holdUntilInterrupt` synchronization: a disposable child's response is
+        // held here — WITHOUT the scenario-player write lock — until the parent
+        // agent's `interrupt_agent` turn has been served, so the interrupt lands
+        // on live work. The decision + hold handle are read under a short read
+        // lock; the actual await releases both locks so `play_request` can serve
+        // the parent's interrupt turn concurrently and signal the release.
+        let hold = {
+            let player = player.read().await;
+            player.request_awaits_interrupt_hold(request).then(|| player.cleanup_hold_handle())
+        };
+        if let Some(hold) = hold {
+            hold.hold_until_released(crate::scenario::CLEANUP_HOLD_TIMEOUT).await;
+        }
+
         let mut player = player.write().await;
         player.play_request(request).await
     }
