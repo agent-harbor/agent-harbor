@@ -458,8 +458,9 @@
             unset NO_AT_BRIDGE
             export PATH="${atSpi2CoreWithStoreDbus}/libexec:$PATH"
             export XDG_DATA_DIRS="${atSpi2CoreWithStoreDbus}/share:''${XDG_DATA_DIRS:-}"
-            # VAAPI driver path for hardware video encoding (used by wl-screenrec and other tools)
-            export LIBVA_DRIVERS_PATH="${pkgs.intel-media-driver}/lib/dri"
+            # VAAPI driver path for hardware video encoding (used by wl-screenrec and other tools).
+            # Intel driver is x86_64-only; the `if` keeps `intel-media-driver` unevaluated on aarch64.
+            ${if pkgs.stdenv.hostPlatform.isx86_64 then "export LIBVA_DRIVERS_PATH=\"${pkgs.intel-media-driver}/lib/dri\"" else ""}
             # Mesa + libglvnd for software OpenGL (llvmpipe) in headless Xvfb testing.
             # Kitty requires OpenGL 3.1 with GLX — mesa provides this via LIBGL_ALWAYS_SOFTWARE=1.
             export LIBGL_DRIVERS_PATH="${pkgs.mesa.drivers}/lib/dri"
