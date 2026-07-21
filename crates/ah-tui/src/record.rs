@@ -3485,12 +3485,10 @@ fn completed_gemini_rendered_tool_blocks(state: &TerminalState) -> Vec<GeminiRen
 
         ordinal += 1;
         let has_following_block_terminator = ((idx + 1)..total).any(|following_idx| {
-            state
-                .line_content_by_line_index(LineIndex(following_idx))
-                .is_some_and(|line| {
-                    TerminalState::is_tui_tool_block_bottom_border(&line)
-                        || TerminalState::is_completed_gemini_tui_tool_marker(&line)
-                })
+            state.line_content_by_line_index(LineIndex(following_idx)).is_some_and(|line| {
+                TerminalState::is_tui_tool_block_bottom_border(&line)
+                    || TerminalState::is_completed_gemini_tui_tool_marker(&line)
+            })
         });
         if has_following_block_terminator {
             completed_blocks.push(GeminiRenderedToolBlock {
@@ -7635,9 +7633,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     let drain_deadline = std::time::Instant::now() + Duration::from_millis(drain_timeout_ms);
     loop {
         let mut drained_any = false;
-        while let Some(req) =
-            pop_pending_cmdtrace_snapshot(&pending_tui_tool_boundary_snapshots)
-        {
+        while let Some(req) = pop_pending_cmdtrace_snapshot(&pending_tui_tool_boundary_snapshots) {
             drained_any = true;
             let _ = process_cmdtrace_snapshot_request(
                 &mut session,
@@ -9047,8 +9043,9 @@ mod shim_snapshot_gate_tests {
 
     #[test]
     fn gemini_rendered_tool_block_detector_reports_blocks_across_read_only_rows() {
-        let mut log =
-            TestLog::new("gemini_rendered_tool_block_detector_reports_blocks_across_read_only_rows");
+        let mut log = TestLog::new(
+            "gemini_rendered_tool_block_detector_reports_blocks_across_read_only_rows",
+        );
         let mut state = TerminalState::new_with_scrollback(8, 100, 100);
         let mut detector = GeminiRenderedToolBlockDetector::default();
 

@@ -6338,7 +6338,8 @@ fn validate_shim_trace_log(
                 diagnostic()
             );
             anyhow::ensure!(
-                observed_snapshot_count >= accepted_terminal_marker_count + accepted_tool_result_count,
+                observed_snapshot_count
+                    >= accepted_terminal_marker_count + accepted_tool_result_count,
                 "status-bar snapshot count {observed_snapshot_count} is lower than accepted mixed snapshots {}\n{}",
                 accepted_terminal_marker_count + accepted_tool_result_count,
                 diagnostic()
@@ -7187,7 +7188,8 @@ fn rejects_cursor_tool_result_trace_log_missing_file_edit_prefix() -> anyhow::Re
     let err = validate_shim_trace_log(&log.path, 2, 2, ShimTraceValidation::CursorToolResult)
         .expect_err("cursor validation must reject a dropped file-edit prefix snapshot");
     assert!(
-        err.to_string().contains("did not consume all required file-edit expected events"),
+        err.to_string()
+            .contains("did not consume all required file-edit expected events"),
         "unexpected error: {err:#}\n{}",
         log.hint()
     );
@@ -7227,8 +7229,13 @@ fn validates_copilot_mixed_file_tool_and_tool_result_trace_log() -> anyhow::Resu
 
     // 9 modifying expected events: 6 consumed via tool-result, 3 via terminal
     // marker. observed_snapshot_count (9) equals the sum of both kinds.
-    validate_shim_trace_log(&log.path, 2, 9, ShimTraceValidation::CopilotFileToolAndToolResult)
-        .with_context(|| log.hint())
+    validate_shim_trace_log(
+        &log.path,
+        2,
+        9,
+        ShimTraceValidation::CopilotFileToolAndToolResult,
+    )
+    .with_context(|| log.hint())
 }
 
 /// Regression guard: the mixed copilot mode must reject a trace where a
@@ -7246,9 +7253,13 @@ fn rejects_copilot_mixed_trace_log_with_unconsumed_expected_event() -> anyhow::R
 ",
     );
 
-    let err =
-        validate_shim_trace_log(&log.path, 1, 2, ShimTraceValidation::CopilotFileToolAndToolResult)
-            .expect_err("copilot mixed validation must reject an unconsumed expected event");
+    let err = validate_shim_trace_log(
+        &log.path,
+        1,
+        2,
+        ShimTraceValidation::CopilotFileToolAndToolResult,
+    )
+    .expect_err("copilot mixed validation must reject an unconsumed expected event");
     assert!(
         err.to_string().contains("did not consume all modifying expected events"),
         "unexpected error: {err:#}\n{}",
