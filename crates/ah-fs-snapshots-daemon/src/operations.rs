@@ -1560,10 +1560,7 @@ pub async fn handle_recover_agentfs_wedge() -> Response {
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
     for mp in parse_live_fskit_mounts(&mount_output) {
-        let _ = tokio::process::Command::new("umount")
-            .args(["-f", &mp])
-            .output()
-            .await;
+        let _ = tokio::process::Command::new("umount").args(["-f", &mp]).output().await;
         // `<dev> on <mp> (AgentHarborFS, …)` — recover the device for this mount.
         if let Some(dev) = mount_output.lines().find_map(|line| {
             let mut it = line.split_whitespace();

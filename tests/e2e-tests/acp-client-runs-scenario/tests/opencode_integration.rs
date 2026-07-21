@@ -38,7 +38,6 @@
 use acp_client_runs_scenario::agent_launcher::AgentLauncher;
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
-use acp_client_runs_scenario::port_allocator::allocate_port;
 use acp_client_runs_scenario::{TestConfig, TestContext, client::TestAcpClient};
 use agent_client_protocol::{self as acp, Agent};
 use ah_agents::opencode_session::OpenCodeSessionWriter;
@@ -176,10 +175,6 @@ async fn e2e_opencode_acp_handshake() -> Result<()> {
         scenario_file.display()
     );
 
-    // Allocate port dynamically
-    let port = allocate_port().await?;
-    tracing::info!("Allocated port: {}", port);
-
     // Create orchestrator
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(temp_dir.path())
@@ -187,7 +182,8 @@ async fn e2e_opencode_acp_handshake() -> Result<()> {
         .with_health_check_timeout(Duration::from_secs(10));
 
     // Spawn proxy
-    let proxy = orchestrator.spawn_proxy(&scenario_file, port).await?;
+    let proxy = orchestrator.spawn_proxy(&scenario_file, 0).await?;
+    let port = proxy.port();
     tracing::info!(
         "Proxy spawned on port {} (PID: {})",
         proxy.port(),
@@ -314,16 +310,14 @@ async fn e2e_opencode_simple_prompt_response() -> Result<()> {
         scenario_file.display()
     );
 
-    let port = allocate_port().await?;
-    tracing::info!("Allocated port: {}", port);
-
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(temp_dir.path())
         .with_spawn_timeout(Duration::from_secs(30))
         .with_health_check_timeout(Duration::from_secs(10));
 
     // Spawn proxy
-    let proxy = orchestrator.spawn_proxy(&scenario_file, port).await?;
+    let proxy = orchestrator.spawn_proxy(&scenario_file, 0).await?;
+    let port = proxy.port();
     tracing::info!("Proxy spawned on port {}", proxy.port());
 
     // Spawn agent
@@ -466,9 +460,6 @@ async fn e2e_opencode_tool_execution() -> Result<()> {
         scenario_file.display()
     );
 
-    let port = allocate_port().await?;
-    tracing::info!("Allocated port: {}", port);
-
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(temp_dir.path())
         .with_spawn_timeout(Duration::from_secs(30))
@@ -476,8 +467,9 @@ async fn e2e_opencode_tool_execution() -> Result<()> {
 
     // Spawn proxy for OpenCode agent type
     let _proxy = orchestrator
-        .spawn_proxy_for_agent(&scenario_file, port, AgentType::OpenCode, None)
+        .spawn_proxy_for_agent(&scenario_file, 0, AgentType::OpenCode, None)
         .await?;
+    let port = _proxy.port();
     tracing::info!(
         "Proxy spawned on port {} (PID: {})",
         _proxy.port(),
@@ -682,9 +674,6 @@ async fn e2e_opencode_real_agent_structural_match() -> Result<()> {
         scenario_path.display()
     );
 
-    let port = allocate_port().await?;
-    tracing::info!("Allocated port {} for proxy", port);
-
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(temp_dir.path())
         .with_spawn_timeout(Duration::from_secs(30))
@@ -692,8 +681,9 @@ async fn e2e_opencode_real_agent_structural_match() -> Result<()> {
 
     // Start proxy with scenario for OpenCode
     let proxy = orchestrator
-        .spawn_proxy_for_agent(&scenario_path, port, AgentType::OpenCode, None)
+        .spawn_proxy_for_agent(&scenario_path, 0, AgentType::OpenCode, None)
         .await?;
+    let port = proxy.port();
     tracing::info!(
         "Proxy started on port {} (PID: {})",
         proxy.port(),
@@ -788,9 +778,6 @@ async fn e2e_opencode_acp_event_capture() -> Result<()> {
         scenario_file.display()
     );
 
-    let port = allocate_port().await?;
-    tracing::info!("Allocated port: {}", port);
-
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(temp_dir.path())
         .with_spawn_timeout(Duration::from_secs(30))
@@ -798,8 +785,9 @@ async fn e2e_opencode_acp_event_capture() -> Result<()> {
 
     // Spawn proxy for OpenCode
     let proxy = orchestrator
-        .spawn_proxy_for_agent(&scenario_file, port, AgentType::OpenCode, None)
+        .spawn_proxy_for_agent(&scenario_file, 0, AgentType::OpenCode, None)
         .await?;
+    let port = proxy.port();
     tracing::info!("Proxy spawned on port {}", proxy.port());
 
     // Spawn agent

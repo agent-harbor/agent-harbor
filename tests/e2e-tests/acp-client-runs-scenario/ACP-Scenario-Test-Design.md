@@ -1351,19 +1351,18 @@ impl ConfigGen {
 }
 ```
 
-### PortAllocator (`port_allocator.rs`)
+### Child-owned dynamic ports (`proxy_handle.rs`)
 
-Dynamic port allocation to avoid conflicts in parallel tests:
+The proxy binds port `0` itself and announces the selected port only after it
+owns the listener. Callers consume that port from the returned handle:
 
 ```rust
-impl PortAllocator {
-    /// Allocate an available port
-    pub fn allocate() -> Result<u16>;
-
-    /// Release a port back to the pool
-    pub fn release(port: u16);
-}
+let proxy = orchestrator.spawn_proxy(&scenario_path, 0).await?;
+let proxy_port = proxy.port();
 ```
+
+Never bind a temporary listener, read its port, drop it, and then pass that
+number to a child process. The gap between drop and child bind is a TOCTOU race.
 
 ### TestAcpClient (`client.rs`)
 
@@ -1476,7 +1475,6 @@ src/
 ├── orchestrator.rs            # Test lifecycle orchestration
 ├── proxy_handle.rs            # LlmMockServer process handle
 ├── config_gen.rs              # Configuration generation
-├── port_allocator.rs          # Dynamic port allocation
 ├── mock_multiplexer.rs        # Mock terminal multiplexer
 ├── full_stack_orchestrator.rs # Full stack orchestration
 │

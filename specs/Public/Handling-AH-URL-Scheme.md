@@ -327,7 +327,7 @@ xdg-open "http://127.0.0.1:8787/tasks/1234" >/dev/null 2>&1 &
     equivalent of the web permalink `<origin>/s/<session_id>?st=<token>`. The
     optional `host=<origin>` names the origin to reach a **cross-machine** share at
     (defaulting to the local WebUI when omitted); the action maps to **`ah session
-    join`** (the terminal joiner), so `ah open agent-harbor://shared/…` opens the
+join`** (the terminal joiner), so `ah open agent-harbor://shared/…` opens the
     joiner rather than only a browser. Optional `owner=` / `scope=` hints are
     carried through to the viewer banner. The session-id validity rule below is
     unchanged; the `host=` value is validated as an absolute origin.

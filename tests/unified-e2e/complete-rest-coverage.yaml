@@ -245,6 +245,41 @@ endpoints:
   - endpoint: POST /api/v1/sessions/{id}/prompt
     scenarios:
       [complete-rest-m1-task-details-prompt-and-stop, complete-rest-m18-cli-blackbox-against-server]
+  # Session Sharing M6-M9 — grants, participants, collaborative driving, and
+  # moderated suggestions are covered by the real REST/handler integration
+  # suites under `crates/ah-rest-server/tests/session_sharing_*`.
+  - endpoint: POST /api/v1/sessions/{id}/shares
+    scenarios: [test_permalink_stable_across_live_to_completed]
+  - endpoint: GET /api/v1/sessions/{id}/shares
+    scenarios: [test_viewer_role_cannot_mint_share]
+  - endpoint: DELETE /api/v1/sessions/{id}/shares/{grant_id}
+    scenarios: [test_share_token_scope_enforced]
+  - endpoint: GET /api/v1/shared/{id}
+    scenarios: [test_permalink_stable_across_live_to_completed]
+  - endpoint: POST /api/v1/shared/{id}/join
+    scenarios: [e2e_co_driver_message_reaches_agent_attributed]
+  - endpoint: POST /api/v1/shared/{id}/drive
+    scenarios: [e2e_co_driver_message_reaches_agent_attributed]
+  - endpoint: GET /api/v1/sessions/{id}/participants
+    scenarios: [e2e_manage_panel_participant_remove_and_downgrade]
+  - endpoint: PATCH /api/v1/sessions/{id}/participants/{participant_id}
+    scenarios: [e2e_manage_panel_participant_remove_and_downgrade]
+  - endpoint: DELETE /api/v1/sessions/{id}/participants/{participant_id}
+    scenarios: [e2e_manage_panel_participant_remove_and_downgrade]
+  - endpoint: POST /api/v1/sessions/{id}/messages
+    scenarios: [e2e_agent_collaborator_advisor_routes_to_approval_queue]
+  - endpoint: POST /api/v1/sessions/{id}/suggestions
+    scenarios: [test_suggestion_not_delivered_until_approved]
+  - endpoint: GET /api/v1/sessions/{id}/suggestions
+    scenarios: [test_suggestion_not_delivered_until_approved]
+  - endpoint: POST /api/v1/sessions/{id}/suggestions/{suggestion_id}/approve
+    scenarios: [test_suggestion_not_delivered_until_approved]
+  - endpoint: POST /api/v1/sessions/{id}/suggestions/{suggestion_id}/dismiss
+    scenarios: [test_suggestion_not_delivered_until_approved]
+  - endpoint: POST /api/v1/sessions/{id}/suggestions/approve-batch
+    scenarios: [test_batch_suggestion_decisions_are_isolated_to_requested_session]
+  - endpoint: POST /api/v1/sessions/{id}/suggestions/dismiss-batch
+    scenarios: [test_batch_suggestion_decisions_are_isolated_to_requested_session]
   - endpoint: GET /api/v1/sessions/{param}/domain-approvals
     scenarios: [verify_domain_approvals_rest_list_and_resolve]
   - endpoint: POST /api/v1/sessions/{param}/domain-approvals/{param}/decision

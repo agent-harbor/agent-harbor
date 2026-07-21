@@ -2259,6 +2259,29 @@ impl Server {
             );
         }
 
+        self.finish_bind(listener).await
+    }
+
+    /// Attach a listener that the caller has already bound.
+    ///
+    /// This preserves atomic dynamic-port allocation when a lifecycle owner
+    /// must discover the concrete address before constructing the server. The
+    /// configured address must exactly match the listener so security and URL
+    /// derivation never describe a different interface than the one served.
+    pub async fn bind_with_listener(self, listener: TcpListener) -> ServerResult<BoundServer> {
+        let configured_addr = self.config.bind_addr;
+        let actual_addr = listener.local_addr()?;
+        if actual_addr != configured_addr {
+            return Err(ServerError::Internal(format!(
+                "pre-bound listener address {actual_addr} does not match configured server address {configured_addr}"
+            )));
+        }
+
+        info!("Using pre-bound server listener on {actual_addr}");
+        self.finish_bind(listener).await
+    }
+
+    async fn finish_bind(self, listener: TcpListener) -> ServerResult<BoundServer> {
         // Start the M3 supervisor after binding so per-bot workers come
         // up with a live REST server (any future webhook reverse-path
         // can dial back into the just-bound socket).
@@ -3143,6 +3166,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn bind_with_listener_preserves_prebound_socket() {
+        let mut log = TestLog::new("bind_with_listener_preserves_prebound_socket");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dynamic test listener");
+        let expected_addr = listener.local_addr().expect("read test listener address");
+        log.record(&format!("prebound_addr={expected_addr}"));
+
+        let config = ServerConfig {
+            bind_addr: expected_addr,
+            ..ServerConfig::default()
+        };
+        let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
+        let server = Server::with_state(config, deps.into_state()).await.expect("server");
+
+        let bound = server
+            .bind_with_listener(listener)
+            .await
+            .expect("attach pre-bound listener without rebinding");
+        log.record(&format!("bound_addr={}", bound.local_addr()));
+        assert_eq!(bound.local_addr(), expected_addr);
+    }
+
+    #[tokio::test]
+    async fn bind_with_listener_rejects_configured_address_mismatch() {
+        let mut log = TestLog::new("bind_with_listener_rejects_configured_address_mismatch");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dynamic test listener");
+        let actual_addr = listener.local_addr().expect("read test listener address");
+        log.record(&format!("prebound_addr={actual_addr}"));
+
+        let configured_addr = "127.0.0.1:0".parse().expect("parse configured address");
+        let config = ServerConfig {
+            bind_addr: configured_addr,
+            ..ServerConfig::default()
+        };
+        let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
+        let server = Server::with_state(config, deps.into_state()).await.expect("server");
+
+        let error = match server.bind_with_listener(listener).await {
+            Ok(_) => panic!("mismatched listener must be rejected"),
+            Err(error) => error,
+        };
+        log.record(&format!("error={error}"));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Internal server error: pre-bound listener address {actual_addr} does not match configured server address {configured_addr}"
+            )
+        );
     }
 
     /// Verifies ACP gateway binds when enabled in config.

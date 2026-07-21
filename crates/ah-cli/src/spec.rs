@@ -29,7 +29,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// Arguments for the `ah spec` lifecycle command.
 #[derive(Args, Clone)]
@@ -1851,7 +1851,7 @@ impl SpecRefineArgs {
                 .collect::<Vec<_>>()
                 .join("\n");
             let prompt = APPLY_AGENT_PROMPT
-                .replace("{{DOCUMENT_PATH}}", &doc_path.display().to_string())
+                .replace("{{DOCUMENT_PATH}}", location)
                 .replace("{{ISSUES_LIST}}", &issues);
 
             let agent = self.agent.clone();
@@ -1916,7 +1916,7 @@ impl SpecRefineArgs {
                     .collect::<Vec<_>>()
                     .join("\n");
                 let repair_prompt = VOICE_REPAIR_AGENT_PROMPT
-                    .replace("{{DOCUMENT_PATH}}", &doc_path.display().to_string())
+                    .replace("{{DOCUMENT_PATH}}", location)
                     .replace("{{FLAGGED_LINES}}", &flagged);
 
                 let agent = self.agent.clone();
@@ -5235,6 +5235,15 @@ fn prepare_pull_request(repo: &Path, branch: &str) {
 /// --non-interactive --working-copy <mode> --prompt-file …` in `project_dir`.
 /// It deliberately omits the relaunch watchdog and the campaign REST server: a
 /// single edit-and-exit invocation is all the apply step needs.
+fn apply_agent_prompt_paths(project_dir: &Path, pid: u32) -> (PathBuf, PathBuf) {
+    // The launcher runs with `project_dir` as its current directory. Keep the
+    // on-host path used for writing separate from the cwd-relative argv path;
+    // passing the former when `project_dir` is itself relative rebases the path
+    // twice (for example `specs/demo/specs/demo/.ah/...`).
+    let child_path = PathBuf::from(format!(".ah/spec-refine-apply.{pid}.prompt.md"));
+    (project_dir.join(&child_path), child_path)
+}
+
 #[allow(clippy::disallowed_methods)]
 fn launch_apply_agent(
     agent: &str,
@@ -5247,17 +5256,15 @@ fn launch_apply_agent(
     let ah_bin = std::env::current_exe()
         .context("cannot resolve the ah binary path for the refine apply agent")?;
 
-    let prompt_path = project_dir.join(format!(
-        ".ah/spec-refine-apply.{}.prompt.md",
-        std::process::id()
-    ));
-    if let Some(parent) = prompt_path.parent() {
+    let (host_prompt_path, child_prompt_path) =
+        apply_agent_prompt_paths(project_dir, std::process::id());
+    if let Some(parent) = host_prompt_path.parent() {
         std::fs::create_dir_all(parent).ok();
     }
-    std::fs::write(&prompt_path, prompt).with_context(|| {
+    std::fs::write(&host_prompt_path, prompt).with_context(|| {
         format!(
             "failed to write apply-agent prompt to {}",
-            prompt_path.display()
+            host_prompt_path.display()
         )
     })?;
 
@@ -5265,7 +5272,7 @@ fn launch_apply_agent(
         agent,
         model,
         working_copy,
-        &prompt_path.display().to_string(),
+        &child_prompt_path.display().to_string(),
     );
 
     // Prepend this executable's directory to PATH so a bare `ah` the agent may
@@ -5288,14 +5295,40 @@ fn launch_apply_agent(
         cmd.env("PATH", joined);
     }
 
-    let status = cmd
-        .status()
-        .map_err(|e| anyhow::anyhow!("failed to launch refine apply agent ({agent}): {e}"))?;
-    let _ = std::fs::remove_file(&prompt_path);
+    let status_result = cmd.status();
+    let cleanup_error = std::fs::remove_file(&host_prompt_path)
+        .err()
+        .filter(|error| error.kind() != std::io::ErrorKind::NotFound);
+    let status = match status_result {
+        Ok(status) => status,
+        Err(error) => {
+            let cleanup_note = cleanup_error
+                .as_ref()
+                .map(|cleanup| format!("; prompt cleanup also failed: {cleanup}"))
+                .unwrap_or_default();
+            return Err(anyhow::anyhow!(
+                "failed to launch refine apply agent ({agent}): {error}{cleanup_note}"
+            ));
+        }
+    };
     if !status.success() {
+        let cleanup_note = cleanup_error
+            .as_ref()
+            .map(|cleanup| format!("; prompt cleanup also failed: {cleanup}"))
+            .unwrap_or_default();
         anyhow::bail!(
-            "refine apply agent ({agent}) exited with status: {}",
-            status.code().unwrap_or(-1)
+            "refine apply agent ({agent}) exited with status: {}{cleanup_note}",
+            status.code().unwrap_or(-1),
+        );
+    }
+    if let Some(error) = cleanup_error {
+        // The edit completed successfully, so preserve that primary outcome;
+        // surface the stale prompt for operators without rerunning the agent
+        // and risking a duplicate edit.
+        warn!(
+            path = %host_prompt_path.display(),
+            error = %error,
+            "failed to remove successful refine apply prompt"
         );
     }
     Ok(())
@@ -5434,6 +5467,60 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
+
+    fn write_spec_test_log(test_name: &str, contents: &str) -> PathBuf {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("ah-cli crate must be nested below the workspace root");
+        let log_dir = workspace.join("target/test-logs/ah-cli-spec");
+        std::fs::create_dir_all(&log_dir).expect("create ah-cli spec test log directory");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before UNIX_EPOCH")
+            .as_nanos();
+        let path = log_dir.join(format!("{test_name}-{}-{unique}.log", std::process::id()));
+        std::fs::write(&path, contents).expect("write ah-cli spec test log");
+        path
+    }
+
+    fn spec_test_log_hint(path: &Path) -> String {
+        let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        format!("test log available at {} ({size} bytes)", path.display())
+    }
+
+    #[test]
+    fn test_apply_agent_prompt_file_resolves_from_relative_project_cwd() {
+        let project_dir = Path::new("specs/features");
+        let (host_path, child_path) = apply_agent_prompt_paths(project_dir, 4242);
+        let log = write_spec_test_log(
+            "apply-agent-prompt-file-resolves-from-relative-project-cwd",
+            &format!(
+                "project_dir={}\nhost_path={}\nchild_path={}\nresolved_child={}\n",
+                project_dir.display(),
+                host_path.display(),
+                child_path.display(),
+                project_dir.join(&child_path).display()
+            ),
+        );
+        let hint = spec_test_log_hint(&log);
+
+        assert_eq!(
+            host_path,
+            PathBuf::from("specs/features/.ah/spec-refine-apply.4242.prompt.md"),
+            "host prompt path must be rooted at the project directory; {hint}"
+        );
+        assert_eq!(
+            child_path,
+            PathBuf::from(".ah/spec-refine-apply.4242.prompt.md"),
+            "child prompt argv must be relative to the child cwd; {hint}"
+        );
+        assert_eq!(
+            project_dir.join(&child_path),
+            host_path,
+            "child cwd resolution must identify the host prompt file; {hint}"
+        );
+    }
 
     #[test]
     fn test_derive_project_name() {

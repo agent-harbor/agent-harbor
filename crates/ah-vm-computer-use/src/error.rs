@@ -1,0 +1,56 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Error type shared by the RFB codec, the URL parser, and the client.
+
+/// Result alias for the crate.
+pub type Result<T> = std::result::Result<T, RfbError>;
+
+/// Everything that can go wrong parsing/encoding RFB or connecting a VNC server.
+#[derive(Debug, thiserror::Error)]
+pub enum RfbError {
+    /// Underlying transport / buffer I/O failed (short read, closed socket, …).
+    #[error("rfb i/o error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// The server's ProtocolVersion string was not a recognized `RFB 003.xxx`.
+    #[error("unexpected ProtocolVersion from server: {0:?}")]
+    ProtocolVersion(String),
+
+    /// The server advertised zero security types — the handshake carries a
+    /// human-readable failure reason in this case.
+    #[error("server refused connection during security handshake: {0}")]
+    SecurityHandshakeFailed(String),
+
+    /// None of the server's offered security types is supported by this client
+    /// (we implement None(1) and VNC-Auth(2)).
+    #[error("no mutually-supported security type; server offered {0:?}")]
+    UnsupportedSecurity(Vec<u8>),
+
+    /// The server asked for VNC authentication but no password was supplied.
+    #[error("server requires VNC authentication but no password was provided")]
+    PasswordRequired,
+
+    /// `SecurityResult` was non-zero: authentication was rejected.
+    #[error("VNC authentication failed: {0}")]
+    AuthFailed(String),
+
+    /// A `FramebufferUpdate` rectangle used an encoding this client does not
+    /// decode. VM1 advertises Raw only, so this indicates a non-conforming
+    /// server or a future encoding (ZRLE/Tight) that is intentionally deferred.
+    #[error("unsupported framebuffer encoding on the wire: {0}")]
+    UnsupportedEncoding(i32),
+
+    /// A message was structurally malformed (bad type byte, impossible length…).
+    #[error("malformed RFB message: {0}")]
+    Malformed(String),
+
+    /// The `vnc://…` URL could not be parsed into host/port/password.
+    #[error("invalid vnc url: {0}")]
+    Url(String),
+
+    /// Launching `tart` or parsing its `--vnc-experimental` endpoint failed
+    /// (macOS host helper only).
+    #[error("tart vnc endpoint error: {0}")]
+    Tart(String),
+}

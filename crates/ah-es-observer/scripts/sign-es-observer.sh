@@ -21,12 +21,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENTS="${2:-$SCRIPT_DIR/../entitlements/ah-es-observer.entitlements}"
 
 if [[ ! -f "$BIN" ]]; then
-	echo "sign-es-observer: binary not found: $BIN" >&2
-	exit 1
+  echo "sign-es-observer: binary not found: $BIN" >&2
+  exit 1
 fi
 if [[ ! -f "$ENTS" ]]; then
-	echo "sign-es-observer: entitlements not found: $ENTS" >&2
-	exit 1
+  echo "sign-es-observer: entitlements not found: $ENTS" >&2
+  exit 1
 fi
 
 # `--sign -` is the ad-hoc identity; `--force` re-signs in place.

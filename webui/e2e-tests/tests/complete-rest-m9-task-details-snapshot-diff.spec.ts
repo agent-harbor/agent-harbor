@@ -118,6 +118,11 @@ function sessionBody(id: string, prompt: string, branch: string, workspacePath: 
 
 test.describe('Complete REST M9 Task Details Snapshot Diff', () => {
   test('e2e_complete_rest_m9_task_details_snapshot_diff', async ({ page }) => {
+    // This spec is often the first consumer of the task-details route in a full
+    // run. Cold SSR compilation plus gotoWithMockData's recovery navigation can
+    // exceed Playwright's 30s default before the functional assertions begin.
+    test.setTimeout(90_000);
+
     const mockServer = new MockServerClient();
     const context = mockServer.createTestContext('complete-rest-m9-task-details-snapshot-diff');
     const defaultContext = new TestContext(MOCK_API_BASE_URL, 'default');
@@ -311,7 +316,11 @@ test.describe('Complete REST M9 Task Details Snapshot Diff', () => {
         await selectAndNotify(sessionSelector, sessionB);
       }
 
-      await expect(page.getByTestId('task-details-branch-selector')).toContainText('branch-b');
+      // The selector is populated by a separate branches request after route
+      // hydration, which can trail the task shell under full-suite load.
+      await expect(page.getByTestId('task-details-branch-selector')).toContainText('branch-b', {
+        timeout: 15_000,
+      });
 
       const branchBDiff = page.waitForResponse(response =>
         response.url().includes(`/api/v1/branches/${branchBState.branch.id}/diff`),

@@ -1518,71 +1518,73 @@ impl SessionLiveness for PresenceLiveness {
 /// Orchestrators without configured credentials are simply not inventoried;
 /// any resolved adapter that has no tagged-list wired returns `StateUnknown`
 /// (exit 47) and is deferred — never treated as "everything is gone".
-pub async fn spawn_reconciler(
+pub fn spawn_reconciler(
     pool: AnyPool,
     deployment_id: String,
     presence: Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
     interval: Duration,
     budget: Option<Arc<ah_local_db::ConnectionBudget>>,
-) -> Arc<ReconcileMetrics> {
-    let reattach_window = presence.cfg().reattach_window;
-    let mut config = ReconcileConfig::new(deployment_id, reattach_window);
-    // M6 (§6): the `salvage_window` is a real config knob feeding the reconciler.
-    // It defaults to the canonical presence `reattach_window` and is operator-
-    // overridable; whatever is configured is clamped `>= reattach_window` so the
-    // reaper can never destroy an executor the presence subsystem still
-    // considers reattachable. (A coordinated upgrade further EXTENDS this at
-    // runtime via the durable `salvage_window_extensions` store — read per pass
-    // by `effective_salvage_window`.)
-    if let Some(secs) = std::env::var("AH_SALVAGE_WINDOW_SECS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|s| *s > 0)
-    {
-        config = config.with_salvage_window(Duration::from_secs(secs), reattach_window);
-        info!(
-            salvage_window_secs = config.salvage_window.as_secs(),
-            reattach_window_secs = reattach_window.as_secs(),
-            "M6: salvage_window configured (clamped >= reattach_window)"
-        );
-    }
-
-    let orchestrators = resolve_reconciler_orchestrators(
-        crate::agent::cloud_vm_session_launcher::CLOUD_ORCHESTRATOR_IDS,
-    )
-    .await;
-
-    let liveness = PresenceLiveness::new(presence) as Arc<dyn SessionLiveness>;
-    let reconciler = Arc::new(Reconciler::new(pool, orchestrators, liveness, config));
-    let metrics = reconciler.metrics();
-
-    // --- Startup pass: runs BEFORE the daemon admits new launches. ---
-    let _ = reconciler.run_startup_pass().await;
-
-    // --- Periodic pass. ---
-    let periodic = reconciler.clone();
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Skip the immediate first tick (the startup pass already ran).
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            // M8 (§4): the reconciler is a CONTROL/SAFETY workload — it holds a
-            // permit from its OWN reserved `Reconciler` share, which is
-            // independent of the request path and the queue workers, so
-            // reconciliation keeps proceeding even when the rest of the DB
-            // budget is saturated. (Each workload has its own semaphore; this
-            // never waits on another workload's share.)
-            let _permit = match budget.as_ref() {
-                Some(b) => b.acquire(ah_local_db::Workload::Reconciler).await.ok(),
-                None => None,
-            };
-            let _ = periodic.reconcile_once().await;
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Arc<ReconcileMetrics>> + Send + 'static>> {
+    Box::pin(async move {
+        let reattach_window = presence.cfg().reattach_window;
+        let mut config = ReconcileConfig::new(deployment_id, reattach_window);
+        // M6 (§6): the `salvage_window` is a real config knob feeding the reconciler.
+        // It defaults to the canonical presence `reattach_window` and is operator-
+        // overridable; whatever is configured is clamped `>= reattach_window` so the
+        // reaper can never destroy an executor the presence subsystem still
+        // considers reattachable. (A coordinated upgrade further EXTENDS this at
+        // runtime via the durable `salvage_window_extensions` store — read per pass
+        // by `effective_salvage_window`.)
+        if let Some(secs) = std::env::var("AH_SALVAGE_WINDOW_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|s| *s > 0)
+        {
+            config = config.with_salvage_window(Duration::from_secs(secs), reattach_window);
+            info!(
+                salvage_window_secs = config.salvage_window.as_secs(),
+                reattach_window_secs = reattach_window.as_secs(),
+                "M6: salvage_window configured (clamped >= reattach_window)"
+            );
         }
-    });
 
-    metrics
+        let orchestrators = resolve_reconciler_orchestrators(
+            crate::agent::cloud_vm_session_launcher::CLOUD_ORCHESTRATOR_IDS,
+        )
+        .await;
+
+        let liveness = PresenceLiveness::new(presence) as Arc<dyn SessionLiveness>;
+        let reconciler = Arc::new(Reconciler::new(pool, orchestrators, liveness, config));
+        let metrics = reconciler.metrics();
+
+        // --- Startup pass: runs BEFORE the daemon admits new launches. ---
+        let _ = reconciler.run_startup_pass().await;
+
+        // --- Periodic pass. ---
+        let periodic = reconciler.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip the immediate first tick (the startup pass already ran).
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                // M8 (§4): the reconciler is a CONTROL/SAFETY workload — it holds a
+                // permit from its OWN reserved `Reconciler` share, which is
+                // independent of the request path and the queue workers, so
+                // reconciliation keeps proceeding even when the rest of the DB
+                // budget is saturated. (Each workload has its own semaphore; this
+                // never waits on another workload's share.)
+                let _permit = match budget.as_ref() {
+                    Some(b) => b.acquire(ah_local_db::Workload::Reconciler).await.ok(),
+                    None => None,
+                };
+                let _ = periodic.reconcile_once().await;
+            }
+        });
+
+        metrics
+    })
 }
 
 /// M6 (§6) — the coordinated-upgrade entry point on the REAL hot-upgrade code

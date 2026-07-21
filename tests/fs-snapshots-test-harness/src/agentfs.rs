@@ -27,6 +27,8 @@ use fs2::FileExt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::fs::{File, OpenOptions};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::os::unix::process::CommandExt;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::{Child, Command, Stdio};
@@ -55,6 +57,19 @@ const ENV_MOUNT_POINT: &str = "AGENTFS_FUSE_MOUNT_POINT";
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const DEFAULT_RAMDISK_MB: u32 = 1024;
+
+/// Grace period for best-effort unmount RPCs during harness teardown.
+///
+/// Normal daemon requests retain their 120-second timeout. Cleanup must move
+/// promptly to process-group signals when a test-owned daemon stops replying.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CLEANUP_RPC_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const PROCESS_GROUP_TERM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const PROCESS_GROUP_KILL_REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug, Clone)]
@@ -166,24 +181,146 @@ impl FuseDaemonGuard {
     pub fn log_path(&self) -> &Path {
         &self.log_path
     }
+
+    fn preserve_logs_on_drop(&mut self) {
+        // Startup errors include `log_path` in their diagnostic. Keep the
+        // owning directory so that path remains actionable after RAII tears
+        // down the child process and runtime state.
+        self.log_dir.take();
+    }
+
+    /// Stop every process owned by this harness and remove its runtime state.
+    ///
+    /// The control daemon and the transport it launches share a dedicated
+    /// process group. The RPC unmounts provide graceful cleanup; group signals
+    /// are the bounded fallback when the control socket or a supervisor is
+    /// unhealthy. Callers that need cleanup failures to fail a test should use
+    /// this method explicitly. [`Drop`] retains a best-effort fallback.
+    pub fn shutdown(&mut self) -> Result<()> {
+        let Some(mut child) = self.child.take() else {
+            return Ok(());
+        };
+
+        let mut errors = Vec::new();
+        let client = DaemonClient::with_socket_path(&self.socket_path)
+            .with_io_timeout(CLEANUP_RPC_IO_TIMEOUT);
+        if let Err(error) = client.unmount_agentfs_interpose() {
+            errors.push(format!("failed to unmount AgentFS interpose: {error}"));
+        }
+        if let Err(error) = client.unmount_agentfs_fuse() {
+            errors.push(format!("failed to unmount AgentFS FUSE: {error}"));
+        }
+
+        let process_group = child.id() as libc::pid_t;
+        if let Err(error) = signal_process_group(process_group, libc::SIGTERM) {
+            errors.push(format!(
+                "failed to terminate AgentFS daemon process group {process_group}: {error}"
+            ));
+        }
+
+        let exited = match wait_for_child_exit(&mut child, PROCESS_GROUP_TERM_TIMEOUT) {
+            Ok(exited) => exited,
+            Err(error) => {
+                errors.push(format!("failed to poll AgentFS snapshots daemon: {error}"));
+                false
+            }
+        };
+
+        if !exited {
+            if let Err(error) = signal_process_group(process_group, libc::SIGKILL) {
+                errors.push(format!(
+                    "failed to kill AgentFS daemon process group {process_group}: {error}"
+                ));
+            }
+            match wait_for_child_exit(&mut child, PROCESS_GROUP_KILL_REAP_TIMEOUT) {
+                Ok(true) => {}
+                Ok(false) => errors.push(format!(
+                    "AgentFS snapshots daemon {process_group} was not reaped within {:?} after SIGKILL",
+                    PROCESS_GROUP_KILL_REAP_TIMEOUT
+                )),
+                Err(error) => {
+                    errors.push(format!("failed to reap AgentFS snapshots daemon: {error}"));
+                }
+            }
+        } else {
+            // The control daemon may exit before an unhealthy transport child.
+            // A final group kill is harmless when the group is already empty and
+            // guarantees no pipe/socket-holding descendant survives the guard.
+            if let Err(error) = signal_process_group(process_group, libc::SIGKILL) {
+                errors.push(format!(
+                    "failed to kill residual AgentFS daemon process group {process_group}: {error}"
+                ));
+            }
+        }
+
+        remove_file_if_present(&self.socket_path, &mut errors);
+        remove_file_if_present(&self.socket_path.with_extension("pid"), &mut errors);
+        remove_file_if_present(&self.socket_path.with_extension("unit"), &mut errors);
+        if let Some(runtime_dir) = self.runtime_dir.take() {
+            if let Err(error) = std::fs::remove_dir_all(&runtime_dir) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    errors.push(format!(
+                        "failed to remove AgentFS runtime directory {}: {error}",
+                        runtime_dir.display()
+                    ));
+                }
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow!(errors.join("; ")))
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wait_for_child_exit(child: &mut Child, timeout: std::time::Duration) -> std::io::Result<bool> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if child.try_wait()?.is_some() {
+            return Ok(true);
+        }
+
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(
+            std::time::Duration::from_millis(50).min(deadline.saturating_duration_since(now)),
+        );
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn signal_process_group(process_group: libc::pid_t, signal: libc::c_int) -> std::io::Result<()> {
+    let result = unsafe { libc::kill(-process_group, signal) };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn remove_file_if_present(path: &Path, errors: &mut Vec<String>) {
+    if let Err(error) = std::fs::remove_file(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            errors.push(format!("failed to remove {}: {error}", path.display()));
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Drop for FuseDaemonGuard {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let client = DaemonClient::with_socket_path(&self.socket_path);
-            let _ = client.unmount_agentfs_fuse();
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_file(&self.socket_path);
-            let _ = std::fs::remove_file(self.socket_path.with_extension("pid"));
-            let _ = std::fs::remove_file(self.socket_path.with_extension("unit"));
-        }
-        if let Some(runtime_dir) = &self.runtime_dir {
-            let _ = std::fs::remove_dir_all(runtime_dir);
-        }
-        if let Some(log_dir) = &self.log_dir {
+        let _ = self.shutdown();
+        if let Some(log_dir) = self.log_dir.take() {
             let _ = std::fs::remove_dir_all(log_dir);
         }
     }
@@ -212,12 +349,55 @@ impl FuseHarness {
         })
     }
 
+    /// Construct a daemon harness that never reuses an ambient production or
+    /// developer socket. Hermetic integration tests use this to prove they can
+    /// provision their own unprivileged daemon.
+    pub fn new_isolated() -> Result<Self> {
+        let harness_id = Uuid::new_v4();
+        // Do not consult the production socket resolver here: on non-dev macOS
+        // it points under /var/run, and environment overrides would violate the
+        // promise that this harness is isolated. Unix-domain socket paths are
+        // limited to roughly 104–108 bytes, so prefer the runner's temp root but
+        // fall back to the universally user-writable `/tmp` when its absolute
+        // path would exceed a conservative cross-platform bound.
+        let isolated_root = test_agentfs_base_dir();
+        let socket_name = format!("ah-agentfs-{harness_id}.sock");
+        let preferred_socket = std::env::temp_dir().join(&socket_name);
+        let socket_path = if preferred_socket.as_os_str().as_encoded_bytes().len() < 90 {
+            preferred_socket
+        } else {
+            Path::new("/tmp").join(socket_name)
+        };
+        let mount_point = isolated_root.join(format!("isolated-mount-{harness_id}"));
+        let repo_root = mount_point.join("fs-snapshots");
+        Ok(Self {
+            client: DaemonClient::with_socket_path(&socket_path),
+            socket_path,
+            mount_point,
+            repo_root,
+            env_socket_override: false,
+        })
+    }
+
     /// Return true when the AgentFS snapshots daemon responds to a ping.
     pub fn daemon_socket_exists(&self) -> bool {
         self.client.ping().is_ok()
     }
 
     pub fn ensure_daemon_running(&self) -> Result<FuseDaemonGuard> {
+        self.ensure_daemon_running_for_transport(true)
+    }
+
+    /// Start a daemon for user-mode AgentFS interpose without requiring FUSE
+    /// host artifacts or a machine-global privileged service.
+    pub fn ensure_interpose_daemon_running(&self) -> Result<FuseDaemonGuard> {
+        self.ensure_daemon_running_for_transport(false)
+    }
+
+    fn ensure_daemon_running_for_transport(
+        &self,
+        require_fuse_host: bool,
+    ) -> Result<FuseDaemonGuard> {
         if self.env_socket_override && self.daemon_socket_exists() {
             return Ok(FuseDaemonGuard {
                 child: None,
@@ -226,6 +406,32 @@ impl FuseHarness {
                 runtime_dir: None,
                 log_dir: None,
             });
+        }
+
+        // Resolve required executables before creating per-run directories so a
+        // missing build artifact cannot leave test-owned runtime state behind.
+        let daemon_bin = workspace_target_binary("ah-fs-snapshots-daemon");
+        if !daemon_bin.exists() {
+            anyhow::bail!(
+                "AgentFS snapshots daemon binary not found at {}. Run `cargo build --package ah-fs-snapshots-daemon --bin ah-fs-snapshots-daemon` first.",
+                daemon_bin.display()
+            );
+        }
+        let host_bin = std::env::var_os("AGENTFS_FUSE_HOST_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| workspace_target_binary("agentfs-fuse-host"));
+        if require_fuse_host && !host_bin.exists() {
+            anyhow::bail!(
+                "AgentFS FUSE host binary not found at {}. Run `./scripts/build-fuse-test-binaries.sh` first.",
+                host_bin.display()
+            );
+        }
+        let interpose_daemon_bin = workspace_target_binary("agentfs-daemon");
+        if !require_fuse_host && !interpose_daemon_bin.exists() {
+            anyhow::bail!(
+                "AgentFS interpose daemon binary not found at {}. Run `just build-rust-test-binaries` first.",
+                interpose_daemon_bin.display()
+            );
         }
 
         if self.socket_path.exists() {
@@ -272,34 +478,30 @@ impl FuseHarness {
                 log_dir.display()
             )
         })?;
-        let log_path = log_dir.join("stdout-stderr.log");
+        let output_log_path = log_dir.join("stdout-stderr.log");
         let log_file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&log_path)
-            .with_context(|| format!("failed to create daemon log {}", log_path.display()))?;
-        let log_file_for_stderr = log_file
-            .try_clone()
-            .with_context(|| format!("failed to duplicate daemon log {}", log_path.display()))?;
+            .open(&output_log_path)
+            .with_context(|| {
+                format!(
+                    "failed to create daemon output log {}",
+                    output_log_path.display()
+                )
+            })?;
+        let log_file_for_stderr = log_file.try_clone().with_context(|| {
+            format!(
+                "failed to duplicate daemon output log {}",
+                output_log_path.display()
+            )
+        })?;
+        // `--log-dir` enables the daemon's structured file logger. This is the
+        // diagnostic callers need; stdout/stderr above is only a fallback for
+        // failures that occur before tracing initializes.
+        let log_path = log_dir.join("ah-fs-snapshots-daemon.log");
 
-        let daemon_bin = workspace_target_binary("ah-fs-snapshots-daemon");
-        if !daemon_bin.exists() {
-            anyhow::bail!(
-                "AgentFS snapshots daemon binary not found at {}. Run `cargo build --package ah-fs-snapshots-daemon --bin ah-fs-snapshots-daemon` first.",
-                daemon_bin.display()
-            );
-        }
-        let host_bin = std::env::var_os("AGENTFS_FUSE_HOST_BIN")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| workspace_target_binary("agentfs-fuse-host"));
-        if !host_bin.exists() {
-            anyhow::bail!(
-                "AgentFS FUSE host binary not found at {}. Run `./scripts/build-fuse-test-binaries.sh` first.",
-                host_bin.display()
-            );
-        }
-
-        let mut child = Command::new(&daemon_bin)
+        let mut command = Command::new(&daemon_bin);
+        command
             .arg("--socket-path")
             .arg(&self.socket_path)
             .arg("--log-dir")
@@ -308,43 +510,65 @@ impl FuseHarness {
             .arg("debug")
             .env("AGENTFS_FUSE_RUNTIME_DIR", &runtime_dir)
             .env("AGENTFS_FUSE_HOST_BIN", &host_bin)
+            .env("AGENTFS_INTERPOSE_DAEMON_BIN", &interpose_daemon_bin)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
-            .stderr(Stdio::from(log_file_for_stderr))
-            .spawn()
-            .with_context(|| {
-                format!(
-                    "failed to spawn AgentFS snapshots daemon {}",
-                    daemon_bin.display()
-                )
-            })?;
+            .stderr(Stdio::from(log_file_for_stderr));
+        // The daemon's normal `setsid` call deliberately fails with EPERM for a
+        // process-group leader. Its transport descendants therefore remain in
+        // this harness-owned group and can be terminated without process scans.
+        command.process_group(0);
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&runtime_dir);
+                let _ = std::fs::remove_dir_all(&log_dir);
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to spawn AgentFS snapshots daemon {}",
+                        daemon_bin.display()
+                    )
+                });
+            }
+        };
+        // Take ownership immediately: every startup polling error and early
+        // exit below now runs the same bounded process-tree cleanup as callers.
+        let mut guard = FuseDaemonGuard {
+            child: Some(child),
+            socket_path: self.socket_path.clone(),
+            log_path,
+            runtime_dir: Some(runtime_dir),
+            log_dir: Some(log_dir),
+        };
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         let mut last_error = None;
         while std::time::Instant::now() < deadline {
-            if let Some(status) = child.try_wait().with_context(|| {
-                format!(
-                    "failed to poll AgentFS snapshots daemon {}",
-                    daemon_bin.display()
-                )
-            })? {
+            let poll = guard.child.as_mut().expect("owned daemon child").try_wait();
+            let poll = match poll {
+                Ok(status) => status,
+                Err(error) => {
+                    guard.preserve_logs_on_drop();
+                    return Err(error).with_context(|| {
+                        format!(
+                            "failed to poll AgentFS snapshots daemon {}; log: {}",
+                            daemon_bin.display(),
+                            guard.log_path.display()
+                        )
+                    });
+                }
+            };
+            if let Some(status) = poll {
+                guard.preserve_logs_on_drop();
                 anyhow::bail!(
                     "AgentFS snapshots daemon exited during startup with status {:?}; log: {}",
                     status.code(),
-                    log_path.display()
+                    guard.log_path.display()
                 );
             }
 
             match self.client.ping() {
-                Ok(()) => {
-                    return Ok(FuseDaemonGuard {
-                        child: Some(child),
-                        socket_path: self.socket_path.clone(),
-                        log_path,
-                        runtime_dir: Some(runtime_dir),
-                        log_dir: Some(log_dir),
-                    });
-                }
+                Ok(()) => return Ok(guard),
                 Err(err) => {
                     last_error = Some(err.to_string());
                     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -352,13 +576,12 @@ impl FuseHarness {
             }
         }
 
-        let _ = child.kill();
-        let _ = child.wait();
+        guard.preserve_logs_on_drop();
         anyhow::bail!(
             "AgentFS snapshots daemon did not become responsive at {} within 15s; last error: {}; log: {}",
             self.socket_path.display(),
             last_error.unwrap_or_else(|| "no ping attempted".to_string()),
-            log_path.display()
+            guard.log_path.display()
         );
     }
 
@@ -789,8 +1012,30 @@ impl Drop for FuseRepoGuard {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
+    use std::io::ErrorKind;
+    use std::os::unix::net::UnixListener;
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+
+    fn create_agentfs_test_log(test_name: &str) -> PathBuf {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("test harness must be nested below the workspace root");
+        let log_dir = workspace.join("target/test-logs/fs-snapshots-test-harness");
+        std::fs::create_dir_all(&log_dir).expect("create AgentFS test log directory");
+        let path = log_dir.join(format!(
+            "{test_name}-{}-{}.log",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::write(
+            &path,
+            "starting bounded AgentFS daemon cleanup regression\n",
+        )
+        .expect("initialize AgentFS test log");
+        path
+    }
 
     #[test]
     fn mount_lock_is_exclusive_for_same_mount_point() {
@@ -823,5 +1068,130 @@ mod tests {
             .expect("second lock acquired after first lock was released");
         release_tx.send(()).expect("release second lock");
         handle.join().expect("lock contender thread");
+    }
+
+    #[test]
+    fn daemon_cleanup_is_bounded_when_control_socket_never_replies() {
+        let log_path =
+            create_agentfs_test_log("daemon-cleanup-is-bounded-when-control-socket-never-replies");
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let socket_path = temp_dir.path().join("unresponsive-daemon.sock");
+        let listener = UnixListener::bind(&socket_path).expect("bind fake daemon socket");
+        listener.set_nonblocking(true).expect("make fake daemon nonblocking");
+
+        // Keep every accepted connection open without reading or replying. This
+        // reproduces a daemon whose socket remains reachable while its request
+        // handler is wedged.
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let fake_daemon = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut connections = Vec::new();
+            let mut stopping = false;
+            while Instant::now() < deadline {
+                if stop_rx.try_recv().is_ok() {
+                    stopping = true;
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => connections.push(stream),
+                    Err(error) if error.kind() == ErrorKind::WouldBlock && stopping => break,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("fake daemon accept failed: {error}"),
+                }
+            }
+            connections.len()
+        });
+
+        let runtime_dir = temp_dir.path().join("runtime");
+        std::fs::create_dir(&runtime_dir).expect("create fake runtime directory");
+        let mut child_command = Command::new("sh");
+        child_command
+            .arg("-c")
+            .arg("trap '' TERM; while :; do sleep 1; done")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        child_command.process_group(0);
+        let child = child_command.spawn().expect("spawn test-owned daemon process");
+        let child_pid = child.id() as libc::pid_t;
+
+        let mut guard = FuseDaemonGuard {
+            child: Some(child),
+            socket_path: socket_path.clone(),
+            log_path: log_path.clone(),
+            runtime_dir: Some(runtime_dir.clone()),
+            log_dir: None,
+        };
+
+        let started = Instant::now();
+        let shutdown_result = guard.shutdown();
+        let elapsed = started.elapsed();
+        let second_shutdown_result = guard.shutdown();
+
+        let _ = stop_tx.send(());
+        let accepted_connections = fake_daemon.join().expect("join fake daemon");
+
+        // SAFETY: signal 0 does not deliver a signal; it only checks whether the
+        // captured child PID still refers to a live process.
+        let child_probe = unsafe { libc::kill(child_pid, 0) };
+        let child_probe_error = std::io::Error::last_os_error();
+        let shutdown_error = shutdown_result.as_ref().err().map_or_else(
+            || "<cleanup unexpectedly succeeded>".to_owned(),
+            ToString::to_string,
+        );
+        let diagnostics = format!(
+            "elapsed={elapsed:?}\naccepted_connections={accepted_connections}\n\
+             shutdown_error={shutdown_error}\nsecond_shutdown={second_shutdown_result:?}\n\
+             child_probe={child_probe}\nchild_probe_error={child_probe_error}\n\
+             socket_exists={}\nruntime_exists={}\n",
+            socket_path.exists(),
+            runtime_dir.exists()
+        );
+        std::fs::write(&log_path, diagnostics).expect("write AgentFS cleanup diagnostics");
+        let log_size = std::fs::metadata(&log_path).expect("stat AgentFS test log").len();
+        let failure_context = format!("log={} size={} bytes", log_path.display(), log_size);
+
+        assert!(
+            elapsed < Duration::from_secs(12),
+            "cleanup took {elapsed:?}; {failure_context}"
+        );
+        assert!(
+            shutdown_result.is_err(),
+            "unresponsive cleanup RPCs must be reported; {failure_context}"
+        );
+        assert_eq!(
+            accepted_connections, 2,
+            "both graceful unmount attempts must reach the fake daemon; {failure_context}"
+        );
+        assert!(
+            shutdown_error.contains("failed to unmount AgentFS interpose"),
+            "interpose timeout missing from cleanup error; {failure_context}"
+        );
+        assert!(
+            shutdown_error.contains("failed to unmount AgentFS FUSE"),
+            "FUSE timeout missing from cleanup error; {failure_context}"
+        );
+        assert!(
+            second_shutdown_result.is_ok(),
+            "shutdown must be idempotent; {failure_context}"
+        );
+        assert_eq!(
+            child_probe, -1,
+            "daemon child survived cleanup; {failure_context}"
+        );
+        assert_eq!(
+            child_probe_error.raw_os_error(),
+            Some(libc::ESRCH),
+            "daemon child was not reaped; {failure_context}"
+        );
+        assert!(
+            !socket_path.exists(),
+            "socket survived cleanup; {failure_context}"
+        );
+        assert!(
+            !runtime_dir.exists(),
+            "runtime state survived cleanup; {failure_context}"
+        );
     }
 }

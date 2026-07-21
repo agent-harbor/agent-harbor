@@ -393,7 +393,10 @@ test.describe('Complete REST M17 custom form feedback', () => {
               const response = await fetch(`/api/v1/tasks/${taskId}/feedback/${feedbackId}`);
               return response.json();
             }, state),
-          { timeout: 5_000 },
+          // Submission crosses the iframe message bridge before the REST write.
+          // Keep the same strict response assertion while allowing the loaded
+          // full-suite workers the same readiness window as iframe startup.
+          { timeout: 15_000 },
         )
         .toMatchObject({
           status: 'answered',

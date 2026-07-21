@@ -4,6 +4,7 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod platform {
     use std::ffi::CString;
+    use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -11,10 +12,14 @@ mod platform {
     use tokio::process::{Child, Command};
     use tokio::sync::Mutex;
     use tokio::task::JoinHandle;
-    use tokio::time::{Duration, Instant, sleep};
+    use tokio::time::{Duration, Instant, sleep, timeout};
     use tokio_util::sync::CancellationToken;
     use tracing::{debug, info, warn};
 
+    use crate::supervisor_process::{
+        OwnedSupervisor, ProcessGroupGuard, TRANSPORT_TERMINATION_POLICY, configure_owned_process,
+        terminate_and_reap,
+    };
     use crate::types::{
         AgentfsFuseState, AgentfsInterposeMountHints, AgentfsInterposeMountRequest,
         AgentfsInterposeStatusData,
@@ -25,6 +30,9 @@ mod platform {
     const DEFAULT_TIMEOUT_MS: u32 = 5_000;
     const BACKOFF_MIN: Duration = Duration::from_secs(1);
     const BACKOFF_MAX: Duration = Duration::from_secs(30);
+    const CLEANUP_RETRY_DELAY: Duration = Duration::from_millis(250);
+    const BACKSTORE_CLEANUP_POLL: Duration = Duration::from_secs(1);
+    const SUPERVISOR_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
     #[derive(Debug, thiserror::Error)]
     pub enum InterposeError {
@@ -47,11 +55,20 @@ mod platform {
     }
 
     pub struct AgentfsInterposeManager {
+        /// Serializes lifecycle transitions without making status calls wait for
+        /// a transport to start or stop.
+        lifecycle: Mutex<()>,
         state: Mutex<InterposeState>,
     }
 
     struct InterposeState {
-        session: Option<Arc<ManagedInterposeSession>>,
+        /// The session callers may use. It remains committed while a
+        /// replacement candidate is starting.
+        current: Option<Arc<ManagedInterposeSession>>,
+        /// A synchronously registered candidate, rejected candidate, or
+        /// retiring session. Any lifecycle operation must finish cleaning this
+        /// slot before it starts another supervisor.
+        pending: Option<Arc<ManagedInterposeSession>>,
     }
 
     impl AgentfsInterposeManager {
@@ -61,7 +78,11 @@ mod platform {
                 "Creating new AgentfsInterposeManager"
             );
             let manager = Self {
-                state: Mutex::new(InterposeState { session: None }),
+                lifecycle: Mutex::new(()),
+                state: Mutex::new(InterposeState {
+                    current: None,
+                    pending: None,
+                }),
             };
             debug!(
                 operation = "interpose_manager_created",
@@ -106,88 +127,174 @@ mod platform {
             let hint_paths = MountHintPaths::from_option(hints.as_ref())?;
             let hint_signature = MountHintSignature::from_paths(&hint_paths);
 
-            let guard = self.state.lock().await;
-            let replacement_candidate = if let Some(existing_ref) = guard.session.as_ref() {
-                if existing_ref.matches(&request, &hint_signature) {
-                    // Ensure callers only observe a ready session; wait for the supervisor to finish
-                    // booting agentfs-daemon instead of returning a stale snapshot while the socket
-                    // is still missing.
-                    let existing = existing_ref.clone();
-                    drop(guard);
+            let _lifecycle = self.lifecycle.lock().await;
+
+            // A cancelled mount or a previous retirement may have left an
+            // already-cancelled supervisor in the pending slot. Keep ownership
+            // and finish that cleanup before creating another candidate.
+            self.cleanup_pending().await.map_err(|error| {
+                InterposeError::runtime(format!(
+                    "previous interpose transport cleanup is unresolved: {error}"
+                ))
+            })?;
+            self.cleanup_cancelled_current().await?;
+
+            let current = self.state.lock().await.current.clone();
+            if let Some(existing) = current.as_ref() {
+                if existing.matches(&request, &hint_signature) {
+                    // Ensure callers only observe a ready session; wait for the
+                    // supervisor to expose its socket rather than returning a
+                    // stale Starting snapshot.
                     let timeout = Duration::from_millis(request.mount_timeout_ms as u64);
                     return existing.wait_until_ready(timeout).await;
                 }
-                info!(
-                    old_repo = %existing_ref.repo_root_string(),
-                    new_repo = %normalized_root.display(),
-                    "AgentFS interpose mount request differs; preparing replacement session"
-                );
-                Some(existing_ref.clone())
-            } else {
-                None
-            };
-            drop(guard);
+            }
 
-            let runtime = Arc::new(InterposeRuntimePaths::prepare(
-                &normalized_root,
-                request.uid,
-                request.gid,
+            // Resolve the candidate's shared paths without creating or
+            // unlinking anything. Two live sessions cannot safely share a
+            // runtime root (PID/status files) or socket, so reject an aliasing
+            // replacement while the committed session is still untouched.
+            let layout = InterposeRuntimeLayout::resolve(
                 hint_paths.runtime_dir.as_deref(),
                 hint_paths.socket_path.as_deref(),
-            )?);
-            let session = Arc::new(
-                ManagedInterposeSession::start(
+            );
+            if let Some(existing) = current.as_ref() {
+                if existing.runtime.conflicts_with(&layout) {
+                    return Err(InterposeError::runtime(format!(
+                        "cannot transactionally replace interpose session for {}: candidate \
+                         runtime {} or socket {} aliases the active session; unmount it first or \
+                         provide disjoint runtime/socket hints",
+                        existing.repo_root_string(),
+                        layout.root.display(),
+                        layout.socket_path.display(),
+                    )));
+                }
+                info!(
+                    old_repo = %existing.repo_root_string(),
+                    new_repo = %normalized_root.display(),
+                    "AgentFS interpose mount request differs; preparing transactional replacement"
+                );
+            }
+
+            // Hold the state lock through synchronous preparation, supervisor
+            // creation, and registration. Once the task exists there is no
+            // await before `pending` owns it.
+            let session = {
+                let mut state = self.state.lock().await;
+                debug_assert!(state.pending.is_none());
+                let runtime = Arc::new(InterposeRuntimePaths::prepare(
+                    &normalized_root,
+                    request.uid,
+                    request.gid,
+                    layout,
+                )?);
+                let session = Arc::new(ManagedInterposeSession::start(
                     request.clone(),
-                    runtime.clone(),
-                    hint_signature.clone(),
+                    runtime,
+                    hint_signature,
                     LogConfig::new(log_level, log_to_file, log_dir),
                     session_id,
-                )
-                .await
-                .map_err(InterposeError::runtime)?,
-            );
-            {
-                let mut guard = self.state.lock().await;
-                guard.session = Some(session.clone());
-            }
+                ));
+                state.pending = Some(session.clone());
+                session
+            };
+            let mut candidate_guard = CandidateShutdownGuard::new(session.clone());
 
             let timeout = Duration::from_millis(request.mount_timeout_ms as u64);
             match session.wait_until_ready(timeout).await {
                 Ok(status) => {
-                    if let Some(existing) = replacement_candidate {
-                        existing.shutdown().await.ok();
+                    // The candidate becomes committed in one non-awaiting state
+                    // transition. The previous session moves to `pending` and
+                    // remains owned until its process tree and backstore are gone.
+                    {
+                        let mut state = self.state.lock().await;
+                        let candidate = state.pending.take().ok_or_else(|| {
+                            InterposeError::runtime(
+                                "interpose replacement candidate lost manager ownership",
+                            )
+                        })?;
+                        if !Arc::ptr_eq(&candidate, &session) {
+                            state.pending = Some(candidate);
+                            return Err(InterposeError::runtime(
+                                "interpose replacement candidate ownership changed unexpectedly",
+                            ));
+                        }
+                        state.pending = state.current.replace(candidate);
                     }
+                    candidate_guard.disarm();
+
+                    self.cleanup_pending().await.map_err(|error| {
+                        InterposeError::runtime(format!(
+                            "replacement interpose session is ready, but the previous session \
+                             cleanup is unresolved: {error}"
+                        ))
+                    })?;
                     Ok(status)
                 }
                 Err(err) => {
-                    session.shutdown().await.ok();
-                    let mut guard = self.state.lock().await;
-                    if let Some(existing) = replacement_candidate {
-                        guard.session = Some(existing);
-                    } else {
-                        guard.session = None;
+                    session.request_shutdown();
+                    candidate_guard.disarm();
+                    let cleanup_result = self.cleanup_pending().await;
+                    match cleanup_result {
+                        Ok(()) => Err(err),
+                        Err(cleanup_error) => Err(InterposeError::runtime(format!(
+                            "{err}; failed to clean up rejected interpose session: \
+                             {cleanup_error}"
+                        ))),
                     }
-                    Err(err)
                 }
             }
         }
 
         pub async fn unmount(&self) -> Result<(), InterposeError> {
-            let session = {
-                let mut guard = self.state.lock().await;
-                guard.session.take()
+            let _lifecycle = self.lifecycle.lock().await;
+            let (current, pending) = {
+                let state = self.state.lock().await;
+                (state.current.clone(), state.pending.clone())
             };
 
-            if let Some(handle) = session {
-                handle.shutdown().await?;
+            // Cancellation is synchronous and happens before the first cleanup
+            // await, so dropping this unmount future cannot leave either owned
+            // supervisor running normally.
+            if let Some(session) = current.as_ref() {
+                session.request_shutdown();
+            }
+            if let Some(session) = pending.as_ref() {
+                session.request_shutdown();
             }
 
-            Ok(())
+            let (current_result, pending_result) = tokio::join!(
+                shutdown_optional_session(current.as_ref()),
+                shutdown_optional_session(pending.as_ref()),
+            );
+
+            {
+                let mut state = self.state.lock().await;
+                if current_result.is_ok()
+                    && current.as_ref().is_some_and(|finished| {
+                        state.current.as_ref().is_some_and(|owned| Arc::ptr_eq(owned, finished))
+                    })
+                {
+                    state.current = None;
+                }
+                if pending_result.is_ok()
+                    && pending.as_ref().is_some_and(|finished| {
+                        state.pending.as_ref().is_some_and(|owned| Arc::ptr_eq(owned, finished))
+                    })
+                {
+                    state.pending = None;
+                }
+            }
+
+            combine_cleanup_results(current_result, pending_result)
         }
 
         pub async fn status(&self) -> AgentfsInterposeStatusData {
-            let guard = self.state.lock().await;
-            if let Some(session) = guard.session.as_ref() {
+            let session = {
+                let state = self.state.lock().await;
+                state.current.clone().or_else(|| state.pending.clone())
+            };
+            if let Some(session) = session {
                 session.snapshot().await
             } else {
                 AgentfsInterposeStatusData {
@@ -207,11 +314,107 @@ mod platform {
                 }
             }
         }
+
+        async fn cleanup_pending(&self) -> Result<(), InterposeError> {
+            let pending = self.state.lock().await.pending.clone();
+            let Some(session) = pending else {
+                return Ok(());
+            };
+
+            session.request_shutdown();
+            let result = session.shutdown().await;
+            if result.is_ok() {
+                let mut state = self.state.lock().await;
+                if state.pending.as_ref().is_some_and(|owned| Arc::ptr_eq(owned, &session)) {
+                    state.pending = None;
+                }
+            }
+            result
+        }
+
+        async fn cleanup_cancelled_current(&self) -> Result<(), InterposeError> {
+            let current = self.state.lock().await.current.clone();
+            let Some(session) = current else {
+                return Ok(());
+            };
+            if !session.shutdown_requested() {
+                return Ok(());
+            }
+
+            let result = session.shutdown().await;
+            if result.is_ok() {
+                let mut state = self.state.lock().await;
+                if state.current.as_ref().is_some_and(|owned| Arc::ptr_eq(owned, &session)) {
+                    state.current = None;
+                }
+            }
+            result.map_err(|error| {
+                InterposeError::runtime(format!(
+                    "previously requested interpose shutdown is unresolved: {error}"
+                ))
+            })
+        }
     }
 
     impl Default for AgentfsInterposeManager {
         fn default() -> Self {
             Self::new()
+        }
+    }
+
+    async fn shutdown_optional_session(
+        session: Option<&Arc<ManagedInterposeSession>>,
+    ) -> Result<(), InterposeError> {
+        match session {
+            Some(session) => session.shutdown().await,
+            None => Ok(()),
+        }
+    }
+
+    fn combine_cleanup_results(
+        current: Result<(), InterposeError>,
+        pending: Result<(), InterposeError>,
+    ) -> Result<(), InterposeError> {
+        let mut errors = Vec::new();
+        if let Err(error) = current {
+            errors.push(format!("current interpose session: {error}"));
+        }
+        if let Err(error) = pending {
+            errors.push(format!("pending interpose session: {error}"));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(InterposeError::runtime(errors.join("; ")))
+        }
+    }
+
+    /// Cancels an uncommitted candidate when its mounting future is dropped.
+    /// The manager's `pending` slot still owns the task and process tree; this
+    /// guard only ensures that an abandoned candidate starts cleaning itself.
+    struct CandidateShutdownGuard {
+        session: Arc<ManagedInterposeSession>,
+        armed: bool,
+    }
+
+    impl CandidateShutdownGuard {
+        fn new(session: Arc<ManagedInterposeSession>) -> Self {
+            Self {
+                session,
+                armed: true,
+            }
+        }
+
+        fn disarm(&mut self) {
+            self.armed = false;
+        }
+    }
+
+    impl Drop for CandidateShutdownGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                self.session.request_shutdown();
+            }
         }
     }
 
@@ -221,17 +424,17 @@ mod platform {
         runtime: Arc<InterposeRuntimePaths>,
         status: Arc<Mutex<InterposeSupervisorSnapshot>>,
         shutdown: CancellationToken,
-        supervisor: Mutex<Option<JoinHandle<()>>>,
+        supervisor: OwnedSupervisor,
     }
 
     impl ManagedInterposeSession {
-        async fn start(
+        fn start(
             spec: AgentfsInterposeMountRequest,
             runtime: Arc<InterposeRuntimePaths>,
             hint_signature: MountHintSignature,
             log_config: LogConfig,
             session_id: &str,
-        ) -> Result<Self, String> {
+        ) -> Self {
             let status = Arc::new(Mutex::new(InterposeSupervisorSnapshot::new(&spec)));
             let shutdown = CancellationToken::new();
             let supervisor = tokio::spawn(supervisor_loop(
@@ -243,14 +446,14 @@ mod platform {
                 session_id.to_string(),
             ));
 
-            Ok(Self {
+            Self {
                 spec,
                 hint_signature,
                 runtime,
                 status,
                 shutdown,
-                supervisor: Mutex::new(Some(supervisor)),
-            })
+                supervisor: OwnedSupervisor::new(supervisor),
+            }
         }
 
         fn matches(
@@ -299,16 +502,27 @@ mod platform {
         }
 
         async fn shutdown(self: &Arc<Self>) -> Result<(), InterposeError> {
+            self.request_shutdown();
+            self.supervisor
+                .wait(SUPERVISOR_SHUTDOWN_TIMEOUT, "interpose")
+                .await
+                .map_err(InterposeError::runtime)
+        }
+
+        fn request_shutdown(&self) {
             self.shutdown.cancel();
-            if let Some(handle) = self.supervisor.lock().await.take() {
-                if let Err(join_err) = handle.await {
-                    if !join_err.is_cancelled() {
-                        warn!(error = %join_err, "interpose supervisor task panicked");
-                    }
-                }
-            }
-            self.runtime.clear_backstore();
-            Ok(())
+        }
+
+        fn shutdown_requested(&self) -> bool {
+            self.shutdown.is_cancelled()
+        }
+    }
+
+    impl Drop for ManagedInterposeSession {
+        fn drop(&mut self) {
+            // The explicit shutdown path awaits the task. This fallback covers
+            // cancellation while a replacement session is being installed.
+            self.shutdown.cancel();
         }
     }
 
@@ -358,37 +572,46 @@ mod platform {
         owner_gid: u32,
     }
 
-    impl InterposeRuntimePaths {
-        fn prepare(
-            repo_root: &Path,
-            uid: u32,
-            gid: u32,
-            runtime_hint: Option<&Path>,
-            socket_hint: Option<&Path>,
-        ) -> Result<Self, InterposeError> {
+    struct InterposeRuntimeLayout {
+        root: PathBuf,
+        socket_path: PathBuf,
+    }
+
+    impl InterposeRuntimeLayout {
+        /// Resolve shared runtime paths without creating directories, removing
+        /// sockets, or rewriting metadata owned by a running session.
+        fn resolve(runtime_hint: Option<&Path>, socket_hint: Option<&Path>) -> Self {
             let mut root = runtime_hint.map(PathBuf::from).unwrap_or_else(runtime_dir_from_env);
             if root.as_os_str().is_empty() {
                 root = runtime_dir_from_env();
             }
 
             if runtime_hint.is_none() {
-                if let Some(parent) = socket_hint.and_then(|path| path.parent()) {
+                if let Some(parent) = socket_hint.and_then(Path::parent) {
                     if !parent.as_os_str().is_empty() {
                         root = parent.to_path_buf();
                     }
                 }
             }
 
-            std::fs::create_dir_all(&root)?;
+            let socket_path =
+                socket_hint.map(PathBuf::from).unwrap_or_else(|| root.join("agentfs.sock"));
+            Self { root, socket_path }
+        }
+    }
 
-            let socket_path = if let Some(hint) = socket_hint {
-                if let Some(parent) = hint.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                hint.to_path_buf()
-            } else {
-                root.join("agentfs.sock")
-            };
+    impl InterposeRuntimePaths {
+        fn prepare(
+            repo_root: &Path,
+            uid: u32,
+            gid: u32,
+            layout: InterposeRuntimeLayout,
+        ) -> Result<Self, InterposeError> {
+            let InterposeRuntimeLayout { root, socket_path } = layout;
+            std::fs::create_dir_all(&root)?;
+            if let Some(parent) = socket_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
             let backstore_root = root.join(unique_backstore_dir_name());
             std::fs::create_dir_all(&backstore_root)?;
 
@@ -403,10 +626,15 @@ mod platform {
                 owner_gid: gid,
             };
 
-            runtime.clear_socket();
+            runtime.clear_socket()?;
             runtime.persist_repo_root(repo_root);
             runtime.ensure_runtime_perms();
             Ok(runtime)
+        }
+
+        fn conflicts_with(&self, candidate: &InterposeRuntimeLayout) -> bool {
+            paths_alias(&self.root, &candidate.root)
+                || paths_alias(&self.socket_path, &candidate.socket_path)
         }
 
         fn persist_repo_root(&self, repo_root: &Path) {
@@ -447,28 +675,12 @@ mod platform {
             self.fix_path_perms(&self.pid_path);
         }
 
-        fn clear_pid(&self) {
-            if let Err(err) = std::fs::remove_file(&self.pid_path) {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    warn!(error = %err, path = %self.pid_path.display(), "failed to remove interpose pid");
-                }
-            }
+        fn clear_pid(&self) -> io::Result<()> {
+            remove_file_if_exists(&self.pid_path)
         }
 
-        fn clear_socket(&self) {
-            if let Err(err) = std::fs::remove_file(&self.socket_path) {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    warn!(error = %err, path = %self.socket_path.display(), "failed to remove socket");
-                }
-            }
-        }
-
-        fn clear_backstore(&self) {
-            if let Err(err) = std::fs::remove_dir_all(&self.backstore_root) {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    warn!(error = %err, path = %self.backstore_root.display(), "failed to remove interpose backstore");
-                }
-            }
+        fn clear_socket(&self) -> io::Result<()> {
+            remove_file_if_exists(&self.socket_path)
         }
 
         fn ensure_runtime_perms(&self) {
@@ -586,6 +798,8 @@ mod platform {
                     Some(err.to_string()),
                 )
                 .await;
+                cleanup_transient_paths_until_done(&runtime, &status, 0).await;
+                cleanup_backstore_until_done(&runtime, &status, 0).await;
                 return;
             }
         };
@@ -608,8 +822,8 @@ mod platform {
             )
             .await
             {
-                Ok(mut child) => {
-                    let pid = child.id().unwrap_or_default();
+                Ok(mut transport) => {
+                    let pid = transport.pid;
                     runtime.persist_pid(pid);
                     let ready_deadline = Duration::from_millis(spec.mount_timeout_ms as u64);
                     match wait_for_socket(
@@ -635,9 +849,19 @@ mod platform {
                         }
                         Err(err) => {
                             warn!(error = %err, "agentfs-daemon socket not ready");
-                            let _ = terminate_child(&mut child).await;
-                            runtime.clear_pid();
-                            runtime.clear_socket();
+                            terminate_transport_until_done(
+                                &mut transport,
+                                &status,
+                                &runtime,
+                                restart_count,
+                                "after readiness failure",
+                            )
+                            .await;
+                            cleanup_transient_paths_until_done(&runtime, &status, restart_count)
+                                .await;
+                            if shutdown.is_cancelled() {
+                                break;
+                            }
                             restart_count += 1;
                             update_status(
                                 &status,
@@ -656,41 +880,52 @@ mod platform {
                         }
                     }
 
-                    let wait_fut = child.wait();
-                    tokio::select! {
-                        status_res = wait_fut => {
-                            runtime.clear_pid();
-                            runtime.clear_socket();
-                            if shutdown.is_cancelled() {
-                                break;
-                            }
-                            let exit_msg = match status_res {
-                                Ok(exit) => format!("agentfs-daemon exited: {exit}"),
-                                Err(err) => format!("failed waiting on agentfs-daemon: {err}"),
-                            };
-                            warn!(message = %exit_msg, "agentfs-daemon crashed; restarting");
-                            restart_count += 1;
-                            update_status(
-                                &status,
-                                &runtime,
-                                AgentfsFuseState::BackingOff,
-                                0,
-                                restart_count,
-                                Some(exit_msg.clone()),
-                            ).await;
-                            if wait_backoff(backoff, &shutdown).await {
-                                break;
-                            }
-                            backoff = (backoff * 2).min(BACKOFF_MAX);
-                        }
-                        _ = shutdown.cancelled() => {
-                            let _ = terminate_child(&mut child).await;
-                            let _ = child.wait().await;
-                            runtime.clear_pid();
-                            runtime.clear_socket();
-                            break;
-                        }
+                    let child_exit = tokio::select! {
+                        result = transport.child.wait() => Some(result),
+                        _ = shutdown.cancelled() => None,
+                    };
+
+                    let exit_message = child_exit.as_ref().map(|result| match result {
+                        Ok(exit) => format!("agentfs-daemon exited: {exit}"),
+                        Err(error) => format!("failed waiting on agentfs-daemon: {error}"),
+                    });
+                    let cleanup_context = if shutdown.is_cancelled() {
+                        "during shutdown"
+                    } else {
+                        "after transport exit"
+                    };
+                    terminate_transport_until_done(
+                        &mut transport,
+                        &status,
+                        &runtime,
+                        restart_count,
+                        cleanup_context,
+                    )
+                    .await;
+                    cleanup_transient_paths_until_done(&runtime, &status, restart_count).await;
+
+                    if shutdown.is_cancelled() {
+                        break;
                     }
+
+                    let exit_message = exit_message.unwrap_or_else(|| {
+                        "agentfs-daemon stopped before shutdown was observed".to_string()
+                    });
+                    warn!(message = %exit_message, "agentfs-daemon crashed; restarting");
+                    restart_count += 1;
+                    update_status(
+                        &status,
+                        &runtime,
+                        AgentfsFuseState::BackingOff,
+                        0,
+                        restart_count,
+                        Some(exit_message),
+                    )
+                    .await;
+                    if wait_backoff(backoff, &shutdown).await {
+                        break;
+                    }
+                    backoff = (backoff * 2).min(BACKOFF_MAX);
                 }
                 Err(err) => {
                     warn!(error = %err, "failed to spawn agentfs-daemon");
@@ -712,9 +947,175 @@ mod platform {
             }
         }
 
-        runtime.clear_pid();
-        runtime.clear_socket();
-        update_status(&status, &runtime, AgentfsFuseState::Unmounted, 0, 0, None).await;
+        cleanup_transient_paths_until_done(&runtime, &status, restart_count).await;
+        cleanup_backstore_until_done(&runtime, &status, restart_count).await;
+        update_status(
+            &status,
+            &runtime,
+            AgentfsFuseState::Unmounted,
+            0,
+            restart_count,
+            None,
+        )
+        .await;
+    }
+
+    struct SupervisedInterposeChild {
+        child: Child,
+        process_group: ProcessGroupGuard,
+        pid: u32,
+    }
+
+    async fn terminate_transport_until_done(
+        transport: &mut SupervisedInterposeChild,
+        status: &Arc<Mutex<InterposeSupervisorSnapshot>>,
+        runtime: &Arc<InterposeRuntimePaths>,
+        restart_count: u32,
+        context: &str,
+    ) {
+        loop {
+            match terminate_and_reap(
+                &mut transport.child,
+                &mut transport.process_group,
+                TRANSPORT_TERMINATION_POLICY,
+            )
+            .await
+            {
+                Ok(()) => return,
+                Err(error) => {
+                    let message = format!(
+                        "agentfs-daemon process-group cleanup remains unresolved {context}: \
+                         {error}"
+                    );
+                    warn!(
+                        error = %error,
+                        process_group = transport.process_group.id(),
+                        context,
+                        "retrying interpose transport cleanup"
+                    );
+                    update_status(
+                        status,
+                        runtime,
+                        AgentfsFuseState::Failed,
+                        transport.pid as u64,
+                        restart_count,
+                        Some(message),
+                    )
+                    .await;
+                    sleep(CLEANUP_RETRY_DELAY).await;
+                }
+            }
+        }
+    }
+
+    async fn cleanup_transient_paths_until_done(
+        runtime: &Arc<InterposeRuntimePaths>,
+        status: &Arc<Mutex<InterposeSupervisorSnapshot>>,
+        restart_count: u32,
+    ) {
+        loop {
+            let mut errors = Vec::new();
+            if let Err(error) = runtime.clear_pid() {
+                errors.push(format!(
+                    "failed to remove interpose PID file {}: {error}",
+                    runtime.pid_path.display()
+                ));
+            }
+            if let Err(error) = runtime.clear_socket() {
+                errors.push(format!(
+                    "failed to remove interpose socket {}: {error}",
+                    runtime.socket_path.display()
+                ));
+            }
+            if errors.is_empty() {
+                return;
+            }
+
+            let message = errors.join("; ");
+            warn!(error = %message, "retrying interpose transient-path cleanup");
+            update_status(
+                status,
+                runtime,
+                AgentfsFuseState::Failed,
+                0,
+                restart_count,
+                Some(message),
+            )
+            .await;
+            sleep(CLEANUP_RETRY_DELAY).await;
+        }
+    }
+
+    async fn cleanup_backstore_until_done(
+        runtime: &Arc<InterposeRuntimePaths>,
+        status: &Arc<Mutex<InterposeSupervisorSnapshot>>,
+        restart_count: u32,
+    ) {
+        let path = runtime.backstore_root.clone();
+        let mut removal = spawn_backstore_removal(path.clone());
+        loop {
+            match timeout(BACKSTORE_CLEANUP_POLL, &mut removal).await {
+                Ok(Ok(Ok(()))) => return,
+                Ok(Ok(Err(error))) => {
+                    let message = format!(
+                        "failed to remove interpose backstore {}: {error}",
+                        path.display()
+                    );
+                    warn!(error = %error, path = %path.display(), "retrying interpose backstore cleanup");
+                    update_status(
+                        status,
+                        runtime,
+                        AgentfsFuseState::Failed,
+                        0,
+                        restart_count,
+                        Some(message),
+                    )
+                    .await;
+                    sleep(CLEANUP_RETRY_DELAY).await;
+                    removal = spawn_backstore_removal(path.clone());
+                }
+                Ok(Err(join_error)) => {
+                    let message = format!(
+                        "interpose backstore cleanup task failed for {}: {join_error}",
+                        path.display()
+                    );
+                    warn!(error = %join_error, path = %path.display(), "retrying interpose backstore cleanup task");
+                    update_status(
+                        status,
+                        runtime,
+                        AgentfsFuseState::Failed,
+                        0,
+                        restart_count,
+                        Some(message),
+                    )
+                    .await;
+                    sleep(CLEANUP_RETRY_DELAY).await;
+                    removal = spawn_backstore_removal(path.clone());
+                }
+                Err(_) => {
+                    // Await the same task again. Dropping/replacing it here
+                    // would detach a potentially blocked remove_dir_all and
+                    // allow overlapping cleanup attempts.
+                    let message = format!(
+                        "interpose backstore cleanup is still pending for {}",
+                        path.display()
+                    );
+                    update_status(
+                        status,
+                        runtime,
+                        AgentfsFuseState::Failed,
+                        0,
+                        restart_count,
+                        Some(message),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    fn spawn_backstore_removal(path: PathBuf) -> JoinHandle<io::Result<()>> {
+        tokio::task::spawn_blocking(move || remove_dir_all_if_exists(&path))
     }
 
     async fn spawn_agentfs_daemon(
@@ -724,8 +1125,9 @@ mod platform {
         uid: u32,
         gid: u32,
         log_config: &LogConfig,
-    ) -> Result<Child, InterposeError> {
+    ) -> Result<SupervisedInterposeChild, InterposeError> {
         let mut cmd = Command::new(binary);
+        configure_owned_process(&mut cmd);
         cmd.arg(&runtime.socket_path)
             .arg("--lower-dir")
             .arg(repo_root)
@@ -759,7 +1161,20 @@ mod platform {
             "spawning agentfs-daemon via supervisor",
         );
 
-        cmd.spawn().map_err(|err| InterposeError::Spawn(err.to_string()))
+        let child = cmd.spawn().map_err(|err| InterposeError::Spawn(err.to_string()))?;
+        let process_group = ProcessGroupGuard::for_child(&child).map_err(|error| {
+            InterposeError::runtime(format!(
+                "failed to retain spawned agentfs-daemon process group: {error}"
+            ))
+        })?;
+        let pid = child.id().ok_or_else(|| {
+            InterposeError::runtime("spawned agentfs-daemon has no process identifier")
+        })?;
+        Ok(SupervisedInterposeChild {
+            child,
+            process_group,
+            pid,
+        })
     }
 
     fn unique_backstore_dir_name() -> String {
@@ -815,6 +1230,46 @@ mod platform {
         path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
     }
 
+    fn paths_alias(left: &Path, right: &Path) -> bool {
+        comparable_path(left) == comparable_path(right)
+    }
+
+    fn comparable_path(path: &Path) -> PathBuf {
+        if let Ok(canonical) = path.canonicalize() {
+            return canonical;
+        }
+
+        if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
+            if let Ok(canonical_parent) = parent.canonicalize() {
+                return canonical_parent.join(file_name);
+            }
+        }
+
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|current| current.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    }
+
+    fn remove_file_if_exists(path: &Path) -> io::Result<()> {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn remove_dir_all_if_exists(path: &Path) -> io::Result<()> {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn wait_for_socket(
         path: &Path,
         timeout: Duration,
@@ -839,29 +1294,6 @@ mod platform {
         }
 
         Err(InterposeError::ReadyTimeout(timeout))
-    }
-
-    async fn terminate_child(child: &mut Child) -> std::io::Result<()> {
-        if let Some(pid) = child.id() {
-            unsafe {
-                libc::kill(pid as i32, libc::SIGTERM);
-            }
-
-            let mut waited = Duration::from_millis(0);
-            while waited < Duration::from_secs(5) {
-                if let Ok(Some(_)) = child.try_wait() {
-                    return Ok(());
-                }
-                sleep(Duration::from_millis(250)).await;
-                waited += Duration::from_millis(250);
-            }
-
-            unsafe {
-                libc::kill(pid as i32, libc::SIGKILL);
-            }
-        }
-
-        Ok(())
     }
 
     async fn wait_backoff(delay: Duration, shutdown: &CancellationToken) -> bool {
@@ -892,9 +1324,24 @@ mod platform {
         use super::*;
         use once_cell::sync::Lazy;
         use std::path::PathBuf;
+        use std::time::{SystemTime, UNIX_EPOCH};
         use tempfile::tempdir;
 
         static GUARD: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+
+        fn unique_test_log(test_name: &str) -> PathBuf {
+            let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(Path::parent)
+                .expect("daemon crate must be nested below the workspace root");
+            let log_dir = workspace.join("target/test-logs/ah-fs-snapshots-daemon");
+            std::fs::create_dir_all(&log_dir).expect("create interpose manager test log directory");
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock before UNIX epoch")
+                .as_nanos();
+            log_dir.join(format!("{test_name}-{}-{nanos}.log", std::process::id()))
+        }
 
         fn make_stub_daemon(dir: &Path) -> PathBuf {
             let script = dir.join("stub-agentfs-daemon.sh");
@@ -932,6 +1379,11 @@ if [[ -z "$backstore_root" || ! -d "$backstore_root" ]]; then
   echo "expected --backstore-root to name an existing directory, got '$backstore_root'" >&2
   exit 43
 fi
+if [[ -e "$lower_dir/.agentfs-never-ready" ]]; then
+  printf '%s' "$$" > "$backstore_root/transport.pid"
+  trap 'exit 0' SIGTERM SIGINT
+  while true; do sleep 1; done
+fi
 mkdir -p "$(dirname "$socket")"
 touch "$socket"
 trap 'rm -f "$socket"; exit 0' SIGTERM SIGINT
@@ -955,6 +1407,52 @@ while true; do sleep 1; done
                 gid: 0,
                 mount_timeout_ms: 10_000,
             }
+        }
+
+        fn hints_for(runtime: &Path) -> AgentfsInterposeMountHints {
+            AgentfsInterposeMountHints {
+                socket_path: runtime
+                    .join("agentfs.sock")
+                    .to_string_lossy()
+                    .into_owned()
+                    .into_bytes(),
+                runtime_dir: runtime.to_string_lossy().into_owned().into_bytes(),
+            }
+        }
+
+        fn process_exists(pid: u32) -> bool {
+            let Ok(pid) = libc::pid_t::try_from(pid) else {
+                return false;
+            };
+            // SAFETY: signal zero only probes process existence.
+            let result = unsafe { libc::kill(pid, 0) };
+            result == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+
+        fn backstore_entries(runtime: &Path) -> Vec<PathBuf> {
+            let mut entries = std::fs::read_dir(runtime)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("backstore-"))
+                })
+                .collect::<Vec<_>>();
+            entries.sort();
+            entries
+        }
+
+        fn pending_transport_pid(runtime: &Path) -> Option<u32> {
+            backstore_entries(runtime).into_iter().find_map(|backstore| {
+                std::fs::read_to_string(backstore.join("transport.pid"))
+                    .ok()?
+                    .trim()
+                    .parse()
+                    .ok()
+            })
         }
 
         /// Verifies that interpose manager can mount and unmount a stub daemon.
@@ -1037,6 +1535,269 @@ while true; do sleep 1; done
 
             manager.unmount().await.expect("unmounted");
         }
+
+        /// A candidate that never becomes ready must not stop or replace the
+        /// previously committed session.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn failed_replacement_preserves_current_session() {
+            let _lock = GUARD.lock().await;
+            let log_path = unique_test_log("failed-replacement-preserves-current-session");
+            std::fs::write(&log_path, "starting failed replacement regression\n")
+                .expect("create interpose replacement test log");
+
+            let stub_dir = tempdir().expect("create stub directory");
+            let first_runtime = tempdir().expect("create first runtime");
+            let candidate_runtime = tempdir().expect("create candidate runtime");
+            let first_repo = tempdir().expect("create first repository");
+            let candidate_repo = tempdir().expect("create candidate repository");
+            std::fs::write(
+                candidate_repo.path().join(".agentfs-never-ready"),
+                b"test marker",
+            )
+            .expect("mark never-ready candidate");
+
+            let stub = make_stub_daemon(stub_dir.path());
+            std::env::set_var("AGENTFS_INTERPOSE_DAEMON_BIN", &stub);
+            let manager = AgentfsInterposeManager::new();
+            let first_status = manager
+                .mount(
+                    sample_request(first_repo.path()),
+                    Some(hints_for(first_runtime.path())),
+                    "info",
+                    false,
+                    Path::new("/tmp"),
+                    "replacement-current",
+                )
+                .await
+                .expect("mount current interpose session");
+
+            let mut candidate_request = sample_request(candidate_repo.path());
+            candidate_request.mount_timeout_ms = 400;
+            let replacement = manager
+                .mount(
+                    candidate_request,
+                    Some(hints_for(candidate_runtime.path())),
+                    "info",
+                    false,
+                    Path::new("/tmp"),
+                    "replacement-rejected",
+                )
+                .await;
+            let status_after = manager.status().await;
+            let backstores_after = backstore_entries(candidate_runtime.path());
+            let diagnostics = format!(
+                "first_status={first_status:?}\nreplacement={replacement:?}\n\
+                 status_after={status_after:?}\ncandidate_backstores={backstores_after:?}\n"
+            );
+            std::fs::write(&log_path, diagnostics).expect("write failed replacement diagnostics");
+            let log_size = std::fs::metadata(&log_path).expect("stat failed replacement log").len();
+            let failure_context = format!("log={} size={log_size} bytes", log_path.display());
+
+            assert!(
+                replacement.is_err(),
+                "never-ready replacement unexpectedly succeeded; {failure_context}"
+            );
+            assert_eq!(
+                status_after.pid, first_status.pid,
+                "replacement changed the committed PID; {failure_context}"
+            );
+            assert_eq!(
+                AgentfsFuseState::from_code(status_after.state),
+                AgentfsFuseState::Running,
+                "current session stopped after replacement failure; {failure_context}"
+            );
+            assert!(
+                process_exists(first_status.pid as u32),
+                "current process exited after replacement failure; {failure_context}"
+            );
+            assert!(
+                first_runtime.path().join("agentfs.sock").exists(),
+                "current socket disappeared after replacement failure; {failure_context}"
+            );
+            assert!(
+                backstores_after.is_empty(),
+                "rejected candidate retained its backstore; {failure_context}"
+            );
+
+            manager.unmount().await.expect("unmount current session");
+        }
+
+        /// Runtime aliases must be rejected before preparation can unlink the
+        /// working socket or overwrite its PID/status metadata.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn aliasing_replacement_leaves_current_runtime_untouched() {
+            let _lock = GUARD.lock().await;
+            let log_path = unique_test_log("aliasing-replacement-leaves-current-runtime-untouched");
+            std::fs::write(&log_path, "starting aliasing replacement regression\n")
+                .expect("create aliasing replacement test log");
+
+            let stub_dir = tempdir().expect("create stub directory");
+            let runtime = tempdir().expect("create shared runtime");
+            let first_repo = tempdir().expect("create first repository");
+            let second_repo = tempdir().expect("create second repository");
+            let stub = make_stub_daemon(stub_dir.path());
+            std::env::set_var("AGENTFS_INTERPOSE_DAEMON_BIN", &stub);
+
+            let manager = AgentfsInterposeManager::new();
+            let hints = hints_for(runtime.path());
+            let first_status = manager
+                .mount(
+                    sample_request(first_repo.path()),
+                    Some(hints.clone()),
+                    "info",
+                    false,
+                    Path::new("/tmp"),
+                    "alias-current",
+                )
+                .await
+                .expect("mount current interpose session");
+            let replacement = manager
+                .mount(
+                    sample_request(second_repo.path()),
+                    Some(hints),
+                    "info",
+                    false,
+                    Path::new("/tmp"),
+                    "alias-candidate",
+                )
+                .await;
+            let status_after = manager.status().await;
+            let backstores_after = backstore_entries(runtime.path());
+            let diagnostics = format!(
+                "first_status={first_status:?}\nreplacement={replacement:?}\n\
+                 status_after={status_after:?}\nbackstores={backstores_after:?}\n"
+            );
+            std::fs::write(&log_path, diagnostics).expect("write aliasing replacement diagnostics");
+            let log_size =
+                std::fs::metadata(&log_path).expect("stat aliasing replacement log").len();
+            let failure_context = format!("log={} size={log_size} bytes", log_path.display());
+
+            let error = replacement.expect_err("aliasing replacement must fail");
+            assert!(
+                error.to_string().contains("aliases the active session"),
+                "unexpected alias rejection: {error}; {failure_context}"
+            );
+            assert_eq!(
+                status_after.pid, first_status.pid,
+                "aliasing request changed the committed PID; {failure_context}"
+            );
+            assert!(
+                runtime.path().join("agentfs.sock").exists(),
+                "aliasing request unlinked the current socket; {failure_context}"
+            );
+            assert_eq!(
+                backstores_after.len(),
+                1,
+                "aliasing request created or deleted a backstore; {failure_context}"
+            );
+
+            manager.unmount().await.expect("unmount current session");
+        }
+
+        /// Cancelling a replacement caller must leave both supervisors in
+        /// manager-owned slots so a later unmount can reap both process trees.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn cancelled_replacement_remains_owned_until_unmount() {
+            let _lock = GUARD.lock().await;
+            let log_path = unique_test_log("cancelled-replacement-remains-owned-until-unmount");
+            std::fs::write(&log_path, "starting cancelled replacement regression\n")
+                .expect("create cancelled replacement test log");
+
+            let stub_dir = tempdir().expect("create stub directory");
+            let first_runtime = tempdir().expect("create first runtime");
+            let candidate_runtime = tempdir().expect("create candidate runtime");
+            let first_repo = tempdir().expect("create first repository");
+            let candidate_repo = tempdir().expect("create candidate repository");
+            std::fs::write(
+                candidate_repo.path().join(".agentfs-never-ready"),
+                b"test marker",
+            )
+            .expect("mark never-ready candidate");
+            let stub = make_stub_daemon(stub_dir.path());
+            std::env::set_var("AGENTFS_INTERPOSE_DAEMON_BIN", &stub);
+
+            let manager = Arc::new(AgentfsInterposeManager::new());
+            let first_status = manager
+                .mount(
+                    sample_request(first_repo.path()),
+                    Some(hints_for(first_runtime.path())),
+                    "info",
+                    false,
+                    Path::new("/tmp"),
+                    "cancel-current",
+                )
+                .await
+                .expect("mount current interpose session");
+
+            let task_manager = manager.clone();
+            let candidate_hints = hints_for(candidate_runtime.path());
+            let candidate_repo_path = candidate_repo.path().to_path_buf();
+            let replacement_task = tokio::spawn(async move {
+                task_manager
+                    .mount(
+                        sample_request(&candidate_repo_path),
+                        Some(candidate_hints),
+                        "info",
+                        false,
+                        Path::new("/tmp"),
+                        "cancel-candidate",
+                    )
+                    .await
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let candidate_pid = loop {
+                if let Some(pid) = pending_transport_pid(candidate_runtime.path()) {
+                    break pid;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "candidate did not publish its PID; log={}",
+                    log_path.display()
+                );
+                sleep(Duration::from_millis(20)).await;
+            };
+
+            replacement_task.abort();
+            let abort_result = replacement_task.await;
+            manager
+                .unmount()
+                .await
+                .expect("unmount current and cancelled candidate sessions");
+            let first_live = process_exists(first_status.pid as u32);
+            let candidate_live = process_exists(candidate_pid);
+            let first_backstores = backstore_entries(first_runtime.path());
+            let candidate_backstores = backstore_entries(candidate_runtime.path());
+            let diagnostics = format!(
+                "first_pid={}\ncandidate_pid={candidate_pid}\nabort_result={abort_result:?}\n\
+                 first_live={first_live}\ncandidate_live={candidate_live}\n\
+                 first_backstores={first_backstores:?}\n\
+                 candidate_backstores={candidate_backstores:?}\n",
+                first_status.pid,
+            );
+            std::fs::write(&log_path, diagnostics)
+                .expect("write cancelled replacement diagnostics");
+            let log_size =
+                std::fs::metadata(&log_path).expect("stat cancelled replacement log").len();
+            let failure_context = format!("log={} size={log_size} bytes", log_path.display());
+
+            assert!(
+                abort_result.is_err(),
+                "replacement task was not cancelled; {failure_context}"
+            );
+            assert!(
+                !first_live,
+                "current process survived unmount; {failure_context}"
+            );
+            assert!(
+                !candidate_live,
+                "cancelled candidate process survived unmount; {failure_context}"
+            );
+            assert!(
+                first_backstores.is_empty() && candidate_backstores.is_empty(),
+                "unmount retained an interpose backstore; {failure_context}"
+            );
+        }
     }
 }
 
@@ -1075,7 +1836,10 @@ mod platform {
         }
 
         pub async fn unmount(&self) -> Result<(), InterposeError> {
-            Err(InterposeError::Unsupported)
+            // There can be no interpose child on unsupported platforms, so
+            // shutdown remains idempotent and must not make whole-daemon
+            // cleanup fail.
+            Ok(())
         }
 
         pub async fn status(&self) -> AgentfsInterposeStatusData {

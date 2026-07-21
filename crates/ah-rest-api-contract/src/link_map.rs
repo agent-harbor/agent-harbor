@@ -21,6 +21,41 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Serialize a protocol timestamp as decimal text.
+///
+/// Link-span timestamps may be Unix nanoseconds, which exceed JavaScript's
+/// exactly representable integer range. RFC 8259 section 6 only guarantees
+/// interoperable integer precision through `2**53 - 1`, so the JSON wire
+/// contract uses a decimal string instead:
+/// <https://www.rfc-editor.org/rfc/rfc8259#section-6>.
+fn serialize_timestamp<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(&value.to_string())
+}
+
+/// Accept the canonical decimal string and the historical JSON-number shape.
+///
+/// Numeric input remains supported so persisted events and older producers can
+/// still be replayed while all newly serialized events preserve nanoseconds.
+fn deserialize_timestamp<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum TimestampWire {
+        Decimal(String),
+        LegacyNumber(u64),
+    }
+
+    match TimestampWire::deserialize(deserializer)? {
+        TimestampWire::Decimal(value) => value.parse().map_err(serde::de::Error::custom),
+        TimestampWire::LegacyNumber(value) => Ok(value),
+    }
+}
+
 /// Sentinel used for an absent `u32` position (line / column) so the type stays
 /// SSZ-encodable (SSZ has no `Option`). Serialised to JSON `null`.
 pub const NO_POS: u32 = u32::MAX;
@@ -228,7 +263,13 @@ pub struct SessionLinkSpansEvent {
     pub source: u8,
     /// The spans (source map entries).
     pub spans: Vec<LinkSpan>,
-    /// Unix timestamp (ns).
+    /// Unix timestamp (ns), serialized as decimal text to preserve all 64 bits
+    /// across JSON/JavaScript boundaries.
+    #[serde(
+        serialize_with = "serialize_timestamp",
+        deserialize_with = "deserialize_timestamp"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
     pub timestamp: u64,
 }
 
@@ -311,6 +352,23 @@ pub fn hit_test_terminal(spans: &[LinkSpan], line: u32, col: u32) -> Option<&Lin
 mod tests {
     use super::*;
 
+    fn write_test_log(test_name: &str, contents: &str) -> std::path::PathBuf {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock should be after epoch")
+            .as_nanos();
+        let dir = std::path::PathBuf::from("target/test-logs/ah-rest-api-contract");
+        std::fs::create_dir_all(&dir).expect("create test log directory");
+        let path = dir.join(format!("{test_name}-{}-{now}.log", std::process::id()));
+        std::fs::write(&path, contents).expect("write test log");
+        path
+    }
+
+    fn log_failure_hint(path: &std::path::Path) -> String {
+        let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+        format!("test log: {} ({size} bytes)", path.display())
+    }
+
     #[test]
     fn resolution_classifies_counts() {
         assert_eq!(LinkResolution::from_count(0), LinkResolution::None);
@@ -363,5 +421,33 @@ mod tests {
         assert!(json["col"].is_null());
         let back: LinkTarget = serde_json::from_value(json).unwrap();
         assert_eq!(back, target);
+    }
+
+    #[test]
+    fn link_spans_json_preserves_nanoseconds_and_accepts_legacy_numbers() {
+        const TIMESTAMP_NS: u64 = 1_784_203_800_000_000_200;
+        let event = SessionLinkSpansEvent {
+            source: SPAN_ACTIVITY,
+            spans: Vec::new(),
+            timestamp: TIMESTAMP_NS,
+        };
+        let json = serde_json::to_value(&event).expect("serialize link-spans event");
+        let canonical: SessionLinkSpansEvent =
+            serde_json::from_value(json.clone()).expect("deserialize canonical timestamp");
+        let legacy: SessionLinkSpansEvent = serde_json::from_value(serde_json::json!({
+            "source": SPAN_ACTIVITY,
+            "spans": [],
+            "timestamp": TIMESTAMP_NS
+        }))
+        .expect("deserialize legacy numeric timestamp");
+        let log_path = write_test_log(
+            "link-spans-json-preserves-nanoseconds",
+            &format!("serialized={json}\ncanonical={canonical:?}\nlegacy={legacy:?}\n"),
+        );
+        let hint = log_failure_hint(&log_path);
+
+        assert_eq!(json["timestamp"], TIMESTAMP_NS.to_string(), "{hint}");
+        assert_eq!(canonical, event, "{hint}");
+        assert_eq!(legacy, event, "{hint}");
     }
 }

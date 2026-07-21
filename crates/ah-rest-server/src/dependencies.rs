@@ -233,8 +233,10 @@ async fn build_enrollment_service(
 
 impl DefaultServerDependencies {
     /// Build default dependencies (SQLite + TaskExecutor) and start background workers
-    pub async fn new(config: ServerConfig) -> Result<Self> {
-        Self::build(config, true).await
+    pub fn new(
+        config: ServerConfig,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self>> + Send + 'static>> {
+        Box::pin(async move { Self::build(config, true).await })
     }
 
     /// Build dependencies for read-only replay/inspection.

@@ -37,7 +37,6 @@
 //! - Agent launcher: `tests/e2e-tests/acp-client-runs-scenario/src/agent_launcher.rs`
 
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
-use acp_client_runs_scenario::port_allocator::allocate_port;
 use acp_client_runs_scenario::*;
 use ah_agents::claude_code::ClaudeCodeSessionWriter;
 use ah_agents::codex_session::CodexSessionWriter;
@@ -811,10 +810,6 @@ async fn run_full_resume_integration_test(config: &AgentTestConfig) -> Result<()
         session_bytes.len()
     );
 
-    // Allocate a port for the proxy
-    let port = allocate_port().await?;
-    tracing::info!("Allocated port {} for proxy", port);
-
     // Create orchestrator with timeout settings
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(temp_dir.path())
@@ -823,11 +818,12 @@ async fn run_full_resume_integration_test(config: &AgentTestConfig) -> Result<()
 
     // Start proxy with the scenario file (serves live events after sessionStart)
     let proxy_result = orchestrator
-        .spawn_proxy_for_agent(&scenario_path, port, config.test_type, None)
+        .spawn_proxy_for_agent(&scenario_path, 0, config.test_type, None)
         .await;
 
     match proxy_result {
         Ok(proxy) => {
+            let port = proxy.port();
             tracing::info!(
                 "Proxy started on port {} (PID: {})",
                 proxy.port(),

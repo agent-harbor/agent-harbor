@@ -53,10 +53,7 @@ interface XtermLink {
 
 /** xterm `ILinkProvider`: asked to provide links for one absolute buffer line. */
 interface XtermLinkProvider {
-  provideLinks(
-    bufferLineNumber: number,
-    callback: (links: XtermLink[] | undefined) => void,
-  ): void;
+  provideLinks(bufferLineNumber: number, callback: (links: XtermLink[] | undefined) => void): void;
 }
 
 /** Minimal xterm.js Terminal surface used by this panel. */
@@ -271,9 +268,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
             if (typeof data === 'string') {
               // Feed through the anchor tracker (which writes to xterm split at
               // line boundaries) so `anchor_byte` → buffer-line stays accurate.
-              anchorTracker.feed(base64ToBytes(data), (segment, done) =>
-                term.write(segment, done),
-              );
+              anchorTracker.feed(base64ToBytes(data), (segment, done) => term.write(segment, done));
             }
             break;
           }

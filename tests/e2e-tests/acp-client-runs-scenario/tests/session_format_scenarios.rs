@@ -16,7 +16,6 @@ use acp_client_runs_scenario::acp_harness::AcpHarnessBuilder;
 use acp_client_runs_scenario::agent_launcher::AgentLauncher;
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
-use acp_client_runs_scenario::port_allocator::allocate_port;
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness, TestState};
 use anyhow::Result;
 use ci_skip_tracker::{skip_if_binary_unavailable, skip_if_env_set};
@@ -168,17 +167,15 @@ async fn session_format_claude_code_all_events() -> Result<()> {
     let temp_dir = tempfile::tempdir()?;
     let launcher = AgentLauncher::new(temp_dir.path());
 
-    let port = allocate_port().await?;
-    tracing::info!("Allocated port {} for proxy", port);
-
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(temp_dir.path())
         .with_spawn_timeout(Duration::from_secs(60))
         .with_health_check_timeout(Duration::from_secs(10));
 
     let proxy = orchestrator
-        .spawn_proxy_for_agent(&scenario_path, port, AgentType::ClaudeCode, None)
+        .spawn_proxy_for_agent(&scenario_path, 0, AgentType::ClaudeCode, None)
         .await?;
+    let port = proxy.port();
 
     tracing::info!(
         "Proxy started on port {} (PID: {})",
@@ -269,17 +266,15 @@ async fn session_format_codex_all_events() -> Result<()> {
     let temp_dir = tempfile::tempdir()?;
     let launcher = AgentLauncher::new(temp_dir.path());
 
-    let port = allocate_port().await?;
-    tracing::info!("Allocated port {} for proxy", port);
-
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(temp_dir.path())
         .with_spawn_timeout(Duration::from_secs(60))
         .with_health_check_timeout(Duration::from_secs(10));
 
     let proxy = orchestrator
-        .spawn_proxy_for_agent(&scenario_path, port, AgentType::Codex, None)
+        .spawn_proxy_for_agent(&scenario_path, 0, AgentType::Codex, None)
         .await?;
+    let port = proxy.port();
 
     tracing::info!(
         "Proxy started on port {} (PID: {})",
@@ -366,17 +361,15 @@ async fn session_format_opencode_all_events() -> Result<()> {
     let temp_dir = tempfile::tempdir()?;
     let launcher = AgentLauncher::new(temp_dir.path());
 
-    let port = allocate_port().await?;
-    tracing::info!("Allocated port {} for proxy", port);
-
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(temp_dir.path())
         .with_spawn_timeout(Duration::from_secs(60))
         .with_health_check_timeout(Duration::from_secs(10));
 
     let proxy = orchestrator
-        .spawn_proxy_for_agent(&scenario_path, port, AgentType::OpenCode, None)
+        .spawn_proxy_for_agent(&scenario_path, 0, AgentType::OpenCode, None)
         .await?;
+    let port = proxy.port();
 
     tracing::info!(
         "Proxy started on port {} (PID: {})",

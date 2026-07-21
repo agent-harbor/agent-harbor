@@ -1219,12 +1219,56 @@ mod tests {
         if !std::path::Path::new(socket_path).exists() {
             return;
         }
-        let pattern = format!("kitty --listen-on unix:{}", socket_path);
-        let _ = std::process::Command::new("pkill").args(["-f", &pattern]).output();
+        #[cfg(target_os = "linux")]
+        {
+            for pid in linux_test_kitty_pids(std::path::Path::new("/proc"), socket_path) {
+                // SAFETY: the PID was parsed from procfs and SIGTERM is the
+                // same graceful signal previously sent by `pkill -f`.
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let pattern = format!("kitty --listen-on unix:{}", socket_path);
+            let _ = std::process::Command::new("pkill").args(["-f", &pattern]).output();
+        }
         let _ = std::fs::remove_file(socket_path);
         tracing::debug!(socket = socket_path, "Cleaned up stale kitty test instance");
         // Brief pause so the killed process releases the socket.
         std::thread::sleep(Duration::from_millis(300));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_test_kitty_pids(proc_root: &Path, socket_path: &str) -> Vec<u32> {
+        let Ok(entries) = std::fs::read_dir(proc_root) else {
+            return Vec::new();
+        };
+        let listen_address = format!("unix:{socket_path}");
+
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+                // Consult the small kernel-owned executable name before argv.
+                // A global `pkill -f` can block while reading an unrelated
+                // process stuck in uninterruptible sleep. See proc_pid_comm(5):
+                // https://man7.org/linux/man-pages/man5/proc_pid_comm.5.html
+                let comm = std::fs::read_to_string(entry.path().join("comm")).ok()?;
+                if comm.trim() != "kitty" {
+                    return None;
+                }
+                let cmdline = std::fs::read(entry.path().join("cmdline")).ok()?;
+                let args = cmdline
+                    .split(|byte| *byte == 0)
+                    .filter(|arg| !arg.is_empty())
+                    .collect::<Vec<_>>();
+                args.windows(2)
+                    .any(|pair| pair[0] == b"--listen-on" && pair[1] == listen_address.as_bytes())
+                    .then_some(pid)
+            })
+            .collect()
     }
 
     fn test_kitty_socket_ready(socket_path: &str, timeout: Duration) -> bool {
@@ -3483,6 +3527,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn test_stop_test_kitty_cleans_socket_after_panic() {
+        let log_path = unique_test_log_path("stop-test-kitty-cleans-after-panic");
+        std::fs::write(&log_path, "starting simulated panic cleanup regression\n")
+            .expect("write kitty cleanup regression log");
         let socket_path = format!(
             "/tmp/kitty-ah-test-regression-{}-{}.sock",
             std::process::id(),
@@ -3525,15 +3572,24 @@ mod tests {
             assert_ne!(
                 libc::kill(child_pid as libc::pid_t, 0),
                 0,
-                "stop_test_kitty must reap the child kitty process (pid={})",
-                child_pid
+                "stop_test_kitty must reap the child kitty process (pid={}); {}",
+                child_pid,
+                log_status(&log_path)
             );
         }
 
         assert!(
             !std::path::Path::new(&socket_path).exists(),
-            "stop_test_kitty must remove the socket file at {}",
-            socket_path
+            "stop_test_kitty must remove the socket file at {}; {}",
+            socket_path,
+            log_status(&log_path)
         );
+        std::fs::write(
+            &log_path,
+            format!(
+                "child_pid={child_pid}\nsocket={socket_path}\nchild_reaped=true\nsocket_removed=true\n"
+            ),
+        )
+        .expect("finalize kitty cleanup regression log");
     }
 }

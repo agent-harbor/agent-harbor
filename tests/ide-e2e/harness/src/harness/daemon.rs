@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::net::TcpListener;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Mutex;
@@ -59,7 +59,6 @@ impl AhWebuiDaemon {
         std::fs::create_dir_all(evidence_dir)
             .with_context(|| format!("creating evidence dir {}", evidence_dir.display()))?;
 
-        let port = reserve_local_port()?;
         let pid_file = runtime_dir.join("daemon.pid");
         let control_sock = runtime_dir.join("daemon.sock");
         let webui_pid_file = runtime_dir.join("webui.pid");
@@ -114,7 +113,12 @@ impl AhWebuiDaemon {
             .arg("--rest-host")
             .arg("127.0.0.1")
             .arg("--rest-port")
-            .arg(port.to_string())
+            // Let the daemon retain the OS-assigned listener and publish its
+            // concrete endpoint through the PID file. Preselecting a port by
+            // binding and dropping a probe creates an unavoidable TOCTOU race.
+            .arg("0")
+            .env_remove("AH_REST_PORT")
+            .env_remove("AH_SERVER_PORT")
             .env("AH_DAEMON_PID_FILE", &pid_file)
             .env("AH_DAEMON_CONTROL_SOCK", &control_sock)
             .env("AH_WEBUI_PID_FILE", &webui_pid_file)
@@ -139,15 +143,6 @@ impl AhWebuiDaemon {
             .env("XDG_DATA_HOME", &xdg_data_home)
             .env("HOME", &home)
             .env("TMPDIR", runtime_dir)
-            // Tell every in-daemon TaskExecutor that the REST server
-            // is already bound on this port — skip the chicken-and-egg
-            // `ensure_server_running()` path that would otherwise call
-            // `is_port_available(port)` and trip on the daemon's own
-            // socket, surfacing as "Port X is already in use by another
-            // application".  See crates/ah-core/src/task_executor.rs
-            // line 701 (the AH_SERVER_PORT short-circuit) and
-            // crates/ah-core/src/server_lifecycle.rs::ensure_server_running.
-            .env("AH_SERVER_PORT", port.to_string())
             // Point the daemon's TaskExecutor at the workspace's built
             // loop-driver CLI bundle.  Without an absolute path the
             // executor falls back to the relative `lib/loop-driver/
@@ -173,7 +168,8 @@ impl AhWebuiDaemon {
                 workspace_root()?.join("packages/loop-driver/dist/cli.js"),
             )
             .stdout(Stdio::from(stdout_file))
-            .stderr(Stdio::from(stderr_file));
+            .stderr(Stdio::from(stderr_file))
+            .kill_on_drop(true);
 
         let mut child = command.spawn().context("spawning `ah daemon serve`")?;
         let spawned_pid = child.id();
@@ -185,8 +181,12 @@ impl AhWebuiDaemon {
             .context("daemon PID file did not advertise REST endpoint")?;
         let pid_base_url = format!("http://{}:{}", rest.host, rest.port);
         let announced_base_url = normalize_base_url(&pid_base_url)?;
-        std::fs::write(&stdout_log, format!("{announced_base_url}/\n"))
-            .context("writing announced daemon URL to ah-webui stdout log")?;
+        let mut announcement_log = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&stdout_log)
+            .with_context(|| format!("opening {} for URL announcement", stdout_log.display()))?;
+        writeln!(announcement_log, "{announced_base_url}/")
+            .context("appending announced daemon URL to ah-webui stdout log")?;
 
         let daemon = Self {
             base_url: announced_base_url,
@@ -323,13 +323,6 @@ impl Drop for AhWebuiDaemon {
             }
         }
     }
-}
-
-fn reserve_local_port() -> Result<u16> {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).context("reserving local daemon port")?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
-    Ok(port)
 }
 
 fn normalize_base_url(raw: &str) -> Result<String> {

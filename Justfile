@@ -117,6 +117,10 @@ CARGO_BUILD_LLM_API_PROXY := "-p llm-api-proxy"
 # (e.g. crates/ah-cli/tests/acp_models_merge.rs and tests/e2e-tests/...).
 # It must therefore be present on disk before any test in the suite starts.
 CARGO_BUILD_MOCK_AGENT := "-p mock-agent"
+# The Claude sandbox matrix launches this package's UID-check shim from
+# `target/debug`; nextest builds the test harness under `target/debug/deps`
+# but does not materialize the standalone binary at the path the E2E cells use.
+CARGO_BUILD_AGENT_MATRIX_SANDBOX_MODES := "-p agent-matrix-sandbox-modes"
 # The Extras E2E tests spawn `extras_fixture_mcp` from the `ah-agents` package.
 # Build it before nextest starts so no test launches Cargo while the workspace
 # is already saturated by concurrent test processes.
@@ -161,6 +165,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_MOCK_TUI_DASHBOARD + " " + \
   CARGO_BUILD_MOCK_SESSION_VIEWER + " " + \
   CARGO_BUILD_MOCK_AGENT + " " + \
+  CARGO_BUILD_AGENT_MATRIX_SANDBOX_MODES + " " + \
   CARGO_BUILD_AH_AGENTS + " " + \
   CARGO_BUILD_LLM_API_PROXY + " " + \
   CARGO_BUILD_AH_REMOTE_SESSION_DAEMON
@@ -6209,10 +6214,10 @@ bench-ah-self-host-all *args:
 # does taking a per-phase snapshot cost on top of either AgentFS mode.
 
 # Print the per-provider availability matrix for the current host so you
-# can see which cells `just bench-nim` (and the other bench-* recipes)
-# will actually run, with a one-line reason for each available/unavailable
-# entry. Useful for diagnosing "why is zfs/agentfs-fuse/agentfs-fskit
-# being skipped" on a fresh dev machine.
+# can see which cells `just bench-nim` can run, which are normal platform
+# skips, and which missing runtime prerequisites will block the recipe.
+# Useful for diagnosing a missing zfs/agentfs-fuse/agentfs-fskit cell on a
+# fresh dev machine.
 bench-providers:
     python3 bench/ah_bench.py --list-providers
 
@@ -6224,7 +6229,7 @@ bench-nim *args:
       --projects nim-bootstrap \
       --run-script bench/scripts/builtin/bench-nim-bootstrap.sh \
       --sandbox both \
-      --fs disable,zfs,btrfs,agentfs-fuse,agentfs-fuse-in-memory,agentfs-fskit,agentfs-interpose \
+      --fs bench-nim \
       --snapshot-modes none,taken \
       --warmup-level none \
       --output bench-nim-bootstrap.json \
@@ -6240,7 +6245,7 @@ bench-llvm-subset *args:
       --projects llvm-subset \
       --run-script bench/scripts/builtin/bench-llvm-subset.sh \
       --sandbox both \
-      --fs disable,agentfs,agentfs-interpose \
+      --fs {{ BENCH_FS_PROVIDERS }} \
       --snapshot-modes none,taken \
       --warmup-level none \
       --output bench-llvm-subset.json \

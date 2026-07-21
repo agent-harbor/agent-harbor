@@ -12,6 +12,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
+use thiserror::Error;
+use uuid::Uuid;
 
 /// ZFS harness environment that manages ephemeral pools and handles cleanup.
 pub struct ZfsHarnessEnvironment {
@@ -267,44 +269,214 @@ pub fn get_zfs_test_mount_point() -> Result<PathBuf> {
 /// dataset prefix.
 ///
 /// The child dataset is recursively destroyed on drop.
+#[derive(Debug)]
 pub struct TestZfsChildDataset {
     /// Full ZFS dataset name (e.g., `AH_test_zfs/test_dataset/sp_zfs_list_12345`).
     pub dataset: String,
     /// Filesystem mount point of the child dataset.
     pub mount_point: PathBuf,
+    armed: bool,
+}
+
+/// A host capability needed by a ZFS integration test is unavailable.
+///
+/// Callers may convert only this typed error into a tracked test skip. Other
+/// errors (malformed command output, invariant failures, or failed cleanup)
+/// remain hard failures so product defects are not hidden as environment gaps.
+#[derive(Debug, Error)]
+#[error("ZFS test capability unavailable: {reason}")]
+pub struct ZfsCapabilityUnavailable {
+    reason: String,
+}
+
+/// Return whether a ZFS harness error represents a genuine host capability gap.
+pub fn is_zfs_capability_unavailable(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ZfsCapabilityUnavailable>().is_some()
+}
+
+#[derive(Debug)]
+struct ZfsCommandResult {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+trait ZfsCommandRunner {
+    fn run(&mut self, args: &[&str]) -> Result<ZfsCommandResult>;
+}
+
+struct SystemZfsCommandRunner;
+
+impl ZfsCommandRunner for SystemZfsCommandRunner {
+    fn run(&mut self, args: &[&str]) -> Result<ZfsCommandResult> {
+        let output = Command::new("zfs")
+            .args(args)
+            .output()
+            .with_context(|| format!("failed to run `zfs {}`", args.join(" ")))?;
+        Ok(ZfsCommandResult {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+fn query_zfs_property(
+    runner: &mut impl ZfsCommandRunner,
+    dataset: &str,
+    property: &str,
+) -> Result<String> {
+    let output = runner.run(&["get", "-H", "-o", "value", property, dataset])?;
+    if !output.success {
+        anyhow::bail!(
+            "failed to query ZFS {property} for '{dataset}': {}",
+            output.stderr.trim()
+        );
+    }
+    Ok(output.stdout.trim().to_string())
+}
+
+/// Return whether a ZFS diagnostic describes a genuine host capability gap.
+///
+/// Keep this deliberately narrow: data corruption, I/O errors, quota failures,
+/// and malformed configuration must remain hard test failures.
+pub fn is_zfs_capability_diagnostic(stderr: &str) -> bool {
+    let diagnostic = stderr.to_ascii_lowercase();
+    [
+        "permission denied",
+        "insufficient privileges",
+        "operation not permitted",
+        "not supported",
+        "unsupported",
+        "must be run as root",
+        "only be mounted by root",
+        "requires root",
+    ]
+    .iter()
+    .any(|needle| diagnostic.contains(needle))
+}
+
+fn ensure_dataset_mounted_with_runner(
+    runner: &mut impl ZfsCommandRunner,
+    dataset: &str,
+) -> Result<PathBuf> {
+    let mountpoint = query_zfs_property(runner, dataset, "mountpoint")?;
+    if mountpoint.is_empty() || matches!(mountpoint.as_str(), "-" | "legacy" | "none") {
+        anyhow::bail!("ZFS dataset '{dataset}' has unusable mountpoint {mountpoint:?}");
+    }
+
+    let mut mounted = query_zfs_property(runner, dataset, "mounted")?;
+    let mut mount_result = None;
+    if mounted != "yes" {
+        let mount = runner.run(&["mount", dataset])?;
+        mount_result = Some(mount);
+        mounted = query_zfs_property(runner, dataset, "mounted")?;
+    }
+
+    if mounted != "yes" {
+        let mount = mount_result.as_ref().expect("unmounted dataset attempted a mount");
+        if !mount.success && is_zfs_capability_diagnostic(&mount.stderr) {
+            return Err(ZfsCapabilityUnavailable {
+                reason: format!(
+                    "dataset '{dataset}' was created but remains mounted={mounted:?}; \
+                     this host cannot mount delegated child datasets (`zfs mount` stderr={:?})",
+                    mount.stderr.trim()
+                ),
+            }
+            .into());
+        }
+        anyhow::bail!(
+            "ZFS dataset '{dataset}' remains mounted={mounted:?} after `zfs mount` \
+             (success={}, stderr={:?})",
+            mount.success,
+            mount.stderr.trim()
+        );
+    }
+
+    let mount_point = PathBuf::from(mountpoint);
+    if !mount_point.is_dir() {
+        anyhow::bail!(
+            "ZFS dataset '{dataset}' reports mounted=yes but mountpoint {} is not a directory",
+            mount_point.display()
+        );
+    }
+    Ok(mount_point)
+}
+
+fn destroy_dataset_with_runner(runner: &mut impl ZfsCommandRunner, dataset: &str) -> Result<()> {
+    let output = runner.run(&["destroy", "-r", dataset])?;
+    if !output.success {
+        anyhow::bail!(
+            "failed to destroy ZFS test dataset '{dataset}': {}",
+            output.stderr.trim()
+        );
+    }
+    Ok(())
+}
+
+fn cleanup_created_dataset_after_error(
+    runner: &mut impl ZfsCommandRunner,
+    dataset: &str,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    match destroy_dataset_with_runner(runner, dataset) {
+        Ok(()) => error,
+        Err(cleanup_error) => anyhow::anyhow!(
+            "{error:#}; additionally failed to clean ZFS dataset '{dataset}': {cleanup_error:#}"
+        ),
+    }
+}
+
+fn create_child_dataset_with_runner(
+    runner: &mut impl ZfsCommandRunner,
+    parent_dataset: &str,
+    unique_name: &str,
+) -> Result<TestZfsChildDataset> {
+    let dataset = format!("{parent_dataset}/{unique_name}");
+    let create = runner.run(&["create", &dataset])?;
+    if !create.success {
+        if is_zfs_capability_diagnostic(&create.stderr) {
+            return Err(ZfsCapabilityUnavailable {
+                reason: format!(
+                    "cannot create child dataset '{dataset}' under '{parent_dataset}': {}",
+                    create.stderr.trim()
+                ),
+            }
+            .into());
+        }
+        anyhow::bail!(
+            "failed to create ZFS child dataset '{dataset}' under '{parent_dataset}': {}",
+            create.stderr.trim()
+        );
+    }
+
+    let mount_point = match ensure_dataset_mounted_with_runner(runner, &dataset) {
+        Ok(path) => path,
+        Err(error) => {
+            return Err(cleanup_created_dataset_after_error(runner, &dataset, error));
+        }
+    };
+
+    Ok(TestZfsChildDataset {
+        dataset,
+        mount_point,
+        armed: true,
+    })
 }
 
 impl TestZfsChildDataset {
-    /// Create a new child dataset with a unique name derived from `name` and the PID.
+    /// Create a new child dataset with a UUID-derived unique name.
     ///
     /// Requires the shared test filesystem to be available (via `just create-test-filesystems`)
     /// and the current user to have delegated ZFS permissions on the test dataset.
     pub fn new(name: &str) -> Result<Self> {
-        let parent_mount = get_zfs_test_mount_point()?;
+        // This validates that the shared parent itself is mounted before trying
+        // to create a child. Child mountability is checked independently below:
+        // delegated `zfs create` can succeed while the kernel denies mounting.
+        let _parent_mount = get_zfs_test_mount_point()?;
         let parent_dataset = test_zfs_dataset_path();
-        let unique_name = format!("{}_{}", name, std::process::id());
-        let dataset = format!("{}/{}", parent_dataset, unique_name);
-        let mount_point = parent_mount.join(&unique_name);
-
-        // User has delegated create permission on test_dataset
-        let status = Command::new("zfs")
-            .args(["create", &dataset])
-            .status()
-            .with_context(|| format!("failed to create ZFS child dataset '{}'", dataset))?;
-
-        if !status.success() {
-            anyhow::bail!(
-                "Failed to create ZFS child dataset '{}'. Ensure you have delegated \
-                 permissions on '{}' (run 'just create-test-filesystems')",
-                dataset,
-                parent_dataset
-            );
-        }
-
-        Ok(Self {
-            dataset,
-            mount_point,
-        })
+        let unique_name = format!("{name}_{}", Uuid::new_v4().simple());
+        create_child_dataset_with_runner(&mut SystemZfsCommandRunner, &parent_dataset, &unique_name)
     }
 
     /// Helper to compute the used space for the child dataset mount point (best effort).
@@ -331,11 +503,31 @@ impl TestZfsChildDataset {
         }
         Ok(0)
     }
+
+    /// Destroy the child dataset now and report cleanup failures.
+    ///
+    /// Drop remains an unwind/early-return fallback, but successful tests use
+    /// this method so cleanup is part of the asserted result.
+    pub fn destroy(mut self) -> Result<()> {
+        destroy_dataset_with_runner(&mut SystemZfsCommandRunner, &self.dataset)?;
+        self.armed = false;
+        Ok(())
+    }
+}
+
+/// Validate that an existing dataset is mounted and return its mountpoint.
+///
+/// This is used for clones, which are created separately from the source child
+/// dataset and therefore need their own mount-capability check.
+pub fn ensure_zfs_dataset_mounted(dataset: &str) -> Result<PathBuf> {
+    ensure_dataset_mounted_with_runner(&mut SystemZfsCommandRunner, dataset)
 }
 
 impl Drop for TestZfsChildDataset {
     fn drop(&mut self) {
-        let _ = Command::new("zfs").args(["destroy", "-r", &self.dataset]).status();
+        if self.armed {
+            let _ = Command::new("zfs").args(["destroy", "-r", &self.dataset]).status();
+        }
     }
 }
 
@@ -359,4 +551,140 @@ pub fn zfs_is_root() -> bool {
 pub fn zfs_available() -> bool {
     Command::new("which").arg("zfs").output().is_ok_and(|o| o.status.success())
         && Command::new("which").arg("zpool").output().is_ok_and(|o| o.status.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct FakeZfsRunner {
+        responses: VecDeque<ZfsCommandResult>,
+        commands: Vec<String>,
+    }
+
+    impl ZfsCommandRunner for FakeZfsRunner {
+        fn run(&mut self, args: &[&str]) -> Result<ZfsCommandResult> {
+            self.commands.push(format!("zfs {}", args.join(" ")));
+            self.responses
+                .pop_front()
+                .ok_or_else(|| anyhow::anyhow!("unexpected command: zfs {}", args.join(" ")))
+        }
+    }
+
+    fn output(
+        success: bool,
+        stdout: impl Into<String>,
+        stderr: impl Into<String>,
+    ) -> ZfsCommandResult {
+        ZfsCommandResult {
+            success,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        }
+    }
+
+    fn write_zfs_test_log(test_name: &str, contents: &str) -> PathBuf {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("test harness must be nested below the workspace root");
+        let log_dir = workspace.join("target/test-logs/fs-snapshots-test-harness");
+        std::fs::create_dir_all(&log_dir).expect("create ZFS test log directory");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before UNIX_EPOCH")
+            .as_nanos();
+        let path = log_dir.join(format!("{test_name}-{}-{unique}.log", std::process::id()));
+        std::fs::write(&path, contents).expect("write ZFS test log");
+        path
+    }
+
+    #[test]
+    fn child_create_success_but_mounted_no_is_unavailable_and_destroyed() {
+        let mount = tempfile::tempdir().expect("create fake ZFS mountpoint");
+        let dataset = "pool/tests/child";
+        let mut runner = FakeZfsRunner {
+            responses: VecDeque::from([
+                output(true, "", ""),
+                output(true, format!("{}\n", mount.path().display()), ""),
+                output(true, "no\n", ""),
+                output(false, "", "Insufficient privileges"),
+                output(true, "no\n", ""),
+                output(true, "", ""),
+            ]),
+            commands: Vec::new(),
+        };
+
+        let result = create_child_dataset_with_runner(&mut runner, "pool/tests", "child");
+        let error = result.expect_err("unmounted child must not be returned as usable");
+        let mut unknown_mount_runner = FakeZfsRunner {
+            responses: VecDeque::from([
+                output(true, "", ""),
+                output(true, format!("{}\n", mount.path().display()), ""),
+                output(true, "no\n", ""),
+                output(false, "", "I/O error while mounting dataset"),
+                output(true, "no\n", ""),
+                output(true, "", ""),
+            ]),
+            commands: Vec::new(),
+        };
+        let unknown_mount_error =
+            create_child_dataset_with_runner(&mut unknown_mount_runner, "pool/tests", "io-child")
+                .expect_err("unknown mount failures must remain hard errors");
+        let mut unknown_create_runner = FakeZfsRunner {
+            responses: VecDeque::from([output(false, "", "dataset quota exceeded")]),
+            commands: Vec::new(),
+        };
+        let unknown_create_error = create_child_dataset_with_runner(
+            &mut unknown_create_runner,
+            "pool/tests",
+            "quota-child",
+        )
+        .expect_err("unknown create failures must remain hard errors");
+        let transcript = format!(
+            "capability_case_commands:\n{}\ncapability_error:\n{error:#}\n\n\
+             unknown_mount_commands:\n{}\nunknown_mount_error:\n{unknown_mount_error:#}\n\n\
+             unknown_create_commands:\n{}\nunknown_create_error:\n{unknown_create_error:#}\n",
+            runner.commands.join("\n"),
+            unknown_mount_runner.commands.join("\n"),
+            unknown_create_runner.commands.join("\n"),
+        );
+        let log = write_zfs_test_log("zfs-child-mount-state", &transcript);
+        let size = std::fs::metadata(&log).map(|meta| meta.len()).unwrap_or(0);
+        let hint = format!("test log available at {} ({size} bytes)", log.display());
+        let expected_cleanup = format!("zfs destroy -r {dataset}");
+
+        assert!(
+            is_zfs_capability_unavailable(&error),
+            "unmounted delegated child must be classified as a capability gap; {hint}"
+        );
+        assert_eq!(
+            runner.commands.last().map(String::as_str),
+            Some(expected_cleanup.as_str()),
+            "failed mount validation must destroy the created dataset; {hint}"
+        );
+        assert!(
+            runner.responses.is_empty(),
+            "the regression must exercise every simulated command; {hint}"
+        );
+        assert!(
+            !is_zfs_capability_unavailable(&unknown_mount_error),
+            "I/O mount failures must not become capability skips; {hint}"
+        );
+        assert_eq!(
+            unknown_mount_runner.commands.last().map(String::as_str),
+            Some("zfs destroy -r pool/tests/io-child"),
+            "unknown mount failures must still clean their dataset; {hint}"
+        );
+        assert!(
+            !is_zfs_capability_unavailable(&unknown_create_error),
+            "quota/create failures must not become capability skips; {hint}"
+        );
+        assert_eq!(
+            unknown_create_runner.commands,
+            vec!["zfs create pool/tests/quota-child".to_string()],
+            "failed create must not claim or destroy a dataset it never created; {hint}"
+        );
+    }
 }

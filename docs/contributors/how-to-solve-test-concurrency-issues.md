@@ -48,9 +48,11 @@ nextest runs test binaries in parallel. If two tests hard-code the same port
 2. Before Test A's daemon binds 9123, Test B grabs it.
 3. Test A's daemon fails with `EADDRINUSE`.
 
-This is a classic **TOCTOU (Time-Of-Check-Time-Of-Use)** race. The
-`allocate_port()` function in `port_allocator.rs` documents this caveat
-explicitly.
+This is a classic **TOCTOU (Time-Of-Check-Time-Of-Use)** race. The ACP scenario
+harness therefore removed its former `allocate_port()` helper; do not
+reintroduce a bind/read/drop allocator in front of a separately spawned child.
+Other test harnesses that still expose such helpers must not use their returned
+ports for delayed process startup.
 
 ## The solution: dynamic resource allocation
 

@@ -21,7 +21,6 @@
 //! - Skips if the `claude` binary is not available in PATH.
 
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
-use acp_client_runs_scenario::port_allocator::allocate_port;
 use acp_client_runs_scenario::session_seeding::SessionSeeder;
 use ah_scenario_format::Scenario;
 use anyhow::{Context, Result};
@@ -142,7 +141,6 @@ async fn session_resume_claude_code_sends_full_history() -> Result<()> {
     // ------------------------------------------------------------------ //
     // 3. Start the LLM mock proxy with request logging
     // ------------------------------------------------------------------ //
-    let port = allocate_port().await?;
     let request_log = temp_dir.path().join("captured-requests.jsonl");
 
     let mut orchestrator = TestOrchestrator::new()
@@ -153,7 +151,7 @@ async fn session_resume_claude_code_sends_full_history() -> Result<()> {
     let proxy = orchestrator
         .spawn_proxy_for_agent_with_options(
             &scenario_path,
-            port,
+            0,
             acp_client_runs_scenario::agent_types::AgentType::ClaudeCode,
             None,
             Some(request_log.as_path()),

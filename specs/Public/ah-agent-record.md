@@ -367,8 +367,8 @@ switch are **inert**, and the status-bar view switcher (§6.0.4) **omits the
 native entry** — the user can never land on the empty native view; the Agent
 Activity UI is the entire experience. For a structured-only **ACP** session the
 footer's right-side slot instead shows a **passive, non-interactive** label
-naming the bridged ACP agent, formatted `<agent> (ACP)` (e.g. ` Codex (ACP) `,
-` Claude (ACP) `). It registers no hit zone (clicking it does nothing) and merely
+naming the bridged ACP agent, formatted `<agent> (ACP)` (e.g. `Codex (ACP)`,
+`Claude (ACP)`). It registers no hit zone (clicking it does nothing) and merely
 identifies the underlying agent. Since `ah acp client` models every agent
 generically, the name is derived from the launch-command **binary** file stem,
 mapped to the recognized agent when known (`codex-acp` → Codex, `claude-code-acp`
