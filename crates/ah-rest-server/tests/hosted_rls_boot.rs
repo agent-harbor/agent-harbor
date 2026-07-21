@@ -167,6 +167,7 @@ fn hosted_config(db_url: &str) -> ServerConfig {
             // A fixed test KEK (NEVER production) satisfies the invariant.
             sso_secrets_kek: Some((vec![0x42u8; 32], "hosted-rls-boot-test-kek-v1".to_string())),
             canonical_origin: None,
+            front_door_origin_hosts: Vec::new(),
             marketing_root: None,
             executor_svid_ca_cert_path: None,
             executor_svid_ca_key_path: None,
