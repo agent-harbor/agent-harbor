@@ -1,0 +1,61 @@
+{
+  "pull_request.opened": {
+    "event": "pull_request",
+    "repo": { "provider": "github", "owner": "acme", "name": "core", "id": "123" },
+    "events": [
+      {
+        "kind": "pr.opened",
+        "pr": {
+          "number": 103,
+          "title": "Add pagination",
+          "url": "https://github.com/acme/core/pull/103",
+          "author": { "login": "bob", "kind": "human", "id": "12" },
+          "state": "open",
+          "createdAt": "2026-07-14T09:00:00Z",
+          "updatedAt": "2026-07-14T09:00:00Z",
+          "reviewDecision": "pending",
+          "requestedReviewers": [{ "login": "carol", "kind": "human", "id": "13" }]
+        }
+      }
+    ]
+  },
+  "pull_request.closed_merged": {
+    "event": "pull_request",
+    "repo": { "provider": "github", "owner": "acme", "name": "core", "id": "123" },
+    "events": [
+      {
+        "kind": "pr.merged",
+        "prNumber": 101,
+        "at": "2026-07-10T12:00:00Z",
+        "mergedBy": { "login": "maria", "kind": "human", "id": "22" }
+      }
+    ]
+  },
+  "pull_request.review_requested": {
+    "event": "pull_request",
+    "repo": { "provider": "github", "owner": "acme", "name": "core", "id": "123" },
+    "events": [
+      {
+        "kind": "pr.review_requested",
+        "prNumber": 102,
+        "reviewer": { "login": "carol", "kind": "human", "id": "13" },
+        "at": "2026-07-13T08:30:00Z"
+      }
+    ]
+  },
+  "pull_request_review.submitted": {
+    "event": "pull_request_review",
+    "repo": { "provider": "github", "owner": "acme", "name": "core", "id": "123" },
+    "events": [
+      {
+        "kind": "pr.review_submitted",
+        "review": {
+          "prNumber": 101,
+          "reviewer": { "login": "carol", "kind": "human", "id": "13" },
+          "decision": "approved",
+          "submittedAt": "2026-07-10T10:00:00Z"
+        }
+      }
+    ]
+  }
+}

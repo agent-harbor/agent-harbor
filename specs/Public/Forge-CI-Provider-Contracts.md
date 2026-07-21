@@ -61,6 +61,38 @@ the provider emits events, the host routes them to the subscribed consumer. The
 interfaces below are expressed in TypeScript (providers and consumers are
 JS-hosted), but the contract is the serialized shape, not the language.
 
+### Live event delivery (webhooks)
+
+A provider with `capabilities.events` receives live changes as **signed inbound
+webhooks**, not polling. The delivery path (F3), end to end:
+
+1. **Verify + route (server).** A forge POSTs to `POST /extras/{plugin}/webhook`.
+   The server HMAC-SHA256-verifies the raw body and — the security-critical step —
+   resolves the _single tenant_ whose webhook secret signed it, then forwards the
+   raw payload + the forge event-type header (e.g. `X-GitHub-Event`) to the running
+   plugin host, tagged for that tenant only.
+2. **Tenant routing (per-`(tenant, plugin)` secret).** Each tenant that subscribes
+   a plugin `P` to a forge configures its OWN webhook secret. The server verifies
+   the inbound signature against every `(tenant, secret)` candidate for `P`; the
+   tenant whose secret verifies is the delivery's sole target. Because HMAC is a
+   keyed MAC, a payload signed with tenant A's secret verifies against A's secret
+   alone — so a webhook can never fan to a tenant that did not subscribe, and an
+   unverifiable one is rejected `401` before any tenant or host sees it.
+3. **Normalize + emit (provider).** The host delivers the payload to the subscribed
+   provider's worker; the provider normalizes it into `ForgeEvent`s and calls the
+   `sink` registered by each matching `subscribe(repo, sink)`.
+4. **Contribute (consumer).** The event crosses the host broker back to the
+   subscribing consumer's `sink` — of that tenant only — which contributes to its
+   surface (a panel frame, an inbox card). The broker binds a consumer only to
+   providers of its own tenant, so the push path carries the same tenant isolation
+   as the pull (`invokeService`) path.
+
+**Status (Round 1).** `github` is LIVE: `events:true`, `subscribe`, and
+`pull_request` (opened/closed/merged) + `pull_request_review` (submitted)
+normalization. `gitlab` and `github-actions` remain poll-only (`events:false`)
+pending Round 2. A real smoke test against `api.github.com` needs live credentials
+and is deferred.
+
 ## Common types
 
 ```ts

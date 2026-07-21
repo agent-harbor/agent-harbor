@@ -196,6 +196,27 @@ pub struct ContributionResizeRecord {
     pub box_h: u16,
 }
 
+/// A verified inbound forge webhook the server forwards to the running plugin host
+/// (F3). After `plugin_webhook::handle_plugin_webhook` verifies the HMAC signature
+/// AND resolves the exact tenant the signing secret belongs to, it records one of
+/// these; the supervisor drains it and writes a `webhook/deliver` line to the host
+/// stdin, tagged with `tenant`, so ONLY that tenant's provider subscription
+/// consumes it. The routing is the security boundary — a delivery is minted only
+/// for the tenant whose per-`(tenant, plugin)` secret verified the payload, so it
+/// can never fan to a tenant that did not subscribe (see `plugin_webhook.rs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookDeliveryRecord {
+    /// The plugin whose provider subscription should consume the payload.
+    pub plugin: String,
+    /// The tenant the signing secret was resolved to (the delivery's ONLY target).
+    pub tenant: String,
+    /// The forge event-type header (e.g. GitHub's `X-GitHub-Event`, `pull_request`).
+    pub event: String,
+    /// The raw webhook JSON payload (the exact bytes whose HMAC was verified).
+    pub payload: serde_json::Value,
+}
+
 /// The per-tenant SSE channels a subscriber for one tenant reads from. Each tenant
 /// gets its own broadcast fan-out per surface, so a frame is delivered ONLY to the
 /// tenants it was produced/enabled for — tenant B's receiver is a different channel
@@ -238,6 +259,7 @@ pub struct PluginFrameHub {
     tenants: Mutex<HashMap<String, TenantChannels>>,
     events: Mutex<Vec<ContributionEventRecord>>,
     resizes: Mutex<Vec<ContributionResizeRecord>>,
+    webhooks: Mutex<Vec<WebhookDeliveryRecord>>,
 }
 
 impl PluginFrameHub {
@@ -246,6 +268,7 @@ impl PluginFrameHub {
             tenants: Mutex::new(HashMap::new()),
             events: Mutex::new(Vec::new()),
             resizes: Mutex::new(Vec::new()),
+            webhooks: Mutex::new(Vec::new()),
         }
     }
 
@@ -359,6 +382,17 @@ impl PluginFrameHub {
     /// Take and clear the buffered `contribution/resize`s.
     pub fn drain_resizes(&self) -> Vec<ContributionResizeRecord> {
         std::mem::take(&mut *self.resizes.lock().expect("plugin resize buffer"))
+    }
+
+    /// Record a verified inbound forge webhook delivery (F3), tenant-resolved and
+    /// drained by the supervisor into the host stdin as a `webhook/deliver`.
+    pub fn record_webhook(&self, delivery: WebhookDeliveryRecord) {
+        self.webhooks.lock().expect("plugin webhook buffer").push(delivery);
+    }
+
+    /// Take and clear the buffered webhook deliveries.
+    pub fn drain_webhooks(&self) -> Vec<WebhookDeliveryRecord> {
+        std::mem::take(&mut *self.webhooks.lock().expect("plugin webhook buffer"))
     }
 }
 

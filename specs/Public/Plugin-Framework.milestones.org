@@ -430,7 +430,7 @@
     - [X] Real =github-actions= CI provider (=tests/fixtures/plugins-live-x9c/github-actions/=) implementing =ci.provider@1=: =currentStatus= (latest run per workflow), =listRuns= / =listJobs= with real durations, and =fetchMetrics= that downloads the run's artifact ZIP (=/actions/artifacts/:id/zip=), unzips it (a real minimal deflate ZIP reader, =zip.mjs=), and ingests every =.ah/metrics/*.jsonl= file into =MetricRecord= per-file series.
     - [X] Injectable HTTP transport seam (=http.mjs=, one per package): =realTransport()= (real =fetch= + =setTimeout= backoff) for production; =replayTransport(recordings)= for tests (ordered recorded responses matched by method+URL, sequencing paginated follows and rate-limit retries, logging every request's headers + every backoff); =selectTransport(pluginId)= picks replay when the host exported =AH_PLUGIN_HTTP_FIXTURES= (a directory of =<pluginId>.json= recordings), else the live transport. The provider client NEVER calls =globalThis.fetch= directly — the seam is the whole reason tests need no network.
     - [X] The UNCHANGED X5 =repo-stats= aggregator composes over these real providers (zero platform code; addresses providers only by the registry). Recorded-response fixtures, normalized-model goldens, a frozen-model JSON Schema (=forge-ci-model.schema.json=), and a ZIP-artifact generator (=tools/make-ci-fixture.mjs=) are all in-repo.
-    - REMAINING (honest deferral): a real live smoke test against api.github.com / gitlab.com / GitHub Actions needs real =github_token= / =gitlab_token= credentials (none exist in this environment); the user wires those to exercise the live =fetch= path. Live webhook/event push (=events=) is declared =false= (poll-only) in X9c; the =subscribe= live path is a follow-up.
+    - REMAINING (honest deferral): a real live smoke test against api.github.com / gitlab.com / GitHub Actions needs real =github_token= / =gitlab_token= credentials (none exist in this environment); the user wires those to exercise the live =fetch= path. Live webhook/event push (=events=) was declared =false= (poll-only) in X9c; the =subscribe= live path is delivered for =github= in F3 (below), with =gitlab= / =github-actions= following in F3 Round 2.
 
 *** Verification
     - test_name: x9c github/gitlab producer golden + pagination + rate-limit + auth (fixture-driven, no network)
@@ -444,4 +444,42 @@
     - test_name: x9c unchanged repo-stats composes the real providers over live worker_threads (no network)
       file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
       description: The byte-identical X5 =repo-stats= aggregator runs over the REAL X9c providers through the =LiveServiceHost= broker across real worker threads, with each worker's transport replaying recordings via =AH_PLUGIN_HTTP_FIXTURES= (still zero live network). Asserts the panel derived from real normalized data (=merged commits: 3=, =merged PRs: 1=, =carol: 1=, no =dependabot=, =ci metrics: 3= from the zip artifact), the inbox (=ci.broken= + =pr.review-requested=), that adding the real =gitlab= provider grows the SAME panel with NO aggregator change (=merged commits: 6=, =grace: 1=), that every provider hop is a brokered host-mediated =delivered= call (never peer-to-peer), providers run on distinct non-main worker threads, and the provider-owned token never leaks into any artifact handed to the aggregator.
+      status: passing
+
+** F3: Live Forge Webhook Subscribe (mechanism + GitHub vertical)
+   :PROPERTIES:
+   :status: in_progress
+   :external_prereqs: X9b, X9c
+   :END:
+
+   X9c providers were POLL-ONLY (=events:false=): historical data pulled through
+   =service/invoke=, no push. F3 (Round 1) delivers LIVE forge events end to end
+   over SIGNED webhooks, building the reusable mechanism + the =github= vertical
+   (=gitlab= / =github-actions= follow in Round 2). The whole path stays behind
+   =experimental.plugins=; with the flag off no host is spawned, the webhook route
+   =404=s, and the default product is byte-identical.
+
+*** Deliverables
+    - [X] Server → host delivery (=crates/ah-rest-server/src/plugin_webhook.rs=): after a valid HMAC-SHA256 signature, =POST /extras/{plugin}/webhook= now FORWARDS the raw payload + the forge event-type header (=X-GitHub-Event= / =X-Gitlab-Event= / =X-AH-Plugin-Event=) to the running plugin host via a new =PluginFrameHub= webhook buffer (=record_webhook= / =drain_webhooks=); the supervisor drains it and writes a =webhook/deliver= NDJSON line to the host stdin (=plugin_host_supervisor.rs=), tenant-tagged. Existing =202/401/404= + signature-verification behavior preserved (an unverified payload is never forwarded).
+    - [X] Tenant routing — per-=(tenant, plugin)= webhook secret (SECURITY-CRITICAL): each tenant that subscribes plugin =P= configures its OWN webhook secret; =resolve_plugin_webhook_secrets= gathers every =(tenant, secret)= candidate (config =experimental.plugins.webhookSecrets.<plugin>= / =tenantWebhookSecrets.<plugin>=, env =AH_PLUGIN_WEBHOOK_SECRET(S)_<PLUGIN>=) and =route_to_tenant= attributes a payload to the SINGLE tenant whose secret HMAC-verifies it. Because HMAC is a keyed MAC, a payload signed with tenant A's secret verifies against A's secret alone — it can never fan to a tenant that did not subscribe, and an unverifiable one is rejected =401= before any host/tenant sees it.
+    - [X] Host subscribe/emit broker PUSH path (=js-libs/plugin-host/src/{live-services,worker,serve,plugin-api}.ts/.mjs=): a consumer =subscribeService(iface, provider, repo, sink)= opens a host-minted, globally-unique subscription; the host activates it in the provider worker (=providerSubscribe=) and answers the consumer; a delivered =webhook/deliver= → the provider worker normalizes → =sink(event)= → =providerEvent= → the host routes it to the owning consumer's =forgeEvent= sink → the consumer contributes (frame/inbox) → frame out. Returns a working =Unsubscribe=. The broker binds a consumer only to providers of its OWN tenant, and a =deliverWebhook(plugin, tenant, …)= reaches only that tenant's provider worker — the push path carries the same tenant isolation as the pull path.
+    - [X] GitHub provider (=tests/fixtures/plugins-live-x9c/github/=): =events:true=, =subscribe(repo, sink)= + =deliverWebhook= (repo-matched sink fan-out); =normalize.mjs= =normalizeWebhookEvent= for =pull_request= (opened → =pr.opened=, closed+merged → =pr.merged=, closed → =pr.closed=, review_requested → =pr.review_requested=) and =pull_request_review= submitted → =pr.review_submitted=, into the frozen =ForgeEvent= shape. Recorded webhook payload fixtures (=github/webhooks/*.json=) + normalized goldens (=goldens/github-webhooks.json=).
+    - REMAINING (honest deferral): =gitlab= / =github-actions= live subscribe is Round 2 (still =events:false=). A real live webhook smoke test against api.github.com needs a real repo webhook + secret (none in this environment); the recorded-payload goldens pin the normalization deterministically instead.
+
+*** Verification
+    - test_name: F3 github webhook normalization producer golden + provider subscribe/deliver (no network)
+      file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
+      description: Replays each recorded GitHub webhook payload (=github/webhooks/*.json=) through =normalizeWebhookEvent= → normalized =ForgeEvent=(s) matching =goldens/github-webhooks.json= (embedded =PullRequest= / =Review= schema-valid, T0); asserts =capabilities().events===true= and that an unmodeled event (=ping=) drops to no events; and drives =provider.subscribe(repo, sink)= + =deliverWebhook= directly — a matching repo emits the golden event, a non-matching repo emits nothing, and the returned Unsubscribe stops delivery.
+      status: passing
+    - test_name: F3 host — a delivered webhook surfaces LIVE on the subscribing consumer (real broker/workers)
+      file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
+      description: A =forge-watch= consumer =subscribeService=s to the real =github= provider over the =LiveServiceHost= broker across real worker threads; =host.deliverWebhook('github', tenant, 'pull_request', payload)= (NOT injected into the sink) drives the provider worker's normalize + emit back over the wire to the consumer's sink, which contributes an inbox card — asserted LIVE, with the provider-owned token never in the artifact.
+      status: passing
+    - test_name: F3 tenant isolation — a webhook for tenant A never reaches tenant B
+      file: js-libs/plugin-host/tests/x9c-live-providers.test.ts
+      description: Two tenants each run a =github= provider + =forge-watch= consumer; a webhook delivered for tenant A surfaces ONLY on A's consumer and, over a generous window, NEVER on B's; B's own webhook reaches only B. Proves the push path's per-tenant routing.
+      status: passing
+    - test_name: F3 server — verified webhook forwarded + tenant-routed, unverified rejected
+      file: crates/ah-rest-server/src/plugin_webhook.rs
+      description: =route_to_tenant= attributes a payload signed with tenant A's secret to A alone (B's distinct secret never matches; an unknown secret reaches no tenant); the full =handle_plugin_webhook= forwards a valid (per-tenant-secret) webhook to the hub =202= tagged with the SIGNING tenant only, while a tampered signature is =401= and NOTHING is forwarded; the signature-verification seam is preserved.
       status: passing

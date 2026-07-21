@@ -1,0 +1,22 @@
+{
+  "action": "submitted",
+  "review": {
+    "id": 9001,
+    "user": { "login": "carol", "id": 13, "type": "User" },
+    "state": "approved",
+    "submitted_at": "2026-07-10T10:00:00Z",
+    "commit_id": "c0ffee1"
+  },
+  "pull_request": {
+    "number": 101,
+    "title": "Add router",
+    "html_url": "https://github.com/acme/core/pull/101"
+  },
+  "repository": {
+    "id": 123,
+    "name": "core",
+    "full_name": "acme/core",
+    "owner": { "login": "acme", "id": 1, "type": "Organization" }
+  },
+  "sender": { "login": "carol", "id": 13, "type": "User" }
+}

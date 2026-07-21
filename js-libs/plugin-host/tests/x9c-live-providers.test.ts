@@ -32,6 +32,7 @@ import { threadId as MAIN_THREAD } from 'node:worker_threads';
 import _Ajv2020 from 'ajv/dist/2020.js';
 import { replayTransport } from './fixtures/plugins-live-x9c/github/http.mjs';
 import { createProvider as createGithub } from './fixtures/plugins-live-x9c/github/index.mjs';
+import { normalizeWebhookEvent } from './fixtures/plugins-live-x9c/github/normalize.mjs';
 import { createProvider as createGitlab } from './fixtures/plugins-live-x9c/gitlab/index.mjs';
 import { createProvider as createCi } from './fixtures/plugins-live-x9c/github-actions/index.mjs';
 import { CapabilityBroker } from '../src/capabilities.js';
@@ -389,5 +390,174 @@ describe('X9c: unchanged repo-stats composes the real providers over live worker
     expect(delivered.some(c => c.provider === 'github')).toBe(true);
     expect(delivered.some(c => c.provider === 'gitlab')).toBe(true);
     expect(delivered.some(c => c.provider === 'github-actions')).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F3 (Round 1) — LIVE GitHub forge events via signed webhooks. The provider now
+// declares events:true and implements subscribe + webhook normalization; the host
+// broker gains a PUSH path (subscribe/emit) and tenant-isolated webhook delivery.
+// ---------------------------------------------------------------------------
+
+function webhookPayload(name: string): any {
+  return JSON.parse(readFileSync(`${X9C}/github/webhooks/${name}.json`, 'utf8'));
+}
+const WEBHOOK_GOLDEN: Record<string, { event: string; repo: unknown; events: any[] }> =
+  golden('github-webhooks');
+
+const WATCH_REPO = { provider: 'github', owner: 'acme', name: 'core' };
+
+async function waitFor<T>(get: () => T | undefined, timeoutMs = 4000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const v = get();
+    if (v !== undefined && v !== null) return v;
+    if (Date.now() > deadline) throw new Error('waitFor timed out');
+    await new Promise(r => setTimeout(r, 10));
+  }
+}
+
+describe('F3 github webhook normalization (producer golden)', () => {
+  for (const name of Object.keys(WEBHOOK_GOLDEN)) {
+    it(`normalizes ${name} to the golden ForgeEvent(s), schema-valid`, () => {
+      const g = WEBHOOK_GOLDEN[name]!;
+      const result = normalizeWebhookEvent(g.event, webhookPayload(name));
+      expect(result).toEqual({ repo: g.repo, events: g.events });
+      for (const ev of result.events as any[]) {
+        if (ev.kind === 'pr.opened') expectAllValid('PullRequest', [ev.pr]);
+        if (ev.kind === 'pr.review_submitted') expectAllValid('Review', [ev.review]);
+      }
+    });
+  }
+
+  it('declares events:true and drops an unmodeled event kind', () => {
+    const { provider } = githubForge();
+    expect(provider.capabilities().events).toBe(true);
+    // `ping` (a real GitHub webhook we do not model) yields no events, not an error.
+    expect(
+      normalizeWebhookEvent('ping', { zen: 'hi', repository: { name: 'core' } }).events,
+    ).toEqual([]);
+  });
+});
+
+describe('F3 github provider subscribe(repo, sink) → deliverWebhook emits', () => {
+  it('emits the normalized event to a matching sink and honors the Unsubscribe', () => {
+    const { provider } = githubForge();
+    const got: any[] = [];
+    const unsub = provider.subscribe(WATCH_REPO, (ev: unknown) => got.push(ev));
+
+    const delivered = provider.deliverWebhook(
+      'pull_request',
+      webhookPayload('pull_request.opened'),
+    );
+    expect(delivered).toBe(1);
+    expect(got).toEqual(WEBHOOK_GOLDEN['pull_request.opened']!.events);
+
+    // A payload for a DIFFERENT repo reaches no sink.
+    provider.deliverWebhook('pull_request', {
+      ...webhookPayload('pull_request.opened'),
+      repository: { id: 999, name: 'other', owner: { login: 'acme' } },
+    });
+    expect(got.length).toBe(1);
+
+    // After unsubscribe, nothing is delivered.
+    unsub();
+    provider.deliverWebhook('pull_request', webhookPayload('pull_request.opened'));
+    expect(got.length).toBe(1);
+  });
+});
+
+describe('F3 host: a delivered webhook surfaces LIVE on the subscribing consumer', () => {
+  it('routes a webhook through the real broker/worker path to the consumer sink', async () => {
+    const caps = new CapabilityBroker();
+    caps.installFromManifest(TENANT, 'github', {
+      network: ['api.github.com'],
+      secrets: ['github_token'],
+      webhook: true,
+    });
+    caps.installFromManifest(TENANT, 'forge-watch', { data: ['read'] });
+
+    const inbox: { tenant?: string; item: any }[] = [];
+    const h = new LiveServiceHost({
+      caps,
+      onConsumerInbox: (_p, item, origin) => inbox.push({ tenant: origin.tenant, item: item.item }),
+    });
+    host = h;
+    h.setSecret(TENANT, 'github_token', GH_SECRET);
+    await h.startProvider(x9cDir('github'), TENANT);
+    await h.startConsumer(x9cDir('forge-watch'), TENANT);
+
+    // NOT injected into the sink directly: this drives the provider worker, whose
+    // normalize + emit crosses the wire back to the consumer worker's sink.
+    const delivered = h.deliverWebhook(
+      'github',
+      TENANT,
+      'pull_request',
+      webhookPayload('pull_request.opened'),
+    );
+    expect(delivered).toBe(true);
+
+    const got = await waitFor(() => inbox.find(i => i.item?.kind === 'pr.opened'));
+    expect(got.tenant).toBe(TENANT);
+    expect(got.item.title).toContain('PR #103 opened');
+    // The provider-owned token never reached the consumer's live artifact.
+    expect(JSON.stringify(inbox)).not.toContain(GH_SECRET);
+  });
+});
+
+describe('F3 tenant isolation: a webhook for tenant A never reaches tenant B', () => {
+  it('delivers only to the subscribing tenant; B reaches only B', async () => {
+    const caps = new CapabilityBroker();
+    for (const t of ['tenant-a', 'tenant-b']) {
+      caps.installFromManifest(t, 'github', {
+        network: ['api.github.com'],
+        secrets: ['github_token'],
+        webhook: true,
+      });
+      caps.installFromManifest(t, 'forge-watch', { data: ['read'] });
+    }
+
+    const inbox: { tenant?: string; kind: string }[] = [];
+    const h = new LiveServiceHost({
+      caps,
+      onConsumerInbox: (_p, item, origin) =>
+        inbox.push({ tenant: origin.tenant, kind: (item.item as any).kind }),
+    });
+    host = h;
+    for (const t of ['tenant-a', 'tenant-b']) {
+      h.setSecret(t, 'github_token', GH_SECRET);
+      await h.startProvider(x9cDir('github'), t);
+      await h.startConsumer(x9cDir('forge-watch'), t);
+    }
+
+    // A webhook routed for tenant A ONLY.
+    expect(
+      h.deliverWebhook('github', 'tenant-a', 'pull_request', webhookPayload('pull_request.opened')),
+    ).toBe(true);
+    const a = await waitFor(() =>
+      inbox.find(i => i.tenant === 'tenant-a' && i.kind === 'pr.opened'),
+    );
+    expect(a).toBeTruthy();
+    // Give any cross-tenant leak a generous window, then prove B is silent.
+    await new Promise(r => setTimeout(r, 250));
+    expect(inbox.some(i => i.tenant === 'tenant-b')).toBe(false);
+
+    // B's OWN webhook reaches only B.
+    expect(
+      h.deliverWebhook(
+        'github',
+        'tenant-b',
+        'pull_request',
+        webhookPayload('pull_request.review_requested'),
+      ),
+    ).toBe(true);
+    const b = await waitFor(() =>
+      inbox.find(i => i.tenant === 'tenant-b' && i.kind === 'pr.review_requested'),
+    );
+    expect(b).toBeTruthy();
+    // Tenant A never received B's event.
+    expect(inbox.filter(i => i.tenant === 'tenant-a').every(i => i.kind === 'pr.opened')).toBe(
+      true,
+    );
   });
 });

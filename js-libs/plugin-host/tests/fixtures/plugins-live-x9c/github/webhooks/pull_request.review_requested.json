@@ -1,0 +1,22 @@
+{
+  "action": "review_requested",
+  "number": 102,
+  "pull_request": {
+    "number": 102,
+    "title": "Refactor store",
+    "html_url": "https://github.com/acme/core/pull/102",
+    "state": "open",
+    "user": { "login": "bob", "id": 12, "type": "User" },
+    "created_at": "2026-07-13T08:00:00Z",
+    "updated_at": "2026-07-13T08:30:00Z",
+    "requested_reviewers": [{ "login": "carol", "id": 13, "type": "User" }]
+  },
+  "requested_reviewer": { "login": "carol", "id": 13, "type": "User" },
+  "repository": {
+    "id": 123,
+    "name": "core",
+    "full_name": "acme/core",
+    "owner": { "login": "acme", "id": 1, "type": "Organization" }
+  },
+  "sender": { "login": "bob", "id": 12, "type": "User" }
+}

@@ -338,6 +338,23 @@ async function main(): Promise<void> {
     } catch {
       return;
     }
+    // F3: a verified inbound forge webhook the server forwarded, tenant-resolved.
+    // Deliver it to the provider worker for `(tenant, plugin)`; the provider
+    // normalizes it and emits to any live consumer subscriptions of that tenant.
+    if (msg.method === 'webhook/deliver' && msg.params) {
+      const wp = msg.params;
+      const plugin = typeof wp['plugin'] === 'string' ? (wp['plugin'] as string) : undefined;
+      const tenant = typeof msg.tenant === 'string' ? msg.tenant : DEFAULT_TENANT;
+      const event = typeof wp['event'] === 'string' ? (wp['event'] as string) : '';
+      if (plugin) {
+        try {
+          host.deliverWebhook(plugin, tenant, event, wp['payload']);
+        } catch (err) {
+          logErr(`webhook delivery to ${plugin} (tenant ${tenant}) failed: ${String(err)}`);
+        }
+      }
+      return;
+    }
     if (
       (msg.method !== 'contribution/event' && msg.method !== 'contribution/resize') ||
       !msg.params

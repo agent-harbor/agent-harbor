@@ -120,3 +120,79 @@ export function normalizeReviews(prNumber, reviews) {
       submittedAt: r.submitted_at,
     }));
 }
+
+/** GitHub webhook review `state` is lower-cased; map it to the frozen decision. */
+function reviewDecision(state) {
+  switch (String(state ?? '').toUpperCase()) {
+    case 'APPROVED':
+      return 'approved';
+    case 'CHANGES_REQUESTED':
+      return 'changes_requested';
+    default:
+      return 'commented';
+  }
+}
+
+/**
+ * Normalize a RECORDED GitHub **webhook** payload (F3) into `forge.provider@1`
+ * `ForgeEvent`s (see specs/Public/Forge-CI-Provider-Contracts.md §Events). Pure —
+ * no I/O, no token — the seam a provider-golden test pins. Returns the payload's
+ * `repo` (for subscription matching) plus the emitted events:
+ *
+ *   - `pull_request` opened/reopened → `pr.opened` (full normalized PullRequest);
+ *   - `pull_request` closed + merged  → `pr.merged` (with the merge actor);
+ *   - `pull_request` closed unmerged  → `pr.closed`;
+ *   - `pull_request` review_requested → `pr.review_requested`;
+ *   - `pull_request_review` submitted → `pr.review_submitted` (normalized Review).
+ *
+ * An event the provider does not model yields an empty `events` list (the payload
+ * is dropped, not an error).
+ */
+export function normalizeWebhookEvent(eventType, payload) {
+  const repo = payload?.repository ? normalizeRepo(payload.repository) : undefined;
+  const events = [];
+  if (eventType === 'pull_request') {
+    const raw = payload.pull_request ?? {};
+    switch (payload.action) {
+      case 'opened':
+      case 'reopened':
+        events.push({ kind: 'pr.opened', pr: normalizePullRequest(raw) });
+        break;
+      case 'closed': {
+        const prNumber = raw.number;
+        if (raw.merged || raw.merged_at) {
+          const ev = { kind: 'pr.merged', prNumber, at: raw.merged_at ?? raw.updated_at };
+          if (raw.merged_by) ev.mergedBy = userRef(raw.merged_by);
+          events.push(ev);
+        } else {
+          events.push({ kind: 'pr.closed', prNumber, at: raw.closed_at ?? raw.updated_at });
+        }
+        break;
+      }
+      case 'review_requested': {
+        const reviewer = payload.requested_reviewer ?? payload.requested_team;
+        events.push({
+          kind: 'pr.review_requested',
+          prNumber: raw.number,
+          reviewer: userRef(reviewer),
+          at: raw.updated_at,
+        });
+        break;
+      }
+      default:
+        break;
+    }
+  } else if (eventType === 'pull_request_review' && payload.action === 'submitted') {
+    const review = payload.review ?? {};
+    events.push({
+      kind: 'pr.review_submitted',
+      review: {
+        prNumber: payload.pull_request?.number,
+        reviewer: userRef(review.user),
+        decision: reviewDecision(review.state),
+        submittedAt: review.submitted_at,
+      },
+    });
+  }
+  return { repo, events };
+}
