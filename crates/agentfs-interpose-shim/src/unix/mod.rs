@@ -2641,10 +2641,34 @@ mod tests {
             &workspace.to_string_lossy(),
         );
 
+        let translated =
+            interpose::normalize_interpose_realpath(&backstore.join("lib/system/basic_types.nim"));
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before Unix epoch")
+            .as_nanos();
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/agentfs-interpose-shim");
+        std::fs::create_dir_all(&log_dir).expect("create regression log directory");
+        let log_path = log_dir.join(format!(
+            "realpath-backstore-identity-{}-{unique}.log",
+            std::process::id()
+        ));
+        let mut log = std::fs::File::create(&log_path).expect("create regression log");
+        writeln!(
+            log,
+            "backstore={} workspace={} translated={}",
+            backstore.display(),
+            workspace.display(),
+            translated.display()
+        )
+        .expect("write regression log");
+
         assert_eq!(
-            interpose::normalize_interpose_realpath(&backstore.join("lib/system/basic_types.nim")),
+            translated,
             workspace.join("lib/system/basic_types.nim"),
-            "successful libc realpath results inside the HostFs upper must be reported as logical workspace paths"
+            "successful libc realpath results inside the HostFs upper must be reported as logical workspace paths; log: {}",
+            log_path.display()
         );
 
         remove_env_var("AGENTFS_INTERPOSE_BACKSTORE_ROOT");
@@ -3840,6 +3864,33 @@ mod interpose {
         // on the host while a later path operation such as link(2) is sent to the
         // AgentFS daemon, which correctly reports ENOENT for the missing overlay
         // entry. Keep only the launcher's explicit `.ah-tmp` directory native.
+        if is_configured_native_tmp_path(&normalized_path) {
+            return true;
+        }
+        let workspace_root = std::env::var("AGENTFS_INTERPOSE_WORKSPACE_ROOT")
+            .ok()
+            .map(|root| normalize_lexical_path(Path::new(&root)));
+        if workspace_root
+            .as_ref()
+            .is_some_and(|root| normalized_path == *root || normalized_path.starts_with(root))
+        {
+            return false;
+        }
+
+        if is_conventional_sandbox_tmp_path(&normalized_path) {
+            return true;
+        }
+
+        false
+    }
+
+    /// Return whether a path belongs to a launcher-owned native temp/cache root.
+    ///
+    /// This deliberately excludes the broad `/tmp` and `/dev/shm` rule. Known
+    /// AgentFS backstores often live below those roots, and their paths still
+    /// need to be translated back to the logical workspace identity by APIs
+    /// such as `realpath(3)`.
+    fn is_configured_native_tmp_path(normalized_path: &Path) -> bool {
         let workspace_root = std::env::var("AGENTFS_INTERPOSE_WORKSPACE_ROOT")
             .ok()
             .map(|root| normalize_lexical_path(Path::new(&root)));
@@ -3850,16 +3901,6 @@ mod interpose {
             .as_ref()
             .is_some_and(|tmp| normalized_path == *tmp || normalized_path.starts_with(tmp))
         {
-            return true;
-        }
-        if workspace_root
-            .as_ref()
-            .is_some_and(|root| normalized_path == *root || normalized_path.starts_with(root))
-        {
-            return false;
-        }
-
-        if is_conventional_sandbox_tmp_path(&normalized_path) {
             return true;
         }
 
@@ -3883,7 +3924,7 @@ mod interpose {
                     || backstore_tmp.as_ref() == Some(&tmp)
                     || is_under_backstore;
                 let is_tmp_ancestor =
-                    normalized_path != Path::new("/") && tmp.starts_with(normalized_path.as_path());
+                    normalized_path != Path::new("/") && tmp.starts_with(normalized_path);
                 is_launcher_tmp
                     && (normalized_path == tmp
                         || normalized_path.starts_with(tmp.as_path())
@@ -5871,7 +5912,7 @@ mod interpose {
             normalized
         };
 
-        if is_sandbox_tmp_passthrough_path(&normalized) {
+        if is_configured_native_tmp_path(&normalized) {
             normalized
         } else {
             translate_backstore_path_to_workspace(&normalized)

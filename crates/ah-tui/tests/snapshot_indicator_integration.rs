@@ -5850,9 +5850,8 @@ fn validate_shim_trace_log(
     // Such a child must be removed from the pending-binding bookkeeping so it
     // cannot later be mis-bound to the first real `developer__shell` event and
     // leave the genuine shell child unbound.
-    let rejected_direct_end_re = regex::Regex::new(
-        r"^\[cmdtrace\] END \S+ key=\S+:pid:(\d+) exit=.* REJECTED\(.*\)$",
-    )?;
+    let rejected_direct_end_re =
+        regex::Regex::new(r"^\[cmdtrace\] END \S+ key=\S+:pid:(\d+) exit=.* REJECTED\(.*\)$")?;
     let accepted_file_write_re = regex::Regex::new(
         r"^\[cmdtrace\] FILE_WRITE path=.* bytes=\d+ ACCEPTED\(pending_remaining=(\d+)\)$",
     )?;
