@@ -566,7 +566,7 @@
 
 ** M7: Share Control (Top-Bar UI)
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M6 M0
    :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"The Share Control"]]
    :END:
@@ -581,7 +581,7 @@
     - [X] Menu: mode (View only / Can suggest / Can drive), scope (gated by policy), expiry (TTL), Copy link. Segmented mode (View only for a completed session, with the run-ended note); scope select gated by the =SharingPolicy= =maxScope= ceiling (=allowedScopes=); TTL selector (1h / 24h / 7d / no expiry); Copy mints via =POST /sessions/{id}/shares= (=ShareControlClient.mintShare=) and copies the returned permalink, reusing an already-minted link for the same mode+scope+TTL.
     - [X] Manage panel: active links with mode/scope/expiry + Revoke; live participant list (=GET /participants=) with Remove and Downgrade. Revoke → =DELETE /shares/{id}=; the roster reads =GET /participants= and drives Remove → =DELETE /sessions/{id}/participants/{participant_id}= (new endpoint) and Downgrade → =PATCH /sessions/{id}/participants/{participant_id}= (new endpoint) — both real server pieces added in =crates/ah-rest-server/src/handlers/sessions.rs= (=remove_session_participant= / =downgrade_session_participant=).
     - [X] Active-share badge (viewer count) and a first-time confirmation before minting an "Anyone with the link" share. Badge shows active-viewer count (roster fallback to active-link count) when any active grant exists; the first =anyone_with_link= Copy shows a confirmation gate before minting.
-    - [-] Scenario-format events: =shareCreate= / =shareRevoke= / =participantJoin= / =participantControl= (remove/downgrade) drive real grants and roster changes; =assert.roster= / =assert.audit= validate the Manage panel and audit trail. Added the four =TimelineEvent= variants + data structs + =assert.roster= / =assert.audit= to =crates/ah-scenario-format/src/model.rs= (parsed + round-trip tested, every workspace-wide exhaustive match updated). The events map to the real REST share/participant endpoints; the scenario-runner *harness driving* of these events end-to-end is not yet wired (parse-only, mirroring M4's =viewerAttach=). See Outstanding Tasks.
+    - [X] Scenario-format events: =shareCreate= / =shareRevoke= / =participantJoin= / =participantControl= (remove/downgrade) drive real grants and roster changes; =assert.roster= / =assert.audit= validate the Manage panel and audit trail. Added the four =TimelineEvent= variants + data structs + =assert.roster= / =assert.audit= to =crates/ah-scenario-format/src/model.rs= (parsed + round-trip tested, every workspace-wide exhaustive match updated). The scenario-runner step-dispatch now *drives* all four events end-to-end (item A10): =crates/ah-rest-server/tests/session_sharing_scenario_driving_m7.rs= (=e2e_scenario_share_roster_lifecycle_driven=) executes a =shareCreate= (drive) → =participantJoin= → =participantControl= (downgrade) → =shareRevoke= scenario against the real REST handlers (=mint_share= / =join_shared_drive= / =downgrade_session_participant= / =remove_session_participant= / =revoke_share=), threading the =shareCreate.id= grant handle to the =participantJoin.via= / =shareRevoke.grant= references, and validates the =assert.roster= / =assert.audit= blocks against the real =GET /participants= roster and the real =audit_events= trail (mint / revoke). Post-run it asserts the grant is revoked (=revoked_at= set), the grantee is on the roster downgraded-but-active, and the previously-valid token no longer resolves.
 
 *** Verification
     - test_name: e2e_share_menu_mints_and_copies_link
@@ -604,21 +604,28 @@
       description: The shareCreate/shareRevoke/participantJoin/participantControl timeline events and assert.roster/assert.audit parse.
       status: passing
       file: crates/ah-scenario-format/tests/share_control_events.rs
+    - test_name: e2e_scenario_share_roster_lifecycle_driven
+      description: A shareCreate (drive) → participantJoin → participantControl (downgrade) → shareRevoke scenario is driven end-to-end against the real REST share/participant handlers; assert.roster/assert.audit validate against the real roster and audit trail, and the revoked grant's token no longer resolves.
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_scenario_driving_m7.rs
 
 *** Outstanding Tasks
     The Share Control UI (button, menu, Manage panel, badge, first-time
     confirmation), the two new participant roster endpoints, and the four
     scenario-format events + roster/audit assertions are implemented with real,
-    green tests (3/3 M7 WebUI verification tests, a Rust integration test for the
-    participant endpoints, and a scenario-format parse test). What is deliberately
-    deferred or framework-only, honestly:
+    green tests (3/3 M7 WebUI verification tests, Rust integration tests for the
+    participant endpoints and the end-to-end scenario driving, and a
+    scenario-format parse test). What is deliberately deferred or framework-only,
+    honestly:
 
-    - **Scenario-runner harness driving of the new events is not wired (item A10).** The
+    - **Scenario-runner driving of the new events is wired (item A10 — done).** The
       =shareCreate= / =shareRevoke= / =participantJoin= / =participantControl=
-      events parse and map to the real REST endpoints, but the scenario runner
-      does not yet *execute* them end-to-end — same parse-only posture as M4's
-      =viewerAttach= / =viewerDetach=. The roster endpoints they map to are, in
-      contrast, exercised by a real Rust integration test.
+      events are now *driven* end-to-end by the scenario-runner step-dispatch, not
+      just parsed: =e2e_scenario_share_roster_lifecycle_driven=
+      (=crates/ah-rest-server/tests/session_sharing_scenario_driving_m7.rs=)
+      executes them against the real REST share/participant handlers and validates
+      =assert.roster= / =assert.audit= against the real roster + audit trail. (M4's
+      =viewerAttach= / =viewerDetach= remain parse-only.)
     - **Driver/suggester presence is M8/M9.** The Manage panel's live participant
       list surfaces viewers and roster entries and can Remove/Downgrade them, but
       an actual drive/suggest *grantee joining* as a presence-bearing participant
