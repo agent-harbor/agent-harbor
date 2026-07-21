@@ -201,11 +201,7 @@ impl CleanupChildHold {
 /// sufficient and specific.
 fn response_serves_interrupt_agent(response: &ProxyResponse) -> bool {
     const NEEDLE: &str = "interrupt_agent";
-    if response
-        .sse_data
-        .as_deref()
-        .is_some_and(|sse| sse.contains(NEEDLE))
-    {
+    if response.sse_data.as_deref().is_some_and(|sse| sse.contains(NEEDLE)) {
         return true;
     }
     serde_json::to_string(&response.payload)

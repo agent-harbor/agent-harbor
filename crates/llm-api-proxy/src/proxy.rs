@@ -2145,7 +2145,9 @@ impl LlmApiProxy {
         // the parent's interrupt turn concurrently and signal the release.
         let hold = {
             let player = player.read().await;
-            player.request_awaits_interrupt_hold(request).then(|| player.cleanup_hold_handle())
+            player
+                .request_awaits_interrupt_hold(request)
+                .then(|| player.cleanup_hold_handle())
         };
         if let Some(hold) = hold {
             hold.hold_until_released(crate::scenario::CLEANUP_HOLD_TIMEOUT).await;
