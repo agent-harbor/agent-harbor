@@ -64,8 +64,6 @@ use tokio::{
 const SNAPSHOT_TEST_PROMPT: &str = "Create a file named test.txt with content hello";
 const CLAUDE_SNAPSHOT_TEST_PROMPT: &str = "Create a utils module for the project. Read the existing config, search for related patterns, then create and refine the module. Delegate test file creation to a sub-agent.";
 const CODEX_ALL_EVENTS_PROMPT: &str = "Create a data validation module for the project. Read the existing config, create the module with validation helpers, run the linter, then delegate test creation to a sub-agent.";
-const CURSOR_ALL_EVENTS_PROMPT: &str =
-    "Create a file named test.txt with content hello, then update it to hello cursor";
 const STRING_HELPERS_ALL_EVENTS_PROMPT: &str = "Create a string helpers module for the project. Read the existing config, search for related patterns, list the source files, then create and refine the module. Run tests to verify everything works.";
 const GOOSE_ALL_EVENTS_PROMPT: &str = "Create a string helpers module for the project. List the source files, read the config, search for related patterns, read the library root, then create and refine the module. Run tests to verify everything works.";
 
@@ -1401,7 +1399,16 @@ pub struct Config {
         return Ok(());
     }
 
-    if !matches!(agent_name, "gemini" | "goose" | "opencode" | "grok") {
+    // cursor and copilot drive the same comprehensive "string helpers" scenario
+    // template as gemini/goose, and — unlike the Gemini-fork agents whose
+    // read/list/grep results are mock-scripted — they execute REAL shell tools
+    // (`ls src/`, `cat Cargo.toml`, `grep -rn ... src/`). Those commands fail on
+    // an empty workspace, so the agent aborts before completing the scripted
+    // tool sequence. They need the same text-processor fixture seeded below.
+    if !matches!(
+        agent_name,
+        "gemini" | "goose" | "opencode" | "grok" | "cursor" | "copilot"
+    ) {
         return Ok(());
     }
 
@@ -1973,7 +1980,7 @@ fn cursor_tui_config_submits_prompt_through_pty_input() {
     assert_eq!(
         config.initial_recorder_input,
         Some(InitialRecorderInput::ChildPty {
-            text: CURSOR_ALL_EVENTS_PROMPT,
+            text: STRING_HELPERS_ALL_EVENTS_PROMPT,
             delay_ms: 2_500,
         })
     );
@@ -4930,7 +4937,14 @@ fn copilot_config() -> AgentTestConfig {
         agent_binary: "copilot",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/copilot_all_events.yaml",
-        test_prompt: SNAPSHOT_TEST_PROMPT,
+        // The prompt must contain the scenario's first `userInputs` entry so the
+        // mock LLM server matches the request to the scripted opening turn.
+        // copilot_all_events.yaml was standardized onto the comprehensive
+        // "string helpers" template, so this must be STRING_HELPERS_ALL_EVENTS_PROMPT
+        // (see `snapshot_agent_prompts_match_scenario_initial_inputs`). A
+        // non-matching prompt makes the mock return an empty assistant message
+        // and the agent exits with no recorded snapshots.
+        test_prompt: STRING_HELPERS_ALL_EVENTS_PROMPT,
         mock_agent_type: "copilot",
         // COPILOT_PROVIDER_BASE_URL activates BYOK mode which skips GitHub
         // auth and redirects all LLM traffic to the mock server.
@@ -5035,7 +5049,11 @@ fn cursor_config() -> AgentTestConfig {
         agent_binary: "cursor-agent",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/cursor_cli_all_events.yaml",
-        test_prompt: CURSOR_ALL_EVENTS_PROMPT,
+        // cursor_cli_all_events.yaml was enriched onto the comprehensive
+        // "string helpers" template, so the prompt must contain that scenario's
+        // first `userInputs` entry for the mock LLM server to match the opening
+        // turn (see `snapshot_agent_prompts_match_scenario_initial_inputs`).
+        test_prompt: STRING_HELPERS_ALL_EVENTS_PROMPT,
         mock_agent_type: "cursor",
         // Cursor uses native Connect/protobuf endpoints. The Cursor launch
         // abstraction maps this endpoint to Cursor's hidden endpoint flags and
@@ -5074,7 +5092,10 @@ fn cursor_tui_config() -> AgentTestConfig {
         agent_binary: "cursor-agent",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/cursor_cli_all_events.yaml",
-        test_prompt: CURSOR_ALL_EVENTS_PROMPT,
+        // Must contain the scenario's first `userInputs` entry (the
+        // comprehensive "string helpers" template) so the mock LLM matches the
+        // opening turn; otherwise the mock returns an empty assistant message.
+        test_prompt: STRING_HELPERS_ALL_EVENTS_PROMPT,
         mock_agent_type: "cursor",
         // Regular Cursor TUI uses the same native Connect/protobuf endpoint as
         // `cursor-agent --print`; the launch abstraction omits `--print` when
@@ -5095,7 +5116,7 @@ fn cursor_tui_config() -> AgentTestConfig {
         stop_after_expected_snapshots: true,
         settle_after_expected_snapshots_ms: 3_000,
         initial_recorder_input: Some(InitialRecorderInput::ChildPty {
-            text: CURSOR_ALL_EVENTS_PROMPT,
+            text: STRING_HELPERS_ALL_EVENTS_PROMPT,
             delay_ms: 2_500,
         }),
         shim_trace_validation: Some(ShimTraceValidation::ToolResult),
@@ -5384,7 +5405,13 @@ fn qwen_config() -> AgentTestConfig {
         agent_binary: "qwen",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/qwen_all_events.yaml",
-        test_prompt: SNAPSHOT_TEST_PROMPT,
+        // qwen_all_events.yaml uses the comprehensive "string helpers" template,
+        // so the prompt must contain that scenario's first `userInputs` entry for
+        // the mock LLM server to match the opening turn (see
+        // `snapshot_agent_prompts_match_scenario_initial_inputs`). A non-matching
+        // prompt makes the mock return an empty assistant message ("Model stream
+        // ended with empty response text") and qwen exits with no snapshots.
+        test_prompt: STRING_HELPERS_ALL_EVENTS_PROMPT,
         mock_agent_type: "qwen",
         // Qwen supports --openai-base-url and --openai-api-key flags for
         // OpenAI-compatible mode, which should work with our mock server.
@@ -5665,6 +5692,10 @@ fn snapshot_agent_prompts_match_scenario_initial_inputs() -> anyhow::Result<()> 
         gemini_tui_config(),
         goose_config(),
         goose_tui_config(),
+        copilot_config(),
+        cursor_config(),
+        cursor_tui_config(),
+        qwen_config(),
     ];
     let mut transcript = String::new();
     let mut mismatches = Vec::new();
@@ -5726,7 +5757,7 @@ fn string_helper_scenarios_receive_complete_seed_workspaces() -> anyhow::Result<
     let mut transcript = String::new();
     let mut missing = Vec::new();
 
-    for agent in ["gemini", "goose", "opencode", "grok"] {
+    for agent in ["gemini", "goose", "opencode", "grok", "cursor", "copilot"] {
         let workspace = match tempfile::tempdir() {
             Ok(workspace) => workspace,
             Err(error) => {
@@ -5792,6 +5823,15 @@ fn validate_shim_trace_log(
     let direct_start_re = regex::Regex::new(r"^\[cmdtrace\] START .* pid=(\d+) .* direct=true$")?;
     let accepted_end_re = regex::Regex::new(
         r"^\[cmdtrace\] END (\S+) key=(\S+) exit=.* ACCEPTED\(pending_remaining=(\d+)\)$",
+    )?;
+    // A direct child can complete WITHOUT an accepted snapshot — e.g. an agent
+    // startup warmup (`path_helper` under a login shell) that runs before any
+    // scripted tool call, so the recorder rejects it with `no_pending_expected`.
+    // Such a child must be removed from the pending-binding bookkeeping so it
+    // cannot later be mis-bound to the first real `developer__shell` event and
+    // leave the genuine shell child unbound.
+    let rejected_direct_end_re = regex::Regex::new(
+        r"^\[cmdtrace\] END \S+ key=\S+:pid:(\d+) exit=.* REJECTED\(.*\)$",
     )?;
     let accepted_file_write_re = regex::Regex::new(
         r"^\[cmdtrace\] FILE_WRITE path=.* bytes=\d+ ACCEPTED\(pending_remaining=(\d+)\)$",
@@ -5882,6 +5922,28 @@ fn validate_shim_trace_log(
                     unbound_direct_child_pids.push_back(pid);
                 }
                 direct_child_expected_id_by_pid.insert(pid, expected_id);
+            }
+            continue;
+        }
+
+        if let Some(caps) = rejected_direct_end_re.captures(line) {
+            // A direct child that completed without an accepted snapshot (e.g. a
+            // startup warmup that ran before any scripted tool call) must not
+            // linger in the binding bookkeeping. Drop it from the unbound queue
+            // so it cannot be popped by a later `developer__shell` expected
+            // event; if it had already been bound to an announced expected id,
+            // return that id to the front of the queue so the real shell child
+            // can still claim it.
+            if validation.uses_direct_child_commands() {
+                let pid: u32 = caps[1].parse()?;
+                if let Some(pos) =
+                    unbound_direct_child_pids.iter().position(|candidate| *candidate == pid)
+                {
+                    unbound_direct_child_pids.remove(pos);
+                }
+                if let Some(Some(orphaned_id)) = direct_child_expected_id_by_pid.remove(&pid) {
+                    announced_unbound_direct_child_ids.push_front(orphaned_id);
+                }
             }
             continue;
         }
