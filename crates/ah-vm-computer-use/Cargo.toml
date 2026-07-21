@@ -24,3 +24,9 @@ cipher = { workspace = true }
 # Parse the `vnc://user:pass@host:port` URL that Tart prints. The `url` crate
 # handles userinfo + percent-decoding so the client never re-implements it.
 url = { workspace = true }
+
+[build-dependencies]
+# VM3 (macOS only): build.rs compiles the Objective-C Apple Vision OCR shim
+# (csrc/ocr_shim.m) and links Vision/CoreGraphics/CoreText/Foundation. On other
+# hosts the compile is skipped. Same `cc` shim recipe as ah-es-observer.
+cc = "1.0"

@@ -126,26 +126,53 @@ disable` script) belongs to the SIP-off consumer (that initiative's M5). See
 
 ** VM3: OCR backend — image → text + bounding boxes
    :PROPERTIES:
-   :status: planned
+   :status: done
    :feasible: NOW — fully testable on a static bundled image; no VM required.
+   :completion_note: Implemented in `crates/ah-vm-computer-use`, new module
+     `src/ocr/`: an `Ocr` trait (`recognize(&Framebuffer) -> Vec<TextObservation
+     { text, bbox_px, confidence }>` + a default `locate(&image, query) ->
+     Vec<BoundingBox>`), a pixel `BoundingBox` (top-left origin, so it composes
+     directly with VM2's `click(x,y)` via `BoundingBox::center`), and a documented
+     matcher `text_matches` (case-insensitive, ASCII-whitespace-normalized
+     substring). The macOS backend `ocr::vision::VisionOcr` (cfg
+     `target_os = "macos"`) wraps Apple Vision `VNRecognizeTextRequest` (accurate
+     level, language-correction off) via an ObjC shim `csrc/ocr_shim.m` compiled
+     with `cc` + `-fobjc-arc` and linked `-framework Vision/CoreGraphics/CoreText/
+     Foundation` in `build.rs` — mirroring the `ah-es-observer` shim recipe (chosen
+     over `swiftc` for parity with the existing `cc` build-deps and zero new
+     toolchain). The shim reports each observation in Vision's NATIVE normalized,
+     bottom-left-origin coordinates via a callback; the flip+scale to top-left
+     pixels lives in the pure Rust `vision_norm_to_pixel`, unit-tested separately
+     from the FFI against hand-computed corners + a midpoint. Backend selection is
+     explicit via `default_backend()` (Vision on macOS; a loud `RfbError::Ocr` on
+     other hosts). `#![forbid(unsafe_code)]` relaxed to crate-wide `#![deny]` with a
+     single `#![allow(unsafe_code)]` on the Vision FFI module. Real OCR test
+     (`vision_recognizes_rendered_words_at_expected_positions`) renders "HELLO"
+     (top-left) and "WORLD" (bottom-right) via Core Text onto an RGBA canvas —
+     capturing the exact drawn pixel rects — then runs Vision and asserts both
+     words are recognized AND each returned box center lands within its drawn region
+     (and NOT the other's, proving the Y-flip). One new build-dep (`cc`); no new
+     runtime deps.
    :END:
 
    Host-side OCR that turns a screenshot into recognized text with pixel bounding
    boxes, behind a backend interface.
 
 *** Deliverables
-    - [ ] An `Ocr` trait (`recognize(image) -> Vec<{ text, bbox_px, confidence }>`)
+    - [X] An `Ocr` trait (`recognize(image) -> Vec<{ text, bbox_px, confidence }>`)
       and a `locate(image, query) -> Vec<bbox_px>` helper.
-    - [ ] macOS backend: an Apple **Vision** (`VNRecognizeTextRequest`) shim
+    - [X] macOS backend: an Apple **Vision** (`VNRecognizeTextRequest`) shim
       (compiled via build.rs, `cfg(target_os = "macos")`) converting Vision's
       normalized boxes to framebuffer pixels. No external binary.
-    - [ ] The backend is pluggable (a non-Apple backend can be added later);
+    - [X] The backend is pluggable (a non-Apple backend can be added later);
       selection is explicit and documented.
 *** Verification
-    - [ ] A test over a **bundled static PNG** containing known words at known
-      positions: asserts the words are recognized and their boxes fall within the
-      expected regions. Runs on this host now (macOS Vision), no VM.
-    - [ ] `locate` returns the right box for a present query and empty for an
+    - [X] A test over a **rendered** fixture (Core Text draws known words at known
+      pixel rects onto an RGBA canvas — preferred over a checked-in PNG so the
+      expected regions are exact) containing known words at known positions:
+      asserts the words are recognized and their boxes fall within the expected
+      regions. Runs on this host now (macOS Vision), no VM.
+    - [X] `locate` returns the right box for a present query and empty for an
       absent one.
 
 ** VM4: `ah desktop` VM-target session + locate-and-click orchestration

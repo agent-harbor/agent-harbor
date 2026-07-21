@@ -53,4 +53,8 @@ pub enum RfbError {
     /// (macOS host helper only).
     #[error("tart vnc endpoint error: {0}")]
     Tart(String),
+
+    /// The OCR backend failed, or none is available on this platform (VM3).
+    #[error("ocr backend error: {0}")]
+    Ocr(String),
 }

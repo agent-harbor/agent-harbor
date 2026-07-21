@@ -1,6 +1,10 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
-#![forbid(unsafe_code)]
+// `unsafe` is denied crate-wide; the sole exception is the VM3 macOS Vision FFI
+// boundary (`ocr::vision`), which locally `#![allow(unsafe_code)]` and documents
+// each `unsafe` block. Everything else — the RFB codec, client, input, and the
+// OCR trait + coordinate transform — remains unsafe-free.
+#![deny(unsafe_code)]
 
 //! `ah-vm-computer-use` — VM-powered Computer Use substrate (**VM1**).
 //!
@@ -40,6 +44,7 @@
 pub mod client;
 pub mod error;
 pub mod input;
+pub mod ocr;
 pub mod rfb;
 pub mod url;
 
@@ -49,5 +54,6 @@ pub mod tart;
 pub use client::VncClient;
 pub use error::{Result, RfbError};
 pub use input::{InputEvent, MouseButton};
+pub use ocr::{BoundingBox, Ocr, TextObservation, default_backend, vision_norm_to_pixel};
 pub use rfb::{Framebuffer, PixelFormat, ServerInit};
 pub use url::VncUrl;

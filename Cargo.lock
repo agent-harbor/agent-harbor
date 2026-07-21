@@ -3432,6 +3432,7 @@ dependencies = [
 name = "ah-vm-computer-use"
 version = "0.4.0"
 dependencies = [
+ "cc",
  "cipher",
  "des",
  "thiserror 1.0.69",
