@@ -40,6 +40,13 @@ fn test_core() -> FsCore {
     FsCore::new(config).unwrap()
 }
 
+fn test_core_with_max_open_handles(max_open_handles: u32) -> FsCore {
+    let mut config = FsConfig::default();
+    config.limits.max_open_handles = max_open_handles;
+    config.security.enforce_posix_permissions = false;
+    FsCore::new(config).unwrap()
+}
+
 fn rw_create() -> OpenOptions {
     OpenOptions {
         read: true,
@@ -1194,6 +1201,88 @@ fn test_stats_reporting() {
     core.close(&pid, h).unwrap();
     let stats = core.stats();
     assert_eq!(stats.open_handles, 0);
+}
+
+/// Verifies that concurrent file and directory opens cannot oversubscribe
+/// `FsLimits::max_open_handles`, and that closing a handle restores capacity.
+#[test]
+fn max_open_handles_is_an_atomic_filesystem_wide_limit() {
+    use std::io::Write as _;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Barrier};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct FailureLog(PathBuf);
+    impl Drop for FailureLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.0).map(|meta| meta.len()).unwrap_or(0);
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(stderr, "test log: {} ({size} bytes)", self.0.display());
+            }
+        }
+    }
+
+    let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let log_path = log_dir.join(format!(
+        "agentfs-core-max-open-handles-{}-{}.log",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+    ));
+    let mut log = std::fs::File::create(&log_path).unwrap();
+    let _failure_log = FailureLog(log_path);
+
+    let core = Arc::new(test_core_with_max_open_handles(4));
+    let pid = core.register_process(4242, 4242, 0, 0);
+    let initial = core.create(&pid, Path::new("/shared"), &rw_create()).unwrap();
+    core.close(&pid, initial).unwrap();
+
+    let workers = 24;
+    let barrier = Arc::new(Barrier::new(workers));
+    let mut joins = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let core = Arc::clone(&core);
+        let barrier = Arc::clone(&barrier);
+        joins.push(std::thread::spawn(move || {
+            barrier.wait();
+            core.open(&pid, Path::new("/shared"), &ro())
+        }));
+    }
+
+    let mut opened = Vec::new();
+    let mut rejected = 0;
+    for join in joins {
+        match join.join().unwrap() {
+            Ok(handle) => opened.push(handle),
+            Err(FsError::TooManyOpenFiles) => rejected += 1,
+            Err(error) => panic!("unexpected open failure: {error}"),
+        }
+    }
+    writeln!(
+        log,
+        "concurrent opens: accepted={}, rejected={}, configured_limit=4",
+        opened.len(),
+        rejected
+    )
+    .unwrap();
+    assert_eq!(opened.len(), 4);
+    assert_eq!(rejected, workers - 4);
+    assert_eq!(core.stats().open_handles, 4);
+    assert!(matches!(
+        core.opendir(&pid, Path::new("/")),
+        Err(FsError::TooManyOpenFiles)
+    ));
+
+    core.close(&pid, opened.pop().unwrap()).unwrap();
+    let directory = core.opendir(&pid, Path::new("/")).unwrap();
+    assert_eq!(core.stats().open_handles, 4);
+
+    core.closedir(&pid, directory).unwrap();
+    for handle in opened {
+        core.close(&pid, handle).unwrap();
+    }
+    assert_eq!(core.stats().open_handles, 0);
 }
 
 /// Verifies readdir_plus returns entries with full attributes.

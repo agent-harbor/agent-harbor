@@ -721,6 +721,21 @@ impl FsCore {
         HandleId::new(self.next_handle_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
 
+    /// Register a newly allocated file or directory handle without allowing
+    /// concurrent opens to exceed the configured filesystem-wide limit.
+    ///
+    /// The limit check and insertion deliberately happen while holding the
+    /// same mutex. A separate preflight check would allow several callers to
+    /// observe spare capacity and collectively oversubscribe the table.
+    fn insert_handle(&self, handle: Handle) -> FsResult<()> {
+        let mut handles = self.handles.lock().unwrap();
+        if handles.len() >= self.config.limits.max_open_handles as usize {
+            return Err(FsError::TooManyOpenFiles);
+        }
+        handles.insert(handle.id, handle);
+        Ok(())
+    }
+
     fn current_timestamp() -> i64 {
         Self::current_time_components().0
     }
@@ -5752,7 +5767,7 @@ impl FsCore {
             },
         };
 
-        self.handles.lock().unwrap().insert(handle_id, handle);
+        self.insert_handle(handle)?;
 
         // Clear any whiteout at this path since we're creating a new file here
         self.clear_whiteout(pid, path);
@@ -5831,7 +5846,7 @@ impl FsCore {
             },
         };
 
-        self.handles.lock().unwrap().insert(handle_id, handle);
+        self.insert_handle(handle)?;
 
         // Emit event (lazy — skips the path-to-string allocation when
         // event tracking is disabled).
@@ -5920,7 +5935,7 @@ impl FsCore {
                     },
                 };
 
-                self.handles.lock().unwrap().insert(handle_id, handle);
+                self.insert_handle(handle)?;
                 Ok(handle_id)
             }
             Err(FsError::NotFound) => {
@@ -6061,7 +6076,7 @@ impl FsCore {
                     },
                 };
 
-                self.handles.lock().unwrap().insert(handle_id, handle);
+                self.insert_handle(handle)?;
                 Ok(handle_id)
             }
             Err(FsError::NotFound) => {
@@ -6124,7 +6139,7 @@ impl FsCore {
                         deleted: false,
                     },
                 };
-                self.handles.lock().unwrap().insert(handle_id, handle);
+                self.insert_handle(handle)?;
                 Ok(handle_id)
             }
             Err(e) => Err(e),
@@ -7679,7 +7694,7 @@ impl FsCore {
                 deleted: false,
             },
         };
-        self.handles.lock().unwrap().insert(handle_id, handle);
+        self.insert_handle(handle)?;
         Ok(handle_id)
     }
 
@@ -9284,7 +9299,7 @@ impl FsCore {
                         },
                     };
 
-                    self.handles.lock().unwrap().insert(handle_id, handle);
+                    self.insert_handle(handle)?;
                     return Ok(handle_id);
                 }
                 PathCategory::Workspace => {
@@ -9348,7 +9363,7 @@ impl FsCore {
             },
         };
 
-        self.handles.lock().unwrap().insert(handle_id, handle);
+        self.insert_handle(handle)?;
         Ok(handle_id)
     }
 
@@ -13187,7 +13202,7 @@ impl FsCore {
             },
         };
 
-        self.handles.lock().unwrap().insert(handle_id, handle);
+        self.insert_handle(handle)?;
         Ok(handle_id)
     }
 
