@@ -30,7 +30,7 @@ use ah_domain_types::SessionState;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, broadcast};
 
 use crate::message_rewriter::MessageRewriter;
@@ -392,6 +392,7 @@ pub struct UnifiedSessionEntryBuilder {
     enable_broadcast: bool,
     pty_cols: u16,
     pty_rows: u16,
+    session_socket_grace_period: Duration,
     initial_state: SessionState,
     agent_session_id: Option<String>,
 }
@@ -409,6 +410,7 @@ impl UnifiedSessionEntryBuilder {
             enable_broadcast: false,
             pty_cols: 120,
             pty_rows: 40,
+            session_socket_grace_period: Duration::from_secs(5),
             initial_state: SessionState::Created,
             agent_session_id: None,
         }
@@ -464,6 +466,15 @@ impl UnifiedSessionEntryBuilder {
         self
     }
 
+    /// Set how long a completed terminal's session socket remains available.
+    ///
+    /// The grace window lets follower commands attach after a short-lived
+    /// command has exited and replay the recorder backlog.
+    pub fn session_socket_grace_period(mut self, grace_period: Duration) -> Self {
+        self.session_socket_grace_period = grace_period;
+        self
+    }
+
     /// Set the initial session state.
     pub fn initial_state(mut self, state: SessionState) -> Self {
         self.initial_state = state;
@@ -494,10 +505,7 @@ impl UnifiedSessionEntryBuilder {
             sandbox_config: self.sandbox_config,
             default_cwd: self.workspace_dir.clone(),
             output_byte_limit: Some(4 * 1024 * 1024), // 4 MiB
-            // Reduced from 30 seconds for faster terminal completion detection.
-            // The grace period allows late-joining followers to retrieve backlog,
-            // but for most commands a shorter delay is sufficient.
-            session_socket_grace_period: std::time::Duration::from_millis(100),
+            session_socket_grace_period: self.session_socket_grace_period,
             pty_cols: self.pty_cols,
             pty_rows: self.pty_rows,
         };

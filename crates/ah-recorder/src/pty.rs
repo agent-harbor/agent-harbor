@@ -14,7 +14,7 @@ use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{debug, error, trace, warn};
 
@@ -141,6 +141,30 @@ pub enum PtyEvent {
     Exit { code: Option<u32> },
     /// Error occurred
     Error(String),
+}
+
+/// Once the direct child exits, keep polling the PTY briefly for bytes that
+/// were already written by the slave but have not become readable yet.
+///
+/// Child status and PTY readiness are independent kernel observations. A very
+/// short command can therefore be reaped while its final output is still in
+/// flight to the master. The quiet period preserves the event-ordering
+/// contract that all `Data` events precede `Exit`, while remaining bounded if
+/// a descendant inherited the slave descriptor and keeps it open.
+const PTY_EXIT_DRAIN_QUIET_PERIOD: Duration = Duration::from_millis(100);
+const PTY_EXIT_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+#[cfg(unix)]
+fn is_closed_pty_error(error: &std::io::Error) -> bool {
+    // Linux PTY masters report EIO, rather than EOF, after the final slave
+    // descriptor closes. Once the child is known to have exited this is a
+    // normal end-of-stream condition, not a recording failure.
+    error.raw_os_error() == Some(libc::EIO)
+}
+
+#[cfg(not(unix))]
+fn is_closed_pty_error(_error: &std::io::Error) -> bool {
+    false
 }
 
 /// Wait for a Windows process to exit by PID and return its exit code.
@@ -392,6 +416,7 @@ impl PtyRecorder {
                 };
                 let mut buf = vec![0u8; self.config.read_buffer_size];
                 let mut observed_exit_code = None;
+                let mut exit_drain_deadline = None;
 
                 debug!("PTY recorder thread started, entering main loop");
 
@@ -399,6 +424,7 @@ impl PtyRecorder {
                 match self.child.try_wait() {
                     Ok(Some(status)) => {
                         observed_exit_code = Some(status.exit_code());
+                        exit_drain_deadline = Some(Instant::now() + PTY_EXIT_DRAIN_QUIET_PERIOD);
                         debug!(
                             "Child already exited at thread start with status: {:?}",
                             status
@@ -437,6 +463,11 @@ impl PtyRecorder {
                             let data = buf[..n].to_vec();
                             trace!(bytes = n, "Read PTY output");
 
+                            if exit_drain_deadline.is_some() {
+                                exit_drain_deadline =
+                                    Some(Instant::now() + PTY_EXIT_DRAIN_QUIET_PERIOD);
+                            }
+
                             if let Err(e) = self.tx.send(PtyEvent::Data(data)) {
                                 debug!(
                                     "Failed to send PTY data event: {}. Main thread may have exited.",
@@ -446,18 +477,37 @@ impl PtyRecorder {
                             }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if let Some(deadline) = exit_drain_deadline {
+                                let now = Instant::now();
+                                if now >= deadline {
+                                    debug!(
+                                        quiet_period_ms = PTY_EXIT_DRAIN_QUIET_PERIOD.as_millis(),
+                                        "Finished draining PTY after child exit"
+                                    );
+                                    break;
+                                }
+
+                                thread::sleep(PTY_EXIT_DRAIN_POLL_INTERVAL.min(deadline - now));
+                                continue;
+                            }
+
                             // No data available - check if child has exited
                             // PTY on some systems may not return EOF when the slave side closes,
                             // so we need to explicitly check if the child process has terminated.
                             match self.child.try_wait() {
                                 Ok(Some(status)) => {
                                     observed_exit_code = Some(status.exit_code());
+                                    exit_drain_deadline =
+                                        Some(Instant::now() + PTY_EXIT_DRAIN_QUIET_PERIOD);
                                     debug!(
                                         exit_code = ?status.exit_code(),
                                         "Child exited while waiting for data (WouldBlock path)"
                                     );
-                                    // Child has exited, break to collect exit status
-                                    break;
+                                    // The child may have exited just before the
+                                    // PTY made its final bytes readable. Keep
+                                    // polling for a bounded quiet period before
+                                    // publishing Exit to consumers.
+                                    continue;
                                 }
                                 Ok(None) => {
                                     // Child still running, sleep briefly and continue
@@ -471,6 +521,10 @@ impl PtyRecorder {
                                     continue;
                                 }
                             }
+                        }
+                        Err(e) if is_closed_pty_error(&e) => {
+                            debug!(error = %e, "PTY slave closed");
+                            break;
                         }
                         Err(e) => {
                             error!(error = %e, "PTY read error");
@@ -560,7 +614,7 @@ impl PtyRecorder {
 
     /// Start capturing PTY output and return both the thread handle and child killer
     pub fn start_capture_and_get_killer(
-        mut self,
+        self,
     ) -> (
         thread::JoinHandle<Result<()>>,
         Box<dyn ChildKiller + Send + Sync>,
@@ -603,174 +657,9 @@ impl PtyRecorder {
             }
         }
 
-        let handle = thread::spawn(move || {
-            // Catch panics to prevent silent thread exits
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                debug!("PTY recorder thread starting execution");
-                debug!("PTY recorder thread spawned, starting catch_unwind");
-                // Initialize PTY reader and set non-blocking mode
-                let mut reader = {
-                    let master = self.master.lock().expect("master poisoned");
-
-                    // Set master fd to non-blocking mode so reads don't block forever.
-                    // This is critical for detecting child exit when the PTY doesn't deliver EOF.
-                    // The cloned reader shares the same file description, so it inherits this flag.
-                    #[cfg(unix)]
-                    if let Some(raw_fd) = master.as_raw_fd() {
-                        // SAFETY: We're setting valid flags on an fd we own through the master
-                        unsafe {
-                            let flags = libc::fcntl(raw_fd, libc::F_GETFL);
-                            if flags != -1 {
-                                let result =
-                                    libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                                if result == 0 {
-                                    debug!("Set PTY master to non-blocking mode on fd {}", raw_fd);
-                                } else {
-                                    debug!("Failed to set non-blocking mode on PTY master");
-                                }
-                            } else {
-                                debug!("Failed to get PTY master flags for non-blocking setup");
-                            }
-                        }
-                    }
-
-                    match master.try_clone_reader() {
-                        Ok(r) => r,
-                        Err(e) => {
-                            error!("Failed to create PTY reader: {}", e);
-                            return Err(e);
-                        }
-                    }
-                };
-                let mut buf = vec![0u8; self.config.read_buffer_size];
-                let mut observed_exit_code = None;
-
-                debug!("PTY recorder thread started, entering main loop");
-
-                // Check initial child status
-                match self.child.try_wait() {
-                    Ok(Some(status)) => {
-                        observed_exit_code = Some(status.exit_code());
-                        debug!(
-                            "Child already exited at thread start with status: {:?}",
-                            status
-                        );
-                    }
-                    Ok(None) => {
-                        debug!("Child is running at thread start");
-                    }
-                    Err(e) => {
-                        debug!("Failed to check initial child status: {}", e);
-                    }
-                }
-
-                loop {
-                    // Try to read from PTY with timeout
-                    match reader.read(&mut buf) {
-                        Ok(0) => {
-                            // EOF - child process likely exited
-                            debug!("EOF on PTY reader, checking child status");
-                            // Check if child is still alive before exiting
-                            match self.child.try_wait() {
-                                Ok(Some(status)) => {
-                                    observed_exit_code = Some(status.exit_code());
-                                    debug!("Child exited with status: {:?}", status);
-                                }
-                                Ok(None) => {
-                                    debug!("Child is still running despite EOF on PTY reader");
-                                }
-                                Err(e) => {
-                                    debug!("Failed to check child status: {}", e);
-                                }
-                            }
-                            break;
-                        }
-                        Ok(n) => {
-                            let data = buf[..n].to_vec();
-                            trace!(bytes = n, "Read PTY output");
-
-                            if let Err(e) = self.tx.send(PtyEvent::Data(data)) {
-                                debug!(
-                                    "Failed to send PTY data event: {}. Main thread may have exited.",
-                                    e
-                                );
-                                break;
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            // No data available - check if child has exited
-                            // PTY on some systems may not return EOF when the slave side closes,
-                            // so we need to explicitly check if the child process has terminated.
-                            match self.child.try_wait() {
-                                Ok(Some(status)) => {
-                                    observed_exit_code = Some(status.exit_code());
-                                    debug!(
-                                        exit_code = ?status.exit_code(),
-                                        "Child exited while waiting for data (WouldBlock path)"
-                                    );
-                                    // Child has exited, break to collect exit status
-                                    break;
-                                }
-                                Ok(None) => {
-                                    // Child still running, sleep briefly and continue
-                                    thread::sleep(Duration::from_millis(10));
-                                    continue;
-                                }
-                                Err(e) => {
-                                    debug!("Failed to check child status: {}", e);
-                                    // On error, sleep and continue
-                                    thread::sleep(Duration::from_millis(10));
-                                    continue;
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            error!(error = %e, "PTY read error");
-                            let _ = self.tx.send(PtyEvent::Error(format!("PTY read error: {}", e)));
-                            break;
-                        }
-                    }
-                }
-
-                debug!("PTY recorder thread exiting main loop");
-
-                // `try_wait()` may consume the status on some portable-pty
-                // backends. Preserve the first observed status instead of
-                // waiting a second time and losing the real exit code.
-                let exit_code = match observed_exit_code {
-                    Some(code) => code,
-                    None => self.child.wait()?.exit_code(),
-                };
-
-                debug!(exit_code = ?exit_code, "Child process exited");
-                let send_result = self.tx.send(PtyEvent::Exit {
-                    code: Some(exit_code),
-                });
-                debug!("Sent exit event, result: {:?}", send_result);
-
-                Ok(())
-            }));
-
-            debug!("Catch_unwind completed, result is_err: {}", result.is_err());
-
-            // Handle panics in the PTY recorder thread
-            match result {
-                Ok(r) => {
-                    debug!("PTY recorder thread completed successfully");
-                    r
-                }
-                Err(panic) => {
-                    error!("PTY recorder thread panicked: {:?}", panic);
-                    // Send an error event to indicate the thread crashed
-                    let send_result = self.tx.send(PtyEvent::Error(format!(
-                        "PTY recorder thread panicked: {:?}",
-                        panic
-                    )));
-                    debug!("Sent panic error event, result: {:?}", send_result);
-                    Err(anyhow::anyhow!("PTY recorder thread panicked"))
-                }
-            }
-        });
+        // Both public entry points share one capture implementation so output
+        // draining and Data-before-Exit ordering cannot drift between them.
+        let handle = self.start_capture();
 
         (handle, child_killer, controller)
     }
@@ -1308,12 +1197,74 @@ mod tests {
     use crate::TerminalState;
 
     fn write_test_log(test_name: &str, contents: &str) -> std::path::PathBuf {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time should be after Unix epoch")
+            .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "ah-recorder-pty-{test_name}-{}.log",
-            std::process::id()
+            "ah-recorder-pty-{test_name}-{}-{timestamp}.log",
+            std::process::id(),
         ));
         std::fs::write(&path, contents).expect("write test log");
         path
+    }
+
+    /// A child can be reaped before its final PTY bytes become readable. The
+    /// capture loop must drain those bytes before publishing the exit event or
+    /// late session followers will receive an empty backlog for fast commands.
+    #[cfg(unix)]
+    #[test]
+    fn fast_child_output_is_delivered_before_exit() {
+        const ITERATIONS: usize = 32;
+        let mut log = String::new();
+
+        for iteration in 0..ITERATIONS {
+            let marker = format!("fast-child-output-{iteration}");
+            let config = PtyRecorderConfig::default();
+            let (recorder, mut rx) = PtyRecorder::spawn(
+                "sh",
+                &["-c".to_string(), format!("printf '%s' '{marker}'")],
+                config,
+            )
+            .expect("spawn fast PTY child");
+            let (capture, _killer, _controller) = recorder.start_capture_and_get_killer();
+            let mut output = Vec::new();
+            let mut exit_code = None;
+
+            while let Some(event) = rx.blocking_recv() {
+                match event {
+                    PtyEvent::Data(data) => output.extend_from_slice(&data),
+                    PtyEvent::Exit { code } => {
+                        exit_code = code;
+                        break;
+                    }
+                    PtyEvent::Error(error) => {
+                        log.push_str(&format!("iteration={iteration} error={error}\n"));
+                    }
+                    PtyEvent::Resize { .. } => {}
+                }
+            }
+
+            capture
+                .join()
+                .expect("PTY capture thread must not panic")
+                .expect("PTY capture must succeed");
+            let output = String::from_utf8_lossy(&output);
+            log.push_str(&format!(
+                "iteration={iteration} exit_code={exit_code:?} output={output:?}\n"
+            ));
+
+            if exit_code != Some(0) || !output.contains(&marker) {
+                let log_path = write_test_log("fast-child-output-is-delivered-before-exit", &log);
+                panic!(
+                    "fast PTY child output was lost before exit; log={} ({} bytes)",
+                    log_path.display(),
+                    std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or_default()
+                );
+            }
+        }
+
+        let _ = write_test_log("fast-child-output-is-delivered-before-exit", &log);
     }
 
     #[test]

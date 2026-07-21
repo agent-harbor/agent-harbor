@@ -717,7 +717,15 @@ impl TestContext {
             .and_then(|p| p.parent())
             .expect("repo root")
             .to_path_buf();
-        let base_log_dir = repo_root.join("tests").join("logs").join(test_name);
+        let run_timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .context("system time should be after Unix epoch")?
+            .as_nanos();
+        let base_log_dir = repo_root
+            .join("tests")
+            .join("logs")
+            .join(test_name)
+            .join(format!("{}-{run_timestamp}", std::process::id()));
         std::fs::create_dir_all(&base_log_dir)?;
 
         let socket_dir = tempfile::tempdir()?;
@@ -1262,11 +1270,28 @@ async fn late_session_join_after_work() -> Result<()> {
     );
 
     // Verify follower command structure and execution
+    let expected_ah_bin = ctx
+        .ah_bin
+        .canonicalize()
+        .with_context(|| format!("canonicalize test ah binary {}", ctx.ah_bin.display()))?;
     for cmd in &terminal_commands {
         assert!(
             cmd.command.ends_with("ah"),
             "Terminal command should be 'ah', got: {}",
             cmd.command
+        );
+        let follower_bin = Path::new(&cmd.command);
+        assert!(
+            follower_bin.is_absolute(),
+            "Follower command must use the access point's absolute executable, got: {}",
+            cmd.command
+        );
+        assert_eq!(
+            follower_bin
+                .canonicalize()
+                .with_context(|| format!("canonicalize follower binary {}", cmd.command))?,
+            expected_ah_bin,
+            "Follower must use the same ah revision as the access point"
         );
         assert!(
             cmd.args.first().map(|s| s.as_str()) == Some("show-sandbox-execution"),

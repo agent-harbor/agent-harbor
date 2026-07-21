@@ -455,6 +455,12 @@ impl TerminalCommandExecutor {
         self.config.sandbox_config.as_ref()
     }
 
+    /// Return the completed-command follower grace window.
+    #[cfg(test)]
+    pub(crate) fn session_socket_grace_period(&self) -> Duration {
+        self.config.session_socket_grace_period
+    }
+
     /// Execute a terminal command.
     ///
     /// This spawns the command in a dedicated thread with a PassthroughRecorder,
