@@ -147,7 +147,7 @@ async fn test_tui_dashboard_auto_populates_plugin_surface() {
     let addr = spawn_routes().await;
 
     // The dashboard's live feed — the SAME unit the real dashboard_loop uses.
-    let feed = PluginSurfaceFeed::connect(addr);
+    let feed = PluginSurfaceFeed::connect(addr, None);
 
     // The X8a supervisor spawns + supervises the REAL host subprocess that streams
     // the live TUI panel + slot frames. This is the deployed-server entry; the test
@@ -264,7 +264,7 @@ async fn test_flag_off_leaves_surface_none_and_screen_unchanged() {
 
     // A server whose plugin routes 404 (flag off) — the feed will get no frames.
     let addr = spawn_routes().await;
-    let feed = PluginSurfaceFeed::connect(addr);
+    let feed = PluginSurfaceFeed::connect(addr, None);
 
     let mut vm = base_view_model();
     assert!(!vm.plugins_enabled(), "no surface on the default product");

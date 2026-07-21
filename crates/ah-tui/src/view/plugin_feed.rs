@@ -69,24 +69,32 @@ enum FeedMsg {
 pub struct PluginSurfaceFeed {
     rx: chan::Receiver<FeedMsg>,
     addr: SocketAddr,
+    /// The viewer's tenant, sent as `X-AH-Tenant` on the SSE GET and the
+    /// event/resize POSTs so per-tenant deployments route this dashboard's frames
+    /// to the right tenant channel. `None` on the single-tenant/default path, in
+    /// which case the header is omitted entirely (byte-identical to before).
+    tenant: Option<String>,
     _task: tokio::task::JoinHandle<()>,
 }
 
 impl PluginSurfaceFeed {
     /// Subscribe to the live `panel/tui/frame` + `slot/frame` stream on `addr`
     /// (the `ah-rest-server` the dashboard already talks to). Spawns a background
-    /// task that demuxes the SSE stream into this feed's queue. The caller only
+    /// task that demuxes the SSE stream into this feed's queue. `tenant` scopes the
+    /// subscription to the viewer's tenant (omitted when `None`). The caller only
     /// ever constructs this behind `experimental.plugins`.
-    pub fn connect(addr: SocketAddr) -> Self {
+    pub fn connect(addr: SocketAddr, tenant: Option<String>) -> Self {
         let (tx, rx) = chan::unbounded::<FeedMsg>();
+        let stream_tenant = tenant.clone();
         let task = tokio::spawn(async move {
-            if let Err(err) = stream_tui_frames(addr, tx).await {
+            if let Err(err) = stream_tui_frames(addr, stream_tenant, tx).await {
                 tracing::debug!(target: "plugin_feed", "tui-frames stream ended: {err}");
             }
         });
         Self {
             rx,
             addr,
+            tenant,
             _task: task,
         }
     }
@@ -178,8 +186,9 @@ impl PluginSurfaceFeed {
     /// Fire a best-effort HTTP POST to `path` with `body` on a spawned task.
     fn post(&self, path: &'static str, body: String) {
         let addr = self.addr;
+        let tenant = self.tenant.clone();
         tokio::spawn(async move {
-            let _ = http_post(addr, path, &body).await;
+            let _ = http_post(addr, path, &body, tenant.as_deref()).await;
         });
     }
 }
@@ -202,12 +211,27 @@ fn ensure_surface(vm: &mut AnalyticsViewModel) -> &mut AnalyticsPluginSurface {
     vm.plugin_surface_mut().expect("surface just attached")
 }
 
+/// The `X-AH-Tenant` request line (with trailing CRLF) for `tenant`, or an empty
+/// string when no tenant is configured — so the emitted request is byte-identical
+/// to the pre-tenant path on the single-tenant/default deployment.
+fn tenant_header_line(tenant: Option<&str>) -> String {
+    match tenant.filter(|t| !t.is_empty()) {
+        Some(t) => format!("X-AH-Tenant: {t}\r\n"),
+        None => String::new(),
+    }
+}
+
 /// Open the SSE connection and demux `panel/tui/frame` + `slot/frame` events into
 /// `tx` until the stream ends.
-async fn stream_tui_frames(addr: SocketAddr, tx: chan::Sender<FeedMsg>) -> std::io::Result<()> {
+async fn stream_tui_frames(
+    addr: SocketAddr,
+    tenant: Option<String>,
+    tx: chan::Sender<FeedMsg>,
+) -> std::io::Result<()> {
     let mut stream = TcpStream::connect(addr).await?;
+    let tenant_line = tenant_header_line(tenant.as_deref());
     let req = format!(
-        "GET {TUI_FRAMES_PATH} HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\n\r\n"
+        "GET {TUI_FRAMES_PATH} HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\n{tenant_line}\r\n"
     );
     stream.write_all(req.as_bytes()).await?;
 
@@ -290,10 +314,16 @@ fn dispatch_event(name: &str, data: &str, tx: &chan::Sender<FeedMsg>) {
 
 /// Minimal best-effort HTTP/1.1 POST with a JSON body; the response is drained and
 /// discarded. Used for the key/resize round-trips back to the host.
-async fn http_post(addr: SocketAddr, path: &str, body: &str) -> std::io::Result<()> {
+async fn http_post(
+    addr: SocketAddr,
+    path: &str,
+    body: &str,
+    tenant: Option<&str>,
+) -> std::io::Result<()> {
     let mut stream = TcpStream::connect(addr).await?;
+    let tenant_line = tenant_header_line(tenant);
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{tenant_line}Content-Length: {len}\r\nConnection: close\r\n\r\n{body}",
         len = body.len(),
     );
     stream.write_all(req.as_bytes()).await?;
@@ -302,4 +332,121 @@ async fn http_post(addr: SocketAddr, path: &str, body: &str) -> std::io::Result<
     // Read the (short) response so the server sees a well-behaved client.
     let _ = stream.read(&mut sink).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    /// Accept one connection on `listener` and return the raw request bytes it
+    /// sent (up to the first read), then respond with a minimal `200` so the
+    /// client's read completes.
+    async fn capture_request(listener: TcpListener) -> String {
+        let (mut sock, _) = listener.accept().await.expect("accept");
+        let mut buf = [0u8; 4096];
+        let n = sock.read(&mut buf).await.expect("read request");
+        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+        // Best-effort reply so the client side does not hang.
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+        req
+    }
+
+    #[test]
+    fn tenant_header_line_included_when_configured_and_omitted_otherwise() {
+        assert_eq!(
+            tenant_header_line(Some("org-42")),
+            "X-AH-Tenant: org-42\r\n"
+        );
+        // Empty / absent tenant emits nothing at all (byte-identical to before).
+        assert_eq!(tenant_header_line(Some("")), "");
+        assert_eq!(tenant_header_line(None), "");
+    }
+
+    #[tokio::test]
+    async fn sse_get_carries_tenant_header_when_configured() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(capture_request(listener));
+
+        let (tx, _rx) = chan::unbounded::<FeedMsg>();
+        let client = tokio::spawn(stream_tui_frames(addr, Some("tenant-x".to_string()), tx));
+
+        let req = server.await.unwrap();
+        client.abort();
+
+        assert!(
+            req.starts_with(&format!("GET {TUI_FRAMES_PATH} HTTP/1.1")),
+            "unexpected request line: {req:?}"
+        );
+        assert!(
+            req.contains("X-AH-Tenant: tenant-x\r\n"),
+            "configured tenant must be sent as X-AH-Tenant, got: {req:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_get_omits_tenant_header_when_unset() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(capture_request(listener));
+
+        let (tx, _rx) = chan::unbounded::<FeedMsg>();
+        let client = tokio::spawn(stream_tui_frames(addr, None, tx));
+
+        let req = server.await.unwrap();
+        client.abort();
+
+        assert!(
+            !req.contains("X-AH-Tenant"),
+            "no tenant header on the default path, got: {req:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_carries_tenant_header_when_configured() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(capture_request(listener));
+
+        http_post(
+            addr,
+            EVENTS_PATH,
+            r#"{"contributionId":"x"}"#,
+            Some("tenant-x"),
+        )
+        .await
+        .expect("post");
+
+        let req = server.await.unwrap();
+        assert!(
+            req.starts_with(&format!("POST {EVENTS_PATH} HTTP/1.1")),
+            "unexpected request line: {req:?}"
+        );
+        assert!(
+            req.contains("X-AH-Tenant: tenant-x\r\n"),
+            "configured tenant must be sent as X-AH-Tenant on POST, got: {req:?}"
+        );
+        assert!(
+            req.contains(r#"{"contributionId":"x"}"#),
+            "the JSON body must still be sent, got: {req:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_omits_tenant_header_when_unset() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(capture_request(listener));
+
+        http_post(addr, EVENTS_PATH, r#"{"contributionId":"x"}"#, None)
+            .await
+            .expect("post");
+
+        let req = server.await.unwrap();
+        assert!(
+            !req.contains("X-AH-Tenant"),
+            "no tenant header on the default POST path, got: {req:?}"
+        );
+    }
 }

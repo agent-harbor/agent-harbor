@@ -142,10 +142,19 @@ export interface PlatformUser {
   role?: string;
   roles?: string[];
   /**
+   * The authenticated session's tenant id, as emitted by `/api/v1/user/me`
+   * (`tenantId`). This is exactly the identifier the server binds the request to
+   * via its injected `TenantContext` (and, per the platform schema, the same
+   * value as {@link orgId} — `org_members.org_id` references `tenants(id)`), so
+   * it is the correct key for tenant-scoped stream authorization (e.g. the plugin
+   * SSE routes). Absent for single-tenant / unauthenticated viewers.
+   */
+  tenantId?: string;
+  /**
    * The user's primary active organization id, as resolved by the backend from
    * `org_members` (the M1 identity model — never a token claim). Used by the M5
    * Team Management route shell to scope its API calls; absent for users who do
-   * not yet belong to an org.
+   * not yet belong to an org. Equal to {@link tenantId} (an org IS a tenant).
    */
   orgId?: string;
   /** The user's role within {@link orgId} (e.g. `owner`/`admin`/`viewer`). */

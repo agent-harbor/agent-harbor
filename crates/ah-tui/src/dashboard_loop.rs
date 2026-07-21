@@ -669,7 +669,13 @@ fn resolve_plugin_feed() -> Option<PluginSurfaceFeed> {
     }
     let addr = std::env::var("AH_PLUGIN_TUI_FRAMES_ADDR").ok()?;
     let addr: std::net::SocketAddr = addr.parse().ok()?;
-    Some(PluginSurfaceFeed::connect(addr))
+    // The viewer's tenant, mirroring how the addr is read: the deployed launcher
+    // that points the TUI at the shared `ah-rest-server` also sets the viewer's
+    // tenant here, so per-tenant deployments route this dashboard's frames to the
+    // right channel. Unset ⇒ `None` ⇒ the `X-AH-Tenant` header is omitted entirely
+    // (byte-identical to the single-tenant/default path).
+    let tenant = std::env::var("AH_PLUGIN_TENANT").ok().filter(|t| !t.is_empty());
+    Some(PluginSurfaceFeed::connect(addr, tenant))
 }
 
 /// Open the Analytics screen at startup and attach the live plugin surface — a
