@@ -138,8 +138,13 @@ struct FingerprintArgs {
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
 enum ResourceMode {
-    #[value(name = "fd_exhaust")]
-    FdExhaust,
+    /// Exhaust the stress client's deliberately reduced descriptor limit.
+    #[value(name = "process_fd_exhaust", alias = "fd_exhaust")]
+    ProcessFdExhaust,
+    /// Exhaust AgentFS's configured open-handle limit while the client has
+    /// ample descriptors available.
+    #[value(name = "fs_handle_limit")]
+    FsHandleLimit,
 }
 
 #[derive(Args)]
@@ -153,7 +158,7 @@ struct ResourceArgs {
     workdir: Option<PathBuf>,
 
     /// Resource scenario to execute
-    #[arg(long, value_enum, default_value_t = ResourceMode::FdExhaust)]
+    #[arg(long, value_enum, default_value_t = ResourceMode::ProcessFdExhaust)]
     mode: ResourceMode,
 
     /// Maximum number of files to attempt before declaring PASS/INCOMPLETE
@@ -183,9 +188,23 @@ struct CrashArgs {
     #[arg(long, default_value_t = 1024)]
     file_size_kib: u64,
 
+    /// Deterministic random seed used to generate crash workload bytes
+    #[arg(long, default_value_t = 0xA63E_7F50_5EED_u64)]
+    seed: u64,
+
     /// Optional PID of the agentfs-fuse-host process to kill
     #[arg(long)]
     host_pid: Option<i32>,
+
+    /// `/proc/<pid>/stat` start-time value captured when the owned host was
+    /// spawned. Required with `--host-pid` on Linux to reject PID reuse.
+    #[arg(long, requires = "host_pid")]
+    host_start_time: Option<u64>,
+
+    /// Canonical executable path of the owned FUSE host. Required with
+    /// `--host-pid` on Linux so an unrelated process can never be signalled.
+    #[arg(long, requires = "host_pid")]
+    host_exe: Option<PathBuf>,
 
     /// Signal to use when terminating the host
     #[arg(long, default_value_t = DEFAULT_KILL_SIGNAL)]
@@ -1099,6 +1118,7 @@ struct ResourceReport {
     fd_count_before: u64,
     fd_count_peak: u64,
     fd_count_after: u64,
+    nofile_soft_limit: u64,
     status: String,
 }
 
@@ -1114,8 +1134,11 @@ struct CrashReport {
     workdir: PathBuf,
     files_created: usize,
     file_size_kib: u64,
+    seed: u64,
     fingerprint: TreeFingerprint,
     killed_pid: i32,
+    killed_pid_start_time: Option<u64>,
+    killed_exe: Option<PathBuf>,
     kill_signal: i32,
     wait_timeout_sec: u64,
     status: String,
@@ -1135,13 +1158,32 @@ fn run_resource_workload(args: ResourceArgs) -> Result<ResourceContext> {
 
     let start_time = chrono::Utc::now();
     let fd_before = count_open_fds().unwrap_or_default();
-    let scenario = match args.mode {
-        ResourceMode::FdExhaust => run_fd_exhaust(&workdir, args.max_open_files)?,
+    let nofile_soft_limit = soft_nofile_limit()?;
+    let mut scenario = match args.mode {
+        ResourceMode::ProcessFdExhaust => {
+            run_fd_exhaust(&workdir, args.max_open_files, "process_fd_exhaust")?
+        }
+        ResourceMode::FsHandleLimit => {
+            let required =
+                args.max_open_files.checked_add(128).context("--max-open-files is too large")?;
+            if nofile_soft_limit < required {
+                bail!(
+                    "fs_handle_limit requires RLIMIT_NOFILE >= {required}, got {nofile_soft_limit}"
+                );
+            }
+            run_fd_exhaust(&workdir, args.max_open_files, "fs_handle_limit")?
+        }
     };
     let cleanup_start = Instant::now();
     cleanup_resource_dir(&workdir)?;
     let cleanup_ms = cleanup_start.elapsed().as_millis();
     let fd_after = count_open_fds().unwrap_or_default();
+    if fd_after > fd_before.saturating_add(2) {
+        scenario.status = "failed".to_string();
+        scenario.failure_label = Some(format!(
+            "descriptor_leak_before_{fd_before}_after_{fd_after}"
+        ));
+    }
     let end_time = chrono::Utc::now();
 
     let report = ResourceReport {
@@ -1157,6 +1199,7 @@ fn run_resource_workload(args: ResourceArgs) -> Result<ResourceContext> {
         fd_count_before: fd_before,
         fd_count_peak: scenario.fd_count_peak,
         fd_count_after: fd_after,
+        nofile_soft_limit,
         status: scenario.status,
     };
 
@@ -1175,7 +1218,11 @@ struct ResourceScenarioResult {
     status: String,
 }
 
-fn run_fd_exhaust(workdir: &Path, max_open: u64) -> Result<ResourceScenarioResult> {
+fn run_fd_exhaust(
+    workdir: &Path,
+    max_open: u64,
+    scenario: &'static str,
+) -> Result<ResourceScenarioResult> {
     let mut handles: Vec<(PathBuf, File)> = Vec::new();
     let mut opened = 0u64;
     let mut failure_errno = None;
@@ -1213,13 +1260,31 @@ fn run_fd_exhaust(workdir: &Path, max_open: u64) -> Result<ResourceScenarioResul
         None => "incomplete".to_string(),
     };
     Ok(ResourceScenarioResult {
-        scenario: "fd_exhaust".to_string(),
+        scenario: scenario.to_string(),
         opened_files: opened,
         failure_errno,
         failure_label,
         fd_count_peak: fd_peak,
         status,
     })
+}
+
+#[cfg(unix)]
+fn soft_nofile_limit() -> Result<u64> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` points to writable storage for one `rlimit` value.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(io::Error::last_os_error()).context("getrlimit(RLIMIT_NOFILE)");
+    }
+    Ok(limit.rlim_cur)
+}
+
+#[cfg(not(unix))]
+fn soft_nofile_limit() -> Result<u64> {
+    Ok(u64::MAX)
 }
 
 fn cleanup_resource_dir(workdir: &Path) -> Result<()> {
@@ -1256,6 +1321,10 @@ fn run_crash_workload(args: CrashArgs) -> Result<CrashContext> {
     if matches!(args.host_pid, Some(pid) if pid <= 0) {
         bail!("--host-pid must be a positive process ID");
     }
+    #[cfg(target_os = "linux")]
+    if args.host_pid.is_some() && (args.host_start_time.is_none() || args.host_exe.is_none()) {
+        bail!("--host-pid requires --host-start-time and --host-exe on Linux");
+    }
     let mount = resolve_agentfs_mount(&args.mount)?;
     let workdir = prepare_workdir(
         &mount,
@@ -1264,7 +1333,12 @@ fn run_crash_workload(args: CrashArgs) -> Result<CrashContext> {
     )?;
 
     let mut files_created = 0usize;
-    let mut rng = SmallRng::from_entropy();
+    let file_size_bytes = args
+        .file_size_kib
+        .checked_mul(1024)
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .context("--file-size-kib does not fit in memory on this platform")?;
+    let mut rng = SmallRng::seed_from_u64(args.seed);
     for idx in 0..args.files {
         let path = workdir.join(format!("crash-file-{idx:016x}.bin"));
         let mut file = OpenOptions::new()
@@ -1273,8 +1347,7 @@ fn run_crash_workload(args: CrashArgs) -> Result<CrashContext> {
             .truncate(true)
             .open(&path)
             .with_context(|| format!("failed to create crash file {}", path.display()))?;
-        let bytes = ((args.file_size_kib.max(4) as usize) * 1024).min(2 * 1024 * 1024);
-        let mut data = vec![0u8; bytes];
+        let mut data = vec![0u8; file_size_bytes];
         rng.fill_bytes(&mut data);
         file.write_all(&data)
             .with_context(|| format!("failed to write crash file {}", path.display()))?;
@@ -1284,10 +1357,19 @@ fn run_crash_workload(args: CrashArgs) -> Result<CrashContext> {
     }
 
     let fingerprint = compute_tree_fingerprint(&workdir)?;
+    if fingerprint.file_count != args.files as u64 {
+        bail!(
+            "crash workload fingerprint found {} files, expected exactly {}",
+            fingerprint.file_count,
+            args.files
+        );
+    }
     let host_pid = match args.host_pid {
         Some(pid) => pid,
         None => detect_host_pid(&mount)? as i32,
     };
+
+    verify_host_process_identity(host_pid, args.host_start_time, args.host_exe.as_deref())?;
 
     kill_host_process(host_pid, args.kill_signal, args.wait_timeout_sec)?;
 
@@ -1297,8 +1379,11 @@ fn run_crash_workload(args: CrashArgs) -> Result<CrashContext> {
         workdir,
         files_created,
         file_size_kib: args.file_size_kib,
+        seed: args.seed,
         fingerprint,
         killed_pid: host_pid,
+        killed_pid_start_time: args.host_start_time,
+        killed_exe: args.host_exe,
         kill_signal: args.kill_signal,
         wait_timeout_sec: args.wait_timeout_sec,
         status: "passed".to_string(),
@@ -1349,6 +1434,70 @@ fn detect_host_pid(mount: &Path) -> Result<ProcessId> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn verify_host_process_identity(
+    pid: ProcessId,
+    expected_start_time: Option<u64>,
+    expected_exe: Option<&Path>,
+) -> Result<()> {
+    let expected_start_time = expected_start_time
+        .context("missing expected host start time for Linux process identity check")?;
+    let expected_exe = expected_exe
+        .context("missing expected host executable for Linux process identity check")?
+        .canonicalize()
+        .context("canonicalize expected FUSE host executable")?;
+    let stat_path = PathBuf::from(format!("/proc/{pid}/stat"));
+    let stat = fs::read_to_string(&stat_path)
+        .with_context(|| format!("read owned host identity from {}", stat_path.display()))?;
+    let (_, actual_start_time) = parse_linux_proc_stat(&stat)?;
+    if actual_start_time != expected_start_time {
+        bail!(
+            "refusing to signal pid {pid}: start time changed from {expected_start_time} to {actual_start_time}"
+        );
+    }
+    let exe_path = PathBuf::from(format!("/proc/{pid}/exe"));
+    let actual_exe = fs::read_link(&exe_path)
+        .with_context(|| format!("read owned host executable from {}", exe_path.display()))?
+        .canonicalize()
+        .context("canonicalize running FUSE host executable")?;
+    if actual_exe != expected_exe {
+        bail!(
+            "refusing to signal pid {pid}: executable is {}, expected {}",
+            actual_exe.display(),
+            expected_exe.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn verify_host_process_identity(
+    _pid: ProcessId,
+    _expected_start_time: Option<u64>,
+    _expected_exe: Option<&Path>,
+) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn parse_linux_proc_stat(stat: &str) -> Result<(char, u64)> {
+    // `comm` is parenthesized and may itself contain spaces or `)` bytes, so
+    // split after the final `) ` rather than using whitespace over the whole
+    // record. The remainder begins with field 3 (`state`); starttime is field
+    // 22, hence zero-based remainder index 19.
+    let close = stat.rfind(") ").context("Linux proc stat has no closing command delimiter")?;
+    let fields: Vec<&str> = stat[close + 2..].split_whitespace().collect();
+    if fields.len() <= 19 {
+        bail!(
+            "Linux proc stat has only {} post-command fields",
+            fields.len()
+        );
+    }
+    let state = fields[0].chars().next().context("Linux proc stat has an empty state field")?;
+    let start_time = fields[19].parse::<u64>().context("parse Linux proc stat start time")?;
+    Ok((state, start_time))
+}
+
 #[cfg(unix)]
 fn kill_host_process(pid: ProcessId, signal: i32, timeout_sec: u64) -> Result<()> {
     let res = unsafe { libc::kill(pid, signal) };
@@ -1357,7 +1506,7 @@ fn kill_host_process(pid: ProcessId, signal: i32, timeout_sec: u64) -> Result<()
             .with_context(|| format!("failed to signal pid {}", pid));
     }
     let deadline = Instant::now() + Duration::from_secs(timeout_sec);
-    while process_exists(pid) {
+    while process_is_running(pid)? {
         if Instant::now() > deadline {
             bail!("timed out waiting for pid {} to exit", pid);
         }
@@ -1371,11 +1520,33 @@ fn kill_host_process(_pid: ProcessId, _signal: i32, _timeout_sec: u64) -> Result
     bail!("crash workload kill_host is only supported on Unix platforms")
 }
 
-// Only reachable from the unix `kill_host_process` above. The Windows
-// stub bails immediately without polling for exit.
-#[cfg(unix)]
-fn process_exists(pid: ProcessId) -> bool {
-    Path::new("/proc").join(pid.to_string()).exists()
+#[cfg(target_os = "linux")]
+fn process_is_running(pid: ProcessId) -> Result<bool> {
+    let path = PathBuf::from(format!("/proc/{pid}/stat"));
+    let stat = match fs::read_to_string(&path) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    let (state, _) = parse_linux_proc_stat(&stat)?;
+    // A killed child remains in `/proc` as a zombie until its shell parent
+    // reaps it. The crash runner is a sibling process and must treat that
+    // terminal state as exited instead of timing out on the lingering PID.
+    Ok(state != 'Z' && state != 'X')
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_is_running(pid: ProcessId) -> Result<bool> {
+    // SAFETY: signal zero performs only an existence/permission probe.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ESRCH) => Ok(false),
+        Some(libc::EPERM) => Ok(true),
+        _ => Err(error).context("probe FUSE host process"),
+    }
 }
 
 #[cfg(test)]
@@ -1650,5 +1821,61 @@ mod tests {
         let length = fs::metadata(&path).unwrap().len();
         log.record(format!("path={} length={length}", path.display()));
         assert!(length <= 1024, "file grew to {length} bytes");
+    }
+
+    /// Linux `/proc/<pid>/stat` parsing must survive spaces and right
+    /// parentheses in `comm` while extracting state and PID start time.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_stat_parser_uses_final_command_delimiter() {
+        let mut log = TestLog::create("proc-stat-parser-uses-final-command-delimiter");
+        let stat = "123 (agentfs ) worker) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 4242 20";
+        let parsed = parse_linux_proc_stat(stat).unwrap();
+        log.record(format!("parsed={parsed:?}"));
+        assert_eq!(parsed, ('S', 4242));
+    }
+
+    /// A killed child can remain in procfs until its parent calls `wait`; the
+    /// crash watchdog must recognize that zombie as terminal immediately.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zombie_process_is_not_reported_as_running() {
+        let mut log = TestLog::create("zombie-process-is-not-reported-as-running");
+        let mut child = std::process::Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let pid = child.id() as ProcessId;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if !process_is_running(pid).unwrap() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "child never entered a terminal state"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        log.record(format!("pid={pid} reported_terminal=true"));
+        child.wait().unwrap();
+    }
+
+    /// Exact start-time and executable checks accept the current process and
+    /// reject a reused/mismatched start-time token before any signal is sent.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_identity_check_rejects_start_time_mismatch() {
+        let mut log = TestLog::create("host-identity-check-rejects-start-time-mismatch");
+        let pid = std::process::id() as ProcessId;
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let (_, start_time) = parse_linux_proc_stat(&stat).unwrap();
+        let executable = fs::read_link(format!("/proc/{pid}/exe")).unwrap();
+        verify_host_process_identity(pid, Some(start_time), Some(&executable)).unwrap();
+        let error = verify_host_process_identity(
+            pid,
+            Some(start_time.saturating_add(1)),
+            Some(&executable),
+        )
+        .unwrap_err();
+        log.record(error.to_string());
+        assert!(error.to_string().contains("start time changed"));
     }
 }
