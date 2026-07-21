@@ -173,17 +173,15 @@ return {
 `;
 }
 
-// On Windows a fresh Playwright chromium launch — even for a trivial
-// `return { ok: 1 };` script — takes ~3.5 minutes on this developer host,
-// dominated by chromium startup + first-request navigation. The bare
-// runtime cost is not a `read_process_info` bug (`28414e137` fixed the
-// earlier `unsupported platform` failure and 4/4 sampled crate tests
-// pass), it's just how long a Windows Playwright cold-start takes.
-// Budget accordingly: give `runAhCommand` 720s and Playwright's outer
-// timeout 900s so the ordinary Windows cold-launch case doesn't
-// silently drive the 420s test timeout. Linux/macOS launches are much
-// faster (~10s) so the loose budget doesn't slow CI on those hosts.
-// See `project_webui_e2e_m66_windows_gap` in the auto-memory index.
+// Give this test a load-tolerant budget. In practice the underlying
+// `ah browser run-script` completes in well under a minute even cold
+// (once the Windows lifecycle-host inheritance hang was fixed in
+// `spawn_lifecycle_host`), but the SSR pre-warm + a slow Windows CI host
+// can still stack ~2 minutes onto the wall clock. Budget accordingly:
+// give `runAhCommand` 720s and Playwright's outer timeout 900s.
+// Linux/macOS launches are much faster (~10s) so the loose budget
+// doesn't slow CI on those hosts. See
+// `project_webui_e2e_m66_windows_gap` in the auto-memory index.
 const M66_TEST_TIMEOUT_MS = 900_000;
 const M66_RUN_AH_COMMAND_TIMEOUT_MS = 720_000;
 
