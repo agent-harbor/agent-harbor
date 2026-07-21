@@ -1,0 +1,19 @@
+{
+  "action": "completed",
+  "workflow_job": {
+    "id": 7001,
+    "run_id": 601,
+    "name": "test",
+    "workflow_name": "CI",
+    "status": "completed",
+    "conclusion": "failure",
+    "started_at": "2026-07-15T16:02:00Z",
+    "completed_at": "2026-07-15T16:07:00Z"
+  },
+  "repository": {
+    "id": 123,
+    "name": "core",
+    "full_name": "acme/core",
+    "owner": { "login": "acme", "id": 1, "type": "Organization" }
+  }
+}

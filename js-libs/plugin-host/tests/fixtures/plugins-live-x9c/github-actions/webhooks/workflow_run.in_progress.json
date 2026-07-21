@@ -1,0 +1,21 @@
+{
+  "action": "in_progress",
+  "workflow_run": {
+    "id": 603,
+    "name": "WebUI",
+    "html_url": "https://github.com/acme/core/actions/runs/603",
+    "head_branch": "main",
+    "head_sha": "c0ffee3",
+    "status": "in_progress",
+    "conclusion": null,
+    "run_started_at": "2026-07-15T18:00:00Z",
+    "created_at": "2026-07-15T18:00:00Z",
+    "updated_at": "2026-07-15T18:00:30Z"
+  },
+  "repository": {
+    "id": 123,
+    "name": "core",
+    "full_name": "acme/core",
+    "owner": { "login": "acme", "id": 1, "type": "Organization" }
+  }
+}

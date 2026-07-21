@@ -28,6 +28,7 @@ pub mod chat_rbac;
 pub mod cloud_vm_image_launcher;
 pub mod config;
 pub mod conversation_export;
+pub mod cross_agent_directory;
 pub mod cross_agent_human;
 pub mod dependencies;
 pub mod devcontainer_image_launcher;

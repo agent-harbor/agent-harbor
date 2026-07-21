@@ -1,0 +1,13 @@
+{
+  "id": "forge-watch",
+  "version": "0.1.0",
+  "experimental": true,
+  "main": "index.mjs",
+  "surfaces": ["web"],
+  "consumes": [{ "interface": "forge.provider", "version": "^1", "cardinality": "many" }],
+  "contributes": {
+    "panels": [{ "id": "forge-events", "title": "Live Forge Events" }],
+    "inboxItems": [{ "id": "forge-event", "kinds": ["pr.opened", "pr.merged", "pr.review_requested", "pr.review_submitted"] }]
+  },
+  "capabilities": { "data": ["read"] }
+}

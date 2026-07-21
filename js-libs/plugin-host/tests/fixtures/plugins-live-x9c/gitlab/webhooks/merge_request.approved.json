@@ -1,0 +1,24 @@
+{
+  "object_kind": "merge_request",
+  "event_type": "merge_request",
+  "user": { "id": 43, "username": "grace", "name": "Grace Hopper" },
+  "project": {
+    "id": 456,
+    "name": "core",
+    "namespace": "acme",
+    "path_with_namespace": "acme/core",
+    "web_url": "https://gitlab.com/acme/core"
+  },
+  "object_attributes": {
+    "id": 9000,
+    "iid": 4,
+    "title": "Add router",
+    "state": "opened",
+    "action": "approved",
+    "url": "https://gitlab.com/acme/core/-/merge_requests/4",
+    "created_at": "2026-07-10 07:00:00 UTC",
+    "updated_at": "2026-07-10 10:00:00 UTC",
+    "source_branch": "feature/router",
+    "target_branch": "main"
+  }
+}

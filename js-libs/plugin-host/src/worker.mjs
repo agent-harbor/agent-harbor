@@ -29,9 +29,19 @@ import { pathToFileURL } from 'node:url';
 let eventHandler;
 /** The plugin's registered `service/invoke` handler, if any (provider role). */
 let serviceHandler;
+/** The provider's `subscribe(repo, sink)` implementation, if any (F3). */
+let subscribeHandler;
+/** The provider's webhook-delivery handler, if any (F3). */
+let webhookHandler;
 /** Pending consumer round-trips, keyed by callId / queryId. */
 const pendingCalls = new Map();
 const pendingQueries = new Map();
+/** Pending `subscribe` round-trips (consumer), keyed by reqId (F3). */
+const pendingSubscribes = new Map();
+/** Live consumer sinks, keyed by host-minted subId (F3). */
+const consumerSinks = new Map();
+/** Live provider unsubscribes, keyed by host-minted subId (F3). */
+const providerUnsubs = new Map();
 let seq = 0;
 
 async function run() {
@@ -117,6 +127,20 @@ async function run() {
         });
       });
     },
+    // --- F3: live event subscriptions ---
+    onSubscribe(handler) {
+      subscribeHandler = handler;
+    },
+    onWebhook(handler) {
+      webhookHandler = handler;
+    },
+    subscribeService(iface, provider, repo, sink) {
+      const reqId = `sub${pluginId}-${seq++}`;
+      return new Promise((resolve, reject) => {
+        pendingSubscribes.set(reqId, { resolve, reject, sink });
+        parentPort.postMessage({ type: 'subscribe', reqId, interface: iface, provider, repo });
+      });
+    },
   };
 
   // Listen for messages the host forwards down. Registered before `ready` so no
@@ -166,6 +190,70 @@ async function run() {
         if (resolve) {
           pendingQueries.delete(msg.queryId);
           resolve(msg.providers ?? []);
+        }
+        break;
+      }
+      // --- F3: live event subscriptions ---
+      case 'providerSubscribe': {
+        // Provider role: the host asks us to activate a subscription for `repo`.
+        // Register a sink that posts each emitted event up tagged with `subId`.
+        if (typeof subscribeHandler === 'function') {
+          try {
+            const sink = event =>
+              parentPort.postMessage({ type: 'providerEvent', subId: msg.subId, event });
+            const unsub = subscribeHandler(msg.repo, sink);
+            providerUnsubs.set(msg.subId, typeof unsub === 'function' ? unsub : () => {});
+          } catch (err) {
+            reportError(err);
+          }
+        }
+        break;
+      }
+      case 'providerUnsubscribe': {
+        const unsub = providerUnsubs.get(msg.subId);
+        if (unsub) {
+          providerUnsubs.delete(msg.subId);
+          try {
+            unsub();
+          } catch (err) {
+            reportError(err);
+          }
+        }
+        break;
+      }
+      case 'webhookDeliver': {
+        // Provider role: normalize a verified inbound webhook + emit to sinks.
+        if (typeof webhookHandler === 'function') {
+          Promise.resolve()
+            .then(() => webhookHandler(msg.event, msg.payload))
+            .catch(reportError);
+        }
+        break;
+      }
+      case 'subscribeResponse': {
+        // Consumer role: the broker answered a `subscribe`.
+        const pending = pendingSubscribes.get(msg.reqId);
+        if (pending) {
+          pendingSubscribes.delete(msg.reqId);
+          if (msg.ok && msg.subId) {
+            consumerSinks.set(msg.subId, pending.sink);
+            pending.resolve(() => {
+              consumerSinks.delete(msg.subId);
+              parentPort.postMessage({ type: 'unsubscribe', subId: msg.subId });
+            });
+          } else {
+            pending.reject(new Error(msg.error ?? 'subscribe denied'));
+          }
+        }
+        break;
+      }
+      case 'forgeEvent': {
+        // Consumer role: a live event for a bound sink.
+        const sink = consumerSinks.get(msg.subId);
+        if (typeof sink === 'function') {
+          Promise.resolve()
+            .then(() => sink(msg.event))
+            .catch(reportError);
         }
         break;
       }

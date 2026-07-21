@@ -633,6 +633,7 @@ async fn e2e_agent_collaborator_advisor_routes_to_approval_queue() {
             message: "consider refactoring the parser first".into(),
             advisory: true,
             category: None,
+            await_reply: false,
         }),
     )
     .await
@@ -683,6 +684,7 @@ async fn e2e_agent_collaborator_advisor_routes_to_approval_queue() {
             message: "the build passed on windows".into(),
             advisory: false,
             category: None,
+            await_reply: false,
         }),
     )
     .await
@@ -695,6 +697,158 @@ async fn e2e_agent_collaborator_advisor_routes_to_approval_queue() {
             .iter()
             .any(|m| m.contains("build passed on windows")),
         "a granted, non-advisory peer message delivers directly"
+    );
+}
+
+/// A9 (DB-backed notification dispatch/await): an `--await` held cross-agent
+/// message DISPATCHES a notification to the resolved approver AND parks the
+/// requester on the approver's decision — the parked `post_agent_message` call
+/// is RESUMED with the outcome when the approver approves (through the existing
+/// approve path), returning `answered` + the decision text rather than the
+/// fire-and-forget `held` acknowledgement.
+#[tokio::test]
+async fn a9_await_held_message_dispatches_and_resumes_requester_on_approval() {
+    let (mut state, controller, _stub) = build_state().await;
+    // Wire a recording notifier so we can assert the hold path DISPATCHES the
+    // approver notification (the escalation-resolved recipient).
+    let notifier = Arc::new(RecordingNotifier::default());
+    state.suggestion_notifier = Some(notifier.clone());
+    let session_id = create_running_session(&state).await;
+
+    // The advisor edge (`advisory`) forces HoldForApproval; `await_reply` parks
+    // the requester on the approver's decision. Drive the (blocking) handler on
+    // a spawned task so the test can approve concurrently.
+    let park_state = state.clone();
+    let park_session = session_id.clone();
+    let handle = tokio::spawn(async move {
+        post_agent_message(
+            Extension(TenantContext::default()),
+            Extension(RequestPrincipal(None)),
+            State(park_state),
+            Path(park_session),
+            Json(InboundAgentMessageRequest {
+                from: "reviewer-agent".into(),
+                display_name: Some("Reviewer".into()),
+                message: "roll the release once the smoke tests pass".into(),
+                advisory: true,
+                category: None,
+                await_reply: true,
+            }),
+        )
+        .await
+    });
+
+    // Wait until the proposal is queued and the requester has actually parked on
+    // the shared awaiter registry (so our approve resolves a live awaiter, never
+    // races ahead of the park).
+    let mut suggestion_id = None;
+    for _ in 0..200 {
+        let pending = list_pending(&state, &session_id).await;
+        if let Some(s) = pending.first() {
+            if let Ok(uuid) = uuid::Uuid::parse_str(&s.id) {
+                if state.notification_awaiters.has_awaiter(uuid) {
+                    suggestion_id = Some(s.id.clone());
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let suggestion_id = suggestion_id.expect("requester parked on the queued proposal");
+
+    // The hold path dispatched a notification to the resolved approver.
+    let notif = notifier.last();
+    assert!(
+        matches!(
+            notif.recipient,
+            ah_notification_routing::NotificationRecipient::Role { .. }
+        ),
+        "the held message dispatches an approver notification"
+    );
+
+    // An approver approves through the EXISTING approve path.
+    let Json(resolved) = approve_suggestion(
+        Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
+        State(state.clone()),
+        Path((session_id.clone(), suggestion_id.clone())),
+        approver_headers("alice", "Alice"),
+        None,
+    )
+    .await
+    .expect("approve the held advisor proposal");
+    assert!(resolved.delivered);
+
+    // The parked requester is RESUMED with the approval outcome.
+    let (status, Json(answered)) = handle.await.expect("join parked task").expect("resumed");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        answered.outcome, "answered",
+        "the parked requester resumes with the approver's decision, not `held`"
+    );
+    assert_eq!(
+        answered.suggestion_id.as_deref(),
+        Some(suggestion_id.as_str())
+    );
+    assert!(
+        answered.reply.as_deref().is_some_and(|r| r.contains("approved by Alice")),
+        "the resumed requester receives the decision text: {:?}",
+        answered.reply
+    );
+    // And the approved proposal really reached the agent.
+    assert!(
+        controller
+            .injected_for(&session_id)
+            .iter()
+            .any(|m| m.contains("roll the release")),
+        "the approved advisor proposal is delivered to the agent"
+    );
+}
+
+/// A9 control: an immediately-delivered (granted, non-advisory) message does NOT
+/// go through the await/park path even when `await_reply` is set — it delivers
+/// synchronously and returns `delivered`, leaving no parked awaiter.
+#[tokio::test]
+async fn a9_immediately_delivered_message_does_not_park() {
+    let (state, controller, _stub) = build_state().await;
+    let session_id = create_running_session(&state).await;
+
+    let (status, Json(direct)) = post_agent_message(
+        Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
+        State(state.clone()),
+        Path(session_id.clone()),
+        Json(InboundAgentMessageRequest {
+            from: "builder-agent".into(),
+            display_name: Some("Builder".into()),
+            message: "the build passed on windows".into(),
+            advisory: false,
+            category: None,
+            await_reply: true,
+        }),
+    )
+    .await
+    .expect("granted, non-advisory peer message");
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        direct.outcome, "delivered",
+        "a granted, non-advisory message delivers directly and never parks"
+    );
+    assert!(
+        direct.reply.is_none(),
+        "the immediate-deliver path carries no await reply"
+    );
+    assert!(
+        state.notification_awaiters.is_empty(),
+        "the immediate-deliver path registers no awaiter"
+    );
+    assert!(
+        controller
+            .injected_for(&session_id)
+            .iter()
+            .any(|m| m.contains("build passed on windows")),
+        "the message reached the agent directly"
     );
 }
 
@@ -1254,6 +1408,7 @@ async fn test_message_grant_set_sourced_from_resolver_not_header() {
             message: "ship the redesign now".into(),
             advisory: false,
             category: Some("product.decision".into()),
+            await_reply: false,
         }),
     )
     .await
@@ -1281,6 +1436,7 @@ async fn test_message_grant_set_sourced_from_resolver_not_header() {
             message: "ship the redesign now".into(),
             advisory: false,
             category: Some("product.decision".into()),
+            await_reply: false,
         }),
     )
     .await
@@ -1296,6 +1452,325 @@ async fn test_message_grant_set_sourced_from_resolver_not_header() {
             .iter()
             .any(|m| m.contains("ship the redesign now")),
         "the granted peer message reaches the agent"
+    );
+}
+
+// ── A3: spend.approve envelope consumption ───────────────────────────────────
+//
+// A `spend.approve` proposal auto-approves only when the resolved principal both
+// holds the `spend.approve` grant AND has an adequate `[spend]` envelope. An
+// `unlimited` envelope is within authority; a person who holds the grant but has
+// NO envelope (or only a fixed-amount cap, with no per-request amount to check)
+// defers to a human. Driven by the real `DefaultGranteeResolver` + the workspace
+// org.toml `[spend]` block — no request header.
+
+const SPEND_ORG: &str = r#"
+schema = "ah.org-context.v1"
+
+[[roles]]
+id = "founder"
+grants = ["*"]
+
+[[roles]]
+id = "marketer"
+grants = ["spend.approve"]
+
+[[people]]
+id = "fiona"
+roles = ["founder"]
+ah_user_ids = ["acct-fiona"]
+
+[[people]]
+id = "mark"
+roles = ["marketer"]
+ah_user_ids = ["acct-mark"]
+
+[spend]
+founder = { monthly_usd = "unlimited" }
+# marketer holds the spend.approve grant but carries NO spend envelope.
+"#;
+
+/// A `spend.approve` proposal from a founder with an `unlimited` envelope
+/// auto-approves; the same proposal from a person who holds the grant but has no
+/// spend envelope is held for a human — the envelope, not just the grant, is the
+/// spend authority.
+#[tokio::test]
+async fn test_spend_approve_gated_by_org_spend_envelope() {
+    let dir = tempfile::tempdir().unwrap();
+    write_org(dir.path(), SPEND_ORG);
+    let (state, controller) = build_state_real_resolver().await;
+    let session_id = create_session_with_workspace(&state, dir.path()).await;
+
+    let token = mint_grant(
+        &state,
+        &session_id,
+        serde_json::json!({
+            "mode": "suggest",
+            "scope": "org_members",
+            "approvalPolicy": "auto_within_boundary",
+        }),
+    )
+    .await;
+
+    // Fiona (founder ⇒ holds spend.approve via "*", unlimited envelope) proposes
+    // an agent-initiated spend. Within authority ⇒ auto-approved and delivered.
+    let (_s, fiona_resp) = submit_suggestion(
+        Extension(TenantContext::default()),
+        Extension(principal("acct-fiona")),
+        State(state.clone()),
+        Path(session_id.clone()),
+        Query(st_query(&token)),
+        HeaderMap::new(),
+        Json(SubmitSuggestionRequest {
+            input: "purchase $40 of API credits".into(),
+            display_name: Some("Fiona".into()),
+            category: Some("spend.approve".into()),
+        }),
+    )
+    .await
+    .map(|(s, Json(r))| (s, r))
+    .expect("fiona submit");
+    assert!(
+        fiona_resp.auto_approved,
+        "an unlimited spend envelope ⇒ within authority ⇒ auto-approved"
+    );
+    assert_eq!(fiona_resp.suggestion.status, SuggestionStatus::Approved);
+    assert!(
+        controller
+            .injected_for(&session_id)
+            .iter()
+            .any(|m| m.contains("purchase $40 of API credits")),
+        "the within-authority spend proposal is delivered"
+    );
+
+    // Mark (marketer ⇒ holds spend.approve grant but NO spend envelope) proposes
+    // the SAME category. Holding the grant is not enough without an envelope ⇒
+    // held for a human despite the identical auto-within-boundary policy.
+    let (_s2, mark_resp) = submit_suggestion(
+        Extension(TenantContext::default()),
+        Extension(principal("acct-mark")),
+        State(state.clone()),
+        Path(session_id.clone()),
+        Query(st_query(&token)),
+        HeaderMap::new(),
+        Json(SubmitSuggestionRequest {
+            input: "buy a $9000 conference booth".into(),
+            display_name: Some("Mark".into()),
+            category: Some("spend.approve".into()),
+        }),
+    )
+    .await
+    .map(|(s, Json(r))| (s, r))
+    .expect("mark submit");
+    assert!(
+        !mark_resp.auto_approved,
+        "holding spend.approve without a spend envelope defers to a human"
+    );
+    assert_eq!(mark_resp.suggestion.status, SuggestionStatus::Pending);
+    assert!(
+        !controller
+            .injected_for(&session_id)
+            .iter()
+            .any(|m| m.contains("conference booth")),
+        "the envelope-less spend proposal must not be delivered"
+    );
+}
+
+// ── A2: escalation-chain approver routing ────────────────────────────────────
+//
+// When a proposal is held for a human, the moderated-driving queue publishes a
+// `DraftApproval` notification. Pre-A2 the recipient role was a hardcoded
+// `session_approver`. A2 resolves the approver from the workspace org's
+// `[escalation]` chain for the proposal's request category, falling back to
+// `session_approver` only when no org escalation chain applies (solo default).
+
+/// A recording `NotificationRouter` that captures every published notification so
+/// a test can assert the approver route the queue selects.
+#[derive(Default)]
+struct RecordingNotifier {
+    published: Mutex<Vec<ah_notification_routing::NewNotification>>,
+}
+
+impl RecordingNotifier {
+    fn last(&self) -> ah_notification_routing::NewNotification {
+        self.published
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("a notification was published")
+    }
+}
+
+#[async_trait]
+impl ah_notification_routing::NotificationRouter for RecordingNotifier {
+    async fn publish(
+        &self,
+        notif: ah_notification_routing::NewNotification,
+    ) -> Result<ah_notification_routing::Notification, ah_notification_routing::RouterError> {
+        use ah_notification_routing::{Notification, NotificationRecipient, NotificationState};
+        let snapshot = notif.clone();
+        self.published.lock().unwrap().push(notif);
+        let tenant_id = match &snapshot.recipient {
+            NotificationRecipient::Role { tenant_id, .. } => tenant_id.clone(),
+            _ => "tenant".to_string(),
+        };
+        Ok(Notification {
+            id: uuid::Uuid::new_v4(),
+            tenant_id,
+            recipient: snapshot.recipient,
+            kind: snapshot.kind,
+            urgency: snapshot.urgency,
+            source: snapshot.source,
+            payload: snapshot.payload,
+            expect_response: snapshot.expect_response,
+            response_schema: snapshot.response_schema,
+            state: NotificationState::Completed,
+            created_at: chrono::Utc::now(),
+            expires_at: snapshot.expires_at,
+            completed_at: Some(chrono::Utc::now()),
+            correlation_id: snapshot.correlation_id,
+            idempotency_key: snapshot.idempotency_key,
+        })
+    }
+
+    async fn publish_and_await(
+        &self,
+        notif: ah_notification_routing::NewNotification,
+    ) -> Result<ah_notification_routing::ResolvedNotification, ah_notification_routing::RouterError>
+    {
+        // The moderated-driving queue only uses fire-and-forget `publish`.
+        self.published.lock().unwrap().push(notif);
+        Err(ah_notification_routing::RouterError::Cancelled(
+            "publish_and_await not used by the suggestion queue".to_string(),
+        ))
+    }
+}
+
+/// The role name on a published notification's recipient (panics if it is not a
+/// Role recipient).
+fn recipient_role(notif: &ah_notification_routing::NewNotification) -> String {
+    match &notif.recipient {
+        ah_notification_routing::NotificationRecipient::Role { role, .. } => role.clone(),
+        other => panic!("expected a Role recipient, got {other:?}"),
+    }
+}
+
+const ESCALATION_ORG: &str = r#"
+schema = "ah.org-context.v1"
+
+[[roles]]
+id = "product-owner"
+grants = ["task.steer", "product.decision"]
+
+[[roles]]
+id = "founder"
+grants = ["*"]
+
+[[people]]
+id = "paula"
+name = "Paula"
+roles = ["product-owner"]
+ah_user_ids = ["acct-paula"]
+
+[escalation]
+"product.decision" = ["product-owner", "founder"]
+default = ["founder"]
+"#;
+
+/// A2: a held proposal in an org with an `[escalation]` chain routes the approver
+/// notification to the resolved chain's PRIMARY role (`product-owner` for a
+/// `product.decision` proposal — first reachable wins), NOT the fixed
+/// `session_approver`, and carries the full ordered chain in `extras` so the
+/// downstream dispatch (A9) can widen through the fallbacks.
+#[tokio::test]
+async fn test_held_proposal_routes_to_org_escalation_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    write_org(dir.path(), ESCALATION_ORG);
+    let (mut state, _controller) = build_state_real_resolver().await;
+    let notifier = Arc::new(RecordingNotifier::default());
+    state.suggestion_notifier = Some(notifier.clone());
+    let session_id = create_session_with_workspace(&state, dir.path()).await;
+
+    // Tenant caller (default tenant, no principal) ⇒ unrestricted authority, but
+    // no approval policy ⇒ HoldForHuman: the proposal is held and a notification
+    // is published.
+    let (status, Json(resp)) = submit_suggestion(
+        Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
+        State(state.clone()),
+        Path(session_id.clone()),
+        Query(HashMap::new()),
+        HeaderMap::new(),
+        Json(SubmitSuggestionRequest {
+            input: "adopt the new API shape".into(),
+            display_name: Some("Owner".into()),
+            category: Some("product.decision".into()),
+        }),
+    )
+    .await
+    .expect("submit product.decision proposal");
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(
+        !resp.auto_approved,
+        "a proposal with no approval policy is held for a human"
+    );
+    assert_eq!(resp.suggestion.status, SuggestionStatus::Pending);
+
+    let notif = notifier.last();
+    assert_eq!(
+        recipient_role(&notif),
+        "product-owner",
+        "the approver route resolves to the escalation chain's primary role, \
+         not the fixed session_approver stand-in"
+    );
+    // The full ordered chain rides along for A9's dispatch to widen through.
+    let chain = notif.payload.extras.get("escalation_chain").expect("chain in extras");
+    assert_eq!(
+        chain,
+        &serde_json::json!(["product-owner", "founder"]),
+        "the full ordered escalation chain is preserved on the route"
+    );
+}
+
+/// A2 fallback: a held proposal in a workspace with NO `.ah/org/` context routes
+/// to the fixed `session_approver` role — solo behavior is unchanged.
+#[tokio::test]
+async fn test_held_proposal_without_org_context_falls_back_to_session_approver() {
+    // A workspace directory with NO `.ah/org/org.toml`.
+    let dir = tempfile::tempdir().unwrap();
+    let (mut state, _controller) = build_state_real_resolver().await;
+    let notifier = Arc::new(RecordingNotifier::default());
+    state.suggestion_notifier = Some(notifier.clone());
+    let session_id = create_session_with_workspace(&state, dir.path()).await;
+
+    let (status, Json(resp)) = submit_suggestion(
+        Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
+        State(state.clone()),
+        Path(session_id.clone()),
+        Query(HashMap::new()),
+        HeaderMap::new(),
+        Json(SubmitSuggestionRequest {
+            input: "adopt the new API shape".into(),
+            display_name: Some("Owner".into()),
+            category: Some("product.decision".into()),
+        }),
+    )
+    .await
+    .expect("submit proposal in solo workspace");
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(!resp.auto_approved, "no approval policy ⇒ held for a human");
+
+    let notif = notifier.last();
+    assert_eq!(
+        recipient_role(&notif),
+        "session_approver",
+        "with no org escalation chain the fixed approver role is preserved"
+    );
+    assert!(
+        notif.payload.extras.get("escalation_chain").is_none(),
+        "no escalation chain is carried when none is configured"
     );
 }
 

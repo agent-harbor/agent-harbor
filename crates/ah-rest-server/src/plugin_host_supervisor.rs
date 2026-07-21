@@ -406,6 +406,30 @@ async fn supervise(
                         }
                         let _ = stdin.flush().await;
                     }
+                    // Forward buffered, tenant-resolved forge webhook deliveries (F3)
+                    // to the host so the subscribed provider consumes them. Each is
+                    // tagged with the SINGLE tenant its signing secret resolved to, so
+                    // the host routes it only to that tenant's provider subscription.
+                    if !child_gone {
+                        for wh in plugin_frame_hub().drain_webhooks() {
+                            let line = serde_json::json!({
+                                "method": "webhook/deliver",
+                                "tenant": wh.tenant,
+                                "params": {
+                                    "plugin": wh.plugin,
+                                    "event": wh.event,
+                                    "payload": wh.payload,
+                                },
+                            });
+                            let mut bytes = line.to_string();
+                            bytes.push('\n');
+                            if stdin.write_all(bytes.as_bytes()).await.is_err() {
+                                child_gone = true;
+                                break;
+                            }
+                            let _ = stdin.flush().await;
+                        }
+                    }
                     // Forward buffered `contribution/resize`s from the ah-tui dashboard
                     // (X8b) to the host so the plugin can re-render to the new box.
                     if !child_gone {

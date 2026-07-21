@@ -53,6 +53,28 @@ import type { ProviderRef, RepoRef } from './services.js';
  */
 export type ServiceInvokeHandler = (method: string, args: unknown) => unknown | Promise<unknown>;
 
+/** Cancel a live forge/CI event subscription (F3). Contract's `Unsubscribe`. */
+export type Unsubscribe = () => void;
+
+/** A sink the consumer registers to receive live normalized events (F3). */
+export type EventSink = (event: unknown) => void;
+
+/**
+ * (Provider) The `subscribe(repo, sink)` implementation a forge provider registers
+ * (F3 / `forge.provider@1` §Events). The host calls it — in the provider's own
+ * worker — when a consumer subscribes; the provider stores `(repo, sink)` and, on a
+ * delivered webhook, normalizes the payload and calls `sink(event)` for each
+ * matching subscription. Returns an {@link Unsubscribe} that drops that binding.
+ */
+export type SubscribeHandler = (repo: RepoRef, sink: EventSink) => Unsubscribe;
+
+/**
+ * (Provider) The webhook-delivery handler a forge provider registers (F3). The host
+ * calls it — in the provider's own worker — with the forge event-type header and
+ * the raw payload; the provider normalizes it and emits to its active sinks.
+ */
+export type WebhookHandler = (event: string, payload: unknown) => void | Promise<void>;
+
 /** The context handed to a plugin's `activate` function. */
 export interface PluginContext {
   readonly pluginId: string;
@@ -100,6 +122,30 @@ export interface PluginContext {
    * `service/invoke` → `service/result` round-trip. Never peer-to-peer.
    */
   invokeService(iface: string, provider: string, method: string, args: unknown): Promise<unknown>;
+  /**
+   * (Consumer) Open a LIVE event subscription (F3): ask the host broker to bind
+   * `sink` to `provider`'s events for `repo`. The broker registers the subscription
+   * in the provider's own worker; a delivered webhook the provider normalizes flows
+   * back as a `forgeEvent` and fires `sink(event)` in THIS worker. Resolves with an
+   * {@link Unsubscribe}. Tenant-isolated: only providers of this consumer's tenant
+   * are bound, exactly like {@link invokeService}.
+   */
+  subscribeService(
+    iface: string,
+    provider: string,
+    repo: RepoRef,
+    sink: EventSink,
+  ): Promise<Unsubscribe>;
+  /**
+   * (Provider) Register the `subscribe(repo, sink)` implementation for live events
+   * (F3). Present iff the provider declares `capabilities.events`.
+   */
+  onSubscribe(handler: SubscribeHandler): void;
+  /**
+   * (Provider) Register the webhook-delivery handler (F3): the host calls it with a
+   * verified inbound payload; the provider normalizes + emits to its sinks.
+   */
+  onWebhook(handler: WebhookHandler): void;
   /** (Consumer) Upsert an actionable inbox item (attributed to this plugin). */
   upsertInbox(contributionId: string, item: unknown): void;
   /** (Consumer) Retract a previously-upserted inbox item by id. */
@@ -160,7 +206,14 @@ export type WorkerToHost =
       args: unknown;
     }
   // (provider) answer a brokered service/invoke:
-  | { type: 'serviceResult'; requestId: string; value?: unknown; error?: string };
+  | { type: 'serviceResult'; requestId: string; value?: unknown; error?: string }
+  // F3 — live forge/CI event subscriptions:
+  // (consumer) ask the host broker to open a subscription:
+  | { type: 'subscribe'; reqId: string; interface: string; provider: string; repo: RepoRef }
+  // (consumer) cancel a subscription (by host-minted subId):
+  | { type: 'unsubscribe'; subId: string }
+  // (provider) emit a normalized event for a live subscription:
+  | { type: 'providerEvent'; subId: string; event: unknown };
 
 /** Messages the host sends down to a worker. */
 export type HostToWorker =
@@ -170,4 +223,15 @@ export type HostToWorker =
   | { type: 'providersList'; queryId: string; providers: ProviderRef[] }
   | { type: 'serviceResponse'; callId: string; ok: boolean; value?: unknown; error?: string }
   // (provider) a brokered service/invoke to answer:
-  | { type: 'serviceInvoke'; requestId: string; interface: string; method: string; args: unknown };
+  | { type: 'serviceInvoke'; requestId: string; interface: string; method: string; args: unknown }
+  // F3 — live forge/CI event subscriptions:
+  // (consumer) the broker's answer to a `subscribe` (host-minted subId):
+  | { type: 'subscribeResponse'; reqId: string; subId?: string; ok: boolean; error?: string }
+  // (consumer) deliver a live event to a bound sink:
+  | { type: 'forgeEvent'; subId: string; event: unknown }
+  // (provider) activate a subscription for a repo (host-minted subId):
+  | { type: 'providerSubscribe'; subId: string; repo: RepoRef }
+  // (provider) cancel a subscription:
+  | { type: 'providerUnsubscribe'; subId: string }
+  // (provider) a verified inbound webhook to normalize + emit:
+  | { type: 'webhookDeliver'; deliveryId: string; event: string; payload: unknown };

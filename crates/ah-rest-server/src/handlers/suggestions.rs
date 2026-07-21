@@ -55,6 +55,7 @@ use ah_local_db::{
     SessionSuggestionRecord, SessionSuggestionStore, ShareGrantRecord, ShareGrantStore,
     TenantContext, TenantId,
 };
+use ah_notification_routing::{AwaitOutcome, ResolvedNotification};
 use ah_rest_api_contract::org::RequestCategory;
 use ah_rest_api_contract::sharing::{ApprovalPolicy, ShareMode, effective_capability};
 use ah_rest_api_contract::suggestions::{
@@ -399,6 +400,52 @@ fn approver_identity(principal: &RequestPrincipal, headers: &HeaderMap) -> (Stri
     (id, name)
 }
 
+// ── Approver routing (A2: escalation-chain resolution) ───────────────────────
+
+/// The fixed approver role used when no org escalation chain resolves — the
+/// solo / OSS default that preserves pre-A2 (Session-Sharing M9) behavior.
+const FALLBACK_APPROVER_ROLE: &str = "session_approver";
+
+/// Resolve the approver route for a held proposal from the workspace's org
+/// `[escalation]` chain (`Organizational-Context.md` §"[escalation]", A2).
+///
+/// Returns `(primary_role, chain)` where `primary_role` is the first role in the
+/// proposal category's escalation chain and `chain` is the full ordered list of
+/// roles to ask (first reachable wins). When there is no `.ah/org/` (solo), no
+/// `[escalation]` block, or the category resolves to an empty chain, returns the
+/// fixed [`FALLBACK_APPROVER_ROLE`] with an empty chain — so solo behavior is
+/// unchanged. Best-effort and fail-open: any load/resolve error also falls back.
+async fn resolve_approver_route(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    rec: &SessionSuggestionRecord,
+) -> (String, Vec<String>) {
+    let fallback = (FALLBACK_APPROVER_ROLE.to_string(), Vec::new());
+    let Ok(internal) = require_tenant_session(state, tenant_ctx, session_id).await else {
+        return fallback;
+    };
+    let root = std::path::Path::new(internal.session.workspace.mount_path.as_str());
+    let Ok(Some(ctx)) = ah_org_context::load_for_workspace(root) else {
+        // No `.ah/org/` (solo) or an unreadable/malformed doc: fail open to the
+        // fixed approver role.
+        return fallback;
+    };
+    // A generic follow-up (no named category) is a steering proposal ⇒ the
+    // `task.steer` default, matching `submit_suggestion`'s category derivation.
+    let category = rec
+        .category
+        .as_deref()
+        .and_then(RequestCategory::parse)
+        .unwrap_or(RequestCategory::TaskSteer);
+    let chain: Vec<String> =
+        ctx.escalation_chain(category).into_iter().map(str::to_string).collect();
+    match chain.first() {
+        Some(primary) => (primary.clone(), chain),
+        None => fallback,
+    }
+}
+
 // ── Notification publish (best-effort) ───────────────────────────────────────
 
 /// Publish a `DraftApproval`-kind notification for a pending proposal to the
@@ -432,13 +479,35 @@ async fn publish_pending_notification(
         "suggester_id".into(),
         serde_json::Value::String(rec.suggester_id.clone()),
     );
+
+    // A2: resolve the approver route from the org's `[escalation]` chain for the
+    // proposal's request category (category-specific → `default` → none), so the
+    // notification goes to whoever the org actually designates as the approver —
+    // not a fixed role. Solo / no-org-context (and an org with no `[escalation]`
+    // block) falls back to the pre-A2 fixed `session_approver` role, so
+    // single-user behavior is unchanged.
+    let (approver_role, escalation_chain) =
+        resolve_approver_route(state, tenant_ctx, session_id, rec).await;
+    // Carry the FULL ordered chain so downstream notification dispatch (A9) can
+    // widen from the primary approver to the fallbacks — the primary role drives
+    // the recipient; the remaining hops are preserved, not lost.
+    if !escalation_chain.is_empty() {
+        extras.insert(
+            "escalation_chain".into(),
+            serde_json::Value::Array(
+                escalation_chain.iter().map(|r| serde_json::Value::String(r.clone())).collect(),
+            ),
+        );
+    }
+
     let notif = NewNotification {
-        // Route to whoever holds the approver role in the tenant — first
-        // reachable wins (the org escalation chain; the role name is the
-        // moderated-driving approver scope).
+        // Route to the primary approver in the org escalation chain (first
+        // reachable wins); the remaining chain rides along in `extras` for A9's
+        // dispatch to widen through. Absent an org escalation chain the fixed
+        // `session_approver` scope is used (solo / OSS default).
         recipient: NotificationRecipient::Role {
             tenant_id: tenant_ctx.tenant_id().as_str().to_string(),
-            role: "session_approver".to_string(),
+            role: approver_role,
         },
         kind: NotificationKind::DraftApproval,
         urgency: Urgency::Medium,
@@ -464,6 +533,106 @@ async fn publish_pending_notification(
     if let Err(err) = router.publish(notif).await {
         tracing::warn!(error = %err, "failed to publish moderated-driving suggestion notification");
     }
+}
+
+// ── DB-backed notification dispatch/await (A9) ───────────────────────────────
+
+/// How long [`post_agent_message`] parks an `--await` held cross-agent message on
+/// the approver's decision before falling back to the queued (`held`) outcome.
+/// Mirrors the notification router's `DEFAULT_AWAIT_TIMEOUT` (five minutes).
+const HELD_MESSAGE_AWAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Park a requester on the held proposal `suggestion_id` until an approver
+/// resolves it (Session-Sharing M3 item A9). Registers a oneshot on the shared
+/// [`PendingAwaitRegistry`](ah_notification_routing::PendingAwaitRegistry)
+/// (`state.notification_awaiters` — the same in-process response channel
+/// [`NotificationRouter::publish_and_await`](ah_notification_routing::NotificationRouter::publish_and_await)
+/// drives) keyed by the proposal id, then awaits the approver's decision bounded
+/// by [`HELD_MESSAGE_AWAIT_TIMEOUT`]. Returns the decision text on resolution,
+/// or `None` on timeout / cancellation (the caller then returns the queued
+/// `held` outcome so the requester is never wedged).
+async fn park_held_message_for_reply(state: &AppState, suggestion_id: &str) -> Option<String> {
+    let id = uuid::Uuid::parse_str(suggestion_id).ok()?;
+    let rx = state.notification_awaiters.insert(id);
+    match tokio::time::timeout(HELD_MESSAGE_AWAIT_TIMEOUT, rx).await {
+        Ok(Ok(AwaitOutcome::Resolved(boxed))) => {
+            use ah_notification_routing::ResponsePayload;
+            Some(match boxed.response {
+                ResponsePayload::Text { value } => value,
+                ResponsePayload::Acknowledge => "approved".to_string(),
+                other => format!("{other:?}"),
+            })
+        }
+        // Timeout, cancellation, or a dropped sender: reclaim the slot so a late
+        // resolve does not leak the oneshot, and fall back to the `held` outcome.
+        _ => {
+            let _ = state.notification_awaiters.take(id);
+            None
+        }
+    }
+}
+
+/// Resume a requester parked on a held cross-agent message (A9): when the held
+/// proposal `rec` is resolved (approved / dismissed), wake the
+/// `publish_and_await`-style awaiter registered on `state.notification_awaiters`
+/// so the parked [`post_agent_message`] call returns the decision. Best-effort +
+/// idempotent: a no-op when no requester parked on this proposal (the common
+/// non-`--await` path) — `has_awaiter` short-circuits and the queue is
+/// unaffected. The synthetic [`ResolvedNotification`] carries the real decision
+/// `outcome` (the payload the requester reads); its notification envelope mirrors
+/// the dispatched `DraftApproval` so the correlation id / proposal id line up.
+fn resume_awaiting_requester(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    rec: &SessionSuggestionRecord,
+    outcome: ah_notification_routing::ResponsePayload,
+) {
+    use ah_notification_routing::{
+        ContentFormat, Notification, NotificationKind, NotificationPayload, NotificationRecipient,
+        NotificationSource, NotificationState, Urgency,
+    };
+    let Ok(id) = uuid::Uuid::parse_str(&rec.id) else {
+        return;
+    };
+    if !state.notification_awaiters.has_awaiter(id) {
+        return;
+    }
+    let now = chrono::Utc::now();
+    let tenant = tenant_ctx.tenant_id().as_str().to_string();
+    let resolved = ResolvedNotification {
+        notification: Notification {
+            id,
+            tenant_id: tenant.clone(),
+            recipient: NotificationRecipient::Role {
+                tenant_id: tenant,
+                role: FALLBACK_APPROVER_ROLE.to_string(),
+            },
+            kind: NotificationKind::DraftApproval,
+            urgency: Urgency::Medium,
+            source: NotificationSource::ManagerAgent {
+                session_id: rec.session_id.clone(),
+            },
+            payload: NotificationPayload {
+                title: format!("Decision on proposal from {}", rec.suggester_display),
+                body: rec.edited_body.clone().or_else(|| Some(rec.body.clone())),
+                body_format: ContentFormat::Text,
+                attachments: Vec::new(),
+                extras: serde_json::Value::Null,
+            },
+            expect_response: true,
+            response_schema: None,
+            state: NotificationState::Completed,
+            created_at: now,
+            expires_at: None,
+            completed_at: Some(now),
+            correlation_id: rec.correlated_notification_id.clone(),
+            idempotency_key: Some(rec.id.clone()),
+        },
+        response: outcome,
+        responded_via_sink: "suggestion_approval".to_string(),
+        responded_at: now,
+    };
+    let _ = state.notification_awaiters.resolve(id, resolved);
 }
 
 // ── Delivery on approval ─────────────────────────────────────────────────────
@@ -771,6 +940,24 @@ async fn approve_one(
 
     let marker = deliver_approved(state, tenant_ctx, session_id, &decided, approver_name).await?;
 
+    // A9: resume any requester parked on this held cross-agent message (`--await`)
+    // with the approval outcome. No-op on the common path (nobody parked).
+    resume_awaiting_requester(
+        state,
+        tenant_ctx,
+        &decided,
+        ah_notification_routing::ResponsePayload::Text {
+            value: format!(
+                "approved by {approver_name}{}",
+                if edited_body.is_some() {
+                    " (edited)"
+                } else {
+                    ""
+                }
+            ),
+        },
+    );
+
     audit_suggestion(
         state,
         tenant_ctx,
@@ -917,6 +1104,20 @@ async fn dismiss_one(
         )
         .await
         .map_err(|e| ServerError::Conflict(format!("cannot dismiss suggestion: {e}")))?;
+
+    // A9: resume any requester parked on this held cross-agent message (`--await`)
+    // with the negative outcome so it is not left hanging until the timeout.
+    resume_awaiting_requester(
+        state,
+        tenant_ctx,
+        &decided,
+        ah_notification_routing::ResponsePayload::Text {
+            value: match &decided.reason {
+                Some(r) => format!("dismissed: {r}"),
+                None => "dismissed".to_string(),
+            },
+        },
+    );
 
     audit_suggestion(
         state,
@@ -1092,6 +1293,12 @@ pub struct InboundAgentMessageRequest {
     /// The org-context request category, if named.
     #[serde(default)]
     pub category: Option<String>,
+    /// `--await`: when the message is held for approval, park this request on
+    /// the approver's decision (A9 DB-backed dispatch/await) and return the
+    /// decision as `answered` instead of the immediate `held` acknowledgement.
+    /// Default `false` preserves the fire-and-forget queue behaviour.
+    #[serde(default)]
+    pub await_reply: bool,
 }
 
 /// Outcome of routing an inbound agent message.
@@ -1099,11 +1306,17 @@ pub struct InboundAgentMessageRequest {
 #[serde(rename_all = "camelCase")]
 pub struct InboundAgentMessageResponse {
     /// `held` when routed into the approval queue (advisor edge), `delivered`
-    /// when delivered directly, `rejected` when a runaway guard tripped.
+    /// when delivered directly, `answered` when a parked `--await` request was
+    /// resumed by the approver's decision, `rejected` when a runaway guard
+    /// tripped.
     pub outcome: String,
     /// The queued proposal id, when held.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggestion_id: Option<String>,
+    /// The approver's decision text, when a parked `--await` request resumed
+    /// (`outcome == "answered"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
 }
 
 /// `POST /api/v1/sessions/{id}/messages` — route an inbound peer/advisor agent
@@ -1195,11 +1408,34 @@ pub async fn post_agent_message(
             )
             .await;
             publish_pending_notification(&state, &tenant_ctx, &session_id, &created).await;
+
+            // A9: an `--await` requester parks on the approver's decision. The
+            // notification was just dispatched to the escalation-resolved
+            // approver above; here we register a oneshot on the shared
+            // `PendingAwaitRegistry` (the same in-process response channel
+            // `NotificationRouter::publish_and_await` drives) keyed by the
+            // proposal id and block until an approver resolves it. On timeout /
+            // cancellation we fall back to the queued `held` outcome so the
+            // requester is never wedged. `--await=false` (default) skips the
+            // park entirely — the fire-and-forget queue behaviour is unchanged.
+            if req.await_reply {
+                if let Some(reply) = park_held_message_for_reply(&state, &created.id).await {
+                    return Ok((
+                        StatusCode::OK,
+                        Json(InboundAgentMessageResponse {
+                            outcome: "answered".to_string(),
+                            suggestion_id: Some(created.id),
+                            reply: Some(reply),
+                        }),
+                    ));
+                }
+            }
             Ok((
                 StatusCode::ACCEPTED,
                 Json(InboundAgentMessageResponse {
                     outcome: "held".to_string(),
                     suggestion_id: Some(created.id),
+                    reply: None,
                 }),
             ))
         }
@@ -1228,6 +1464,7 @@ pub async fn post_agent_message(
                 Json(InboundAgentMessageResponse {
                     outcome: "delivered".to_string(),
                     suggestion_id: None,
+                    reply: None,
                 }),
             ))
         }

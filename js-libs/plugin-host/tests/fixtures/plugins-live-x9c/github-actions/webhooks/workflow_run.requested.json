@@ -1,0 +1,21 @@
+{
+  "action": "requested",
+  "workflow_run": {
+    "id": 602,
+    "name": "CI",
+    "html_url": "https://github.com/acme/core/actions/runs/602",
+    "head_branch": "main",
+    "head_sha": "c0ffee2",
+    "status": "queued",
+    "conclusion": null,
+    "run_started_at": "2026-07-15T17:00:00Z",
+    "created_at": "2026-07-15T17:00:00Z",
+    "updated_at": "2026-07-15T17:00:00Z"
+  },
+  "repository": {
+    "id": 123,
+    "name": "core",
+    "full_name": "acme/core",
+    "owner": { "login": "acme", "id": 1, "type": "Organization" }
+  }
+}

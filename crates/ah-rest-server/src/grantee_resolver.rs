@@ -69,6 +69,7 @@ fn fail_closed_viewer() -> (WorkspaceRole, OrgContextAuthority2) {
             bound_identity: false,
             grants: Default::default(),
             wildcard: false,
+            spend_envelope: None,
         },
     )
 }
@@ -124,6 +125,8 @@ fn authority_from_roles(roles: &[String]) -> OrgContextAuthority2 {
             bound_identity: true,
             grants: [RequestCategory::TaskSteer].into_iter().collect(),
             wildcard: false,
+            // No `.ah/org/` ⇒ no `[spend]` envelope config in scope.
+            spend_envelope: None,
         }
     } else if roles.iter().any(|r| !r.is_empty()) {
         OrgContextAuthority2 {
@@ -132,6 +135,7 @@ fn authority_from_roles(roles: &[String]) -> OrgContextAuthority2 {
             bound_identity: true,
             grants: Default::default(),
             wildcard: false,
+            spend_envelope: None,
         }
     } else {
         OrgContextAuthority2 {
@@ -140,6 +144,7 @@ fn authority_from_roles(roles: &[String]) -> OrgContextAuthority2 {
             bound_identity: false,
             grants: Default::default(),
             wildcard: false,
+            spend_envelope: None,
         }
     }
 }
@@ -280,6 +285,7 @@ impl StubGranteeResolver {
                 Default::default()
             },
             wildcard: false,
+            spend_envelope: None,
         }
     }
 }
