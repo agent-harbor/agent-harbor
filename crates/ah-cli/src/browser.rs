@@ -1565,14 +1565,25 @@ fn execute_browser_script_node_runtime(
         Ok(body)
     });
 
+    let child_pid = child.id();
     let status = match child.wait_timeout(run.timeout)? {
         Some(status) => status,
         None => {
+            terminate_script_runtime_tree(child_pid);
             let _ = child.kill();
             let _ = child.wait();
             return Ok(BrowserScriptExecution::timeout(run.timeout));
         }
     };
+
+    // node.exe exited but on Windows any grandchild it spawned
+    // (Playwright's chrome.exe) survives and holds the inherited pipe
+    // handles open — `read_to_string` on our stdout/stderr readers then
+    // blocks forever and `ah browser run-script` never returns.
+    // Kill the tree so those grandchildren exit and the pipes close.
+    // Unix already gets the right cleanup via the process-group signal
+    // path, so this call is a no-op there.
+    terminate_script_runtime_tree(child_pid);
 
     let stdout = stdout_reader
         .join()
@@ -2835,6 +2846,38 @@ fn terminate_process(pid: u32) {
         if let Some(process) = system.process(target) {
             let _ = process.kill();
         }
+    }
+}
+
+/// Kill the full process tree rooted at `pid`.
+///
+/// Windows-specific concern: `Command::kill()` only calls
+/// `TerminateProcess` on the direct child (the node.exe running the
+/// Playwright / local runtime), NOT on the grandchild browser
+/// subprocess (chrome.exe) node spawns. That grandchild inherits the
+/// pipe handles we created for the child, so if it survives after a
+/// timeout our reader threads block on `read_to_string` forever and
+/// `ah browser run-script` never returns (observed as a 300s+ hang in
+/// the WebUI M66 e2e test on 2026-07-21). `taskkill /F /T /PID`
+/// walks the tree and kills every descendant so the inherited pipe
+/// handles close and reader threads unblock. On Unix the pipe cleanup
+/// path is already handled by `child.kill()` + process-group signals,
+/// so this helper is a no-op there.
+fn terminate_script_runtime_tree(pid: u32) {
+    #[cfg(not(unix))]
+    {
+        use std::process::{Command, Stdio};
+        // `taskkill` returns non-zero when the tree is already gone, which
+        // is fine — we're only firing it as a best-effort cleanup.
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let _ = pid;
     }
 }
 
