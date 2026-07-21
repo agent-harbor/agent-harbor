@@ -3,9 +3,9 @@
 * Document
   :PROPERTIES:
   :next_steps: M1 — PoC Experimentation with LLM API Proxy & session artifact capture
-  :last_updated: 2026-06-29
+  :last_updated: 2026-07-21
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
-  :current_milestone: M14
+  :current_milestone: M15
   :executive_summary: Full AntiGravity CLI (`agy`) parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
   :END:
 
@@ -395,21 +395,22 @@
 
 ** M14: Resume, Anti-Halting, and Fault-Injection Matrix
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-07-21
    :depends_on: M7 M10
    :END:
 
    Extend resume, anti-halting, and credential fault injection matrices.
 
 *** Deliverables
-    - [ ] Add AntiGravity to `resume_from_ahr_matrix.rs`.
-    - [ ] Add `agy_stuck_commands.rs` anti-halting test suite.
-    - [ ] Add AntiGravity to credential fault switching documentation and python probe scripts.
+    - [X] Add AntiGravity to `resume_from_ahr_matrix.rs`.
+    - [X] Add `agy_stuck_commands.rs` anti-halting test suite.
+    - [X] Add AntiGravity to credential fault switching documentation and python probe scripts.
 
 *** Verification
     - test_name: agy_stuck_command_interactive_stdin
       description: Anti-halting detects and recovers from interactive stdin hang
-      status: pending
+      status: done
 
 ** M15: Nix Packaging, Health, Catalog, and UI Surfaces
    :PROPERTIES:

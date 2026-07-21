@@ -30,6 +30,7 @@
 //!
 //! - **Claude Code** (`claude --resume <id>`) — JSONL session file
 //! - **Codex** (`codex resume <id>`) — rollout JSONL session file
+//! - **AntiGravity** (`agy`) — transcript.jsonl session file
 //! - OpenCode / Goose — skipped (SQLite databases, complex to synthesise)
 //!
 //! # Skip Conditions
@@ -44,6 +45,7 @@ use acp_client_runs_scenario::config_gen::{
 use acp_client_runs_scenario::native_tui_harness::write_claude_onboarding_skip;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::test_daemon::ScopedTestDaemonEnvironment;
+use ah_agents::agy_session::AntiGravitySessionWriter;
 use ah_agents::claude_code::{ClaudeContent, ClaudeContentBlock, ClaudeSessionEntry};
 use ah_agents::gemini_session::GeminiSessionWriter;
 use ah_agents::goose::GooseSessionWriter;
@@ -4872,4 +4874,176 @@ async fn e2e_grok_resume_from_checkpoint() -> Result<()> {
     );
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Test: AntiGravity session file from AHR
+// ---------------------------------------------------------------------------
+
+fn ahr_events_to_agy_timeline(
+    events: &[ApiSessionEvent],
+    session_id: &str,
+    project_dir: &Path,
+) -> ObservedEventTimeline {
+    let metadata = SessionMetadata::new(session_id.to_string(), project_dir.to_path_buf())
+        .with_model("agy")
+        .with_provider("antigravity");
+    let mut timeline = ObservedEventTimeline::new(CoreAgentType::AntiGravity, metadata);
+    let mut pending_tools: HashMap<String, (String, serde_json::Value)> = HashMap::new();
+    let mut event_index = 0usize;
+
+    for event in events {
+        match event {
+            ApiSessionEvent::UserInput(ui) => {
+                let content = String::from_utf8_lossy(&ui.content).to_string();
+                if !content.is_empty() {
+                    let event = ObservedEvent::new(
+                        format!("agy-ahr-{event_index}"),
+                        ObservedEventKind::UserMessage { content },
+                        0,
+                    )
+                    .with_cwd(project_dir.to_path_buf());
+                    timeline.push_event(event);
+                    event_index += 1;
+                }
+            }
+            ApiSessionEvent::Thought(t) => {
+                let content = String::from_utf8_lossy(&t.thought).to_string();
+                if !content.is_empty() {
+                    let event = ObservedEvent::new(
+                        format!("agy-ahr-{event_index}"),
+                        ObservedEventKind::AgentMessage {
+                            content,
+                            is_thinking: false,
+                        },
+                        0,
+                    )
+                    .with_cwd(project_dir.to_path_buf());
+                    timeline.push_event(event);
+                    event_index += 1;
+                }
+            }
+            ApiSessionEvent::ToolUse(tu) => {
+                let tool_name = String::from_utf8_lossy(&tu.tool_name).to_string();
+                let tool_args_str = String::from_utf8_lossy(&tu.tool_args).to_string();
+                let exec_id = String::from_utf8_lossy(&tu.tool_execution_id).to_string();
+                let parsed_args =
+                    serde_json::from_str(&tool_args_str).unwrap_or_else(|_| serde_json::json!({}));
+                pending_tools.insert(exec_id, (tool_name, parsed_args));
+            }
+            ApiSessionEvent::ToolResult(tr) => {
+                let exec_id = String::from_utf8_lossy(&tr.tool_execution_id).to_string();
+                let (tool_name, args) = pending_tools.remove(&exec_id).unwrap_or_else(|| {
+                    let fallback_name = String::from_utf8_lossy(&tr.tool_name).to_string();
+                    (fallback_name, serde_json::json!({}))
+                });
+                let result_content = String::from_utf8_lossy(&tr.tool_output).to_string();
+                let is_error = matches!(tr.status, SessionToolStatus::Failed);
+                let event = ObservedEvent::new(
+                    format!("agy-ahr-{event_index}"),
+                    ObservedEventKind::ToolExecution {
+                        tool_name,
+                        args,
+                        result: AhToolResult {
+                            content: result_content,
+                            is_error,
+                        },
+                        duration_ms: 0,
+                    },
+                    0,
+                )
+                .with_cwd(project_dir.to_path_buf());
+                timeline.push_event(event);
+                event_index += 1;
+            }
+            _ => {}
+        }
+    }
+
+    timeline
+}
+
+fn agy_session_file_from_ahr(
+    events: &[ApiSessionEvent],
+    session_id: &str,
+    project_dir: &Path,
+) -> Result<Vec<u8>> {
+    let timeline = ahr_events_to_agy_timeline(events, session_id, project_dir);
+    let writer = AntiGravitySessionWriter::new();
+    let content = writer
+        .generate_session_file(&timeline, timeline.len(), &timeline.session)
+        .map_err(|err| {
+            anyhow::anyhow!("failed to generate AntiGravity session file from AHR events: {err}")
+        })?;
+    Ok(content.bytes)
+}
+
+#[test]
+fn ahr_to_antigravity_session_file_preserves_required_history() {
+    let temp_dir = tempfile::tempdir().expect("workspace tempdir");
+    let workspace = temp_dir.path().join("project");
+    std::fs::create_dir_all(workspace.join("src")).expect("workspace dirs");
+
+    let events = vec![
+        ApiSessionEvent::user_input(
+            "Create a utils module for the project and inspect project.toml".to_string(),
+            "text",
+            None,
+            None,
+            1,
+        ),
+        ApiSessionEvent::thought(
+            "Implemented src/utils.rs with format_greeting and wrap_error".to_string(),
+            None,
+            2,
+        ),
+        ApiSessionEvent::tool_use(
+            "writeFile".to_string(),
+            serde_json::json!({
+                "path": "src/utils.rs",
+                "text": "pub fn format_greeting(name: &str) -> String { format!(\"Hello, {name}!\") }\n\
+                         pub fn wrap_error(message: &str) -> String { format!(\"error: {message}\") }"
+            })
+            .to_string(),
+            "agy-write-utils".to_string(),
+            SessionToolStatus::Started,
+            3,
+        ),
+        ApiSessionEvent::tool_result(
+            "writeFile".to_string(),
+            "File written: src/utils.rs".to_string(),
+            "agy-write-utils".to_string(),
+            SessionToolStatus::Completed,
+            4,
+        ),
+        ApiSessionEvent::tool_use(
+            "writeFile".to_string(),
+            serde_json::json!({
+                "path": "tests/test_utils.rs",
+                "text": "assert_eq!(format_greeting(\"AH\"), \"Hello, AH!\");"
+            })
+            .to_string(),
+            "agy-write-tests".to_string(),
+            SessionToolStatus::Started,
+            5,
+        ),
+        ApiSessionEvent::tool_result(
+            "writeFile".to_string(),
+            "File written: tests/test_utils.rs".to_string(),
+            "agy-write-tests".to_string(),
+            SessionToolStatus::Completed,
+            6,
+        ),
+    ];
+
+    let bytes =
+        agy_session_file_from_ahr(&events, "019f2000-0000-7000-9000-000000000015", &workspace)
+            .expect("generate AntiGravity session file");
+    let text = String::from_utf8_lossy(&bytes);
+    for marker in REQUIRED_HISTORY_MARKERS {
+        assert!(
+            text.contains(marker),
+            "Generated AntiGravity transcript is missing AHR history marker: {marker:?}"
+        );
+    }
 }
