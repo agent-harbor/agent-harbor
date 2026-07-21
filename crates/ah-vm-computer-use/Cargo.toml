@@ -28,8 +28,8 @@ thiserror = { workspace = true }
 # per-byte bit-reversal of the password key. RustCrypto's `des` provides the
 # vetted, known-answer-tested cipher core; `cipher` supplies the block traits +
 # `GenericArray` so we never hand-roll the S-boxes.
-des = { workspace = true }
 cipher = { workspace = true }
+des = { workspace = true }
 
 # Parse the `vnc://user:pass@host:port` URL that Tart prints. The `url` crate
 # handles userinfo + percent-decoding so the client never re-implements it.
