@@ -21,6 +21,7 @@
  */
 
 import { createSignal, onCleanup, onMount, For, Show } from 'solid-js';
+import { TENANT_HEADER, tenantEventSourceInit, withTenantParam } from './tenant';
 
 const INBOX_STATE_EVENT = 'plugin.inbox.state';
 
@@ -49,6 +50,10 @@ export interface LivePluginInboxProps {
   inboxUrl: string;
   /** Endpoint the runtime POSTs inbox action `contribution/event`s to. */
   eventsUrl: string;
+  /** The authenticated viewer's tenant (the `tenantId` from `/api/v1/user/me`);
+   * sent so the server binds this
+   * stream to the viewer's tenant. Absent ⇒ default single-tenant path. */
+  tenant?: string | undefined;
 }
 
 const URGENCY_CLASS: Record<string, string> = {
@@ -64,9 +69,11 @@ export default function LivePluginInbox(props: LivePluginInboxProps) {
   let source: EventSource | undefined;
 
   const send = (card: InboxCard, action: InboxCardAction): void => {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (props.tenant) headers[TENANT_HEADER] = props.tenant;
     void fetch(props.eventsUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         contributionId: card.contributionId,
         itemId: card.itemId,
@@ -75,7 +82,9 @@ export default function LivePluginInbox(props: LivePluginInboxProps) {
         type: 'action',
         name: action.id,
       }),
-      credentials: 'omit',
+      // Include the same-origin session cookie only when a tenant is known so the
+      // server can authorize it; otherwise never send credentials.
+      credentials: props.tenant ? 'include' : 'omit',
     }).catch(() => {
       /* a transient event-post failure must never crash the WebUI */
     });
@@ -87,7 +96,10 @@ export default function LivePluginInbox(props: LivePluginInboxProps) {
 
   onMount(() => {
     if (typeof window === 'undefined' || typeof EventSource === 'undefined') return;
-    source = new EventSource(props.inboxUrl, { withCredentials: false });
+    source = new EventSource(
+      withTenantParam(props.inboxUrl, props.tenant),
+      tenantEventSourceInit(props.tenant),
+    );
     source.addEventListener('open', () => setConnected(true));
     source.addEventListener(INBOX_STATE_EVENT, (ev: MessageEvent) => {
       try {

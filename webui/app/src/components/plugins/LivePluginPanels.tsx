@@ -30,6 +30,7 @@ import {
   type RuntimeEvent,
   type WebFramePayload,
 } from '@agent-harbor/plugin-host/client-runtime';
+import { TENANT_HEADER, tenantEventSourceInit, withTenantParam } from './tenant';
 
 /** The SSE event name plugin web frames are carried under (kept in lock-step
  * with `ah_plugin_protocol::relay::WEB_FRAME_EVENT` on the Rust relay). */
@@ -50,6 +51,11 @@ export interface LivePluginPanelsProps {
   scopes: PluginScopeOption[];
   /** The time ranges to offer; the first is selected initially. */
   timeRanges?: string[];
+  /** The authenticated viewer's tenant (the `tenantId` from `/api/v1/user/me`).
+   * When set, it is sent so the
+   * server binds this stream to the viewer's tenant; when absent the default
+   * single-tenant path is used unchanged. */
+  tenant?: string | undefined;
 }
 
 const DEFAULT_TIME_RANGES = ['24h', '7d', '30d'];
@@ -69,13 +75,16 @@ export default function LivePluginPanels(props: LivePluginPanelsProps) {
 
   /** Forward a `contribution/event` back to the host over the wire. */
   const send = (event: RuntimeEvent): void => {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (props.tenant) headers[TENANT_HEADER] = props.tenant;
     void fetch(props.eventsUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(event),
-      // The host may live on a different origin (e.g. an e2e harness); we never
-      // send credentials with plugin events.
-      credentials: 'omit',
+      // Include the same-origin session cookie only when a tenant is known, so
+      // the server can authorize it; otherwise never send credentials (the host
+      // may live on a different origin, e.g. an e2e harness).
+      credentials: props.tenant ? 'include' : 'omit',
     }).catch(() => {
       /* a transient event-post failure must never crash the WebUI */
     });
@@ -115,7 +124,10 @@ export default function LivePluginPanels(props: LivePluginPanelsProps) {
 
     runtime = createRuntime({ document, root: container, send });
 
-    source = new EventSource(props.framesUrl, { withCredentials: false });
+    source = new EventSource(
+      withTenantParam(props.framesUrl, props.tenant),
+      tenantEventSourceInit(props.tenant),
+    );
     source.addEventListener('open', () => setConnected(true));
     source.addEventListener(WEB_FRAME_EVENT, (ev: MessageEvent) => {
       try {
