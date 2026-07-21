@@ -5862,6 +5862,7 @@ pub async fn resume_session(
 /// Inject a prompt/message into a running session.
 pub async fn prompt_session(
     Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(principal): Extension<crate::middleware::tenant::RequestPrincipal>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Json(payload): Json<SessionPromptRequest>,
@@ -5892,7 +5893,14 @@ pub async fn prompt_session(
     // authorized for is rejected before anything is recorded.
     let participant = match payload.from.as_ref() {
         Some(from) => Some(
-            crate::handlers::running_agent::authorize_prompt_from_for_caller(&tenant_ctx, from)?,
+            crate::handlers::running_agent::authorize_prompt_from_for_request(
+                &state,
+                &principal,
+                &tenant_ctx,
+                &session,
+                from,
+            )
+            .await?,
         ),
         None => None,
     };

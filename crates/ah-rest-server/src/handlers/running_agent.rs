@@ -28,9 +28,12 @@
 use crate::ServerResult;
 use crate::error::ServerError;
 use crate::handlers::sessions::require_tenant_session;
+use crate::middleware::tenant::RequestPrincipal;
+use crate::models::InternalSession;
 use crate::session_delivery::deliver_to_session_as;
 use crate::state::AppState;
 use ah_local_db::TenantContext;
+use ah_rest_api_contract::org::RequestCategory;
 use ah_rest_api_contract::{
     CallerAuthority, ParticipantAuthzError, PromptFrom, SessionEvent, SessionLogLevel,
     authorize_prompt_from,
@@ -67,17 +70,91 @@ pub(crate) fn map_participant_authz_error(err: ParticipantAuthzError) -> ServerE
     }
 }
 
-/// Build the caller's authority for attribution from the request's tenant
-/// context. In the OSS delivery path the authenticated principal is the tenant
-/// identity and it is non-privileged (may only speak as itself); privileged
-/// server-side surfaces (Manager SDK, channel bridges) attribute through their
-/// own dedicated handlers.
+/// Build the **non-privileged** caller authority for the no-identity-plane path:
+/// the authenticated principal is the tenant identity and it may only speak as
+/// itself. This is the pre-existing OSS / single-user behavior, retained as the
+/// fallback for requests that carry no cryptographic principal (default tenant),
+/// and as the fail-closed default on a real tenant with no principal.
 pub(crate) fn caller_authority(tenant_ctx: &TenantContext) -> CallerAuthority {
     CallerAuthority::user(tenant_ctx.tenant_id().to_string())
 }
 
-/// Authorize a `from` object for the given tenant caller, mapping any refusal
-/// onto the REST error surface. Shared by the `/prompt` and `/input` handlers.
+/// Build the caller's attribution authority for a delivery request, sourcing the
+/// privileged decision and the caller's identity **only** from the request's
+/// cryptographic principal ([`RequestPrincipal`], populated solely from a
+/// validated Bearer JWT by [`crate::middleware::tenant::tenant_middleware`]) —
+/// **never** from any `x-ah-*` header.
+///
+/// * **No authenticated principal** (single-user / OSS default tenant, SDK-token
+///   or hosted-cookie flows that carry no JWT claims) → the pre-existing
+///   non-privileged tenant-identity caller ([`caller_authority`]): byte-for-byte
+///   today's OSS behavior, and fail-closed on a real tenant (a caller that
+///   cannot speak on behalf of anyone but the tenant identity).
+/// * **An authenticated principal** → its org-context authority is resolved,
+///   header-free, from the JWT claims + the session's project + workspace root
+///   via [`crate::grantee_resolver::GranteeResolver`]. The caller is
+///   **privileged** — allowed to assert a `channel`/`manager`/`agent`
+///   attribution on behalf of another identity — iff the resolved authority is
+///   `authenticated` and `holds(RequestCategory::TaskSteer)` for that project.
+///   The attribution identity is the JWT subject `claims.sub`.
+///
+/// Because the privilege bit and the identity both derive from `claims`, a
+/// client cannot self-certify authority through request headers.
+pub(crate) async fn request_caller_authority(
+    state: &AppState,
+    principal: &RequestPrincipal,
+    tenant_ctx: &TenantContext,
+    session: &InternalSession,
+) -> CallerAuthority {
+    // No cryptographic principal → non-privileged tenant identity. Preserves the
+    // OSS default-tenant path and fails closed on a real tenant.
+    let Some(claims) = principal.0.as_ref() else {
+        return caller_authority(tenant_ctx);
+    };
+
+    let workspace_root = std::path::Path::new(session.session.workspace.mount_path.as_str());
+    // Prefer the session's own project; fall back to the principal's project
+    // claim (mirrors `handlers::sharing::resolve_grantee`).
+    let project = session.session.project_id.as_deref().or(claims.project_id.as_deref());
+    let (_role, authority) = state
+        .grantee_resolver
+        .resolve(Some(claims), tenant_ctx, project, Some(workspace_root))
+        .await;
+
+    // Privileged ⇔ an authenticated identity that holds `task.steer` for the
+    // session's project (the Manager / channel-bridge authority under org
+    // policy). The attribution identity is always the JWT subject.
+    if authority.authenticated && authority.holds(RequestCategory::TaskSteer) {
+        CallerAuthority::privileged(claims.sub.clone())
+    } else {
+        CallerAuthority::user(claims.sub.clone())
+    }
+}
+
+/// Authorize a `from` object for a request against the principal-derived caller
+/// authority, mapping any refusal onto the REST error surface. Shared by the
+/// `/prompt` and `/input` handlers. See [`request_caller_authority`] for the
+/// privileged-surface definition (JWT-sourced, header-free).
+pub(crate) async fn authorize_prompt_from_for_request(
+    state: &AppState,
+    principal: &RequestPrincipal,
+    tenant_ctx: &TenantContext,
+    session: &InternalSession,
+    from: &PromptFrom,
+) -> ServerResult<ah_rest_api_contract::Participant> {
+    authorize_prompt_from(
+        &request_caller_authority(state, principal, tenant_ctx, session).await,
+        Some(from),
+    )
+    .map_err(map_participant_authz_error)
+}
+
+/// Authorize a `from` object for the given tenant caller (non-privileged tenant
+/// identity), mapping any refusal onto the REST error surface. Retained as the
+/// regression guard for the no-identity-plane path; request handlers use
+/// [`authorize_prompt_from_for_request`], which reduces to this when the request
+/// carries no cryptographic principal.
+#[cfg(test)]
 pub(crate) fn authorize_prompt_from_for_caller(
     tenant_ctx: &TenantContext,
     from: &PromptFrom,
@@ -96,6 +173,7 @@ pub struct RunningAgentInputResponse {
 /// Handler: `POST /api/v1/sessions/{id}/input`.
 pub async fn post_input(
     Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(principal): Extension<RequestPrincipal>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Json(payload): Json<RunningAgentInputRequest>,
@@ -113,8 +191,8 @@ pub async fn post_input(
         // behavior (attribute to the caller, coarse `Human` deliverer).
         let participant = match payload.from.as_ref() {
             Some(from) => Some(
-                authorize_prompt_from(&caller_authority(&tenant_ctx), Some(from))
-                    .map_err(map_participant_authz_error)?,
+                authorize_prompt_from_for_request(&state, &principal, &tenant_ctx, &internal, from)
+                    .await?,
             ),
             None => None,
         };

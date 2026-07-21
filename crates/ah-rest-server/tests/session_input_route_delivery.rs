@@ -32,6 +32,7 @@ use ah_rest_api_contract::{
 use ah_rest_server::ServerConfig;
 use ah_rest_server::dependencies::{DefaultServerDependencies, TaskController};
 use ah_rest_server::handlers::running_agent::{RunningAgentInputRequest, post_input};
+use ah_rest_server::middleware::tenant::RequestPrincipal;
 use ah_rest_server::models::SessionStore;
 use ah_rest_server::state::AppState;
 use ah_running_agent::AgentInput;
@@ -169,6 +170,7 @@ async fn e2e_input_route_dispatches_through_session_live() {
 
     let resp = post_input(
         Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
         State(state.clone()),
         Path(session_id.clone()),
         Json(RunningAgentInputRequest {
@@ -218,6 +220,7 @@ async fn e2e_input_route_dispatches_through_session_dormant() {
 
     let resp = post_input(
         Extension(TenantContext::default()),
+        Extension(RequestPrincipal(None)),
         State(state.clone()),
         Path(session_id.clone()),
         Json(RunningAgentInputRequest {
