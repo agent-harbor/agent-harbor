@@ -15,7 +15,7 @@
 //! run in parallel.
 
 use anyhow::{Context, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -57,6 +57,12 @@ pub struct ProxyHandle {
 
     /// Path to the scenario file being used
     scenario_file: PathBuf,
+
+    /// Path to the LLM-proxy expected-events notification socket, when the
+    /// proxy was launched with `--notification-socket` (used by the proxy ->
+    /// AHR tool-event bridge, Agent-Test-Matrix-Completion M4). `None` when the
+    /// proxy was launched without a notification socket.
+    notification_socket_path: Option<PathBuf>,
 }
 
 struct ProxyHandleInner {
@@ -155,7 +161,15 @@ impl ProxyHandle {
             pid,
             port: actual_port,
             scenario_file,
+            notification_socket_path: None,
         })
+    }
+
+    /// Record the LLM-proxy notification socket path the proxy was launched
+    /// with, so callers can wire it into the proxy -> AHR tool-event bridge
+    /// (Agent-Test-Matrix-Completion M4).
+    pub fn set_notification_socket_path(&mut self, path: Option<PathBuf>) {
+        self.notification_socket_path = path;
     }
 
     /// Read stdout lines looking for the port announcement.
@@ -205,6 +219,13 @@ impl ProxyHandle {
     /// Get the path to the scenario file
     pub fn scenario_file(&self) -> &PathBuf {
         &self.scenario_file
+    }
+
+    /// Get the path to the LLM-proxy notification socket, if the proxy was
+    /// launched with `--notification-socket` (proxy -> AHR tool-event bridge,
+    /// Agent-Test-Matrix-Completion M4).
+    pub fn notification_socket_path(&self) -> Option<&Path> {
+        self.notification_socket_path.as_deref()
     }
 
     /// Wait for the proxy to be ready (health check)

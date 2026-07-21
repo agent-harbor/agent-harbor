@@ -58,6 +58,7 @@ use ah_rest_server::handlers::sharing::{
 use ah_rest_server::handlers::suggestions::{
     approve_suggestion, list_suggestions, submit_suggestion,
 };
+use ah_rest_server::middleware::tenant::RequestPrincipal;
 use ah_rest_server::share_metering::{ConcurrentShareMeter, ShareOpenEvent, ShareParticipantClass};
 use ah_rest_server::state::AppState;
 use ah_rest_server::{
@@ -511,6 +512,11 @@ async fn build_state(config: ServerConfig) -> (AppState, Arc<RecordingController
         .await
         .expect("deps")
         .into_state();
+    // Org-context M3 S4: authority is resolved server-side (never from a header).
+    // The boundary tests here mint/drive/suggest as the owner, so the stub's
+    // default `owner` (unrestricted, holds task.steer) authorizes every action.
+    state.grantee_resolver =
+        Arc::new(ah_rest_server::grantee_resolver::StubGranteeResolver::owner());
     let controller = Arc::new(RecordingController::default());
     state.task_controller = Some(controller.clone());
     (state, controller)
@@ -541,6 +547,7 @@ async fn mint_grant(
         State(state.clone()),
         Path(session_id.to_string()),
         Query(HashMap::new()),
+        Extension(RequestPrincipal(None)),
         headers,
         Json(req),
     )
@@ -553,18 +560,17 @@ async fn mint_grant(
 }
 
 fn viewer_headers(user_id: &str) -> HeaderMap {
+    // Attribution only (`x-ah-user-id`): authority is resolved server-side.
     let mut h = HeaderMap::new();
     h.insert("x-ah-user-id", HeaderValue::from_str(user_id).unwrap());
-    h.insert("x-ah-authenticated", HeaderValue::from_static("true"));
     h
 }
 
 fn driver_headers(user_id: &str) -> HeaderMap {
+    // Attribution only (`x-ah-user-id`): the driver's task.steer authority is
+    // resolved server-side by the stub, not asserted by a header.
     let mut h = HeaderMap::new();
     h.insert("x-ah-user-id", HeaderValue::from_str(user_id).unwrap());
-    h.insert("x-ah-authenticated", HeaderValue::from_static("true"));
-    h.insert("x-ah-bound-identity", HeaderValue::from_static("true"));
-    h.insert("x-ah-task-steer", HeaderValue::from_static("true"));
     h
 }
 
@@ -683,6 +689,7 @@ async fn test_hosted_meters_concurrent_viewers_and_drivers() {
             State(state.clone()),
             Path(session_id.clone()),
             Query(st_query(&drive_token)),
+            Extension(RequestPrincipal(None)),
             driver_headers(driver),
         )
         .await
@@ -757,6 +764,7 @@ async fn e2e_share_actions_audited_across_modes() {
         State(state.clone()),
         Path(session_id.clone()),
         Query(st_query(&view_token)),
+        Extension(RequestPrincipal(None)),
         viewer_headers("vic"),
     )
     .await
@@ -781,13 +789,13 @@ async fn e2e_share_actions_audited_across_modes() {
     )
     .await
     .expect("mint suggest");
+    // Carol (attribution only): a suggester on the suggest grant. With no
+    // approval policy her proposal is held for a human regardless of authority.
     let mut carol = HeaderMap::new();
     carol.insert("x-ah-user-id", HeaderValue::from_static("carol"));
-    carol.insert("x-ah-authenticated", HeaderValue::from_static("true"));
-    carol.insert("x-ah-bound-identity", HeaderValue::from_static("true"));
-    carol.insert("x-ah-task-steer", HeaderValue::from_static("false"));
     let (_s, Json(submitted)) = submit_suggestion(
         Extension(tenant.clone()),
+        Extension(RequestPrincipal(None)),
         State(state.clone()),
         Path(session_id.clone()),
         Query(st_query(&suggest_token)),
@@ -819,6 +827,7 @@ async fn e2e_share_actions_audited_across_modes() {
     assert!(!pending.is_empty());
     let _ = approve_suggestion(
         Extension(tenant.clone()),
+        Extension(RequestPrincipal(None)),
         State(state.clone()),
         Path((session_id.clone(), submitted.suggestion.id.clone())),
         approver,
@@ -840,6 +849,7 @@ async fn e2e_share_actions_audited_across_modes() {
         State(state.clone()),
         Path(session_id.clone()),
         Query(st_query(&drive_token)),
+        Extension(RequestPrincipal(None)),
         driver_headers("bob"),
     )
     .await
@@ -848,6 +858,7 @@ async fn e2e_share_actions_audited_across_modes() {
         State(state.clone()),
         Path(session_id.clone()),
         Query(st_query(&drive_token)),
+        Extension(RequestPrincipal(None)),
         driver_headers("bob"),
         Json(DriveMessageRequest {
             message: "try the edge case".to_string(),
@@ -886,6 +897,7 @@ async fn e2e_share_actions_audited_across_modes() {
         Extension(tenant.clone()),
         State(state.clone()),
         Path((session_id.clone(), view_grant.clone())),
+        Extension(RequestPrincipal(None)),
         {
             let mut h = HeaderMap::new();
             h.insert("x-ah-user-id", HeaderValue::from_static("alice"));

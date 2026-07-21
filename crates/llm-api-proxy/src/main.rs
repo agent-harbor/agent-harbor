@@ -61,6 +61,13 @@ struct CursorMockState {
     proxy: Arc<tokio::sync::RwLock<LlmApiProxy>>,
     event_tx: EventSender,
     exchanges: Arc<AsyncMutex<HashMap<String, Arc<CursorRunExchange>>>>,
+    /// Session-monotonic expected-event index. Cursor opens a FRESH RunSSE
+    /// connection per turn (and reconnects after a shell tool, e.g. one that
+    /// exits non-zero), so a per-connection counter would reset to 0 mid-session
+    /// and the proxy → AHR bridge's `sort_by_key(event_index)` would then
+    /// scramble tool ordering. A single monotonic counter across every RunSSE
+    /// connection of the session keeps the broadcast order stable.
+    event_counter: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Default)]
@@ -87,6 +94,7 @@ impl CursorMockState {
             proxy,
             event_tx,
             exchanges: Arc::new(AsyncMutex::new(HashMap::new())),
+            event_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -430,6 +438,10 @@ struct Cli {
     command: Commands,
 }
 
+// A clap `Subcommand` parsed exactly once at startup: the size spread between
+// the flag-heavy `RawTlsMitmLaunch` variant and the smaller ones is irrelevant
+// (no hot-path moves), and boxing individual variants fights the derive.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Commands {
     /// Run a proxy server that forwards requests to real LLM APIs
@@ -638,6 +650,24 @@ enum Commands {
         #[arg(long = "shield-patterns", default_value_t = false)]
         shield_patterns: bool,
 
+        /// Agent slug (`claude-code`, `codex`, …) to stamp on records the MITM
+        /// tees into the consolidated `RequestRecorder`. Supplying this enables
+        /// the tee; without it the transparent path records nothing (no-op),
+        /// leaving existing callers unaffected. The wire cannot infer the agent,
+        /// so it is CLI-supplied per the CapturedRequest contract.
+        #[arg(long = "agent", value_name = "SLUG")]
+        agent: Option<String>,
+
+        /// Agent version to stamp on teed request records. Defaults to empty.
+        #[arg(long = "agent-version", value_name = "VERSION")]
+        agent_version: Option<String>,
+
+        /// Consolidated request-log sink path for the MITM tee. Defaults to
+        /// `<out-dir>/requests.jsonl` when `--agent` is set. Consumed downstream
+        /// by `capture-agent-request-fixtures from-log`.
+        #[arg(long = "request-log", value_name = "PATH")]
+        request_log: Option<PathBuf>,
+
         /// Child command and arguments. Use `--` before the child command.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -790,6 +820,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             shield_from,
             shield_env,
             shield_patterns,
+            agent,
+            agent_version,
+            request_log,
             command,
         } => {
             let exit_code = run_raw_tls_mitm_launch(
@@ -817,6 +850,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     env: shield_env,
                     patterns: shield_patterns,
                 },
+                agent,
+                agent_version,
+                request_log,
                 command,
             )
             .await?;
@@ -982,6 +1018,9 @@ async fn run_raw_tls_mitm_launch(
     strip_cmdtrace_skip_guard: bool,
     populate_command_allowlist: bool,
     secret_shielding: SecretShieldingCliArgs,
+    record_agent: Option<String>,
+    record_agent_version: Option<String>,
+    request_log: Option<PathBuf>,
     command: Vec<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     if command.is_empty() {
@@ -1150,6 +1189,23 @@ async fn run_raw_tls_mitm_launch(
     };
     let allowlist_handle = allowlist_service.as_ref().map(|service| service.allowlist.clone());
 
+    // Consolidated request-recorder tee (Agent-Request-Fixtures "single
+    // request-capture mechanism"): when `--agent` is supplied, the transparent
+    // MITM path records each shielded inference request into the SAME
+    // `RequestRecorder` the mock path uses, so it can refresh the change-point
+    // corpus identically. The log defaults to `<out-dir>/requests.jsonl`. Without
+    // `--agent` the tee is `None` and the transparent path records nothing.
+    let request_record_tee = record_agent.as_ref().map(|agent| {
+        let log_path = request_log.clone().unwrap_or_else(|| out_dir.join("requests.jsonl"));
+        llm_api_proxy::request_recorder::RequestRecordTee {
+            recorder: llm_api_proxy::request_recorder::RequestRecorder::new(Some(
+                log_path.to_string_lossy().to_string(),
+            )),
+            agent: agent.clone(),
+            version: record_agent_version.clone().unwrap_or_default(),
+        }
+    });
+
     let proxy = TlsMitmProxy::bind(TlsMitmConfig {
         listen_addr: SocketAddr::new(bind_host, 0),
         ca_cert_path: ca_cert_path.clone(),
@@ -1165,6 +1221,7 @@ async fn run_raw_tls_mitm_launch(
         pattern_event_tx: None,
         allowlist: allowlist_handle,
         plaintext_dir: Some(plaintext_dir.clone()),
+        request_record_tee,
         task_tracker: Some(mitm_connection_tracker.clone()),
     })
     .await?;
@@ -1905,6 +1962,7 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
         pattern_event_tx: None,
         allowlist: None,
         plaintext_dir: None,
+        request_record_tee: None,
         task_tracker: None,
     })
     .await?;
@@ -1954,6 +2012,16 @@ fn parse_mitm_routes(
     Ok(routes)
 }
 
+// `captures.ndjson` telemetry: byte-count metadata per exchange, independent of
+// the consolidated request-recorder tee. The transparent raw-TLS-MITM path now
+// ALSO tees each shielded inference request into
+// `request_recorder::RequestRecorder::record` (see `request_record_tee` on
+// `TlsMitmConfig` and `tee_request_record` in `mitm.rs`), so the real capture
+// path refreshes the agent-request corpus through the SAME single mechanism the
+// mock path (chat + amp) uses — closing the two-stacks divergence described in
+// specs/Public/Agent-Request-Fixtures.md "Single request-capture mechanism".
+// `MitmCapture` still carries only byte counts here (its `Eq` telemetry role is
+// unchanged); the body-parsing tee lives on the request path, not this sink.
 async fn write_capture_log(
     mut rx: broadcast::Receiver<MitmCapture>,
     path: PathBuf,
@@ -2377,7 +2445,14 @@ async fn run_proxy_server(
     // state, so this is a plain merge that does not disturb the host router.
     // The marker/framelog paths are taken from the same env vars the standalone
     // POC backend uses, so the native-TUI recorder harness can drive it.
-    let app = maybe_add_amp_backend(app);
+    let app = maybe_add_amp_backend(
+        app,
+        None,
+        None,
+        &[],
+        request_log_path.as_deref(),
+        &notification_event_tx,
+    );
 
     // Bind to address. Port 0 requests dynamic allocation from the OS.
     let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
@@ -2470,7 +2545,7 @@ async fn run_test_server(
     config.scenario.minimize_logs = minimize_logs;
     config.scenario.backend_style = backend_style;
     if !scenario_defines.is_empty() {
-        config.scenario.scenario_defines = Some(scenario_defines);
+        config.scenario.scenario_defines = Some(scenario_defines.clone());
     }
 
     // Create the proxy
@@ -2625,7 +2700,14 @@ async fn run_test_server(
     // state, so this is a plain merge that does not disturb the host router.
     // The marker/framelog paths are taken from the same env vars the standalone
     // POC backend uses, so the native-TUI recorder harness can drive it.
-    let app = maybe_add_amp_backend(app);
+    let app = maybe_add_amp_backend(
+        app,
+        Some(scenario_file.as_path()),
+        Some(agent_type.as_str()),
+        &scenario_defines,
+        request_log_path.as_deref(),
+        &notification_event_tx,
+    );
 
     // Bind to address. Port 0 requests dynamic allocation from the OS.
     let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
@@ -2804,17 +2886,198 @@ data: [DONE]\n\n"
 /// Marker/framelog paths come from the same env vars the POC binary reads
 /// (`AMP_POC_MARKER`, `AMP_POC_FRAMELOG`), so the native-TUI recorder harness
 /// can point real amp at the proxy and observe the leased tool land its marker.
-fn maybe_add_amp_backend(app: Router) -> Router {
+///
+/// In scenario mode (`run_test_server` with `agent_type == "amp"`) the backend
+/// is additionally handed the scenario's scripted tool sequence — mapped to
+/// amp's native executor tools (`create_file`/`edit_file`/`Bash`) and resolved
+/// against `workspace_root` — plus a broadcast hook so each served tool is
+/// mirrored onto the proxy's notification socket for the proxy → AHR tool-event
+/// bridge (the same bridge cursor/gemini/qwen/copilot use). amp speaks its own
+/// RivetKit protocol (server-side inference), so this is the ONLY source of
+/// amp's tool activity for the AHR agreement.
+fn maybe_add_amp_backend(
+    app: Router,
+    scenario_file: Option<&std::path::Path>,
+    agent_type: Option<&str>,
+    scenario_defines: &[String],
+    request_log: Option<&std::path::Path>,
+    event_tx: &EventSender,
+) -> Router {
+    // Only build the scripted tool sequence when this run is actually driving
+    // amp; other agents may still have the (inert) amp routes mounted.
+    let scenario_tools = if agent_type == Some("amp") {
+        scenario_file
+            .map(|path| build_amp_scenario_tools(path, scenario_defines))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     let config = amp_poc_backend::amp_proto::AmpProtoConfig {
         marker: std::env::var_os("AMP_POC_MARKER").map(PathBuf::from),
         framelog: std::env::var_os("AMP_POC_FRAMELOG").map(PathBuf::from),
+        scenario_tools: scenario_tools.clone(),
     };
-    let state = amp_poc_backend::amp_proto::AmpState::new(config);
+    let mut state = amp_poc_backend::amp_proto::AmpState::new(config);
+
+    // Route amp's registered tool schema through the ONE request-capture
+    // mechanism: instead of amp writing its own `{"type":"request",...}` line,
+    // it fires a hook and the proxy records a `CapturedRequest` (wire = amp)
+    // into the same consolidated sink chat requests use. The capture pipeline
+    // then canonicalizes amp's tools into agent-requests/amp/<version>/tools.json.
+    if let Some(log_path) = request_log {
+        let recorder = llm_api_proxy::request_recorder::RequestRecorder::new(Some(
+            log_path.to_string_lossy().to_string(),
+        ));
+        let hook: amp_poc_backend::amp_proto::ToolsRegisterHook =
+            Arc::new(move |tools: &serde_json::Value| {
+                let tool_array = tools.as_array().cloned().unwrap_or_default();
+                let captured = llm_api_proxy::request_recorder::CapturedRequest::new(
+                    "amp",
+                    "",
+                    llm_api_proxy::request_recorder::WireProtocol::Amp,
+                    tool_array,
+                    serde_json::json!({ "tools": tools }),
+                    "",
+                );
+                if let Err(error) = recorder.record(&captured) {
+                    tracing::warn!(error = %error, "failed to record amp tool schema");
+                }
+            });
+        state = state.with_tools_register_hook(hook);
+    }
+
+    // Attach the proxy → AHR broadcast hook mirroring cursor's
+    // broadcast_cursor_expected_event: each served scenario tool becomes an
+    // ExpectedEvent on the notification socket, which the REST executor's
+    // proxy-tool-event bridge accumulates and flushes into the AHR as ToolUse.
+    if let Some(tx) = event_tx.clone() {
+        let hook: amp_poc_backend::amp_proto::ToolEventHook = Arc::new(move |index, tool| {
+            let event = ah_core::expected_events::ExpectedEvent::new(
+                tool.tool_call_id.clone(),
+                index,
+                tool.tool_name.clone(),
+                tool.args.clone(),
+                ah_core::expected_events::ApiFormat::Anthropic,
+            );
+            let event_data = ExpectedEventData::from_expected_event(&event, "amp");
+            if let Err(error) =
+                llm_api_proxy::notification_socket::send_expected_event(&tx, event_data)
+            {
+                tracing::warn!("Failed to broadcast amp expected event: {:?}", error);
+            } else {
+                tracing::info!(
+                    "Broadcasted amp expected event: tool={}, id={}, index={}",
+                    tool.tool_name,
+                    tool.tool_call_id,
+                    index
+                );
+            }
+        });
+        state = state.with_tool_event_hook(hook);
+    }
+
     tracing::info!(
         thread_id = state.thread_id(),
+        scenario_tools = scenario_tools.len(),
         "amp protocol backend mounted (/api/*, /actors/*)"
     );
     amp_poc_backend::amp_proto::merge_amp_routes(app, state)
+}
+
+/// Parse a scenario file's ordered `agentToolUse` steps and map each to amp's
+/// native executor tool call (via [`ToolProfiles`] for `AgentSoftware::Amp`),
+/// resolving relative file `path` args to absolute paths under `workspace_root`
+/// (amp's create_file/edit_file/Read reject relative paths).
+fn build_amp_scenario_tools(
+    scenario_file: &std::path::Path,
+    scenario_defines: &[String],
+) -> Vec<amp_poc_backend::amp_proto::AmpScenarioTool> {
+    use llm_api_proxy::scenario::tool_profiles::{AgentSoftware, ToolProfiles};
+
+    let workspace_root = scenario_defines
+        .iter()
+        .find_map(|d| d.strip_prefix("workspace_root=").map(PathBuf::from))
+        .or_else(|| std::env::current_dir().ok());
+
+    let scenario = match ah_scenario_format::Scenario::from_file(scenario_file) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(
+                "amp backend: failed to parse scenario {}: {e}",
+                scenario_file.display()
+            );
+            return Vec::new();
+        }
+    };
+
+    let profiles = match &workspace_root {
+        Some(root) => ToolProfiles::with_workspace_root(root.clone()),
+        None => ToolProfiles::new(),
+    };
+
+    let mut tools = Vec::new();
+    let mut collect = |tool: &ah_scenario_format::ToolUseData| {
+        let Some(call) = profiles.map_tool_call_with_id(
+            AgentSoftware::Amp,
+            &tool.tool_name,
+            &tool.args,
+            tool.tool_call_id.as_deref(),
+        ) else {
+            tracing::warn!(
+                "amp backend: no amp mapping for scenario tool {}",
+                tool.tool_name
+            );
+            return;
+        };
+        // Convert mapped args (yaml) to json, making file `path` absolute.
+        let mut args_map = serde_json::Map::new();
+        for (k, v) in &call.args {
+            let mut jv = serde_json::to_value(v).unwrap_or(serde_json::Value::Null);
+            if k == "path" {
+                if let Some(s) = jv.as_str() {
+                    let p = std::path::Path::new(s);
+                    if p.is_relative() {
+                        if let Some(root) = &workspace_root {
+                            jv = serde_json::Value::String(
+                                root.join(p).to_string_lossy().to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+            args_map.insert(k.clone(), jv);
+        }
+        tools.push(amp_poc_backend::amp_proto::AmpScenarioTool {
+            tool_name: call.name,
+            tool_call_id: tool.tool_call_id.clone().unwrap_or_else(|| call.id.clone()),
+            args: serde_json::Value::Object(args_map),
+        });
+    };
+
+    for tagged in &scenario.timeline {
+        match &tagged.event {
+            ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } => {
+                collect(agent_tool_use);
+            }
+            ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } => {
+                for element in llm_response {
+                    if let ah_scenario_format::ResponseElement::AgentToolUse { agent_tool_use } =
+                        element
+                    {
+                        collect(agent_tool_use);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    tracing::info!(
+        "amp backend: built {} scripted tool(s) from {}",
+        tools.len(),
+        scenario_file.display()
+    );
+    tools
 }
 
 fn add_cursor_routes(app: Router, state: CursorMockState) -> Router {
@@ -3130,7 +3393,6 @@ async fn drive_cursor_run_sse(
         };
 
     let mut exec_id = 1u32;
-    let mut event_index = 0usize;
 
     for _turn in 0..16 {
         let (assistant_text, tool_calls) = openai_response_message_parts(&response.payload);
@@ -3160,6 +3422,10 @@ async fn drive_cursor_run_sse(
                 continue;
             };
 
+            // Session-monotonic index (survives cursor's per-turn RunSSE
+            // reconnects) so the proxy → AHR bridge preserves serve order.
+            let event_index =
+                state.event_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let bookkeeping = dispatch.bookkeeping();
             state.insert_pending_tool(&request_id, &bookkeeping, event_index).await;
             broadcast_cursor_expected_event(
@@ -3234,7 +3500,6 @@ async fn drive_cursor_run_sse(
             };
             advanced_after_tool = true;
             exec_id += 1;
-            event_index += 1;
         }
 
         if !advanced_after_tool {

@@ -11,7 +11,17 @@ authors.workspace = true
 repository.workspace = true
 
 [features]
-default = []
+# `test-support` compiles the `StubGranteeResolver` (org-context M3: the
+# test-only resolver that returns a caller-configured `(WorkspaceRole,
+# OrgContextAuthority2)` so the `session_sharing_*` handler tests can assert
+# authority-dependent behavior WITHOUT any request header) and the
+# `MockServerDependencies::with_grantee_resolver` injection point. It is ON by
+# default so the standard test/build/clippy commands see the stub without an
+# extra flag; a production build can strip it with `--no-default-features`. The
+# production `DefaultGranteeResolver` (which reads NO headers) is always the wired
+# default regardless of this feature.
+default = ["test-support"]
+test-support = []
 zfs = ["ah-fs-snapshots/zfs"]
 btrfs = ["ah-fs-snapshots/btrfs"]
 embeddings = ["ah-semantic-index/fastembed"]
@@ -93,6 +103,10 @@ ah-manager-agent = { workspace = true }
 # Notification routing (Milestone A.1: schema + CRUD REST for
 # notification_routes; wired into the API router and migrated on boot).
 ah-notification-routing = { workspace = true }
+# Org-Context RBAC resolver (M3): parses `.ah/org/org.toml` and resolves a
+# signed-in principal to their request-category grants + mint-authority role.
+# Consumed by the server-side `GranteeResolver` that replaces the header seam.
+ah-org-context = { workspace = true }
 # Platform commercial API foundation (M0b/M0d).  Lives in the `platform/`
 # git submodule, which is its own Cargo workspace; referenced here by a
 # cross-workspace `path` dependency (Cargo treats it as a non-member
@@ -186,8 +200,10 @@ ed25519-dalek = { version = "2.2", default-features = false, features = [
   "std",
   "rand_core",
 ] }
+hex = { workspace = true }
 rand = "0.8"
 rcgen = { workspace = true }
+rustls-pemfile = { workspace = true }
 sha2 = { workspace = true }
 time = "0.3"
 x509-parser = "0.16"
@@ -313,10 +329,6 @@ piper = "0.2"
 # fixture's DKIM signer (matches the unit-test dev-dep on
 # ah-bot-manager).
 rsa = { version = "0.9", features = ["pem"] }
-# SC22 D2: `from_pem_materials` round-trip test decodes the CA cert
-# PEM via rustls-pemfile so it can compare SubjectPublicKeyInfo across
-# the donor + reconstructed issuers.
-rustls-pemfile = { workspace = true }
 serde_yaml = { workspace = true }
 serial_test = "3"
 # Email-Channel M1: slog Logger required by cfdkim's signer API.

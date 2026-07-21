@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Milestones M0–M11 are implemented and committed; the OSS session-sharing product is functional end-to-end via the WebUI. M12 (CLI + TUI share surfaces) is completed — `ah session share` (mint/list/revoke) is fully wired and tested against the existing M5 origin resolution + M6 mint/list/revoke endpoints, and the TUI Share popup is reachable in the shipping binary via `ah session view <ID>`, which launches the agent-activity viewer against a remote REST session with the `RestClient` threaded in as the live Share-popup seam (the only deferred M12 item is live `--follow` event streaming into the timeline; see M12 Outstanding Tasks). Tracked follow-ups (see each milestone's Outstanding Tasks): integrations with separate unbuilt subsystems — the .ah/org/ org-context grant parser + escalation and the answering-policy/autonomy engine (M3, M9 consume them as frameworks); M11 commercial-package backends (concurrent-viewer/driver metering, enforced-SSO enforcement, per-tenant share_policy overlay); and minor polish (M4 completed-view per-endpoint redaction + seek control; M7 scenario-harness driving of the share/roster events).
-  :last_updated: 2026-07-16
-  :current_milestone: M12
-  :executive_summary: Attributed multi-participant messaging plus read-only, moderated, and collaborative session sharing via permalinks — implemented across M0–M11; M12 adds CLI (`ah session share`) and TUI share surfaces at parity with the WebUI control. M3/M4/M7 carry tracked follow-ups to separate/commercial subsystems.
+  :next_steps: Milestones M0–M11 are implemented and committed; the OSS session-sharing product is functional end-to-end via the WebUI. M12 (CLI + TUI share surfaces) is completed — `ah session share` (mint/list/revoke) is fully wired and tested against the existing M5 origin resolution + M6 mint/list/revoke endpoints, and the TUI Share popup is reachable in the shipping binary via `ah session view <ID>`, which opens the interactive native session viewer over a live in-process follower attached to the session's recorder socket (live output + keystroke forwarding; direct-UDS or `--remote-via-daemon` tunnel) with the `RestClient` threaded in as the live Share-popup seam (remaining honest gaps: AHR snapshot-moment scrubbing over a live proxy, and the cross-machine QUIC executor leg of `--remote-via-daemon`; see M12 Outstanding Tasks). M17 (Terminal Join) is completed — the receiving counterpart to M12: `ah session join <TARGET>` opens a share minted anywhere (WebUI permalink, `agent-harbor://shared` deep-link, or bare id + `--token`/`--server`), local-first for a bare id and remote-share via the capability token (view read-only / suggest → approval queue / drive → attributed steering), and the `agent-harbor://shared/<id>?st=<token>[&host=<origin>]` URL scheme (including through `ah open`) routes to that joiner. The org-context RBAC grant resolver has now landed (org-context S1–S4): the =ah-org-context= parser + the server =GranteeResolver= resolve an authenticated principal → person → project-scoped =org.toml= grants, and the grantee authority (=task.steer= gates drive/mint), the M9 suggester + auto-approval authority, and the M3 message-policy granted-category set all read from that resolved principal instead of client =x-ah-*= headers (which are removed). Remaining tracked follow-ups (see each milestone's Outstanding Tasks): the =[escalation]=/=[spend]= blocks are parsed but not yet consumed (escalation-chain approver routing still uses a fixed role), the answering-policy/autonomy engine (M9 consumes it as a framework); M11 commercial-package backends (concurrent-viewer/driver metering, enforced-SSO enforcement, per-tenant share_policy overlay); and minor polish (M4 external redaction now landed for the SSE stream + M13 recording seek/moments grid — secrets-only by default with an operator =sharing.redact-categories= content-category opt-in, and raw recording bytes kept owner-only; the =/conversation=, =/diff=, =/snapshots=, =/files= builders carry the same redaction plumbing but stay owner-only until externally wired, and a dedicated completed-replay scrub/seek control remains follow-up; M7 scenario-harness driving of the share/roster events).
+  :last_updated: 2026-07-20
+  :current_milestone: M17
+  :executive_summary: Attributed multi-participant messaging plus read-only, moderated, and collaborative session sharing via permalinks — implemented across M0–M11; M12 adds CLI (`ah session share`) and TUI share surfaces at parity with the WebUI control, and M17 (Terminal Join) adds the receiving counterpart — `ah session join` plus `agent-harbor://shared` URL-scheme routing (through `ah open`) into the terminal joiner. M13–M16 (planned) make session **following** correct under the Auto-Daemonization leader/follower doctrine: the leader keeps its fast local path, while followers scrub AHR snapshot-moments through server RPCs that the server answers from its worldview or delegates to the executor. M3/M4/M7 carry tracked follow-ups to separate/commercial subsystems.
   :status: partially_completed
   :END:
 
@@ -248,7 +248,7 @@
     - [X] Recipient directory + addressing as a pure, unit-testable resolver over the *existing* source vocabularies — no parallel registry: =by_capability= matches =ah_domain_types::executor_features::FeatureDescriptor= (the executor capability-advertisement vocabulary, Executor-Enrollment §6.8); =by_responsibility= / =by_role= / =by_id= match standing/service agents, task-DAG peers, and org members. (=parse_recipient= / =Directory::resolve= in =crates/ah-rest-api-contract/src/cross_agent_messaging.rs=.) *Populating* the =Directory= from the live systems (querying =GET /tasks/{id}/sessions=, the executor-features store, and an org-context source) is an Outstanding Task.
     - [X] Agent-recipient delivery via =Session::deliver_as(from: kind:"agent")= — the =PeerAgent= seam M2 flagged, realized in =deliver_to_agent= (=crates/ah-running-agent/src/cross_agent.rs=; =peer_agent_sender= in the contract). Human-recipient delivery via Notification Routing: =human_message_request= builds the real =NewNotification= dispatched through a real =ah-notification-routing= =Sink=, and the reply returns as an attributed =ChannelParticipant= via =Session::deliver_as= (=crates/ah-rest-server/src/cross_agent_human.rs=). Wiring the DB-backed =BasicNotificationRouter.publish_and_await= into the server handler is an Outstanding Task.
     - [X] Request/response: =--await= parks the sender on the outstanding request (Session-Lifecycle Dormant-awaiting-input) keyed by a =correlation_id=, resumed by the correlated reply; a timeout runs the autonomy fallback rather than hanging. (=park_and_await_reply= / =resolve_await_timeout=.)
-    - [X] Policy: messaging scoped to org-context request categories; under-granted sends held + routed to an approver/Manager; human / production-owning recipients default to the approval gate; per-session budget + depth/fan-out caps reject runaways; cross-boundary senders framed untrusted; audit records on both sides. (=evaluate_message_policy= / =CrossAgentAuditRecord= in the contract.) Consuming a real =.ah/org/= grant set (the org-context parser does not yet exist) is an Outstanding Task — the policy takes the granted-category set as an input.
+    - [X] Policy: messaging scoped to org-context request categories; under-granted sends held + routed to an approver/Manager; human / production-owning recipients default to the approval gate; per-session budget + depth/fan-out caps reject runaways; cross-boundary senders framed untrusted; audit records on both sides. (=evaluate_message_policy= / =CrossAgentAuditRecord= in the contract.) The granted-category set the policy consumes now resolves from the real =.ah/org/org.toml= via the =ah-org-context= parser + the server =GranteeResolver= (org-context S1–S4) — no longer a header-trusted input.
     - [X] Scenario-format events =agentMessageSend= (=to= / =await= / =category= / =advisory=) and =humanReply= (=replyTo=), added as new =TimelineEvent= variants; driven through the real resolver + policy + attributed delivery + park/resume in an E2E harness. (=crates/ah-scenario-format/src/model.rs=.)
 
 *** Verification
@@ -294,11 +294,17 @@
       peers), the =ah-local-db= executor-features store (=find_executors_by_feature=),
       and an org-context source. The resolver consumes those snapshots; the population
       glue is the seam.
-    - **Org-context grant source.** =evaluate_message_policy= takes the granted
-      request-category set as an input. The =.ah/org/= parser (=org.toml= roles,
-      grants, request categories, escalation chains — [[file:Organizational-Context.md][Organizational Context]]) does **not exist yet** (spec-only), so the grant
-      set is supplied by the caller. Building that parser + wiring it as the grant
-      source is deferred to the Organizational-Context track.
+    - **Org-context grant source — DONE (org-context S1–S4).** =evaluate_message_policy=
+      takes the granted request-category set as an input, and that input now comes
+      from the real =.ah/org/org.toml=: the =ah-org-context= crate
+      (=crates/ah-org-context=) parses =org.toml= (roles, grants, the =RequestCategory=
+      vocabulary in =ah-rest-api-contract::org=, escalation chains) and the server
+      =GranteeResolver= (=crates/ah-rest-server/src/grantee_resolver.rs=) resolves the
+      authenticated principal → person → project-scoped grants. The suggester capability,
+      M9 auto-approval authority, and this message-policy granted-category set all read
+      from the resolved principal, not from a request header. (=[escalation]= /
+      =[spend]= are parsed but not yet consumed; escalation-chain routing remains
+      follow-up — see [[file:Organizational-Context.md][Organizational Context]] §Implementation.)
     - **DB-backed notification dispatch + await.** The human bridge builds the real
       =NewNotification= and the tests dispatch it through a real =Sink=; wiring the
       persistent =BasicNotificationRouter.publish_and_await= (which needs the
@@ -347,13 +353,27 @@
     content-redaction filter, and the scenario-format wire surface are all
     implemented with real, green tests. What remains:
 
-    - **Completed-view AHR endpoints redaction + scrub/seek.** The redaction
-      filter is wired into the SSE event stream and the =events/history=
-      endpoint, so a completed session's timeline replay is already scrubbed for
-      a grantee. Extending the same filter to the =/sessions/{id}/conversation=,
-      =/diff=, and =/snapshots= payloads, and adding a dedicated scrubbable /
-      seekable completed-replay control beyond the existing timeline scrubber,
-      is follow-up work.
+    - **Completed-view AHR endpoints redaction + scrub/seek — external wiring
+      landed (redaction milestone S1–S4).** The redaction filter is wired into
+      the SSE event stream, the =events/history= endpoint, AND the M13 recording
+      seek/moments grid, and is now *forced server-side for external scopes* by
+      the M6 capability token (=stream_permalink= / =resolve_recording_share_policy=
+      derive the policy from the grant record via
+      =external_share_policy(&state.config.sharing, external)=, so a client cannot
+      downgrade it). The default for an external audience is **secrets-only** (the
+      always-on secret/credential scrub); an operator may extend it to whole
+      content categories (file paths / tool output / file content) via the
+      =sharing.redact-categories= opt-in (default off), which the
+      =ContentCategory= structural pass in =redaction.rs= honors field-by-field.
+      **Raw recording bytes stay owner-only:** an external seek is GRID-ONLY
+      (=include_events=false=) — the base64 PTY byte stream is never served
+      externally and is *not* byte-scrubbed (byte-level secret scrubbing is
+      unreliable), which resolves the AHR raw-byte scrubbing gap by gating rather
+      than scrubbing. The =/sessions/{id}/conversation=, =/diff=, =/snapshots=,
+      and =/files= builders carry the same redaction plumbing (each has a
+      =..._scoped= redacting seam) but remain owner-only until externally wired,
+      and adding a dedicated scrubbable/seekable completed-replay control beyond
+      the existing timeline scrubber is follow-up work.
     - **Capability-token gating of the shared scope.** For M4 the redaction
       scope is selected by an explicit =?view=shared= request parameter so the
       filter is exercisable with an authenticated caller. The M6 permalink /
@@ -621,7 +641,7 @@
     - [X] Proposal queue reusing the Delegated-Agent draft-approval pipeline and Notification Routing (inline card + inbox); approve / edit-and-approve / dismiss (+ batch); =POST /api/v1/sessions/{id}/suggestions[...]= endpoints. (Persisted =session_suggestions= table + =SessionSuggestionStore= — migration =20260715000001_add_session_suggestions= (sqlite + postgres) — modelled on the F.9 =delegated_agent_pending_drafts= pattern (pending→decided, status-guarded resolve, =edited_body=, dismiss reason, correlated notification id). Endpoints: submit / list (=GET=) / =approve= (optional =editedBody= → edit-and-approve) / =dismiss= (optional =reason=) / =approve-batch= / =dismiss-batch=. Notification-Routing publish is a best-effort =DraftApproval= notification through an optional =AppState::suggestion_notifier= router seam (=None= in OSS default; the queue does not depend on the alert).)
     - [X] On approval, delivery via =Session::deliver= with nested attribution =[from: X (suggested), approved by Y]=; un-approved proposals never enter agent context (trust-elevation gate). (=render_suggestion_delivery= / =suggestion_framing_marker= in =crates/ah-rest-api-contract/src/types.rs=; delivered through the M0 unified path (=deliver_to_session_as=) so the framed text reaches the agent and is recorded; the framing marker is recorded as a =ContextInjection(Attribution)= event. A pending / dismissed proposal is never delivered — asserted by =test_suggestion_not_delivered_until_approved=.)
     - [X] Agent-collaborator advisor mode: a peer agent's =ah agent command message= routes into the approval queue per a per-edge policy instead of delivering directly. (=POST /api/v1/sessions/{id}/messages= (=post_agent_message=) runs the M3 =evaluate_message_policy=; a =HoldForApproval= outcome (advisory edge / under-granted category) enqueues a =PeerAgent= proposal instead of delivering, while a granted non-advisory peer message delivers directly framed =[from: X (agent)]=.)
-    - [X] Effective authority = intersection of share mode and org-context grants (=task.steer= gates drive; under-granted/unbound → suggest-only); approver routing follows the role grant + escalation chain; auto-approval governed by the answering policy / autonomy curve. (Effective capability reuses the M6 =effective_capability= (a drive grantee lacking =task.steer= is capped at suggest — =test_drive_capped_to_suggest_without_task_steer=). Auto-approval is a *framework*, =resolve_auto_approval(ApprovalPolicy, SuggesterAuthority)= in =crates/ah-rest-api-contract/src/suggestions.rs=: a role holding the grant auto-approves within the boundary, an under-granted/unbound suggester is always held. See Outstanding Tasks — the org-context role-grant resolver + escalation chain remain unbuilt (M3-confirmed); the framework consumes the authority + policy as inputs.)
+    - [X] Effective authority = intersection of share mode and org-context grants (=task.steer= gates drive; under-granted/unbound → suggest-only); approver routing follows the role grant + escalation chain; auto-approval governed by the answering policy / autonomy curve. (Effective capability reuses the M6 =effective_capability= (a drive grantee lacking =task.steer= is capped at suggest — =test_drive_capped_to_suggest_without_task_steer=). Auto-approval is a *framework*, =resolve_auto_approval(ApprovalPolicy, SuggesterAuthority)= in =crates/ah-rest-api-contract/src/suggestions.rs=: a role holding the grant auto-approves within the boundary, an under-granted/unbound suggester is always held. The suggester authority + policy this consumes now resolve from the real =.ah/org/org.toml= via the server =GranteeResolver= (org-context S1–S4), not from a request header; the =[escalation]= chain that would drive approver routing is parsed but not yet consumed — see Outstanding Tasks.)
     - [X] Attribution carries the resolved org role; approver, editor, and originator recorded in the audit log. (The nested header carries suggester + approver; audit events =suggest:submit= / =suggest:approve= / =suggest:auto_approve= / =suggest:dismiss= record originator, approver, and editor in =crates/ah-rest-server/src/handlers/suggestions.rs=.)
     - [X] Scenario-format events: =suggestPropose= (as a suggester) and =suggestResolve= (=approve= / =edit_and_approve= / =dismiss=, plus =expectAutoApprove=); =assert.suggestions= for queue state; drive the real approval pipeline under test. (=SuggestProposeData= / =SuggestResolveData= / =SuggestDecisionKind= + =assert.suggestions= (=SuggestionAssertion=) in =crates/ah-scenario-format/src/model.rs=, driven through the real REST handlers in =e2e_scenario_propose_edit_submit_moderated_driving=.)
 
@@ -668,15 +688,18 @@
       proposal is held (recorded with =hold_reason=auto_after_delay=), but no
       scheduled job auto-approves it once the delay lapses — it stays pending for a
       human until the delay-expiry reaper is wired.
-    - *Org-context authority + approver routing are framework inputs.* The effective
-      authority (=task.steer=/grant-holding) and the approver role grant +
-      escalation chain are read through the M6/M8 request-header seams
-      (=x-ah-authenticated= / =x-ah-bound-identity= / =x-ah-task-steer=) and a
-      fixed =session_approver= notification role, because the [[Organizational-Context]]
-      =.ah/org/= role-grant resolver + escalation chain do not exist yet (M3
-      confirmed). The decisions those inputs feed (=effective_capability=,
-      =resolve_auto_approval=) are real and unit-tested; wiring a real org-context
-      resolver is the follow-up.
+    - *Org-context authority now resolves from =org.toml= (org-context S1–S4); escalation
+      routing is the remaining follow-up.* The effective authority
+      (=task.steer=/grant-holding) and the auto-approval authority
+      (=resolve_auto_approval=) now read from the resolved principal + the workspace
+      =.ah/org/org.toml= through the server =GranteeResolver=
+      (=crates/ah-rest-server/src/grantee_resolver.rs= + the =ah-org-context= crate) —
+      the M6/M8 client-header seams (=x-ah-*=) that formerly supplied this authority
+      have been removed, so auto-approval evaluates a real resolved grant set rather
+      than a header-trusted one. What remains is approver *routing*: the fixed
+      =session_approver= notification role stands in until the =[escalation]= chain
+      (parsed but not yet consumed — [[file:Organizational-Context.md][Organizational
+      Context]] §Implementation) is wired.
     - *Notification publish is best-effort.* The approver inline card + inbox item is
       published through an optional =AppState::suggestion_notifier= router seam that
       production wiring sets; it is =None= in the OSS single-user default, so the
@@ -809,13 +832,22 @@
       system clipboard; Manage lists active links (per-link revoke) and the live
       roster (per-participant remove / downgrade). A completed session collapses to
       view-only. A footer **shared** badge shows the external-viewer count while any
-      share is active. Reachable in the shipping binary via =ah session view <ID>
-      [--remote-server <URL>]= (=crates/ah-cli/src/session_cmd.rs=), which resolves a
-      =RestClient=, fetches the session's recorded event history, and launches the
-      activity viewer with the client threaded in as the live Share-popup seam
-      (=session_share_api=) and =session_id= set — so =Ctrl+Alt+S= mints / lists /
-      revokes live against the server. The deps-construction seam is
-      =ah_tui::agent_session_loop::build_remote_session_view_deps=.
+      share is active. Reachable in the shipping binary via =ah session view <ID>=
+      (=crates/ah-cli/src/session_cmd.rs=), which opens the **interactive native
+      session viewer over a live in-process follower** attached to the session's
+      recorder session socket: live PTY output is fed into the viewer's vt100 grid
+      and keys typed on the native view are forwarded to the remote agent's PTY
+      (connecting to a shared session is the same as connecting to a local one).
+      The =RestClient= resolved from =--remote-server= is threaded in as the live
+      Share-popup seam (=session_share_api=) with =session_id= set — so =Ctrl+Alt+S=
+      mints / lists / revokes live against the server (reachable from the
+      native-initial state via the switchable session's share-key intercept). The
+      deps-construction seam is
+      =ah_tui::agent_session_loop::build_follower_session_view_deps=; the follower
+      bridge is =session_cmd::run_session_view_follower= over
+      =show_execution::run_follower_with_options=. Both direct session-socket UDS
+      (explicit =--session-socket= or discovered under =ah-sess/<short-id>/=) and
+      the =--remote-via-daemon= control-socket tunnel are supported.
 
 *** Verification
     - test_name: test_session_share_mints_and_prints_permalink
@@ -842,32 +874,592 @@
       description: The exact =dispatch_share_intent= function the agent-session loop's =ShareIntent= arm calls mints via an injected =SessionShareApi=, writes the resolved permalink to the clipboard, and updates the popup state — proving the live-loop wiring drives the M6 endpoints, not just the view model.
       status: passing
       file: crates/ah-tui/tests/share_popup.rs
-    - test_name: session_view_threads_share_client_and_populates_timeline
-      description: The =ah session view= launch path fetches a remote session's recorded history over =GET /events/history= (real in-process REST stub) and builds the activity-viewer deps via =build_remote_session_view_deps=, proving the RestClient is threaded in as =session_share_api= (Share popup reachable + live), the =session_id= is set, and the timeline is populated from history through the shared =task_event_to_activity_row= mapping.
+    - test_name: follower_streams_recorder_pty_to_viewer_channel
+      description: A fake recorder session socket speaking =ah_passthrough_protocol= sends =ServerToFollower::PtyData=; the real =run_session_view_follower= bridge decodes it and delivers the bytes on the crossbeam channel the TUI select loop feeds from — proving live remote output reaches the viewer.
       status: passing
       file: crates/ah-cli/tests/session_view.rs
+    - test_name: follower_forwards_keystrokes_to_recorder
+      description: Bytes pushed to the follower's keystroke sink (the same sink the native-key path pushes to) arrive at the fake recorder as a =FollowerToServer::Keystrokes= frame — proving the interactive back-channel.
+      status: passing
+      file: crates/ah-cli/tests/session_view.rs
+    - test_name: deps_builder_threads_share_client_and_session_id
+      description: =build_follower_session_view_deps= threads the =RestClient= in as =session_share_api= (Share popup reachable + live), sets =session_id=, and carries the follower's live-PTY / keystroke channels.
+      status: passing
+      file: crates/ah-cli/tests/session_view.rs
+    - test_name: remote_via_daemon_resolves_via_runtime_resolver
+      description: With =--remote-via-daemon=, the daemon's production resolver (=daemon::runtime::build_session_socket_resolver=) maps =(session_id, execution_id)= onto the on-disk =ah-sess/<short>/<exec>.sock= topology and the follower round-trips =PtyData= through the control-socket tunnel end-to-end.
+      status: passing
+      file: crates/ah-cli/tests/session_view.rs
+    - test_name: feed_pty_bytes_renders_and_keeps_native_view
+      description: Live PTY bytes fed via =SwitchableSession::feed_pty_bytes= (the loop's live-follower select arm) land in the native vt100 grid and render through a =TestBackend=, while =has_native_view()= stays true so the F4 switch to the Agent Activity view remains reachable.
+      status: passing
+      file: crates/ah-tui/tests/session_view_follower.rs
+    - test_name: native_key_forwards_encoded_bytes_to_sink
+      description: With a keystroke sink attached, keys pressed on the native view (printable, Enter, arrows, Ctrl+letter) are encoded to terminal bytes and forwarded to the sink instead of only scrolling.
+      status: passing
+      file: crates/ah-tui/tests/session_view_follower.rs
+    - test_name: ctrl_alt_s_opens_share_from_native_initial_state
+      description: =Ctrl+Alt+S= opens the Share popup even though the native SessionViewer is the initial active UI (the state =ah session view= starts in), surfacing the Activity UI so the popup renders.
+      status: passing
+      file: crates/ah-tui/tests/session_view_follower.rs
 
 *** Outstanding Tasks
     - The command and TUI popup consume only the existing M5/M6 REST surface and the
       M7 access-control baseline; any commercial metering/enforced-SSO behavior is
       inherited from the M11 seams unchanged (no CLI/TUI-specific commercial work).
-    - TUI share is now reachable in the shipping binary via =ah session view <ID>
-      [--remote-server <URL>]= (=crates/ah-cli/src/session_cmd.rs=). It resolves a
-      =RestClient= exactly like the other =ah session= verbs, fetches the session's
-      recorded event history (=GET /api/v1/sessions/{id}/events/history=, lowered into
-      the activity timeline through the shared =task_event_to_activity_row= mapping),
-      and launches the agent-activity viewer with the client threaded in as
-      =session_share_api: Some(...)= and =session_id= set — so =Ctrl+Alt+S= drives the
-      completed M12 share seam (=dispatch_share_intent= → =SessionShareApi= → the M6
-      endpoints) live against the server. The deps-construction seam
-      =build_remote_session_view_deps= is unit-tested end-to-end against an in-process
-      REST stub (=session_view_threads_share_client_and_populates_timeline=). The
+    - TUI share is reachable in the shipping binary via =ah session view <ID>=
+      (=crates/ah-cli/src/session_cmd.rs=), which opens the **interactive native
+      session viewer over a live in-process follower** — connecting to a shared
+      session is the same operation as attaching a second follower to a local one.
+      =run_session_view_follower= resolves the recorder session socket (direct UDS,
+      explicit or discovered under =ah-sess/<short-id>/=, or the =--remote-via-daemon=
+      control-socket tunnel), runs =show_execution::run_follower_with_options= over
+      two in-memory pipes, and bridges its decoded =PtyData= into the TUI's select
+      loop (=feed_pty_bytes=) while forwarding locally-typed keys back as
+      =FollowerToServer::Keystrokes=. Live output is therefore inherent (there is no
+      =--follow= flag) and history navigation uses the viewer's scrollback. The
+      =RestClient= from =--remote-server= is threaded in as =session_share_api=/=session_id=
+      so =Ctrl+Alt+S= drives the completed M12 share seam (=dispatch_share_intent= →
+      =SessionShareApi= → the M6 endpoints) live against the server, reachable from
+      the native-initial state via the switchable session's share-key intercept. The
       =ah session share= CLI path remains the non-interactive terminal share surface.
-    - **Deferred:** live =--follow= streaming of new events into the viewer's
-      timeline. =ah session view --follow= is accepted but currently a documented
-      no-op (history-only): wiring the existing SSE session-event stream
-      (=RestClient::stream_session_events=) into the loop's =live_activity_rx= is a
-      self-contained follow-up that does not affect Share-popup reachability.
+    - **Deferred (honest gaps):** (1) *AHR snapshot-moment scrubbing* over a live
+      follower proxy — scroll-based history works immediately, but seeking to a
+      recorded snapshot moment would need snapshot metadata carried on a side channel
+      (=feed_session_event=); (2) the *cross-machine executor leg* of
+      =--remote-via-daemon= (the daemon CONNECTing to a remote executor's daemon over
+      QUIC, M13e2) remains the documented stub in =control_plane_wire=; the local
+      resolver serves same-host sessions today.
+
+** M13: Follower Recording RPCs — Moment Index and Seek-at-Moment
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M12
+   :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Following a Session: Leader Fast-Path vs Follower RPCs"]], [[file:Auto-Daemonization.md][Auto-Daemonization.md]], [[file:ah-agent-record.md][ah-agent-record.md]]
+   :END:
+
+*** Goal
+    Give a **follower** (a second connection to a local session, or a remote shared
+    viewer) the server-side RPCs it needs to scrub AHR snapshot-moments **without
+    holding the full session history**. The follower does not replay a local
+    recording; it asks the server, which answers from its aggregated recording
+    (=AhrEventWriterRegistry= / =recording.ahr= via =AhrReader=) — executor
+    delegation for the not-locally-held case is M15. The leader's fast local path is
+    untouched.
+
+*** Deliverables
+    - [X] A **moment-index** RPC: list the session's terminal snapshot-moments
+      (=ah_recorder::Snapshot= — id, label, timestamp, byte-anchor / scrollback
+      line) for a session the server holds a recording for. Added
+      =GET /api/v1/sessions/{id}/recording/moments= (a dedicated recording-scoped
+      surface rather than overloading =get_session_timeline=, whose
+      =SessionMoment= models AgentFS filesystem snapshots, not terminal
+      byte-anchors / scrollback lines). The handler replays =recording.ahr=
+      through a =TerminalState= (calling =record_snapshot= exactly as =replay.rs=),
+      so each moment's =terminalLine=/=column= matches a local =all_snapshots()=.
+      Handler: =crates/ah-rest-server/src/handlers/recording_rpc.rs=
+      (=recording_moments=); contract: =RecordingMoment= /
+      =RecordingMomentIndexResponse=; client: =RestClient::get_recording_moments=.
+    - [X] A **seek-at-moment** RPC: return the terminal state (rendered grid) — or
+      the minimal AHR =Data=/=Resize= event range required to render it — **at** a
+      given moment, so a follower without local history can display it. Added
+      =POST /api/v1/sessions/{id}/recording/seek= (=recording_seek=). Selects a
+      moment by =momentId=/=momentIndex=/=anchorByte=/=tsNs=, replays the AHR up
+      to that stop point via the same =TerminalState= path as =replay.rs=, and
+      returns the rendered plain-text =grid= and/or the =events= range.
+      Contract: =RecordingSeekRequest= / =RecordingSeekResponse=; client:
+      =RestClient::seek_recording=.
+    - [X] A **history-range** RPC for scroll-back beyond the passthrough backlog
+      window: return an AHR event range =[from,to)= (by byte offset or timestamp) so
+      the follower can extend its scrollback on demand instead of buffering the whole
+      recording. Added =GET /api/v1/sessions/{id}/recording/history=
+      (=recording_history=), reading via =AhrReader::read_all_events=. Contract:
+      =RecordingHistoryQuery= / =RecordingHistoryEvent= / =RecordingHistoryResponse=;
+      client: =RestClient::get_recording_history=.
+    - [X] All three answer for **both** a locally-hosted recording (second connection
+      to a local session) and a server-aggregated recording (remote shared session):
+      both resolve to =recordings_dir/{session_id}/recording.ahr= from the handler's
+      perspective. The "recording not held here, delegate to the executor" branch is
+      M15 — structured as a =LocalRecording::NotHeld= seam that currently returns
+      =404= (mirroring =get_session_diff='s =executor_session_router= dispatch)
+      rather than lying with an empty answer.
+
+*** Verification
+    - test_name: test_recording_moment_index_lists_terminal_snapshots
+      description: The moment-index RPC returns the session's terminal snapshot-moments (id/label/anchor) read from the recording, matching what a local =all_snapshots()= would produce for the same AHR.
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_recording_rpc_m13.rs
+    - test_name: test_recording_seek_at_moment_renders_terminal_state
+      description: Seeking to moment N returns the terminal grid (or event range) that renders identically to a local =TerminalState= replay up to that moment's anchor.
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_recording_rpc_m13.rs
+    - test_name: test_recording_history_range_returns_ahr_events
+      description: A bounded history-range request returns exactly the AHR Data/Resize events in =[from,to)= in order.
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_recording_rpc_m13.rs
+
+*** Outstanding Tasks
+    - The three RPCs are wired into the server and covered by the contract/client
+      types, but the new endpoints and their =RecordingMoment= /
+      =RecordingSeekRequest= / =RecordingSeekResponse= / =RecordingHistoryQuery= /
+      =RecordingHistoryEvent= / =RecordingMomentIndexResponse= /
+      =RecordingHistoryResponse= schemas are **not yet registered in
+      =ah_rest_api_contract::openapi_schema()=** and therefore are absent from the
+      published =public-repo/api/openapi.json= contract. The golden OpenAPI test
+      stays green (generated == published) because the types are unregistered, but
+      the follower recording surface is undocumented in the cross-repo published
+      contract; registering the schemas + regenerating/publishing the OpenAPI
+      document is an Outstanding Task.
+    - Server-aggregated (remote shared) recordings that this server does **not**
+      hold locally currently return =404= at the =LocalRecording::NotHeld= seam.
+      Executor delegation at that seam (so a follower can scrub a recording held on
+      the session's executor) is M15.
+
+** M14: Native Follower Viewer Scrubs via the Recording RPCs
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M13
+   :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Following a Session: Leader Fast-Path vs Follower RPCs"]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]], [[file:CLI.md][CLI.md §"ah session view"]]
+   :END:
+
+*** Goal
+    Wire the native =ah session view= follower so snapshot-moment scrubbing works —
+    closing the M12 deferred gap — by backing =navigate_to_previous/next_snapshot=
+    and the moment index with the M13 RPCs instead of the (empty over a passthrough)
+    local =all_snapshots()=. The live terminal keeps riding the low-latency
+    passthrough follower; only the moment index + seek go through RPCs.
+
+*** Deliverables
+    - [X] The follower viewer populates its moment index from the M13 moment-index
+      RPC (aligned to the passthrough byte stream by anchor / timestamp), so the
+      Ctrl+Shift+Up/Down moment navigation is populated for a followed session.
+      Delivered via the =MomentSource= seam
+      ([[file:../../crates/ah-tui/src/view_model/moment_source.rs][moment_source.rs]]):
+      the =RpcMomentSource= maps each =RecordingMoment= (=anchor_byte= /
+      =terminal_line=) into the viewer's =Snapshot= list that
+      =navigate_to_previous/next_snapshot= reads. The =ah session view= launch
+      path prefetches the index in =handle_session_view= and installs the source
+      on the native model.
+    - [X] Seeking to a moment that predates the follower's local scrollback issues the
+      M13 seek-at-moment (or history-range) RPC and renders the returned state,
+      instead of silently clamping to the buffered window. The seam is fully built
+      and tested: scrubbing to a moment whose =anchor_byte < earliest_buffered_byte=
+      raises =pending_seek= (mirroring the M12 Share intent/dispatch split); the
+      event loop's =dispatch_recording_seek= performs the M13 seek RPC and
+      =apply_seeked_state= renders the returned grid (=session_viewer.rs= draws
+      =scrub_grid()=). **Now functional in the shipping binary:** the passthrough
+      recorder advertises the recording-byte offset of the earliest byte still in
+      its bounded (4 MiB / 1024-frame) session-socket backlog as a new, first-on-
+      attach =ServerToFollower::BacklogFloor { recording_byte_offset }= frame
+      (=crates/ah-passthrough-protocol/src/lib.rs=;
+      =crates/ah-recorder/src/passthrough_recorder.rs= tracks the absolute offset in
+      the same PTY-`Data` coordinate as a moment's =anchor_byte=, advancing it as
+      the ring evicts frames). The follower forwards it over a =backlog_floor_tx=
+      seam (=crates/ah-cli/src/show_execution.rs= =FollowerOptions=) and the viewer
+      loop raises =earliest_buffered_byte= to it
+      (=crates/ah-cli/src/session_cmd.rs= → =build_follower_session_view_deps= →
+      the =run_agent_activity_loop_sync= select arm), so a long-running follower
+      whose recording exceeds the backlog window now seeks to older moments instead
+      of clamping. When nothing has been evicted the floor is =0= (unchanged full
+      local scrollback).
+    - [X] Leader detection: when the viewer *is* the leader (local recording present),
+      it keeps the fast local-scroll path and does not issue RPCs. Followers use the
+      RPC path. The choice is explicit and tested, not incidental. Selected at
+      viewer construction: the default =LocalMomentSource= (leader) vs. the
+      =RpcMomentSource= installed only on the follower launch path;
+      =is_rpc_moment_source()= exposes the decision and gates the pre-backlog seek.
+    - [X] Live tail continues over the passthrough; moment markers arriving live are
+      reconciled with the RPC-sourced index (no duplicate/oscillating markers).
+      =RpcMomentSource::with_live= attaches the passthrough grid and
+      =reconcile_moments= merges any live-observed markers with the RPC index
+      deduplicated by =anchor_byte= (RPC authoritative on collision).
+
+*** Verification
+    - test_name: test_follower_view_populates_moment_index_from_rpc
+      description: A followed session's viewer shows the moment index sourced from the M13 RPC; moment navigation moves between real recorded moments.
+      status: passing
+      file: crates/ah-tui/tests/session_follow_scrubbing.rs
+    - test_name: test_follower_seek_before_backlog_fetches_and_renders
+      description: Seeking to a moment older than the passthrough backlog window triggers a seek/history RPC and renders the correct terminal state rather than clamping.
+      status: passing
+      file: crates/ah-tui/tests/session_follow_scrubbing.rs
+    - test_name: test_leader_view_scrubs_locally_without_rpc
+      description: When the viewer is the session leader, snapshot scrubbing uses the local recording and issues no recording RPCs.
+      status: passing
+      file: crates/ah-tui/tests/session_follow_scrubbing.rs
+    - test_name: pre_backlog_seek_fires_in_production_path
+      description: Production path — a real passthrough hub whose backlog has evicted its earliest frames advertises a non-zero BacklogFloor; a real follower forwards it (earliest_buffered_byte > 0); scrubbing to a moment older than the floor raises pending_seek and the real dispatch_recording_seek issues the M13 seek RPC against a real rest-server and renders the historical grid.
+      status: passing
+      file: crates/ah-cli/tests/session_view_pre_backlog_seek.rs
+    - test_name: test_session_backlog_earliest_raw_offset_tracks_eviction
+      description: The passthrough backlog advertises the recording-byte offset of the earliest surviving byte, advancing it as frames evict (control frames add 0); the floor equals the sum of evicted raw PTY bytes.
+      status: passing
+      file: crates/ah-recorder/src/passthrough_recorder.rs
+    - test_name: server_to_follower_round_trip_all_variants
+      description: The new ServerToFollower::BacklogFloor frame round-trips over the wire; a companion assertion in typed_encoder_matches_task_manager_message_encoder + pre_refactor_bytes_decode_to_typed_frames proves it is byte-identical to the raw TaskManagerMessage::BacklogFloor(u64) encoding (backward-compatible SSZ union append).
+      status: passing
+      file: crates/ah-passthrough-protocol/src/lib.rs
+
+*** Outstanding Tasks
+    All four deliverables are met, wired into the shipping =ah session view= launch
+    path, and green — including the pre-backlog seek, which now fires in the
+    production binary (the passthrough advertises its backlog floor via the new
+    =ServerToFollower::BacklogFloor= frame and the follower raises
+    =earliest_buffered_byte= to it). No outstanding M14 tasks remain.
+
+    - (Resolved) **Wire =earliest_buffered_byte= to the follower's real backlog
+      floor.** Previously =handle_session_view= hardcoded =earliest_buffered_byte =
+      0=, so the =moment.anchor_byte < earliest_buffered_byte= guard never fired.
+      Closed by option (a) from the original note: the passthrough now tells the
+      follower the absolute recording-byte offset of the earliest byte in the
+      replayed backlog. =SessionBacklog= tracks that offset in the same PTY-`Data`
+      coordinate as a moment's =anchor_byte= (summing evicted =PtyData= raw byte
+      counts; control frames contribute 0), =serve_follower= emits it first on
+      attach as =ServerToFollower::BacklogFloor=, the follower forwards it over
+      =FollowerOptions::backlog_floor_tx=, and the viewer loop applies it via
+      =set_earliest_buffered_byte=. Existing followers (=ah show-sandbox-execution=)
+      tolerate the frame (ignored as a non-output control frame). Proven end-to-end
+      by =pre_backlog_seek_fires_in_production_path=.
+
+** M15: Executor Delegation for Not-Locally-Held Recordings
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M13
+   :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Following a Session: Leader Fast-Path vs Follower RPCs"]], [[file:Executor-Enrollment.md][Executor-Enrollment.md]], [[file:Auto-Daemonization.md][Auto-Daemonization.md]]
+   :END:
+
+*** Goal
+    Make the M13 RPCs correct when the server does **not** hold the authoritative or
+    still-live recording for a session — i.e. the session's executor (the leader's
+    daemon, possibly on another machine) is the source of truth. The server
+    **delegates** the moment-index / seek / history RPC to that executor over the
+    session-routing / enrollment channel and relays the answer, so a follower on
+    machine B correctly scrubs a session whose leader is machine A.
+
+*** Deliverables
+    - [X] The recording RPC handlers resolve the session's executor via the existing
+      routing (Executor-Enrollment); when the local aggregated recording is absent or
+      lags the live tail, forward the RPC to the executor's daemon and relay the
+      response, rather than answering from a stale/partial local copy. The
+      =LocalRecording::NotHeld= 404 seam is replaced with the exact
+      =get_session_diff= dispatch shape — =ExecutorSessionRouter::route_session= →
+      presence-gated =resolve_executor_dispatch= → typed pull-RPC client
+      (=TypedPullClient::recording_moments/recording_seek/recording_history= over
+      =ExecutorPullClient=) → =map_pull_error= / =executor_unreachable_response=. A
+      genuine 404 is returned only when there is no route AND no local recording.
+      (=crates/ah-rest-server/src/handlers/recording_rpc.rs= =try_delegate_recording=;
+      new =PullRpcRequest::{GetRecordingMoments,RecordingSeek,GetRecordingHistory}= +
+      =RecordingRpcPayload= in =crates/ah-executor-control-proto/src/lib.rs=; typed
+      client methods in =crates/ah-rest-server/src/executor_routing.rs=.)
+    - [X] The executor (leader daemon) exposes the same moment-index / seek /
+      history handlers over its control surface so the delegated call reuses one
+      implementation (the M13 handler runs on whichever node holds the recording).
+      The delegated pull-RPC re-enters the SAME M13 read+replay+render code via the
+      shared render entry points (called by the local fast path and by the
+      executor-side =LocalServices::{get_recording_moments,recording_seek,
+      get_recording_history}= dispatch arms in
+      =crates/ah-cli/src/server/pull_rpc_dispatcher.rs=) — no forked second renderer.
+      **Production render wiring is now complete.** The renderer was made
+      path-agnostic — new =render_moment_index_from_file= / =render_seek_from_file= /
+      =render_history_from_file= entry points take the recording file path directly
+      (=crates/ah-rest-server/src/handlers/recording_rpc.rs=), keeping the front-door
+      =render_*_from_dir= convention (=<dir>/<session_id>/recording.ahr=) unchanged.
+      The real production executor daemon impl =InVmLocalServices= (which already
+      implements =get_session_diff= / =get_session_logs= / =read_session_file= for
+      real) now overrides all three recording methods, running the shared renderer
+      against the executor's on-disk recording at
+      =pick_recordings_dir(session_id)/events.ahr= — the file the in-VM
+      =PassthroughRecorder= actually writes — and returns a real =RecordingRpcPayload=
+      (the =not_implemented= default is gone in production). **Seek and history render
+      real content end-to-end in production** (they need only PTY =RecData= /
+      =RecResize= records, which the in-VM =events.ahr= contains). **The
+      recorder-side gap is now closed by M16 part A:** the in-VM
+      =PassthroughRecorder= emits terminal =RecSnapshot= records into =events.ahr=
+      — its =run_spawned= select loop now consumes a snapshot-moment channel fed by
+      the in-VM =AgentFsSnapshotTrigger= (one correlated terminal moment per AgentFS
+      filesystem snapshot, anchored at the current PTY byte offset, fs id encoded in
+      the label). So a delegated moment-index RPC for an in-VM session returns a
+      NON-empty, FS-correlated index and seek-by-moment resolves. (See M16 part A;
+      proven by =m15_dispatch_renders_recording_rpcs_from_in_vm_events_ahr=, which now
+      asserts a non-empty correlated moment.)
+    - [X] Freshness policy: define when the server answers from its own aggregate vs
+      delegates (e.g. finalized recording → local; live/unfinalized → delegate), and
+      make it observable/testable. Explicit predicate =answer_from_local_aggregate= /
+      =recording_finalized_locally=: answer locally only when the recording is held
+      AND =recordings_index.finalized= is set; a not-held or still-live/unfinalized
+      recording defers to the executor's live tail. Directly asserted by
+      =test_moment_index_prefers_local_aggregate_when_finalized= (zero delegation).
+
+*** Verification
+    - test_name: test_seek_delegates_to_executor_when_not_held_locally
+      description: A follower's seek-at-moment for a session whose recording is not held by the front-door server is delegated to the session's executor and the executor-rendered state is relayed back.
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_recording_delegation_m15.rs
+    - test_name: test_moment_index_prefers_local_aggregate_when_finalized
+      description: For a finalized session whose recording the server holds, the moment-index RPC is answered locally with no executor delegation.
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_recording_delegation_m15.rs
+    - test_name: m15_dispatch_renders_recording_rpcs_from_in_vm_events_ahr
+      description: Drives the real pull_rpc_dispatcher::dispatch entry against the real InVmLocalServices with a real on-disk in-VM-layout recording (events.ahr, PTY Data + Resize records plus a correlated RecSnapshot under pick_recordings_dir). Asserts the executor renders REAL content — history returns the recording's real Data bytes at real offsets, seek renders a real terminal grid matching a local TerminalState replay oracle (not a stub echo, not empty), and (M16 part A) the moment index is NON-empty with the correlated AgentFS fs_snapshot_id. Also asserts a missing recording maps to not_found.
+      status: passing
+      file: crates/ah-cli/src/server/in_vm_local_services.rs
+
+*** Outstanding Tasks
+    - The executor-side render is wired and functional in production for seek +
+      history + moment index
+      (=InVmLocalServices::{get_recording_moments,recording_seek,get_recording_history}=
+      in =crates/ah-cli/src/server/in_vm_local_services.rs= call the shared
+      =render_*_from_file= entry points against
+      =pick_recordings_dir(session_id)/events.ahr=). The previously-tracked
+      recorder-side gap — the in-VM =PassthroughRecorder= not emitting terminal
+      =RecSnapshot= records — is **closed by M16 part A**: the recorder now writes a
+      correlated =RecSnapshot= per AgentFS filesystem snapshot, so a delegated
+      moment-index RPC returns a NON-empty, FS-correlated index and seek-by-moment
+      resolves. No remaining recorder-side gap for M15.
+
+** M16: Filesystem-Moment Integration and Seek Control (Optional)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M14
+   :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"Read-Only Viewer" / §"Relationship to Branch/Snapshot Sharing"]], [[file:ah-agent-record.md][ah-agent-record.md]]
+   :END:
+
+*** Goal
+    Tie terminal snapshot-moment scrubbing to the AgentFS filesystem-snapshot
+    (=/snapshots=) surface so that seeking a moment can also preview/restore the
+    filesystem state at that moment, and expose a follower **seek control** — folding
+    in the M4 "completed-view seek control" follow-up. Optional / lower priority than
+    M13–M15.
+
+*** Deliverables
+    - [X] In-VM terminal-moment emission correlated to AgentFS snapshots (part A —
+      also closes the M15 recorder-side gap). When the in-VM
+      =AgentFsSnapshotTrigger::on_file_written= captures an AgentFS filesystem
+      snapshot (=snapshot_now= succeeds), it now emits one correlated terminal
+      =RecSnapshot= into the MAIN =events.ahr= at the current PTY byte anchor, with
+      the AgentFS snapshot id encoded in the moment label. Wiring: a
+      =tokio::mpsc= channel from the trigger to the in-VM =PassthroughRecorder=
+      (=RecorderSnapshotMoment= sink on =AgentFsSnapshotTrigger=; new
+      =PassthroughRecorder::set_snapshot_receiver= + a =run_spawned= select arm that
+      calls =process_snapshot_event_with_correlation=). Granularity: one terminal
+      moment per AgentFS snapshot (same gating as the existing SC31 snapshot cadence).
+      The host/leader recorder is unchanged (sink stays =None=). Label convention:
+      =encode_fs_snapshot_moment_label= / =decode_fs_snapshot_moment_label= in
+      =crates/ah-rest-api-contract/src/types.rs=.
+    - [X] Correlate a terminal moment (M13) with the AgentFS filesystem snapshot so a
+      follower seeking a moment can also browse the tree / diff at that moment via the
+      existing =/sessions/{id}/snapshots= + =/diff= endpoints. The M13 moment-index
+      renderer decodes the label into a new optional
+      =RecordingMoment.fs_snapshot_id= (backward-compatible), carried on the moment
+      index and the seek response's =moment=. The native follower viewer surfaces the
+      correlation (=SessionViewerViewModel::set_moment_fs_correlation= /
+      =resolve_fs_snapshot_for_moment= / =current_fs_snapshot_id=), resolving the
+      exact-anchor correlation or the nearest by anchor/timestamp so the follower's
+      browse/diff targets that AgentFS snapshot id.
+    - [X] A follower seek control (timeline scrubber) in the native follower viewer,
+      consuming the M13/M14 moment index — closing the M4 deferred "completed-view
+      seek control". =SessionViewerViewModel::seek_control_to_index/backward/forward=
+      drive the timeline over the existing M14 =navigate_*= + =pending_seek= /
+      =scrub_grid= machinery (keyboard-driven, works in live and review modes without
+      first arming the task entry); =seek_scrubber()= exposes the position/label the
+      viewer renders as a scrubber header above the seeked grid. (The read-only WebUI
+      viewer is not part of this native-TUI change; see Outstanding Tasks.)
+
+*** Verification
+    - test_name: test_moment_correlates_with_filesystem_snapshot
+      description: A real AgentFS snapshot is created for a session; the recording's terminal moment is labeled with that id exactly as the in-VM recorder now writes it; the M13 moment-index and seek RPCs surface the correlated fs_snapshot_id, and the follower browses (GET /snapshots/{id}) and diffs (/snapshots/{id}/diff) targeting the resolved id.
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_recording_rpc_m13.rs
+    - test_name: test_follower_seek_control_scrubs_timeline
+      description: The follower seek control scrubs through the real M13 moment index over an in-process rest-server; landing on successive older moments raises real pre-backlog seek RPCs and the rendered grids change (earlier moment shows strictly less content); the scrubber label advances 3/3 → 2/3 → 1/3.
+      status: passing
+      file: crates/ah-tui/tests/session_follow_scrubbing.rs
+    - test_name: passthrough_recorder_writes_correlated_snapshot_moment
+      description: Part A recorder proof — an externally-injected snapshot-moment is written by the in-VM PassthroughRecorder into the MAIN events.ahr as a RecSnapshot correlated (via the encoded label) with its AgentFS snapshot id, anchored at the current PTY byte offset.
+      status: passing
+      file: crates/ah-recorder/src/passthrough_recorder.rs
+    - test_name: agentfs_snapshot_trigger_emits_correlated_terminal_moment
+      description: Part A trigger proof — AgentFsSnapshotTrigger::on_file_written emits a correlated terminal snapshot-moment to the recorder channel with the AgentFS snapshot id encoded in the label.
+      status: passing
+      file: crates/ah-cli/src/server/in_vm_local_services.rs
+    - test_name: test_webui_recording_moments_map_to_scrubber_timeline
+      description: WebUI parity (Option B bindings) — the hand-written recording-RPC bindings fetch the M13 moment index and map it onto the generic SessionTimelineScrubber timeline model carrying the fsSnapshotId correlation; moment→AgentFS-snapshot resolution mirrors the native viewer (exact PTY anchor first, else nearest by anchor/timestamp), and folding a seek response yields the seeked grid plus the resolved FS snapshot (and its diff base) to browse.
+      status: passing
+      file: webui/shared/src/viewmodel/recording-seek-vm.test.ts
+    - test_name: test_webui_follower_scrubs_and_browses_fs_moment
+      description: WebUI read-only follower interaction — scrubbing the SharedSessionTimeline to a moment issues the seek RPC (mocked at the boundary) and renders the returned terminal grid; for a moment correlated with an AgentFS filesystem snapshot the viewer exposes a browse/diff affordance targeting the correct snapshot id and diffs it (against the previous correlation) through the shared DiffViewer.
+      status: passing
+      file: webui/app/src/components/task-details/__tests__/SharedSessionTimeline.test.tsx
+
+*** Outstanding Tasks
+    - RESOLVED (webui-follower-seek-control): the seek control and the moment↔FS
+      correlation are now delivered for the **read-only WebUI viewer** at parity
+      with the native follower. =SharedSessionTimeline= (webui/app) feeds the M13
+      moment index into the reused =SessionTimelineScrubber=; a moment click
+      raises the seek RPC and renders the returned grid; a moment correlated with
+      (or resolved to the nearest) AgentFS snapshot exposes a browse/diff
+      affordance that reuses the existing =/snapshots/{id}/diff= consumption via
+      =DiffViewer=. Because the M13 recording RPCs are deliberately absent from
+      the published OpenAPI schema (a cross-repo publication boundary), the WebUI
+      binds them with hand-written typed fetch bindings
+      (=webui/shared/src/lib/recording-api.ts=, mirror types incl.
+      =fsSnapshotId=) plus a pure seek/resolution ViewModel
+      (=webui/shared/src/viewmodel/recording-seek-vm.ts=) rather than
+      regenerating the sibling public-repo client. The nearest-by-anchor/timestamp
+      resolution mirrors =resolve_fs_snapshot_for_moment=.
+    - RESOLVED (webui-shared-snapshot-browser): the final slice — the **full-tree
+      =SnapshotBrowser= in the read-only WebUI viewer** — is delivered.
+      =SharedSessionTimeline= now also fetches the session-wide fs-snapshot list
+      (=apiClient.listSessionFsSnapshots= via a new =fetchFsSnapshots= boundary on
+      =SharedSessionRecordingBoundary=, wired in =shared/[id].tsx=), maps it onto
+      the =SnapshotBrowser= =snapshots= prop with the extracted, drift-free
+      =sessionFsSnapshotsToBrowserSnapshots= / =sessionFsSnapshotsToProviderStatus=
+      helpers (=webui/shared/src/viewmodel/snapshot-vm.ts=, now also consumed by
+      the authenticated Task Details viewer in =tasks/[id].tsx= so both viewers
+      map identically), and mounts the full-tree browser at the scrubbed moment
+      with =currentSnapshotId= bound to that moment's resolved =fsSnapshotId= — so
+      scrubbing highlights the snapshot as the "Current" tree node. It
+      *complements* (does not replace) the single-moment =DiffViewer=: the tree
+      gives whole-session context, the diff gives the file changes. Strictly
+      read-only — the browser is mounted =readOnly= (a new prop that suppresses
+      the per-snapshot "Create Branch" button while keeping the branch-point badge
+      for context) with no =onCreateBranch=/=onReclaim=/=onFootprintChange= and no
+      =recordedChanges=/=footprint= data, so the reclamation surface never renders
+      and the shared viewer gains no write action. Covered by
+      =snapshot-vm.test.ts= (mapping/VM) and =SharedSessionTimeline.test.tsx=
+      (scrub → tree renders with the correct snapshot active and no create-branch
+      /reclaim affordance reachable). Minor additive follow-up: the shared browser
+      is mounted with =branches={[]}= (=listSessionFsSnapshots= returns no named-branch
+      list), so it renders no branch side-panel — branch *points* still badge from
+      =usedInBranches=. This is at exact parity with the authenticated Task Details
+      viewer, which also passes =branches={[]}=; populating a real branch side-panel
+      is a shared, pre-existing enhancement for both viewers, not an M16 gap.
+    - The correlated terminal moment carries the AgentFS snapshot id via the
+      moment **label** (the =RecSnapshot= binary record has no dedicated string
+      slot); =encode/decode_fs_snapshot_moment_label= own that convention. If a
+      future AHR format revision adds a first-class correlation field, the
+      encode/decode helpers are the single place to migrate.
+
+** M17: Terminal Join
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M6 M8 M9 M12
+   :related_spec: [[file:Session-Sharing.md][Session-Sharing.md §"CLI/TUI — ah session join"]], [[file:CLI.md][CLI.md §"ah session join"]], [[file:Handling-AH-URL-Scheme.md][Handling-AH-URL-Scheme.md §"agent-harbor://shared"]]
+   :END:
+
+*** Goal
+    Bring the WebUI joiner to the terminal: the receiving counterpart to M12's
+    =ah session share=. A share minted anywhere — a WebUI permalink, an
+    =agent-harbor://shared= deep-link, or a bare id + =--token=/=--server= — can be
+    *opened* from a terminal with =ah session join=, and the =agent-harbor://shared=
+    URL scheme routes to that joiner (including through =ah open=). Reuse — do not
+    re-implement — the M5 origin resolution, the M6 capability-token/permalink model,
+    and the M8/M9 drive/suggest server surface; only the terminal joiner presentation
+    and the URL-scheme routing are new. No new REST surface or token model.
+
+*** Deliverables
+    - [X] =parse_ah_scheme_share= / =parse_permalink= in =crates/ah-rest-api-contract=
+      (=src/sharing.rs=): pure parsers for the WebUI permalink
+      (=<origin>/s/<id>?st==) and the =agent-harbor://shared/<id>?st=<token>[&host=<origin>]=
+      deep-link (optional =host== origin, validated as an absolute origin), plus the
+      joiner response DTOs (=SharedViewDescriptor=, =DriveJoinResponse=,
+      =DriveMessageResponse=) and the =GranteeIdentity= header seam.
+    - [X] =RestClient= joiner methods (=crates/ah-rest-client=): =resolve_shared= /
+      =resolve_shared_as= (token → scoped descriptor, with the grantee identity so
+      =descriptor.mode= reflects the effective capability), =stream_shared_events=
+      (auth-free =/s/<id>?st== SSE replay-then-live), =join_shared= (drive roster
+      registration), =drive_shared= (attributed steering), and the suggest enqueue.
+    - [X] =ah session join <TARGET>= command in =crates/ah-cli=
+      (=src/session_cmd.rs=, =src/session_join.rs=): the liberal front door. A pure
+      =classify_target= disambiguates the positional target into a WebUI permalink /
+      =agent-harbor://= link / bare id+=--token= / local name-or-id. A =LocalSession=
+      classification dispatches down the *unchanged* =ah session view <ID>= follower
+      path (local-first); a =RemoteShare= resolves the token and renders the
+      live/replay stream in the Agent Activity viewer — read-only for =view=, the
+      approval-queue composer for =suggest= (=POST .../suggestions=, delivered only
+      after approval), attributed steering for =drive= (roster register + =POST
+      .../drive=). =--mode= is a hint only (the resolved descriptor wins);
+      =--read-only= only downgrades; =--as <user>= sets the attributing =ah_user_id=
+      (single-user OSS default is fully authorized so a =drive= link drives out of the
+      box).
+    - [X] =agent-harbor://shared/…= routing in =ah open=
+      (=crates/ah-cli/src/open.rs=): the =shared/= action is detected (parsed scheme +
+      =shared= authority) BEFORE the generic host/token refusal and routed to the
+      joiner via =session_cmd::join_from_open_url= (a thin shared entry that builds the
+      equivalent =ah session join <url>= invocation and dispatches through the same
+      =handle_session_join= flow). The origin comes from the link's =host== param, else
+      the configured =remote-server=; when neither resolves, a clear "no server origin"
+      error. Every *other* agent-harbor action keeps the unchanged local-only refusal
+      for host/token URLs — the =shared/= action is the only one that gains
+      cross-machine support.
+
+*** Verification
+    - test_name: parse_ah_scheme_share_with_and_without_host
+      description: The =agent-harbor://shared/<id>?st=<token>[&host=<origin>]= parser yields the session id + token and the normalized =host== origin when present (=None= when omitted); malformed / missing-token / bad-session-id inputs error.
+      status: passing
+      file: crates/ah-rest-api-contract/src/sharing.rs
+    - test_name: classify_ah_scheme_with_host
+      description: =classify_target= routes an =agent-harbor://shared= link to a =RemoteShare= with =base_url= from the link's =host==, falling back to =--server= when the link omits it.
+      status: passing
+      file: crates/ah-cli/src/session_join.rs
+    - test_name: shared_action_links_route_to_the_joiner
+      description: =is_ah_shared_link= recognizes the =shared/= action (with a host, a bare token, or neither) for joiner routing while non-=shared/= agent-harbor actions — even those carrying a token/host query param — stay local.
+      status: passing
+      file: crates/ah-cli/src/open.rs
+    - test_name: shared_link_with_host_routes_to_joiner_and_reaches_network
+      description: =ah open vim agent-harbor://shared/<id>?st=<tok>&host=<unreachable>= reaches the joiner's network resolve path (fails with "could not reach the shared session"), NOT the generic host/token "not supported locally" bail — proving =ah open= routes the =shared/= action to =ah session join=.
+      status: passing
+      file: crates/ah-cli/tests/open_shared_routing.rs
+    - test_name: non_shared_token_url_still_refused_locally
+      description: A non-=shared/= agent-harbor action carrying a =?token== (and, separately, a =?host==) still hits the unchanged local-only refusal — the bail was carved out for =shared/= only, not broadened.
+      status: passing
+      file: crates/ah-cli/tests/open_shared_routing.rs
+    - test_name: client_resolves_and_streams_a_view_share
+      description: Against the live in-process rest-server, =resolve_shared= returns the scoped =SharedViewDescriptor= and =stream_shared_events= yields the seeded session events over the =/s/<id>?st== permalink route.
+      status: passing
+      file: crates/ah-rest-server/tests/session_join_client_stage1.rs
+    - test_name: drive_joiner_registers_and_delivers_attributed
+      description: A =drive= token registers on the roster (=join_shared=, join announcement emitted) and =drive_shared= delivers an attributed (=[from: X (guest)]=) message that the agent sees.
+      status: passing
+      file: crates/ah-rest-server/tests/session_join_client_stage4.rs
+    - test_name: suggest_joiner_enqueues_pending_not_delivered
+      description: A =suggest= token enqueues a proposal (pending in the approval queue) that is NOT delivered to the agent until the owner approves — moderated driving, distinct from drive.
+      status: passing
+      file: crates/ah-rest-server/tests/session_join_client_stage4.rs
+    - test_name: shared_view_deps_are_read_only_no_native_with_banner
+      description: A =view= (or =--read-only=) join builds read-only viewer deps — no native view, a passive "viewing …" banner, no composer.
+      status: passing
+      file: crates/ah-tui/tests/shared_view_join.rs
+    - test_name: shared_suggest_and_drive_deps_enable_composer_and_route_input
+      description: A =suggest= / =drive= join enables the structured composer and routes each composed prompt to the input-dispatch path (suggest → approval queue, drive → attributed steering).
+      status: passing
+      file: crates/ah-tui/tests/shared_view_join.rs
+    - test_name: permalink_classifies_to_remote_share
+      description: =ah session join <permalink>= classifies a full WebUI permalink to a =RemoteShare= with the permalink's origin, session id, and token.
+      status: passing
+      file: crates/ah-cli/tests/session_join.rs
+    - test_name: remote_share_target_reports_unreachable_server
+      description: =ah session join <permalink>= against an unreachable host fails fast with a clear "could not reach the shared session" error and a non-zero exit — never a silent success or a hang.
+      status: passing
+      file: crates/ah-cli/tests/session_join.rs
+    - test_name: e2e_cli_minted_link_joined_in_tui
+      description: A link minted via =ah session share= is resolved + streamed by the joiner over the same =/s/<id>?st== route — proving the mint and join ends agree on the M5/M6 surface with no divergent link shape.
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_cli_tui_m12.rs
+
+*** Outstanding Tasks
+    - The joiner consumes only the existing M5 origin resolution, the M6 token/
+      permalink model, and the M8/M9 drive/suggest surface; no new REST surface or
+      token model is introduced. The grantee identity rides the same =x-ah-*= header
+      seam the WebUI joiner uses; real RBAC identity (an authenticated, org-role-bound
+      person) arrives with the org-context resolver ([[file:Organizational-Context.md][Organizational Context]], M3), at which
+      point =effective_capability= caps under-authorized grantees at =suggest=/=view=.
+      Until then the single-user OSS default is fully authorized locally, so a =drive=
+      link drives out of the box.
+    - The =view= join renders in the Agent Activity viewer, which is TTY-bound; the
+      =ah open= routing tests therefore assert at the routing level (the joiner's own
+      network/no-origin errors vs. the local-only refusal) rather than driving the
+      interactive viewer.
 
 * References
   - [[file:Multi-Participant-Sessions.md][Multi-Participant Sessions]]

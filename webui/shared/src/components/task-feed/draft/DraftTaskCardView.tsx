@@ -171,26 +171,28 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
           </div>
         </div>
 
-        {/* Branch badge-style selector */}
-        <div class="flex items-center">
-          <div class="bg-surface-hover/80 rounded-md border border-bdr flex items-center h-7">
-            <span class="px-1.5 py-1 flex items-center gap-1 text-brand border-r border-bdr">
-              <Icon variant="book" size="xs" />
-            </span>
-            <TomSelectComponent
-              id="branch-select"
-              items={props.availableBranches}
-              selectedItem={props.selectedBranch}
-              onSelect={props.onBranchChange}
-              getDisplayText={(branch: string) => branch}
-              getKey={(branch: string) => branch}
-              getSearchTokens={(branch: string) => [branch.replace(/[^a-z0-9]/gi, '')]}
-              placeholder="Branch"
-              class="w-24 border-0 bg-transparent text-[10px]"
-              testId="branch-selector"
-            />
+        {/* Repository-free tasks have no branch to select. */}
+        <Show when={props.selectedRepository?.mode !== 'none'}>
+          <div class="flex items-center">
+            <div class="bg-surface-hover/80 rounded-md border border-bdr flex items-center h-7">
+              <span class="px-1.5 py-1 flex items-center gap-1 text-brand border-r border-bdr">
+                <Icon variant="book" size="xs" />
+              </span>
+              <TomSelectComponent
+                id="branch-select"
+                items={props.availableBranches}
+                selectedItem={props.selectedBranch}
+                onSelect={props.onBranchChange}
+                getDisplayText={(branch: string) => branch}
+                getKey={(branch: string) => branch}
+                getSearchTokens={(branch: string) => [branch.replace(/[^a-z0-9]/gi, '')]}
+                placeholder="Branch"
+                class="w-24 border-0 bg-transparent text-[10px]"
+                testId="branch-selector"
+              />
+            </div>
           </div>
-        </div>
+        </Show>
 
         {/* Model badge-style selector */}
         <div class="flex items-center">

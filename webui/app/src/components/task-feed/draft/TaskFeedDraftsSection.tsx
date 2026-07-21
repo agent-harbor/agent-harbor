@@ -6,15 +6,28 @@
 import { For, Show } from 'solid-js';
 
 import { DraftTaskCard } from './DraftTaskCard';
+import { NO_REPOSITORY } from './draftCardUtils';
 import { useDrafts } from '../../../contexts/DraftContext';
 
-export const TaskFeedDraftsSection = () => {
+type TaskFeedDraftsSectionProps = {
+  availableModels: string[];
+};
+
+export const TaskFeedDraftsSection = (props: TaskFeedDraftsSectionProps) => {
   const { drafts } = useDrafts();
 
   return (
     <Show when={drafts().length > 0}>
       <div class="space-y-3">
-        <For each={drafts()}>{draft => <DraftTaskCard draft={draft} />}</For>
+        <For each={drafts()}>
+          {draft => (
+            <DraftTaskCard
+              draft={draft}
+              availableRepositories={[NO_REPOSITORY]}
+              availableModels={props.availableModels}
+            />
+          )}
+        </For>
       </div>
     </Show>
   );

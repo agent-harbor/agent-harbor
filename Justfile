@@ -1245,25 +1245,22 @@ capture-agent-request-fixtures:
         --out "{{root-dir}}/agent-requests"
 
 # Multi-Version-Agent-Compatibility M5: canonicalise the recorded tool
-# definitions of one specific installed agent version into
+# definitions of one specific agent version into
 # agent-requests/<tool>/<version>/tools.json.
 #
-# tool must be one of: claude-code, codex.
-# The recorder verifies <InstallRoot>/<tool>/<version>/ exists (via M2's
-# AH_INSTALLED_{CLAUDE_CODE,CODEX}_VERSIONS env, or the WINDOWS_DIY_INSTALL_ROOT
-# fallback) and then canonicalises the recorded corpus entry at
+# This is a single-fixture replay through the ONE corpus-refresh tool
+# (`capture-agent-request-fixtures`), which canonicalises the recorded corpus
+# entry at
 # crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/<tool>/<version>/
-# request.json into the git-tracked archive with an atomic tempfile+rename.
-# When no request body exists yet, the recorder prints a manual-capture
-# recipe (see docs/contributors/recording-agent-archives.md) and exits
-# non-zero.  Idempotent: two consecutive runs against the same input
-# produce byte-identical output.
-[doc('Record a per-version agent-requests archive: just record-agent-archive <claude-code|codex> <version>')]
+# request.json into the git-tracked archive. Idempotent: two consecutive runs
+# against the same input produce byte-identical output. When no request body
+# exists yet, capture one first (see docs/contributors/recording-agent-archives.md).
+[doc('Record a per-version agent-requests archive: just record-agent-archive <tool> <version>')]
 record-agent-archive tool version:
-    {{CARGO_DEBUG_ENV}} cargo run --release -p ah-agent-archive-recorder --bin ah-agent-archive-recorder -- \
-        "{{tool}}" "{{version}}" \
-        --output-dir "{{root-dir}}/agent-requests" \
-        --corpus-dir "{{root-dir}}/crates/llm-api-proxy/tests/fixtures/recorded-agent-requests"
+    {{CARGO_DEBUG_ENV}} cargo run -p llm-api-proxy --bin capture-agent-request-fixtures -- \
+        --corpus "{{root-dir}}/crates/llm-api-proxy/tests/fixtures/recorded-agent-requests" \
+        --out "{{root-dir}}/agent-requests" \
+        --agent "{{tool}}" --version "{{version}}"
 
 # ── Windows Sandbox Test Targets ──────────────────────────────────────
 # These targets exercise the Windows sandbox stack specifically.
@@ -1790,6 +1787,69 @@ lint-milestone-files:
 #   (b) drop the version from the plural lists in both files.
 check-agent-archive-coverage:
     python3 "{{root-dir}}/scripts/check-agent-archive-coverage.py"
+
+# Agent-Test-Matrix-Completion M2/M7: emit the AH_INSTALLED_<AGENT>_VERSIONS
+# values CI exports before running the per-version session-file agreement
+# matrices, for EVERY auto-tracked agent (claude-code, codex, goose, opencode,
+# gemini, qwen, copilot). Realizes every in-window version of every agent from
+# the `.#agentVersionMatrix` build — equivalently the individual
+# `<slug>-versions.<ver>` outputs — and prints a `;`-joined list of per-version
+# Nix store paths per agent as a shell `export` line. The interactive dev shell
+# intentionally does NOT export these (agent binaries are tens/hundreds of MB
+# each, ~150 versions across all agents), so CI runs
+# `eval "$(just agent-matrix-env)"` to populate them on demand.
+#
+# Per-platform reality: github-release agents (goose/opencode/copilot) only
+# expose versions whose CURRENT-platform asset is recorded in
+# nix/agent-versions.nix, so the version keys come from each `<slug>-versions`
+# attrset actually present on THIS platform (not the full declared list).
+#
+# COST: the first `nix build .#agentVersionMatrix` realizes every rolling-window
+# agent binary for this platform (cache hits when the Cachix cache is warm; a
+# cold run downloads/builds all of them — this is why it is a CI-only step, not
+# a dev-shell export).
+#
+# Usage in CI:
+#   eval "$(just agent-matrix-env)"
+#   just test-rust-package acp-client-runs-scenario -E 'test(session_file_agreement_)'
+agent-matrix-env:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    sys="$(nix eval --raw --impure --expr 'builtins.currentSystem')"
+    prefix=".#legacyPackages.${sys}"
+    # Realize the FULL per-version matrix once so every per-agent/version store
+    # path resolved below is already built (subsequent per-version `nix build`
+    # calls become cache hits). This is the heavy step.
+    nix build --no-link "${prefix}.agentVersionMatrix"
+    # env-var suffix -> the top-level `<slug>-versions` attrset whose keys are
+    # the versions actually buildable on THIS platform.
+    agents=(
+        "CLAUDE_CODE:claude-code-versions"
+        "CODEX:codex-versions"
+        "GOOSE:goose-versions"
+        "OPENCODE:opencode-versions"
+        "GEMINI:gemini-versions"
+        "QWEN:qwen-versions"
+        "COPILOT:copilot-versions"
+        "AMP:amp-versions"
+        "CURSOR:cursor-versions"
+        "GROK:grok-versions"
+    )
+    for entry in "${agents[@]}"; do
+        suffix="${entry%%:*}"
+        attr="${entry#*:}"
+        mapfile -t vers < <(nix eval --json "${prefix}.${attr}" \
+            --apply 'builtins.attrNames' \
+            | python3 -c 'import json,sys; [print(v) for v in json.load(sys.stdin)]')
+        paths=()
+        for v in "${vers[@]}"; do
+            p="$(nix build --no-link --print-out-paths \
+                "${prefix}.${attr}.\"${v}\"")"
+            paths+=("$p")
+        done
+        joined="$(IFS=';'; printf '%s' "${paths[*]}")"
+        printf 'export AH_INSTALLED_%s_VERSIONS=%s\n' "${suffix}" "${joined}"
+    done
 
 # Build cgroup enforcement test binaries (fork_bomb, memory_hog, cpu_burner, test_orchestrator)
 build-cgroup-test-binaries:
@@ -2912,6 +2972,10 @@ test-webui-embedded-assets-release: webui-build-csr
     @echo "Running embedded assets smoke test..."
     AH_BINARY=target/release/ah ./scripts/test-webui-embedded-assets.sh
 
+# Validate the explicit, WebUI-only Cloudflare Pages production dispatch.
+test-production-webui-deploy-workflow:
+    @"{{root-dir}}/tests/production-webui-deploy-workflow-test"
+
 # Run all Electron GUI checks (lint, type-check)
 electron-check:
     just electron-lint
@@ -3271,7 +3335,7 @@ deploy-fskit-extension-dev:
     @echo "📋 FSKit Extension Deployment Complete!"
     @echo ""
     @echo "🔄 Restarting fskitd to clear extension blacklist..."
-    ./scripts/fskitd-kickstart.sh
+    ./scripts/restart-fskitd.sh
     @sleep 2
     @echo "🔧 Enabling FSKit extension..."
     cargo run -p ah-cli --bin ah -- system enable-extensions
@@ -3298,7 +3362,7 @@ deploy-fskit-extension:
     @echo "📋 FSKit Extension Deployment Complete!"
     @echo ""
     @echo "🔄 Restarting fskitd to clear extension blacklist..."
-    ./scripts/fskitd-kickstart.sh
+    ./scripts/restart-fskitd.sh
     @sleep 2
     @echo "🚀 Launching Agent Harbor..."
     open "/Applications/Agent Harbor.app"
@@ -4458,6 +4522,12 @@ test-durable-ha-pg *args:
         cargo nextest run \
             -E '(package(ah-local-db) & binary(/durable_execution_|test_postgres|scheduled_tasks_integration|executor_features|test_channel_messages|test_tenant/)) | (package(ah-cli) & binary(/durable_execution_|local_refresh_m8|remote_refresh_m9/))' \
             {{args}}
+
+# Credential-free hosted BYO executor gate: shared enrollment authority,
+# tenant-bound gateway placement, durable reconnect/failover, and real-PG
+# enrollment stores. This target deliberately strips cloud credentials.
+test-hosted-byo-executor-m7:
+    ./scripts/test-hosted-byo-executor-m7.sh
 
 # Run manual test of M12 basic execution environment
 # See scripts/test-m12-basic-execution.sh for details

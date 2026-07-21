@@ -179,6 +179,33 @@ pub enum PullRpcRequest {
         limit: Option<u32>,
     },
 
+    /// Session-Sharing M15: `GetRecordingMoments(session_id)` → the terminal
+    /// snapshot-moment index for a session whose `recording.ahr` is held on
+    /// the executor. Delegated by the front-door REST handler when it does not
+    /// hold the authoritative (still-live) recording locally. The response
+    /// body is the executor-rendered `RecordingMomentIndexResponse`, serialized
+    /// as JSON so this protocol crate need not depend on the REST contract.
+    GetRecordingMoments { session_id: String },
+
+    /// Session-Sharing M15: `RecordingSeek(session_id, request)` → the terminal
+    /// state (rendered grid) and/or minimal AHR event range at a given moment.
+    /// `request_json` carries the serialized `RecordingSeekRequest`.
+    RecordingSeek {
+        session_id: String,
+        /// Serialized `RecordingSeekRequest` (JSON) so the proto crate stays
+        /// free of the REST-contract dependency.
+        request_json: String,
+    },
+
+    /// Session-Sharing M15: `GetRecordingHistory(session_id, query)` → a bounded
+    /// AHR event range. `query_json` carries the serialized
+    /// `RecordingHistoryQuery`.
+    GetRecordingHistory {
+        session_id: String,
+        /// Serialized `RecordingHistoryQuery` (JSON).
+        query_json: String,
+    },
+
     /// `StreamSessionEvents(session_id)` — long-lived bidi stream. The
     /// dispatcher returns a `not_implemented` error in M15; the full
     /// streaming path is deferred to a follow-up.
@@ -310,6 +337,9 @@ impl PullRpcRequest {
             PullRpcRequest::ReadBranchFile { .. } => "read_branch_file",
             PullRpcRequest::WriteBranchFile { .. } => "write_branch_file",
             PullRpcRequest::GetSessionLogs { .. } => "get_session_logs",
+            PullRpcRequest::GetRecordingMoments { .. } => "get_recording_moments",
+            PullRpcRequest::RecordingSeek { .. } => "recording_seek",
+            PullRpcRequest::GetRecordingHistory { .. } => "get_recording_history",
             PullRpcRequest::StreamSessionEvents { .. } => "stream_session_events",
             PullRpcRequest::Heartbeat { .. } => "heartbeat",
             PullRpcRequest::Goodbye { .. } => "goodbye",
@@ -337,6 +367,12 @@ pub enum PullRpcResponse {
     BranchFile(BranchFilePayload),
     BranchFileWritten(BranchFileWrittenPayload),
     SessionLogs(SessionLogsPayload),
+    /// Session-Sharing M15: result of `GetRecordingMoments`.
+    RecordingMoments(RecordingRpcPayload),
+    /// Session-Sharing M15: result of `RecordingSeek`.
+    RecordingSeek(RecordingRpcPayload),
+    /// Session-Sharing M15: result of `GetRecordingHistory`.
+    RecordingHistory(RecordingRpcPayload),
     /// LR3: result of `ExecuteAgent`.
     AgentExited(AgentExitPayload),
     /// Durable-Execution-State-and-HA M5 (§4): a non-idempotent command whose
@@ -506,6 +542,24 @@ pub struct SessionLogEntry {
     pub timestamp_us: u64,
     pub kind: String,
     pub payload_b64: String,
+}
+
+/// Session-Sharing M15: result of the recording-scrubbing RPCs
+/// (`GetRecordingMoments` / `RecordingSeek` / `GetRecordingHistory`).
+///
+/// The executor renders the same M13 REST response the front-door handler
+/// would build if it held the recording locally, then serializes it into
+/// `body_json`. Carrying the body as an opaque JSON string keeps this
+/// protocol crate independent of `ah-rest-api-contract`; the relaying
+/// front-door handler parses `body_json` back into the typed contract shape
+/// (rewriting only the top-level `session_id` to the REST-facing id for
+/// parent-recording aliases, exactly as `GetSessionDiff` does).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecordingRpcPayload {
+    /// The executor-side session id the recording was read for.
+    pub session_id: String,
+    /// The executor-rendered M13 response body, serialized as JSON.
+    pub body_json: String,
 }
 
 /// Responder-side error envelope.

@@ -6,11 +6,20 @@
 import { describe, expect, it } from 'vitest';
 import { createPlatformContractAliases } from '../../../platform-contract-aliases';
 
+// Normalize a filesystem path to POSIX separators so `.endsWith('/foo/bar')`
+// works uniformly on Windows (where `resolve()` returns `\`-separated paths)
+// and on Unix. Without this the platform-contract mock predicate below
+// silently returned `true` for every path on Windows because the trailing
+// `/marketplace/index.ts` never matched `\marketplace\index.ts`.
+const toPosix = (p: string) => p.replace(/\\/g, '/');
+
 describe('createPlatformContractAliases', () => {
   it('keeps contract fallbacks for features missing from a partial platform checkout', () => {
     const aliases = createPlatformContractAliases('/platform/src', path => {
+      const posix = toPosix(path);
       return (
-        !path.endsWith('/marketplace/index.ts') && !path.endsWith('/viewmodel/marketplace-vm.ts')
+        !posix.endsWith('/marketplace/index.ts') &&
+        !posix.endsWith('/viewmodel/marketplace-vm.ts')
       );
     });
     const aliasedImports = aliases.map(alias => alias.find);

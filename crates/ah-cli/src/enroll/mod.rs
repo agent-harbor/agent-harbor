@@ -16,6 +16,7 @@ pub mod daemon_config;
 pub mod paths;
 
 use std::path::PathBuf;
+use std::{fs, io::Write};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
@@ -87,8 +88,19 @@ pub enum EnrollCommands {
 
 #[derive(Debug, Clone, Args)]
 pub struct InstallArgs {
+    /// HTTPS browser/API origin used to redeem the bootstrap token.
     #[arg(long)]
     pub remote_server: String,
+
+    /// Dedicated QUIC gateway URL (for hosted Agent Harbor this is
+    /// `https://exec.agent-harbor.com:443`).
+    #[arg(long)]
+    pub fleet_url: Option<String>,
+
+    /// Short-lived single-use token copied from the hosted executor setup UI.
+    /// It is written mode 0600 and redeemed by the enrollment daemon.
+    #[arg(long, env = "AH_EXECUTOR_BOOTSTRAP_TOKEN", hide_env_values = true)]
+    pub bootstrap_token: Option<String>,
 
     /// Logical name for this enrollment. Defaults to the URL host.
     #[arg(long)]
@@ -215,13 +227,24 @@ impl EnrollArgs {
 
 async fn run_install(paths: &paths::EnrollmentPaths, args: InstallArgs) -> Result<()> {
     let name = derive_name(&args)?;
+    if args.bootstrap_token.is_some()
+        && !matches!(args.identity_provider, CliIdentityProvider::Spiffe)
+    {
+        bail!("--bootstrap-token requires --identity-provider spiffe");
+    }
     let mut registry =
         EnrollmentRegistry::load_or_default(&paths.registry_path()).context("load registry")?;
+
+    let bootstrap_source = args
+        .bootstrap_token
+        .as_deref()
+        .map(|token| write_bootstrap_source(paths, &name, token))
+        .transpose()?;
 
     let entry = EnrollmentEntry {
         name: name.clone(),
         remote_server: args.remote_server.clone(),
-        fleet_url: None,
+        fleet_url: args.fleet_url.clone(),
         identity_provider: args.identity_provider.into(),
         identity_spiffe_socket: args.identity_spiffe_socket.clone(),
         identity_cert: args.identity_cert.clone(),
@@ -231,7 +254,7 @@ async fn run_install(paths: &paths::EnrollmentPaths, args: InstallArgs) -> Resul
         identity_vault_role: args.identity_vault_role.clone(),
         identity_vault_token: args.identity_vault_token.clone(),
         identity_exec_command: args.identity_exec_command.clone(),
-        bootstrap_source: None,
+        bootstrap_source,
         state: EnrollmentState::Active,
     };
 
@@ -254,6 +277,41 @@ async fn run_install(paths: &paths::EnrollmentPaths, args: InstallArgs) -> Resul
         name, action, args.remote_server
     ));
     Ok(())
+}
+
+fn write_bootstrap_source(
+    paths: &paths::EnrollmentPaths,
+    executor_id: &str,
+    token: &str,
+) -> Result<PathBuf> {
+    let dir = paths.per_enrollment_dir(executor_id);
+    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod 0700 {}", dir.display()))?;
+    }
+    let path = dir.join("bootstrap.json");
+    let tmp = dir.join(format!(".bootstrap.json.{}.tmp", uuid::Uuid::new_v4()));
+    let payload = serde_json::json!({
+        "vm_id": executor_id,
+        "enrollment": { "token": token },
+    });
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+    serde_json::to_writer(&mut file, &payload).context("serialize executor bootstrap payload")?;
+    file.write_all(b"\n").context("finish executor bootstrap payload")?;
+    file.sync_all().context("sync executor bootstrap payload")?;
+    fs::rename(&tmp, &path)
+        .with_context(|| format!("rename {} to {}", tmp.display(), path.display()))?;
+    Ok(path)
 }
 
 async fn run_list(paths: &paths::EnrollmentPaths) -> Result<()> {
@@ -527,7 +585,10 @@ fn println_line(line: &str) {
 #[cfg(test)]
 mod tests {
     use super::control_protocol::{EnrollmentStatus, EnrollmentStatusState};
-    use super::{format_enrollment_list_line, format_enrollment_status_line};
+    use super::{
+        format_enrollment_list_line, format_enrollment_status_line, write_bootstrap_source,
+    };
+    use crate::enroll::paths::EnrollmentPaths;
 
     #[test]
     fn enrollment_status_output_includes_last_error() {
@@ -553,5 +614,27 @@ mod tests {
             status_line.contains("enrollment response missing cert_pem"),
             "status output should expose the full failure context, got: {status_line}"
         );
+    }
+
+    #[test]
+    fn bootstrap_token_is_staged_outside_registry_with_private_permissions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = EnrollmentPaths {
+            state_dir: tmp.path().join("state"),
+            control_socket: tmp.path().join("control.sock"),
+        };
+        let path = write_bootstrap_source(&paths, "executor-a", "single-use-secret").unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["vm_id"], "executor-a");
+        assert_eq!(value["enrollment"]["token"], "single-use-secret");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
 }

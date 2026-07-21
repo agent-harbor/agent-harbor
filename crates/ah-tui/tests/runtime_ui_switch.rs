@@ -177,6 +177,15 @@ fn f4() -> KeyEvent {
     KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE)
 }
 
+fn turn_complete(input_tokens: u64, output_tokens: u64) -> ah_core::SessionEvent {
+    ah_core::SessionEvent::TurnComplete {
+        stop_reason: "end_turn".to_string(),
+        input_tokens,
+        output_tokens,
+        ts: chrono::Utc::now(),
+    }
+}
+
 fn rows_contain(rows: &[AgentActivityRow], needle: &str) -> bool {
     rows.iter().any(|r| format!("{r:?}").contains(needle))
 }
@@ -653,6 +662,158 @@ fn test_acp_session_shows_passive_agent_label_without_hit_zone() {
         "clicking the passive ACP label must not toggle the UI (outcome {outcome:?})"
     );
     assert!(session.active().is_activity());
+}
+
+// ---------------------------------------------------------------------------
+// footer_states_golden — a golden "screenshot" pinning the runtime UI-switch
+// footer affordance in ALL FOUR states so the four labels stay reviewable.
+// ---------------------------------------------------------------------------
+
+/// Render `session` into a fresh `width`x`height` `TestBackend` and return the
+/// verbatim text of the bottom status row (the footer), with trailing padding
+/// trimmed so the docked-right affordance is the visible tail.
+fn render_footer_row(session: &mut SwitchableSession, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    session.render(&mut terminal).unwrap();
+    let buffer = terminal.backend().buffer();
+    let y = height - 1;
+    let mut row = String::new();
+    for x in 0..width {
+        row.push(buffer.cell((x, y)).unwrap().symbol().chars().next().unwrap_or(' '));
+    }
+    row.trim_end().to_string()
+}
+
+/// Golden "screenshot" of the runtime UI-switch footer across its four states.
+///
+/// Each state builds a real [`SwitchableSession`], renders the active view into
+/// a `TestBackend`, and captures the bottom status row (footer). The four rows
+/// are concatenated into one labeled combined golden so the switch affordances
+/// are visually pinned and reviewable side by side:
+///
+/// 1. Native view (seeded session)  → interactive ` F4 Switch to AH TUI `.
+/// 2. Activity, known agent (Codex) → interactive ` F4 Switch to Codex TUI `.
+/// 3. Activity, unrecognized agent  → interactive ` F4 Switch to Native TUI `.
+/// 4. ACP session (no native view)  → passive ` Codex (ACP) ` label.
+///
+/// Generate/refresh with `UPDATE_GOLDENS=1`; a plain run compares byte-for-byte
+/// against the committed `__goldens__/footer_states/all_four.golden`.
+#[test]
+fn footer_states_golden() {
+    const WIDTH: u16 = 120;
+    const HEIGHT: u16 = 30;
+
+    // State 1 — native SessionViewer of a seeded (record/replay) session.
+    let mut s1 = make_session_with_native_view(ActiveUi::Native, true);
+    assert!(s1.active().is_native());
+    let footer1 = render_footer_row(&mut s1, WIDTH, HEIGHT);
+
+    // State 2 — Activity UI, known agent name ("Codex").
+    let mut s2 = make_session_with_native_view(ActiveUi::Activity, true);
+    s2.set_agent_display_name(Some("Codex".to_string()));
+    let footer2 = render_footer_row(&mut s2, WIDTH, HEIGHT);
+
+    // State 3 — Activity UI, native terminal exists but no known agent name
+    // (unrecognized agent) → the affordance falls back to "Switch to Native TUI".
+    let mut s3 = make_session_with_native_view(ActiveUi::Activity, true);
+    s3.set_agent_display_name(None);
+    let footer3 = render_footer_row(&mut s3, WIDTH, HEIGHT);
+
+    // State 4 — structured-only ACP session (no native view): the right slot
+    // shows the passive ` <Agent> (ACP) ` label, not an interactive affordance.
+    let mut s4 = make_session_with_native_view(ActiveUi::Activity, false);
+    s4.set_acp_agent_name(Some("Codex".to_string()));
+    let footer4 = render_footer_row(&mut s4, WIDTH, HEIGHT);
+
+    let combined = format!(
+        "# Runtime UI-switch footer — four states (width={WIDTH})\n\
+         #\n\
+         # State 1: native view (seeded session) -> Switch to AH TUI\n\
+         {footer1}\n\
+         #\n\
+         # State 2: activity view, known agent (Codex) -> Switch to Codex TUI\n\
+         {footer2}\n\
+         #\n\
+         # State 3: activity view, unrecognized agent -> Switch to Native TUI\n\
+         {footer3}\n\
+         #\n\
+         # State 4: ACP session (no native view) -> passive Codex (ACP) label\n\
+         {footer4}\n"
+    );
+
+    let goldens = ah_tui::golden::GoldenManager::new(std::env::var("UPDATE_GOLDENS").is_ok());
+    goldens
+        .compare_golden("footer_states", "all_four", &combined)
+        .expect("footer states screenshot must match committed golden");
+}
+
+/// The native SessionViewer footer and the Agent Activity footer render the
+/// IDENTICAL unified spine (session-health metrics + `Context: N%`) given the
+/// same inputs; only the right-docked affordance slot differs. This pins the
+/// footer-redesign invariant that the bar is stable across a runtime UI switch.
+#[test]
+fn native_and_activity_share_identical_footer_spine() {
+    const WIDTH: u16 = 120;
+    const HEIGHT: u16 = 30;
+
+    let mut session = make_session_with_native_view(ActiveUi::Native, true);
+    session.set_agent_display_name(Some("Codex".to_string()));
+    // A TurnComplete drives the live token usage: 60K/200K → 30%. The native
+    // footer picks this up via the switchable session's context propagation.
+    session.feed_session_event(&turn_complete(50_000, 10_000));
+
+    let native_footer = render_footer_row(&mut session, WIDTH, HEIGHT);
+
+    let mut sw = RecordingSwitch::default();
+    session.toggle(&mut sw).unwrap();
+    assert!(session.active().is_activity());
+    let activity_footer = render_footer_row(&mut session, WIDTH, HEIGHT);
+
+    // Both footers carry the identical health + Context spine segments.
+    for seg in [
+        "\u{26E8} 0 halts prevented",
+        "\u{25F3} 0 changes recorded \u{b7} 0 MB",
+        "Context: 30%",
+    ] {
+        assert!(
+            native_footer.contains(seg),
+            "native footer must contain `{seg}`: {native_footer:?}"
+        );
+        assert!(
+            activity_footer.contains(seg),
+            "activity footer must contain `{seg}`: {activity_footer:?}"
+        );
+    }
+
+    // The left health group is identical (the Activity view keeps a one-column
+    // outer content indent, so compare after trimming leading padding); the
+    // vi-mode text and the inline shortcut chips are gone from both.
+    let left = "\u{26E8} 0 halts prevented \u{2022} \u{25F3} 0 changes recorded \u{b7} 0 MB";
+    assert!(
+        native_footer.trim_start().starts_with(left),
+        "native: {native_footer:?}"
+    );
+    assert!(
+        activity_footer.trim_start().starts_with(left),
+        "activity: {activity_footer:?}"
+    );
+    for gone in [
+        "EDITING",
+        "NORMAL",
+        "F1 Dashboard",
+        "F2 Context",
+        "Target: main",
+    ] {
+        assert!(!native_footer.contains(gone), "native still has `{gone}`");
+        assert!(
+            !activity_footer.contains(gone),
+            "activity still has `{gone}`"
+        );
+    }
+
+    // Only the affordance slot differs (native → AH TUI, activity → Codex TUI).
+    assert!(native_footer.contains("Switch to AH TUI"));
+    assert!(activity_footer.contains("Switch to Codex TUI"));
 }
 
 #[test]

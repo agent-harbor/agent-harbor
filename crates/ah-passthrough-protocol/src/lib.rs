@@ -101,6 +101,13 @@ pub enum ServerToFollower {
     ExitStatus(u32),
     /// Latency probe response used by predictive local echo.
     Pong(u64),
+    /// The recording-byte offset of the earliest PTY output byte still held in
+    /// the backlog this follower is receiving (Session-Sharing M14). Sent FIRST
+    /// on attach, before any replayed backlog frame. `recording_byte_offset` is
+    /// in the same coordinate as the recording's PTY `Data` byte stream (and
+    /// therefore a moment's `anchor_byte`), so the follower sets it as its
+    /// pre-backlog seek floor. `0` means nothing was evicted (fully buffered).
+    BacklogFloor { recording_byte_offset: u64 },
     /// A frame whose `TaskManagerMessage` variant is recognised but is not
     /// part of the documented server→follower set (e.g. control-plane
     /// frames the follower historically ignored). Surfaced typed so the
@@ -189,6 +196,9 @@ impl ServerToFollower {
             }
             ServerToFollower::ExitStatus(code) => TaskManagerMessage::ExitStatus(*code),
             ServerToFollower::Pong(id) => TaskManagerMessage::PassthroughPong(*id),
+            ServerToFollower::BacklogFloor {
+                recording_byte_offset,
+            } => TaskManagerMessage::BacklogFloor(*recording_byte_offset),
             ServerToFollower::Other(msg) => (**msg).clone(),
         }
     }
@@ -203,6 +213,11 @@ impl ServerToFollower {
             TaskManagerMessage::CommandChunk(payload) => ServerToFollower::CommandChunk(payload),
             TaskManagerMessage::ExitStatus(code) => ServerToFollower::ExitStatus(code),
             TaskManagerMessage::PassthroughPong(id) => ServerToFollower::Pong(id),
+            TaskManagerMessage::BacklogFloor(recording_byte_offset) => {
+                ServerToFollower::BacklogFloor {
+                    recording_byte_offset,
+                }
+            }
             other => ServerToFollower::Other(Box::new(other)),
         }
     }
@@ -314,6 +329,15 @@ mod tests {
             ServerToFollower::ExitStatus(42),
             ServerToFollower::Pong(0),
             ServerToFollower::Pong(u64::MAX),
+            ServerToFollower::BacklogFloor {
+                recording_byte_offset: 0,
+            },
+            ServerToFollower::BacklogFloor {
+                recording_byte_offset: 25,
+            },
+            ServerToFollower::BacklogFloor {
+                recording_byte_offset: u64::MAX,
+            },
         ];
 
         for original in cases {
@@ -433,6 +457,19 @@ mod tests {
                 rows: 30,
             }
         );
+
+        // Server → follower: BacklogFloor (Session-Sharing M14) — the raw
+        // `TaskManagerMessage::BacklogFloor(u64)` bytes decode to the typed frame.
+        let pre_bytes = TaskManagerMessage::BacklogFloor(25).to_length_prefixed_bytes();
+        let (mut a, mut b) = duplex(1024);
+        a.write_all(&pre_bytes).await.expect("write");
+        let decoded = ServerToFollower::read_from(&mut b).await.expect("read");
+        assert_eq!(
+            decoded,
+            ServerToFollower::BacklogFloor {
+                recording_byte_offset: 25,
+            }
+        );
     }
 
     /// Symmetry: bytes produced by the typed encoders must equal bytes
@@ -477,6 +514,13 @@ mod tests {
         assert_eq!(
             ServerToFollower::Pong(99).to_length_prefixed_bytes(),
             TaskManagerMessage::PassthroughPong(99).to_length_prefixed_bytes()
+        );
+        assert_eq!(
+            ServerToFollower::BacklogFloor {
+                recording_byte_offset: 25
+            }
+            .to_length_prefixed_bytes(),
+            TaskManagerMessage::BacklogFloor(25).to_length_prefixed_bytes()
         );
     }
 

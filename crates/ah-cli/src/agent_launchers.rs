@@ -910,6 +910,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
     command: String,
     args: Vec<String>,
     session_id: &str,
+    agent_version: Option<&str>,
 ) -> Option<(String, Vec<String>, String)> {
     if !transparent_request_capture_requested() {
         return None;
@@ -964,6 +965,26 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         notification_socket.to_string_lossy().to_string(),
         "--inherit-child-stdio".to_string(),
     ];
+    // Consolidated request-recorder tee (Agent-Request-Fixtures "single
+    // request-capture mechanism"): a LIVE transparent-capture session stamps the
+    // agent identity + resolved version onto every served inference request and
+    // tees it into `<out-dir>/requests.jsonl`, the SAME `RequestRecorder` sink
+    // the mock path uses. `capture-agent-request-fixtures from-log` then consumes
+    // it to refresh the change-point `agent-requests/` corpus identically to the
+    // mock path. This is only reached when transparent capture is active (the
+    // function early-returns above otherwise), so normal runs are unaffected: no
+    // `--agent`, no tee. The slug is the proxy's canonical agent identifier; the
+    // corpus dir is chosen by the operator at `from-log` time, so this stamp is
+    // provenance metadata that keeps the live and mock stacks convergent.
+    // @spec specs/Public/Agent-Request-Fixtures.md
+    wrapper_args.push("--agent".to_string());
+    wrapper_args.push(agent.proxy_agent_type().to_string());
+    if let Some(version) = agent_version.map(str::trim).filter(|v| !v.is_empty()) {
+        wrapper_args.push("--agent-version".to_string());
+        wrapper_args.push(version.to_string());
+    }
+    wrapper_args.push("--request-log".to_string());
+    wrapper_args.push(out_dir.join("requests.jsonl").to_string_lossy().to_string());
     // NATIVE-TUI single-wrapper-hop (this proxy launches the AGENT directly, NO
     // intermediate `ah tui acp-client`): strip the command-trace passthrough
     // skip-guard from the agent child so the agent's OWN tool commands are still
@@ -2107,6 +2128,7 @@ mod tests {
             "codex".to_string(),
             vec!["exec".to_string(), "say hi".to_string()],
             "session",
+            None,
         );
 
         assert!(wrapped.is_none());
@@ -2191,6 +2213,7 @@ mod tests {
             "codex".to_string(),
             vec!["exec".to_string(), "say hi".to_string()],
             "session",
+            None,
         )
         .expect("wrapper should be configured");
 
@@ -2198,6 +2221,94 @@ mod tests {
         assert!(
             args.windows(2)
                 .any(|pair| { pair[0] == "--notification-socket" && pair[1] == used_socket })
+        );
+    }
+
+    // A LIVE transparent-capture launch must carry the request-recorder tee flags
+    // (`--agent`/`--agent-version`/`--request-log`) so the real path feeds the
+    // consolidated `requests.jsonl` sink `capture-agent-request-fixtures from-log`
+    // consumes — closing the deferred TODO from the MITM-tee change.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_threads_request_recorder_tee_flags() {
+        let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
+        let _route = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTE",
+            "api.openai.com=https://api.openai.com",
+        );
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+        let out_dir = std::env::temp_dir().join("agent-harbor-tee-flags-test");
+        let _out = EnvGuard::set("AH_REQUEST_CAPTURE_OUT_DIR", &out_dir.to_string_lossy());
+
+        let (_program, args, _socket) = wrap_command_with_transparent_request_capture(
+            AgentSoftware::Codex,
+            "codex".to_string(),
+            vec!["exec".to_string(), "say hi".to_string()],
+            "session",
+            Some("0.137.0"),
+        )
+        .expect("wrapper should be configured");
+
+        // `--agent` enables the proxy-side tee and stamps the canonical slug.
+        let agent_slug =
+            args.windows(2).find(|pair| pair[0] == "--agent").map(|pair| pair[1].clone());
+        assert_eq!(agent_slug.as_deref(), Some("codex"));
+
+        // `--agent-version` carries the resolved version.
+        assert!(
+            args.windows(2).any(|pair| pair[0] == "--agent-version" && pair[1] == "0.137.0"),
+            "expected --agent-version 0.137.0 in {args:?}"
+        );
+
+        // `--request-log` points at the consolidated JSONL sink under the out-dir.
+        let expected_log = out_dir.join("requests.jsonl").to_string_lossy().to_string();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--request-log" && pair[1] == expected_log),
+            "expected --request-log {expected_log} in {args:?}"
+        );
+    }
+
+    // Without a resolvable version the tee still activates (agent + sink), the
+    // version is simply omitted rather than stamped empty.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_omits_agent_version_when_unknown() {
+        let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
+        let _route = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTE",
+            "api.openai.com=https://api.openai.com",
+        );
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+
+        let (_program, args, _socket) = wrap_command_with_transparent_request_capture(
+            AgentSoftware::Codex,
+            "codex".to_string(),
+            vec!["exec".to_string(), "say hi".to_string()],
+            "session",
+            None,
+        )
+        .expect("wrapper should be configured");
+
+        assert!(
+            args.windows(2).any(|pair| pair[0] == "--agent" && pair[1] == "codex"),
+            "tee still activates without a version"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "--agent-version"),
+            "no --agent-version when the version is unknown: {args:?}"
         );
     }
 
@@ -2224,6 +2335,7 @@ mod tests {
             "codex".to_string(),
             vec!["exec".to_string(), "say hi".to_string()],
             "session",
+            None,
         )
         .expect("wrapper should be configured");
 
@@ -2288,6 +2400,7 @@ mod tests {
             "codex".to_string(),
             vec!["exec".to_string(), "say hi".to_string()],
             "session",
+            None,
         )
         .expect("wrapper should be configured");
 
@@ -2338,6 +2451,7 @@ mod tests {
             "codex".to_string(),
             vec!["exec".to_string(), "say hi".to_string()],
             "session",
+            None,
         )
         .expect("wrapper should be configured");
 
@@ -2492,6 +2606,7 @@ mod tests {
             "codex".to_string(),
             vec!["exec".to_string(), "say hi".to_string()],
             "01234567-89ab-cdef-0123-456789abcdef",
+            None,
         )
         .expect("wrapper should be configured");
 
@@ -2533,6 +2648,7 @@ mod tests {
             "gemini".to_string(),
             vec!["--prompt".to_string(), "say hi".to_string()],
             "session",
+            None,
         )
         .expect("wrapper should be configured");
 
@@ -2565,6 +2681,7 @@ mod tests {
             "cursor-agent".to_string(),
             vec!["--print".to_string(), "say hi".to_string()],
             "session",
+            None,
         )
         .expect("wrapper should be configured");
 
@@ -2576,6 +2693,7 @@ mod tests {
             "gemini".to_string(),
             vec!["--prompt".to_string(), "say hi".to_string()],
             "session",
+            None,
         )
         .expect("wrapper should be configured");
 
@@ -2609,6 +2727,7 @@ mod tests {
                 "/nix/store/cursor/bin/cursor-agent acp".to_string(),
             ],
             "cursor-acp-session",
+            None,
         )
         .expect("ACP-wrapped Cursor should use transparent capture");
 
@@ -2653,6 +2772,7 @@ mod tests {
             "grok".to_string(),
             vec!["-p".to_string(), "say hi".to_string()],
             "session",
+            None,
         )
         .expect("wrapper should be configured");
 
@@ -2725,6 +2845,7 @@ mod tests {
             "claude".to_string(),
             vec!["--print".to_string(), "say hi".to_string()],
             "session",
+            None,
         )
         .expect("wrapper should be configured");
 
@@ -2767,6 +2888,7 @@ mod tests {
             "codex".to_string(),
             vec!["exec".to_string(), "say hi".to_string()],
             "session",
+            None,
         )
         .expect("wrapper should be configured");
 
@@ -2801,6 +2923,7 @@ mod tests {
             "codex".to_string(),
             vec!["exec".to_string(), "say hi".to_string()],
             "session",
+            None,
         )
         .expect("wrapper should be configured");
 

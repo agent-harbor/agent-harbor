@@ -326,54 +326,19 @@ fn create_timeline_with_dangling_tool_call(agent_type: AgentType) -> ObservedEve
 // Verification Helpers
 // ============================================================================
 
-/// Parsed OpenCode session for structural validation (minimal version).
-#[derive(Debug, serde::Deserialize)]
-struct OpenCodeSession {
-    session_id: String,
-    messages: Vec<OpenCodeMessage>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct OpenCodeMessage {
-    role: String,
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    tool_calls: Option<Vec<OpenCodeToolCall>>,
-    #[serde(default)]
-    tool_call_id: Option<String>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct OpenCodeToolCall {
-    id: String,
-    #[serde(rename = "type")]
-    call_type: String,
-    function: OpenCodeFunction,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[allow(dead_code)]
-struct OpenCodeFunction {
-    name: String,
-    arguments: String,
-}
-
-/// Parsed Goose header for structural validation.
-#[derive(Debug, serde::Deserialize)]
-#[allow(dead_code)]
-struct GooseHeader {
-    working_dir: String,
-    session_id: String,
-    message_count: usize,
-}
-
-/// Parsed Goose message for structural validation.
-#[derive(Debug, serde::Deserialize)]
-#[allow(dead_code)]
-struct GooseMessage {
-    role: String,
-    content: Vec<serde_json::Value>,
+/// Open a SQLite database from raw bytes (both OpenCode `opencode.db` and Goose
+/// `sessions.db` are SQLite). Returns the connection and a temp dir kept alive
+/// for the connection's lifetime.
+fn open_sqlite(content: &[u8]) -> (rusqlite::Connection, tempfile::TempDir) {
+    assert!(
+        content.starts_with(b"SQLite format 3\0"),
+        "content should be a SQLite database"
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("db.sqlite");
+    std::fs::write(&path, content).expect("write sqlite bytes");
+    let conn = rusqlite::Connection::open(&path).expect("open sqlite");
+    (conn, dir)
 }
 
 /// Verify Claude Code JSONL structural validity.
@@ -452,126 +417,104 @@ fn verify_claude_code_structure(content: &[u8], expected_session_id: &str) {
     }
 }
 
-/// Verify OpenCode JSON structural validity.
+/// Verify OpenCode `opencode.db` SQLite structural validity.
 ///
 /// Checks:
-/// - Valid JSON object with required fields
-/// - Messages have valid roles
-/// - Tool calls are paired (every tool_call has a tool message)
-/// - Tool call IDs are unique
+/// - A `session` row with the expected id.
+/// - At least one `message` row, each with a valid role.
+/// - Every `tool` part is self-contained (has a `callID` and a completed/error
+///   `state`) and callIDs are unique.
 fn verify_opencode_structure(content: &[u8], expected_session_id: &str) {
-    let session: OpenCodeSession =
-        serde_json::from_slice(content).expect("OpenCode content should be valid JSON");
+    let (conn, _dir) = open_sqlite(content);
 
-    assert_eq!(
-        session.session_id, expected_session_id,
-        "Session ID should match"
-    );
+    let session_id: String = conn
+        .query_row("SELECT id FROM session LIMIT 1", [], |r| r.get(0))
+        .expect("opencode session row");
+    assert_eq!(session_id, expected_session_id, "Session ID should match");
 
-    assert!(
-        !session.messages.is_empty(),
-        "OpenCode session should have messages"
-    );
+    let mut msg_stmt = conn
+        .prepare("SELECT id, data FROM message WHERE session_id = ?1 ORDER BY time_created, id")
+        .expect("prepare message read");
+    let msgs: Vec<(String, String)> = msg_stmt
+        .query_map([&session_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .expect("query messages")
+        .map(|r| r.expect("message row"))
+        .collect();
+    assert!(!msgs.is_empty(), "OpenCode session should have messages");
 
-    // Collect tool call IDs and tool result references
-    let mut tool_call_ids: Vec<String> = Vec::new();
-    let mut tool_result_refs: Vec<String> = Vec::new();
-    let mut all_call_ids: HashSet<String> = HashSet::new();
-
-    for msg in &session.messages {
-        match msg.role.as_str() {
-            "user" | "assistant" | "tool" => {} // valid roles
-            other => panic!("Invalid message role: '{}'", other),
+    let mut call_ids: HashSet<String> = HashSet::new();
+    for (message_id, data) in &msgs {
+        let mv: serde_json::Value = serde_json::from_str(data).expect("message.data JSON");
+        match mv["role"].as_str().unwrap_or_default() {
+            "user" | "assistant" | "tool" => {}
+            other => panic!("Invalid message role: '{other}'"),
         }
 
-        if let Some(calls) = &msg.tool_calls {
-            for call in calls {
+        let mut part_stmt = conn
+            .prepare("SELECT data FROM part WHERE message_id = ?1 ORDER BY time_created, id")
+            .expect("prepare part read");
+        let parts: Vec<String> = part_stmt
+            .query_map([message_id], |r| r.get::<_, String>(0))
+            .expect("query parts")
+            .map(|r| r.expect("part row"))
+            .collect();
+        for part in parts {
+            let pv: serde_json::Value = serde_json::from_str(&part).expect("part.data JSON");
+            if pv["type"] == "tool" {
+                let call_id = pv["callID"].as_str().expect("tool part callID");
                 assert!(
-                    call.id.starts_with("call_"),
-                    "Tool call ID should start with 'call_': {}",
-                    call.id
+                    call_ids.insert(call_id.to_string()),
+                    "Tool callIDs should be unique: {call_id}"
                 );
-                assert_eq!(
-                    call.call_type, "function",
-                    "Tool call type should be 'function'"
-                );
+                let status = pv["state"]["status"].as_str().unwrap_or_default();
                 assert!(
-                    all_call_ids.insert(call.id.clone()),
-                    "Tool call IDs should be unique: {}",
-                    call.id
+                    status == "completed" || status == "error",
+                    "Tool part should carry a completed/error state, got '{status}'"
                 );
-                tool_call_ids.push(call.id.clone());
             }
         }
-
-        if let Some(ref_id) = &msg.tool_call_id {
-            tool_result_refs.push(ref_id.clone());
-        }
     }
-
-    // Every tool result should reference a known tool call
-    let call_id_set: HashSet<_> = tool_call_ids.iter().collect();
-    for ref_id in &tool_result_refs {
-        assert!(
-            call_id_set.contains(ref_id),
-            "Tool result references unknown call ID: {}",
-            ref_id
-        );
-    }
-
-    // Every tool call should have a matching tool result
-    assert_eq!(
-        tool_call_ids.len(),
-        tool_result_refs.len(),
-        "Number of tool calls ({}) should match tool results ({})",
-        tool_call_ids.len(),
-        tool_result_refs.len()
-    );
 }
 
-/// Verify Goose JSONL structural validity.
+/// Verify Goose `sessions.db` SQLite structural validity.
 ///
 /// Checks:
-/// - First line is a valid header
-/// - Subsequent lines are valid messages
-/// - Tool requests have matching tool responses
-/// - Tool IDs are unique
+/// - A `sessions` row with a non-empty working dir and id.
+/// - `messages` rows whose `content_json` blocks parse.
+/// - Tool requests have matching tool responses; request IDs are unique.
 fn verify_goose_structure(content: &[u8]) {
-    let content_str = std::str::from_utf8(content).expect("Goose content should be valid UTF-8");
-    let lines: Vec<&str> = content_str.lines().collect();
+    let (conn, _dir) = open_sqlite(content);
 
+    let (session_id, working_dir): (String, String) = conn
+        .query_row("SELECT id, working_dir FROM sessions LIMIT 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .expect("goose sessions row");
     assert!(
-        !lines.is_empty(),
-        "Goose session should have at least a header"
+        !working_dir.is_empty(),
+        "sessions working_dir should not be empty"
     );
+    assert!(!session_id.is_empty(), "sessions id should not be empty");
 
-    // Parse header
-    let header: GooseHeader =
-        serde_json::from_str(lines[0]).expect("First line should be a valid Goose header");
-
-    assert!(
-        !header.working_dir.is_empty(),
-        "Header working_dir should not be empty"
-    );
-    assert!(
-        !header.session_id.is_empty(),
-        "Header session_id should not be empty"
-    );
-
-    // Parse messages
-    let mut messages: Vec<GooseMessage> = Vec::new();
-    for (i, line) in lines.iter().enumerate().skip(1) {
-        let msg: GooseMessage = serde_json::from_str(line)
-            .unwrap_or_else(|e| panic!("Failed to parse Goose message at line {}: {}", i, e));
-        messages.push(msg);
-    }
+    let mut stmt = conn
+        .prepare("SELECT content_json FROM messages WHERE session_id = ?1 ORDER BY created_timestamp, id")
+        .expect("prepare goose messages");
+    let content_jsons: Vec<String> = stmt
+        .query_map([&session_id], |r| r.get::<_, String>(0))
+        .expect("query goose messages")
+        .map(|r| r.expect("goose message row"))
+        .collect();
 
     // Verify tool request/response pairing via IDs
     let mut tool_request_ids: Vec<String> = Vec::new();
     let mut tool_response_ids: Vec<String> = Vec::new();
 
-    for msg in &messages {
-        for block in &msg.content {
+    for cj in &content_jsons {
+        let blocks: Vec<serde_json::Value> =
+            serde_json::from_str(cj).expect("goose content_json should parse");
+        for block in &blocks {
             if let Some(block_type) = block.get("type").and_then(|t| t.as_str()) {
                 match block_type {
                     "toolRequest" => {
@@ -724,35 +667,39 @@ fn cross_client_claude_code_to_opencode() {
     assert!(!content.is_empty(), "OpenCode output should not be empty");
     assert!(content.verify_checksum(), "Checksum should be valid");
     assert_eq!(
-        content.mime_type, "application/json",
-        "OpenCode should produce application/json"
+        content.mime_type, "application/x-sqlite3",
+        "OpenCode should produce a SQLite opencode.db"
     );
 
     // Verify structural validity
     verify_opencode_structure(&content.bytes, "claude-cross-client-test-session");
 
-    let content_str = content.as_str().expect("Content should be valid UTF-8");
-
-    // Verify key content is preserved
+    // opencode.db stores text inline, so preserved content is visible in bytes.
+    let lossy = String::from_utf8_lossy(&content.bytes);
     assert!(
-        content_str.contains("read the configuration"),
+        lossy.contains("read the configuration"),
         "Should preserve agent message content"
     );
     assert!(
-        content_str.contains("config.toml"),
+        lossy.contains("config.toml"),
         "Should preserve file path in tool args"
     );
 
-    // Verify tool name mappings (Claude -> OpenCode):
-    // Read -> read_file, Write -> write_file, Bash -> shell, Edit -> edit_file
-    let session: OpenCodeSession =
-        serde_json::from_slice(&content.bytes).expect("Should parse as OpenCode session");
-
-    let tool_names: Vec<String> = session
-        .messages
-        .iter()
-        .filter_map(|m| m.tool_calls.as_ref())
-        .flat_map(|calls| calls.iter().map(|c| c.function.name.clone()))
+    // Verify tool name mappings (Claude -> OpenCode native tools):
+    // Read -> read, Write -> write, Bash -> bash, Edit -> edit
+    let (conn, _dir) = open_sqlite(&content.bytes);
+    let mut stmt = conn.prepare("SELECT data FROM part ORDER BY time_created, id").unwrap();
+    let tool_names: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .filter_map(|r| {
+            let pv: serde_json::Value = serde_json::from_str(&r.ok()?).ok()?;
+            if pv["type"] == "tool" {
+                pv["tool"].as_str().map(|s| s.to_string())
+            } else {
+                None
+            }
+        })
         .collect();
 
     // We have 4 tool executions: Read, Write, Bash, Edit
@@ -762,44 +709,17 @@ fn cross_client_claude_code_to_opencode() {
         "Should have 4 tool calls, got {}",
         tool_names.len()
     );
-    assert!(
-        tool_names.contains(&"read_file".to_string()),
-        "Read should map to read_file, got: {:?}",
-        tool_names
-    );
-    assert!(
-        tool_names.contains(&"write_file".to_string()),
-        "Write should map to write_file, got: {:?}",
-        tool_names
-    );
-    assert!(
-        tool_names.contains(&"shell".to_string()),
-        "Bash should map to shell, got: {:?}",
-        tool_names
-    );
-    assert!(
-        tool_names.contains(&"edit_file".to_string()),
-        "Edit should map to edit_file, got: {:?}",
-        tool_names
-    );
-
-    // Verify message sequence: assistant messages with tool_calls are followed by tool messages
-    for i in 0..session.messages.len() {
-        if session.messages[i].role == "tool" {
-            assert!(i > 0, "Tool message should not be first");
-            assert_eq!(
-                session.messages[i - 1].role,
-                "assistant",
-                "Tool message at index {} should follow assistant message",
-                i
-            );
-        }
+    for expected in ["read", "write", "bash", "edit"] {
+        assert!(
+            tool_names.contains(&expected.to_string()),
+            "expected native tool '{expected}', got: {tool_names:?}"
+        );
     }
 
     tracing::info!(
-        "cross_client_claude_code_to_opencode: {} bytes, {} messages",
+        "cross_client_claude_code_to_opencode: {} bytes, {} tool parts",
         content.len(),
-        session.messages.len()
+        tool_names.len()
     );
 }
 
@@ -825,45 +745,40 @@ fn cross_client_claude_code_to_goose() {
     assert!(!content.is_empty(), "Goose output should not be empty");
     assert!(content.verify_checksum(), "Checksum should be valid");
 
-    let content_str = content.as_str().expect("Content should be valid UTF-8");
-
-    // Verify JSONL validity: each line should be valid JSON
-    for (i, line) in content_str.lines().enumerate() {
-        let _: serde_json::Value = serde_json::from_str(line)
-            .unwrap_or_else(|e| panic!("Goose JSONL line {} invalid: {}", i, e));
-    }
-
-    // Verify structural validity (header + messages, tool pairing)
+    // Verify structural validity (SQLite sessions.db, tool pairing)
     verify_goose_structure(&content.bytes);
 
-    // Verify key content is preserved
+    // Goose stores text inline in the SQLite content_json column.
+    let lossy = String::from_utf8_lossy(&content.bytes);
     assert!(
-        content_str.contains("read the configuration")
-            || content_str.contains("configuration file"),
+        lossy.contains("read the configuration") || lossy.contains("configuration file"),
         "Should preserve agent message content"
     );
     assert!(
-        content_str.contains("cargo test"),
+        lossy.contains("cargo test"),
         "Should preserve Bash command content"
     );
-    assert!(
-        content_str.contains("3 passed"),
-        "Should preserve test output"
-    );
+    assert!(lossy.contains("3 passed"), "Should preserve test output");
 
-    // Verify header has correct metadata
-    let header: GooseHeader = serde_json::from_str(content_str.lines().next().unwrap()).unwrap();
+    // Verify session metadata + message count directly from SQLite.
+    let (conn, _dir) = open_sqlite(&content.bytes);
+    let (session_id, working_dir): (String, String) = conn
+        .query_row("SELECT id, working_dir FROM sessions LIMIT 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .expect("goose sessions row");
     assert_eq!(
-        header.working_dir, "/workspace/claude-project",
-        "Header working_dir should match"
+        working_dir, "/workspace/claude-project",
+        "sessions working_dir should match"
     );
-
-    // Count messages (lines after header)
-    let message_count = content_str.lines().count() - 1;
-    assert!(
-        message_count > 0,
-        "Should have at least one message after header"
-    );
+    let message_count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM messages WHERE session_id = ?1",
+            [&session_id],
+            |r| r.get(0),
+        )
+        .expect("count goose messages");
+    assert!(message_count > 0, "Should have at least one message");
 
     tracing::info!(
         "cross_client_claude_code_to_goose: {} bytes, {} messages",
@@ -948,20 +863,25 @@ fn cross_client_claude_code_to_opencode_dangling_tool_call() {
     assert!(!content.is_empty(), "Output should not be empty");
     assert!(content.verify_checksum(), "Checksum should be valid");
 
-    // Verify all tool calls are paired (the verify function asserts this)
+    // Verify all tool parts are self-contained (the verify function asserts this)
     verify_opencode_structure(&content.bytes, "dangling-tool-call-test");
 
-    // Verify the interrupted tool result is present
-    let session: OpenCodeSession = serde_json::from_slice(&content.bytes).expect("Should parse");
-
-    let tool_results: Vec<_> = session.messages.iter().filter(|m| m.role == "tool").collect();
-
-    let has_error_result = tool_results.iter().any(|m| {
-        m.content
-            .as_ref()
-            .map(|c| c.contains("interrupted") || c.contains("did not complete"))
-            .unwrap_or(false)
-    });
+    // Verify the interrupted tool result is present: opencode folds the tool
+    // call+result into a single tool part whose state carries the output.
+    let (conn, _dir) = open_sqlite(&content.bytes);
+    let mut stmt = conn.prepare("SELECT data FROM part").unwrap();
+    let has_error_result = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .filter_map(|r| serde_json::from_str::<serde_json::Value>(&r.ok()?).ok())
+        .any(|pv| {
+            pv["type"] == "tool"
+                && pv["state"]["status"] == "error"
+                && pv["state"]["output"]
+                    .as_str()
+                    .map(|o| o.contains("interrupted") || o.contains("did not complete"))
+                    .unwrap_or(false)
+        });
     assert!(
         has_error_result,
         "Should have a tool result for the interrupted tool call"

@@ -5,7 +5,8 @@ use crate::fuse_manager::AgentfsFuseManager;
 use crate::interpose_manager::AgentfsInterposeManager;
 use crate::operations::{
     handle_btrfs_clone, handle_btrfs_delete, handle_btrfs_qgroup_show, handle_btrfs_snapshot,
-    handle_mount_agentfs_fuse, handle_reset_fskit, handle_status_agentfs_fuse,
+    handle_mount_agentfs_fuse, handle_recover_agentfs_wedge, handle_reset_fskit,
+    handle_status_agentfs_fuse,
     handle_status_agentfs_interpose, handle_unmount_agentfs_fuse, handle_unmount_agentfs_interpose,
     handle_zfs_clone, handle_zfs_delete, handle_zfs_list_snapshot, handle_zfs_list_snapshots,
     handle_zfs_set_mountpoint, handle_zfs_snapshot, handle_zfs_unmount,
@@ -1597,6 +1598,14 @@ impl DaemonState {
                 // AgentHarborFS mount.
                 handle_reset_fskit(req.force).await
             }
+            Request::RecoverAgentfsWedge(_) => {
+                // Aggressive recovery for a WEDGED FSKit stack (deadlocked
+                // extension + unkillable mounts) — the case ResetFskit refuses.
+                // killall AgentFSKitExtension, force-unmount live mounts, reset
+                // fskitd. Root-only, so it lives here to keep dev recovery
+                // sudo-free.
+                handle_recover_agentfs_wedge().await
+            }
             Request::ValidateZfsDataset(dataset) => {
                 let dataset_str = String::from_utf8_lossy(&dataset).to_string();
                 match self.validate_zfs_dataset(&dataset_str) {
@@ -2656,10 +2665,13 @@ impl DaemonState {
                                             | TaskManagerMessage::RegisterRunner(_)
                                             | TaskManagerMessage::SessionEventSeq(_)
                                             | TaskManagerMessage::SendPrompt(_)
-                                            | TaskManagerMessage::DeliverQuestionAnswer(_),
+                                            | TaskManagerMessage::DeliverQuestionAnswer(_)
+                                            | TaskManagerMessage::BacklogFloor(_),
                                         ) => {
                                             // These recorder-originated or ACP-only messages are
-                                            // not controls for this child process.
+                                            // not controls for this child process. BacklogFloor is
+                                            // a server->follower frame (Session-Sharing M14),
+                                            // likewise not a child-process control.
                                         }
                                         Err(_) => break,
                                     }

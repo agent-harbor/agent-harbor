@@ -164,14 +164,22 @@ The `agent-harbor://` scheme transports task intents into the local AH system. T
 
 - `agent-harbor://task/<id>` → Open task result page for ID
 - `agent-harbor://task/<id>?tui=1` → Also launch the TUI follow view
-- `agent-harbor://shared/<session_id>?st=<token>` → Open the **scoped read-only
-  shared-session viewer** — the same view the web permalink
+- `agent-harbor://shared/<session_id>?st=<token>[&host=<origin>]` → Open the
+  **scoped shared-session viewer** — the same view the web permalink
   `<origin>/s/<session_id>?st=<token>` resolves to
   ([Session Sharing](Session-Sharing.md)). This is the deep-link form of a
   **session** share (the live run and its conversation), distinct from the
   `agent-harbor://fs/branch/<id>` **code / branch** share
   ([AgentFS Cross-Machine Branch Sharing](AgentFS/Cross-Machine-Branch-Sharing.md))
-  which materializes filesystem state.
+  which materializes filesystem state. The optional **`host=<origin>`** parameter
+  names the server origin to reach the share at when it is not the local WebUI —
+  it makes the link resolvable **cross-machine** (a link minted on one host can be
+  opened on another). When `host=` is omitted the origin defaults to the local
+  WebUI, as before. The `shared/` action maps to **`ah session join`** — opening
+  the terminal joiner against the resolved origin (read-only for a `view` grant,
+  the approval-queue composer for `suggest`, attributed steering for `drive`; see
+  [Session Sharing §"CLI/TUI — ah session join"](Session-Sharing.md#clitui--ah-session-join))
+  — not only a browser open; `ah open agent-harbor://shared/…` routes here.
 - `agent-harbor://create?spec=…` → (optional) Create & queue task from a spec payload, subject to the confirmation policy below.
 
 All URLs should be purely declarative; don’t embed secrets. Reject unknown hosts/components.
@@ -314,10 +322,15 @@ xdg-open "http://127.0.0.1:8787/tasks/1234" >/dev/null 2>&1 &
 - Supported forms:
   - `agent-harbor://task/<id>` → open WebUI task page
   - `agent-harbor://task/<id>?tui=1` → open WebUI task page and also launch TUI follow view
-  - `agent-harbor://shared/<session_id>?st=<token>` → open the scoped read-only
-    shared-session viewer (`/shared/<session_id>?st=<token>`), the deep-link
-    equivalent of the web permalink `<origin>/s/<session_id>?st=<token>`. Optional
-    `owner=` / `scope=` hints are carried through to the viewer banner.
+  - `agent-harbor://shared/<session_id>?st=<token>[&host=<origin>]` → open the
+    scoped shared-session viewer (`/shared/<session_id>?st=<token>`), the deep-link
+    equivalent of the web permalink `<origin>/s/<session_id>?st=<token>`. The
+    optional `host=<origin>` names the origin to reach a **cross-machine** share at
+    (defaulting to the local WebUI when omitted); the action maps to **`ah session
+    join`** (the terminal joiner), so `ah open agent-harbor://shared/…` opens the
+    joiner rather than only a browser. Optional `owner=` / `scope=` hints are
+    carried through to the viewer banner. The session-id validity rule below is
+    unchanged; the `host=` value is validated as an absolute origin.
   - `agent-harbor://create?spec=<payload>` → optional fast path to create and queue a task from a payload
 - Validation:
   - `<id>` / `<session_id>` MUST be `^[A-Za-z0-9_-]{6,128}$` (ULID/UUID/slug subset). Reject otherwise.

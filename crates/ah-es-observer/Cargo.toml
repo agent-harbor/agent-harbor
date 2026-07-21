@@ -1,0 +1,32 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-es-observer"
+description = "Tier-3 macOS EndpointSecurity AUTH_EXEC observer: authorize each exec against the shared command-trace allowlist and deny a disallowed exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "ah_es_observer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ah-es-observer"
+path = "src/bin/ah-es-observer.rs"
+
+[dependencies]
+# Reuse the SHARED command renderer + allowlist matcher (single source of truth
+# with the LD_PRELOAD shim and the SBI notifier) — do NOT reimplement matching.
+ah-cmdtrace-allowlist = { workspace = true }
+# Reuse the SAME AllowlistMatchConsume RPC the SBI notifier issues over
+# AH_CMDTRACE_ALLOWLIST_SOCKET.
+ah-command-trace-proto = { workspace = true }
+
+[build-dependencies]
+# macOS-only: build.rs compiles the EndpointSecurity C shim (csrc/es_shim.c) and
+# links libEndpointSecurity. On other hosts the C compile is skipped.
+cc = "1.0"

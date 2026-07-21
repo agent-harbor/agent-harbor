@@ -5,6 +5,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+
+use serial_test::serial;
 use tokio::sync::RwLock;
 
 use llm_api_proxy::{
@@ -801,7 +803,13 @@ expect:
 }
 
 /// Tests FORCE_TOOLS_VALIDATION_FAILURE env var triggers validation failure.
+///
+/// Serialized with the other tests that mutate the process-global
+/// `FORCE_TOOLS_VALIDATION_FAILURE` so their set/remove windows never overlap.
+/// The archive destination is threaded through the per-proxy config (not the
+/// process-global `LLM_API_PROXY_AGENT_REQUESTS_DIR`) so it can never race.
 #[tokio::test]
+#[serial(force_tools_validation_env)]
 async fn test_force_tools_validation_failure() {
     use std::io::Write;
     use tempfile::TempDir;
@@ -826,22 +834,21 @@ expect:
         .write_all(scenario_content.as_bytes())
         .unwrap();
 
+    // Redirect the fixture archive to a scratch temp dir so this scratch
+    // capture never touches the committed `agent-requests/` fixtures. Threading
+    // it through the per-proxy config (instead of the process-global
+    // `LLM_API_PROXY_AGENT_REQUESTS_DIR`) keeps parallel tests race-free.
+    let capture_dir = TempDir::new().unwrap();
+
     // Create config with scenario file
     let mut config = ProxyConfig::default();
     config.scenario.scenario_file = Some(scenario_path.to_string_lossy().to_string());
     config.scenario.agent_type = Some("claude".to_string());
     config.scenario.agent_version = Some("test".to_string());
+    config.scenario.agent_requests_dir = Some(capture_dir.path().join("agent-requests"));
     let config = Arc::new(RwLock::new(config));
 
     let mut player = ScenarioPlayer::new(config).await.unwrap();
-
-    // Redirect the fixture archive to a scratch temp dir so this scratch
-    // capture never touches the committed `agent-requests/` fixtures.
-    let capture_dir = TempDir::new().unwrap();
-    std::env::set_var(
-        "LLM_API_PROXY_AGENT_REQUESTS_DIR",
-        capture_dir.path().join("agent-requests"),
-    );
 
     // Create a test request with tool definitions
     let request = ProxyRequest {
@@ -904,7 +911,6 @@ expect:
 
     // Clean up
     std::env::remove_var("FORCE_TOOLS_VALIDATION_FAILURE");
-    std::env::remove_var("LLM_API_PROXY_AGENT_REQUESTS_DIR");
     // `capture_dir` (a TempDir) is dropped here, removing the scratch archive.
 }
 
@@ -1200,7 +1206,12 @@ async fn test_session_isolation() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Tests tool definitions validation passes for valid tools.
+///
+/// Joins the `FORCE_TOOLS_VALIDATION_FAILURE` serial group because it clears
+/// that process-global var; without serialization its `remove_var` could clobber
+/// a concurrent FORCE-setting test mid-run.
 #[tokio::test]
+#[serial(force_tools_validation_env)]
 async fn test_tool_validation() -> Result<(), Box<dyn std::error::Error>> {
     // Clean up any leftover environment variables
     std::env::remove_var("FORCE_TOOLS_VALIDATION_FAILURE");
@@ -1239,20 +1250,26 @@ async fn test_tool_validation() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[tokio::test]
+#[serial(force_tools_validation_env)]
 async fn valid_tool_validation_archives_request_when_archive_dir_is_overridden()
 -> Result<(), Box<dyn std::error::Error>> {
     use tempfile::TempDir;
 
-    let previous_archive_dir = std::env::var_os("LLM_API_PROXY_AGENT_REQUESTS_DIR");
+    // This test proves a VALID tool is archived via the override path (not via
+    // a forced failure), so ensure the process-global force flag is off. The
+    // `serial` group above guarantees no concurrent test toggles it mid-run.
     let previous_force_failure = std::env::var_os("FORCE_TOOLS_VALIDATION_FAILURE");
     std::env::remove_var("FORCE_TOOLS_VALIDATION_FAILURE");
 
+    // Override the archive destination through the per-proxy config rather than
+    // the process-global `LLM_API_PROXY_AGENT_REQUESTS_DIR`, so this capture is
+    // isolated to `temp_dir` and can never race with sibling tests.
     let temp_dir = TempDir::new()?;
-    std::env::set_var("LLM_API_PROXY_AGENT_REQUESTS_DIR", temp_dir.path());
 
     let mut config = ProxyConfig::default();
     config.scenario.agent_type = Some("grok".to_string());
     config.scenario.agent_version = Some("0.2.73".to_string());
+    config.scenario.agent_requests_dir = Some(temp_dir.path().to_path_buf());
     let config = Arc::new(RwLock::new(config));
     let player = ScenarioPlayer::new(config).await?;
 
@@ -1286,10 +1303,6 @@ async fn valid_tool_validation_archives_request_when_archive_dir_is_overridden()
         "archived request should contain the observed Grok write tool: {archived}"
     );
 
-    match previous_archive_dir {
-        Some(value) => std::env::set_var("LLM_API_PROXY_AGENT_REQUESTS_DIR", value),
-        None => std::env::remove_var("LLM_API_PROXY_AGENT_REQUESTS_DIR"),
-    }
     match previous_force_failure {
         Some(value) => std::env::set_var("FORCE_TOOLS_VALIDATION_FAILURE", value),
         None => std::env::remove_var("FORCE_TOOLS_VALIDATION_FAILURE"),
@@ -1299,7 +1312,12 @@ async fn valid_tool_validation_archives_request_when_archive_dir_is_overridden()
 }
 
 /// Tests strict mode validation fails for invalid tool definitions.
+///
+/// Serialized with the other `FORCE_TOOLS_VALIDATION_FAILURE` mutators. No
+/// archive dir is configured, so the runtime capture path no-ops and this test
+/// never touches the committed `agent-requests/` corpus.
 #[tokio::test]
+#[serial(force_tools_validation_env)]
 async fn test_tool_validation_strict_mode() -> Result<(), Box<dyn std::error::Error>> {
     // Clean up any leftover environment variables
     std::env::remove_var("FORCE_TOOLS_VALIDATION_FAILURE");
@@ -1409,7 +1427,12 @@ expect:
 }
 
 /// Tests tool call validation passes for valid tool calls.
+///
+/// Joins the `FORCE_TOOLS_VALIDATION_FAILURE` serial group because it clears
+/// that process-global var; without serialization its `remove_var` could clobber
+/// a concurrent FORCE-setting test mid-run.
 #[tokio::test]
+#[serial(force_tools_validation_env)]
 async fn test_tool_call_validation() -> Result<(), Box<dyn std::error::Error>> {
     // Clean up any leftover environment variables from other tests
     std::env::remove_var("FORCE_TOOLS_VALIDATION_FAILURE");
@@ -1445,15 +1468,23 @@ async fn test_tool_call_validation() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Tests tool changes are saved with agent version when validation fails.
+///
+/// Serialized with the other `FORCE_TOOLS_VALIDATION_FAILURE` mutators. The
+/// archive destination is threaded through the per-proxy config so the capture
+/// lands in an isolated scratch dir (never the committed corpus) and can be
+/// asserted directly.
 #[tokio::test]
+#[serial(force_tools_validation_env)]
 async fn test_tool_changes_tracking_with_version() -> Result<(), Box<dyn std::error::Error>> {
     use tempfile::TempDir;
 
     // Clean up any leftover environment variables
     std::env::remove_var("FORCE_TOOLS_VALIDATION_FAILURE");
 
-    // Create a temporary directory to check for saved agent requests
+    // Redirect saved agent requests into an isolated scratch dir through the
+    // per-proxy config (not the process-global env var).
     let temp_dir = TempDir::new().unwrap();
+    let agent_requests_dir = temp_dir.path().join("agent-requests");
 
     // Set FORCE_TOOLS_VALIDATION_FAILURE to force saving requests and validation failure
     std::env::set_var("FORCE_TOOLS_VALIDATION_FAILURE", "1");
@@ -1462,6 +1493,7 @@ async fn test_tool_changes_tracking_with_version() -> Result<(), Box<dyn std::er
     let mut config = ProxyConfig::default();
     config.scenario.agent_type = Some("claude".to_string());
     config.scenario.agent_version = Some("2.0.5".to_string());
+    config.scenario.agent_requests_dir = Some(agent_requests_dir.clone());
     let config = Arc::new(RwLock::new(config));
     let player = ScenarioPlayer::new(config).await?;
 
@@ -1470,21 +1502,19 @@ async fn test_tool_changes_tracking_with_version() -> Result<(), Box<dyn std::er
 
     let request_body = serde_json::json!({"tools": invalid_tools.clone()});
 
-    // This should save the request to agent-requests/claude/2.0.5/request.json and fail validation
+    // This should save the request under <archive>/claude/2.0.5/ and fail validation.
     let result = player
         .validate_tool_definitions_with_strict(&invalid_tools, &request_body, true, &HashMap::new())
         .await;
     assert!(result.is_err()); // Should fail due to strict mode
 
-    // Check if the file was created
-    let agent_requests_dir = temp_dir.path().join("agent-requests");
-    let claude_dir = agent_requests_dir.join("claude");
-    let version_dir = claude_dir.join("2.0.5");
-    let _request_file = version_dir.join("request.json");
-
-    // Note: The actual file saving uses current_dir(), so we can't easily test this in unit tests
-    // without changing the working directory. This test validates that the method exists
-    // and would save with the correct version.
+    // The capture landed in the configured scratch dir under the agent version,
+    // NOT in the committed corpus.
+    let version_dir = agent_requests_dir.join("claude").join("2.0.5");
+    assert!(
+        version_dir.join(AGENT_REQUEST_FIXTURE_FILE).exists(),
+        "tool-bearing request should be archived under the configured version dir"
+    );
 
     // Clean up environment variable
     std::env::remove_var("FORCE_TOOLS_VALIDATION_FAILURE");

@@ -1,124 +1,186 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Integration test for the `ah session view` launch path (Session-Sharing
+//! Integration tests for the `ah session view` launch path (Session-Sharing
 //! **M12**).
 //!
-//! `ah session view <SESSION_ID>` is the production command that finally makes
-//! the TUI Share popup user-reachable against a *remote REST session*: it
-//! resolves an `ah_rest_client::RestClient`, fetches the session's recorded
-//! event history, and builds the Agent Activity viewer dependencies with the
-//! client threaded in as the live Share-popup seam (`session_share_api`) and the
-//! `session_id` set.
+//! `ah session view <SESSION_ID>` opens the interactive native session viewer
+//! over a **live in-process follower** attached to the target session's recorder
+//! session socket. "Connecting to a shared session is the same as connecting to
+//! a local session": the follower's decoded PTY output feeds the viewer, and
+//! locally-typed keys are forwarded back to the remote agent's PTY. The REST
+//! client is still threaded in as the Share-popup seam.
 //!
-//! Driving the full interactive terminal loop in a test is impractical, so this
-//! test exercises the *real* construction seam end-to-end against an in-process
-//! REST stub:
+//! These tests exercise the *real* production code paths:
 //!
-//! 1. Fetch recorded history through the real
-//!    [`ah_cli::session_cmd::fetch_session_activity_history`] (hits the stub's
-//!    `/events/history` endpoint and lowers contract events into core events).
-//! 2. Build the viewer deps through the real
-//!    [`ah_tui::agent_session_loop::build_remote_session_view_deps`].
-//!
-//! It then asserts the two properties that make Share reachable — a threaded
-//! `session_share_api` and a populated `session_id` — plus that the recorded
-//! history actually populated the timeline via the shared
-//! `task_event_to_activity_row` mapping.
+//! 1. **Follower → viewer feed.** A fake recorder session socket speaking
+//!    `ah_passthrough_protocol` sends `ServerToFollower::PtyData`; the real
+//!    [`ah_cli::session_cmd::run_session_view_follower`] bridge (the exact code
+//!    `handle_session_view` spawns) decodes it and delivers the bytes on the
+//!    crossbeam channel the TUI's select loop consumes.
+//! 2. **Keystroke forwarding.** Bytes pushed to the follower's keystroke sink
+//!    reach the fake recorder as a `FollowerToServer::Keystrokes` frame.
+//! 3. **Share seam.** `build_follower_session_view_deps` threads the REST client
+//!    in as `session_share_api` and sets `session_id`.
+//! 4. **Daemon-tunnel resolver.** With `--remote-via-daemon`, the daemon's
+//!    production resolver ([`ah_cli::daemon::runtime::build_session_socket_resolver`])
+//!    maps `(session_id, execution_id)` onto the on-disk `ah-sess/<short>/<exec>.sock`
+//!    topology and the follower round-trips PtyData end-to-end.
 //!
 //! @tag session-sharing cli
 
+#![cfg(unix)]
+
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use ah_rest_api_contract::{SessionEvent, SessionThoughtEvent};
+use ah_cli::session_cmd::run_session_view_follower;
+use ah_cli::show_execution::PredictionMode;
+use ah_passthrough_protocol::{FollowerToServer, ServerToFollower};
 use ah_rest_client::{AuthConfig, RestClient};
-use ah_tui::view_model::task_execution::AgentActivityRow;
-use axum::{Json, Router, extract::Path as AxPath, routing::get};
-use serde_json::json;
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::net::UnixListener;
 
-struct RunningStub {
-    base_url: String,
-    handle: JoinHandle<()>,
-}
-
-/// Start an in-process stub serving `GET /events/history` for a session with a
-/// fixed, newest-first recorded event history (exactly as the real server
-/// returns it).
-async fn start_history_stub() -> RunningStub {
-    // Two recorded thoughts. The server returns events newest-first, so the
-    // later thought ("planning") is listed before the earlier one ("reading").
-    let planning = SessionEvent::Thought(SessionThoughtEvent {
-        thought: b"planning the change".to_vec(),
-        reasoning: None,
-        timestamp: 2,
-    });
-    let reading = SessionEvent::Thought(SessionThoughtEvent {
-        thought: b"reading the files".to_vec(),
-        reasoning: None,
-        timestamp: 1,
-    });
-    let events_json = vec![
-        serde_json::to_value(&planning).expect("serialize planning"),
-        serde_json::to_value(&reading).expect("serialize reading"),
-    ];
-
-    let app = Router::new().route(
-        "/api/v1/sessions/:id/events/history",
-        get(move |AxPath(_id): AxPath<String>| {
-            let events = events_json.clone();
-            async move {
-                Json(json!({
-                    "events": events,
-                    "has_more": false,
-                    "oldest_timestamp": 1,
-                    "total_count": 2,
-                }))
+/// Drain the crossbeam PTY-bytes channel (the TUI-side endpoint) until it
+/// accumulates `needle` or the deadline passes.
+fn drain_until(rx: crossbeam_channel::Receiver<Vec<u8>>, needle: &'static [u8]) -> Vec<u8> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut acc = Vec::new();
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(bytes) => {
+                acc.extend_from_slice(&bytes);
+                if acc.windows(needle.len()).any(|w| w == needle) {
+                    break;
+                }
             }
-        }),
-    );
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stub");
-    let addr = listener.local_addr().expect("stub addr");
-    let handle = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve stub");
-    });
-    RunningStub {
-        base_url: format!("http://{addr}"),
-        handle,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        }
     }
+    acc
 }
 
-#[tokio::test]
-async fn session_view_threads_share_client_and_populates_timeline() {
-    let stub = start_history_stub().await;
-    let client =
-        RestClient::from_url(&stub.base_url, AuthConfig::default()).expect("build rest client");
+/// 1. The follower bridge decodes a recorder's `PtyData` frame and delivers the
+///    bytes onto the crossbeam channel the viewer's select loop feeds from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follower_streams_recorder_pty_to_viewer_channel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("session.sock");
 
-    // Real fetch path: hits `/events/history`, reverses to chronological order,
-    // and lowers contract events into core `SessionEvent`s.
-    let history = ah_cli::session_cmd::fetch_session_activity_history(&client, "sess-view-1")
-        .await
-        .expect("fetch recorded history");
-    assert_eq!(history.len(), 2, "both recorded events were fetched");
-    // Oldest-first after the reversal: the "reading" thought (ts=1) comes first.
-    match &history[0] {
-        ah_core::SessionEvent::Thought { thought, .. } => {
-            assert_eq!(thought, "reading the files", "history is chronological");
+    // Fake recorder: on connect, emit one PtyData frame, then hold the
+    // connection open so the follower keeps running.
+    let listener = UnixListener::bind(&sock).unwrap();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let (_r, mut w) = tokio::io::split(stream);
+            ServerToFollower::PtyData(b"HELLO-FROM-RECORDER\r\n".to_vec())
+                .write_to(&mut w)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(3)).await;
         }
-        other => panic!("expected first history event to be a Thought, got {other:?}"),
-    }
+    });
 
-    // Real deps-construction seam: threads the client in as the Share popup API
-    // and pre-populates the timeline from the fetched history.
-    let deps = ah_tui::agent_session_loop::build_remote_session_view_deps(
+    let (pty_tx, pty_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
+    let (_keystroke_tx, keystroke_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (backlog_floor_tx, _backlog_floor_rx) = crossbeam_channel::unbounded::<u64>();
+
+    let follower = tokio::spawn(run_session_view_follower(
+        "sess-1".to_string(),
+        Some(sock),
+        None,
+        false,
+        None,
+        PredictionMode::Never,
+        Duration::from_millis(15),
+        pty_tx,
+        keystroke_rx,
+        backlog_floor_tx,
+    ));
+
+    let acc = tokio::task::spawn_blocking(move || drain_until(pty_rx, b"HELLO-FROM-RECORDER"))
+        .await
+        .unwrap();
+    assert!(
+        acc.windows(b"HELLO-FROM-RECORDER".len()).any(|w| w == b"HELLO-FROM-RECORDER"),
+        "expected recorder PtyData on the viewer channel, got {:?}",
+        String::from_utf8_lossy(&acc)
+    );
+    follower.abort();
+}
+
+/// 2. Bytes pushed to the keystroke sink reach the recorder as a
+///    `FollowerToServer::Keystrokes` frame (the interactive back-channel).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follower_forwards_keystrokes_to_recorder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("session.sock");
+
+    let (got_tx, got_rx) = tokio::sync::oneshot::channel::<FollowerToServer>();
+    let listener = UnixListener::bind(&sock).unwrap();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let (mut r, _w) = tokio::io::split(stream);
+            if let Ok(frame) = FollowerToServer::read_from(&mut r).await {
+                let _ = got_tx.send(frame);
+            }
+        }
+    });
+
+    let (pty_tx, _pty_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
+    let (keystroke_tx, keystroke_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (backlog_floor_tx, _backlog_floor_rx) = crossbeam_channel::unbounded::<u64>();
+
+    let follower = tokio::spawn(run_session_view_follower(
+        "sess-2".to_string(),
+        Some(sock),
+        None,
+        false,
+        None,
+        PredictionMode::Never,
+        Duration::from_millis(15),
+        pty_tx,
+        keystroke_rx,
+        backlog_floor_tx,
+    ));
+
+    // The TUI's native-key path would push these encoded bytes; simulate that.
+    keystroke_tx.send(b"ls -la\r".to_vec()).unwrap();
+
+    let frame = tokio::time::timeout(Duration::from_secs(5), got_rx)
+        .await
+        .expect("recorder received a follower frame in time")
+        .expect("oneshot delivered");
+    assert_eq!(
+        frame,
+        FollowerToServer::Keystrokes(b"ls -la\r".to_vec()),
+        "keystrokes must arrive at the recorder as a Keystrokes frame"
+    );
+    follower.abort();
+}
+
+/// 3. The deps builder threads the REST client in as the live Share-popup seam
+///    and binds the session id, keeping Ctrl+Alt+S wired to the server.
+#[tokio::test]
+async fn deps_builder_threads_share_client_and_session_id() {
+    let client = RestClient::from_url("http://127.0.0.1:1", AuthConfig::default())
+        .expect("build rest client");
+    let (_pty_tx, pty_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
+    let (keystroke_tx, _keystroke_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+
+    let (_backlog_floor_tx, backlog_floor_rx) = crossbeam_channel::unbounded::<u64>();
+    let deps = ah_tui::agent_session_loop::build_follower_session_view_deps(
         Arc::new(client),
         "sess-view-1",
-        &history,
+        pty_rx,
+        keystroke_tx,
+        // Session-Sharing M14: no prefetched follower moment index / seek RPC
+        // in this Share-seam-focused test — the viewer keeps the local moments.
+        None,
+        None,
+        backlog_floor_rx,
     );
 
-    // The whole point of the launch path: the Share popup is now reachable and
-    // wired live to the server.
     assert!(
         deps.session_share_api.is_some(),
         "the RestClient must be threaded in as the live Share popup seam"
@@ -128,19 +190,156 @@ async fn session_view_threads_share_client_and_populates_timeline() {
         Some("sess-view-1"),
         "the session id must be set so open_share binds to the right session"
     );
-
-    // The recorded history populated the timeline via task_event_to_activity_row.
-    assert_eq!(
-        deps.activity_entries.len(),
-        2,
-        "recorded history populated the Agent Activity timeline"
+    assert!(
+        deps.live_pty_rx.is_some() && deps.keystroke_tx.is_some(),
+        "the follower channels must be threaded into the deps"
     );
-    match &deps.activity_entries[0].1 {
-        AgentActivityRow::AgentThought { thought } => {
-            assert_eq!(thought, "reading the files");
-        }
-        other => panic!("expected first timeline row to be an AgentThought, got {other:?}"),
+    // Native PTY-passthrough viewer is the initial active UI, with no static
+    // history-card timeline.
+    assert!(deps.activity_entries.is_empty());
+}
+
+/// 4. `--remote-via-daemon` end-to-end against the **production** daemon
+///    resolver: the resolver maps `(session_id, execution_id)` onto the
+///    `ah-sess/<short>/<exec>.sock` topology and the follower round-trips PtyData
+///    through the tunnel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_via_daemon_resolves_via_runtime_resolver() {
+    use ah_daemon::rpc::server::serve_control_socket_with_remote_and_tunnel;
+
+    let tmp = tempfile::tempdir().unwrap();
+    // The runtime resolver reads XDG_RUNTIME_DIR and builds
+    // `<runtime>/ah-sess/<short-session-id>/<execution-id>.sock`.
+    // (nextest isolates each test in its own process, so this env write is local.)
+    unsafe {
+        std::env::set_var("XDG_RUNTIME_DIR", tmp.path());
     }
 
-    stub.handle.abort();
+    let session_id = "sess-abcdef01-2345"; // short id = "sess-abc"
+    let short = &session_id[..8];
+    let exec_id = "exec-9";
+    let sess_dir = tmp.path().join("ah-sess").join(short);
+    std::fs::create_dir_all(&sess_dir).unwrap();
+    let session_sock = sess_dir.join(format!("{exec_id}.sock"));
+    let daemon_sock = tmp.path().join("daemon.sock");
+
+    // Fake recorder living at the resolver's expected path.
+    let listener = UnixListener::bind(&session_sock).unwrap();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let (_r, mut w) = tokio::io::split(stream);
+            ServerToFollower::PtyData(b"TUNNELED-PTY-OUTPUT\r\n".to_vec())
+                .write_to(&mut w)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    });
+
+    // Daemon control socket dispatching through the SAME wrapper + resolver the
+    // production daemon runtime wires (`build_session_socket_resolver`).
+    let daemon_listener = UnixListener::bind(&daemon_sock).unwrap();
+    let resolver = ah_cli::daemon::runtime::build_session_socket_resolver();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = daemon_listener.accept().await {
+            let resolver = resolver.clone();
+            tokio::spawn(async move {
+                let tm = Arc::new(NoopTaskManager);
+                let _ =
+                    serve_control_socket_with_remote_and_tunnel(tm, stream, None, Some(resolver))
+                        .await;
+            });
+        }
+    });
+
+    let (pty_tx, pty_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
+    let (_keystroke_tx, keystroke_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (backlog_floor_tx, _backlog_floor_rx) = crossbeam_channel::unbounded::<u64>();
+
+    let follower = tokio::spawn(run_session_view_follower(
+        session_id.to_string(),
+        None,
+        Some(exec_id.to_string()),
+        true, // remote_via_daemon
+        Some(daemon_sock),
+        PredictionMode::Never,
+        Duration::from_millis(15),
+        pty_tx,
+        keystroke_rx,
+        backlog_floor_tx,
+    ));
+
+    let acc = tokio::task::spawn_blocking(move || drain_until(pty_rx, b"TUNNELED-PTY-OUTPUT"))
+        .await
+        .unwrap();
+    assert!(
+        acc.windows(b"TUNNELED-PTY-OUTPUT".len()).any(|w| w == b"TUNNELED-PTY-OUTPUT"),
+        "expected tunneled recorder PtyData via the runtime resolver, got {:?}",
+        String::from_utf8_lossy(&acc)
+    );
+    follower.abort();
+}
+
+/// Minimal `TaskManager` for the daemon control socket; the tunnel RPC
+/// short-circuits before any of these are touched.
+struct NoopTaskManager;
+
+#[async_trait::async_trait]
+impl ah_core::task_manager::TaskManager for NoopTaskManager {
+    fn set_mcp_config_path(&self, _mcp_config_path: Option<String>) {}
+    fn description(&self) -> &str {
+        "noop (test)"
+    }
+    async fn launch_task(
+        &self,
+        _params: ah_core::task_manager::TaskLaunchParams,
+    ) -> ah_core::task_manager::TaskLaunchResult {
+        ah_core::task_manager::TaskLaunchResult::Failure {
+            error: "noop".to_string(),
+        }
+    }
+    async fn save_draft_task(
+        &self,
+        _draft_id: &str,
+        _description: &str,
+        _repository: &str,
+        _branch: &str,
+        _models: &[ah_domain_types::AgentChoice],
+    ) -> ah_core::task_manager::SaveDraftResult {
+        ah_core::task_manager::SaveDraftResult::Failure {
+            error: "noop".to_string(),
+        }
+    }
+    async fn stop_task(&self, _task_id: &str) -> ah_core::task_manager::TaskStopResult {
+        ah_core::task_manager::TaskStopResult::Failure {
+            error: "noop".to_string(),
+        }
+    }
+    async fn clear_task(&self, _task_id: &str) -> ah_core::task_manager::TaskStopResult {
+        ah_core::task_manager::TaskStopResult::Failure {
+            error: "noop".to_string(),
+        }
+    }
+    async fn get_initial_tasks(
+        &self,
+    ) -> (
+        Vec<ah_domain_types::TaskInfo>,
+        Vec<ah_domain_types::TaskExecution>,
+    ) {
+        (Vec::new(), Vec::new())
+    }
+    fn task_events_receiver(
+        &self,
+        _task_id: &str,
+    ) -> tokio::sync::broadcast::Receiver<ah_core::task_manager::SessionEvent> {
+        let (tx, rx) = tokio::sync::broadcast::channel(1);
+        std::mem::forget(tx);
+        rx
+    }
+    fn launch_commands(
+        &self,
+        _params: &ah_core::task_manager::TaskLaunchParams,
+    ) -> Vec<ah_core::task_manager::TaskLaunchCommand> {
+        Vec::new()
+    }
 }

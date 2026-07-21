@@ -1,20 +1,21 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Direct in-process SVID issuance (M13).
+//! Direct SVID issuance (M13, hosted M7-BYO1).
 //!
 //! The M13 deliverable lists "SPIRE workload-registration helper OR
 //! direct cert-issuance path". This module implements the latter:
-//! the server holds an in-memory self-signed CA, and on successful
-//! enrollment it mints a leaf X.509 cert whose SAN URI is the
-//! enrolled VM's SPIFFE ID.
+//! local/test server holds an in-memory self-signed CA, while hosted replicas
+//! load the same deployment-managed CA certificate and key. On successful
+//! enrollment either mode mints a leaf X.509 cert whose SAN URI is the enrolled
+//! VM's SPIFFE ID.
 //!
 //! TODO (future milestone): add a SPIRE workload-registration path
 //! behind a `ServerConfig::enrollment::spire_registration_socket`
 //! option. Operators running SPIRE will prefer that path so SVIDs
 //! flow through the same trust chain as the rest of their fleet.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -48,17 +49,15 @@ pub struct IssuedSvid {
     pub not_after_unix: i64,
 }
 
-/// In-memory CA used to mint SVIDs. The CA keypair lives only in
-/// process memory for M13 (fresh on every process start). A
-/// follow-up milestone will load it from disk per `ServerConfig`.
+/// CA used to mint SVIDs. The parsed keypair lives only in process memory;
+/// hosted startup loads it from deployment-managed PEM files, while tests and
+/// local single-user startup may generate it ephemerally.
 pub struct SvidIssuer {
     ca_cert: Arc<Certificate>,
     ca_key: Arc<KeyPair>,
     /// Pre-encoded CA cert PEM — emitted on every issuance so the
     /// daemon can populate its trust bundle.
     ca_cert_pem: String,
-    /// Counter used to make leaf serials unique within this process.
-    next_serial: Mutex<u64>,
 }
 
 impl SvidIssuer {
@@ -81,7 +80,6 @@ impl SvidIssuer {
             ca_cert: Arc::new(cert),
             ca_key: Arc::new(key),
             ca_cert_pem,
-            next_serial: Mutex::new(1),
         }
     }
 
@@ -109,6 +107,24 @@ impl SvidIssuer {
         let ca_params = CertificateParams::from_ca_cert_pem(ca_cert_pem)
             .context("parse operator CA cert PEM")?;
         let ca_key = KeyPair::from_pem(ca_key_pem).context("parse operator CA key PEM")?;
+
+        // `from_ca_cert_pem` parses certificate metadata independently of the
+        // private key. Without this explicit binding check, a typo that pairs
+        // one CA certificate with another CA's key would let the service boot
+        // and mint leafs that no configured gateway trust bundle accepts.
+        let ca_cert_der = rustls_pemfile::certs(&mut ca_cert_pem.as_bytes())
+            .next()
+            .transpose()
+            .context("decode operator CA cert PEM")?
+            .context("operator CA cert PEM contains no certificate")?;
+        let (_, parsed_ca) = x509_parser::parse_x509_certificate(ca_cert_der.as_ref())
+            .map_err(|error| anyhow::anyhow!("parse operator CA certificate DER: {error}"))?;
+        let key_spki = ca_key.public_key_der();
+        anyhow::ensure!(
+            parsed_ca.subject_pki.raw == key_spki.as_slice(),
+            "operator CA certificate does not match private key"
+        );
+
         let ca_cert = ca_params
             .self_signed(&ca_key)
             .context("reconstruct operator CA certificate from PEM")?;
@@ -121,7 +137,6 @@ impl SvidIssuer {
             ca_cert: Arc::new(ca_cert),
             ca_key: Arc::new(ca_key),
             ca_cert_pem: ca_cert_pem_canonical,
-            next_serial: Mutex::new(1),
         })
     }
 
@@ -154,17 +169,14 @@ impl SvidIssuer {
                 .map_err(|e| anyhow::anyhow!("invalid SPIFFE URI '{}': {}", spiffe_id, e))?,
         ));
 
-        // Reserve a unique serial.
-        let serial: u64 = {
-            let mut guard = self
-                .next_serial
-                .lock()
-                .map_err(|e| anyhow::anyhow!("svid serial mutex poisoned: {e}"))?;
-            let s = *guard;
-            *guard = guard.wrapping_add(1);
-            s
-        };
-        params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial.to_be_bytes()));
+        // Use a random 128-bit serial. A process-local counter restarts at one
+        // on every replica/process and therefore collides immediately when a
+        // shared hosted CA is loaded by more than one enrollment replica. UUID
+        // bytes are positive once the high bit is cleared and remain unique
+        // across replicas without coordinating on application memory.
+        let mut serial = *uuid::Uuid::new_v4().as_bytes();
+        serial[0] &= 0x7f;
+        params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
 
         let now = OffsetDateTime::now_utc();
         let not_after = now + time::Duration::seconds(ttl_secs);
@@ -180,7 +192,7 @@ impl SvidIssuer {
         let cert_pem = cert.pem();
         let cert_der = cert.der().to_vec();
         let key_pem = leaf_key.serialize_pem();
-        let serial_hex = format!("{:016x}", serial);
+        let serial_hex = serial.iter().map(|byte| format!("{byte:02x}")).collect();
 
         Ok(IssuedSvid {
             cert_pem,
@@ -203,6 +215,11 @@ impl SvidIssuer {
     /// need to wire the same CA into both ends of a mTLS handshake.
     pub fn ca_cert_der(&self) -> Vec<u8> {
         self.ca_cert.der().to_vec()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pem_materials_for_test(&self) -> (String, String) {
+        (self.ca_cert_pem.clone(), self.ca_key.serialize_pem())
     }
 }
 
@@ -240,6 +257,20 @@ mod tests {
         let issuer = SvidIssuer::new_self_signed_ca("test ca");
         let a = issuer.issue_leaf("spiffe://ah.local/a", &[], 60).expect("a");
         let b = issuer.issue_leaf("spiffe://ah.local/b", &[], 60).expect("b");
+        assert_ne!(a.serial_hex, b.serial_hex);
+        assert_eq!(a.serial_hex.len(), 32);
+    }
+
+    #[test]
+    fn issued_serials_are_unique_across_replicas_sharing_one_ca() {
+        let donor = SvidIssuer::new_self_signed_ca("shared hosted ca");
+        let cert = donor.ca_cert_pem.clone();
+        let key = donor.ca_key.serialize_pem();
+        let replica_a = SvidIssuer::from_pem_materials(&cert, &key).expect("replica a issuer");
+        let replica_b = SvidIssuer::from_pem_materials(&cert, &key).expect("replica b issuer");
+
+        let a = replica_a.issue_leaf("spiffe://example.test/a", &[], 60).expect("a");
+        let b = replica_b.issue_leaf("spiffe://example.test/b", &[], 60).expect("b");
         assert_ne!(a.serial_hex, b.serial_hex);
     }
 
@@ -319,6 +350,24 @@ mod tests {
         assert!(
             msg.contains("CA") || msg.to_lowercase().contains("parse"),
             "expected a parse-CA-cert error, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn from_pem_materials_rejects_mismatched_certificate_and_key() {
+        let certificate_donor = SvidIssuer::new_self_signed_ca("certificate donor");
+        let key_donor = SvidIssuer::new_self_signed_ca("key donor");
+
+        let error = SvidIssuer::from_pem_materials(
+            &certificate_donor.ca_cert_pem,
+            &key_donor.ca_key.serialize_pem(),
+        )
+        .err()
+        .expect("mismatched operator CA material must fail closed");
+
+        assert!(
+            format!("{error:#}").contains("does not match private key"),
+            "startup error should identify the mismatched CA material"
         );
     }
 }

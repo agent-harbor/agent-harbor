@@ -1140,6 +1140,54 @@ impl Database {
         })
     }
 
+    /// Connect to an already-migrated PostgreSQL database without attempting
+    /// schema changes.
+    ///
+    /// Dedicated gateway/worker processes use a least-privilege runtime role;
+    /// they must never require the migration-capable credential held by the HTTP
+    /// boot path. Startup therefore verifies connectivity to the existing schema
+    /// but leaves migration ownership entirely with the designated migrator.
+    pub async fn connect_existing_postgres(url: &str, config: &PoolConfig) -> crate::Result<Self> {
+        ensure_drivers_installed();
+        config.validate()?;
+        let backend = DatabaseBackend::from_url(url)
+            .ok_or_else(|| crate::Error::generic(format!("Unsupported database URL: {url}")))?;
+        if backend != DatabaseBackend::Postgres {
+            return Err(crate::Error::generic(
+                "connect_existing_postgres requires a PostgreSQL URL",
+            ));
+        }
+
+        let connect_options = AnyConnectOptions::from_str(url)
+            .map_err(|error| crate::Error::generic(format!("Invalid PostgreSQL URL: {error}")))?
+            .disable_statement_logging();
+        let mut pool_options = AnyPoolOptions::new()
+            .min_connections(config.min_connections)
+            .max_connections(config.max_connections)
+            .acquire_timeout(Duration::from_secs(config.connect_timeout));
+        if let Some(max_lifetime) = config.max_lifetime {
+            pool_options = pool_options.max_lifetime(Duration::from_secs(max_lifetime));
+        }
+        if let Some(idle_timeout) = config.idle_timeout {
+            pool_options = pool_options.idle_timeout(Duration::from_secs(idle_timeout));
+        }
+        let pool = pool_options.connect_with(connect_options).await.map_err(|error| {
+            crate::Error::generic(format!(
+                "Failed to connect to existing PostgreSQL database: {error}"
+            ))
+        })?;
+        sqlx::query("SELECT 1").execute(&pool).await.map_err(|error| {
+            crate::Error::generic(format!("PostgreSQL readiness failed: {error}"))
+        })?;
+
+        Ok(Self {
+            pool,
+            backend,
+            reader_pool: None,
+            _sqlite_pool_keeper: None,
+        })
+    }
+
     /// Open an in-memory SQLite database for testing.
     ///
     /// Uses a single pooled connection. An in-memory SQLite DB lives entirely

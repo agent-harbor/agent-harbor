@@ -4793,6 +4793,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 | Ok(TaskManagerMessage::RegisterRunner(_))
                                 | Ok(TaskManagerMessage::PassthroughPing(_))
                                 | Ok(TaskManagerMessage::PassthroughPong(_))
+                                | Ok(TaskManagerMessage::BacklogFloor(_))
                                 | Ok(TaskManagerMessage::DeliverQuestionAnswer(_)) => {
                                     // PTY recorder doesn't handle SendPrompt — that's
                                     // for the ACP launcher's socket reader.
@@ -7532,6 +7533,18 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 .as_deref()
                 .and_then(|value| value.parse::<AgentSoftware>().ok())
                 .map(|software| software.short_display_name().to_string()),
+            // Post-record playback is not attached to a live in-process follower.
+            live_pty_rx: None,
+            keystroke_tx: None,
+            // Local playback holds the full recording (leader path): scrubbing
+            // uses the local moment source, no follower recording RPCs (M14).
+            recording_moment_index: None,
+            recording_seek_rpc: None,
+            earliest_buffered_byte: 0,
+            backlog_floor_rx: None,
+            // Post-record playback is not a joined shared session.
+            live_session_event_rx: None,
+            shared_view_banner: None,
         };
         // Best-effort playback; don't fail the recording if the viewer errors.
         if let Err(err) = run_session_viewer(deps).await {

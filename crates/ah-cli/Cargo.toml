@@ -316,6 +316,9 @@ clap_complete = { workspace = true }
 # `ah lint` (milestone-file linter, in-process) colorized output.
 colored = "2.1"
 config-core = { workspace = true }
+# `ah session view` bridges the in-process follower's decoded PTY bytes into the
+# TUI's crossbeam-select loop (Session-Sharing M12).
+crossbeam-channel = "0.5"
 crossterm = { workspace = true }
 dirs = { workspace = true }
 # EX4 D2: the launch-time Extras keychain injector stores `inject_as =

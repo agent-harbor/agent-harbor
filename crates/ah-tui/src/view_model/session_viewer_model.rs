@@ -14,6 +14,7 @@ use crate::theme::Theme;
 use crate::view_model::autocomplete::{AutocompleteDependencies, InlineAutocomplete};
 use crate::view_model::changes_modal::{ChangesModalRow, ChangesModalViewModel};
 use crate::view_model::input::minor_modes;
+use crate::view_model::moment_source::{LocalMomentSource, MomentSource};
 use crate::view_model::session_indicators::SessionIndicatorsViewModel;
 use crate::view_model::task_entry::DRAFT_TEXT_EDITING_MODE;
 use crate::view_model::task_entry::{
@@ -485,6 +486,91 @@ pub struct SessionViewerViewModel {
 
     /// The cell the mouse currently hovers (for hover-underline), if any.
     pub hover_cell: Option<(u16, u16)>,
+
+    /// Source of the snapshot-moment index the scrubbing navigation moves
+    /// through (Session-Sharing M14). Defaults to [`LocalMomentSource`] over
+    /// this viewer's recording — the leader fast path, which issues no RPCs. The
+    /// `ah session view` follower launch path replaces it with an
+    /// [`crate::view_model::moment_source::RpcMomentSource`] sourced from the M13
+    /// moment-index RPC.
+    moment_source: Box<dyn MomentSource>,
+
+    /// The PTY byte offset of the oldest byte the local passthrough scrollback
+    /// still holds (Session-Sharing M14). A moment whose `anchor_byte` is below
+    /// this predates the buffered window; over a follower ([`MomentSource::is_rpc`])
+    /// scrubbing to it must fetch the state via the M13 seek RPC rather than
+    /// clamping to the buffer. `0` (the default) means "everything is buffered",
+    /// which is always true for the leader.
+    pub earliest_buffered_byte: u64,
+
+    /// A pending pre-backlog seek produced by scrubbing to a moment older than
+    /// [`Self::earliest_buffered_byte`] over a follower (Session-Sharing M14).
+    /// Drained by the event loop, which performs the M13 seek RPC and feeds the
+    /// result back via [`Self::apply_seeked_state`]. Mirrors the Share popup's
+    /// intent/dispatch split so the view model stays sync and RPC-free.
+    pending_seek: Option<Snapshot>,
+
+    /// The rendered terminal grid returned by the last pre-backlog seek RPC
+    /// (Session-Sharing M14). When `Some`, the viewer is showing recorded
+    /// history fetched from the server rather than the live passthrough buffer;
+    /// cleared when scrubbing returns to an in-buffer moment or the live tail.
+    scrub_grid: Option<Vec<String>>,
+
+    /// Context-window usage percentage for the unified footer, propagated from
+    /// the co-owned Agent Activity model by the switchable session loop (which is
+    /// the only component with a live token source). `None` when no token source
+    /// is attached (standalone native renders), which hides `Context: N%`.
+    pub footer_context_percent: Option<u8>,
+
+    /// Whether the `?` keyboard-shortcut help modal is open. Mirrors the Agent
+    /// Activity view so both views expose the same `?` help affordance.
+    pub show_shortcut_help: bool,
+
+    /// Session-Sharing M16: per-moment AgentFS filesystem-snapshot correlation
+    /// sourced from the M13 moment-index RPC. A follower seeking a terminal
+    /// moment resolves the correlated (or nearest) AgentFS snapshot from here so
+    /// it can browse the tree / diff at that moment via the
+    /// `/sessions/{id}/snapshots` + `/diff` endpoints. Empty on the leader path
+    /// and for moments without an FS correlation.
+    moment_fs_correlation: Vec<MomentFsCorrelation>,
+}
+
+/// Session-Sharing M16: one terminal-moment ↔ AgentFS-snapshot correlation.
+#[derive(Debug, Clone)]
+pub struct MomentFsCorrelation {
+    /// PTY byte anchor of the terminal moment (aligns with `Snapshot::anchor_byte`).
+    pub anchor_byte: u64,
+    /// Snapshot timestamp in nanoseconds since the UNIX epoch.
+    pub ts_ns: u64,
+    /// The correlated AgentFS filesystem-snapshot id.
+    pub fs_snapshot_id: String,
+}
+
+/// Session-Sharing M16: the follower seek-control scrubber state for the
+/// timeline UI (position within the moment index + total).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeekScrubber {
+    /// The moment index the scrubber is currently landed on, `None` before the
+    /// first move (the scrubber renders at the live tail).
+    pub index: Option<usize>,
+    /// Total number of scrubbable moments.
+    pub total: usize,
+}
+
+impl SeekScrubber {
+    /// One-based human position (`total` when the scrubber has not moved yet, so
+    /// it reads as "at the latest moment").
+    pub fn position(&self) -> usize {
+        match self.index {
+            Some(i) => i + 1,
+            None => self.total,
+        }
+    }
+
+    /// A compact scrubber label for the status bar, e.g. `◀ 2/3 ▶`.
+    pub fn label(&self) -> String {
+        format!("◀ {}/{} ▶", self.position(), self.total)
+    }
 }
 
 impl SessionViewerViewModel {
@@ -512,6 +598,12 @@ impl SessionViewerViewModel {
         } else {
             SessionViewerFocusState::Terminal
         };
+
+        // Leader fast path by default: the moments are the local recording's
+        // snapshots and no RPCs are issued. The follower launch path swaps in an
+        // `RpcMomentSource` via `set_moment_source`.
+        let moment_source: Box<dyn MomentSource> =
+            Box::new(LocalMomentSource::new(recording_terminal_state.clone()));
 
         Self {
             focus_element: initial_focus,
@@ -554,7 +646,205 @@ impl SessionViewerViewModel {
             last_terminal_area: ratatui::layout::Rect::default(),
             last_scroll_top: 0,
             hover_cell: None,
+            moment_source,
+            earliest_buffered_byte: 0,
+            pending_seek: None,
+            scrub_grid: None,
+            footer_context_percent: None,
+            show_shortcut_help: false,
+            moment_fs_correlation: Vec::new(),
         }
+    }
+
+    /// Install the snapshot-moment source used by scrubbing navigation
+    /// (Session-Sharing M14). The `ah session view` follower launch path calls
+    /// this with an [`crate::view_model::moment_source::RpcMomentSource`] built
+    /// from the M13 moment-index RPC; the leader keeps the default
+    /// [`LocalMomentSource`].
+    pub fn set_moment_source(&mut self, source: Box<dyn MomentSource>) {
+        self.moment_source = source;
+    }
+
+    /// Set the oldest PTY byte offset still held in the local passthrough
+    /// scrollback (Session-Sharing M14). Scrubbing to a moment below this over a
+    /// follower issues a pre-backlog seek RPC instead of clamping.
+    pub fn set_earliest_buffered_byte(&mut self, byte: u64) {
+        self.earliest_buffered_byte = byte;
+    }
+
+    /// Whether the viewer sources its moments from the follower RPC path
+    /// (`true`) or the local leader recording (`false`). Explicit
+    /// leader-vs-follower detection (Session-Sharing M14 deliverable 3).
+    pub fn is_rpc_moment_source(&self) -> bool {
+        self.moment_source.is_rpc()
+    }
+
+    /// The ordered scrubbing moments the navigation moves through. Leader: the
+    /// local recording's `all_snapshots()`; follower: the M13 RPC index
+    /// reconciled with any live markers (Session-Sharing M14).
+    pub fn scrub_moments(&self) -> Vec<Snapshot> {
+        self.moment_source.moments()
+    }
+
+    /// Drain a pending pre-backlog seek produced by scrubbing to a moment older
+    /// than the buffered window (Session-Sharing M14). The event loop performs
+    /// the M13 seek RPC for the returned moment and calls
+    /// [`Self::apply_seeked_state`] with the result.
+    pub fn take_pending_seek(&mut self) -> Option<Snapshot> {
+        self.pending_seek.take()
+    }
+
+    /// Apply the terminal grid returned by a pre-backlog seek RPC
+    /// (Session-Sharing M14): the viewer now shows recorded history fetched from
+    /// the server. `None`/empty grids clear any prior scrub state.
+    pub fn apply_seeked_state(&mut self, response: &ah_rest_api_contract::RecordingSeekResponse) {
+        self.scrub_grid = response.grid.clone().filter(|g| !g.is_empty());
+    }
+
+    /// The rendered grid from the last pre-backlog seek, when the viewer is
+    /// showing server-fetched history rather than the live buffer.
+    pub fn scrub_grid(&self) -> Option<&[String]> {
+        self.scrub_grid.as_deref()
+    }
+
+    // -- Session-Sharing M16: moment ↔ AgentFS-snapshot correlation + seek control
+
+    /// Install the per-moment AgentFS filesystem-snapshot correlation from an
+    /// M13 moment-index response (Session-Sharing M16). Only moments carrying a
+    /// correlated `fs_snapshot_id` are retained; scrubbing to (or near) one of
+    /// them then resolves the AgentFS snapshot a follower can browse/diff.
+    /// The follower launch path calls this alongside [`Self::set_moment_source`].
+    pub fn set_moment_fs_correlation(
+        &mut self,
+        response: &ah_rest_api_contract::RecordingMomentIndexResponse,
+    ) {
+        self.moment_fs_correlation = response
+            .moments
+            .iter()
+            .filter_map(|m| {
+                m.fs_snapshot_id.as_ref().map(|id| MomentFsCorrelation {
+                    anchor_byte: m.anchor_byte,
+                    ts_ns: m.ts_ns,
+                    fs_snapshot_id: id.clone(),
+                })
+            })
+            .collect();
+    }
+
+    /// Whether any moment carries an AgentFS filesystem-snapshot correlation.
+    pub fn has_fs_correlation(&self) -> bool {
+        !self.moment_fs_correlation.is_empty()
+    }
+
+    /// Resolve the AgentFS filesystem-snapshot a follower should browse/diff for
+    /// the terminal `moment` (Session-Sharing M16). Prefers an exact PTY-anchor
+    /// correlation; otherwise falls back to the nearest correlated snapshot by
+    /// byte anchor (then timestamp), so a moment without an exact FS correlation
+    /// still resolves the closest filesystem state. `None` when there is no
+    /// correlation at all (e.g. the leader path).
+    pub fn resolve_fs_snapshot_for_moment(&self, moment: &Snapshot) -> Option<String> {
+        if self.moment_fs_correlation.is_empty() {
+            return None;
+        }
+        // Exact anchor correlation wins.
+        if let Some(exact) =
+            self.moment_fs_correlation.iter().find(|c| c.anchor_byte == moment.anchor_byte)
+        {
+            return Some(exact.fs_snapshot_id.clone());
+        }
+        // Otherwise the nearest by |anchor diff|, breaking ties by |ts diff|.
+        self.moment_fs_correlation
+            .iter()
+            .min_by_key(|c| {
+                (
+                    c.anchor_byte.abs_diff(moment.anchor_byte),
+                    c.ts_ns.abs_diff(moment.ts_ns),
+                )
+            })
+            .map(|c| c.fs_snapshot_id.clone())
+    }
+
+    /// The AgentFS filesystem-snapshot correlated with the moment the seek
+    /// control is currently landed on (Session-Sharing M16), or `None` when no
+    /// moment is selected / no correlation exists. This is the id a follower's
+    /// tree-browse or `/diff` call targets for the current moment.
+    pub fn current_fs_snapshot_id(&self) -> Option<String> {
+        let index = self.current_snapshot_index?;
+        let moments = self.scrub_moments();
+        let moment = moments.get(index)?;
+        self.resolve_fs_snapshot_for_moment(moment)
+    }
+
+    /// Session-Sharing M16 seek control (folds in the M4 "completed-view seek
+    /// control"): move the timeline scrubber to moment `index` and land on it.
+    ///
+    /// This is the programmatic affordance behind the keyboard-driven follower
+    /// scrubber. It works in both live-recording and session-review modes and
+    /// updates the rendered view: over a follower it raises a pre-backlog seek
+    /// (drained via [`Self::take_pending_seek`]) or scrolls in-buffer; over the
+    /// leader it scrolls the local recording. Returns `true` when the scrubber
+    /// moved to a real moment.
+    pub fn seek_control_to_index(&mut self, index: usize) -> bool {
+        let moments = self.scrub_moments();
+        let Some(moment) = moments.get(index).cloned() else {
+            return false;
+        };
+        // Make the scrubber usable without first arming the task-entry overlay,
+        // so it is a real standalone seek control (the M4 completed-view case).
+        if matches!(self.session_mode, SessionViewerMode::LiveRecording) && !self.task_entry_visible
+        {
+            self.show_task_entry_at_latest_snapshot();
+        }
+        self.current_snapshot_index = Some(index);
+        self.update_task_entry_for_snapshot(&moment);
+        self.land_on_moment(&moment);
+        true
+    }
+
+    /// Session-Sharing M16 seek control: step the scrubber one moment towards
+    /// the start of the timeline. Returns `true` when it moved.
+    pub fn seek_control_backward(&mut self) -> bool {
+        let moments = self.scrub_moments();
+        if moments.is_empty() {
+            return false;
+        }
+        let current = self.current_snapshot_index.unwrap_or(moments.len());
+        let target = current.saturating_sub(1);
+        if Some(target) == self.current_snapshot_index {
+            return false;
+        }
+        self.seek_control_to_index(target)
+    }
+
+    /// Session-Sharing M16 seek control: step the scrubber one moment towards the
+    /// live tail / end of the timeline. Returns `true` when it moved.
+    pub fn seek_control_forward(&mut self) -> bool {
+        let moments = self.scrub_moments();
+        if moments.is_empty() {
+            return false;
+        }
+        let last = moments.len().saturating_sub(1);
+        let current = self.current_snapshot_index.unwrap_or(last);
+        let target = (current + 1).min(last);
+        if Some(target) == self.current_snapshot_index {
+            return false;
+        }
+        self.seek_control_to_index(target)
+    }
+
+    /// Session-Sharing M16: the follower seek-control scrubber state for the
+    /// timeline UI — the current position and total moment count, plus a compact
+    /// label. `None` when there are no moments to scrub. Consumed by the viewer
+    /// render to draw the timeline scrubber.
+    pub fn seek_scrubber(&self) -> Option<SeekScrubber> {
+        let total = self.scrub_moments().len();
+        if total == 0 {
+            return None;
+        }
+        Some(SeekScrubber {
+            index: self.current_snapshot_index,
+            total,
+        })
     }
 
     /// Replace the terminal file-link source map (M5). Only `SPAN_TERMINAL`
@@ -761,6 +1051,20 @@ impl SessionViewerViewModel {
         // The recorded-changes management modal captures all input while open.
         if self.changes_modal.is_some() {
             return self.handle_changes_modal_key(key);
+        }
+
+        // The `?` keyboard-shortcut help modal (shared with the Agent Activity
+        // view). While open, any key dismisses it. When closed, `?` opens it —
+        // unless the task entry is focused (where `?` is a literal character).
+        if self.show_shortcut_help {
+            self.show_shortcut_help = false;
+            return vec![];
+        }
+        if matches!(key.code, KeyCode::Char('?'))
+            && self.focus_element != SessionViewerFocusState::TaskEntry
+        {
+            self.show_shortcut_help = true;
+            return vec![];
         }
 
         // Ctrl+Shift+S opens the recorded-changes management modal. Handled as a
@@ -1157,14 +1461,13 @@ impl SessionViewerViewModel {
 
     /// Show task entry UI at the latest snapshot position (live mode)
     fn show_task_entry_at_latest_snapshot(&mut self) {
-        let snapshot_info = {
-            let recording_state = self.recording_terminal_state.borrow();
-            let snapshots = recording_state.all_snapshots();
-            snapshots.last().cloned().map(|snapshot| {
-                let index = snapshots.len().saturating_sub(1);
-                (snapshot, index)
-            })
-        };
+        // Session-Sharing M14: source the moments via the moment-source seam so
+        // a follower shows the RPC index rather than the empty passthrough list.
+        let snapshots = self.scrub_moments();
+        let snapshot_info = snapshots.last().cloned().map(|snapshot| {
+            let index = snapshots.len().saturating_sub(1);
+            (snapshot, index)
+        });
 
         if let Some((latest_snapshot, latest_index)) = snapshot_info {
             // Set the current snapshot index to the latest
@@ -1177,21 +1480,19 @@ impl SessionViewerViewModel {
             ));
             self.start_instruction_overlay("latest", instruction_text);
 
-            // Scroll to make the snapshot visible
-            self.scroll_to_snapshot(&latest_snapshot);
+            // Scroll to make the snapshot visible (or seek if pre-backlog).
+            self.land_on_moment(&latest_snapshot);
         }
     }
 
     /// Show task entry at a specific snapshot index (for testing)
     pub fn show_task_entry_at_snapshot_index(&mut self, snapshot_index: usize) {
-        let snapshot_info = {
-            let recording_state = self.recording_terminal_state.borrow();
-            let snapshots = recording_state.all_snapshots();
-            snapshots
-                .get(snapshot_index)
-                .cloned()
-                .map(|snapshot| (snapshot, snapshot_index))
-        };
+        // Session-Sharing M14: source via the moment-source seam.
+        let snapshots = self.scrub_moments();
+        let snapshot_info = snapshots
+            .get(snapshot_index)
+            .cloned()
+            .map(|snapshot| (snapshot, snapshot_index));
 
         if let Some((snapshot, index)) = snapshot_info {
             // Set the current snapshot index
@@ -1204,8 +1505,8 @@ impl SessionViewerViewModel {
             ));
             self.start_instruction_overlay("test", instruction_text);
 
-            // Scroll to make the snapshot visible
-            self.scroll_to_snapshot(&snapshot);
+            // Scroll to make the snapshot visible (or seek if pre-backlog).
+            self.land_on_moment(&snapshot);
         }
     }
 
@@ -1215,10 +1516,9 @@ impl SessionViewerViewModel {
             return; // Only navigate if task entry is already shown
         }
 
-        let all_snapshots = {
-            let recording_state = self.recording_terminal_state.borrow();
-            recording_state.all_snapshots().to_vec()
-        };
+        // Session-Sharing M14: the moments come from the moment source — the
+        // local recording for the leader, the M13 RPC index for a follower.
+        let all_snapshots = self.scrub_moments();
 
         if all_snapshots.is_empty() {
             return;
@@ -1236,9 +1536,9 @@ impl SessionViewerViewModel {
         if next_index != current_index {
             self.current_snapshot_index = Some(next_index);
             debug!(next_index = next_index, "Navigating to next snapshot");
-            let snapshot = &all_snapshots[next_index];
-            self.update_task_entry_for_snapshot(snapshot);
-            self.scroll_to_snapshot(snapshot);
+            let snapshot = all_snapshots[next_index].clone();
+            self.update_task_entry_for_snapshot(&snapshot);
+            self.land_on_moment(&snapshot);
         }
     }
 
@@ -1248,10 +1548,8 @@ impl SessionViewerViewModel {
             return; // Only navigate if task entry is already shown
         }
 
-        let all_snapshots = {
-            let recording_state = self.recording_terminal_state.borrow();
-            recording_state.all_snapshots().to_vec()
-        };
+        // Session-Sharing M14: moments sourced via the moment-source seam.
+        let all_snapshots = self.scrub_moments();
 
         if all_snapshots.is_empty() {
             return;
@@ -1268,9 +1566,28 @@ impl SessionViewerViewModel {
 
         if prev_index != current_index {
             self.current_snapshot_index = Some(prev_index);
-            let snapshot = &all_snapshots[prev_index];
-            self.update_task_entry_for_snapshot(snapshot);
-            self.scroll_to_snapshot(snapshot);
+            let snapshot = all_snapshots[prev_index].clone();
+            self.update_task_entry_for_snapshot(&snapshot);
+            self.land_on_moment(&snapshot);
+        }
+    }
+
+    /// Land on `moment` after scrubbing (Session-Sharing M14).
+    ///
+    /// Over a **follower** ([`MomentSource::is_rpc`]) a moment whose
+    /// `anchor_byte` predates [`Self::earliest_buffered_byte`] is *not* in the
+    /// local passthrough scrollback, so instead of clamping to the buffered
+    /// window we schedule a pre-backlog seek: the event loop performs the M13
+    /// seek RPC for [`Self::take_pending_seek`] and renders the returned state
+    /// via [`Self::apply_seeked_state`]. Every other case (leader, or an
+    /// in-buffer follower moment) is a local scroll with no round-trip.
+    fn land_on_moment(&mut self, moment: &Snapshot) {
+        if self.moment_source.is_rpc() && moment.anchor_byte < self.earliest_buffered_byte {
+            self.pending_seek = Some(moment.clone());
+        } else {
+            self.scrub_grid = None;
+            self.pending_seek = None;
+            self.scroll_to_snapshot(moment);
         }
     }
 
@@ -1361,6 +1678,23 @@ impl SessionViewerViewModel {
     /// Set the prevented-halts count surfaced by the status-bar indicator.
     pub fn set_halts_prevented(&mut self, count: usize) {
         self.halts_prevented = count;
+    }
+
+    /// Context-window usage percentage for the unified footer, or `None` to hide
+    /// `Context: N%` (no token source attached). Set by the switchable session
+    /// loop from the co-owned Agent Activity model's live token usage.
+    pub fn footer_context_percent(&self) -> Option<u8> {
+        self.footer_context_percent
+    }
+
+    /// Set (or clear) the unified footer's context percentage.
+    pub fn set_footer_context_percent(&mut self, pct: Option<u8>) {
+        self.footer_context_percent = pct;
+    }
+
+    /// Whether the `?` shortcut-help modal is open.
+    pub fn show_shortcut_help(&self) -> bool {
+        self.show_shortcut_help
     }
 
     /// Adopt an aggregated snapshot disk footprint (drives the changes-recorded

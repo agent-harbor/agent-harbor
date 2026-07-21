@@ -1528,6 +1528,80 @@ pub async fn handle_reset_fskit(_force: bool) -> Response {
     )
 }
 
+/// macOS-only: recover a WEDGED AgentFS FSKit stack — the escalation for the
+/// case [`handle_reset_fskit`] deliberately refuses (a live mount is present),
+/// used precisely when that "live" mount is a deadlocked, unkillable FSKit
+/// vnode wedge. Steps: (1) `killall AgentFSKitExtension` — aborts the stuck
+/// in-kernel vnode ops so the mount's blocked syscalls return and `fskitd`
+/// drops the registration (FsKit-Resource-Management.md A3); (2) force-unmount
+/// every live `AgentHarborFS` mount and detach its backing device; (3) run the
+/// standard `fskitd` reset now that no mount pins remain. Runs as root inside
+/// the daemon so dev recovery needs no `sudo`.
+#[cfg(target_os = "macos")]
+pub async fn handle_recover_agentfs_wedge() -> Response {
+    let mut steps: Vec<String> = Vec::new();
+
+    // 1. Kill the (deadlocked) AgentFSKitExtension.
+    match tokio::process::Command::new("killall")
+        .args(["-9", "AgentFSKitExtension"])
+        .output()
+        .await
+    {
+        Ok(o) if o.status.success() => steps.push("killed AgentFSKitExtension".to_string()),
+        _ => steps.push("AgentFSKitExtension not running".to_string()),
+    }
+    // Let the kernel abort the now-unblocked vnode operations.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    // 2. Force-unmount every live AgentHarborFS mount and detach its device.
+    let mount_output = tokio::process::Command::new("mount")
+        .output()
+        .await
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    for mp in parse_live_fskit_mounts(&mount_output) {
+        let _ = tokio::process::Command::new("umount")
+            .args(["-f", &mp])
+            .output()
+            .await;
+        // `<dev> on <mp> (AgentHarborFS, …)` — recover the device for this mount.
+        if let Some(dev) = mount_output.lines().find_map(|line| {
+            let mut it = line.split_whitespace();
+            let dev = it.next()?;
+            if it.next() == Some("on") && it.next() == Some(mp.as_str()) {
+                Some(dev.to_string())
+            } else {
+                None
+            }
+        }) {
+            let _ = tokio::process::Command::new("hdiutil")
+                .args(["detach", "-force", &dev])
+                .output()
+                .await;
+        }
+        steps.push(format!("force-unmounted {mp}"));
+    }
+
+    // 3. Standard fskitd reset now that no mount pins remain.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    match macos_reset::execute().await {
+        Ok(()) => steps.push("reset fskitd".to_string()),
+        Err(e) => steps.push(format!("fskitd reset warning: {e}")),
+    }
+
+    info!(operation = "recover_agentfs_wedge", steps = ?steps, "AgentFS wedge recovery complete");
+    Response::Success(format!("AgentFS wedge recovery: {}.", steps.join("; ")).into_bytes())
+}
+
+/// Non-macOS platforms have no FSKit; wedge recovery is unsupported.
+#[cfg(not(target_os = "macos"))]
+pub async fn handle_recover_agentfs_wedge() -> Response {
+    Response::error(
+        "recover-agentfs-wedge is only supported on macOS (FSKit is a macOS 15.4+ facility)"
+            .to_string(),
+    )
+}
+
 #[cfg(test)]
 mod fskit_reset_tests {
     use super::*;

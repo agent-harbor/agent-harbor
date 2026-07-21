@@ -10,10 +10,12 @@ import type { RestApiClient, SessionEvent } from '../api';
 
 function createApiClient() {
   const sources: Array<{ close: ReturnType<typeof vi.fn> }> = [];
+  const callbacks: Array<(event: SessionEvent) => void> = [];
   const subscribeToSessionEvents = vi.fn(
-    (_sessionId: string, _callback: (event: SessionEvent) => void) => {
+    (_sessionId: string, callback: (event: SessionEvent) => void) => {
       const source = { close: vi.fn() };
       sources.push(source);
+      callbacks.push(callback);
       return source as unknown as EventSource;
     },
   );
@@ -21,6 +23,7 @@ function createApiClient() {
   return {
     apiClient: { subscribeToSessionEvents } as Pick<RestApiClient, 'subscribeToSessionEvents'>,
     sources,
+    callbacks,
     subscribeToSessionEvents,
   };
 }
@@ -69,6 +72,24 @@ describe('createSessionSubscriptionManager', () => {
 
     expect(sources[0]!.close).toHaveBeenCalledTimes(1);
     expect(manager.getConnectionStats()).toEqual({ activeSessions: 0, sessions: [] });
+  });
+
+  it('replays shared-connection events to a subscriber that mounts later', () => {
+    const { apiClient, callbacks } = createApiClient();
+    const manager = createSessionSubscriptionManager(apiClient, undefined, { closeGraceMs: 0 });
+    const firstSubscriber = vi.fn();
+    const lateSubscriber = vi.fn();
+    const event = { type: 'thinking', thought: 'ready' } as SessionEvent;
+
+    const unsubscribeFirst = manager.subscribeToSession('session-1', firstSubscriber);
+    callbacks[0]!(event);
+    const unsubscribeLate = manager.subscribeToSession('session-1', lateSubscriber);
+
+    expect(firstSubscriber).toHaveBeenCalledWith(event);
+    expect(lateSubscriber).toHaveBeenCalledWith(event);
+
+    unsubscribeLate();
+    unsubscribeFirst();
   });
 
   it('logs subscription bookkeeping only when a logger is supplied', () => {

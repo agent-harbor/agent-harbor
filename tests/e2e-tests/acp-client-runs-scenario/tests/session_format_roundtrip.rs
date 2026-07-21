@@ -380,20 +380,17 @@ fn session_writer_handles_new_event_types() {
             .generate_session_file(&timeline, timeline.len(), &timeline.session)
             .expect("OpenCodeSessionWriter should handle all event types");
 
-        let content_str = content.as_str().expect("Should be valid UTF-8");
         tracing::info!("OpenCode: {} bytes", content.len());
 
-        // OpenCode produces JSON (not JSONL)
+        // OpenCode persists sessions to a SQLite `opencode.db` (all in-window
+        // 1.14.x..1.17.x releases), so the writer emits SQLite bytes.
         assert_eq!(
-            content.mime_type, "application/json",
-            "OpenCode should produce application/json"
+            content.mime_type, "application/x-sqlite3",
+            "OpenCode should produce application/x-sqlite3"
         );
-
-        let parsed: serde_json::Value =
-            serde_json::from_str(content_str).expect("OpenCode output should be valid JSON");
         assert!(
-            parsed.is_object() || parsed.is_array(),
-            "OpenCode output should be a JSON object or array"
+            content.bytes.starts_with(b"SQLite format 3\0"),
+            "OpenCode output should be a SQLite database"
         );
 
         assert!(content.verify_checksum());
@@ -406,28 +403,18 @@ fn session_writer_handles_new_event_types() {
             .generate_session_file(&timeline, timeline.len(), &timeline.session)
             .expect("GooseSessionWriter should handle all event types");
 
-        let content_str = content.as_str().expect("Should be valid UTF-8");
-        tracing::info!(
-            "Goose: {} bytes, {} lines",
-            content.len(),
-            content_str.lines().count()
-        );
+        tracing::info!("Goose: {} bytes", content.len());
 
-        // Goose produces JSONL with a header as the first line
+        // Goose persists sessions to a SQLite `sessions.db` (schema v15), so the
+        // writer emits SQLite bytes rather than JSONL.
+        assert_eq!(
+            content.mime_type, "application/x-sqlite3",
+            "Goose should produce application/x-sqlite3"
+        );
         assert!(
-            !content.is_empty(),
-            "Goose content should not be empty (at minimum the header)"
+            content.bytes.starts_with(b"SQLite format 3\0"),
+            "Goose output should be a SQLite database"
         );
-
-        for (i, line) in content_str.lines().enumerate() {
-            let parsed: serde_json::Value = serde_json::from_str(line)
-                .unwrap_or_else(|e| panic!("Goose line {} is not valid JSON: {}", i, e));
-            assert!(
-                parsed.is_object(),
-                "Goose line {} should be a JSON object",
-                i
-            );
-        }
 
         assert!(content.verify_checksum());
     }
@@ -611,23 +598,20 @@ fn cross_client_session_conversion() {
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
         .expect("OpenCode writer should succeed");
 
-    let opencode_str = opencode_content.as_str().expect("OpenCode content should be UTF-8");
     assert!(
         !opencode_content.is_empty(),
         "OpenCode output should not be empty"
     );
 
-    // Verify JSON validity
-    let opencode_parsed: serde_json::Value =
-        serde_json::from_str(opencode_str).expect("OpenCode output should be valid JSON");
+    // OpenCode persists to a SQLite `opencode.db`; text is stored inline in the
+    // message/part `data` columns, so preserved content is visible in the bytes.
     assert!(
-        opencode_parsed.is_object() || opencode_parsed.is_array(),
-        "OpenCode output should be structured JSON"
+        opencode_content.bytes.starts_with(b"SQLite format 3\0"),
+        "OpenCode output should be a SQLite database"
     );
-
-    // Verify key content is preserved
+    let opencode_lossy = String::from_utf8_lossy(&opencode_content.bytes);
     assert!(
-        opencode_str.contains("I fixed the bug") || opencode_str.contains("fixed the bug"),
+        opencode_lossy.contains("I fixed the bug") || opencode_lossy.contains("fixed the bug"),
         "OpenCode output should contain agent message content"
     );
 
@@ -637,21 +621,20 @@ fn cross_client_session_conversion() {
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
         .expect("Goose writer should succeed");
 
-    let goose_str = goose_content.as_str().expect("Goose content should be UTF-8");
     assert!(
         !goose_content.is_empty(),
         "Goose output should not be empty"
     );
 
-    // Verify JSONL validity
-    for (i, line) in goose_str.lines().enumerate() {
-        let _: serde_json::Value = serde_json::from_str(line)
-            .unwrap_or_else(|e| panic!("Goose JSONL line {} invalid: {}", i, e));
-    }
-
-    // Verify key content is preserved
+    // Goose persists to a SQLite `sessions.db`; text is stored inline in the
+    // `content_json` column, so preserved content is visible in the bytes.
     assert!(
-        goose_str.contains("I fixed the bug") || goose_str.contains("fixed the bug"),
+        goose_content.bytes.starts_with(b"SQLite format 3\0"),
+        "Goose output should be a SQLite database"
+    );
+    let goose_lossy = String::from_utf8_lossy(&goose_content.bytes);
+    assert!(
+        goose_lossy.contains("I fixed the bug") || goose_lossy.contains("fixed the bug"),
         "Goose output should contain agent message content"
     );
 

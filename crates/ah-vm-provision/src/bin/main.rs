@@ -122,7 +122,10 @@ struct Args {
     verbose: bool,
 
     /// Run in verify mode (check without executing) - deprecated, use 'verify' subcommand.
-    #[arg(short = 'V', long, global = true, hide = true)]
+    ///
+    /// Note: no `-V` short alias — that is reserved by clap's auto-generated
+    /// `--version`.
+    #[arg(long, global = true, hide = true)]
     verify: bool,
 }
 
@@ -140,6 +143,49 @@ enum Command {
     /// Runs all step precondition checks in read-only mode and reports
     /// per-step pass/fail status.
     Verify,
+    /// Orchestrate a SIP-off Tart guest and report its ES-client readiness
+    /// (milestone M2). Clones a pre-baked base image (never mutating it), boots
+    /// the clone, applies the AMFI boot-arg + developer mode in-guest, runs the
+    /// M1 doctor, and prints a single readiness verdict.
+    ///
+    /// This subcommand talks to `tart` directly and does not use the SSH target
+    /// flags.
+    #[command(name = "sipoff-doctor")]
+    SipoffDoctor {
+        /// Pre-baked SIP-off base image to clone (CoW). Never mutated in place.
+        #[arg(long, env = "AH_SIPOFF_BASE_VM")]
+        base: String,
+
+        /// Ephemeral clone name (default: `<base>-sipoff-<short-uuid>`).
+        #[arg(long)]
+        name: Option<String>,
+
+        /// ES-client packaging to compute readiness for.
+        #[arg(long, value_enum, default_value = "system-extension")]
+        packaging: SipoffPackaging,
+
+        /// Keep the ephemeral clone instead of `tart stop` + `tart delete`.
+        #[arg(long)]
+        keep: bool,
+    },
+}
+
+/// ES-client packaging choice for the `sipoff-doctor` subcommand.
+#[derive(Copy, Clone, Debug, clap::ValueEnum)]
+enum SipoffPackaging {
+    /// A bare root CLI daemon (needs only SIP disabled).
+    Daemon,
+    /// A `.systemextension` (also needs AMFI boot-arg + developer mode on).
+    SystemExtension,
+}
+
+impl From<SipoffPackaging> for ah_vm_provision::Packaging {
+    fn from(p: SipoffPackaging) -> Self {
+        match p {
+            SipoffPackaging::Daemon => ah_vm_provision::Packaging::Daemon,
+            SipoffPackaging::SystemExtension => ah_vm_provision::Packaging::SystemExtension,
+        }
+    }
 }
 
 /// Available step names for --step option.
@@ -298,6 +344,74 @@ fn create_remote_host(config: &ah_vm_provision::TargetConfig) -> RemoteHost {
     }
 }
 
+/// Run the `sipoff-doctor` subcommand: orchestrate a SIP-off Tart guest and
+/// print its readiness report (human-readable or `--json`).
+#[allow(clippy::disallowed_methods)]
+fn run_sipoff_doctor(
+    base: &str,
+    name: Option<String>,
+    packaging: ah_vm_provision::Packaging,
+    keep: bool,
+    json: bool,
+) -> ExitCode {
+    use ah_vm_provision::{OrchestratorConfig, SipOffOrchestrator, SystemCommandRunner};
+
+    let mut config = OrchestratorConfig::new(base, packaging).with_cleanup(!keep);
+    if let Some(name) = name {
+        config = config.with_ephemeral_name(name);
+    }
+
+    let orchestrator = SipOffOrchestrator::new(SystemCommandRunner::new(), config);
+    match orchestrator.run() {
+        Ok(report) => {
+            if json {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        eprintln!("Failed to serialize readiness report: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                println!("SIP-Off Guest Readiness");
+                println!("=======================");
+                println!("Base image:      {}", report.base_image);
+                println!("Ephemeral clone: {}", report.ephemeral_name);
+                println!("Packaging:       {}", report.packaging);
+                println!("SIP disabled:    {}", report.sip.disabled);
+                println!("AMFI flag:       {}", report.amfi.disabling_flag_present);
+                println!("Developer mode:  {}", report.developer_mode);
+                println!("Verdict:         {}", report.verdict);
+                if !report.missing.is_empty() {
+                    println!("Missing prerequisites:");
+                    for m in &report.missing {
+                        println!("  - {m}");
+                    }
+                }
+            }
+            if report.is_ready() {
+                ExitCode::SUCCESS
+            } else {
+                // A "missing" verdict is a valid, well-formed result but not a
+                // ready guest; signal it via a distinct non-zero exit code.
+                ExitCode::from(2)
+            }
+        }
+        Err(e) => {
+            if json {
+                let error_json = serde_json::json!({
+                    "error": e.to_string(),
+                    "type": "sipoff_error",
+                });
+                println!("{error_json}");
+            } else {
+                eprintln!("SIP-off orchestration failed: {e}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
 // Allow println!/eprintln! for CLI user interface output. The provisioning
 // summary and error messages are primary CLI output that users expect to see,
 // not internal logging. See specs/Public/Logging-Guidelines.md for details.
@@ -318,6 +432,18 @@ async fn main() -> ExitCode {
     };
 
     tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
+
+    // The SIP-off doctor subcommand talks to `tart` directly and bypasses the
+    // SSH target setup entirely.
+    if let Some(Command::SipoffDoctor {
+        base,
+        name,
+        packaging,
+        keep,
+    }) = &args.command
+    {
+        return run_sipoff_doctor(base, name.clone(), (*packaging).into(), *keep, args.json);
+    }
 
     // Parse configuration.
     let config = match args.to_config() {

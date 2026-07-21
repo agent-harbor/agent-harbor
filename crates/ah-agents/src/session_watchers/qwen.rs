@@ -1,0 +1,499 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Qwen Code Session File Watcher
+//!
+//! This module provides [`QwenSessionWatcher`] for monitoring Qwen Code session
+//! files and parsing new entries as they are written.
+//!
+//! # Session File Location
+//!
+//! Qwen Code (a Gemini CLI fork) DIVERGED from gemini's auto-session scheme (see
+//! the [`crate::qwen_session`] module docs and its STEP-0 finding). It now
+//! persists a claude-code-style parentUuid-chained record log at:
+//!
+//! ```text
+//! ~/.qwen/projects/<sanitize(cwd)>/chats/<sessionId>.jsonl
+//! ```
+//!
+//! `sanitize(cwd)` replaces every non-alphanumeric char with `-` (identical to
+//! claude-code's `encode_project_path`), and the filename is a UUID matching
+//! qwen's `SESSION_FILE_PATTERN = /^[0-9a-fA-F-]{32,36}\.jsonl$/`. The read
+//! watcher does not need to compute the directory; it watches whatever concrete
+//! `<sessionId>.jsonl` path it is handed.
+//!
+//! # Entry Format (empirically confirmed against Qwen Code 0.16.0 / 0.19.9)
+//!
+//! Each line is a record with `uuid`, `parentUuid`, `sessionId`, `timestamp`,
+//! `type`, `cwd`, `version`, and `message`:
+//!
+//! - `{"type":"user","message":{"role":"user","parts":[{"text":"…"}]}}`
+//! - `{"type":"assistant","message":{"role":"model","parts":[{"text":"…"},
+//!    {"functionCall":{"id":"…","name":"run_shell_command","args":{…}}}]}}`
+//! - `{"type":"tool_result","message":{"role":"user","parts":[{"functionResponse":
+//!    {"id":"…","name":"…","response":{"output":"…"}}}]}}`
+//! - `{"type":"system","subtype":"ui_telemetry"|"attribution_snapshot",…}` —
+//!   non-conversational, skipped.
+//!
+//! `message.parts[]` is a Google `Content`-style parts array; this is the same
+//! record shape a [`crate::qwen_session::QwenSessionWriter`]-synthesized file
+//! round-trips.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use ah_core::observed_events::AgentType;
+use async_trait::async_trait;
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
+use tokio::sync::mpsc;
+use tracing::{debug, trace, warn};
+use uuid::Uuid;
+
+use super::{
+    DEFAULT_POLL_INTERVAL, IncrementalJsonlParser, SessionEntryType, SessionFileEvent,
+    SessionFileWatcher, SessionWatcherResult,
+};
+
+/// Flatten a single Google `Content` part object into plain text. Only `text`
+/// parts contribute; `functionCall`/`functionResponse` parts are handled by the
+/// caller and are not folded into the text.
+pub(crate) fn part_object_to_text(part: &serde_json::Value) -> String {
+    match part {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Object(_) => {
+            part.get("text").and_then(|t| t.as_str()).unwrap_or_default().to_string()
+        }
+        _ => String::new(),
+    }
+}
+
+/// Extract text from a `message.parts[]` array, concatenating `text` parts.
+fn parts_to_text(parts: &[serde_json::Value]) -> String {
+    parts.iter().map(part_object_to_text).collect::<Vec<_>>().join("")
+}
+
+/// Flatten a `functionResponse.response` value into plain text.
+fn function_response_to_text(response: &serde_json::Value) -> (String, bool) {
+    if let Some(err) = response.get("error").and_then(|v| v.as_str()) {
+        return (err.to_string(), true);
+    }
+    if let Some(output) = response.get("output").and_then(|v| v.as_str()) {
+        return (output.to_string(), false);
+    }
+    if response.is_null() {
+        (String::new(), false)
+    } else {
+        (response.to_string(), false)
+    }
+}
+
+/// Qwen Code session file watcher.
+///
+/// Monitors a Qwen Code `<sessionId>.jsonl` record log and emits
+/// [`SessionFileEvent`]s as new entries are written. Uses polling-based file
+/// monitoring and an [`IncrementalJsonlParser`] to track the file offset —
+/// structurally the same loop as the other watchers.
+#[derive(Debug)]
+pub struct QwenSessionWatcher {
+    /// Path to the session file being watched.
+    session_path: PathBuf,
+    /// Whether the watcher is currently running.
+    running: Arc<AtomicBool>,
+    /// Current byte offset in the file.
+    offset: Arc<AtomicU64>,
+    /// Shutdown signal sender.
+    shutdown_tx: Option<mpsc::Sender<()>>,
+}
+
+impl QwenSessionWatcher {
+    /// Create a new Qwen session watcher.
+    pub fn new(session_path: PathBuf) -> Self {
+        Self {
+            session_path,
+            running: Arc::new(AtomicBool::new(false)),
+            offset: Arc::new(AtomicU64::new(0)),
+            shutdown_tx: None,
+        }
+    }
+
+    /// Expand one JSONL record line into zero or more [`SessionEntryType`]s.
+    ///
+    /// `_is_first_line` is accepted for signature parity with the other
+    /// watchers; qwen has no metadata header line (the first record is a `user`
+    /// turn), so it is ignored.
+    pub(crate) fn parse_line(json_line: &str, _is_first_line: bool) -> Vec<SessionEntryType> {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(json_line) else {
+            return Vec::new();
+        };
+        Self::record_to_entries(&value)
+    }
+
+    /// Convert a single record JSON object into observed entries.
+    fn record_to_entries(value: &serde_json::Value) -> Vec<SessionEntryType> {
+        let mut entries = Vec::new();
+        let msg_type = value.get("type").and_then(|t| t.as_str()).unwrap_or_default();
+        let parts = value.get("message").and_then(|m| m.get("parts")).and_then(|p| p.as_array());
+
+        match msg_type {
+            "user" => {
+                if let Some(parts) = parts {
+                    let text = parts_to_text(parts);
+                    if !text.is_empty() {
+                        entries.push(SessionEntryType::UserMessage { content: text });
+                    }
+                }
+            }
+            "assistant" => {
+                if let Some(parts) = parts {
+                    let text = parts_to_text(parts);
+                    if !text.is_empty() {
+                        entries.push(SessionEntryType::AgentMessage {
+                            content: text,
+                            is_thinking: false,
+                        });
+                    }
+                    for part in parts {
+                        let Some(fc) = part.get("functionCall") else {
+                            continue;
+                        };
+                        let tool_id =
+                            fc.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                        let tool_name =
+                            fc.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                        let args = fc.get("args").cloned().unwrap_or_else(|| serde_json::json!({}));
+                        entries.push(SessionEntryType::ToolUse {
+                            tool_name,
+                            tool_id: Some(tool_id),
+                            args,
+                        });
+                    }
+                }
+            }
+            "tool_result" => {
+                if let Some(parts) = parts {
+                    for part in parts {
+                        let Some(fr) = part.get("functionResponse") else {
+                            continue;
+                        };
+                        let tool_id =
+                            fr.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                        let (content, is_error) =
+                            fr.get("response").map(function_response_to_text).unwrap_or_default();
+                        entries.push(SessionEntryType::ToolResult {
+                            tool_id,
+                            content,
+                            is_error,
+                        });
+                    }
+                }
+            }
+            // "system" and any unknown record types are non-conversational.
+            _ => {}
+        }
+
+        entries
+    }
+
+    /// Watch the file and emit events on the channel.
+    async fn watch_loop(
+        session_path: PathBuf,
+        running: Arc<AtomicBool>,
+        offset: Arc<AtomicU64>,
+        event_tx: mpsc::Sender<SessionFileEvent>,
+        mut shutdown_rx: mpsc::Receiver<()>,
+        start_from_end: bool,
+    ) {
+        let mut parser = IncrementalJsonlParser::new(0);
+        let mut buffer = vec![0u8; 8192];
+        let mut line_count: u64 = 0;
+        let mut event_index: u64 = 0;
+
+        let mut file = loop {
+            if !running.load(Ordering::Relaxed) {
+                return;
+            }
+            if shutdown_rx.try_recv().is_ok() {
+                running.store(false, Ordering::Relaxed);
+                return;
+            }
+            match File::open(&session_path).await {
+                Ok(f) => break f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    trace!(
+                        "QwenSessionWatcher: File not found, waiting: {}",
+                        session_path.display()
+                    );
+                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                }
+                Err(e) => {
+                    warn!(
+                        "QwenSessionWatcher: Error opening file: {} - {}",
+                        session_path.display(),
+                        e
+                    );
+                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                }
+            }
+        };
+
+        if start_from_end {
+            if let Ok(pos) = file.seek(SeekFrom::End(0)).await {
+                offset.store(pos, Ordering::Relaxed);
+                parser.reset(pos);
+                if let Ok(content) = tokio::fs::read_to_string(&session_path).await {
+                    line_count = content.lines().count() as u64;
+                }
+                debug!(
+                    "QwenSessionWatcher: Starting from end at offset {}, line_count={}",
+                    pos, line_count
+                );
+            }
+        }
+
+        loop {
+            if !running.load(Ordering::Relaxed) {
+                return;
+            }
+            if shutdown_rx.try_recv().is_ok() {
+                running.store(false, Ordering::Relaxed);
+                return;
+            }
+
+            let current_offset = offset.load(Ordering::Relaxed);
+            if let Err(e) = file.seek(SeekFrom::Start(current_offset)).await {
+                warn!("QwenSessionWatcher: Error seeking: {}", e);
+                tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                continue;
+            }
+
+            match file.read(&mut buffer).await {
+                Ok(0) => {
+                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                }
+                Ok(bytes_read) => {
+                    let data = &buffer[..bytes_read];
+                    let lines = parser.parse_new_content(data);
+
+                    for (line_offset, json_line) in lines {
+                        let is_first_line = line_count == 0;
+                        line_count += 1;
+
+                        for entry_type in Self::parse_line(&json_line, is_first_line) {
+                            let mut event = SessionFileEvent::new(
+                                format!("qwen-{}", Uuid::new_v4()),
+                                entry_type,
+                                line_offset,
+                                AgentType::Qwen,
+                            );
+                            event.raw_json = Some(json_line.clone());
+                            event.file_offset = event_index;
+                            event_index += 1;
+                            if event_tx.send(event).await.is_err() {
+                                running.store(false, Ordering::Relaxed);
+                                return;
+                            }
+                        }
+                    }
+
+                    offset.store(parser.offset(), Ordering::Relaxed);
+                }
+                Err(e) => {
+                    warn!("QwenSessionWatcher: Error reading file: {}", e);
+                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+
+                    if let Ok(metadata) = tokio::fs::metadata(&session_path).await {
+                        if metadata.len() < current_offset {
+                            debug!("QwenSessionWatcher: File truncated, resetting");
+                            offset.store(0, Ordering::Relaxed);
+                            parser.reset(0);
+                            line_count = 0;
+                            if let Ok(f) = File::open(&session_path).await {
+                                file = f;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl SessionFileWatcher for QwenSessionWatcher {
+    fn agent_type(&self) -> AgentType {
+        AgentType::Qwen
+    }
+
+    fn session_path(&self) -> &Path {
+        &self.session_path
+    }
+
+    async fn start(
+        &mut self,
+        start_from_end: bool,
+    ) -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>> {
+        if self.running.load(Ordering::Relaxed) {
+            return Err(super::SessionWatcherError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "Watcher is already running",
+            )));
+        }
+
+        let (event_tx, event_rx) = mpsc::channel(100);
+        let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
+
+        self.running.store(true, Ordering::Relaxed);
+        self.shutdown_tx = Some(shutdown_tx);
+
+        let session_path = self.session_path.clone();
+        let running = self.running.clone();
+        let offset = self.offset.clone();
+
+        tokio::spawn(async move {
+            Self::watch_loop(
+                session_path,
+                running,
+                offset,
+                event_tx,
+                shutdown_rx,
+                start_from_end,
+            )
+            .await;
+        });
+
+        debug!(
+            "QwenSessionWatcher: Started watching {}",
+            self.session_path.display()
+        );
+        Ok(event_rx)
+    }
+
+    async fn stop(&mut self) -> SessionWatcherResult<()> {
+        if !self.running.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(()).await;
+        }
+        debug!(
+            "QwenSessionWatcher: Stopped watching {}",
+            self.session_path.display()
+        );
+        Ok(())
+    }
+
+    fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+
+    fn current_offset(&self) -> u64 {
+        self.offset.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+    use tokio::fs;
+    use tokio::time::{Duration, timeout};
+
+    #[test]
+    fn test_parse_user_record() {
+        let line = r#"{"uuid":"u1","parentUuid":null,"sessionId":"s","type":"user","cwd":"/w","version":"0.19.9","message":{"role":"user","parts":[{"text":"Hello Qwen"}]}}"#;
+        let entries = QwenSessionWatcher::parse_line(line, true);
+        assert_eq!(entries.len(), 1);
+        assert!(
+            matches!(&entries[0], SessionEntryType::UserMessage { content } if content == "Hello Qwen")
+        );
+    }
+
+    #[test]
+    fn test_parse_assistant_with_function_call() {
+        let line = r#"{"uuid":"u2","parentUuid":"u1","sessionId":"s","type":"assistant","message":{"role":"model","parts":[{"text":"Running command"},{"functionCall":{"id":"call_1","name":"run_shell_command","args":{"command":"ls -la"}}}]}}"#;
+        let entries = QwenSessionWatcher::parse_line(line, false);
+        // agent message + tool use
+        assert_eq!(entries.len(), 2, "entries: {entries:#?}");
+        assert!(
+            matches!(&entries[0], SessionEntryType::AgentMessage { content, .. } if content == "Running command")
+        );
+        assert!(matches!(
+            &entries[1],
+            SessionEntryType::ToolUse { tool_name, tool_id, args }
+                if tool_name == "run_shell_command"
+                    && tool_id.as_deref() == Some("call_1")
+                    && args["command"] == "ls -la"
+        ));
+    }
+
+    #[test]
+    fn test_parse_tool_result_record() {
+        let line = r#"{"uuid":"u3","parentUuid":"u2","sessionId":"s","type":"tool_result","message":{"role":"user","parts":[{"functionResponse":{"id":"call_1","name":"run_shell_command","response":{"output":"file1.txt\nfile2.txt"}}}]}}"#;
+        let entries = QwenSessionWatcher::parse_line(line, false);
+        assert_eq!(entries.len(), 1);
+        assert!(matches!(
+            &entries[0],
+            SessionEntryType::ToolResult { tool_id, content, is_error }
+                if tool_id == "call_1" && content.contains("file1.txt") && !*is_error
+        ));
+    }
+
+    #[test]
+    fn test_parse_tool_result_error() {
+        let line = r#"{"type":"tool_result","message":{"role":"user","parts":[{"functionResponse":{"id":"c1","name":"run_shell_command","response":{"error":"boom"}}}]}}"#;
+        let entries = QwenSessionWatcher::parse_line(line, false);
+        assert_eq!(entries.len(), 1);
+        assert!(
+            matches!(&entries[0], SessionEntryType::ToolResult { is_error, content, .. } if *is_error && content == "boom")
+        );
+    }
+
+    #[test]
+    fn test_system_records_are_skipped() {
+        let line = r#"{"type":"system","subtype":"ui_telemetry","systemPayload":{"uiEvent":{}}}"#;
+        assert!(QwenSessionWatcher::parse_line(line, false).is_empty());
+    }
+
+    #[test]
+    fn test_watcher_creation() {
+        let path = PathBuf::from("/tmp/d9ba2ef0-c85a-42c5-a352-9b5f15ac946c.jsonl");
+        let watcher = QwenSessionWatcher::new(path.clone());
+        assert_eq!(watcher.session_path(), path.as_path());
+        assert_eq!(watcher.agent_type(), AgentType::Qwen);
+        assert!(!watcher.is_running());
+    }
+
+    #[tokio::test]
+    async fn test_watcher_reads_full_session() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("d9ba2ef0-c85a-42c5-a352-9b5f15ac946c.jsonl");
+        let lines = [
+            r#"{"type":"user","message":{"role":"user","parts":[{"text":"Create a utils module"}]}}"#,
+            r#"{"type":"assistant","message":{"role":"model","parts":[{"text":"On it."},{"functionCall":{"id":"c1","name":"run_shell_command","args":{"command":"cat project.toml"}}}]}}"#,
+            r#"{"type":"tool_result","message":{"role":"user","parts":[{"functionResponse":{"id":"c1","name":"run_shell_command","response":{"output":"ok"}}}]}}"#,
+        ];
+        fs::write(&path, lines.join("\n") + "\n").await.unwrap();
+
+        let mut watcher = QwenSessionWatcher::new(path.clone());
+        let mut rx = watcher.start(false).await.unwrap();
+
+        let mut got = Vec::new();
+        // user + agent + tooluse + toolresult = 4
+        for _ in 0..4 {
+            match timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(ev)) => got.push(ev.entry_type),
+                _ => break,
+            }
+        }
+        watcher.stop().await.unwrap();
+
+        assert_eq!(got.len(), 4, "got: {got:#?}");
+        assert!(matches!(&got[0], SessionEntryType::UserMessage { .. }));
+        assert!(matches!(&got[1], SessionEntryType::AgentMessage { .. }));
+        assert!(matches!(&got[2], SessionEntryType::ToolUse { .. }));
+        assert!(matches!(&got[3], SessionEntryType::ToolResult { .. }));
+    }
+}

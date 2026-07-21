@@ -705,5 +705,38 @@ describe('ApiClient', () => {
 
       vi.unstubAllGlobals();
     });
+
+    it('mints a BYO executor token over the authenticated CSRF transport', async () => {
+      const response = {
+        executor_id: 'byo-0123456789abcdef-workstation',
+        bootstrap_token: 'single-use-secret',
+        expires_at_unix: 1_800_000_000,
+        fleet_url: 'https://exec.agent-harbor.com:443',
+      };
+      const fetchMock = vi.fn().mockResolvedValue(okJson(response));
+      const client = new ApiClient({
+        baseUrl: 'http://example.test/api/v1',
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+      vi.stubGlobal('document', { cookie: '__Host-ah_csrf=executor-csrf' });
+
+      const result = await client.mintByoExecutorToken({
+        executor_id: 'workstation',
+        expires_in_seconds: 600,
+      });
+
+      const [url, init] = fetchMock.mock.calls[0]!;
+      expect(url).toBe('http://example.test/api/v1/executors/bootstrap-token');
+      expect(init.method).toBe('POST');
+      expect(init.credentials).toBe('include');
+      expect((init.headers as Record<string, string>)['X-CSRF-Token']).toBe('executor-csrf');
+      expect(JSON.parse(init.body as string)).toEqual({
+        executor_id: 'workstation',
+        expires_in_seconds: 600,
+      });
+      expect(result).toEqual(response);
+
+      vi.unstubAllGlobals();
+    });
   });
 });

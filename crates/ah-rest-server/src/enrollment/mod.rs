@@ -18,9 +18,10 @@
 //!
 //! The signing identity is held in [`EnrollmentService`]; tokens are
 //! HS256-signed (symmetric — same server mints and validates), SVIDs
-//! are RSA-signed leaf X.509 certs issued in-process by a CA keypair
-//! the service holds. See the per-module docs for the wire shapes and
-//! the verification contract for each method.
+//! are leaf X.509 certs issued by a CA keypair the service holds. Hosted
+//! deployments load replica-stable CA material and derive a dedicated token
+//! key from the hosted JWT secret; local/test deployments use ephemeral
+//! identity. See the per-module docs for each verification contract.
 
 pub mod iid;
 pub mod pickup;
@@ -30,6 +31,8 @@ pub mod tokens;
 use std::sync::Arc;
 
 use ah_local_db::Database;
+use anyhow::Context;
+use sha2::{Digest, Sha256};
 
 use self::iid::{AwsIidVerifier, GenericIidVerifier};
 use self::svid::SvidIssuer;
@@ -95,10 +98,10 @@ pub struct IssuedSvidRecord {
 }
 
 impl EnrollmentService {
-    /// Build a fresh service with all subcomponents generated from a
-    /// random seed. Intended for tests and for default (non-configured)
-    /// production startup. A future milestone will load the CA + token
-    /// secret from disk per `ServerConfig`.
+    /// Build a fresh service with all subcomponents generated from a random
+    /// seed. Intended only for tests and local/single-user startup. Real hosted
+    /// startup uses [`Self::new_for_hosted`] and fails closed when its shared
+    /// identity configuration is absent or partial.
     pub fn new_for_tests(db: Arc<Database>) -> Self {
         Self {
             token_issuer: Arc::new(BootstrapTokenIssuer::new_ephemeral()),
@@ -113,6 +116,54 @@ impl EnrollmentService {
             trust_domain: "ah.local".to_string(),
             svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
         }
+    }
+
+    /// Build the real-hosted enrollment service from deployment-managed,
+    /// replica-stable identity material.
+    ///
+    /// The bootstrap-token key is domain-separated from the already-required
+    /// hosted JWT secret. This keeps it stable across HTTP replicas without
+    /// introducing another long-lived secret, while ensuring an enrollment
+    /// token cannot be verified as an application JWT (or vice versa). The
+    /// SVID CA is loaded from operator-managed PEM material shared by every
+    /// enrollment replica and trusted by the separate executor-gateway pool.
+    pub fn new_for_hosted(
+        db: Arc<Database>,
+        hosted_jwt_secret: &[u8],
+        ca_cert_pem: &str,
+        ca_key_pem: &str,
+        trust_domain: impl Into<String>,
+    ) -> anyhow::Result<Self> {
+        let trust_domain = trust_domain.into();
+        anyhow::ensure!(
+            !hosted_jwt_secret.is_empty(),
+            "hosted JWT secret must not be empty"
+        );
+        anyhow::ensure!(
+            !trust_domain.trim().is_empty(),
+            "executor trust domain must not be empty"
+        );
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"agent-harbor/hosted-executor-bootstrap-token/v1\0");
+        hasher.update(hosted_jwt_secret);
+        let token_secret = hasher.finalize().to_vec();
+        let svid_issuer = SvidIssuer::from_pem_materials(ca_cert_pem, ca_key_pem)
+            .context("load hosted executor SVID CA")?;
+
+        Ok(Self {
+            token_issuer: Arc::new(BootstrapTokenIssuer::with_secret(token_secret)),
+            svid_issuer: Arc::new(svid_issuer),
+            aws_iid_verifier: Arc::new(AwsIidVerifier::new()),
+            gcp_iid_verifier: Arc::new(GenericIidVerifier::new()),
+            azure_iid_verifier: Arc::new(GenericIidVerifier::new()),
+            oci_iid_verifier: Arc::new(GenericIidVerifier::new()),
+            k8s_token_verifier: Arc::new(GenericIidVerifier::new()),
+            nomad_workload_verifier: Arc::new(GenericIidVerifier::new()),
+            db,
+            trust_domain,
+            svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+        })
     }
 
     /// Replace the in-process [`SvidIssuer`] with a caller-provided
@@ -135,5 +186,82 @@ impl EnrollmentService {
     /// for a freshly enrolled executor.
     pub fn spiffe_id_for_vm(&self, vm_id: &str) -> String {
         format!("spiffe://{}/ah/executor/{}", self.trust_domain, vm_id)
+    }
+}
+
+#[cfg(test)]
+mod hosted_tests {
+    use super::tokens::BootstrapTokenScope;
+    use super::*;
+
+    #[tokio::test]
+    async fn hosted_replicas_share_token_and_svid_trust_identity() {
+        let db = Arc::new(Database::open_in_memory().await.expect("open db"));
+        let donor = SvidIssuer::new_self_signed_ca("shared hosted ca");
+        let (ca_cert, ca_key) = donor.pem_materials_for_test();
+
+        let replica_a = EnrollmentService::new_for_hosted(
+            db.clone(),
+            b"shared-hosted-jwt-secret",
+            &ca_cert,
+            &ca_key,
+            "exec.example.test",
+        )
+        .expect("replica a");
+        let replica_b = EnrollmentService::new_for_hosted(
+            db,
+            b"shared-hosted-jwt-secret",
+            &ca_cert,
+            &ca_key,
+            "exec.example.test",
+        )
+        .expect("replica b");
+
+        let minted = replica_a
+            .token_issuer
+            .mint(BootstrapTokenScope {
+                vm_id: "executor-1".to_string(),
+                tenant_id: "tenant-1".to_string(),
+                project_id: None,
+                feature_set_hint: Vec::new(),
+                expires_at: None,
+            })
+            .expect("mint token on replica a");
+        let claims = replica_b
+            .token_issuer
+            .validate(&minted.token)
+            .expect("validate token on replica b");
+        assert_eq!(claims.vm_id, "executor-1");
+        assert_eq!(claims.tenant_id, "tenant-1");
+
+        let leaf_a = replica_a
+            .svid_issuer
+            .issue_leaf(&replica_a.spiffe_id_for_vm("executor-a"), &[], 60)
+            .expect("issue on replica a");
+        let leaf_b = replica_b
+            .svid_issuer
+            .issue_leaf(&replica_b.spiffe_id_for_vm("executor-b"), &[], 60)
+            .expect("issue on replica b");
+        use rustls_pemfile::certs;
+        use x509_parser::prelude::*;
+
+        // Reconstructing a self-signed ECDSA certificate from the same key can
+        // produce a different signature, so full PEM equality is too strict.
+        // The trust-root identity is the SubjectPublicKeyInfo.
+        let ca_a = certs(&mut leaf_a.ca_cert_pem.as_bytes())
+            .next()
+            .expect("replica a CA PEM")
+            .expect("decode replica a CA");
+        let ca_b = certs(&mut leaf_b.ca_cert_pem.as_bytes())
+            .next()
+            .expect("replica b CA PEM")
+            .expect("decode replica b CA");
+        let (_, ca_a) = X509Certificate::from_der(ca_a.as_ref()).expect("parse replica a CA");
+        let (_, ca_b) = X509Certificate::from_der(ca_b.as_ref()).expect("parse replica b CA");
+        assert_eq!(
+            ca_a.subject_pki.subject_public_key.data,
+            ca_b.subject_pki.subject_public_key.data
+        );
+        assert_ne!(leaf_a.serial_hex, leaf_b.serial_hex);
     }
 }

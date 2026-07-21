@@ -43,6 +43,7 @@ pub mod fleet_assignment;
 pub mod gateway_event_ingest;
 pub mod github_inbound;
 pub mod gitlab_inbound;
+pub mod grantee_resolver;
 pub mod group_attention;
 pub mod handlers;
 pub mod irc_inbound;

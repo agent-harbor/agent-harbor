@@ -23,6 +23,8 @@ export interface PlatformCapabilities {
   billing: boolean;
   teams: boolean;
   managedExecutors: boolean;
+  /** Whether operator-supplied executor enrollment and placement is available. */
+  byoExecutors?: boolean;
   pdfExport: boolean;
   /**
    * Whether the commercial (platform-only) analytics views are available
@@ -166,6 +168,7 @@ const DEFAULT_CAPABILITIES: PlatformCapabilities = {
   billing: false,
   teams: false,
   managedExecutors: false,
+  byoExecutors: false,
   pdfExport: false,
   commercialAnalytics: false,
   promptFeed: false,

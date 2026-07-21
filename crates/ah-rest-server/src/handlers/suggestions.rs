@@ -39,20 +39,23 @@
 //! ## What is enforced vs. framework
 //!
 //! The queue, delivery, nested attribution, and audit are **real**. The
-//! *effective authority* + *auto-approval* read the grantee's org-context
-//! authority through the same M6/M8 request-header seams (`x-ah-authenticated`,
-//! `x-ah-bound-identity`, `x-ah-task-steer`) because the [[Organizational-Context]]
-//! role grants + escalation chain do not exist yet (M3 confirmed). The
-//! *decisions* those inputs feed ([`effective_capability`],
-//! [`resolve_auto_approval`]) are real and unit-tested; the answering-policy
-//! engine that would populate them is the framework this milestone builds and
-//! tests, not the unbuilt org-context resolver.
+//! *effective authority* + *auto-approval* + the M3 messaging grant set are
+//! derived from the resolved principal (+ the workspace `.ah/org/org.toml`)
+//! through [`crate::grantee_resolver::GranteeResolver`] — the same server-side
+//! seam `sharing.rs` uses. There is NO request-header authority seam: a client
+//! cannot self-certify that it is authenticated / bound / holds `task.steer` or
+//! any request-category grant. The *decisions* those inputs feed
+//! ([`effective_capability`], [`resolve_auto_approval`], [`evaluate_message_policy`])
+//! are unchanged pure logic; only their INPUT source is the resolver. The only
+//! headers still read are `x-ah-user-id` / `x-ah-approver-name`, and only for
+//! attribution (the actor / approver display name).
 
 use ah_local_db::{
     AuditEventStore, AuditEventType, CreateAuditEventParams, FsOperation, NewSessionSuggestion,
     SessionSuggestionRecord, SessionSuggestionStore, ShareGrantRecord, ShareGrantStore,
     TenantContext, TenantId,
 };
+use ah_rest_api_contract::org::RequestCategory;
 use ah_rest_api_contract::sharing::{ApprovalPolicy, ShareMode, effective_capability};
 use ah_rest_api_contract::suggestions::{
     ApproveSuggestionRequest, AutoApprovalDecision, BatchFailure, BatchResolveRequest,
@@ -77,31 +80,25 @@ use std::collections::HashMap;
 
 use crate::error::{ServerError, ServerResult};
 use crate::handlers::sessions::{load_session_events, require_tenant_session};
+use crate::middleware::tenant::RequestPrincipal;
 use crate::session_delivery::deliver_to_session_as;
 use crate::state::AppState;
 
-// ── Header seams (shared vocabulary with M6/M8 `sharing.rs`) ──────────────────
+// ── Attribution headers (authorization is resolved server-side) ──────────────
+//
+// Authority is derived from the resolved principal + `.ah/org/org.toml` via
+// `state.grantee_resolver`; NO request header influences an authorization
+// decision. The two headers below are attribution-only.
 
+/// The acting user (`ah_user_id`) — the actor / suggester attribution fallback
+/// when no authenticated principal is present.
 const HDR_USER_ID: &str = "x-ah-user-id";
-const HDR_AUTHENTICATED: &str = "x-ah-authenticated";
-const HDR_BOUND_IDENTITY: &str = "x-ah-bound-identity";
-/// The grantee's org role holds `task.steer` — the steering request-category
-/// grant. On the drive link this gates full drive; here it is the *authority*
-/// that makes a suggester's proposal auto-approvable.
-const HDR_TASK_STEER: &str = "x-ah-task-steer";
 /// The approver's display name for the nested attribution header (`approved by
 /// <name>`). Defaults to the approver's user id, or `owner`.
 const HDR_APPROVER_NAME: &str = "x-ah-approver-name";
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
-}
-
-fn header_bool(headers: &HeaderMap, name: &str) -> bool {
-    header_str(headers, name).is_some_and(|v| {
-        let v = v.trim();
-        v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("yes")
-    })
 }
 
 fn now_secs() -> i64 {
@@ -273,44 +270,67 @@ struct ResolvedSuggester {
     grant_tenant: TenantContext,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_suggester(
     state: &AppState,
     tenant_ctx: &TenantContext,
     session_id: &str,
+    principal: &RequestPrincipal,
     headers: &HeaderMap,
     params: &HashMap<String, String>,
+    category: RequestCategory,
     display_override: Option<&str>,
 ) -> ServerResult<ResolvedSuggester> {
-    let authenticated = header_bool(headers, HDR_AUTHENTICATED);
-    let bound = header_bool(headers, HDR_BOUND_IDENTITY);
-    let holds_task_steer = header_bool(headers, HDR_TASK_STEER);
-    let user_id = header_str(headers, HDR_USER_ID).map(str::to_string);
+    // The suggester's authenticated / bound / holds-grant authority is derived
+    // from the resolved principal (+ the workspace `.ah/org/org.toml`) through the
+    // same `state.grantee_resolver` that `sharing.rs` uses — NEVER from a request
+    // header. `holds_grant` is bound to the PROPOSAL's request `category`, so a
+    // role holding `product.decision` carries decision authority on a product
+    // proposal but a contributor's thumbs-up is only sentiment. The only header
+    // read is `x-ah-user-id`, and only for the suggester's attribution id.
+    let header_user_id = header_str(headers, HDR_USER_ID).map(str::to_string);
+    let project = principal.0.as_ref().and_then(|c| c.project_id.as_deref());
 
     if let Some(token) = params.get("st") {
         // Share-token suggester (a suggest grantee, or a drive grantee capped at
         // suggest). Suggesting is never anonymous.
         let rec = resolve_suggest_token(state, session_id, token).await?;
         let granted_mode = ShareMode::parse(&rec.mode).unwrap_or(ShareMode::View);
-        let authority_ctx = ah_rest_api_contract::sharing::OrgContextAuthority {
-            authenticated,
-            bound_identity: bound,
-            holds_task_steer,
-        };
-        let effective = effective_capability(granted_mode, authority_ctx);
+        let grant_tenant = tenant_ctx_for(&rec.tenant_id);
+
+        // Resolve the grantee's org-context authority against the session's
+        // workspace root (the same seam S2 used in `sharing.rs`).
+        let internal = require_tenant_session(state, &grant_tenant, session_id).await?;
+        let workspace_root = std::path::Path::new(internal.session.workspace.mount_path.as_str());
+        let (_, authority) = state
+            .grantee_resolver
+            .resolve(
+                principal.0.as_ref(),
+                &grant_tenant,
+                project,
+                Some(workspace_root),
+            )
+            .await;
+
+        // A suggest OR drive grantee must clear at least `suggest`; an
+        // unauthenticated grantee caps at view and cannot suggest.
+        let effective = effective_capability(granted_mode, authority.to_org_authority());
         if effective == ShareMode::View {
             return Err(ServerError::Forbidden(
                 "suggesting requires an authenticated grantee (suggest is never anonymous)"
                     .to_string(),
             ));
         }
-        let id = user_id.ok_or_else(|| {
-            ServerError::Forbidden(
-                "suggesting requires an authenticated grantee (no bound identity on the request)"
-                    .to_string(),
-            )
-        })?;
-        let grant_tenant = tenant_ctx_for(&rec.tenant_id);
-        let trust = if bound {
+        let suggester_authority = authority.to_suggester_authority(category);
+        let id = header_user_id
+            .or_else(|| principal.0.as_ref().map(|c| c.sub.clone()))
+            .ok_or_else(|| {
+                ServerError::Forbidden(
+                    "suggesting requires an authenticated grantee (no bound identity on the request)"
+                        .to_string(),
+                )
+            })?;
+        let trust = if suggester_authority.bound_identity {
             ParticipantTrust::Trusted
         } else {
             ParticipantTrust::Untrusted
@@ -322,35 +342,61 @@ async fn resolve_suggester(
             trust,
             grant_id: Some(rec.id.clone()),
             approval_policy: rec.approval_policy.as_deref().and_then(ApprovalPolicy::parse),
-            authority: SuggesterAuthority {
-                authenticated,
-                bound_identity: bound,
-                holds_grant: holds_task_steer,
-            },
+            authority: suggester_authority,
             grant_tenant,
         })
     } else {
         // Tenant caller (owner / advisor via internal credential).
-        let id = user_id.unwrap_or_else(|| "owner".to_string());
+        let internal = require_tenant_session(state, tenant_ctx, session_id).await?;
+        let workspace_root = std::path::Path::new(internal.session.workspace.mount_path.as_str());
+        let (_, authority) = state
+            .grantee_resolver
+            .resolve(
+                principal.0.as_ref(),
+                tenant_ctx,
+                project,
+                Some(workspace_root),
+            )
+            .await;
+        let suggester_authority = authority.to_suggester_authority(category);
+        let id = header_user_id
+            .or_else(|| principal.0.as_ref().map(|c| c.sub.clone()))
+            .unwrap_or_else(|| "owner".to_string());
         Ok(ResolvedSuggester {
             display: display_override.map(str::to_string).unwrap_or_else(|| id.clone()),
             id,
             kind: ParticipantKind::Collaborator,
-            trust: if bound {
+            trust: if suggester_authority.bound_identity {
                 ParticipantTrust::Trusted
             } else {
                 ParticipantTrust::Untrusted
             },
             grant_id: None,
             approval_policy: None,
-            authority: SuggesterAuthority {
-                authenticated: true,
-                bound_identity: bound,
-                holds_grant: holds_task_steer,
-            },
+            authority: suggester_authority,
             grant_tenant: tenant_ctx.clone(),
         })
     }
+}
+
+/// The approver's `(id, display)` for a resolution / auto-approval record. Prefers
+/// the resolved principal (org-context M3 Stage 3), falling back to the interim
+/// `x-ah-user-id` / `x-ah-approver-name` headers (deleted in Stage 4) and finally
+/// the single-user `owner` default so approvals always record an approver.
+fn approver_identity(principal: &RequestPrincipal, headers: &HeaderMap) -> (String, String) {
+    let id = principal
+        .0
+        .as_ref()
+        .map(|c| c.sub.clone())
+        .or_else(|| header_str(headers, HDR_USER_ID).map(str::to_string))
+        .unwrap_or_else(|| "owner".to_string());
+    let name = principal
+        .0
+        .as_ref()
+        .map(|c| c.sub.clone())
+        .or_else(|| header_str(headers, HDR_APPROVER_NAME).map(str::to_string))
+        .unwrap_or_else(|| id.clone());
+    (id, name)
 }
 
 // ── Notification publish (best-effort) ───────────────────────────────────────
@@ -509,6 +555,7 @@ async fn deliver_approved(
 /// `POST /api/v1/sessions/{id}/suggestions` — submit a proposal.
 pub async fn submit_suggestion(
     axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
+    axum::Extension(principal): axum::Extension<RequestPrincipal>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
@@ -522,12 +569,23 @@ pub async fn submit_suggestion(
         ));
     }
 
+    // The proposal's request category drives which grant the suggester's org role
+    // must hold to auto-approve. A generic follow-up prompt (no category) is a
+    // steering proposal, so it maps to `task.steer` — the default steering grant.
+    let category = req
+        .category
+        .as_deref()
+        .and_then(RequestCategory::parse)
+        .unwrap_or(RequestCategory::TaskSteer);
+
     let suggester = resolve_suggester(
         &state,
         &tenant_ctx,
         &session_id,
+        &principal,
         &headers,
         &params,
+        category,
         req.display_name.as_deref(),
     )
     .await?;
@@ -587,9 +645,15 @@ pub async fn submit_suggestion(
 
     if matches!(decision, AutoApprovalDecision::AutoApprove) {
         // Deliver immediately: the policy vouches for it. The approver is the
-        // policy itself (the org role that holds the grant).
-        let approver_name =
-            header_str(&headers, HDR_APPROVER_NAME).unwrap_or("auto-approval policy");
+        // policy itself (the org role that holds the grant) — recorded under the
+        // resolved principal, falling back to the interim header / policy label.
+        let approver_name = principal
+            .0
+            .as_ref()
+            .map(|c| c.sub.clone())
+            .or_else(|| header_str(&headers, HDR_APPROVER_NAME).map(str::to_string))
+            .unwrap_or_else(|| "auto-approval policy".to_string());
+        let approver_name = approver_name.as_str();
         let marker = deliver_approved(
             &state,
             &suggester.grant_tenant,
@@ -730,6 +794,7 @@ async fn approve_one(
 /// `POST /api/v1/sessions/{id}/suggestions/{sid}/approve` — approve / edit-and-approve.
 pub async fn approve_suggestion(
     axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
+    axum::Extension(principal): axum::Extension<RequestPrincipal>,
     State(state): State<AppState>,
     Path((session_id, suggestion_id)): Path<(String, String)>,
     headers: HeaderMap,
@@ -740,8 +805,7 @@ pub async fn approve_suggestion(
         .and_then(|Json(b)| b.edited_body)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let approver_id = header_str(&headers, HDR_USER_ID).unwrap_or("owner").to_string();
-    let approver_name = header_str(&headers, HDR_APPROVER_NAME).unwrap_or(&approver_id).to_string();
+    let (approver_id, approver_name) = approver_identity(&principal, &headers);
 
     let (decided, marker) = approve_one(
         &state,
@@ -764,6 +828,7 @@ pub async fn approve_suggestion(
 /// `POST /api/v1/sessions/{id}/suggestions/{sid}/dismiss` — dismiss (never delivered).
 pub async fn dismiss_suggestion(
     axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
+    axum::Extension(principal): axum::Extension<RequestPrincipal>,
     State(state): State<AppState>,
     Path((session_id, suggestion_id)): Path<(String, String)>,
     headers: HeaderMap,
@@ -771,7 +836,7 @@ pub async fn dismiss_suggestion(
 ) -> ServerResult<Json<ResolveSuggestionResponse>> {
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
     let reason = body.and_then(|Json(b)| b.reason);
-    let approver_id = header_str(&headers, HDR_USER_ID).unwrap_or("owner").to_string();
+    let (approver_id, _) = approver_identity(&principal, &headers);
 
     let store = SessionSuggestionStore::new(state.db.pool());
     let existing = store
@@ -820,14 +885,14 @@ pub async fn dismiss_suggestion(
 /// `POST /api/v1/sessions/{id}/suggestions/approve-batch` — batch approve.
 pub async fn approve_suggestions_batch(
     axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
+    axum::Extension(principal): axum::Extension<RequestPrincipal>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     headers: HeaderMap,
     Json(req): Json<BatchResolveRequest>,
 ) -> ServerResult<Json<BatchResolveResponse>> {
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-    let approver_id = header_str(&headers, HDR_USER_ID).unwrap_or("owner").to_string();
-    let approver_name = header_str(&headers, HDR_APPROVER_NAME).unwrap_or(&approver_id).to_string();
+    let (approver_id, approver_name) = approver_identity(&principal, &headers);
 
     let mut resolved = Vec::new();
     let mut failed = Vec::new();
@@ -856,13 +921,14 @@ pub async fn approve_suggestions_batch(
 /// `POST /api/v1/sessions/{id}/suggestions/dismiss-batch` — batch dismiss.
 pub async fn dismiss_suggestions_batch(
     axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
+    axum::Extension(principal): axum::Extension<RequestPrincipal>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     headers: HeaderMap,
     Json(req): Json<BatchResolveRequest>,
 ) -> ServerResult<Json<BatchResolveResponse>> {
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-    let approver_id = header_str(&headers, HDR_USER_ID).unwrap_or("owner").to_string();
+    let (approver_id, _) = approver_identity(&principal, &headers);
     let store = SessionSuggestionStore::new(state.db.pool());
 
     let mut resolved = Vec::new();
@@ -949,9 +1015,9 @@ pub struct InboundAgentMessageResponse {
 /// non-advisory peer message delivers directly as `[from: <peer> (agent)]`.
 pub async fn post_agent_message(
     axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
+    axum::Extension(principal): axum::Extension<RequestPrincipal>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
-    headers: HeaderMap,
     Json(req): Json<InboundAgentMessageRequest>,
 ) -> ServerResult<(StatusCode, Json<InboundAgentMessageResponse>)> {
     let internal = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
@@ -963,12 +1029,22 @@ pub async fn post_agent_message(
     }
     let display = req.display_name.clone().unwrap_or_else(|| req.from.clone());
 
-    // The org-context request categories the sending session may invoke — read
-    // from the header seam (comma-separated) until the org-context grant set is
-    // built (M3 confirmed unbuilt). Absent = none granted.
-    let granted: Vec<String> = header_str(&headers, "x-ah-granted-categories")
-        .map(|s| s.split(',').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect())
-        .unwrap_or_default();
+    // The request categories the sending session may invoke are the resolved
+    // principal's grant set (via `state.grantee_resolver`), NOT any request
+    // header. An under-granted category ⇒ the policy engine returns
+    // `HoldForApproval`, routing the message into the queue.
+    let project = principal.0.as_ref().and_then(|c| c.project_id.as_deref());
+    let workspace_root = std::path::Path::new(internal.session.workspace.mount_path.as_str());
+    let (_, authority) = state
+        .grantee_resolver
+        .resolve(
+            principal.0.as_ref(),
+            &tenant_ctx,
+            project,
+            Some(workspace_root),
+        )
+        .await;
+    let granted: Vec<String> = authority.grants.iter().map(|c| c.as_str().to_string()).collect();
 
     let policy = evaluate_message_policy(&MessagePolicyInput {
         category: req.category.clone(),

@@ -267,6 +267,7 @@
     "BYMINUTE",
     "BYMONTH",
     "BYMONTHDAY",
+    "BYOK",
     "BYOS",
     "BYSECOND",
     "BYTEA",

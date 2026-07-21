@@ -66,6 +66,7 @@ pub mod server;
 pub mod session_cmd;
 pub mod session_feature;
 pub mod session_file_cmd;
+pub mod session_join;
 pub mod show_execution;
 pub mod snapshot_cmd;
 pub mod spec;
@@ -386,6 +387,15 @@ pub enum Commands {
     #[command(name = "amp")]
     AmpAgent(agent_launchers::AmpArgs),
     /// Launch Cursor CLI agent
+    ///
+    /// `AgentSoftware::CursorCli` stringifies to `cursor-cli` (its canonical
+    /// identifier), which is what the REST task executor / `ah_core`
+    /// `get_agent_command` emit as the direct-launcher subcommand
+    /// (`ah cursor-cli …`). Every other agent's identifier already equals its
+    /// subcommand name; cursor is the sole divergence, so expose `cursor-cli` as
+    /// a visible alias of `ah cursor` — otherwise the REST-spawned launch fails
+    /// with "unrecognized subcommand 'cursor-cli'" before cursor ever runs.
+    #[command(name = "cursor", visible_alias = "cursor-cli")]
     Cursor(agent_launchers::CursorArgs),
     /// Launch OpenCode agent
     #[command(name = "opencode")]

@@ -61,6 +61,7 @@ jobs:
 
       - name: Upload test results
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: electron-unit-test-results
@@ -75,8 +76,29 @@ jobs:
     continue-on-error: true
 
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      # electron-build-webui imports the commercial platform viewmodels, so a
+      # clean ephemeral checkout needs the same short-lived read-only token as
+      # the WebUI and workspace CI jobs.  Without this, the build succeeds only
+      # when a self-hosted runner happens to retain a stale submodule checkout.
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -141,6 +163,7 @@ jobs:
 
       - name: Upload test results
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: electron-integration-test-results
@@ -151,6 +174,7 @@ jobs:
 
       - name: Upload Playwright traces
         if: failure()
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: electron-playwright-traces
@@ -159,6 +183,7 @@ jobs:
 
       - name: Upload screen recordings
         if: failure()
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: electron-test-recordings

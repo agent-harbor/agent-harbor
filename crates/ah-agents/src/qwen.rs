@@ -11,6 +11,7 @@ use crate::session::{export_directory, import_directory};
 use crate::traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
 };
+use crate::{binary_resolver, binary_resolver::ResolvedBinarySource};
 use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
 use regex::Regex;
@@ -25,10 +26,18 @@ pub struct QwenAgent {
 
 impl QwenAgent {
     pub fn new() -> Self {
-        let binary_path = which::which("qwen")
-            .ok()
-            .and_then(|p| p.to_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| "qwen".to_string());
+        // Honor the AH_QWEN_BINARY override first (the multi-version test matrix
+        // pins a specific installed build this way, exactly like
+        // claude/codex/opencode/goose/grok/gemini). Only when nothing is resolved
+        // do we fall back to a plain `qwen` PATH lookup.
+        let resolved = binary_resolver::resolve_preferred_binary("qwen", "AH_QWEN_BINARY");
+        let binary_path = match resolved.source {
+            ResolvedBinarySource::Fallback => which::which("qwen")
+                .ok()
+                .and_then(|p| p.to_str().map(|s| s.to_string()))
+                .unwrap_or(resolved.path),
+            _ => resolved.path,
+        };
 
         Self { binary_path }
     }

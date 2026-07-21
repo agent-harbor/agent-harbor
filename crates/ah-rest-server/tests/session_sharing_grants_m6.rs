@@ -30,16 +30,19 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::{collections::HashMap, net::TcpListener, time::Duration};
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::DEFAULT_TENANT_ID;
+use ah_rest_api_contract::sharing::WorkspaceRole;
 use ah_rest_api_contract::{
     RuntimeConfig, RuntimeType, Session, SessionEvent, SessionLinks, SessionLogLevel,
     SessionStatus, TaskInfo, VcsInfo, WorkspaceInfo,
 };
 use ah_rest_server::{
     Server, ServerConfig,
+    grantee_resolver::StubGranteeResolver,
     mock_control::{MockControlState, TenantKey},
     mock_dependencies::MockServerDependencies,
 };
@@ -60,6 +63,7 @@ async fn spawn_mock_server_with_control() -> (
     tokio::task::JoinHandle<()>,
     tempfile::TempDir,
     MockControlState,
+    Arc<StubGranteeResolver>,
 ) {
     let socket_dir = set_unique_socket_dir();
 
@@ -75,7 +79,16 @@ async fn spawn_mock_server_with_control() -> (
 
     let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
     let mock_control = deps.mock_control_state.clone();
-    let server = Server::with_state(config, deps.into_state()).await.expect("server");
+    // Org-context M3 S4: authority is resolved server-side. A `StubGranteeResolver`
+    // (default `owner`) stands in for the resolved caller; the role-gate test flips
+    // it per request. No `x-ah-*` authority header is consulted.
+    let stub = Arc::new(StubGranteeResolver::owner());
+    let server = Server::with_state(
+        config,
+        deps.with_grantee_resolver(stub.clone()).into_state(),
+    )
+    .await
+    .expect("server");
     let bind = format!("http://{}", addr);
 
     let handle = tokio::spawn(async move {
@@ -84,7 +97,7 @@ async fn spawn_mock_server_with_control() -> (
 
     wait_for_health(&bind).await;
 
-    (bind, handle, socket_dir, mock_control)
+    (bind, handle, socket_dir, mock_control, stub)
 }
 
 async fn wait_for_health(base_url: &str) {
@@ -209,19 +222,9 @@ fn complete_session(mock_control: &MockControlState, tenant: &TenantKey, session
     }
 }
 
-async fn mint(
-    client: &Client,
-    base: &str,
-    session_id: &str,
-    body: Value,
-    role: Option<&str>,
-) -> reqwest::Response {
+async fn mint(client: &Client, base: &str, session_id: &str, body: Value) -> reqwest::Response {
     let url = format!("{}/api/v1/sessions/{}/shares", base, session_id);
-    let mut req = client.post(&url).json(&body);
-    if let Some(role) = role {
-        req = req.header("x-ah-workspace-role", role);
-    }
-    req.send().await.expect("mint request")
+    client.post(&url).json(&body).send().await.expect("mint request")
 }
 
 async fn collect_sse_messages(
@@ -275,7 +278,7 @@ async fn collect_sse_messages(
 #[tokio::test]
 #[serial(m9_sse)]
 async fn test_permalink_stable_across_live_to_completed() {
-    let (base, handle, _sock, mock_control) = spawn_mock_server_with_control().await;
+    let (base, handle, _sock, mock_control, _stub) = spawn_mock_server_with_control().await;
     let client = Client::new();
     let (session_id, tenant) = create_mock_session(&mock_control, "stable permalink");
 
@@ -292,7 +295,6 @@ async fn test_permalink_stable_across_live_to_completed() {
         &base,
         &session_id,
         json!({ "mode": "view", "scope": "org_members" }),
-        None,
     )
     .await;
     assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
@@ -370,7 +372,7 @@ async fn test_permalink_stable_across_live_to_completed() {
 #[tokio::test]
 #[serial(m9_sse)]
 async fn test_share_token_scope_enforced() {
-    let (base, handle, _sock, mock_control) = spawn_mock_server_with_control().await;
+    let (base, handle, _sock, mock_control, _stub) = spawn_mock_server_with_control().await;
     let client = Client::new();
     let (session_id, tenant) = create_mock_session(&mock_control, "scope enforcement");
     push_events(
@@ -386,7 +388,6 @@ async fn test_share_token_scope_enforced() {
         &base,
         &session_id,
         json!({ "mode": "view", "scope": "signed_in" }),
-        None,
     )
     .await;
     assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
@@ -451,7 +452,6 @@ async fn test_share_token_scope_enforced() {
         &base,
         &session_id,
         json!({ "mode": "view", "scope": "signed_in", "expiresAt": past }),
-        None,
     )
     .await;
     assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
@@ -479,14 +479,15 @@ async fn test_share_token_scope_enforced() {
 #[tokio::test]
 #[serial(m9_sse)]
 async fn test_viewer_role_cannot_mint_share() {
-    let (base, handle, _sock, mock_control) = spawn_mock_server_with_control().await;
+    let (base, handle, _sock, mock_control, stub) = spawn_mock_server_with_control().await;
     let client = Client::new();
     let (session_id, _tenant) = create_mock_session(&mock_control, "role gate");
 
     let body = json!({ "mode": "view", "scope": "org_members" });
 
     // viewer → 403.
-    let r = mint(&client, &base, &session_id, body.clone(), Some("viewer")).await;
+    stub.set_role(WorkspaceRole::Viewer);
+    let r = mint(&client, &base, &session_id, body.clone()).await;
     assert_eq!(
         r.status(),
         reqwest::StatusCode::FORBIDDEN,
@@ -494,21 +495,24 @@ async fn test_viewer_role_cannot_mint_share() {
     );
 
     // operator → 201.
-    let r = mint(&client, &base, &session_id, body.clone(), Some("operator")).await;
+    stub.set_role(WorkspaceRole::Operator);
+    let r = mint(&client, &base, &session_id, body.clone()).await;
     assert_eq!(
         r.status(),
         reqwest::StatusCode::CREATED,
         "operator may mint"
     );
 
-    // owner (default, no header) → 201.
-    let r = mint(&client, &base, &session_id, body, None).await;
+    // owner (the default) → 201.
+    stub.set_role(WorkspaceRole::Owner);
+    let r = mint(&client, &base, &session_id, body).await;
     assert_eq!(r.status(), reqwest::StatusCode::CREATED, "owner may mint");
 
-    // A viewer also cannot LIST shares.
+    // A viewer also cannot LIST shares. The role is the server-resolved caller
+    // role (via the stub), not any request header.
+    stub.set_role(WorkspaceRole::Viewer);
     let r = client
         .get(format!("{}/api/v1/sessions/{}/shares", base, session_id))
-        .header("x-ah-workspace-role", "viewer")
         .send()
         .await
         .unwrap();
@@ -522,7 +526,7 @@ async fn test_viewer_role_cannot_mint_share() {
 #[tokio::test]
 #[serial(m9_sse)]
 async fn test_external_scope_forces_redaction_with_preview() {
-    let (base, handle, _sock, mock_control) = spawn_mock_server_with_control().await;
+    let (base, handle, _sock, mock_control, _stub) = spawn_mock_server_with_control().await;
     let client = Client::new();
     let (session_id, tenant) = create_mock_session(&mock_control, "redaction preview");
 
@@ -581,7 +585,6 @@ async fn test_external_scope_forces_redaction_with_preview() {
         &base,
         &session_id,
         json!({ "mode": "view", "scope": "anyone_with_link" }),
-        None,
     )
     .await;
     assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
@@ -630,7 +633,7 @@ async fn test_external_scope_forces_redaction_with_preview() {
 #[tokio::test]
 #[serial(m9_sse)]
 async fn e2e_permalink_survives_resume_and_migration() {
-    let (base, handle, _sock, mock_control) = spawn_mock_server_with_control().await;
+    let (base, handle, _sock, mock_control, _stub) = spawn_mock_server_with_control().await;
     let client = Client::new();
     let (session_id, tenant) = create_mock_session(&mock_control, "resume survival");
     push_events(&mock_control, &tenant, &session_id, &["pre.resume.evt"]);
@@ -641,7 +644,6 @@ async fn e2e_permalink_survives_resume_and_migration() {
         &base,
         &session_id,
         json!({ "mode": "view", "scope": "org_members" }),
-        None,
     )
     .await;
     assert_eq!(resp.status(), reqwest::StatusCode::CREATED);

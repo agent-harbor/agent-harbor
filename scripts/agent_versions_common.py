@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -240,15 +241,25 @@ TOOLS: List[dict] = [
             "linux-x64": "@github/copilot-linux-x64",
         },
     },
-    # NOTE — agents intentionally NOT auto-enumerated here (tracked as a
+    # NOTE — amp (@sourcegraph/amp) IS tracked, but NOT via the generic TOOLS
+    # loop above.  It is a continuous-deployment npm agent with THOUSANDS of
+    # published builds (many per calendar day), each tagged 0.0.<epoch>-g<sha>.
+    # Enumerating "every release in the 60-day window" would yield thousands of
+    # functionally-identical builds — an unrunnable matrix.  It also cannot flow
+    # through the generic loop because (a) EVERY amp version carries a `-g<sha>`
+    # segment, which `normalize_npm_releases` classifies as a prerelease (so
+    # `discover_recent_versions` would drop them all), and (b) its versions are
+    # NOT semver-sortable (`semver_key` chokes on the epoch+sha tail).  amp is
+    # therefore handled by the dedicated cadence-capped helpers below
+    # (`amp_cadence_versions` / `discover_amp_versions` / `prune_amp_versions`),
+    # mirroring the nix-only special-casing of cursor and grok.  See the
+    # AMP_WINDOW_CADENCE constant for the "latest-per-day" policy.
+    #
+    # NOTE — agents intentionally NOT auto-enumerated at all (tracked as a
     # single "current" pin instead of a rolling window):
-    #   * amp (@sourcegraph/amp): continuous deployment — ~3766 published
-    #     versions, many per day, each tagged 0.0.<epoch>-g<sha>.  "Every
-    #     release in 2 months" would be thousands; a discrete test matrix is
-    #     meaningless.  Track dist-tags.latest.
-    #   * cursor-cli, grok: no public GitHub/npm/PyPI release feed at all
-    #     (vendor CDN / installer script).  Track the vendor "current" build.
-    # See specs Multi-Version-Agent-Compatibility (cursor/grok/amp follow-up).
+    #   * (none currently — cursor-cli and grok are handled below via their own
+    #     nix-only discovery paths.)
+    # See specs Multi-Version-Agent-Compatibility.
 ]
 
 
@@ -367,6 +378,324 @@ def prune_cursor_versions(
         if (date := cursor_version_date(version)) is None or date >= cutoff
     ]
     return sorted(kept, key=cursor_version_key)
+
+
+# ---------------------------------------------------------------------------
+# Grok CLI (xAI) — a vendor-CDN agent with NO release feed AND no per-version
+# publish dates.
+#
+# Grok ships from x.ai/cli (a Cloudflare-fronted CDN, with a GCS fallback):
+#
+#   * the "stable" channel pointer at ``https://x.ai/cli/stable`` is a plain
+#     version string (e.g. ``0.2.103``);
+#   * each build is a bare per-platform binary at
+#     ``https://x.ai/cli/grok-<version>-<os>-<arch>`` (``.exe`` on windows),
+#     where ``<os>`` is ``linux``/``macos``/``windows`` and ``<arch>`` is
+#     ``x86_64``/``aarch64``.
+#
+# Unlike the GitHub/npm tools there is no API to enumerate history and — unlike
+# even cursor — there are NO per-version publish dates, so the rolling 60-day
+# window cannot be computed by date. xAI PURGES old MINORS (every ``0.1.x`` /
+# ``0.0.x`` build 404s), while the CURRENT minor keeps a dense sequential run of
+# patches (``0.2.0 .. 0.2.<latest>``). We therefore model grok's window as a
+# FORWARD-CAPTURE slice of the current minor: probe ``grok-<minor>.<N>`` upward
+# from the stable pointer to find the newest available patch, track the newest
+# ``GROK_WINDOW_RECENT`` patches of that minor, and drop everything outside the
+# current minor (it is unreachable anyway). CI adds new patches as they appear
+# and the whole set self-resets when xAI rolls to a new minor.
+GROK_STABLE_URL = "https://x.ai/cli/stable"
+GROK_DOWNLOAD_URL_TEMPLATE = "https://x.ai/cli/grok-{version}-{platform}"
+# Platform tokens are xAI's own ``<os>-<arch>`` download segments and double as
+# the nix ``grok-sha256`` attribute keys (no dash->slash remap needed, unlike
+# cursor). Windows is intentionally omitted: the nix matrix never builds it.
+GROK_PLATFORMS = [
+    "linux-x86_64",
+    "linux-aarch64",
+    "macos-x86_64",
+    "macos-aarch64",
+]
+# The platform used for availability probing (any published platform works; the
+# dense patch run is identical across platforms).
+GROK_PROBE_PLATFORM = "linux-x86_64"
+GROK_NIX_LIST_KEY = "grok"
+GROK_NIX_DEFAULT_KEY = "grok-default"
+GROK_NIX_SHA_KEY = "grok-sha256"
+# How many of the newest current-minor patches to track. With no publish dates,
+# and a current minor holding ~100 dense, functionally-identical patches, the
+# window is a bounded recent slice rather than a date cut. Keeps per-version
+# archive capture + build verification tractable (mirrors cursor's small list).
+GROK_WINDOW_RECENT = 3
+
+_GROK_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-[A-Za-z0-9._]+)?$")
+
+
+def grok_version_key(version: str) -> Tuple[int, int, int, str]:
+    """Sort grok versions numerically by ``major.minor.patch`` (suffix last)."""
+    match = _GROK_VERSION_RE.match(version.strip())
+    if not match:
+        return (0, 0, 0, version)
+    major, minor, patch = (int(match.group(i)) for i in (1, 2, 3))
+    return (major, minor, patch, version)
+
+
+def grok_minor(version: str) -> str | None:
+    """Return the ``major.minor`` prefix of a grok version, or None if unparsed."""
+    match = _GROK_VERSION_RE.match(version.strip())
+    if not match:
+        return None
+    return f"{match.group(1)}.{match.group(2)}"
+
+
+def fetch_grok_stable_version(timeout: int = 30) -> str | None:
+    """Return grok's stable channel pointer (a plain version string) or None."""
+    req = urllib.request.Request(
+        GROK_STABLE_URL,
+        headers={"User-Agent": "agent-harbor discover-agent-versions"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        body = response.read().decode("utf-8", errors="replace")
+    version = body.strip().splitlines()[0].strip() if body.strip() else ""
+    return version or None
+
+
+def load_cached_grok_stable(cache_dir: Path) -> str | None:
+    """Offline mode: read the stable pointer from ``<cache>/grok-stable.txt``."""
+    path = cache_dir / "grok-stable.txt"
+    if not path.exists():
+        return None
+    return path.read_text(encoding="utf-8").strip() or None
+
+
+def load_cached_grok_available(cache_dir: Path) -> list[str] | None:
+    """Offline mode: read the available current-minor patch list (one per line)
+    from ``<cache>/grok-available.txt``. Returns None when the file is absent so
+    callers can fall back to deriving the recent slice from the stable pointer."""
+    path = cache_dir / "grok-available.txt"
+    if not path.exists():
+        return None
+    return [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def grok_head_available(version: str, platform: str = GROK_PROBE_PLATFORM, timeout: int = 30) -> bool:
+    """Return True if ``grok-<version>-<platform>`` exists on the CDN (HEAD 200)."""
+    url = GROK_DOWNLOAD_URL_TEMPLATE.format(version=version, platform=platform)
+    req = urllib.request.Request(
+        url,
+        method="HEAD",
+        headers={"User-Agent": "agent-harbor discover-agent-versions"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return 200 <= response.status < 400
+    except urllib.error.HTTPError:
+        return False
+    except urllib.error.URLError:
+        return False
+
+
+def enumerate_grok_recent(
+    stable: str,
+    platform: str = GROK_PROBE_PLATFORM,
+    recent: int = GROK_WINDOW_RECENT,
+    probe=grok_head_available,
+    timeout: int = 30,
+) -> list[str]:
+    """Return the newest ``recent`` available patches of the current minor.
+
+    Probes ``grok-<minor>.<N>`` UPWARD from the stable pointer's patch number to
+    find the newest published patch (the stable channel can lag a just-released
+    patch, e.g. stable=0.2.103 while 0.2.104 already exists), then returns that
+    patch and its immediate predecessors within the same minor. The current
+    minor's patch run is dense (0.2.0..0.2.<latest>), so no downward probing is
+    needed to fill the slice. Returns [] if the stable pointer is unparseable.
+    """
+    match = _GROK_VERSION_RE.match(stable.strip())
+    if not match:
+        return []
+    minor = f"{match.group(1)}.{match.group(2)}"
+    start = int(match.group(3))
+    # Walk upward from the stable patch until the first 404 — dense sequential.
+    newest = start
+    probe_n = start
+    while probe(f"{minor}.{probe_n + 1}", platform, timeout):
+        probe_n += 1
+        newest = probe_n
+    low = max(0, newest - recent + 1)
+    return [f"{minor}.{n}" for n in range(low, newest + 1)]
+
+
+def discover_grok_versions(available: Sequence[str], existing: Sequence[str]) -> list[str]:
+    """Union ``available`` into ``existing`` (read half: add-only, never prune).
+
+    Mirrors :func:`discover_cursor_versions`: the discover (read) half only
+    proposes ADDING newly-seen current-minor patches; dropping versions that
+    aged out of the window (old minors) is the write half's job — see
+    :func:`prune_grok_versions`.
+    """
+    combined = set(existing)
+    combined.update(available)
+    return sorted(combined, key=grok_version_key)
+
+
+def prune_grok_versions(
+    versions: Sequence[str],
+    current_minor: str | None,
+    recent: int = GROK_WINDOW_RECENT,
+) -> list[str]:
+    """Drop grok versions outside the current minor, then cap to newest ``recent``.
+
+    Used by the write half (update-agent-versions.py). xAI purges old minors
+    (they 404), so any tracked version whose minor differs from ``current_minor``
+    is unbuildable and is dropped. With no per-version dates the remaining
+    window is the newest ``recent`` patches of the live minor.
+    """
+    if current_minor is None:
+        return sorted(set(versions), key=grok_version_key)[-recent:]
+    in_minor = [v for v in versions if grok_minor(v) == current_minor]
+    return sorted(set(in_minor), key=grok_version_key)[-recent:]
+
+
+# ---------------------------------------------------------------------------
+# Amp (Sourcegraph) — an npm continuous-deployment agent tracked with a
+# CADENCE-CAPPED rolling window.
+#
+# Amp publishes to npm as ``@sourcegraph/amp`` (a thin wrapper that pulls the
+# per-platform native binary from ``@ampcode/cli-<os>-<arch>`` — the same
+# per-platform "npm-platform" shape copilot uses).  It deploys continuously:
+# THOUSANDS of builds, many per calendar day, each tagged
+# ``0.0.<epoch-seconds>-g<short-sha>``.  A literal "every release in 60 days"
+# matrix would be thousands of functionally-identical builds — unrunnable.
+#
+# CADENCE POLICY (AMP_WINDOW_CADENCE = "latest-per-day"): within the trailing
+# 60-day window, keep AT MOST ONE build per calendar day — the LATEST published
+# that day (by the npm packument ``time`` map) — PLUS always the current
+# ``dist-tags.latest``.  This bounds the matrix to ~60 versions while genuinely
+# covering the window.  The discover (read) half is add-only and unions the
+# capped set into the existing list (like cursor/grok forward-capture); the
+# update (write) half re-derives the capped set and prunes anything that has
+# aged out of the window.
+#
+# CAVEAT (mirrors grok's GROK_WINDOW_RECENT forward-capture caveat): the
+# committed set in nix/agent-versions.nix may lag the full 60-day cadence set,
+# because each tracked version needs a recorded ``agent-requests/amp/<ver>``
+# archive (coverage gate) and a per-version nix build.  CI grows the committed
+# set toward the full cadence set one day at a time as archives are captured.
+AMP_NPM_PACKAGE = "@sourcegraph/amp"
+AMP_REGISTRY_URL = "https://registry.npmjs.org/@sourcegraph/amp"
+AMP_CACHE_FILENAME = "amp-releases.json"
+AMP_NIX_LIST_KEY = "amp"
+AMP_NIX_DEFAULT_KEY = "amp-default"
+AMP_NIX_SHA_KEY = "amp-sources"
+# The cadence-cap policy name (see the block comment above). Kept as a named
+# constant so the discover/update scripts and docs reference one string.
+AMP_WINDOW_CADENCE = "latest-per-day"
+# nix platform key -> the per-platform native npm package carrying that
+# platform's amp binary (SRI integrity stored verbatim in ``amp-sources``,
+# consumed by nix fetchurl as ``hash`` — the "npm-platform" shape, like copilot).
+AMP_NPM_PLATFORM_PACKAGES = {
+    "darwin-arm64": "@ampcode/cli-darwin-arm64",
+    "darwin-x64": "@ampcode/cli-darwin-x64",
+    "linux-arm64": "@ampcode/cli-linux-arm64",
+    "linux-x64": "@ampcode/cli-linux-x64",
+}
+# An amp RELEASE build: ``0.0.<epoch-seconds>-g<short-sha>``. The ``-dev`` and
+# other odd suffixes are NOT release builds and are excluded from the cadence.
+_AMP_RELEASE_RE = re.compile(r"^0\.0\.(\d+)-g[0-9a-f]+$")
+
+
+def amp_version_key(version: str) -> Tuple[int, str]:
+    """Sort amp versions by their embedded epoch seconds (then raw string).
+
+    ``semver_key`` cannot be used: an amp version's third dotted component is
+    ``<epoch>-g<sha>``, which is not an integer. The epoch is monotonic with
+    publish time, so it is a stable chronological sort key.
+    """
+    match = _AMP_RELEASE_RE.match(version.strip())
+    if not match:
+        return (0, version)
+    return (int(match.group(1)), version)
+
+
+def amp_cadence_versions(
+    doc: dict,
+    now: datetime,
+    window_days: int = WINDOW_DAYS,
+) -> list[str]:
+    """Return the cadence-capped in-window amp set (see AMP_WINDOW_CADENCE).
+
+    Selects, from the npm packument ``doc``, the LATEST release build per
+    calendar day within the trailing ``window_days`` window, plus the current
+    ``dist-tags.latest``. Non-release builds (``-dev`` etc.) and versions with
+    no/undeterminable publish time are ignored.
+    """
+    versions = doc.get("versions", {}) or {}
+    times = doc.get("time", {}) or {}
+    latest = (doc.get("dist-tags", {}) or {}).get("latest")
+    cutoff = now - timedelta(days=window_days)
+    by_day: dict[str, Tuple[str, datetime]] = {}
+    for version in versions:
+        if not _AMP_RELEASE_RE.match(version):
+            continue
+        stamp = times.get(version)
+        if not stamp:
+            continue
+        try:
+            published = parse_iso8601(stamp)
+        except ValueError:
+            continue
+        if published < cutoff or published > now:
+            continue
+        day = published.date().isoformat()
+        current = by_day.get(day)
+        if current is None or published > current[1]:
+            by_day[day] = (version, published)
+    selected = {entry[0] for entry in by_day.values()}
+    # dist-tags.latest is ALWAYS included (it is the day's newest build anyway,
+    # but this also captures a latest published moments ago on the boundary).
+    if latest and _AMP_RELEASE_RE.match(latest):
+        selected.add(latest)
+    return sorted(selected, key=amp_version_key)
+
+
+def discover_amp_versions(capped: Sequence[str], existing: Sequence[str]) -> list[str]:
+    """Union the cadence-capped set into ``existing`` (read half: add-only).
+
+    Mirrors :func:`discover_grok_versions` / :func:`discover_cursor_versions`:
+    the discover (read) half only proposes ADDING newly-seen cadence versions;
+    dropping versions that aged out of the window is the write half's job (see
+    :func:`prune_amp_versions`).
+    """
+    return sorted(set(existing) | set(capped), key=amp_version_key)
+
+
+def prune_amp_versions(
+    versions: Sequence[str],
+    doc: dict,
+    now: datetime,
+    window_days: int = WINDOW_DAYS,
+) -> list[str]:
+    """Drop amp versions outside the cadence-capped window (write-half prune).
+
+    The kept set is exactly the freshly-derived cadence set: a version stays iff
+    it is the latest-per-day build within the window (or dist-tags.latest).
+    """
+    keep = set(amp_cadence_versions(doc, now, window_days))
+    return sorted(keep, key=amp_version_key)
+
+
+def load_amp_packument(cache_dir: Path | None) -> dict | None:
+    """Load the amp npm packument (from ``<cache>/amp-releases.json`` or live).
+
+    Returns None in cache mode when the snapshot is absent (so the other tools'
+    hermetic tests, which never ship an amp fixture, treat amp as a no-op).
+    """
+    if cache_dir is not None:
+        path = cache_dir / AMP_CACHE_FILENAME
+        if not path.is_file():
+            return None
+        with path.open("r", encoding="utf-8") as handle:
+            return json.load(handle)
+    return fetch_npm_registry(AMP_REGISTRY_URL)
 
 
 def parse_nix_string_list(nix_text: str, key: str) -> list[str]:

@@ -841,6 +841,14 @@ pub struct NativeTuiHarness {
 
     /// Recorder PTY geometry (rows). See [`Self::rec_cols`].
     rec_rows: u16,
+
+    /// Optional pinned agent binary (a specific installed version) resolved from
+    /// `AH_INSTALLED_<AGENT>_VERSIONS`. When set, the harness prepends its parent
+    /// directory to `PATH` for the recorder-launched agent so `binary_name()`
+    /// resolves to this exact version instead of whatever `which::which` finds on
+    /// the ambient PATH. Used by the Agent-Test-Matrix-Completion M8 native-TUI
+    /// latest-version matrix.
+    agent_binary_override: Option<PathBuf>,
 }
 
 impl NativeTuiHarness {
@@ -901,7 +909,15 @@ impl NativeTuiHarness {
             native_tui_auto_answer: false,
             rec_cols: DEFAULT_COLS,
             rec_rows: DEFAULT_ROWS,
+            agent_binary_override: None,
         }
+    }
+
+    /// Pin the agent binary to a specific installed version. See
+    /// [`Self::agent_binary_override`]. Set by the builder; only takes effect
+    /// with `use_recorder` (the native-TUI question/consent path).
+    pub fn set_agent_binary_override(&mut self, binary: Option<PathBuf>) {
+        self.agent_binary_override = binary;
     }
 
     /// Enable/disable the recorder's unattended native-TUI question pipe. Set by
@@ -1361,6 +1377,27 @@ impl NativeTuiHarness {
             env_vars.push(("AH_CMDTRACE_DISABLE_SHIM".into(), "1".into()));
             env_vars.push(("STACKABLE_HOOKS_LOG".into(), "0".into()));
             env_vars.push(("AH_CMDTRACE_LOG".into(), "0".into()));
+        }
+
+        // Agent-Test-Matrix-Completion M8: pin a specific installed agent version
+        // for the native-TUI latest-version matrix. The recorder runs the agent
+        // via `sh -c "<env> <binary_name> …"` (recorder_handle), so prepending the
+        // pinned binary's parent dir to PATH makes that shell resolve
+        // `binary_name()` to this exact version instead of the ambient one.
+        if let Some(ref pinned) = self.agent_binary_override {
+            if let Some(parent) = pinned.parent() {
+                let existing = std::env::var("PATH").unwrap_or_default();
+                let prepended = if existing.is_empty() {
+                    parent.to_string_lossy().to_string()
+                } else {
+                    format!("{}:{}", parent.display(), existing)
+                };
+                info!(
+                    pinned = %pinned.display(),
+                    "M8 native-TUI: pinning agent binary via PATH prepend"
+                );
+                env_vars.push(("PATH".into(), prepended));
+            }
         }
 
         let options = RecorderOptions {
@@ -4312,6 +4349,11 @@ pub struct NativeTuiHarnessBuilder {
     /// Optional recorder PTY geometry (cols, rows). When set, overrides the
     /// default 120x40 recorder size. Only meaningful with `use_recorder`.
     recorder_size: Option<(u16, u16)>,
+
+    /// Optional pinned agent binary (a specific installed version). See
+    /// [`NativeTuiHarness::agent_binary_override`]. Set via
+    /// [`Self::agent_binary_override`]; only takes effect with `use_recorder`.
+    agent_binary_override: Option<PathBuf>,
 }
 
 impl NativeTuiHarnessBuilder {
@@ -4331,7 +4373,19 @@ impl NativeTuiHarnessBuilder {
             external_proxy: false,
             native_tui_auto_answer: false,
             recorder_size: None,
+            agent_binary_override: None,
         }
+    }
+
+    /// Pin the agent binary to a specific installed version (Agent-Test-Matrix-
+    /// Completion M8 native-TUI latest-version matrix). The path is a resolved
+    /// per-version CLI binary (e.g. `<install_dir>/bin/gemini`); the harness
+    /// prepends its parent directory to `PATH` for the recorder-launched agent so
+    /// `binary_name()` resolves to this exact version. Only takes effect with
+    /// `use_recorder` (implied by `native_tui_auto_answer`).
+    pub fn agent_binary_override(mut self, binary: PathBuf) -> Self {
+        self.agent_binary_override = Some(binary);
+        self
     }
 
     /// Pin the recorder PTY geometry (columns, rows) used when spawning under
@@ -4532,6 +4586,7 @@ impl NativeTuiHarnessBuilder {
             self.external_proxy,
         );
         harness.set_native_tui_auto_answer(self.native_tui_auto_answer);
+        harness.set_agent_binary_override(self.agent_binary_override);
         if let Some((cols, rows)) = self.recorder_size {
             harness.set_recorder_size(cols, rows);
         }

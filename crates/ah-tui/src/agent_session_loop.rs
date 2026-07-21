@@ -87,7 +87,18 @@ pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Resul
     };
     // Seed the co-owned native SessionViewer from the recorded terminal so it
     // shows real content the moment the user switches to it.
-    let native_seed = dump_terminal_state_bytes(&deps.recording_terminal_state);
+    //
+    // A joined **shared session** view (`ah session join` S3) has NO native
+    // PTY-passthrough view — its sole data source is the structured
+    // `SessionEvent` stream (`live_session_event_rx`). Passing `None` for the
+    // seed makes the loop compute `has_native_view = false`, which suppresses the
+    // switch affordance and makes the toggle inert (exactly the ACP suppression),
+    // so the grantee can never land on a permanently-empty native view.
+    let native_seed = if deps.live_session_event_rx.is_some() {
+        None
+    } else {
+        Some(dump_terminal_state_bytes(&deps.recording_terminal_state))
+    };
     run_agent_activity_loop(
         deps.viewer_config.clone(),
         deps.task_manager,
@@ -99,56 +110,64 @@ pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Resul
         deps.live_activity_rx,
         deps.prompt_tx,
         deps.show_task_entry,
-        Some(native_seed),
+        native_seed,
         initial_active,
         deps.terminal_link_spans,
         deps.workspace_root,
         deps.session_share_api,
         deps.session_id,
         deps.agent_display_name,
+        deps.live_pty_rx,
+        deps.keystroke_tx,
         // The record/replay path always has a native view and draws the switch
         // affordance, so no passive ACP-agent label is shown.
         None,
+        // `ah session join` S3: live shared-session event stream + read-only
+        // banner. `None` for every non-share deps; `Some` only from
+        // `build_shared_view_session_deps`.
+        deps.live_session_event_rx,
+        deps.shared_view_banner,
+        // Session-Sharing M14: follower moment index + seek RPC seam + live
+        // backlog-floor updates.
+        deps.recording_moment_index,
+        deps.recording_seek_rpc,
+        deps.earliest_buffered_byte,
+        deps.backlog_floor_rx,
     )
     .await
 }
 
-/// Map a recorded session-event history into Agent Activity timeline rows
-/// (Session-Sharing M12). Reuses the single canonical
-/// [`task_event_to_activity_row`](crate::acp_client::task_event_to_activity_row)
-/// mapping — the same one the live ACP path uses — so a hydrated (replayed)
-/// timeline is identical to the one produced live. Events that do not map to a
-/// row (status/log/raw protocol details) are skipped. Entries are emitted at
-/// timestamp `0` so the whole recorded history is present the instant the
-/// viewer opens (order preserved by the stable sort in the playback scheduler).
-pub fn activity_entries_from_session_events(
-    events: &[ah_core::SessionEvent],
-) -> Vec<(u64, AgentActivityRow)> {
-    let mut tool_registry = std::collections::HashMap::new();
-    let mut entries = Vec::new();
-    for event in events {
-        if let Some(row) = crate::acp_client::task_event_to_activity_row(event, &mut tool_registry)
-        {
-            entries.push((0u64, row));
-        }
-    }
-    entries
-}
-
-/// Assemble [`AgentSessionDependencies`] for viewing a *remote REST session* in
-/// the Agent Activity TUI with a live Share popup (Session-Sharing M12).
+/// Assemble [`AgentSessionDependencies`] for viewing a session over a **live
+/// in-process follower** (Session-Sharing M12 — the `ah session view` launch
+/// path). "Connecting to a shared session is the same as connecting to a local
+/// session": the native PTY-passthrough SessionViewer is the primary view, its
+/// vt100 grid is fed live from `live_pty_rx` (bytes decoded from the recorder's
+/// `ServerToFollower::PtyData` frames), and keys typed while it is active are
+/// forwarded back through `keystroke_tx` to the remote agent's PTY. The REST
+/// client is still threaded in as the Share-popup seam (`session_share_api`)
+/// with `session_id` set, so Ctrl+Alt+S mints / lists / revokes LIVE.
 ///
-/// This is the production launch-path seam used by `ah session view`: it threads
-/// the REST client in as `session_share_api` (so the Share popup mints / lists /
-/// revokes LIVE against the server) and sets `session_id` (so `open_share` binds
-/// to the right session), while pre-populating the timeline from the session's
-/// recorded history via [`activity_entries_from_session_events`]. Because the
-/// deps are built here, this function is directly testable without driving the
-/// interactive terminal loop.
-pub fn build_remote_session_view_deps(
+/// `ui_mode: SessionViewer` makes the native view the initial active UI; the
+/// loop then seeds `native_terminal_seed = Some(<empty dump>)` so
+/// `has_native_view = true` and the F4 toggle / footer switch to the Agent
+/// Activity view stays reachable. Because the deps are built here, the launch
+/// path's Share-seam wiring is directly testable without driving the terminal.
+#[allow(clippy::too_many_arguments)]
+pub fn build_follower_session_view_deps(
     share_api: Arc<dyn crate::view_model::share_modal::SessionShareApi>,
     session_id: impl Into<String>,
-    history: &[ah_core::SessionEvent],
+    live_pty_rx: crossbeam_channel::Receiver<Vec<u8>>,
+    keystroke_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    // Session-Sharing M14: the follower's scrubbing moment index (M13
+    // moment-index RPC) + the seek RPC seam + the buffered-window floor. `None`
+    // moment index ⇒ the viewer keeps the local moment source (no RPC scrubbing).
+    recording_moment_index: Option<ah_rest_api_contract::RecordingMomentIndexResponse>,
+    recording_seek_rpc: Option<Arc<dyn crate::view_model::moment_source::RecordingRpc>>,
+    // Session-Sharing M14: live updates to the follower's pre-backlog seek floor.
+    // The recorder advertises the earliest replayed backlog byte's recording-byte
+    // offset as a `ServerToFollower::BacklogFloor` frame; the follower forwards it
+    // here and the viewer loop raises `earliest_buffered_byte` to it.
+    backlog_floor_rx: crossbeam_channel::Receiver<u64>,
 ) -> AgentSessionDependencies {
     let viewer_config = ViewerConfig {
         terminal_cols: 120,
@@ -175,11 +194,12 @@ pub fn build_remote_session_view_deps(
             bracketed_paste: true,
             ..crate::terminal::TerminalConfig::minimal()
         },
-        ui_mode: AgentSessionUiMode::AgentActivity,
-        activity_entries: activity_entries_from_session_events(history),
+        // Native PTY-passthrough viewer is the initial active UI (live output).
+        ui_mode: AgentSessionUiMode::SessionViewer,
+        activity_entries: Vec::new(),
         live_activity_rx: None,
         prompt_tx: None,
-        // Read-only remote viewer: no task-entry composer.
+        // Read-only structured composer is not used; keystrokes flow to the PTY.
         show_task_entry: false,
         terminal_link_spans: Vec::new(),
         workspace_root: None,
@@ -187,6 +207,175 @@ pub fn build_remote_session_view_deps(
         session_share_api: Some(share_api),
         session_id: Some(session_id.into()),
         agent_display_name: None,
+        live_pty_rx: Some(live_pty_rx),
+        keystroke_tx: Some(keystroke_tx),
+        recording_moment_index,
+        recording_seek_rpc,
+        // The follower starts with everything treated as buffered (floor 0); the
+        // real floor arrives over `backlog_floor_rx` as soon as the recorder
+        // advertises it on attach.
+        earliest_buffered_byte: 0,
+        backlog_floor_rx: Some(backlog_floor_rx),
+        // The live-follower path renders the native PTY-passthrough view, not a
+        // structured shared-event stream.
+        live_session_event_rx: None,
+        shared_view_banner: None,
+    }
+}
+
+/// Assemble [`AgentSessionDependencies`] for **viewing a joined shared session**
+/// read-only (`ah session join <permalink>` — Session-Sharing "ah session join"
+/// S3). Unlike the live-follower path, a shared *view* join has **no native
+/// PTY-passthrough view**: the grantee sees the redaction-filtered structured
+/// `SessionEvent` stream from the `/s/{id}?st=` SSE route folded into the Agent
+/// Activity timeline, nothing else.
+///
+/// Concretely this builder:
+/// * starts in `AgentActivity` and sets `native_terminal_seed = None` — so the
+///   loop computes `has_native_view = false`, which suppresses the runtime
+///   switch affordance and makes the toggle inert (the exact ACP suppression);
+/// * feeds the joined event stream via `live_session_event_rx`; and
+/// * shows a passive, non-interactive footer banner naming the share mode (and
+///   noting redaction when the grantee stream is redaction-filtered).
+///
+/// **Read-only vs. interactive (S4).** `shared_input_tx` selects the mode:
+/// * `None` (a `view` join, or `--read-only`) keeps the S3 read-only shape —
+///   `prompt_tx = None`, `show_task_entry = false`, a passive "viewing …" banner;
+/// * `Some(tx)` (a `suggest` / `drive` join) re-enables the composer:
+///   `show_task_entry = true` and `prompt_tx = Some(tx)` so a composed submit is
+///   routed onto the caller's channel (the CLI drains it and dispatches to
+///   `POST /shared/{id}/drive` or `POST /sessions/{id}/suggestions`), plus an
+///   interactive "driving …" / "suggesting …" banner. There is still no native
+///   PTY view and no `keystroke_tx` — the structured composer is the only input.
+///
+/// The whole `shared_input_tx` seam is additive: passing `None` reproduces the
+/// exact S3 read-only deps, so every existing caller is unaffected.
+pub fn build_shared_view_session_deps(
+    descriptor: &ah_rest_api_contract::sharing::SharedViewDescriptor,
+    session_event_rx: crossbeam_channel::Receiver<ah_core::SessionEvent>,
+    settings: crate::settings::Settings,
+    theme: Theme,
+    // S4: composer-submit sink for a `suggest` / `drive` join. `None` ⇒ read-only
+    // (view / `--read-only`); `Some` ⇒ the composer is enabled and each submitted
+    // prompt is sent here for the CLI to dispatch to the network.
+    shared_input_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> AgentSessionDependencies {
+    // Interactivity is decided entirely by the presence of an input sink: the CLI
+    // only supplies one when the effective mode is `suggest`/`drive` and
+    // `--read-only` is not forcing view.
+    let interactive = shared_input_tx.is_some();
+    let banner = if interactive {
+        shared_input_banner_label(descriptor)
+    } else {
+        shared_view_banner_label(descriptor)
+    };
+    let viewer_config = ViewerConfig {
+        terminal_cols: 120,
+        terminal_rows: 40,
+        scrollback: 1_000_000,
+        gutter: crate::view_model::session_viewer_model::GutterConfig::default(),
+        is_replay_mode: true,
+    };
+    // A shared view never feeds the native grid, but the loop still builds a
+    // (permanently empty) native model; give it a real backing terminal state.
+    let recording_terminal_state = Rc::new(RefCell::new(TerminalState::new_with_scrollback(
+        viewer_config.terminal_rows,
+        viewer_config.terminal_cols,
+        viewer_config.scrollback.max(1000),
+    )));
+    AgentSessionDependencies {
+        recording_terminal_state,
+        viewer_config,
+        task_manager: crate::acp_client::NullTaskManager::new(),
+        autocomplete: None,
+        settings,
+        theme,
+        terminal_config: crate::terminal::TerminalConfig {
+            alternate_screen: false,
+            mouse_capture: false,
+            bracketed_paste: true,
+            ..crate::terminal::TerminalConfig::minimal()
+        },
+        // Start in (and stay on) the Agent Activity timeline: with no native
+        // seed there is no other view to switch to.
+        ui_mode: AgentSessionUiMode::AgentActivity,
+        activity_entries: Vec::new(),
+        live_activity_rx: None,
+        // S4: a `suggest`/`drive` join wires the composer submit onto the CLI's
+        // input channel (`prompt_tx`) and shows the task-entry composer; a `view`
+        // join (or `--read-only`) stays read-only (both `None`/`false`).
+        prompt_tx: shared_input_tx,
+        show_task_entry: interactive,
+        terminal_link_spans: Vec::new(),
+        workspace_root: None,
+        // No live Share-popup seam / bound REST session for a joined grantee.
+        session_share_api: None,
+        session_id: Some(descriptor.session_id.clone()),
+        agent_display_name: None,
+        // No native PTY passthrough and no keystroke forwarding (read-only).
+        live_pty_rx: None,
+        keystroke_tx: None,
+        recording_moment_index: None,
+        recording_seek_rpc: None,
+        earliest_buffered_byte: 0,
+        backlog_floor_rx: None,
+        // The joined shared-session event stream — the sole data source here.
+        live_session_event_rx: Some(session_event_rx),
+        // The footer banner: passive "viewing …" for a read-only view, or the
+        // interactive "driving …" / "suggesting …" label for a composer join.
+        shared_view_banner: Some(banner),
+    }
+}
+
+/// Build the passive footer banner for a joined shared-session view: names the
+/// effective share mode and notes when the grantee stream is redaction-filtered.
+/// Padded with one leading/trailing space to match the other footer slot labels.
+pub fn shared_view_banner_label(
+    descriptor: &ah_rest_api_contract::sharing::SharedViewDescriptor,
+) -> String {
+    let phase = if descriptor.live { "live" } else { "replay" };
+    if descriptor.redacted {
+        format!(
+            " viewing shared session · {} · {} · redacted ",
+            descriptor.mode.as_str(),
+            phase
+        )
+    } else {
+        format!(
+            " viewing shared session · {} · {} ",
+            descriptor.mode.as_str(),
+            phase
+        )
+    }
+}
+
+/// Build the footer banner for an **interactive** joined shared session (S4 —
+/// `suggest` / `drive`). Names the action the composer performs ("driving" /
+/// "suggesting") plus the effective mode and live/replay phase, and notes
+/// redaction when the grantee stream is redaction-filtered. The banner is still a
+/// passive, non-interactive label (`set_acp_info_label`); the composer, not the
+/// banner, is the input surface. Padded to match the other footer slot labels.
+pub fn shared_input_banner_label(
+    descriptor: &ah_rest_api_contract::sharing::SharedViewDescriptor,
+) -> String {
+    use ah_rest_api_contract::sharing::ShareMode;
+    let verb = match descriptor.mode {
+        ShareMode::Drive => "driving shared session",
+        ShareMode::Suggest => "suggesting to shared session",
+        // Not reached for an interactive join (the CLI only supplies an input
+        // sink for suggest/drive), but keep the label honest if it ever is.
+        ShareMode::View => "viewing shared session",
+    };
+    let phase = if descriptor.live { "live" } else { "replay" };
+    if descriptor.redacted {
+        format!(
+            " {} · {} · {} · redacted ",
+            verb,
+            descriptor.mode.as_str(),
+            phase
+        )
+    } else {
+        format!(" {} · {} · {} ", verb, descriptor.mode.as_str(), phase)
     }
 }
 
@@ -295,11 +484,33 @@ pub struct AgentActivityParams {
     /// "Codex", "Claude Code"), used to name the destination TUI in the Activity
     /// view's footer switch affordance. `None` ⇒ "Switch to Native TUI".
     pub agent_display_name: Option<String>,
+    /// Live PTY-byte stream from an in-process follower (Session-Sharing M12).
+    /// Each chunk is fed into the native SessionViewer's vt100 grid via
+    /// `SwitchableSession::feed_pty_bytes`. `None` for pure replay / local.
+    pub live_pty_rx: Option<chan::Receiver<Vec<u8>>>,
+    /// Keystroke sink toward the in-process follower (Session-Sharing M12).
+    /// Wired into `SwitchableSession` so keys typed on the native view reach the
+    /// remote agent's PTY. `None` for read-only / local sessions.
+    pub keystroke_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     /// Display name of the bridged ACP agent for structured-only sessions (no
     /// native view). When set, the Activity footer's right slot shows a passive,
     /// non-interactive ` <Agent> (ACP) ` label instead of a switch affordance.
     /// `None` for record/replay sessions (which draw the switch affordance).
     pub acp_agent_name: Option<String>,
+    /// Live contract-`SessionEvent` stream from a joined **shared** session
+    /// (Session-Sharing "ah session join" S3). Each event is folded into the
+    /// Agent Activity model via `SwitchableSession::feed_session_event`. `None`
+    /// for every non-share caller (the select arm parks on a `never()` channel
+    /// and is inert). The events are already `ah_core::SessionEvent` — the CLI
+    /// bridge converts the wire `ah_rest_api_contract::SessionEvent` via
+    /// `ah_core::session_event_from_contract` before sending.
+    pub live_session_event_rx: Option<chan::Receiver<ah_core::SessionEvent>>,
+    /// Passive, non-interactive footer banner for a read-only shared-session
+    /// view (`ah session join` S3), e.g. ` viewing shared session · view `. When
+    /// set it is rendered in the Activity footer's right slot through the same
+    /// passive-label path as [`Self::acp_agent_name`] (no hit zone, no switch
+    /// affordance). `None` for every other caller.
+    pub shared_view_banner: Option<String>,
 }
 
 /// Run the Agent Activity loop. This function is designed to be called from a separate thread.
@@ -327,7 +538,18 @@ pub fn run_agent_activity_on_thread(params: AgentActivityParams) -> anyhow::Resu
         params.session_share_api,
         params.session_id,
         params.agent_display_name,
+        params.live_pty_rx,
+        params.keystroke_tx,
         params.acp_agent_name,
+        params.live_session_event_rx,
+        params.shared_view_banner,
+        // Session-Sharing M14: the on-thread Agent Activity params path is the
+        // mock / non-follower launcher, which never sources moments from RPCs and
+        // has no follower stream advertising a backlog floor.
+        None,
+        None,
+        0,
+        None,
     )
 }
 
@@ -387,10 +609,37 @@ fn run_agent_activity_loop_sync(
     // lists / revokes against the right session; `None` for local sessions.
     session_id: Option<String>,
     agent_display_name: Option<String>,
+    // Session-Sharing M12: live in-process follower channels. `live_pty_rx`
+    // streams the remote recorder's PTY bytes into the native viewer's grid;
+    // `keystroke_tx` carries locally-typed keys back to the remote agent's PTY.
+    // Both `None` for pure replay / local sessions.
+    live_pty_rx: Option<chan::Receiver<Vec<u8>>>,
+    keystroke_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     // Structured-only ACP sessions (no native view) pass the bridged ACP agent's
     // display name here; the Activity footer then shows a passive ` <Agent> (ACP) `
     // label in place of the switch affordance. `None` for record/replay sessions.
     acp_agent_name: Option<String>,
+    // `ah session join` S3: live contract-`SessionEvent` stream from a joined
+    // shared session. Each event is folded into the Agent Activity model via
+    // `SwitchableSession::feed_session_event` (mirroring the `rx_pty_bytes` arm).
+    // `None` for every non-share caller — the arm parks on a `never()` channel.
+    live_session_event_rx: Option<chan::Receiver<ah_core::SessionEvent>>,
+    // `ah session join` S3: passive footer banner naming the read-only shared
+    // session (` viewing shared session · <mode> `). Rendered through the same
+    // passive-label slot as `acp_agent_name`. `None` for every other caller.
+    shared_view_banner: Option<String>,
+    // Session-Sharing M14: the follower's snapshot-moment index (M13 RPC), the
+    // seek RPC seam, and the buffered-window floor. When the moment index is
+    // present the native viewer's scrubbing is backed by an `RpcMomentSource`
+    // (reconciled with live markers) and pre-backlog moments seek via the RPC.
+    recording_moment_index: Option<ah_rest_api_contract::RecordingMomentIndexResponse>,
+    recording_seek_rpc: Option<Arc<dyn crate::view_model::moment_source::RecordingRpc>>,
+    earliest_buffered_byte: u64,
+    // Session-Sharing M14: live pre-backlog seek-floor updates from the follower.
+    // When the recorder advertises a `ServerToFollower::BacklogFloor` on attach,
+    // the follower forwards its value here and the loop raises the native model's
+    // `earliest_buffered_byte` so moments older than it seek instead of clamp.
+    backlog_floor_rx: Option<chan::Receiver<u64>>,
 ) -> anyhow::Result<()> {
     use crate::switchable::{
         ActiveUi, CrosstermModeSwitch, NativeKeyOutcome, SwitchKeyOutcome, SwitchMouseOutcome,
@@ -439,6 +688,10 @@ fn run_agent_activity_loop_sync(
     if let Some(seed) = native_terminal_seed {
         native_terminal_state.borrow_mut().process_data(&seed);
     }
+    // Session-Sharing M14: keep a handle to the live passthrough grid so a
+    // follower's `RpcMomentSource` can reconcile live-observed markers with the
+    // RPC-sourced moment index below.
+    let native_terminal_state_for_moments = native_terminal_state.clone();
     let native_model = crate::viewer::build_session_viewer_view_model(
         native_terminal_state,
         &viewer_config,
@@ -479,6 +732,12 @@ fn run_agent_activity_loop_sync(
         has_native_view,
     );
     session.set_follower_split_mode(follower_split_mode);
+    // Session-Sharing M12: when attached to a live in-process follower, wire the
+    // keystroke sink so keys typed on the native PTY-passthrough view are encoded
+    // and forwarded to the remote agent's PTY (interactive shared session).
+    if let Some(tx) = keystroke_tx {
+        session.set_keystroke_tx(tx);
+    }
     // Name the destination TUI in the Activity view's footer switch affordance
     // (e.g. " F4 Switch to Codex TUI "); falls back to "Native" when unknown.
     session.set_agent_display_name(agent_display_name);
@@ -486,6 +745,37 @@ fn run_agent_activity_loop_sync(
     // agent in the passive footer label (e.g. " Codex (ACP) "). A no-op for
     // record/replay sessions (`None`), which draw the switch affordance instead.
     session.set_acp_agent_name(acp_agent_name);
+    // `ah session join` S3: a joined shared session (no native view) shows a
+    // passive read-only banner in the same footer slot as the ACP label. Reusing
+    // `set_acp_info_label` keeps it non-interactive (no hit zone) and mutually
+    // exclusive with the switch affordance (which `has_native_view = false`
+    // already suppresses). Set after `set_acp_agent_name` so it wins if both are
+    // somehow present (they never are in practice).
+    if let Some(banner) = shared_view_banner {
+        session.activity_mut().set_acp_info_label(banner);
+    }
+
+    // Session-Sharing M14: over a follower, back the native viewer's
+    // snapshot-moment scrubbing with the M13 moment-index RPC (reconciled with
+    // any live-observed markers on the passthrough grid) instead of the empty
+    // local `all_snapshots()`. The leader (no moment index supplied) keeps the
+    // default local moment source — an explicit leader-vs-follower decision.
+    if let Some(index) = recording_moment_index.as_ref() {
+        use crate::view_model::moment_source::RpcMomentSource;
+        let source =
+            RpcMomentSource::from_response(index).with_live(native_terminal_state_for_moments);
+        session.native_mut().set_moment_source(Box::new(source));
+        session.native_mut().set_earliest_buffered_byte(earliest_buffered_byte);
+        // Session-Sharing M16: carry each moment's AgentFS-snapshot correlation
+        // so seeking a terminal moment resolves the filesystem state to
+        // browse/diff at that moment.
+        session.native_mut().set_moment_fs_correlation(index);
+        tracing::debug!(
+            moments = index.moments.len(),
+            earliest_buffered_byte,
+            "session-viewer(M14): follower scrubbing backed by RPC moment index"
+        );
+    }
 
     // Outer/new-pane multiplexer backend selection (Session-Viewer-UI-Extensions
     // M3, ah-agent-record §6.0.4): prefer an already-active external multiplexer
@@ -535,6 +825,22 @@ fn run_agent_activity_loop_sync(
 
     // Merge the live activity receiver with scenario playback receiver
     let rx_activity = live_activity_rx.unwrap_or(rx_activity);
+
+    // Live-PTY follower channel (Session-Sharing M12). When attached, the
+    // in-process follower (owned by the caller) sends decoded `PtyData` chunks
+    // here; the select loop feeds them into the native viewer's vt100 grid. When
+    // absent, we still create a channel and keep its sender alive so the select
+    // arm simply never fires (a disconnected receiver would busy-spin the loop).
+    let mut rx_pty_bytes: chan::Receiver<Vec<u8>> = live_pty_rx.unwrap_or_else(chan::never);
+    // Session-Sharing M14: live follower backlog-floor updates. `never()` when
+    // there is no follower stream (leader / mock), so the arm never fires.
+    let mut rx_backlog_floor: chan::Receiver<u64> = backlog_floor_rx.unwrap_or_else(chan::never);
+    // `ah session join` S3: live shared-session `SessionEvent` stream. `never()`
+    // when this is not a joined share, so the arm is inert for every existing
+    // caller (mirrors the `rx_pty_bytes` / `rx_backlog_floor` never-channel
+    // default above).
+    let mut rx_session_event: chan::Receiver<ah_core::SessionEvent> =
+        live_session_event_rx.unwrap_or_else(chan::never);
 
     // Input reader lives on a dedicated thread and sends to crossbeam channel.
     thread::spawn(move || {
@@ -650,6 +956,23 @@ fn run_agent_activity_loop_sync(
     };
     let share_clipboard: Box<crate::view_model::share_modal::ClipboardWriter> =
         Box::new(|s: &str| crate::view_model::agents_selector_model::copy_to_system_clipboard(s));
+
+    // Session-Sharing M14: pre-backlog seek runtime. When scrubbing lands on a
+    // moment older than the follower's buffered passthrough window, the native
+    // model raises a `pending_seek`; we perform the M13 seek RPC here on a
+    // dedicated current-thread runtime (mirroring `share_rt`) and feed the
+    // returned terminal grid back into the viewer. Only wired for followers (an
+    // RPC seam present).
+    let seek_rt = if recording_seek_rpc.is_some() {
+        Some(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| anyhow::anyhow!("failed to build recording-seek runtime: {e}"))?,
+        )
+    } else {
+        None
+    };
 
     // Handle an Agent Activity message surfaced while the Activity UI is active.
     // Returns `true` when the loop should quit. Kept as a closure-free helper via
@@ -813,6 +1136,27 @@ fn run_agent_activity_loop_sync(
                             },
                             SwitchKeyOutcome::Ignored => {}
                         }
+
+                        // Session-Sharing M14: if the key scrubbed to a moment
+                        // older than the follower's buffered passthrough window,
+                        // the native model raised a pre-backlog seek. Perform the
+                        // M13 seek RPC and render the returned terminal state
+                        // rather than clamping to the buffer.
+                        if let (Some(rpc), Some(rt)) =
+                            (recording_seek_rpc.as_ref(), seek_rt.as_ref())
+                        {
+                            if let Some(moment) = session.native_mut().take_pending_seek() {
+                                if dispatch_recording_seek(
+                                    session.native_mut(),
+                                    &moment,
+                                    rpc.as_ref(),
+                                    rt,
+                                    session_id.as_deref(),
+                                ) {
+                                    needs_redraw = true;
+                                }
+                            }
+                        }
                     }
                     Event::Mouse(mouse) => {
                         use crossterm::event::{MouseButton, MouseEventKind};
@@ -869,6 +1213,75 @@ fn run_agent_activity_loop_sync(
                 }
             }
 
+            recv(rx_pty_bytes) -> msg => {
+                match msg {
+                    Ok(bytes) => {
+                        // Session-Sharing M12: live remote PTY output. Feed it into
+                        // the native viewer's shared vt100 grid — this grows the
+                        // scrollback (so history navigation works) and is rendered
+                        // the moment the native view is active (M2 hidden-model
+                        // catch-up keeps it current even from the Activity view).
+                        session.feed_pty_bytes(&bytes);
+                        needs_redraw = true;
+                    }
+                    Err(_) => {
+                        // The follower exited (remote session ended / socket EOF).
+                        // Park this arm on a never-firing receiver so the
+                        // now-disconnected channel stops waking the select loop in
+                        // a busy spin.
+                        rx_pty_bytes = chan::never();
+                    }
+                }
+            }
+
+            recv(rx_session_event) -> msg => {
+                match msg {
+                    Ok(ev) => {
+                        // `ah session join` S3: a contract `SessionEvent` from the
+                        // joined shared session's `/s/{id}?st=` SSE stream (decoded
+                        // + converted to `ah_core::SessionEvent` by the CLI bridge).
+                        // Fold it into the Agent Activity model — the canonical
+                        // `SessionEvent`→row translator — exactly as the ACP path
+                        // does, and redraw. The hidden-model catch-up contract keeps
+                        // it current regardless of which UI is active (there is no
+                        // native view for a shared join, so it is always Activity).
+                        if session.feed_session_event(&ev) {
+                            needs_redraw = true;
+                        }
+                    }
+                    Err(_) => {
+                        // The shared stream ended (session finished / replay
+                        // complete / socket EOF). Park the arm on a never-firing
+                        // receiver so the disconnected channel stops waking the
+                        // select loop in a busy spin (mirrors `rx_pty_bytes`).
+                        rx_session_event = chan::never();
+                    }
+                }
+            }
+
+            recv(rx_backlog_floor) -> msg => {
+                match msg {
+                    Ok(floor) => {
+                        // Session-Sharing M14: the recorder advertised the
+                        // recording-byte offset of the earliest byte still in the
+                        // replayed backlog. Raise the native model's pre-backlog
+                        // seek floor so moments older than it fetch history via the
+                        // seek RPC instead of clamping to the buffered window. Only
+                        // effective when the moment source is the follower RPC one.
+                        tracing::debug!(
+                            backlog_floor = floor,
+                            "session-viewer(M14): applying recorder-advertised backlog floor"
+                        );
+                        session.native_mut().set_earliest_buffered_byte(floor);
+                        needs_redraw = true;
+                    }
+                    Err(_) => {
+                        // Follower closed the floor channel; park the arm.
+                        rx_backlog_floor = chan::never();
+                    }
+                }
+            }
+
             recv(rx_sudo_tick) -> _ => {
                 // Poll the broker's pending-request registry and auto-raise the
                 // approval dialog when a request is pending and none is shown.
@@ -904,6 +1317,42 @@ fn run_agent_activity_loop_sync(
 
     crate::terminal::cleanup_terminal();
     Ok(())
+}
+
+/// Perform a pre-backlog seek (Session-Sharing M14). Scrubbing to a moment older
+/// than the follower's buffered passthrough window raised a `pending_seek` on the
+/// native model; here the loop performs the M13 seek RPC (by the moment's
+/// `anchor_byte`, requesting the rendered grid) on the caller-supplied
+/// current-thread runtime and feeds the returned terminal state back into the
+/// viewer via [`SessionViewerViewModel::apply_seeked_state`]. Returns `true` when
+/// the caller should redraw. Kept out of the select loop body so it is a small,
+/// directly-testable seam (Session-Sharing M14 production-path coverage).
+pub fn dispatch_recording_seek(
+    native: &mut crate::view_model::session_viewer_model::SessionViewerViewModel,
+    moment: &ah_recorder::Snapshot,
+    rpc: &dyn crate::view_model::moment_source::RecordingRpc,
+    rt: &tokio::runtime::Runtime,
+    session_id: Option<&str>,
+) -> bool {
+    let Some(session_id) = session_id else {
+        tracing::warn!("session-viewer(M14): pre-backlog seek with no session id; skipping");
+        return false;
+    };
+    let request = ah_rest_api_contract::RecordingSeekRequest {
+        anchor_byte: Some(moment.anchor_byte),
+        include_grid: Some(true),
+        ..Default::default()
+    };
+    match rt.block_on(rpc.recording_seek(session_id, &request)) {
+        Ok(response) => {
+            native.apply_seeked_state(&response);
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, anchor_byte = moment.anchor_byte, "session-viewer(M14): pre-backlog seek RPC failed");
+            false
+        }
+    }
 }
 
 /// Drive a Share popup [`ShareModalIntent`] against the live REST seam
@@ -1044,7 +1493,15 @@ async fn run_agent_activity_loop(
     session_share_api: Option<Arc<dyn crate::view_model::share_modal::SessionShareApi>>,
     session_id: Option<String>,
     agent_display_name: Option<String>,
+    live_pty_rx: Option<chan::Receiver<Vec<u8>>>,
+    keystroke_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     acp_agent_name: Option<String>,
+    live_session_event_rx: Option<chan::Receiver<ah_core::SessionEvent>>,
+    shared_view_banner: Option<String>,
+    recording_moment_index: Option<ah_rest_api_contract::RecordingMomentIndexResponse>,
+    recording_seek_rpc: Option<Arc<dyn crate::view_model::moment_source::RecordingRpc>>,
+    earliest_buffered_byte: u64,
+    backlog_floor_rx: Option<chan::Receiver<u64>>,
 ) -> anyhow::Result<()> {
     // Convert tokio mpsc to crossbeam channel via a bridge thread if needed
     let crossbeam_rx = if let Some(rx_live) = live_activity_rx {
@@ -1091,7 +1548,15 @@ async fn run_agent_activity_loop(
             session_share_api,
             session_id,
             agent_display_name,
+            live_pty_rx,
+            keystroke_tx,
             acp_agent_name,
+            live_session_event_rx,
+            shared_view_banner,
+            recording_moment_index,
+            recording_seek_rpc,
+            earliest_buffered_byte,
+            backlog_floor_rx,
         )
     })
     .await?

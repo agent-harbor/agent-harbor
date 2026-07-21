@@ -655,6 +655,67 @@ fn test_background_fills_entire_area_when_task_entry_hidden() {
     }
 }
 
+/// Verifies the footer `Context: N%` is sourced from live token usage: after a
+/// `TurnComplete` event carrying real input/output token counts, the percentage
+/// equals round(100 * used / context_window) — and is NOT the former hardcoded
+/// constant 45.
+#[test]
+fn test_render_footer_context_reflects_token_usage() {
+    let theme = Theme::default();
+    // 60,000 total tokens against the default 200K context window → 30%.
+    let events = vec![ah_core::SessionEvent::TurnComplete {
+        stop_reason: "end_turn".into(),
+        input_tokens: 50_000,
+        output_tokens: 10_000,
+        ts: chrono::Utc::now(),
+    }];
+    let vm = support::vm_with_events("footer-tokens", events, 3);
+    assert_eq!(vm.context_percent(), 30, "60K/200K rounds to 30%");
+    assert_eq!(vm.context_tokens_used(), 60_000);
+    assert_eq!(vm.context_tokens_total(), 200_000);
+
+    let buffer = render_buffer(&vm, 100, 12, &theme);
+    assert!(
+        find_text(&buffer, "Context: 30%").is_some(),
+        "footer shows the live token-derived context percentage"
+    );
+    assert!(
+        find_text(&buffer, "Context: 45%").is_none(),
+        "the old hardcoded 45% must not appear"
+    );
+}
+
+/// Verifies `?` opens the keyboard-shortcut help modal and that it lists the
+/// shortcuts moved out of the footer, with key labels sourced from the keymap.
+#[test]
+fn test_question_mark_opens_shortcut_help_modal() {
+    use ah_tui::view_model::agent_session_model::FocusArea;
+
+    let mut vm = support::vm_with_events("help-modal", vec![], 4);
+    // `?` is a literal character while the task entry (Instructions) is focused;
+    // it opens help from the timeline focus.
+    vm.set_focus_area(FocusArea::Timeline);
+    assert!(!vm.show_shortcut_help());
+
+    let msg = vm.handle_key_with_minor_modes(key(KeyCode::Char('?')));
+    assert!(msg.is_some(), "? is consumed");
+    assert!(vm.show_shortcut_help(), "? opens the help modal");
+
+    let buffer = render_buffer(&vm, 100, 24, &Theme::default());
+    assert!(find_text(&buffer, "Keyboard Shortcuts").is_some());
+    // Keymap-sourced key labels for the moved / view-switch shortcuts.
+    for label in ["F1", "F2", "F4", "F6", "Ctrl+Shift+T", "Alt+", "Ctrl+"] {
+        assert!(
+            find_text(&buffer, label).is_some(),
+            "help modal lists `{label}`"
+        );
+    }
+
+    // Any key dismisses it.
+    vm.handle_key_with_minor_modes(key(KeyCode::Esc));
+    assert!(!vm.show_shortcut_help(), "a key closes the help modal");
+}
+
 /// Verifies critical context percentage shows in error color.
 #[test]
 fn test_render_footer_context_critical() {
@@ -691,8 +752,10 @@ fn test_render_footer_health_indicators_when_wide() {
         find_text(&buffer, "5 changes recorded").is_some(),
         "footer shows the changes-recorded indicator on a wide terminal"
     );
-    // The context status remains visible alongside the health indicators.
-    assert!(find_text(&buffer, "Context: 45%").is_some());
+    // The context status remains visible alongside the health indicators. With
+    // no TurnComplete events ingested the live token usage is 0, so the metric
+    // honestly reads 0% (rather than the former hardcoded 45%).
+    assert!(find_text(&buffer, "Context: 0%").is_some());
 }
 
 /// Verifies hero card renders below fork tooltip when active.

@@ -1678,12 +1678,19 @@ impl AgentStartArgs {
             std::env::set_var(key, value);
         }
 
+        // Resolve the running agent's version so the transparent request-capture
+        // tee can stamp `--agent-version` onto every recorded request (feeding
+        // `capture-agent-request-fixtures from-log`). Best-effort: a failed or
+        // slow probe simply omits the version (recorded as empty) rather than
+        // aborting the launch.
+        let agent_version = agent.detect_version().await.ok().map(|v| v.version);
         let Some((proxy_program, proxy_args, notification_socket)) =
             crate::agent_launchers::wrap_command_with_transparent_request_capture(
                 agent_software,
                 child_program,
                 child_args,
                 &session_id,
+                agent_version.as_deref(),
             )
         else {
             tracing::warn!(
@@ -5308,7 +5315,22 @@ impl AgentStartArgs {
         let home_dir = if home_isolation_enabled {
             self.build_home_dir(agent_software)?
         } else {
-            dirs::home_dir().ok_or_else(|| {
+            // `--home-isolation host` runs the agent against the caller's
+            // real home. Use `ah_core::resolve_real_user_home()` rather than
+            // `dirs::home_dir()` so:
+            //   1) The `_AH_TEST_HOME` test override redirects host-home
+            //      launches into a per-test tempdir. Tests were passing
+            //      `USERPROFILE`/`HOME` env vars expecting `dirs` to honour
+            //      them, but on Windows `dirs::home_dir()` consults
+            //      `SHGetKnownFolderPath(FOLDERID_Profile)` — a registry
+            //      read that is unaffected by env — and the launches were
+            //      silently overwriting the user's real `~/.codex/config.toml`
+            //      (see 2026-07-17 pollution incident).
+            //   2) Inside Claude Code's own sandbox (or any wrapper that
+            //      overrides `HOME`), `dirs::home_dir()` returned the
+            //      sandbox path; the real user home from passwd is what the
+            //      agent CLIs expect.
+            ah_core::resolve_real_user_home().ok_or_else(|| {
                 anyhow::anyhow!("Could not determine HOME for --home-isolation host")
             })?
         };
@@ -6796,12 +6818,37 @@ impl AgentStartArgs {
                 PathBuf::from(".local/state/goose/logs"),
             ],
             AgentSoftware::Opencode => vec![
+                // Current opencode (1.2+) stores the whole session in a single
+                // SQLite db at .local/share/opencode/opencode.db — a SIBLING of
+                // the legacy sessions/ and storage/ dirs below, so it must be
+                // listed explicitly or the SQLite session leaks across
+                // supervised runs. See crates/ah-agents/src/opencode_session/
+                // session_writer.rs (file_extension "db", opencode.db).
+                PathBuf::from(".local/share/opencode/opencode.db"),
                 PathBuf::from(".local/share/opencode/sessions"),
                 PathBuf::from(".local/share/opencode/storage/session"),
                 PathBuf::from(".local/share/opencode/storage/message"),
                 PathBuf::from(".local/share/opencode/storage/part"),
             ],
             AgentSoftware::Grok => vec![PathBuf::from(".grok/sessions")],
+            AgentSoftware::Gemini => vec![
+                // Gemini CLI persists per-project auto-sessions (and named
+                // checkpoints, logs, chats) under .gemini/tmp/<projId>/. Prune the
+                // whole temp root so supervised sessions do not leak across runs.
+                // See crates/ah-agents/src/gemini_session/session_writer.rs
+                // (auto-session `chats/session-*.jsonl`).
+                PathBuf::from(".gemini/tmp"),
+            ],
+            AgentSoftware::Qwen => vec![
+                // Qwen Code (a Gemini CLI fork that DIVERGED from gemini's scheme)
+                // persists per-project sessions as a claude-code-style parentUuid
+                // JSONL under .qwen/projects/<sanitize(cwd)>/chats/<sessionId>.jsonl
+                // (plus a per-project .qwen/tmp/<hash>/ for checkpoints). Prune both
+                // roots so supervised sessions do not leak across runs. See
+                // crates/ah-agents/src/qwen_session/session_writer.rs.
+                PathBuf::from(".qwen/projects"),
+                PathBuf::from(".qwen/tmp"),
+            ],
             _ => Vec::new(),
         }
     }
@@ -13044,6 +13091,9 @@ trust_level = "trusted"
         let part_path =
             home.path().join(".local/share/opencode/storage/part/msg_test/prt_test.json");
         let legacy_session_path = home.path().join(".local/share/opencode/sessions/ses_old.json");
+        // Current opencode (1.2+) SQLite session store — a sibling file of the
+        // sessions/ and storage/ dirs; must be pruned too.
+        let db_path = home.path().join(".local/share/opencode/opencode.db");
 
         for path in [
             &auth_path,
@@ -13052,6 +13102,7 @@ trust_level = "trusted"
             &message_path,
             &part_path,
             &legacy_session_path,
+            &db_path,
         ] {
             tokio::fs::create_dir_all(path.parent().unwrap())
                 .await
@@ -13068,7 +13119,7 @@ trust_level = "trusted"
         .await;
 
         assert_eq!(report.failed_paths, 0);
-        assert_eq!(report.removed_paths, 4);
+        assert_eq!(report.removed_paths, 5);
         assert!(auth_path.exists(), "OpenCode auth must be preserved");
         assert!(
             model_path.exists(),
@@ -13089,6 +13140,10 @@ trust_level = "trusted"
         assert!(
             !home.path().join(".local/share/opencode/sessions").exists(),
             "legacy OpenCode session files should be pruned"
+        );
+        assert!(
+            !db_path.exists(),
+            "OpenCode SQLite session store (opencode.db) should be pruned"
         );
     }
 

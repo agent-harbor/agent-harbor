@@ -2397,9 +2397,18 @@ impl FsCore {
             return Err(FsError::NameTooLong);
         }
 
-        let branches = self.branches.lock().unwrap();
-        let branch = branches.get(&branch_id).ok_or(FsError::NotFound)?;
-        let mut current_node_id = branch.root_id;
+        // Read the branch root, then release `self.branches` immediately: the
+        // rest of resolution only walks `self.nodes`, so there is no reason to
+        // hold `branches` across it. Holding both `branches` and `nodes` (nested)
+        // for the whole traversal is what let concurrent FSKit operations deadlock
+        // when an overlay lower path resolves back INTO the same FSKit mount: the
+        // blocking re-entrant `lstat` arrives as a fresh `getattr`/`resolve_id`
+        // that needs `branches`, but a sibling op holds it while parked on the
+        // wedged mount. Narrowing the hold removes that cross-operation coupling.
+        let mut current_node_id = {
+            let branches = self.branches.lock().unwrap();
+            branches.get(&branch_id).ok_or(FsError::NotFound)?.root_id
+        };
 
         // Handle absolute paths when interpose mode is enabled:
         // In interpose mode, paths come from real syscalls and need to be normalized:

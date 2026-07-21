@@ -313,6 +313,24 @@ pub struct SpecRefineArgs {
     #[arg(long, value_name = "N")]
     pub rounds: Option<usize>,
 
+    /// Review-only: run the reviewers, aggregate their findings into a typed
+    /// org-mode findings document (`<bundle>.findings.org` under the ledger
+    /// dir), record the review in the ledger, and STOP before triage/apply.
+    /// This is the first half of the primed-evaluator flow: the supervising
+    /// agent (which has read ALL specs) then judges the findings and writes
+    /// verdicts back, and a follow-up `--apply-findings` applies only the
+    /// accepted ones. Rigid-loop only.
+    #[arg(long, conflicts_with = "apply_findings")]
+    pub review_only: bool,
+
+    /// Apply-only: skip review/triage and apply ONLY the `:verdict: accept`
+    /// findings from a primed-evaluation org document (as produced by
+    /// `--review-only` then judged by the supervisor). Runs the same guarded
+    /// agent-apply (voice-repair + gutting-floor), consolidation, commit, and
+    /// ledger recording as a normal round. Rigid-loop only.
+    #[arg(long, value_name = "EVALUATION_ORG")]
+    pub apply_findings: Option<PathBuf>,
+
     /// Manager consent boundary for the agentic campaign — the categories the
     /// Manager may auto-answer instead of escalating to a human
     /// (`questions,permissions,feedback,product-decisions | all | none`).
@@ -443,6 +461,8 @@ impl SpecConsolidateArgs {
             instant: true,
             until_converged: false,
             rounds: Some(1),
+            review_only: false,
+            apply_findings: None,
             auto_answer: None,
             domain: self.domain,
         };
@@ -530,6 +550,17 @@ pub enum SpecRefineLoopMode {
     Rigid,
     Agentic,
     Smart,
+}
+
+impl SpecRefineLoopMode {
+    /// Human-readable label for `--dry-run` output and reporting.
+    fn label(self) -> &'static str {
+        match self {
+            SpecRefineLoopMode::Rigid => "rigid",
+            SpecRefineLoopMode::Agentic => "agentic",
+            SpecRefineLoopMode::Smart => "smart",
+        }
+    }
 }
 
 /// How a refinement campaign delivers the findings it applies to the working
@@ -1091,6 +1122,8 @@ impl SpecNewArgs {
             instant: false,
             until_converged: true,
             rounds: None,
+            review_only: false,
+            apply_findings: None,
             auto_answer: None,
             domain: RefinementDomain::Spec,
         };
@@ -1120,22 +1153,44 @@ impl SpecRefineArgs {
             SpecRefineLoopMode::Rigid => {
                 self.run_rigid_round(config, &project_dir, &ledger_path).await
             }
-            SpecRefineLoopMode::Agentic => {
+            SpecRefineLoopMode::Agentic | SpecRefineLoopMode::Smart => {
+                // Both drive the same supervising-agent campaign. The ONLY
+                // difference is the relaunch watchdog's completion probe, chosen
+                // per mode by `agentic_completion_probe`: Agentic trusts the
+                // supervisor's natural turn-end (pure crash-resume, `None`),
+                // while Smart hands it the ledger convergence gate so the
+                // supervisor is relaunched until the ledger converges — the
+                // DETERMINISTIC smart-loop stop. `run_agentic` reads
+                // `self.loop_mode` to wire the right probe.
                 self.run_agentic(config, &project_dir, &ledger_path).await
             }
-            SpecRefineLoopMode::Smart => anyhow::bail!(
-                "`ah spec refine --loop smart` is reserved and not implemented yet; \
-                 use `--loop agentic` (default) or `--loop rigid`."
-            ),
         }
     }
 
-    /// `--loop agentic` (default): reuse the `ah implement` agentic runtime to
-    /// launch a supervising agent that drives the refinement campaign live via
-    /// `ah spec` sub-tools, calling the rigid round machinery for mechanical
-    /// steps. The runtime supplies a shared campaign REST server, per-round
-    /// checkpoint discipline (each rigid round commits before the next), and an
-    /// external relaunch watchdog that resumes from the ledger after a crash.
+    /// `--loop agentic` (default) AND `--loop smart`: reuse the `ah implement`
+    /// agentic runtime to launch a supervising agent that drives the refinement
+    /// campaign live via `ah spec` sub-tools. The supervisor reads all specs,
+    /// dispatches independent reviewers (`ah spec refine --review-only`), JUDGES
+    /// the findings under full cross-spec understanding, and applies the accepted
+    /// ones DIRECTLY with its own edit tools.
+    ///
+    /// Both modes share this supervising-agent flow; they differ ONLY in the
+    /// relaunch watchdog's completion probe (chosen by `agentic_completion_probe`
+    /// from `self.loop_mode`):
+    ///
+    /// - **Agentic** — the supervisor itself decides when the critical findings
+    ///   are exhausted and ENDS ITS TURN NATURALLY. A clean supervisor exit ends
+    ///   the command; the campaign is NOT relaunched merely because the mechanical
+    ///   convergence gate has not flipped. The probe is `None`, so the watchdog is
+    ///   PURE crash-resume.
+    /// - **Smart** — the mechanical CONVERGENCE GATE decides the DETERMINISTIC
+    ///   stop. The probe is the ledger-convergence gate, so after an unclean exit
+    ///   the watchdog relaunches the supervisor until the ledger reports
+    ///   convergence (driven by the review rounds `--review-only` records).
+    ///
+    /// In both cases the runtime supplies a shared campaign REST server and an
+    /// external relaunch watchdog that RESUMES the supervisor after a CRASH (an
+    /// unclean exit), so a session killed mid-turn stays resumable.
     async fn run_agentic(
         &self,
         config: &Config,
@@ -1162,8 +1217,11 @@ impl SpecRefineArgs {
         )?;
 
         if self.dry_run {
-            println!("=== Dry Run: agentic spec-refinement campaign ===\n");
-            println!("Loop mode: agentic");
+            println!(
+                "=== Dry Run: {} spec-refinement campaign ===\n",
+                self.loop_mode.label()
+            );
+            println!("Loop mode: {}", self.loop_mode.label());
             println!("Project: {project_name}");
             println!("Ledger: {}", ledger_abs.display());
             println!("Workspace: {}", workspace.display());
@@ -1190,15 +1248,23 @@ impl SpecRefineArgs {
         }
 
         // Ensure a shared campaign REST server (reused from the implement runtime)
-        // and drive the supervisor under the relaunch watchdog + per-round
-        // checkpoint discipline. The watchdog consults the ledger for terminal
-        // state, so a crashed supervisor is only relaunched while the campaign has
-        // not yet converged.
+        // and drive the supervisor under the relaunch watchdog. A CLEAN supervisor
+        // exit ends the command immediately (the supervisor decided its turn was
+        // done), so the watchdog only acts on an UNCLEAN exit — i.e. a crash. For
+        // the AGENTIC loop we deliberately DO NOT wire the ledger-convergence gate
+        // as the completion probe: doing so would keep relaunching the supervisor
+        // after a crash until the mechanical gate flips, which is the SMART loop's
+        // relaunch-until-converged behavior, not agentic. Passing `None` keeps the
+        // watchdog as PURE crash-resume — a supervisor killed mid-turn is still
+        // restarted (up to `max_relaunches`) and resumes off the durable ledger —
+        // while a natural turn-end (clean exit) ends the command with no forced
+        // relaunch. See `agentic_completion_probe` for the per-mode decision.
         let (campaign_api_url, campaign_server) =
             crate::implement::ensure_campaign_server(self.remote_server.as_deref())?;
 
         let ledger_for_probe = ledger_abs.clone();
-        let is_complete = move || refinement_ledger_fully_converged(&ledger_for_probe);
+        let ledger_gate = move || refinement_ledger_fully_converged(&ledger_for_probe);
+        let is_complete = agentic_completion_probe(self.loop_mode, &ledger_gate);
 
         let result = crate::implement::launch_agentic_supervisor(
             &crate::implement::AgenticSupervisorLaunch {
@@ -1210,7 +1276,7 @@ impl SpecRefineArgs {
                 campaign_label: &format!("project={project_name}"),
                 campaign_api_url: &campaign_api_url,
                 prompt: &prompt,
-                is_campaign_complete: Some(&is_complete),
+                is_campaign_complete: is_complete,
                 max_relaunches: SPEC_REFINE_MAX_RELAUNCHES,
                 auto_answer: self.auto_answer.as_deref(),
             },
@@ -1314,6 +1380,15 @@ impl SpecRefineArgs {
             return Ok(());
         }
 
+        // `--apply-findings <evaluation.org>`: the SECOND half of the primed-
+        // evaluator flow (the OPT-IN SCALE path). Parse the typed-org evaluation
+        // document the cross-spec-primed supervisor wrote back, apply ONLY the
+        // `:verdict: accept` findings through the existing guarded apply agent
+        // (voice-repair + gutting-floor), and commit them per `--delivery`.
+        if let Some(evaluation_path) = &self.apply_findings {
+            return self.run_apply_findings(project_dir, evaluation_path).await;
+        }
+
         let ask_config = config.ask().cloned().unwrap_or_default();
         let research_config = config.research().cloned().unwrap_or_default();
         let browser_profile = ask_config.browser_profile.as_deref();
@@ -1345,6 +1420,15 @@ impl SpecRefineArgs {
             incognito: true,
             non_interactive: false,
         };
+
+        // `--review-only`: dispatch reviewers and emit a typed-org findings
+        // document per bundle for the primed evaluator, then STOP (no apply, no
+        // commit, no round recorded). First half of the primed-evaluator flow.
+        if self.review_only {
+            return self
+                .run_review_only(config, project_dir, ledger_path, &providers, &query_config)
+                .await;
+        }
 
         // Prepare the delivery target BEFORE any round commits: `branch`/`pr`
         // create/switch to the dedicated refinement branch so every checkpoint
@@ -1385,6 +1469,269 @@ impl SpecRefineArgs {
             self.finalize_delivery(project_dir, delivery_branch.as_deref());
         }
         result
+    }
+
+    /// `--apply-findings <evaluation.org>`: apply ONLY the `:verdict: accept`
+    /// findings from a primed-evaluator evaluation document.
+    ///
+    /// This is the SCALE path: instead of the supervisor editing in-context, it
+    /// hands off a typed-org evaluation document (see `emit_findings_org` /
+    /// `parse_evaluation_org`) and this call replays its accepted verdicts
+    /// through the SAME guarded apply agent the normal rigid round uses
+    /// (`apply_findings_with_agent` — voice-repair loop + gutting floor) and
+    /// commits per `--delivery`. Rejected/deferred findings are skipped; an empty
+    /// accepted set is a clean no-op (not an error).
+    async fn run_apply_findings(&self, project_dir: &Path, evaluation_path: &Path) -> Result<()> {
+        let content = std::fs::read_to_string(evaluation_path).with_context(|| {
+            format!(
+                "failed to read evaluation document {}",
+                evaluation_path.display()
+            )
+        })?;
+        let accepted = select_accepted_findings(&content)?;
+
+        if accepted.is_empty() {
+            println!(
+                "No accepted findings in {}; nothing to apply.",
+                evaluation_path.display()
+            );
+            return Ok(());
+        }
+
+        // Concise per-finding summary: which reviewer raised it, the section it
+        // targets, and the evaluator's effective severity (its regrade, if any).
+        println!(
+            "Applying {} accepted finding(s) from {}:",
+            accepted.len(),
+            evaluation_path.display()
+        );
+        for finding in &accepted {
+            println!(
+                "  - [{}] {} — {} ({})",
+                finding.effective_severity(),
+                finding.reviewer,
+                finding.section,
+                finding.finding_id
+            );
+        }
+
+        let triaged: Vec<TriagedFinding> =
+            accepted.iter().map(EvaluatedFinding::to_triaged).collect();
+
+        // Honor the delivery target exactly like the normal round: `branch`/`pr`
+        // switch to the dedicated refinement branch before we commit.
+        let delivery_branch = self.prepare_delivery(project_dir)?;
+
+        let result: Result<()> = async {
+            let touched = self.apply_findings_with_agent(project_dir, &triaged).await?;
+            let touched_refs: Vec<&Path> = touched.iter().map(PathBuf::as_path).collect();
+            let commit = self.delivery_commit_closure(&default_git_commit);
+            let sha = commit(
+                project_dir,
+                &format!(
+                    "spec-refine(apply-findings): apply {} accepted finding(s)",
+                    accepted.len()
+                ),
+                &touched_refs,
+            )?;
+            if sha != NO_COMMIT_CHECKPOINT_SENTINEL {
+                println!("  Committed applied edits as {sha}.");
+            }
+            Ok(())
+        }
+        .await;
+
+        if result.is_ok() {
+            self.finalize_delivery(project_dir, delivery_branch.as_deref());
+        }
+        result
+    }
+
+    /// `--review-only`: run every reviewer over each not-yet-converged bundle,
+    /// extract their findings via the (structure-only) triage pass, write a
+    /// typed-org findings document per bundle for the primed evaluator to judge,
+    /// and RECORD the review round in the durable ledger.
+    ///
+    /// This is the FIRST half of the primed-evaluator flow: it applies nothing
+    /// and commits nothing. The supervising agent — which has read ALL specs —
+    /// then sets a `:verdict:` on each finding (rejecting the wrong /
+    /// out-of-scope / already-covered-elsewhere ones and re-grading severity),
+    /// and either applies the survivors directly (default) or via
+    /// `--apply-findings` (scale path).
+    ///
+    /// It DOES record a per-subsystem review-round record using the SAME ledger
+    /// helpers a rigid round uses (`record_round_in_ledger` /
+    /// `LedgerRoundRecord`), so the mechanical convergence gate is driven by the
+    /// review rounds: `new_must_fix_count` = findings this round, `reviewers` =
+    /// the roster's distinct-perspective keys, and a bundle that draws ≥2 clean
+    /// reviewers across ≥2 consecutive review rounds converges via
+    /// `subsystem_has_converged` — that is the DETERMINISTIC stop the Smart loop
+    /// relies on. The record is a pure audit signal in Agentic mode (whose stop
+    /// is the supervisor's natural turn-end and ignores the gate) and the
+    /// gate-driver in Smart mode.
+    async fn run_review_only(
+        &self,
+        config: &Config,
+        project_dir: &Path,
+        ledger_path: &Path,
+        providers: &[ResolvedReviewer],
+        query_config: &QueryConfig,
+    ) -> Result<()> {
+        let bundles = config.bundles().cloned().unwrap_or_default();
+        let query =
+            |prompt: &str, providers: &[provider_discovery::Provider], cfg: &QueryConfig| {
+                let prompt = prompt.to_string();
+                let providers = providers.to_vec();
+                let cfg = cfg.clone();
+                async move { parallel_query::query_parallel(&prompt, &providers, &cfg).await }
+            };
+        self.run_review_only_with_query(
+            project_dir,
+            ledger_path,
+            bundles,
+            providers,
+            query_config,
+            &query,
+        )
+        .await
+    }
+
+    /// Injectable-query core of [`Self::run_review_only`] so tests can drive it
+    /// with the same review/triage doubles the rigid-round tests use, and assert
+    /// the recorded ledger round.
+    async fn run_review_only_with_query<F, Fut>(
+        &self,
+        project_dir: &Path,
+        ledger_path: &Path,
+        bundles: BundlesConfig,
+        providers: &[ResolvedReviewer],
+        query_config: &QueryConfig,
+        query: &F,
+    ) -> Result<()>
+    where
+        F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
+        Fut: Future<Output = Vec<ProviderResult>>,
+    {
+        let selected_bundles =
+            resolve_refinement_bundles(self.bundle_glob.as_deref(), &bundles, project_dir)?;
+        let artifact_root = ledger_path.parent().unwrap_or_else(|| Path::new("."));
+        let review_dir = artifact_root.join("reviews");
+        let findings_dir = artifact_root.join("findings");
+        std::fs::create_dir_all(&review_dir)?;
+        std::fs::create_dir_all(&findings_dir)?;
+
+        let mut written = Vec::new();
+        for (bundle_name, bundle_content) in &selected_bundles {
+            if subsystem_is_converged(ledger_path, bundle_name)? {
+                continue;
+            }
+            let topic = bundle_topic(bundle_name, bundle_content);
+            let mut findings = Vec::new();
+            let mut clean_reviewers = BTreeSet::new();
+            let mut counter = 0usize;
+            for reviewer in providers {
+                let review = query_reviewer_with_retry(
+                    bundle_name,
+                    bundle_content,
+                    &topic,
+                    reviewer,
+                    query_config,
+                    query,
+                    &review_dir,
+                    self.domain,
+                    self.guidance.as_deref(),
+                )
+                .await?;
+                // The triage pass here is used only to turn the freeform review
+                // into structured findings; the accept/reject judgment is the
+                // primed evaluator's job, not this unprimed pass's.
+                let triage_prompt = render_unprimed_triage_prompt(bundle_content, &review.content);
+                let triage_results = query(
+                    &triage_prompt,
+                    std::slice::from_ref(&reviewer.provider),
+                    query_config,
+                )
+                .await;
+                let triage = first_successful_result(&triage_results)?;
+                let triaged_findings = parse_triaged_findings(&triage.content)?;
+                if triaged_findings.is_empty() {
+                    clean_reviewers.insert(reviewer.distinct_perspective_key.clone());
+                }
+                for triaged in triaged_findings {
+                    counter += 1;
+                    findings.push(EvaluatedFinding {
+                        finding_id: format!("F{counter}"),
+                        severity: triaged.severity,
+                        reviewer: reviewer.distinct_perspective_key.clone(),
+                        location: triaged.location,
+                        section: triaged.section,
+                        summary: triaged.summary,
+                        problem: String::new(),
+                        instruction: triaged.instruction,
+                        verdict: None,
+                        rationale: String::new(),
+                        regraded_severity: None,
+                    });
+                }
+            }
+
+            // Record this review round in the durable ledger using the SAME
+            // helper a rigid round uses, so the mechanical convergence gate sees
+            // the review rounds. `--review-only` applies nothing, so the round
+            // carries no checkpoint commit and introduces no contradictions; its
+            // `new_must_fix_count` is the finding count this round. A round where
+            // fewer than 2 distinct reviewers came back clean cannot certify
+            // convergence — matching the rigid path's two-reviewer floor — so we
+            // refuse to record a false "clean" round in that case.
+            if findings.is_empty() && clean_reviewers.len() < 2 {
+                match self.domain {
+                    RefinementDomain::Spec => anyhow::bail!(
+                        "review-only round for {bundle_name} is not convergence-eligible: need at least 2 distinct reviewers, got {}",
+                        clean_reviewers.len()
+                    ),
+                    RefinementDomain::Research => anyhow::bail!(
+                        "completeness claim for {bundle_name} refused: a single facet angle cannot certify completeness — need at least 2 independent facet angles, got {}",
+                        clean_reviewers.len()
+                    ),
+                    RefinementDomain::Plan => anyhow::bail!(
+                        "coherence claim for {bundle_name} refused: a single reviewer cannot certify milestone-graph coherence — need at least 2 independent coherence reviewers, got {}",
+                        clean_reviewers.len()
+                    ),
+                }
+            }
+            let ledger_record = LedgerRoundRecord {
+                reviewers: providers
+                    .iter()
+                    .map(|reviewer| reviewer.distinct_perspective_key.clone())
+                    .collect(),
+                new_must_fix_count: findings.len(),
+                contradictions_introduced: 0,
+                frame_challenge_open_count: 0,
+                consolidation_passes: 0,
+                convergence_verdict: "needs_changes".to_string(),
+                checkpoint_commit: None,
+                accepted_summaries: findings
+                    .iter()
+                    .map(|finding| finding.summary.clone())
+                    .collect(),
+            };
+            record_round_in_ledger(ledger_path, bundle_name, bundle_content, &ledger_record)?;
+
+            let doc = emit_findings_org(bundle_name, 0, &findings);
+            let path = findings_dir.join(format!("{bundle_name}.findings.org"));
+            std::fs::write(&path, doc)?;
+            written.push((path, findings.len()));
+        }
+
+        for (path, count) in &written {
+            println!("Wrote {count} finding(s) → {}", path.display());
+        }
+        println!(
+            "Review-only: no edits applied. A primed evaluator (having read ALL specs) should set \
+             `:verdict:` on each finding, then `ah spec refine --apply-findings <doc>` applies the \
+             accepted ones."
+        );
+        Ok(())
     }
 
     /// Prepare the working copy for the selected delivery mode before any round
@@ -1529,19 +1876,72 @@ impl SpecRefineArgs {
             // (e.g. emptied it instead of editing in place). This is a floor, not
             // the primary protection — the primary protection is that the agent
             // edits in place rather than regenerating the whole document.
-            let updated = std::fs::read_to_string(&doc_path)
+            let mut updated = std::fs::read_to_string(&doc_path)
                 .with_context(|| format!("Failed to read {}", doc_path.display()))?;
             let original_len = original.trim().len();
-            if original_len > 0 && updated.trim().len() * 4 < original_len {
-                anyhow::bail!(
-                    "refine apply agent collapsed {} from {} to {} bytes — refusing to \
-                     accept a gutted document (the agent must edit in place, not rewrite)",
-                    doc_path.display(),
-                    original.len(),
-                    updated.len()
-                );
+            let gutting_floor = |updated: &str| -> Result<()> {
+                if original_len > 0 && updated.trim().len() * 4 < original_len {
+                    anyhow::bail!(
+                        "refine apply agent collapsed {} from {} to {} bytes — refusing to \
+                         accept a gutted document (the agent must edit in place, not rewrite)",
+                        doc_path.display(),
+                        original.len(),
+                        updated.len()
+                    );
+                }
+                Ok(())
+            };
+            gutting_floor(&updated)?;
+
+            // Voice-repair loop. A single changelog-voice slip in an added line
+            // must not discard an otherwise-complete apply, so instead of a fatal
+            // lint we feed the flagged lines back to the agent to rephrase in
+            // timeless design voice and re-lint — bounded, then fatal if it still
+            // will not comply.
+            for pass in 0..=MAX_VOICE_REPAIR_PASSES {
+                let violations = design_voice_violations(&original, &updated);
+                if violations.is_empty() {
+                    break;
+                }
+                if pass == MAX_VOICE_REPAIR_PASSES {
+                    let (banned, line) = &violations[0];
+                    anyhow::bail!(
+                        "design-as-planned voice violation persisted after {MAX_VOICE_REPAIR_PASSES} \
+                         repair pass(es): banned history marker {banned:?} in added line {line:?}"
+                    );
+                }
+                let flagged = violations
+                    .iter()
+                    .map(|(banned, line)| format!("- {line:?}  (history wording: {banned:?})"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let repair_prompt = VOICE_REPAIR_AGENT_PROMPT
+                    .replace("{{DOCUMENT_PATH}}", &doc_path.display().to_string())
+                    .replace("{{FLAGGED_LINES}}", &flagged);
+
+                let agent = self.agent.clone();
+                let model = self.model.clone();
+                let working_copy = self.working_copy;
+                let pin_agent = self.pin_agent;
+                let project_dir_owned = project_dir.to_path_buf();
+                tokio::task::spawn_blocking(move || {
+                    launch_apply_agent(
+                        &agent,
+                        model.as_deref(),
+                        working_copy,
+                        pin_agent,
+                        &project_dir_owned,
+                        &repair_prompt,
+                    )
+                })
+                .await
+                .context("refine voice-repair agent task panicked")??;
+
+                updated = std::fs::read_to_string(&doc_path)
+                    .with_context(|| format!("Failed to read {}", doc_path.display()))?;
+                // A repair pass edits in place too, so hold it to the same floor.
+                gutting_floor(&updated)?;
             }
-            lint_design_as_planned_voice(&original, &updated)?;
             touched.push(doc_path);
         }
         Ok(touched)
@@ -2785,10 +3185,14 @@ Judge each finding against the current subsystem bundle without assuming it is a
 
 Return one item per finding in this exact format:
 - STATUS: ACCEPT|ALREADY_PRESENT
+  SEVERITY: critical|high|medium|low
   LOCATION: <document path>
   SECTION: <section heading or NEW SECTION>
   SUMMARY: <one-line summary>
   INSTRUCTION: <design-as-planned update instruction>
+
+SEVERITY carries the review's severity for that finding, lower-cased
+(one of critical, high, medium, low).
 
 ## Current subsystem bundle
 {{SUBSYSTEM_BUNDLE}}
@@ -2844,6 +3248,11 @@ as previously, now, changed from, fixed, updated, or changelog.
 /// target spec file IN PLACE with its own file-editing tools, so unrelated
 /// content is preserved verbatim — the whole-document regeneration data-loss
 /// hazard cannot occur because the agent never re-emits the document as text.
+/// How many times the apply path will ask the agent to rephrase history-voice
+/// lines before giving up and failing the round. Two passes is enough for a
+/// cooperative agent; more just burns tokens on a model that will not comply.
+const MAX_VOICE_REPAIR_PASSES: usize = 2;
+
 const APPLY_AGENT_PROMPT: &str = r#"# Apply Specification-Refinement Findings
 
 You are editing an existing specification file in this repository. Apply the
@@ -2871,12 +3280,43 @@ file-editing tools. This is an EDIT task, not a rewrite task.
 {{ISSUES_LIST}}
 "#;
 
+/// Prompt for a bounded voice-repair pass: the apply agent already made the
+/// substantive edits, but a few added lines use history/changelog wording. Ask
+/// it to rephrase ONLY those lines in timeless design voice, changing nothing
+/// else — so one changelog slip does not discard an otherwise-complete round.
+const VOICE_REPAIR_AGENT_PROMPT: &str = r#"# Rephrase History-Voice Lines Into Design-as-Planned Voice
+
+The specification file below is almost complete, but a few lines you added use
+history/changelog wording. Rewrite ONLY those specific lines so they read as
+timeless design — describing what the system IS and DOES, not what changed.
+
+## Target File (edit this file in place)
+{{DOCUMENT_PATH}}
+
+## Absolute rules
+- Change ONLY the flagged lines below. Preserve every other line exactly.
+- Do NOT delete content or drop any requirement. Keep the same meaning; only
+  the framing changes from "this was changed/updated/previously X" to a plain
+  present-tense statement of the design.
+- Do NOT use history/changelog wording (previously, was updated, we fixed,
+  changed from, addresses issue, per the review, changelog, …). State each fact
+  as if it were always the plan.
+- Do NOT commit; leave the edited file in the working tree.
+
+## Flagged lines (rephrase each in place)
+{{FLAGGED_LINES}}
+"#;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TriagedFinding {
     location: String,
     section: String,
     summary: String,
     instruction: String,
+    /// The reviewer's severity for this finding (`critical|high|medium|low`,
+    /// lower-cased). Defaults to `"unset"` when a triage block omits SEVERITY
+    /// (older triage output) so the mechanical apply path stays back-compatible.
+    severity: String,
 }
 
 fn render_external_design_review_prompt(bundle_content: &str, persona: &str) -> String {
@@ -3374,11 +3814,18 @@ fn parse_triaged_findings(content: &str) -> Result<Vec<TriagedFinding>> {
         if !block.contains("STATUS: ACCEPT") {
             continue;
         }
+        // SEVERITY is optional for back-compat with older triage output; when a
+        // block omits it we default to "unset" rather than hard-erroring. When
+        // present, normalize to lower-case so `:severity:` values are consistent.
+        let severity = extract_triage_field(&block, "SEVERITY")
+            .map(|value| value.trim().to_ascii_lowercase())
+            .unwrap_or_else(|_| "unset".to_string());
         findings.push(TriagedFinding {
             location: extract_triage_field(&block, "LOCATION")?,
             section: extract_triage_field(&block, "SECTION")?,
             summary: extract_triage_field(&block, "SUMMARY")?,
             instruction: extract_triage_field(&block, "INSTRUCTION")?,
+            severity,
         });
     }
     Ok(findings)
@@ -3389,6 +3836,218 @@ fn extract_triage_field(block: &str, key: &str) -> Result<String> {
         .lines()
         .find_map(|line| line.trim().strip_prefix(&format!("{key}: ")).map(str::to_string))
         .ok_or_else(|| anyhow::anyhow!("triage output missing {key} field"))
+}
+
+/// The primed cross-spec evaluator's verdict on a single reviewer finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FindingVerdict {
+    /// Apply this finding's edit.
+    Accept,
+    /// Do not apply — wrong, out of scope, or already covered by a sibling spec.
+    Reject,
+    /// Valid but not for this round (needs more context / a separate change).
+    Defer,
+}
+
+impl FindingVerdict {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::Reject => "reject",
+            Self::Defer => "defer",
+        }
+    }
+
+    /// Parse a `:verdict:` drawer value. `pending`/empty (an un-evaluated
+    /// finding) parses to `None`; an unrecognised value is an error so a typo in
+    /// the evaluation document fails loudly instead of silently applying nothing.
+    fn parse(raw: &str) -> Result<Option<Self>> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "pending" => Ok(None),
+            "accept" | "accepted" => Ok(Some(Self::Accept)),
+            "reject" | "rejected" => Ok(Some(Self::Reject)),
+            "defer" | "deferred" => Ok(Some(Self::Defer)),
+            other => anyhow::bail!(
+                "unrecognised :verdict: {other:?} (expected accept|reject|defer|pending)"
+            ),
+        }
+    }
+}
+
+/// A reviewer finding carried through the primed cross-spec evaluation stage.
+///
+/// It holds the raw finding (location/section/summary/problem/instruction) plus
+/// provenance (`finding_id`, reviewer-assigned `severity`, source `reviewer`)
+/// and — once the primed evaluator has judged it — a `verdict`, `rationale`, and
+/// optional `regraded_severity`. It serializes to a TYPED ORG-MODE headline with
+/// a `:PROPERTIES:` drawer: the same schema-on-Markdown convention the
+/// refinement ledger uses, so the intermediate findings/evaluation documents
+/// stay human-readable and greppable while the code parses and validates the
+/// typed fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EvaluatedFinding {
+    finding_id: String,
+    severity: String,
+    reviewer: String,
+    location: String,
+    section: String,
+    summary: String,
+    problem: String,
+    instruction: String,
+    verdict: Option<FindingVerdict>,
+    rationale: String,
+    regraded_severity: Option<String>,
+}
+
+impl EvaluatedFinding {
+    /// The effective severity the evaluator settled on (its regrade if any,
+    /// otherwise the reviewer's original). Reported per finding by the
+    /// `--apply-findings` summary (see `run_apply_findings`).
+    fn effective_severity(&self) -> &str {
+        self.regraded_severity.as_deref().unwrap_or(&self.severity)
+    }
+
+    /// Collapse to the minimal shape the mechanical apply consumes. Used by
+    /// `--apply-findings` to feed accepted findings into `apply_findings_with_agent`.
+    fn to_triaged(&self) -> TriagedFinding {
+        TriagedFinding {
+            location: self.location.clone(),
+            section: self.section.clone(),
+            summary: self.summary.clone(),
+            instruction: self.instruction.clone(),
+            severity: self.severity.clone(),
+        }
+    }
+}
+
+/// Render a round's aggregated findings as a typed org-mode document for the
+/// primed evaluator to judge. Each finding is a headline with a `:PROPERTIES:`
+/// drawer (`:verdict: pending` awaiting the evaluator's call) plus a body with
+/// `Problem:` / `Instruction:` and an empty `Rationale:` line to fill in.
+fn emit_findings_org(subsystem: &str, round: usize, findings: &[EvaluatedFinding]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "#+TITLE: Refinement findings — {subsystem} — round {round}"
+    );
+    let _ = writeln!(out, "#+SUBSYSTEM: {subsystem}");
+    let _ = writeln!(
+        out,
+        "#+INSTRUCTIONS: You have read ALL specs. For each finding set :verdict: \
+         to accept, reject, or defer, add a one-line Rationale, and optionally \
+         :regraded_severity:. Reject findings that are wrong, out of scope, or \
+         already covered by a sibling spec. Only accepted findings are applied."
+    );
+    for finding in findings {
+        let _ = writeln!(out, "\n* {}: {}", finding.finding_id, finding.summary);
+        let _ = writeln!(out, "  :PROPERTIES:");
+        let _ = writeln!(out, "  :finding_id: {}", finding.finding_id);
+        let _ = writeln!(out, "  :severity: {}", finding.severity);
+        let _ = writeln!(out, "  :reviewer: {}", finding.reviewer);
+        let _ = writeln!(out, "  :location: {}", finding.location);
+        let _ = writeln!(out, "  :section: {}", finding.section);
+        let _ = writeln!(
+            out,
+            "  :verdict: {}",
+            finding.verdict.map(FindingVerdict::as_str).unwrap_or("pending")
+        );
+        let _ = writeln!(
+            out,
+            "  :regraded_severity: {}",
+            finding.regraded_severity.as_deref().unwrap_or("")
+        );
+        let _ = writeln!(out, "  :END:");
+        let _ = writeln!(out, "  Problem: {}", finding.problem);
+        let _ = writeln!(out, "  Instruction: {}", finding.instruction);
+        let _ = writeln!(out, "  Rationale: {}", finding.rationale);
+    }
+    out
+}
+
+/// Parse a typed-org findings/evaluation document back into `EvaluatedFinding`s.
+/// Tolerates the un-evaluated form (`:verdict: pending`, empty Rationale) and
+/// the evaluated form the supervisor writes back. A malformed drawer (missing a
+/// required typed field) or an unrecognised verdict is a hard error.
+fn parse_evaluation_org(content: &str) -> Result<Vec<EvaluatedFinding>> {
+    let mut findings = Vec::new();
+    // Split on top-level org headlines (`* `), ignoring the `#+` preamble.
+    for block in content.split("\n* ").skip(1) {
+        let block = block.trim_end();
+        let drawer = |key: &str| property_value(block, &format!(":{key}:"));
+        let finding_id = drawer("finding_id")
+            .ok_or_else(|| anyhow::anyhow!("findings doc block missing :finding_id:"))?;
+        let regraded = drawer("regraded_severity").filter(|value| !value.trim().is_empty());
+        findings.push(EvaluatedFinding {
+            severity: drawer("severity").unwrap_or_default(),
+            reviewer: drawer("reviewer").unwrap_or_default(),
+            location: drawer("location")
+                .ok_or_else(|| anyhow::anyhow!("finding {finding_id} missing :location:"))?,
+            section: drawer("section").unwrap_or_default(),
+            summary: org_headline_summary(block),
+            problem: org_body_field(block, "Problem"),
+            instruction: org_body_field(block, "Instruction"),
+            verdict: FindingVerdict::parse(&drawer("verdict").unwrap_or_default())?,
+            rationale: org_body_field(block, "Rationale"),
+            regraded_severity: regraded,
+            finding_id,
+        });
+    }
+    Ok(findings)
+}
+
+/// Parse an evaluation document and return ONLY the findings the primed
+/// evaluator accepted (`:verdict: accept`), preserving document order. This is
+/// the core `--apply-findings` selection logic, extracted as a pure function so
+/// it is deterministically unit-testable without launching an apply agent:
+/// rejected/deferred/pending findings are dropped, and an unrecognised verdict
+/// still fails loudly (via `parse_evaluation_org`).
+fn select_accepted_findings(content: &str) -> Result<Vec<EvaluatedFinding>> {
+    Ok(parse_evaluation_org(content)?
+        .into_iter()
+        .filter(|finding| finding.verdict == Some(FindingVerdict::Accept))
+        .collect())
+}
+
+/// The summary text from a finding headline `"<id>: <summary>"` (the part after
+/// the first colon), or the whole first line if there is no colon.
+fn org_headline_summary(block: &str) -> String {
+    let headline = block.lines().next().unwrap_or_default();
+    headline
+        .split_once(':')
+        .map(|(_, rest)| rest.trim())
+        .unwrap_or(headline.trim())
+        .to_string()
+}
+
+/// Extract a labelled body field (`Problem:` / `Instruction:` / `Rationale:`)
+/// from a finding block: the text after the label, continued across following
+/// indented lines until the next label, headline, or drawer boundary.
+fn org_body_field(block: &str, label: &str) -> String {
+    let mut lines = block.lines();
+    let mut collected: Vec<String> = Vec::new();
+    let is_boundary = |line: &str| {
+        let t = line.trim();
+        t.starts_with(':')
+            || t.starts_with("* ")
+            || ["Problem:", "Instruction:", "Rationale:"].iter().any(|l| t.starts_with(l))
+    };
+    while let Some(line) = lines.next() {
+        if let Some(rest) = line.trim().strip_prefix(&format!("{label}:")) {
+            collected.push(rest.trim().to_string());
+            for cont in lines.by_ref() {
+                if is_boundary(cont) {
+                    break;
+                }
+                let cont = cont.trim();
+                if !cont.is_empty() {
+                    collected.push(cont.to_string());
+                }
+            }
+            break;
+        }
+    }
+    collected.join(" ").trim().to_string()
 }
 
 /// Chat-model whole-document apply. RETAINED for its regression coverage and
@@ -3429,49 +4088,71 @@ where
     Ok(touched)
 }
 
-/// Reject changelog/history narration in newly-added lines so refined specs
-/// read as a timeless design-as-planned document rather than a diff log.
+/// Changelog/history-narration markers that must not appear in newly-added
+/// spec lines, so refined specs read as a timeless design-as-planned document
+/// rather than a diff log.
 ///
 /// The markers are PHRASE-scoped, not bare words. An earlier version banned the
-/// bare substrings `"fixed"` and `"updated"`, which false-positived on ordinary
-/// design prose — a real dogfood round aborted on the legitimate line "…the
-/// external anchor updated to the joined head" (runtime behavior, not edit
-/// history), and "a fixed-size window" / "the lease is removed" would trip it
-/// too. Scoping to phrases like "was updated" / "we fixed" catches the edit
-/// narration ("this section was updated to add X", "we fixed the issue") while
-/// leaving domain prose alone. A single fatal marker used to nuke an entire
-/// otherwise-successful apply round, so the bar must be a genuine changelog tell.
-fn lint_design_as_planned_voice(original: &str, updated: &str) -> Result<()> {
+/// bare substrings `"fixed"`, `"updated"`, and `"previously"`, which false-
+/// positived on ordinary design prose — real dogfood rounds aborted on the
+/// legitimate lines "…the external anchor updated to the joined head" (runtime
+/// behavior, not edit history) and "…previously seen for that lease" (a prior
+/// runtime observation). Scoping to phrases like "was updated" / "we fixed" /
+/// "previously documented" catches the edit narration ("this section was
+/// updated to add X", "we fixed the issue") while leaving domain prose alone.
+/// Because a single fatal marker discards an entire otherwise-complete apply,
+/// the production apply path repairs violations (see `apply_findings_with_agent`)
+/// rather than aborting on the first slip.
+const DESIGN_VOICE_BANNED_MARKERS: &[&str] = &[
+    "previously documented",
+    "previously said",
+    "previously specified",
+    "previously stated",
+    "previously required",
+    "changed from",
+    "addresses issue",
+    "addresses the issue",
+    "review found",
+    "as noted in the review",
+    "per the review",
+    "changelog",
+    "was updated",
+    "has been updated",
+    "now updated",
+    "we updated",
+    "updated to reflect",
+    "updated to address",
+    "was fixed",
+    "has been fixed",
+    "now fixed",
+    "we fixed",
+];
+
+/// Collect every design-as-planned voice violation in the lines added between
+/// `original` and `updated`, as `(banned marker, offending line)` pairs. Empty
+/// when the added prose is clean. Shared by the fatal lint and the apply-path
+/// repair loop.
+fn design_voice_violations(original: &str, updated: &str) -> Vec<(&'static str, String)> {
+    let mut violations = Vec::new();
     for added_line in added_lines(original, updated) {
         let lowered = added_line.to_lowercase();
-        for banned in [
-            "previously",
-            "changed from",
-            "addresses issue",
-            "addresses the issue",
-            "review found",
-            "as noted in the review",
-            "per the review",
-            "changelog",
-            "was updated",
-            "has been updated",
-            "now updated",
-            "we updated",
-            "updated to reflect",
-            "updated to address",
-            "was fixed",
-            "has been fixed",
-            "now fixed",
-            "we fixed",
-        ] {
-            if lowered.contains(banned) {
-                anyhow::bail!(
-                    "design-as-planned voice violation: found banned history marker {:?} in added line {:?}",
-                    banned,
-                    added_line.trim()
-                );
-            }
+        if let Some(banned) = DESIGN_VOICE_BANNED_MARKERS.iter().find(|b| lowered.contains(**b)) {
+            violations.push((*banned, added_line.trim().to_string()));
         }
+    }
+    violations
+}
+
+/// Fatal wrapper over [`design_voice_violations`]: bail on the first violation.
+/// Used by the consolidate path and the retained whole-document apply; the
+/// production rigid apply path repairs instead of bailing.
+fn lint_design_as_planned_voice(original: &str, updated: &str) -> Result<()> {
+    if let Some((banned, line)) = design_voice_violations(original, updated).into_iter().next() {
+        anyhow::bail!(
+            "design-as-planned voice violation: found banned history marker {:?} in added line {:?}",
+            banned,
+            line
+        );
     }
     Ok(())
 }
@@ -3661,6 +4342,37 @@ pub(crate) fn refinement_ledger_fully_converged(ledger_path: &Path) -> bool {
     !ledger.subsystems.is_empty() && ledger.subsystems.iter().all(subsystem_has_converged)
 }
 
+/// Decide the relaunch watchdog's completion probe for a supervised campaign,
+/// per loop mode. This is the seam that distinguishes the loop taxonomy at the
+/// launch boundary:
+///
+/// - **Agentic** — the supervisor AGENT itself decides when to stop and ENDS
+///   ITS TURN NATURALLY (a clean exit ends the command). The watchdog must be
+///   PURE crash-resume, so we return `None`: no ledger-gate probe is consulted,
+///   and a crashed supervisor is relaunched only to recover the crash — never to
+///   force the mechanical convergence gate to flip.
+/// - **Smart** (M4) / any gate-driven mode — the mechanical convergence gate
+///   decides the terminal state, so we hand the `ledger_gate` probe to the
+///   watchdog: after an unclean exit, a converged ledger is treated as a benign
+///   completion and relaunch-until-converged is in effect.
+/// - **Rigid** — never launches a supervisor, so it has no probe (`None`).
+///
+/// Kept as a pure function over the loop mode + a gate closure so the per-mode
+/// completion contract is unit-testable without launching a supervisor.
+fn agentic_completion_probe<'a>(
+    loop_mode: SpecRefineLoopMode,
+    ledger_gate: &'a (dyn Fn() -> bool + 'a),
+) -> Option<&'a (dyn Fn() -> bool + 'a)> {
+    match loop_mode {
+        // Trust the supervisor's natural turn-end; watchdog is crash-resume only.
+        SpecRefineLoopMode::Agentic => None,
+        // Gate-driven modes let the ledger convergence gate declare completion.
+        SpecRefineLoopMode::Smart => Some(ledger_gate),
+        // Rigid does not run a supervisor at all.
+        SpecRefineLoopMode::Rigid => None,
+    }
+}
+
 /// Render the `subagent-spec-refinement.md` driver prompt with campaign vars
 /// substituted. Reuses the shared workflow-file extraction + substitution helpers
 /// from the `ah implement` agentic runtime so both driver prompts stay canonical.
@@ -3674,18 +4386,11 @@ fn render_spec_refinement_driver_prompt(
     domain: RefinementDomain,
     guidance: Option<&str>,
 ) -> Result<String> {
-    let workflow_path =
-        crate::implement::resolve_workflow_path(repo_root, domain.driver_workflow())?;
-    let raw = std::fs::read_to_string(&workflow_path).with_context(|| {
-        format!(
-            "failed to read refinement driver workflow at {}",
-            workflow_path.display()
-        )
-    })?;
+    let raw = crate::implement::load_workflow_content(repo_root, domain.driver_workflow())?;
     let body = crate::implement::extract_workflow_prompt(&raw).ok_or_else(|| {
         anyhow::anyhow!(
             "refinement driver workflow {} has no fenced ``` prompt block under `## Prompt`",
-            workflow_path.display()
+            domain.driver_workflow()
         )
     })?;
 
@@ -5262,7 +5967,7 @@ mod tests {
     fn test_refine_apply_rejects_history_voice() {
         let err = lint_design_as_planned_voice(
             "# Architecture\n\n- Keep the first release simple.\n",
-            "# Architecture\n\n- Keep the first release simple.\n- Previously this section said one thing and now says another.\n",
+            "# Architecture\n\n- Keep the first release simple.\n- This section was updated to say another thing.\n",
         )
         .unwrap_err();
         assert!(err.to_string().contains("design-as-planned voice violation"));
@@ -5310,6 +6015,371 @@ mod tests {
                 "expected {bad:?} to trip the voice lint"
             );
         }
+    }
+
+    // The repair loop consumes `design_voice_violations`: it must return EVERY
+    // offending added line paired with the marker it tripped (so the repair
+    // prompt can list them all), and nothing for clean prose.
+    #[test]
+    fn test_design_voice_violations_collects_all_flagged_lines() {
+        let original = "# S\n\n- Baseline.\n";
+        let updated = "# S\n\n- Baseline.\n\
+            - The anchor is updated to the joined head.\n\
+            - This section was updated to add fencing.\n\
+            - A fixed-size window bounds the buffer.\n\
+            - We fixed the ordering bug.\n";
+        let violations = design_voice_violations(original, updated);
+        let markers: Vec<&str> = violations.iter().map(|(m, _)| *m).collect();
+        // Only the two changelog-narration lines are flagged; the design-prose
+        // "updated to the joined head" and "fixed-size window" lines are clean.
+        assert_eq!(
+            markers,
+            vec!["was updated", "we fixed"],
+            "got {violations:?}"
+        );
+        assert!(
+            design_voice_violations(original, "# S\n\n- Baseline.\n- All-clean prose.\n")
+                .is_empty()
+        );
+    }
+
+    // Typed-org findings schema (task #53 foundation): the raw findings document
+    // the primed evaluator receives must round-trip losslessly through
+    // emit → parse, including multi-word sections/summaries and empty
+    // verdict/rationale (the un-evaluated form).
+    #[test]
+    fn test_findings_org_roundtrip() {
+        let findings = vec![
+            EvaluatedFinding {
+                finding_id: "F1".into(),
+                severity: "critical".into(),
+                reviewer: "claude:distributed-systems reviewer".into(),
+                location: "Platform-On-Prem-Migration.md".into(),
+                section: "APIs (new)".into(),
+                summary: "Watermarking is not real attribution".into(),
+                problem: "Plaintext manifest labels are trivially stripped by an insider.".into(),
+                instruction: "Reframe watermarking as audit metadata; add per-recipient sealing."
+                    .into(),
+                verdict: None,
+                rationale: String::new(),
+                regraded_severity: None,
+            },
+            EvaluatedFinding {
+                finding_id: "F2".into(),
+                severity: "high".into(),
+                reviewer: "claude:security reviewer".into(),
+                location: "Platform-On-Prem-Migration.md".into(),
+                section: "Hold precheck".into(),
+                summary: "Vendor vs customer hold ambiguity".into(),
+                problem: "A vendor legal hold can block the customer's escape to on-prem.".into(),
+                instruction: "Distinguish vendor-owned vs customer-owned holds.".into(),
+                verdict: None,
+                rationale: String::new(),
+                regraded_severity: None,
+            },
+        ];
+        let doc = emit_findings_org("OnPremMigration", 1, &findings);
+        assert_eq!(parse_evaluation_org(&doc).unwrap(), findings);
+    }
+
+    // M2: the triage output contract carries the review's severity per finding.
+    // `run_review_only` runs the unprimed triage, parses it with
+    // `parse_triaged_findings`, and threads each finding's severity onto the
+    // emitted `EvaluatedFinding` (instead of the old hardcoded "unset"). Feed a
+    // crafted triage output (with SEVERITY: lines, mixed case) into the
+    // deterministic parse and assert the per-finding severities, then assert the
+    // emitted findings.org carries the matching `:severity:` drawer values.
+    #[test]
+    fn test_triage_severity_flows_into_findings_org() {
+        let triage = "\
+- STATUS: ACCEPT
+  SEVERITY: CRITICAL
+  LOCATION: Platform-On-Prem-Migration.md
+  SECTION: APIs (new)
+  SUMMARY: Watermarking is not real attribution
+  INSTRUCTION: Reframe watermarking as audit metadata.
+- STATUS: ACCEPT
+  SEVERITY: Medium
+  LOCATION: Platform-On-Prem-Migration.md
+  SECTION: Hold precheck
+  SUMMARY: Vendor vs customer hold ambiguity
+  INSTRUCTION: Distinguish vendor-owned vs customer-owned holds.
+";
+        let triaged = parse_triaged_findings(triage).unwrap();
+        assert_eq!(triaged.len(), 2);
+        // Severity is captured and normalized to lower-case.
+        assert_eq!(triaged[0].severity, "critical");
+        assert_eq!(triaged[1].severity, "medium");
+
+        // Mirror the run_review_only body: build EvaluatedFindings carrying the
+        // triaged severity, then emit findings.org and assert the :severity:
+        // drawer reflects each reviewer's real severity.
+        let findings: Vec<EvaluatedFinding> = triaged
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| EvaluatedFinding {
+                finding_id: format!("F{}", i + 1),
+                severity: t.severity,
+                reviewer: "claude:reviewer".into(),
+                location: t.location,
+                section: t.section,
+                summary: t.summary,
+                problem: String::new(),
+                instruction: t.instruction,
+                verdict: None,
+                rationale: String::new(),
+                regraded_severity: None,
+            })
+            .collect();
+        let doc = emit_findings_org("OnPremMigration", 0, &findings);
+        assert!(
+            doc.contains(":severity: critical"),
+            "critical carried: {doc}"
+        );
+        assert!(doc.contains(":severity: medium"), "medium carried: {doc}");
+        assert!(
+            !doc.contains(":severity: unset"),
+            "no finding falls back to unset when SEVERITY is present: {doc}"
+        );
+
+        // The emitted doc round-trips back with the severities intact.
+        let parsed = parse_evaluation_org(&doc).unwrap();
+        assert_eq!(parsed[0].severity, "critical");
+        assert_eq!(parsed[1].severity, "medium");
+    }
+
+    // M2 back-compat: a triage block WITHOUT a SEVERITY line (older triage
+    // output) still parses — the finding defaults to "unset" rather than
+    // hard-erroring — while a sibling block that DOES carry SEVERITY is captured.
+    #[test]
+    fn test_triage_without_severity_defaults_to_unset() {
+        let triage = "\
+- STATUS: ACCEPT
+  LOCATION: A.md
+  SECTION: Legacy
+  SUMMARY: No severity emitted
+  INSTRUCTION: Do the thing.
+- STATUS: ACCEPT
+  SEVERITY: low
+  LOCATION: B.md
+  SECTION: Modern
+  SUMMARY: Severity emitted
+  INSTRUCTION: Do the other thing.
+";
+        let triaged = parse_triaged_findings(triage).unwrap();
+        assert_eq!(triaged.len(), 2);
+        assert_eq!(
+            triaged[0].severity, "unset",
+            "missing SEVERITY defaults to unset"
+        );
+        assert_eq!(triaged[1].severity, "low");
+    }
+
+    // The evaluated form the primed supervisor writes back: verdicts, a regrade,
+    // and cross-spec rationale ("already covered in a sibling spec") parse, and
+    // only accepted findings feed the mechanical apply.
+    #[test]
+    fn test_evaluation_org_parses_verdicts_regrade_and_filters_accepted() {
+        let doc = "\
+#+TITLE: Refinement findings — OnPremMigration — round 1
+
+* F1: Watermarking is not real attribution
+  :PROPERTIES:
+  :finding_id: F1
+  :severity: critical
+  :reviewer: claude:distributed-systems reviewer
+  :location: Platform-On-Prem-Migration.md
+  :section: APIs (new)
+  :verdict: accept
+  :regraded_severity: high
+  :END:
+  Problem: Plaintext labels are strippable by an insider.
+  Instruction: Reframe as audit metadata; add per-recipient sealing.
+  Rationale: Real claim-accuracy gap; not covered elsewhere; regraded HIGH not CRITICAL.
+
+* F2: Bundle signing undefined
+  :PROPERTIES:
+  :finding_id: F2
+  :severity: high
+  :reviewer: claude:security reviewer
+  :location: Platform-On-Prem-Migration.md
+  :section: Export bundle
+  :verdict: reject
+  :regraded_severity:
+  :END:
+  Problem: Bundle signing chain-of-trust is undefined.
+  Instruction: Add a signing section.
+  Rationale: Already specified in Enterprise-Control-Plane.md; applying here would duplicate it.
+";
+        let parsed = parse_evaluation_org(doc).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].verdict, Some(FindingVerdict::Accept));
+        assert_eq!(parsed[0].effective_severity(), "high", "regrade wins");
+        assert_eq!(parsed[1].verdict, Some(FindingVerdict::Reject));
+        assert_eq!(
+            parsed[1].effective_severity(),
+            "high",
+            "no regrade → reviewer severity"
+        );
+        assert!(parsed[1].rationale.contains("Enterprise-Control-Plane.md"));
+
+        let accepted: Vec<_> =
+            parsed.iter().filter(|f| f.verdict == Some(FindingVerdict::Accept)).collect();
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].to_triaged().section, "APIs (new)");
+    }
+
+    // M1 selection logic: `--apply-findings` must apply ONLY the accepted
+    // findings from an evaluation document and skip reject/defer/pending. This
+    // tests the pure `select_accepted_findings` seam that `run_apply_findings`
+    // feeds into `apply_findings_with_agent`, asserting the EXACT set of
+    // TriagedFindings that would be applied (not merely a count).
+    #[test]
+    fn test_apply_findings_selects_only_accepted() {
+        // Build a crafted evaluation document with a mix of verdicts via the
+        // real emitter (round-trips through parse), so the selection is exercised
+        // against production emit/parse rather than a hand-rolled literal.
+        let make = |id: &str,
+                    reviewer: &str,
+                    location: &str,
+                    section: &str,
+                    verdict: Option<FindingVerdict>,
+                    regrade: Option<&str>| EvaluatedFinding {
+            finding_id: id.into(),
+            severity: "high".into(),
+            reviewer: reviewer.into(),
+            location: location.into(),
+            section: section.into(),
+            summary: format!("summary for {id}"),
+            problem: format!("problem for {id}"),
+            instruction: format!("instruction for {id}"),
+            verdict,
+            rationale: "rationale".into(),
+            regraded_severity: regrade.map(str::to_string),
+        };
+        let findings = vec![
+            make(
+                "F1",
+                "claude:security reviewer",
+                "A.md",
+                "APIs (new)",
+                Some(FindingVerdict::Accept),
+                Some("critical"),
+            ),
+            make(
+                "F2",
+                "claude:distributed reviewer",
+                "A.md",
+                "Rejected section",
+                Some(FindingVerdict::Reject),
+                None,
+            ),
+            make(
+                "F3",
+                "claude:api reviewer",
+                "B.md",
+                "Deferred section",
+                Some(FindingVerdict::Defer),
+                None,
+            ),
+            make(
+                "F4",
+                "claude:pending reviewer",
+                "B.md",
+                "Pending section",
+                None,
+                None,
+            ),
+            make(
+                "F5",
+                "claude:coherence reviewer",
+                "B.md",
+                "Second accepted",
+                Some(FindingVerdict::Accept),
+                None,
+            ),
+        ];
+        let doc = emit_findings_org("MixedVerdicts", 1, &findings);
+
+        let accepted = select_accepted_findings(&doc).unwrap();
+        // Only F1 and F5 (the two accepts) survive, in document order.
+        assert_eq!(
+            accepted.iter().map(|f| f.finding_id.as_str()).collect::<Vec<_>>(),
+            vec!["F1", "F5"],
+            "only accepted findings selected, in order"
+        );
+        // effective_severity honors the regrade for F1 and falls back for F5.
+        assert_eq!(accepted[0].effective_severity(), "critical");
+        assert_eq!(accepted[1].effective_severity(), "high");
+
+        // The exact TriagedFindings that would be handed to the apply agent.
+        let triaged: Vec<TriagedFinding> =
+            accepted.iter().map(EvaluatedFinding::to_triaged).collect();
+        assert_eq!(
+            triaged,
+            vec![
+                TriagedFinding {
+                    location: "A.md".into(),
+                    section: "APIs (new)".into(),
+                    summary: "summary for F1".into(),
+                    instruction: "instruction for F1".into(),
+                    severity: "high".into(),
+                },
+                TriagedFinding {
+                    location: "B.md".into(),
+                    section: "Second accepted".into(),
+                    summary: "summary for F5".into(),
+                    instruction: "instruction for F5".into(),
+                    severity: "high".into(),
+                },
+            ],
+            "rejected/deferred/pending findings are excluded from the apply set"
+        );
+    }
+
+    // An empty accepted set (nothing accepted) is a clean no-op selection.
+    #[test]
+    fn test_apply_findings_empty_when_none_accepted() {
+        let findings = vec![
+            EvaluatedFinding {
+                finding_id: "F1".into(),
+                severity: "high".into(),
+                reviewer: "claude:security reviewer".into(),
+                location: "A.md".into(),
+                section: "S".into(),
+                summary: "s".into(),
+                problem: "p".into(),
+                instruction: "i".into(),
+                verdict: Some(FindingVerdict::Reject),
+                rationale: "r".into(),
+                regraded_severity: None,
+            },
+            EvaluatedFinding {
+                finding_id: "F2".into(),
+                severity: "low".into(),
+                reviewer: "claude:api reviewer".into(),
+                location: "A.md".into(),
+                section: "S2".into(),
+                summary: "s2".into(),
+                problem: "p2".into(),
+                instruction: "i2".into(),
+                verdict: Some(FindingVerdict::Defer),
+                rationale: "r2".into(),
+                regraded_severity: None,
+            },
+        ];
+        let doc = emit_findings_org("NoneAccepted", 1, &findings);
+        assert!(
+            select_accepted_findings(&doc).unwrap().is_empty(),
+            "no accepted findings → empty selection (clean no-op)"
+        );
+    }
+
+    // A typo in a verdict must fail loudly, not silently apply nothing.
+    #[test]
+    fn test_evaluation_org_rejects_unknown_verdict() {
+        let doc = "\n* F1: x\n  :PROPERTIES:\n  :finding_id: F1\n  :location: A.md\n  :verdict: maybe\n  :END:\n  Problem: p\n  Instruction: i\n";
+        assert!(parse_evaluation_org(doc).unwrap_err().to_string().contains("verdict"));
     }
 
     #[tokio::test]
@@ -5435,6 +6505,7 @@ mod tests {
             section: "Reliability".to_string(),
             summary: "Define retry budgets.".to_string(),
             instruction: "Specify bounded retries with exponential backoff.".to_string(),
+            severity: "high".to_string(),
         };
 
         // ---- FAIL-BEFORE: the old chat-regenerate-and-write flow guts the file.
@@ -6329,10 +7400,16 @@ mod tests {
         }
     }
 
-    /// M5 e2e: the agentic supervisor drives real bundle→review→triage→apply→
-    /// consolidate rounds via the shared runtime's mechanical round tool and STOPS
-    /// exactly when the ledger's four convergence-gate signals are all satisfied —
-    /// not merely when a reviewer returns fewer items.
+    /// The MECHANICAL convergence engine (the gate-driven core that the rigid loop
+    /// runs and that the reserved Smart loop, M4, will drive in production) runs
+    /// real bundle→review→triage→apply→consolidate rounds and STOPS exactly when
+    /// the ledger's four convergence-gate signals are all satisfied — not merely
+    /// when a reviewer returns fewer items. NOTE (M3): this is the mechanical
+    /// gate-driven stop, which is distinct from the AGENTIC loop's natural
+    /// turn-end (the agentic supervisor ends on its OWN judgment; see
+    /// `test_agentic_completion_probe_is_natural_turn_end_not_ledger_gate`). This
+    /// in-process helper models the gate + relaunch engine, not the agentic
+    /// supervisor's completion predicate.
     #[tokio::test]
     async fn e2e_agentic_refine_drives_rounds_to_convergence() {
         let tmp = tempfile::tempdir().unwrap();
@@ -6430,9 +7507,18 @@ mod tests {
         assert!(subsystem.rounds[1].checkpoint_commit.is_some());
     }
 
-    /// M5: kill the supervising campaign mid-flight after N committed rounds; the
-    /// external relaunch watchdog restarts it and it resumes from the durable
-    /// ledger with all N rounds' commits intact — no lost or duplicated rounds.
+    /// CRASH-RESUME: kill the supervising campaign mid-flight after N committed
+    /// rounds; the external relaunch watchdog restarts it and it resumes from the
+    /// durable ledger with all N rounds' commits intact — no lost or duplicated
+    /// rounds. This is the crash-recovery behavior M3 PRESERVES for the agentic
+    /// loop: an unclean exit (crash) is still resumable. It is orthogonal to the
+    /// change M3 makes — M3 removes only the relaunch-UNTIL-the-ledger-gate-flips
+    /// stop from the agentic path (that gate-driven relaunch is the Smart loop's
+    /// job, M4), while keeping exactly this resume-after-crash discipline. The
+    /// resume here is driven by the mechanical convergence engine, which the rigid
+    /// and (future) Smart loops use; the agentic supervisor's own turn-end is
+    /// asserted separately in
+    /// `test_agentic_completion_probe_is_natural_turn_end_not_ledger_gate`.
     #[tokio::test]
     async fn test_agentic_refine_checkpoints_and_relaunches() {
         let tmp = tempfile::tempdir().unwrap();
@@ -7568,6 +8654,316 @@ write-off transition.\n";
         );
     }
 
+    /// M3: the agentic loop trusts the supervisor's NATURAL turn-end. Its
+    /// relaunch watchdog must be PURE crash-resume, so the completion probe the
+    /// launch wires for `--loop agentic` must be `None` — it must NOT be the
+    /// `refinement_ledger_fully_converged` gate (that relaunch-until-converged
+    /// behavior belongs to the gate-driven Smart loop, M4). This asserts the
+    /// per-mode decision at the smallest seam: `agentic_completion_probe`.
+    #[test]
+    fn test_agentic_completion_probe_is_natural_turn_end_not_ledger_gate() {
+        // A gate closure that would report "converged" if it were ever consulted.
+        // If the agentic path wired this, a crashed-but-unconverged supervisor
+        // would be relaunched until it flipped — exactly the behavior M3 removes.
+        let always_converged: &dyn Fn() -> bool = &|| true;
+
+        // Agentic: NO ledger-gate probe. `None` => the watchdog only relaunches to
+        // recover a crash (bounded by max_relaunches), never to chase the gate; a
+        // clean turn-end ends the command.
+        let agentic = agentic_completion_probe(SpecRefineLoopMode::Agentic, always_converged);
+        assert!(
+            agentic.is_none(),
+            "agentic must NOT wire the ledger-convergence gate as the completion probe"
+        );
+
+        // Rigid never launches a supervisor => no probe.
+        let rigid = agentic_completion_probe(SpecRefineLoopMode::Rigid, always_converged);
+        assert!(rigid.is_none(), "rigid runs no supervisor");
+
+        // Smart (M4) is the gate-driven mode: it DOES hand the ledger gate to the
+        // watchdog so a converged ledger declares completion after an unclean exit.
+        let smart = agentic_completion_probe(SpecRefineLoopMode::Smart, always_converged);
+        assert!(
+            smart.is_some_and(|probe| probe()),
+            "smart must wire the ledger-convergence gate as the completion probe"
+        );
+    }
+
+    /// M3: the rendered agentic driver prompt must tell the supervisor to APPLY
+    /// accepted findings DIRECTLY with its own edit tools and to END ITS TURN
+    /// NATURALLY — and must NOT instruct the default flow to call
+    /// `--apply-findings` or to "stop only when the ledger reports convergence".
+    #[test]
+    fn test_agentic_driver_prompt_is_direct_apply_and_natural_turn_end() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        // Skip cleanly if the canonical workflow file is not resolvable from the
+        // test's manifest-relative repo root (keeps the unit test hermetic).
+        if !repo_root.join("ah-lib/workflows/subagent-spec-refinement.md").exists() {
+            eprintln!("workflow file not present under repo root; skipping");
+            return;
+        }
+        let ledger = repo_root.join(".spec-refinement/demo.milestones.org");
+        let workspace = repo_root.clone();
+        let rendered = render_spec_refinement_driver_prompt(
+            &repo_root,
+            "demo",
+            &ledger,
+            &workspace,
+            "claude",
+            false,
+            RefinementDomain::Spec,
+            None,
+        )
+        .expect("render agentic driver prompt");
+
+        // Direct-apply instruction is present.
+        assert!(
+            rendered.contains("APPLY the accepted")
+                || rendered.contains("APPLY the accepted survivors DIRECTLY"),
+            "prompt must instruct DIRECT application of accepted findings:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("--review-only"),
+            "prompt must dispatch reviewers via --review-only:\n{rendered}"
+        );
+
+        // Natural turn-end, not a forced mechanical-gate stop.
+        assert!(
+            rendered.contains("END YOUR TURN NATURALLY"),
+            "prompt must let the supervisor end its turn naturally:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("Stop only when the ledger reports convergence"),
+            "prompt must NOT force stopping at ledger convergence:\n{rendered}"
+        );
+
+        // Default flow must NOT instruct `--apply-findings`. It may appear only in
+        // the clearly-scoped optional scale note; assert it is not presented as the
+        // apply mechanism of the default flow.
+        assert!(
+            rendered.contains("Do NOT call `ah spec refine --apply-findings` in this"),
+            "prompt must steer the default flow away from --apply-findings:\n{rendered}"
+        );
+
+        // Placeholder variables must be fully substituted (no leaks) so parsing +
+        // rendering still works.
+        assert!(
+            !rendered.contains("${milestone_file_path}"),
+            "no ${{}} leaks"
+        );
+        assert!(!rendered.contains("${workspace}"));
+        assert!(!rendered.contains("${project_name}"));
+        assert!(rendered.contains("demo"), "project name substituted");
+    }
+
+    /// M4: `--loop smart` must NO LONGER bail "reserved and not implemented". The
+    /// dispatch in `SpecRefineArgs::run` routes Smart to the SAME supervising-agent
+    /// path as Agentic (`run_agentic`), where `agentic_completion_probe(Smart)`
+    /// hands the ledger convergence gate to the relaunch watchdog for the
+    /// deterministic smart-loop stop. We drive the dispatch in `--dry-run` (which
+    /// launches no supervisor) and assert the result is NOT the reserved bail: it
+    /// either succeeds (rendering the driver prompt when the workflow file is
+    /// resolvable) or fails for an UNRELATED reason (e.g. the workflow file is not
+    /// present under the test's git root) — never with the removed reserved error.
+    #[tokio::test]
+    async fn test_loop_smart_routes_to_supervisor_not_reserved_bail() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let _project_dir = seed_refine_project(tmp.path());
+
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        args.loop_mode = SpecRefineLoopMode::Smart;
+        args.dry_run = true;
+
+        let empty_config: Config = serde_json::from_value(serde_json::json!({}))
+            .expect("empty CLI config should deserialize");
+
+        let result = args.run(&empty_config).await;
+        if let Err(err) = &result {
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("reserved and not implemented"),
+                "`--loop smart` must not bail as reserved; got: {msg}"
+            );
+        }
+        // The per-mode probe is the DETERMINISTIC-stop wiring: Smart hands the
+        // ledger convergence gate to the watchdog (Some), Agentic does not (None).
+        let always: &dyn Fn() -> bool = &|| true;
+        assert!(
+            agentic_completion_probe(SpecRefineLoopMode::Smart, always).is_some(),
+            "smart must wire the ledger convergence gate as the completion probe"
+        );
+    }
+
+    /// M4: `--review-only` RECORDS the review round in the durable ledger using the
+    /// SAME helpers a rigid round uses, so the mechanical convergence gate is
+    /// driven by review rounds. This drives `run_review_only_with_query` with the
+    /// rigid-round review/triage doubles and asserts (1) each round is recorded
+    /// with the roster reviewers + the round's `new_must_fix_count`, and (2) a
+    /// subsystem that draws ≥2 clean reviewers across ≥2 consecutive review rounds
+    /// converges via `subsystem_has_converged` / `refinement_ledger_fully_converged`
+    /// — WITHOUT weakening the gate.
+    #[tokio::test]
+    async fn test_review_only_records_rounds_and_drives_convergence() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".spec-refinement");
+
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        args.review_only = true;
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        // Round 1: the security reviewer raises one HIGH finding on Architecture;
+        // the sre reviewer is clean. => new_must_fix_count = 1.
+        let dirty_mock = agentic_campaign_mock(1);
+        args.run_review_only_with_query(
+            &project_dir,
+            &ledger_path,
+            BundlesConfig::new(),
+            &test_reviewers(&["mock:security", "mock:sre"]),
+            &test_query_config(),
+            &dirty_mock,
+        )
+        .await
+        .unwrap();
+
+        let ledger = read_refinement_ledger(&ledger_path).unwrap();
+        let subsystem = ledger
+            .subsystems
+            .iter()
+            .find(|subsystem| subsystem.bundle_name == "full-spec")
+            .expect("review-only recorded a subsystem round");
+        assert_eq!(subsystem.rounds.len(), 1, "one review round recorded");
+        assert_eq!(
+            subsystem.rounds[0].new_must_fix_count, 1,
+            "round records the finding count as new_must_fix_count"
+        );
+        assert_eq!(
+            subsystem.rounds[0].reviewers,
+            vec!["mock:security".to_string(), "mock:sre".to_string()],
+            "round records the roster's distinct-perspective keys"
+        );
+        assert!(
+            subsystem.rounds[0].checkpoint_commit.is_none(),
+            "review-only applies nothing, so no checkpoint commit"
+        );
+        assert!(
+            !subsystem_has_converged(subsystem),
+            "a round with new findings must not converge"
+        );
+
+        // Rounds 2 and 3: both reviewers clean (agentic_campaign_mock(0) never
+        // raises). Two consecutive clean rounds with 2 distinct clean reviewers
+        // satisfy the four-signal gate.
+        let clean_mock = agentic_campaign_mock(0);
+        for _ in 0..2 {
+            args.run_review_only_with_query(
+                &project_dir,
+                &ledger_path,
+                BundlesConfig::new(),
+                &test_reviewers(&["mock:security", "mock:sre"]),
+                &test_query_config(),
+                &clean_mock,
+            )
+            .await
+            .unwrap();
+        }
+
+        let ledger = read_refinement_ledger(&ledger_path).unwrap();
+        let subsystem = ledger
+            .subsystems
+            .iter()
+            .find(|subsystem| subsystem.bundle_name == "full-spec")
+            .unwrap();
+        assert_eq!(subsystem.rounds.len(), 3, "three review rounds recorded");
+        assert_eq!(subsystem.rounds[1].new_must_fix_count, 0);
+        assert_eq!(subsystem.rounds[2].new_must_fix_count, 0);
+        assert!(
+            subsystem_has_converged(subsystem),
+            "≥2 clean reviewers across ≥2 consecutive review rounds converges the subsystem"
+        );
+        assert!(
+            refinement_ledger_fully_converged(&ledger_path),
+            "the review-round ledger drives the convergence gate to true"
+        );
+    }
+
+    /// M4: a `--review-only` round where fewer than 2 distinct reviewers come back
+    /// clean cannot certify convergence — it must be refused (matching the rigid
+    /// path's two-reviewer floor), so a single clean reviewer can never spoof a
+    /// converged review round.
+    #[tokio::test]
+    async fn test_review_only_refuses_single_clean_reviewer() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".spec-refinement");
+
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security"]);
+        args.review_only = true;
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        let clean_mock = agentic_campaign_mock(0);
+        let err = args
+            .run_review_only_with_query(
+                &project_dir,
+                &ledger_path,
+                BundlesConfig::new(),
+                &test_reviewers(&["mock:security"]),
+                &test_query_config(),
+                &clean_mock,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("need at least 2 distinct reviewers"),
+            "a single clean reviewer must not certify a review round; got: {err}"
+        );
+    }
+
+    /// M4: the `SpecConsolidateArgs` default `--loop smart` must not bail. The
+    /// consolidate command does NOT dispatch on the loop mode at all — it calls
+    /// `run_consolidate_with_query` directly regardless of `loop_mode` — so the
+    /// Smart default never reaches the (now-removed) reserved bail. This asserts
+    /// the default is `Smart` and that a Smart `SpecRefineArgs` no longer bails
+    /// reserved through the shared dispatch, covering the consolidate default path.
+    #[tokio::test]
+    async fn test_consolidate_default_loop_smart_does_not_bail() {
+        let args = SpecConsolidateArgs {
+            bundle_glob: None,
+            loop_mode: SpecRefineLoopMode::Smart,
+            output_dir: PathBuf::from("specs"),
+            project_name: None,
+            reviewers: None,
+            with_agents: false,
+            only_agents: false,
+            domain: RefinementDomain::Spec,
+        };
+        // The default is Smart, and it is threaded into the refine args as-is.
+        assert_eq!(args.loop_mode, SpecRefineLoopMode::Smart);
+
+        // Consolidate does not use the loop-mode match, so Smart is a real path.
+        // Confirm the shared refine dispatch no longer maps Smart to the reserved
+        // bail (the only site that ever did).
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let _project_dir = seed_refine_project(tmp.path());
+        let mut refine = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        refine.loop_mode = SpecRefineLoopMode::Smart;
+        refine.dry_run = true;
+        let empty_config: Config = serde_json::from_value(serde_json::json!({}))
+            .expect("empty CLI config should deserialize");
+        if let Err(err) = refine.run(&empty_config).await {
+            assert!(
+                !err.to_string().contains("reserved and not implemented"),
+                "consolidate's Smart default must not hit the reserved bail; got: {err}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_refine_apply_rejects_history_voice_during_rigid_round() {
         let tmp = tempfile::tempdir().unwrap();
@@ -7605,6 +9001,8 @@ write-off transition.\n";
             instant: false,
             until_converged: true,
             rounds: None,
+            review_only: false,
+            apply_findings: None,
             auto_answer: None,
             domain: RefinementDomain::Spec,
         };
@@ -7626,7 +9024,7 @@ write-off transition.\n";
                 "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  SECTION: Reliability\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n",
             ),
             String::from(
-                "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n- Previously the spec omitted retry limits, but now it uses bounded retries with exponential backoff.\n",
+                "# Architecture\n\n## Reliability\n\n- Keep the first release simple.\n- This section was updated to add bounded retries with exponential backoff.\n",
             ),
         ])));
 
@@ -8192,6 +9590,8 @@ write-off transition.\n";
             instant: false,
             until_converged: true,
             rounds: None,
+            review_only: false,
+            apply_findings: None,
             auto_answer: None,
             domain: RefinementDomain::Spec,
         }

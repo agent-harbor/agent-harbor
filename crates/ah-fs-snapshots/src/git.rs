@@ -43,6 +43,59 @@ struct ReadonlyMount {
     shadow_repo: PathBuf,
 }
 
+/// Resolve the user cache directory, giving env-var overrides priority over
+/// `dirs::cache_dir()`.
+///
+/// `dirs::cache_dir()` on Windows consults
+/// `SHGetKnownFolderPath(FOLDERID_LocalAppData)` — a registry read that is not
+/// overridden when a caller sets `LOCALAPPDATA` in the child's environment.
+/// The `ah-cli/src/task.rs` integration tests set `LOCALAPPDATA` (and
+/// `XDG_CACHE_HOME` on unix) to isolate git-worktree / git-shadow output into
+/// a per-test tempdir; without this shim the isolation silently pointed at
+/// the developer's real `C:\Users\<user>\AppData\Local\ah\git-worktrees\`,
+/// polluting host state and — because the tests then `read_dir` their own
+/// tempdir path expecting to find the worktree — failing with
+/// `The system cannot find the path specified. (os error 3)`.
+///
+/// Precedence:
+/// 1. `AH_CACHE_HOME`   — the workspace-specific escape hatch used by tests
+///    that want to redirect just Agent-Harbor caches without touching
+///    OS-wide cache-dir semantics.
+/// 2. `LOCALAPPDATA` (Windows) / `XDG_CACHE_HOME` (Linux and other Unix) —
+///    the platform env overrides that `dirs::cache_dir()` uses on Unix but
+///    NOT on Windows.
+/// 3. `dirs::cache_dir()`.
+/// 4. `/tmp` fallback.
+///
+/// Mirrors the pattern in `crates/ah-core/src/server_lifecycle.rs::pid_file_dir`.
+fn cache_dir_env_first() -> PathBuf {
+    if let Some(dir) = std::env::var_os("AH_CACHE_HOME") {
+        let path = PathBuf::from(dir);
+        if !path.as_os_str().is_empty() {
+            return path;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+            let path = PathBuf::from(local_appdata);
+            if !path.as_os_str().is_empty() {
+                return path;
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
+            let path = PathBuf::from(xdg);
+            if !path.as_os_str().is_empty() {
+                return path;
+            }
+        }
+    }
+    dirs::cache_dir().unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
 impl GitProvider {
     fn git_runtime_config_args() -> [&'static str; 4] {
         ["-c", "gc.auto=0", "-c", "maintenance.auto=false"]
@@ -64,15 +117,10 @@ impl GitProvider {
 
     /// Create a new Git provider with default configuration.
     pub fn new() -> Self {
+        let cache_root = cache_dir_env_first();
         Self {
-            shadow_repo_dir: dirs::cache_dir()
-                .unwrap_or_else(|| PathBuf::from("/tmp"))
-                .join("ah")
-                .join("git-shadows"),
-            worktree_dir: dirs::cache_dir()
-                .unwrap_or_else(|| PathBuf::from("/tmp"))
-                .join("ah")
-                .join("git-worktrees"),
+            shadow_repo_dir: cache_root.join("ah").join("git-shadows"),
+            worktree_dir: cache_root.join("ah").join("git-worktrees"),
             include_untracked: false,
             readonly_mounts: Arc::new(Mutex::new(Vec::new())),
             repo_locks: Arc::new(Mutex::new(HashMap::new())),

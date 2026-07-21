@@ -263,6 +263,30 @@
             "null"
           ]
         },
+        "redact-categories": {
+          "additionalProperties": false,
+          "default": {
+            "file-content": false,
+            "file-paths": false,
+            "tool-output": false
+          },
+          "description": "Operator opt-in extending external-share redaction beyond secrets (mirrors `ah_config_types::sharing::RedactCategories`).",
+          "properties": {
+            "file-content": {
+              "default": false,
+              "type": "boolean"
+            },
+            "file-paths": {
+              "default": false,
+              "type": "boolean"
+            },
+            "tool-output": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
         "share-base-url": {
           "type": [
             "string",

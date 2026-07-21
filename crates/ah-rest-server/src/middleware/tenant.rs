@@ -57,7 +57,7 @@ use ah_local_db::{TenantContext, TenantId};
 use axum::{
     body::Body,
     extract::Request,
-    http::{Method, StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -69,6 +69,26 @@ use std::sync::Arc;
 const HOSTED_SESSION_COOKIE: &str = "__Host-ah_hosted_session";
 const HOSTED_CSRF_HEADER: &str = "x-csrf-token";
 
+/// Authenticated identity accompanying a resolved tenant. The tenant remains
+/// the data-isolation boundary; handlers for privileged organization actions
+/// additionally require the authoritative membership role carried here.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuthenticatedTenantPrincipal {
+    pub user_id: Option<String>,
+    pub role: Option<String>,
+}
+
+/// The validated JWT [`Claims`] for the request, when the credential that
+/// resolved the tenant was a Bearer JWT (`None` for single-user, SDK-token, and
+/// hosted-cookie flows, which carry no JWT claims).
+///
+/// Inserted into request extensions by [`tenant_middleware`] alongside
+/// [`TenantContext`] and [`AuthenticatedTenantPrincipal`], and extracted by the
+/// share handlers so the server-side `GranteeResolver` can bind authorization to
+/// the authenticated principal instead of request headers (org-context M3).
+#[derive(Clone, Debug, Default)]
+pub struct RequestPrincipal(pub Option<Claims>);
+
 /// Configuration for the tenant middleware.
 #[derive(Clone)]
 pub struct TenantMiddlewareConfig {
@@ -78,6 +98,10 @@ pub struct TenantMiddlewareConfig {
     pub auth_config: AuthConfig,
     /// Hosted browser session store used for cookie-authenticated hosted routes.
     pub hosted_platform: Option<Arc<HostedPlatformStore>>,
+    /// Forced-RLS request pool used by real hosted cookie/JWT authentication.
+    /// This is deliberately the platform cell's request-role pool, not the
+    /// migration/owner pool held by the product database wrapper.
+    pub hosted_request_pool: Option<sqlx::AnyPool>,
     /// SDK token issuer used to extract tenant scope from AhSdkToken requests.
     pub sdk_tokens: Option<Arc<SdkTokenIssuer>>,
 }
@@ -88,6 +112,7 @@ impl Default for TenantMiddlewareConfig {
             deployment_mode: DeploymentMode::SingleUser,
             auth_config: AuthConfig::default(),
             hosted_platform: None,
+            hosted_request_pool: None,
             sdk_tokens: None,
         }
     }
@@ -121,10 +146,16 @@ pub async fn tenant_middleware(
     if is_tenant_exempt_path(path) {
         // Still inject a default tenant context for compatibility
         req.extensions_mut().insert(TenantContext::default());
+        req.extensions_mut().insert(RequestPrincipal::default());
         return next.run(req).await;
     }
 
     if req.extensions().get::<TenantContext>().is_some() {
+        // A tenant context was injected upstream; make sure a principal is present
+        // too so handlers that extract `RequestPrincipal` don't 500.
+        if req.extensions().get::<RequestPrincipal>().is_none() {
+            req.extensions_mut().insert(RequestPrincipal::default());
+        }
         return next.run(req).await;
     }
 
@@ -136,6 +167,7 @@ pub async fn tenant_middleware(
         )
     {
         req.extensions_mut().insert(TenantContext::default());
+        req.extensions_mut().insert(RequestPrincipal::default());
         return next.run(req).await;
     }
 
@@ -148,16 +180,17 @@ pub async fn tenant_middleware(
     let credentials = TenantRequestCredentials::from_request(&req);
 
     // Resolve tenant based on deployment mode
-    match resolve_tenant_context(
+    match resolve_tenant_request(
         config.deployment_mode,
         credentials,
         config.auth_config.clone(),
         config.hosted_platform.clone(),
+        config.hosted_request_pool.as_ref(),
         config.sdk_tokens.clone(),
     )
     .await
     {
-        Ok(tenant_ctx) => {
+        Ok((tenant_ctx, principal, claims)) => {
             // SC20 §7: emit a structured AuthSuccess event so audit
             // pipelines see "this principal accessed this path".
             tracing::info!(
@@ -170,7 +203,11 @@ pub async fn tenant_middleware(
                 auth_mode = ?auth_mode,
                 "authenticated request"
             );
-            // Inject TenantContext into request extensions for handlers to use
+            // Inject TenantContext into request extensions for handlers to use,
+            // plus the authenticated principal (membership hint) and the validated
+            // JWT claims (org-context grantee resolution).
+            req.extensions_mut().insert(RequestPrincipal(claims));
+            req.extensions_mut().insert(principal);
             req.extensions_mut().insert(tenant_ctx);
             next.run(req).await
         }
@@ -263,6 +300,12 @@ fn is_tenant_exempt_path(path: &str) -> bool {
         || path == "/api/v1/auth/webauthn/authentication/verify"
         || path == "/api/v1/auth/return-target/resolve"
         || path == "/api/v1/auth/refresh/rotate"
+        // Executor bootstrap redemption authenticates itself with a short-lived,
+        // single-use enrollment JWT. The browser-authenticated mint endpoint is
+        // deliberately NOT exempt; only redemption and one-time pickup bypass
+        // the hosted cookie/JWT tenant resolver.
+        || path == "/api/v1/executors/enroll"
+        || path.starts_with("/api/v1/executors/bootstrap-pickup/")
         // M15: generic social provider start/callback (GitHub, Google, Apple,
         // Microsoft, GitLab) are pre-session like the github + SSO routes.
         || is_public_social_path(path)
@@ -326,6 +369,7 @@ fn is_agentfs_share_capability_path(path: &str) -> bool {
 ///
 /// Returns Ok(TenantContext) on success, or Err(TenantError) with appropriate
 /// HTTP status code and error message on failure.
+#[cfg(test)]
 async fn resolve_tenant_context(
     deployment_mode: DeploymentMode,
     credentials: TenantRequestCredentials,
@@ -333,19 +377,51 @@ async fn resolve_tenant_context(
     hosted_platform: Option<Arc<HostedPlatformStore>>,
     sdk_tokens: Option<Arc<SdkTokenIssuer>>,
 ) -> Result<TenantContext, TenantError> {
+    resolve_tenant_request(
+        deployment_mode,
+        credentials,
+        auth_config,
+        hosted_platform,
+        None,
+        sdk_tokens,
+    )
+    .await
+    .map(|(tenant, _principal, _claims)| tenant)
+}
+
+async fn resolve_tenant_request(
+    deployment_mode: DeploymentMode,
+    credentials: TenantRequestCredentials,
+    auth_config: AuthConfig,
+    hosted_platform: Option<Arc<HostedPlatformStore>>,
+    hosted_request_pool: Option<&sqlx::AnyPool>,
+    sdk_tokens: Option<Arc<SdkTokenIssuer>>,
+) -> Result<(TenantContext, AuthenticatedTenantPrincipal, Option<Claims>), TenantError> {
     match deployment_mode {
         DeploymentMode::SingleUser => {
-            resolve_single_user_tenant_context(credentials.auth_header, auth_config, sdk_tokens)
+            let tenant = resolve_single_user_tenant_context(
+                credentials.auth_header,
+                auth_config,
+                sdk_tokens,
+            )?;
+            Ok((
+                tenant,
+                AuthenticatedTenantPrincipal {
+                    user_id: None,
+                    role: Some("owner".to_string()),
+                },
+                None,
+            ))
         }
         DeploymentMode::MultiTenant => {
-            // In multi-tenant mode, JWT is required with tenant_id claim.
+            // In real hosted mode browser cookies resolve against the platform
+            // request-role pool. Bearer JWT membership is rechecked there too;
+            // a signed tenant claim is never sufficient authority by itself.
             resolve_tenant_from_request_credentials(
-                credentials.method,
-                credentials.auth_header,
-                credentials.session_id,
-                credentials.csrf,
+                credentials,
                 auth_config,
                 hosted_platform,
+                hosted_request_pool,
                 sdk_tokens,
             )
             .await
@@ -405,11 +481,13 @@ fn validate_single_user_sdk_token(
         .map_err(|err| TenantError::Unauthorized(format!("Invalid SDK token: {err}")))
 }
 
+#[derive(Clone)]
 struct TenantRequestCredentials {
     method: Method,
     auth_header: Option<String>,
     session_id: Option<String>,
     csrf: Option<String>,
+    headers: HeaderMap,
 }
 
 impl TenantRequestCredentials {
@@ -431,21 +509,20 @@ impl TenantRequestCredentials {
                 .get(HOSTED_CSRF_HEADER)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_string),
+            headers: req.headers().clone(),
         }
     }
 }
 
 /// Extract and validate tenant from request credentials.
 async fn resolve_tenant_from_request_credentials(
-    method: Method,
-    auth_header: Option<String>,
-    session_id: Option<String>,
-    csrf: Option<String>,
+    credentials: TenantRequestCredentials,
     auth_config: AuthConfig,
     hosted_platform: Option<Arc<HostedPlatformStore>>,
+    hosted_request_pool: Option<&sqlx::AnyPool>,
     sdk_tokens: Option<Arc<SdkTokenIssuer>>,
-) -> Result<TenantContext, TenantError> {
-    let token = match auth_header.as_deref() {
+) -> Result<(TenantContext, AuthenticatedTenantPrincipal, Option<Claims>), TenantError> {
+    let token = match credentials.auth_header.as_deref() {
         Some(auth) if auth.starts_with("Bearer ") => auth.trim_start_matches("Bearer "),
         Some(auth) if auth.starts_with("ApiKey ") => {
             return Err(TenantError::Unauthorized(
@@ -453,17 +530,31 @@ async fn resolve_tenant_from_request_credentials(
             ));
         }
         Some(auth) if auth.starts_with("AhSdkToken ") => {
-            return resolve_tenant_from_sdk_token(auth, sdk_tokens);
+            let tenant = resolve_tenant_from_sdk_token(auth, sdk_tokens)?;
+            return Ok((tenant, AuthenticatedTenantPrincipal::default(), None));
         }
         _ => {
-            if let Some(session_id) = session_id {
-                return resolve_tenant_from_hosted_session(
-                    method,
+            if ah_platform_api::middleware::session_cookie_value(&credentials.headers).is_some() {
+                if let Some(pool) = hosted_request_pool {
+                    return resolve_tenant_from_real_hosted_session(
+                        credentials.method,
+                        &credentials.headers,
+                        pool,
+                        credentials.csrf.as_deref(),
+                    )
+                    .await
+                    .map(|(tenant, principal)| (tenant, principal, None));
+                }
+            }
+            if let Some(session_id) = credentials.session_id {
+                return resolve_tenant_from_hosted_fixture_session(
+                    credentials.method,
                     hosted_platform,
                     &session_id,
-                    csrf.as_deref(),
+                    credentials.csrf.as_deref(),
                 )
-                .await;
+                .await
+                .map(|(tenant, principal)| (tenant, principal, None));
             }
             return Err(TenantError::Unauthorized(
                 "Missing or invalid Authorization header. Multi-tenant mode requires Bearer JWT token.".to_string(),
@@ -476,8 +567,28 @@ async fn resolve_tenant_from_request_credentials(
         .validate_jwt(token)
         .map_err(|e| TenantError::Unauthorized(format!("Invalid JWT token: {}", e)))?;
 
-    // Extract tenant_id from claims
-    extract_tenant_from_claims(&claims)
+    let tenant = extract_tenant_from_claims(&claims)?;
+    let role = if let Some(pool) = hosted_request_pool {
+        Some(
+            ah_platform_api::middleware::get_member_role(
+                pool,
+                &claims.sub,
+                tenant.tenant_id().as_str(),
+            )
+            .await
+            .map_err(|error| TenantError::Forbidden(error.to_string()))?,
+        )
+    } else {
+        claims.roles.iter().find(|role| !role.is_empty()).cloned()
+    };
+    Ok((
+        tenant,
+        AuthenticatedTenantPrincipal {
+            user_id: Some(claims.sub.clone()),
+            role,
+        },
+        Some(claims),
+    ))
 }
 
 fn resolve_tenant_from_sdk_token(
@@ -501,16 +612,16 @@ fn resolve_tenant_from_sdk_token(
     Ok(TenantContext::new(tenant_id))
 }
 
-async fn resolve_tenant_from_hosted_session(
+async fn resolve_tenant_from_hosted_fixture_session(
     method: Method,
     hosted_platform: Option<Arc<HostedPlatformStore>>,
     session_id: &str,
     csrf: Option<&str>,
-) -> Result<TenantContext, TenantError> {
+) -> Result<(TenantContext, AuthenticatedTenantPrincipal), TenantError> {
     let store = hosted_platform.as_ref().ok_or_else(|| {
         TenantError::Unauthorized("Hosted browser sessions are not configured".to_string())
     })?;
-    let (session, _user) = store.browser_session_user(session_id).await.ok_or_else(|| {
+    let (session, user) = store.browser_session_user(session_id).await.ok_or_else(|| {
         TenantError::Unauthorized("Invalid hosted browser session cookie".to_string())
     })?;
     if is_state_changing_method(&method) {
@@ -522,7 +633,80 @@ async fn resolve_tenant_from_hosted_session(
     }
     let tenant_id = TenantId::new(&session.tenant_id)
         .map_err(|err| TenantError::Forbidden(format!("Invalid hosted session tenant: {err}")))?;
-    Ok(TenantContext::new(tenant_id))
+    Ok((
+        TenantContext::new(tenant_id),
+        AuthenticatedTenantPrincipal {
+            user_id: Some(user.id),
+            role: Some(user.role),
+        },
+    ))
+}
+
+async fn resolve_tenant_from_real_hosted_session(
+    method: Method,
+    headers: &HeaderMap,
+    pool: &sqlx::AnyPool,
+    csrf: Option<&str>,
+) -> Result<(TenantContext, AuthenticatedTenantPrincipal), TenantError> {
+    use sqlx::Row;
+
+    let session = ah_platform_api::middleware::resolve_cookie_session(pool, headers)
+        .await
+        .map_err(|error| TenantError::Unauthorized(error.to_string()))?
+        .ok_or_else(|| TenantError::Unauthorized("Hosted session cookie is missing".to_string()))?;
+    if is_state_changing_method(&method) {
+        let csrf =
+            csrf.ok_or_else(|| TenantError::Forbidden("CSRF token is required".to_string()))?;
+        if csrf != session.csrf_token {
+            return Err(TenantError::Forbidden("CSRF token is invalid".to_string()));
+        }
+    }
+
+    // `acting_org_id` is only a UI hint, never authority. Prefer it when it is
+    // still backed by a live membership; otherwise fall back to the user's
+    // first authoritative active membership.
+    let raw_session = ah_platform_api::middleware::session_cookie_value(headers)
+        .ok_or_else(|| TenantError::Unauthorized("Hosted session cookie is missing".to_string()))?;
+    let session_hash = ah_auth::hash_session_id(&raw_session);
+    let hinted_org = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT CAST(acting_org_id AS TEXT) FROM auth_sessions WHERE id_hash = $1",
+    )
+    .bind(session_hash)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| TenantError::Unauthorized(format!("resolve hosted session org: {error}")))?
+    .flatten();
+
+    let mut binding = None;
+    if let Some(org_id) = hinted_org {
+        if let Ok(role) =
+            ah_platform_api::middleware::get_member_role(pool, &session.user.user_id, &org_id).await
+        {
+            binding = Some((org_id, role));
+        }
+    }
+    if binding.is_none() {
+        let row = sqlx::query(
+            "SELECT org_id, role FROM user_memberships($1) ORDER BY org_id ASC LIMIT 1",
+        )
+        .bind(&session.user.user_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| TenantError::Forbidden(format!("resolve active organization: {error}")))?;
+        binding = row.map(|row| (row.get::<String, _>("org_id"), row.get::<String, _>("role")));
+    }
+    let (org_id, role) = binding.ok_or_else(|| {
+        TenantError::Forbidden("User has no active organization membership".to_string())
+    })?;
+    let tenant_id = TenantId::new(&org_id)
+        .map_err(|error| TenantError::Forbidden(format!("Invalid hosted organization: {error}")))?;
+    Ok((
+        TenantContext::new(tenant_id),
+        AuthenticatedTenantPrincipal {
+            user_id: Some(session.user.user_id),
+            role: Some(role),
+        },
+    ))
 }
 
 fn is_state_changing_method(method: &Method) -> bool {
@@ -606,6 +790,7 @@ mod tests {
             deployment_mode: DeploymentMode::SingleUser,
             auth_config: AuthConfig::default(),
             hosted_platform: None,
+            hosted_request_pool: None,
             sdk_tokens: None,
         };
 
@@ -634,6 +819,7 @@ mod tests {
             deployment_mode: DeploymentMode::MultiTenant,
             auth_config: AuthConfig::default(),
             hosted_platform: None,
+            hosted_request_pool: None,
             sdk_tokens: None,
         };
 
@@ -660,6 +846,7 @@ mod tests {
             deployment_mode: DeploymentMode::MultiTenant,
             auth_config: AuthConfig::with_api_key("secret-api-key".to_string()),
             hosted_platform: None,
+            hosted_request_pool: None,
             sdk_tokens: None,
         };
 
@@ -686,6 +873,7 @@ mod tests {
             deployment_mode: DeploymentMode::MultiTenant,
             auth_config: AuthConfig::default(),
             hosted_platform: None,
+            hosted_request_pool: None,
             sdk_tokens: None,
         };
 
@@ -719,6 +907,7 @@ mod tests {
             deployment_mode: DeploymentMode::MultiTenant,
             auth_config: AuthConfig::default(),
             hosted_platform: None,
+            hosted_request_pool: None,
             sdk_tokens: Some(issuer),
         };
 
@@ -750,6 +939,7 @@ mod tests {
             deployment_mode: DeploymentMode::SingleUser,
             auth_config: AuthConfig::with_api_key("secret-api-key".to_string()),
             hosted_platform: None,
+            hosted_request_pool: None,
             sdk_tokens: Some(issuer),
         };
 
@@ -796,12 +986,17 @@ mod tests {
         assert!(is_tenant_exempt_path("/api/v1/auth/oauth/github/callback"));
         assert!(is_tenant_exempt_path("/api/v1/auth/logout"));
         assert!(is_tenant_exempt_path("/api/v1/auth/sso/acme/oidc/callback"));
+        assert!(is_tenant_exempt_path("/api/v1/executors/enroll"));
+        assert!(is_tenant_exempt_path(
+            "/api/v1/executors/bootstrap-pickup/executor-1"
+        ));
         // Mock control for E2E tests
         assert!(is_tenant_exempt_path("/__mock__/control"));
 
         // API endpoints require tenant context
         assert!(!is_tenant_exempt_path("/api/v1/tasks"));
         assert!(!is_tenant_exempt_path("/api/v1/sessions"));
+        assert!(!is_tenant_exempt_path("/api/v1/executors/bootstrap-token"));
     }
 
     #[test]

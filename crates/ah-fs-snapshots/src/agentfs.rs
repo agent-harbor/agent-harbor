@@ -4189,6 +4189,99 @@ mod fskit_control {
         rpc_lock: Arc<Mutex<()>>,
     }
 
+    /// Upper bound on a single FSKit control-RPC xattr exchange.
+    ///
+    /// The exchange is a blocking `setxattr`/`getxattr` against the mount that
+    /// crosses into the AgentFS FSKit extension. If the extension wedges (see
+    /// the `FS_INSTANCES`/self-referential-`stat` deadlock), an *untimed* call
+    /// blocks in the kernel forever and the calling process becomes unkillable —
+    /// SIGKILL cannot reap a thread parked inside an FSKit vnode operation. That
+    /// is exactly how a `just test-rust` run turned into a 21-hour hang that
+    /// nextest's per-test kill and global timeout could not clear. Bounding the
+    /// exchange makes a wedge surface as a fast provider error instead.
+    ///
+    /// Override with `AH_FSKIT_CONTROL_RPC_TIMEOUT_MS` (milliseconds).
+    fn control_rpc_timeout() -> std::time::Duration {
+        std::env::var("AH_FSKIT_CONTROL_RPC_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(std::time::Duration::from_millis)
+            .unwrap_or_else(|| std::time::Duration::from_secs(60))
+    }
+
+    /// Perform the raw request/response xattr exchange against `control_path`.
+    ///
+    /// Returns the framed response bytes (`[4-byte LE len][SSZ payload]`). This
+    /// runs on a watchdog thread spawned by [`FSKitControlClient::send_request`],
+    /// so it owns all of its inputs and shares no state with the caller.
+    fn control_xattr_exchange(control_path: PathBuf, frame: Vec<u8>) -> Result<Vec<u8>> {
+        use std::os::unix::ffi::OsStrExt;
+
+        // Use xattrs for the RPC protocol to bypass FSKit's VFS data cache.
+        // The write+seek+read approach doesn't work because FSKit caches
+        // written data and serves it for subsequent reads without calling
+        // the volume's read handler.
+        let xattr_name = std::ffi::CString::new("user.afs.rpc").unwrap();
+        let path_cstr = std::ffi::CString::new(control_path.as_os_str().as_bytes())
+            .map_err(|e| Error::provider(format!("invalid control path: {}", e)))?;
+
+        // Set the request xattr (triggers processing in the extension)
+        let rc = unsafe {
+            libc::setxattr(
+                path_cstr.as_ptr(),
+                xattr_name.as_ptr(),
+                frame.as_ptr() as *const libc::c_void,
+                frame.len(),
+                0, // position (macOS-specific, 0 for normal)
+                0, // options
+            )
+        };
+        if rc != 0 {
+            return Err(Error::provider(format!(
+                "failed to set FSKit control xattr: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        // Get the response xattr
+        let resp_size = unsafe {
+            libc::getxattr(
+                path_cstr.as_ptr(),
+                xattr_name.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                0, // position
+                0, // options
+            )
+        };
+        if resp_size < 0 {
+            return Err(Error::provider(format!(
+                "failed to get FSKit control xattr size: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        let mut response_frame = vec![0u8; resp_size as usize];
+        let actual_size = unsafe {
+            libc::getxattr(
+                path_cstr.as_ptr(),
+                xattr_name.as_ptr(),
+                response_frame.as_mut_ptr() as *mut libc::c_void,
+                response_frame.len(),
+                0, // position
+                0, // options
+            )
+        };
+        if actual_size < 0 {
+            return Err(Error::provider(format!(
+                "failed to read FSKit control xattr: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        response_frame.truncate(actual_size as usize);
+        Ok(response_frame)
+    }
+
     impl FSKitControlClient {
         pub fn new(mount_point: &Path) -> Result<Self> {
             // Use the mount point root directory as the xattr RPC target.
@@ -4218,8 +4311,6 @@ mod fskit_control {
         }
 
         fn send_request(&self, request: Request) -> Result<Response> {
-            use std::os::unix::ffi::OsStrExt;
-
             let payload = request.as_ssz_bytes();
 
             // Frame: [4-byte LE length][SSZ payload]
@@ -4227,73 +4318,49 @@ mod fskit_control {
             frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
             frame.extend_from_slice(&payload);
 
-            // Use xattrs for the RPC protocol to bypass FSKit's VFS data cache.
-            // The write+seek+read approach doesn't work because FSKit caches
-            // written data and serves it for subsequent reads without calling
-            // the volume's read handler.
-            let xattr_name = std::ffi::CString::new("user.afs.rpc").unwrap();
-            let path_cstr = std::ffi::CString::new(self.control_path.as_os_str().as_bytes())
-                .map_err(|e| Error::provider(format!("invalid control path: {}", e)))?;
-
             let _rpc_guard = self
                 .rpc_lock
                 .lock()
                 .map_err(|_| Error::provider("FSKit control RPC lock poisoned"))?;
 
-            // Set the request xattr (triggers processing in the extension)
-            let rc = unsafe {
-                libc::setxattr(
-                    path_cstr.as_ptr(),
-                    xattr_name.as_ptr(),
-                    frame.as_ptr() as *const libc::c_void,
-                    frame.len(),
-                    0, // position (macOS-specific, 0 for normal)
-                    0, // options
-                )
-            };
-            if rc != 0 {
-                return Err(Error::provider(format!(
-                    "failed to set FSKit control xattr: {}",
-                    std::io::Error::last_os_error()
-                )));
-            }
+            // Run the blocking setxattr/getxattr exchange on a watchdog thread and
+            // wait on it with a bounded timeout. If the extension is wedged the
+            // syscall never returns, so an inline call would hang this process
+            // forever and unkillably (SIGKILL cannot reap a thread parked in an
+            // FSKit vnode op). Timing out here converts that into a recoverable
+            // provider error. The worker thread is intentionally left detached: if
+            // its syscall is truly stuck there is nothing we can safely do to
+            // reclaim it from user space, but it holds no lock the caller needs.
+            let timeout = control_rpc_timeout();
+            let control_path = self.control_path.clone();
+            let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>>>();
+            std::thread::Builder::new()
+                .name("fskit-control-rpc".to_string())
+                .spawn(move || {
+                    let _ = tx.send(control_xattr_exchange(control_path, frame));
+                })
+                .map_err(|e| {
+                    Error::provider(format!("failed to spawn FSKit control RPC thread: {}", e))
+                })?;
 
-            // Get the response xattr
-            let resp_size = unsafe {
-                libc::getxattr(
-                    path_cstr.as_ptr(),
-                    xattr_name.as_ptr(),
-                    std::ptr::null_mut(),
-                    0,
-                    0, // position
-                    0, // options
-                )
+            let response_frame = match rx.recv_timeout(timeout) {
+                Ok(result) => result?,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(Error::provider(format!(
+                        "FSKit control RPC timed out after {}s (mount={}); the AgentFS \
+                         extension is likely wedged. Recover with `sudo killall \
+                         AgentFSKitExtension` then `umount -f <mount>`. Adjust the bound via \
+                         AH_FSKIT_CONTROL_RPC_TIMEOUT_MS.",
+                        timeout.as_secs(),
+                        self.control_path.display()
+                    )));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(Error::provider(
+                        "FSKit control RPC worker thread terminated before responding".to_string(),
+                    ));
+                }
             };
-            if resp_size < 0 {
-                return Err(Error::provider(format!(
-                    "failed to get FSKit control xattr size: {}",
-                    std::io::Error::last_os_error()
-                )));
-            }
-
-            let mut response_frame = vec![0u8; resp_size as usize];
-            let actual_size = unsafe {
-                libc::getxattr(
-                    path_cstr.as_ptr(),
-                    xattr_name.as_ptr(),
-                    response_frame.as_mut_ptr() as *mut libc::c_void,
-                    response_frame.len(),
-                    0, // position
-                    0, // options
-                )
-            };
-            if actual_size < 0 {
-                return Err(Error::provider(format!(
-                    "failed to read FSKit control xattr: {}",
-                    std::io::Error::last_os_error()
-                )));
-            }
-            response_frame.truncate(actual_size as usize);
 
             if response_frame.len() < 4 {
                 return Err(Error::provider(

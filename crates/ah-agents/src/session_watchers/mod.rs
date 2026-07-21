@@ -74,9 +74,11 @@
 
 pub mod claude_code;
 pub mod codex;
+pub mod gemini;
 pub mod goose;
 pub mod grok;
 pub mod opencode;
+pub mod qwen;
 pub mod recorder_ingest;
 
 use std::path::{Path, PathBuf};
@@ -93,9 +95,11 @@ use tokio::sync::mpsc;
 // Re-exports for convenience
 pub use claude_code::ClaudeCodeSessionWatcher;
 pub use codex::CodexSessionWatcher;
+pub use gemini::GeminiSessionWatcher;
 pub use goose::GooseSessionWatcher;
 pub use grok::GrokSessionWatcher;
 pub use opencode::OpenCodeSessionWatcher;
+pub use qwen::QwenSessionWatcher;
 
 /// Maximum time to wait for file events before timing out.
 pub const DEFAULT_EVENT_TIMEOUT: Duration = Duration::from_millis(100);
@@ -492,6 +496,30 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         return AgentType::Grok;
     }
 
+    // Gemini CLI auto-session: ~/.gemini/tmp/<projId>/chats/session-<ts>-<id>.jsonl
+    if path_str.contains(".gemini/tmp/")
+        && path_str.contains("/chats/")
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("session-") && name.ends_with(".jsonl"))
+    {
+        return AgentType::Gemini;
+    }
+
+    // Qwen Code auto-session (a Gemini CLI fork that DIVERGED from gemini's
+    // scheme): ~/.qwen/projects/<sanitize(cwd)>/chats/<sessionId>.jsonl, where
+    // the filename is a UUID (`SESSION_FILE_PATTERN = /^[0-9a-fA-F-]{32,36}\.jsonl$/`).
+    if path_str.contains(".qwen/projects/")
+        && path_str.contains("/chats/")
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".jsonl"))
+    {
+        return AgentType::Qwen;
+    }
+
     AgentType::Unknown("unknown".to_string())
 }
 
@@ -519,6 +547,8 @@ pub async fn create_watcher_for_path(
         AgentType::Goose => Box::new(GooseSessionWatcher::new(path.to_path_buf())),
         AgentType::OpenCode => Box::new(OpenCodeSessionWatcher::new(path.to_path_buf())),
         AgentType::Grok => Box::new(GrokSessionWatcher::new(path.to_path_buf())),
+        AgentType::Gemini => Box::new(GeminiSessionWatcher::new(path.to_path_buf())),
+        AgentType::Qwen => Box::new(QwenSessionWatcher::new(path.to_path_buf())),
         AgentType::Unknown(name) => {
             return Err(SessionWatcherError::UnsupportedAgent(name.clone()));
         }
@@ -710,6 +740,19 @@ mod tests {
         for path in paths {
             let result = infer_agent_type_from_path(Path::new(path));
             assert_eq!(result, AgentType::Grok, "Failed for path: {}", path);
+        }
+    }
+
+    #[test]
+    fn test_infer_agent_type_qwen() {
+        let paths = [
+            "/home/user/.qwen/projects/-home-user-project/chats/d9ba2ef0-c85a-42c5-a352-9b5f15ac946c.jsonl",
+            "/Users/dev/.qwen/projects/-Users-dev-code/chats/f798a1d1-79dc-4c5c-ad78-9015a80433df.jsonl",
+        ];
+
+        for path in paths {
+            let result = infer_agent_type_from_path(Path::new(path));
+            assert_eq!(result, AgentType::Qwen, "Failed for path: {}", path);
         }
     }
 

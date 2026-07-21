@@ -1,0 +1,510 @@
+{
+  "tools": [
+    {
+      "function": {
+        "description": "This tool executes a given shell command as `bash -c <command>`. To run a command in the background, set the `is_background` parameter to true. Do NOT use `&` to background commands. Command is executed as a subprocess that leads its own process group. Command process group can be terminated as `kill -- -PGID` or signaled as `kill -s SIGNAL -- -PGID`.\n\n      Efficiency Guidelines:\n      - Quiet Flags: Always prefer silent or quiet flags (e.g., `npm install --silent`, `git --no-pager`) to reduce output volume while still capturing necessary information.\n      - Pagination: Always disable terminal pagination to ensure commands terminate (e.g., use `git --no-pager`, `systemctl --no-pager`, or set `PAGER=cat`).\n\n      The following information is returned:\n\n      Output: Combined stdout/stderr. Can be `(empty)` or partial on error and for any unwaited background processes.\n      Exit Code: Only included if non-zero (command failed).\n      Error: Only included if a process-level error occurred (e.g., spawn failure).\n      Signal: Only included if process was terminated by a signal.\n      Background PIDs: Only included if background processes were started.\n      Process Group PGID: Only included if available.",
+        "name": "run_shell_command",
+        "parameters": {
+          "properties": {
+            "command": {
+              "description": "Exact bash command to execute as `bash -c <command>`",
+              "type": "string"
+            },
+            "delay_ms": {
+              "description": "Optional. Delay in milliseconds to wait after starting the process in the background. Useful to allow the process to start and generate initial output before returning.",
+              "type": "integer"
+            },
+            "description": {
+              "description": "Brief description of the command for the user. Be specific and concise. Ideally a single sentence. Can be up to 3 sentences for clarity. No line breaks.",
+              "type": "string"
+            },
+            "dir_path": {
+              "description": "(OPTIONAL) The path of the directory to run the command in. If not provided, the project root directory is used. Must be a directory within the workspace and must already exist.",
+              "type": "string"
+            },
+            "is_background": {
+              "description": "Set to true if this command should be run in the background (e.g. for long-running servers or watchers). The command will be started, allowed to run for a brief moment to check for immediate errors, and then moved to the background.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Replaces text within a file. By default, the tool expects to find and replace exactly ONE occurrence of `old_string`. If you want to replace multiple occurrences of the exact same string, set `allow_multiple` to true. This tool requires providing significant context around the change to ensure precise targeting.\nThe user has the ability to modify the `new_string` content. If modified, this will be stated in the response.",
+        "name": "replace",
+        "parameters": {
+          "properties": {
+            "allow_multiple": {
+              "description": "If true, the tool will replace all occurrences of `old_string`. If false (default), it will only succeed if exactly one occurrence is found.",
+              "type": "boolean"
+            },
+            "file_path": {
+              "description": "The path to the file to modify.",
+              "type": "string"
+            },
+            "instruction": {
+              "description": "A clear, semantic instruction for the code change, acting as a high-quality prompt for an expert LLM assistant. It must be self-contained and explain the goal of the change.",
+              "type": "string"
+            },
+            "new_string": {
+              "description": "The exact literal text to replace `old_string` with, unescaped. Provide the EXACT text. Ensure the resulting code is correct and idiomatic. Do not use omission placeholders like '(rest of methods ...)', '...', or 'unchanged code'; provide exact literal code.",
+              "type": "string"
+            },
+            "old_string": {
+              "description": "The exact literal text to replace, unescaped. If this string is not the exact literal text (i.e. you escaped it) or does not match exactly, the tool will fail.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "file_path",
+            "instruction",
+            "old_string",
+            "new_string"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Reads and returns the content of a specified file. To maintain context efficiency, you MUST use 'start_line' and 'end_line' for targeted, surgical reads of specific sections. For your safety, the tool will automatically truncate output exceeding 2000 lines, 2000 characters per line, or 20MB in size; however, triggering these limits is considered token-inefficient. Always retrieve only the minimum content necessary for your next step. Handles text, images (PNG, JPG, GIF, WEBP, SVG, BMP), audio files (MP3, WAV, AIFF, AAC, OGG, FLAC), and PDF files.",
+        "name": "read_file",
+        "parameters": {
+          "properties": {
+            "end_line": {
+              "description": "Optional: The 1-based line number to end reading at (inclusive).",
+              "type": "number"
+            },
+            "file_path": {
+              "description": "The path to the file to read.",
+              "type": "string"
+            },
+            "start_line": {
+              "description": "Optional: The 1-based line number to start reading from.",
+              "type": "number"
+            }
+          },
+          "required": [
+            "file_path"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Writes the complete content to a file, automatically creating missing parent directories. Overwrites existing files. The user has the ability to modify 'content' before it is saved. Best for new or small files; use 'replace' for targeted edits to large files.",
+        "name": "write_file",
+        "parameters": {
+          "properties": {
+            "content": {
+              "description": "The complete content to write. Provide the full file; do not use placeholders like '// ... rest of code'.",
+              "type": "string"
+            },
+            "file_path": {
+              "description": "Path to the file.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "file_path",
+            "content"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Activates a specialized agent skill by name (Available: 'skill-creator'). Returns the skill's instructions wrapped in `<activated_skill>` tags. These provide specialized guidance for the current task. Use this when you identify a task that matches a skill's description. ONLY use names exactly as they appear in the `<available_skills>` section.",
+        "name": "activate_skill",
+        "parameters": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "description": "The name of the skill to activate.",
+              "enum": [
+                "skill-creator"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Ask the user one or more questions to gather preferences, clarify requirements, or make decisions. When using this tool, prefer providing multiple-choice options with detailed descriptions and enable multi-select where appropriate to provide maximum flexibility.",
+        "name": "ask_user",
+        "parameters": {
+          "properties": {
+            "questions": {
+              "items": {
+                "properties": {
+                  "header": {
+                    "description": "Very short label displayed as a chip/tag. Use abbreviations: \"Auth\" not \"Authentication\", \"Config\" not \"Configuration\". Examples: \"Auth method\", \"Library\", \"Approach\", \"Database\".",
+                    "type": "string"
+                  },
+                  "multiSelect": {
+                    "description": "Only applies when type='choice'. Set to true to allow selecting multiple options.",
+                    "type": "boolean"
+                  },
+                  "options": {
+                    "description": "The selectable choices for 'choice' type questions. Provide 2-4 options. An 'Other' option is automatically added for 'choice' and 'yesno' types. Not needed for 'text' or 'yesno'.",
+                    "items": {
+                      "properties": {
+                        "description": {
+                          "description": "Brief explanation of this option. Example: \"Industry standard, supports SSO\"",
+                          "type": "string"
+                        },
+                        "label": {
+                          "description": "The display text for this option (1-5 words). Example: \"OAuth 2.0\"",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "label",
+                        "description"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "placeholder": {
+                    "description": "Hint text shown in the input field. For type='text', shown in the main input. For type='choice' and 'yesno', shown in the 'Other' custom input.",
+                    "type": "string"
+                  },
+                  "question": {
+                    "description": "The complete question to ask the user. Should be clear, specific, and end with a question mark.",
+                    "type": "string"
+                  },
+                  "type": {
+                    "default": "choice",
+                    "description": "Question type: 'choice' (default) for multiple-choice with options, 'text' for free-form input, 'yesno' for Yes/No confirmation with optional 'Other' feedback.",
+                    "enum": [
+                      "choice",
+                      "text",
+                      "yesno"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "question",
+                  "header",
+                  "type"
+                ],
+                "type": "object"
+              },
+              "maxItems": 4,
+              "minItems": 1,
+              "type": "array"
+            }
+          },
+          "required": [
+            "questions"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Switch to Plan Mode to safely research, design, and plan complex changes using read-only tools.",
+        "name": "enter_plan_mode",
+        "parameters": {
+          "properties": {
+            "reason": {
+              "description": "Short reason explaining why you are entering plan mode.",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Efficiently finds files matching specific glob patterns (e.g., `src/**/*.ts`, `**/*.md`), returning absolute paths sorted by modification time (newest first). Ideal for quickly locating files based on their name or path structure, especially in large codebases.",
+        "name": "glob",
+        "parameters": {
+          "properties": {
+            "case_sensitive": {
+              "description": "Optional: Whether the search should be case-sensitive. Defaults to false.",
+              "type": "boolean"
+            },
+            "dir_path": {
+              "description": "Optional: The absolute path to the directory to search within. If omitted, searches the root directory.",
+              "type": "string"
+            },
+            "pattern": {
+              "description": "The glob pattern to match against (e.g., '**/*.py', 'docs/*.md').",
+              "type": "string"
+            },
+            "respect_gemini_ignore": {
+              "description": "Optional: Whether to respect .geminiignore patterns when finding files. Defaults to true.",
+              "type": "boolean"
+            },
+            "respect_git_ignore": {
+              "description": "Optional: Whether to respect .gitignore patterns when finding files. Only available in git repositories. Defaults to true.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "pattern"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Performs a grounded Google Search to find information across the internet. Returns a synthesized answer with citations (e.g., [1]) and source URIs. Best for finding up-to-date documentation, troubleshooting obscure errors, or broad research. Use this when you don't have a specific URL. If a search result requires deeper analysis, follow up by using 'web_fetch' on the provided URI.",
+        "name": "google_web_search",
+        "parameters": {
+          "properties": {
+            "query": {
+              "description": "The search query. Supports natural language questions (e.g., 'Latest breaking changes in React 19') or specific technical queries.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "query"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Searches for a regular expression pattern within file contents. Max 100 matches.",
+        "name": "grep_search",
+        "parameters": {
+          "properties": {
+            "dir_path": {
+              "description": "Optional: The absolute path to the directory to search within. If omitted, searches the current working directory.",
+              "type": "string"
+            },
+            "exclude_pattern": {
+              "description": "Optional: A regular expression pattern to exclude from the search results. If a line matches both the pattern and the exclude_pattern, it will be omitted.",
+              "type": "string"
+            },
+            "include_pattern": {
+              "description": "Optional: A glob pattern to filter which files are searched (e.g., '*.js', '*.{ts,tsx}', 'src/**'). If omitted, searches all files (respecting potential global ignores).",
+              "type": "string"
+            },
+            "max_matches_per_file": {
+              "description": "Optional: Maximum number of matches to return per file. Use this to prevent being overwhelmed by repetitive matches in large files.",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "names_only": {
+              "description": "Optional: If true, only the file paths of the matches will be returned, without the line content or line numbers. This is useful for gathering a list of files.",
+              "type": "boolean"
+            },
+            "pattern": {
+              "description": "The regular expression (regex) pattern to search for within file contents (e.g., 'function\\s+myFunction', 'import\\s+\\{.*\\}\\s+from\\s+.*').",
+              "type": "string"
+            },
+            "total_max_matches": {
+              "description": "Optional: Maximum number of total matches to return. Use this to limit the overall size of the response. Defaults to 100 if omitted.",
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "pattern"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Invoke a subagent to perform a specific task or investigation.",
+        "name": "invoke_agent",
+        "parameters": {
+          "properties": {
+            "agent_name": {
+              "description": "Name of the subagent to invoke",
+              "type": "string"
+            },
+            "prompt": {
+              "description": "The COMPLETE query to send the subagent. MUST be comprehensive and detailed. Include all context, background, questions, and expected output format. Do NOT send brief or incomplete instructions.",
+              "type": "string"
+            },
+            "wait_for_previous": {
+              "description": "Set to true to wait for all previously requested tools in this turn to complete before starting. Set to false (or omit) to run in parallel. Use true when this tool depends on the output of previous tools.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "agent_name",
+            "prompt"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Lists all active and recently completed background shell processes orchestrating by the agent.",
+        "name": "list_background_processes",
+        "parameters": {
+          "properties": {
+            "wait_for_previous": {
+              "description": "Set to true to wait for all previously requested tools in this turn to complete before starting. Set to false (or omit) to run in parallel. Use true when this tool depends on the output of previous tools.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Lists the names of files and subdirectories directly within a specified directory path. Can optionally ignore entries matching provided glob patterns.",
+        "name": "list_directory",
+        "parameters": {
+          "properties": {
+            "dir_path": {
+              "description": "The path to the directory to list",
+              "type": "string"
+            },
+            "file_filtering_options": {
+              "description": "Optional: Whether to respect ignore patterns from .gitignore or .geminiignore",
+              "properties": {
+                "respect_gemini_ignore": {
+                  "description": "Optional: Whether to respect .geminiignore patterns when listing files. Defaults to true.",
+                  "type": "boolean"
+                },
+                "respect_git_ignore": {
+                  "description": "Optional: Whether to respect .gitignore patterns when listing files. Only available in git repositories. Defaults to true.",
+                  "type": "boolean"
+                }
+              },
+              "type": "object"
+            },
+            "ignore": {
+              "description": "List of glob patterns to ignore",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "dir_path"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Reads the output log of a background shell process. Support reading tail snapshot.",
+        "name": "read_background_output",
+        "parameters": {
+          "properties": {
+            "delay_ms": {
+              "description": "Optional. Delay in milliseconds to wait before reading the output. Useful to allow the process to start and generate initial output.",
+              "type": "integer"
+            },
+            "lines": {
+              "description": "Optional. Number of lines to read from the end of the log. Defaults to 100.",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "pid": {
+              "description": "The process ID (PID) of the background process to inspect.",
+              "type": "integer"
+            },
+            "wait_for_previous": {
+              "description": "Set to true to wait for all previously requested tools in this turn to complete before starting. Set to false (or omit) to run in parallel. Use true when this tool depends on the output of previous tools.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "pid"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Manages your narrative flow. Include `title` and `summary` only when starting a new Chapter (logical phase) or shifting strategic intent.",
+        "name": "update_topic",
+        "parameters": {
+          "properties": {
+            "strategic_intent": {
+              "description": "A mandatory one-sentence statement of your immediate intent.",
+              "type": "string"
+            },
+            "summary": {
+              "description": "(OPTIONAL) A detailed summary (5-10 sentences) covering both the work completed in the previous topic and the strategic intent of the new topic. This is required when transitioning between topics to maintain continuity.",
+              "type": "string"
+            },
+            "title": {
+              "description": "The title of the new topic or chapter.",
+              "type": "string"
+            },
+            "wait_for_previous": {
+              "description": "Set to true to wait for all previously requested tools in this turn to complete before starting. Set to false (or omit) to run in parallel. Use true when this tool depends on the output of previous tools.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "strategic_intent"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Analyzes and extracts information from up to 20 URLs. Ideal for documentation review, technical research, or reading raw code from GitHub. You can provide specific, complex instructions for the extraction (e.g., 'Summarize the breaking changes'). Provides cited answers based on the content. GitHub 'blob' URLs are automatically converted to raw versions for better processing. Supports HTTP/HTTPS only.",
+        "name": "web_fetch",
+        "parameters": {
+          "properties": {
+            "prompt": {
+              "description": "A string containing the URL(s) and your specific analysis instructions. Be clear about what information you want to find or summarize. Supports up to 20 URLs.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "prompt"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    }
+  ]
+}

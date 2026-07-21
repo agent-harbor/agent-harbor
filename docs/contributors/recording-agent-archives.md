@@ -19,49 +19,37 @@ This document is the walkthrough for producing that archive.
 ```bash
 just record-agent-archive claude-code 2.1.143
 just record-agent-archive codex 0.131.0
+just record-agent-archive opencode 1.17.18
 ```
 
-The recipe drives the `ah-agent-archive-recorder` binary
-(`crates/ah-agent-archive-recorder/`). It is safe to re-run: two consecutive
-invocations against the same recorded request body produce a byte-identical
-archive (the `write_atomic` short-circuits the second write and the
-canonicalization itself is deterministic — sorted keys, `cache_control`
-stripped, tools sorted by canonical capability name).
+The recipe drives the single corpus-refresh tool, the
+`capture-agent-request-fixtures` binary (`crates/llm-api-proxy/src/bin/`), as a
+single-fixture replay (`--agent <tool> --version <version>`). It is safe to
+re-run: two consecutive invocations against the same recorded request body
+produce a byte-identical archive (the canonicalization is deterministic —
+sorted keys, `cache_control` stripped, tools sorted by canonical capability
+name — and the fixture is rewritten only when the canonical tool definitions
+materially change).
 
-## What the recorder actually does
+## What `record-agent-archive` actually does
 
-1. Validates `<tool>` is one of `claude-code` / `codex`.
-2. Locates the versioned install directory:
-   1. Explicit `--install-dir <PATH>`, if passed.
-   2. First entry in `AH_INSTALLED_CLAUDE_CODE_VERSIONS` /
-      `AH_INSTALLED_CODEX_VERSIONS` whose final path segment matches
-      `<version>`. These env vars are published by the Windows DIY shell
-      (`env.ps1`) and the Nix dev shell hook (see M2 and M3 of
-      `specs/Public/Multi-Version-Agent-Compatibility.milestones.org`).
-   3. `<WINDOWS_DIY_INSTALL_ROOT>/<tool>/<version>/` as a Windows-only
-      fallback.
-3. Confirms that directory exists — a version listed in the plural
-   `_VERSIONS` key that has NOT been synced yet must fail HERE, not later
-   inside the CLI subprocess.
-4. Loads the _recorded request body_ for that `(tool, version)`, in priority
-   order:
-   1. `--request-file <PATH>` — an ad-hoc override.
-   2. `crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/<tool>/<version>/request.json`
-      — the canonical corpus.
-5. Extracts and canonicalizes the request body's `tools` array via
+1. Loads the _recorded request body_ for that `(tool, version)` from the
+   canonical corpus at
+   `crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/<tool>/<version>/request.json`.
+2. Extracts and canonicalizes the request body's `tools` array via
    [`llm_api_proxy::scenario::canonical_tool_definitions`]. This is the SAME
-   function `ScenarioPlayer::save_agent_request` uses at runtime, so the
-   recorder's output stays byte-identical with what the mock LLM proxy
-   would write on its own.
-6. Serializes with `serde_json::to_string_pretty` (2-space indent,
-   trailing-newline-free — matching every existing archive) and writes
-   atomically to `agent-requests/<tool>/<version>/tools.json` via a
-   `tempfile::NamedTempFile::persist` dance. A Ctrl-C mid-record leaves
-   either the previous archive untouched or a `.tools.json.<XXXXXX>.tmp`
-   file that the next successful run cleans up.
+   function `ScenarioPlayer::log_request` / the runtime capture path use, so the
+   output stays byte-identical with what the mock LLM proxy would write on its
+   own.
+3. Serializes with `serde_json::to_string_pretty` (2-space indent,
+   trailing-newline-free — matching every existing archive) and writes to
+   `agent-requests/<tool>/<version>/tools.json`, rewriting only on a material
+   change.
 
-The recorder does NOT spawn the live agent binary. That path is a genuine
-follow-up (see below).
+To (re)generate the recorded request body for a newly-installed version, drive
+the live CLI through the scenario mock backend (see below); its runtime capture
+path shares the exact same `RequestRecorder` / `canonical_tool_definitions`
+library, and `scripts/capture-agent-archives.sh` automates the whole loop.
 
 ## Capturing a fresh request body from a newly-installed CLI
 
@@ -94,6 +82,48 @@ The follow-up work — turning the manual steps 2–4 into a subcommand of the
 recorder — is tracked as an M5 follow-on in
 `specs/Public/Multi-Version-Agent-Compatibility.milestones.org`.
 
+### OpenCode: the concrete, reproducible capture (M2)
+
+For opencode the capture is fully driven by the existing agreement-test
+harness, which already stands up the mock `llm-api-proxy` backend and drives
+the real opencode CLI end to end. The proxy is spawned with `--request-log`,
+and (because `LLM_API_PROXY_LOG_BODY` defaults on) that JSONL log records the
+full request body — including the `tools` array — for every request opencode
+sends. To capture a specific version:
+
+```bash
+# 1. Build the version and pin the launcher to it. Because the agreement
+#    test's REST server resolves the agent binary in-process via
+#    resolve_preferred_binary("opencode", "AH_OPENCODE_BINARY"), an env
+#    override in the nextest process selects exactly this build.
+store="$(nix build --no-link --print-out-paths \
+  '.#legacyPackages.aarch64-darwin.opencode-versions."1.17.18"')"
+
+# 2. Run the fallback agreement sub-test (env var UNSET) against that binary.
+rm -f tests/e2e-tests/acp-client-runs-scenario/target/session-file-agreement-logs/opencode-requests.jsonl
+AH_OPENCODE_BINARY="$store/bin/opencode" AH_TEST_RESOURCE_GUARD=1 \
+  cargo nextest run -p acp-client-runs-scenario \
+    -E 'test(session_file_agreement_opencode::)' --no-fail-fast
+
+# 3. Extract the first tool-bearing request body from the log into the corpus.
+#    The recorder records which record carries tools, so this is a Rust
+#    subcommand (no python scanner): it picks the first record whose tools
+#    array is non-empty and writes the corpus request.json.
+cargo run -p llm-api-proxy --bin capture-agent-request-fixtures -- from-log \
+  --log tests/e2e-tests/acp-client-runs-scenario/target/session-file-agreement-logs/opencode-requests.jsonl \
+  --agent opencode --version 1.17.18 \
+  --corpus crates/llm-api-proxy/tests/fixtures/recorded-agent-requests
+
+# 4. Canonicalize it into the git-tracked archive (single-fixture replay).
+cargo run -p llm-api-proxy --bin capture-agent-request-fixtures -- \
+  --corpus crates/llm-api-proxy/tests/fixtures/recorded-agent-requests \
+  --out agent-requests --agent opencode --version 1.17.18
+```
+
+Different opencode versions ship different built-in tool schemas, so each
+in-window version is captured against its own build — the resulting
+`tools.json` files are NOT interchangeable.
+
 ## Verifying the archive is picked up by the test matrix
 
 `tests/e2e-tests/acp-client-runs-scenario/build.rs` reads
@@ -108,10 +138,43 @@ To confirm your new archive is wired up:
 ```bash
 cargo nextest run -p acp-client-runs-scenario -E 'test(session_file_agreement_claude_code::)'
 cargo nextest run -p acp-client-runs-scenario -E 'test(session_file_agreement_codex::)'
+cargo nextest run -p acp-client-runs-scenario -E 'test(session_file_agreement_opencode::)'
 ```
 
 Every version listed in the plural env var will appear as its own sub-test
-(e.g. `session_file_agreement_claude_code::v2_1_143`).
+(e.g. `session_file_agreement_claude_code::v2_1_143`,
+`session_file_agreement_opencode::v1_17_18`).
+
+## OpenCode: the `AH_INSTALLED_OPENCODE_VERSIONS` env var (M2)
+
+`claude-code` and `codex` are force-built at `nix develop` entry and their
+`AH_INSTALLED_*_VERSIONS` lists are exported by the dev-shell hook. OpenCode is
+different: its per-version binaries are large (tens of MB each, dozens of
+versions), so the interactive dev shell intentionally does NOT build or export
+them. Instead, CI (and anyone running the full per-version opencode matrix)
+derives the list from the Nix version matrix on demand:
+
+```bash
+eval "$(just agent-matrix-env)"
+cargo nextest run -p acp-client-runs-scenario \
+  -E 'test(session_file_agreement_opencode)' --no-fail-fast
+```
+
+`just agent-matrix-env` realizes every in-window opencode version from the
+`.#agentVersionMatrix` passthru (`opencodeVersions`) — equivalently the
+individual `.#legacyPackages.<system>.opencode-versions."<ver>"` outputs — and
+prints `AH_INSTALLED_OPENCODE_VERSIONS=<;-joined store paths>`. `build.rs`
+strips the `…-opencode-<ver>` Nix-store prefix to derive each sub-test's
+version key. Once the corpus `request.json` exists (step 3 above, or via
+`scripts/capture-agent-archives.sh opencode 1.17.18`), canonicalize it into the
+archive with a single-fixture replay — no install-dir handling needed, since the
+canonicalization reads the recorded corpus body, not the live binary:
+
+```bash
+cargo run -p llm-api-proxy --bin capture-agent-request-fixtures -- \
+  --corpus crates/llm-api-proxy/tests/fixtures/recorded-agent-requests \
+  --out agent-requests --agent opencode --version 1.17.18
+```
 
 ## When to re-record vs when NOT to
 

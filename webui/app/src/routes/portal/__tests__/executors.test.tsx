@@ -26,10 +26,17 @@ vi.mock('~/components/platform/PlatformOnly', () => ({
 }));
 
 // The shell reads orgId from usePlatform().
+const platformCapabilities = vi.hoisted(() => ({
+  current: {
+    mode: 'hosted' as 'local' | 'self_hosted' | 'hosted',
+    managedExecutors: true as boolean,
+    byoExecutors: true as boolean,
+  },
+}));
 vi.mock('~/contexts/PlatformContext', () => ({
   usePlatform: () => ({
     user: () => ({ id: 'u-1', email: 'admin@example.com', orgId: 'org-1', orgRole: 'admin' }),
-    capabilities: () => ({ mode: 'hosted', managedExecutors: true }),
+    capabilities: () => platformCapabilities.current,
   }),
 }));
 
@@ -39,6 +46,7 @@ const provisionExecutor = vi.fn();
 const stopExecutor = vi.fn();
 const startExecutor = vi.fn();
 const terminateExecutor = vi.fn();
+const mintByoExecutorToken = vi.fn();
 
 vi.mock('~/lib/api', () => ({
   apiClient: {
@@ -48,6 +56,7 @@ vi.mock('~/lib/api', () => ({
     stopExecutor: (...a: unknown[]) => stopExecutor(...a),
     startExecutor: (...a: unknown[]) => startExecutor(...a),
     terminateExecutor: (...a: unknown[]) => terminateExecutor(...a),
+    mintByoExecutorToken: (...a: unknown[]) => mintByoExecutorToken(...a),
   },
 }));
 
@@ -118,6 +127,11 @@ const EXECUTORS: ManagedExecutor[] = [
 
 describe('M11: Managed Executors route shell', () => {
   beforeEach(() => {
+    platformCapabilities.current = {
+      mode: 'hosted',
+      managedExecutors: true,
+      byoExecutors: true,
+    };
     listMachineClasses.mockResolvedValue(MACHINE_CLASSES);
     listExecutors.mockResolvedValue(EXECUTORS);
   });
@@ -140,6 +154,36 @@ describe('M11: Managed Executors route shell', () => {
     expect(screen.getByText('ci-runner')).toBeTruthy();
     expect(screen.getByText('staging')).toBeTruthy();
     expect(screen.queryByText('old-box')).toBeNull();
+  });
+
+  it('connects a BYO executor when managed capacity is disabled', async () => {
+    platformCapabilities.current = {
+      mode: 'hosted',
+      managedExecutors: false,
+      byoExecutors: true,
+    };
+    mintByoExecutorToken.mockResolvedValue({
+      executor_id: 'byo-0123456789abcdef-workstation',
+      bootstrap_token: 'single-use-secret',
+      expires_at_unix: Math.floor(Date.now() / 1000) + 600,
+      fleet_url: 'https://exec.agent-harbor.com:443',
+    });
+
+    render(() => <ExecutorsRoute />);
+    expect(screen.getByTestId('byo-executor-connect')).toBeTruthy();
+    expect(screen.queryByTestId('provision-button')).toBeNull();
+    expect(listExecutors).not.toHaveBeenCalled();
+
+    await fireEvent.input(screen.getByTestId('byo-executor-name'), {
+      target: { value: 'workstation' },
+    });
+    await fireEvent.click(screen.getByTestId('byo-create-token'));
+    await waitFor(() => expect(mintByoExecutorToken).toHaveBeenCalled());
+
+    const command = screen.getByTestId('byo-install-command').textContent ?? '';
+    expect(command).toContain("'byo-0123456789abcdef-workstation'");
+    expect(command).toContain("'https://exec.agent-harbor.com:443'");
+    expect(command).not.toContain('single-use-secret');
   });
 
   it('renders status badges and cost = uptime × per-second rate', async () => {

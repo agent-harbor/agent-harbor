@@ -8,7 +8,7 @@ use reqwest::{
     Client as HttpClient, Method, Response, StatusCode,
     header::{
         ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
-        HeaderMap, IF_MATCH, RANGE,
+        HeaderMap, HeaderName, HeaderValue, IF_MATCH, RANGE,
     },
 };
 use serde::{Deserialize, de::DeserializeOwned};
@@ -513,6 +513,178 @@ impl RestClient {
         self.delete(&url).await
     }
 
+    // ── `ah session join` — shared-session joiner (Session-Sharing M6/M8/M9) ──
+    //
+    // Identity policy: `resolve_shared` / `stream_shared_events` are the **view**
+    // path — the `st` capability token is the sole authorization. `join_shared` /
+    // `drive_shared` / `submit_suggestion` attach the caller's bearer plus an
+    // `x-ah-user-id` **attribution** header (see [`GranteeIdentity`]); they carry
+    // NO authority header. Authority is the server's to decide from the
+    // authenticated principal + org context — and, for the single-user OSS
+    // default, the solo default authorizes drive out of the box.
+
+    /// Resolve a shared permalink into its scoped [`SharedViewDescriptor`]
+    /// (`GET /api/v1/shared/{id}?st={token}[&mode=...]`). The `st` token is the
+    /// authorization; no identity headers are sent. A non-2xx response (revoked /
+    /// expired / session-mismatch / insufficient-mode token) surfaces as
+    /// [`RestClientError::ServerError`] carrying the server's rejection reason.
+    pub async fn resolve_shared(
+        &self,
+        session_id: &str,
+        token: &str,
+        requested_mode: Option<ah_rest_api_contract::sharing::ShareMode>,
+    ) -> RestClientResult<ah_rest_api_contract::sharing::SharedViewDescriptor> {
+        self.resolve_shared_as(session_id, token, requested_mode, None).await
+    }
+
+    /// Resolve a shared permalink into its scoped [`SharedViewDescriptor`],
+    /// sending the caller's bearer + the `x-ah-user-id` attribution header. The
+    /// resolved `descriptor.mode` reflects the server-derived effective capability
+    /// (from the authenticated principal + org context; locally, the solo default
+    /// authorizes drive/suggest). No authority header is sent — the identity is
+    /// attribution only. `identity: None` is the plain view resolve (the `st`
+    /// token is the sole authorization — see [`Self::resolve_shared`]).
+    pub async fn resolve_shared_as(
+        &self,
+        session_id: &str,
+        token: &str,
+        requested_mode: Option<ah_rest_api_contract::sharing::ShareMode>,
+        identity: Option<&ah_rest_api_contract::sharing::GranteeIdentity>,
+    ) -> RestClientResult<ah_rest_api_contract::sharing::SharedViewDescriptor> {
+        let mut url = self.base_url.join(&format!("/api/v1/shared/{}", session_id))?;
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("st", token);
+            if let Some(mode) = requested_mode {
+                qp.append_pair("mode", mode.as_str());
+            }
+        }
+        let headers = match identity {
+            Some(identity) => self.identity_headers(identity)?,
+            None => self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?,
+        };
+        let response = self.http_client.get(url).headers(headers).send().await?;
+        self.handle_response(response).await
+    }
+
+    /// Stream a shared session's events over the stable permalink SSE route
+    /// (`GET /s/{id}?st={token}[&after=N]`). The `st` token is the authorization;
+    /// no identity headers are sent. Replays history from `after` then tails.
+    pub async fn stream_shared_events(
+        &self,
+        session_id: &str,
+        token: &str,
+        after: Option<usize>,
+    ) -> RestClientResult<SessionEventStream> {
+        SessionEventStream::connect_permalink(&self.base_url, session_id, token, after).await
+    }
+
+    /// Join a **drive** share as an attributed co-driver
+    /// (`POST /api/v1/shared/{id}/join?st={token}`). Sends the grantee identity
+    /// headers; adds the grantee to the roster and returns the join outcome.
+    pub async fn join_shared(
+        &self,
+        session_id: &str,
+        token: &str,
+        identity: &ah_rest_api_contract::sharing::GranteeIdentity,
+    ) -> RestClientResult<ah_rest_api_contract::sharing::DriveJoinResponse> {
+        let mut url = self.base_url.join(&format!("/api/v1/shared/{}/join", session_id))?;
+        url.query_pairs_mut().append_pair("st", token);
+        let response = self
+            .http_client
+            .post(url)
+            .headers(self.identity_headers(identity)?)
+            .send()
+            .await?;
+        self.handle_response(response).await
+    }
+
+    /// Steer the agent as a co-driver over a **drive** share
+    /// (`POST /api/v1/shared/{id}/drive?st={token}`, body `{message, displayName?}`).
+    /// Sends the grantee identity headers.
+    pub async fn drive_shared(
+        &self,
+        session_id: &str,
+        token: &str,
+        message: &str,
+        display_name: Option<&str>,
+        identity: &ah_rest_api_contract::sharing::GranteeIdentity,
+    ) -> RestClientResult<ah_rest_api_contract::sharing::DriveMessageResponse> {
+        let mut url = self.base_url.join(&format!("/api/v1/shared/{}/drive", session_id))?;
+        url.query_pairs_mut().append_pair("st", token);
+        let mut body = serde_json::json!({ "message": message });
+        if let Some(display_name) = display_name {
+            body["displayName"] = serde_json::Value::String(display_name.to_string());
+        }
+        let response = self
+            .http_client
+            .post(url)
+            .headers(self.identity_headers(identity)?)
+            .json(&body)
+            .send()
+            .await?;
+        self.handle_response(response).await
+    }
+
+    /// Submit a moderated-driving proposal as the tenant caller
+    /// (`POST /api/v1/sessions/{id}/suggestions`). Sends the grantee identity
+    /// headers so the proposal is attributed and (policy permitting) auto-approved.
+    pub async fn submit_suggestion(
+        &self,
+        session_id: &str,
+        message: &str,
+        identity: &ah_rest_api_contract::sharing::GranteeIdentity,
+    ) -> RestClientResult<ah_rest_api_contract::suggestions::SubmitSuggestionResponse> {
+        let url = self.base_url.join(&format!("/api/v1/sessions/{}/suggestions", session_id))?;
+        let body = ah_rest_api_contract::suggestions::SubmitSuggestionRequest {
+            input: message.to_string(),
+            display_name: None,
+            category: None,
+        };
+        let response = self
+            .http_client
+            .post(url)
+            .headers(self.identity_headers(identity)?)
+            .json(&body)
+            .send()
+            .await?;
+        self.handle_response(response).await
+    }
+
+    /// List a session's moderated-driving proposals
+    /// (`GET /api/v1/sessions/{id}/suggestions[?status=...]`).
+    pub async fn list_suggestions(
+        &self,
+        session_id: &str,
+        status: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::suggestions::ListSuggestionsResponse> {
+        let mut url =
+            self.base_url.join(&format!("/api/v1/sessions/{}/suggestions", session_id))?;
+        if let Some(status) = status {
+            url.query_pairs_mut().append_pair("status", status);
+        }
+        self.get(url.as_ref()).await
+    }
+
+    /// Build the request headers for a grantee action: the client's own auth
+    /// headers (the real bearer — the sole authority credential a hosted grantee
+    /// presents) plus the `x-ah-user-id` **attribution** header. No authority
+    /// headers are sent: the server derives the grantee's capability from the
+    /// authenticated principal + org context (locally, the solo default), never
+    /// from a client-supplied header.
+    fn identity_headers(
+        &self,
+        identity: &ah_rest_api_contract::sharing::GranteeIdentity,
+    ) -> RestClientResult<HeaderMap> {
+        let mut headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
+        headers.insert(
+            HeaderName::from_static("x-ah-user-id"),
+            HeaderValue::from_str(&identity.user_id)
+                .map_err(|e| RestClientError::Auth(e.to_string()))?,
+        );
+        Ok(headers)
+    }
+
     /// Diff a session through its AgentFS snapshot anchors.
     pub async fn diff_session(&self, session_id: &str) -> RestClientResult<SessionDiffResponse> {
         let url = format!("/api/v1/sessions/{}/diff", session_id);
@@ -795,6 +967,50 @@ impl RestClient {
         query: Option<&SessionRecordingQuery>,
     ) -> RestClientResult<SessionRecordingResponse> {
         let mut url = self.base_url.join(&format!("/api/v1/sessions/{}/recording", session_id))?;
+        if let Some(query) = query {
+            let query_params = self.build_query_params(query);
+            if !query_params.is_empty() {
+                url.set_query(Some(&query_params));
+            }
+        }
+        self.get(url.as_ref()).await
+    }
+
+    /// Session-Sharing M13 follower RPC: list the session's terminal
+    /// snapshot-moments (id/label/anchor/scrollback line) read from the
+    /// server's locally-held `recording.ahr`.
+    pub async fn get_recording_moments(
+        &self,
+        session_id: &str,
+    ) -> RestClientResult<RecordingMomentIndexResponse> {
+        let url = format!("/api/v1/sessions/{}/recording/moments", session_id);
+        self.get(&url).await
+    }
+
+    /// Session-Sharing M13 follower RPC: seek to a recorded moment and receive
+    /// the rendered terminal grid and/or the minimal AHR event range needed to
+    /// render it locally.
+    pub async fn seek_recording(
+        &self,
+        session_id: &str,
+        request: &RecordingSeekRequest,
+    ) -> RestClientResult<RecordingSeekResponse> {
+        let url = format!("/api/v1/sessions/{}/recording/seek", session_id);
+        self.post(&url, request).await
+    }
+
+    /// Session-Sharing M13 follower RPC: fetch a bounded range of AHR
+    /// `Data`/`Resize` events (by byte offset or timestamp) to extend
+    /// scrollback on demand.
+    pub async fn get_recording_history(
+        &self,
+        session_id: &str,
+        query: Option<&RecordingHistoryQuery>,
+    ) -> RestClientResult<RecordingHistoryResponse> {
+        let mut url = self.base_url.join(&format!(
+            "/api/v1/sessions/{}/recording/history",
+            session_id
+        ))?;
         if let Some(query) = query {
             let query_params = self.build_query_params(query);
             if !query_params.is_empty() {

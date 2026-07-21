@@ -81,6 +81,12 @@ pub struct TestOrchestrator {
 
     /// Working directory for temporary files (configs, logs)
     working_dir: PathBuf,
+
+    /// When set, the proxy is launched with `--notification-socket` so it
+    /// broadcasts its expected tool-use events. The REST server consumes them
+    /// through the proxy -> AHR tool-event bridge (Agent-Test-Matrix-Completion
+    /// M4). Off by default so unrelated tests are unaffected.
+    enable_notification_socket: bool,
 }
 
 impl TestOrchestrator {
@@ -92,7 +98,19 @@ impl TestOrchestrator {
             spawn_timeout: DEFAULT_SPAWN_TIMEOUT,
             health_check_timeout: DEFAULT_HEALTH_CHECK_TIMEOUT,
             working_dir: std::env::temp_dir(),
+            enable_notification_socket: false,
         }
+    }
+
+    /// Launch the proxy with an expected-events notification socket so a REST
+    /// server configured with the proxy -> AHR tool-event bridge can mirror the
+    /// proxy-observed tool calls into the AHR (Agent-Test-Matrix-Completion M4).
+    ///
+    /// After spawning, read the chosen socket path via
+    /// [`ProxyHandle::notification_socket_path`].
+    pub fn with_notification_socket(mut self) -> Self {
+        self.enable_notification_socket = true;
+        self
     }
 
     /// Set the spawn timeout
@@ -344,11 +362,31 @@ impl TestOrchestrator {
             cmd.arg("--log-responses");
         }
 
+        // Proxy -> AHR tool-event bridge (Agent-Test-Matrix-Completion M4):
+        // when enabled, bind a notification socket the proxy broadcasts its
+        // expected tool-use events on. Keep the path short (SUN_LEN) by placing
+        // it in the system temp dir with a compact uuid-based name.
+        let notification_socket_path = if self.enable_notification_socket {
+            let socket_path = std::env::temp_dir().join(format!(
+                "ah-llm-events-{}.sock",
+                uuid::Uuid::new_v4().as_simple()
+            ));
+            cmd.arg("--notification-socket").arg(&socket_path);
+            debug!(
+                "Launching proxy with notification socket at {}",
+                socket_path.display()
+            );
+            Some(socket_path)
+        } else {
+            None
+        };
+
         // Spawn with timeout
         let spawn_future = ProxyHandle::spawn(cmd, port, scenario_file.to_path_buf());
-        let proxy = timeout(self.spawn_timeout, spawn_future)
+        let mut proxy = timeout(self.spawn_timeout, spawn_future)
             .await
             .context("Timeout spawning proxy")??;
+        proxy.set_notification_socket_path(notification_socket_path);
 
         debug!("Proxy spawned successfully, PID: {}", proxy.pid());
 
