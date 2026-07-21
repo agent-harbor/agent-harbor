@@ -2560,6 +2560,70 @@ mod tests {
     }
 
     #[test]
+    fn workspace_under_conventional_tmp_still_routes_through_agentfs() {
+        let _lock = ENV_GUARD.lock().unwrap();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before Unix epoch")
+            .as_nanos();
+        let workspace = PathBuf::from(format!(
+            "/dev/shm/agentfs-interpose-workspace-{}-{unique}",
+            std::process::id()
+        ));
+        let native_tmp_sibling = workspace
+            .parent()
+            .expect("workspace has parent")
+            .join("unrelated-native-temp/file.txt");
+
+        set_env_var(
+            "AGENTFS_INTERPOSE_WORKSPACE_ROOT",
+            &workspace.to_string_lossy(),
+        );
+        set_env_var("TMPDIR", "/dev/shm");
+
+        let workspace_file_is_native =
+            interpose::is_sandbox_tmp_passthrough_path(&workspace.join("dir/file.txt"));
+        let launcher_tmp_is_native =
+            interpose::is_sandbox_tmp_passthrough_path(&workspace.join(".ah-tmp/socket"));
+        let sibling_is_native = interpose::is_sandbox_tmp_passthrough_path(&native_tmp_sibling);
+        let ancestor_is_native = interpose::is_sandbox_tmp_passthrough_path(Path::new("/dev/shm"));
+
+        remove_env_var("TMPDIR");
+        remove_env_var("AGENTFS_INTERPOSE_WORKSPACE_ROOT");
+
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/agentfs-interpose-shim");
+        std::fs::create_dir_all(&log_dir).expect("create regression log directory");
+        let log_path = log_dir.join(format!(
+            "workspace-under-conventional-tmp-{}-{unique}.log",
+            std::process::id()
+        ));
+        let mut log = std::fs::File::create(&log_path).expect("create regression log");
+        writeln!(
+            log,
+            "workspace={} workspace_file_is_native={workspace_file_is_native} launcher_tmp_is_native={launcher_tmp_is_native} sibling_is_native={sibling_is_native} ancestor_is_native={ancestor_is_native}",
+            workspace.display()
+        )
+        .expect("write regression log");
+
+        assert!(
+            !workspace_file_is_native,
+            "an AgentFS workspace below /dev/shm must route through the daemon; log: {}",
+            log_path.display()
+        );
+        assert!(
+            launcher_tmp_is_native,
+            "the explicit workspace .ah-tmp carveout must remain native; log: {}",
+            log_path.display()
+        );
+        assert!(
+            sibling_is_native && ancestor_is_native,
+            "unrelated conventional temp paths and workspace ancestors must remain native; log: {}",
+            log_path.display()
+        );
+    }
+
+    #[test]
     fn realpath_normalization_translates_backstore_workspace_sources() {
         let _lock = ENV_GUARD.lock().unwrap();
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -3768,13 +3832,37 @@ mod interpose {
 
     pub(super) fn is_sandbox_tmp_passthrough_path(path: &Path) -> bool {
         let normalized_path = normalize_lexical_path(path);
+
+        // A workspace may itself live below a conventional temporary root. This is
+        // common in test runners (and in ephemeral CI workspaces), where TMPDIR is
+        // deliberately placed on tmpfs. The logical workspace must win over the
+        // broad `/tmp`/`/dev/shm` native carveout; otherwise open(2) creates a file
+        // on the host while a later path operation such as link(2) is sent to the
+        // AgentFS daemon, which correctly reports ENOENT for the missing overlay
+        // entry. Keep only the launcher's explicit `.ah-tmp` directory native.
+        let workspace_root = std::env::var("AGENTFS_INTERPOSE_WORKSPACE_ROOT")
+            .ok()
+            .map(|root| normalize_lexical_path(Path::new(&root)));
+        let workspace_tmp = workspace_root
+            .as_ref()
+            .map(|root| normalize_lexical_path(&root.join(".ah-tmp")));
+        if workspace_tmp
+            .as_ref()
+            .is_some_and(|tmp| normalized_path == *tmp || normalized_path.starts_with(tmp))
+        {
+            return true;
+        }
+        if workspace_root
+            .as_ref()
+            .is_some_and(|root| normalized_path == *root || normalized_path.starts_with(root))
+        {
+            return false;
+        }
+
         if is_conventional_sandbox_tmp_path(&normalized_path) {
             return true;
         }
 
-        let workspace_tmp = std::env::var("AGENTFS_INTERPOSE_WORKSPACE_ROOT")
-            .ok()
-            .map(|root| normalize_lexical_path(&Path::new(&root).join(".ah-tmp")));
         let backstore_root = std::env::var("AGENTFS_INTERPOSE_BACKSTORE_ROOT")
             .ok()
             .map(|root| normalize_lexical_path(Path::new(&root)));

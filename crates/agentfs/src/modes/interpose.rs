@@ -283,6 +283,36 @@ mod unix_impl {
         Err(AgentFsError::SetupTimeout(timeout_duration))
     }
 
+    /// Build the environment inherited by a command using the Unix interpose shim.
+    ///
+    /// The workspace root is explicit because it may live below a conventional
+    /// temporary directory such as `/tmp` or `/dev/shm`. The shim cannot infer
+    /// that boundary from the process working directory: callers may launch a
+    /// command in a workspace subdirectory or change directory after startup.
+    pub(super) fn command_env(
+        shim_path: &Path,
+        socket_path: &Path,
+        working_dir: &Path,
+    ) -> HashMap<String, String> {
+        HashMap::from([
+            (
+                PRELOAD_ENV.to_string(),
+                shim_path.to_string_lossy().to_string(),
+            ),
+            (
+                "AGENTFS_INTERPOSE_SOCKET".to_string(),
+                socket_path.to_string_lossy().to_string(),
+            ),
+            (
+                "AGENTFS_INTERPOSE_WORKSPACE_ROOT".to_string(),
+                working_dir.to_string_lossy().to_string(),
+            ),
+            ("AGENTFS_INTERPOSE_ALLOWLIST".to_string(), "*".to_string()),
+            ("AGENTFS_INTERPOSE_LOG".to_string(), "1".to_string()),
+            ("AGENTFS_INTERPOSE_FAIL_FAST".to_string(), "1".to_string()),
+        ])
+    }
+
     /// InterposeMode implementation for macOS.
     ///
     /// Uses DYLD_INSERT_LIBRARIES injection to intercept filesystem syscalls.
@@ -334,19 +364,8 @@ mod unix_impl {
             // Wait for socket to be ready
             wait_for_socket(&socket_path, config.timeout).await?;
 
-            // Build environment variables for command execution
-            let mut env_vars = HashMap::new();
-            env_vars.insert(
-                PRELOAD_ENV.to_string(),
-                shim_path.to_string_lossy().to_string(),
-            );
-            env_vars.insert(
-                "AGENTFS_INTERPOSE_SOCKET".to_string(),
-                socket_path.to_string_lossy().to_string(),
-            );
-            env_vars.insert("AGENTFS_INTERPOSE_ALLOWLIST".to_string(), "*".to_string());
-            env_vars.insert("AGENTFS_INTERPOSE_LOG".to_string(), "1".to_string());
-            env_vars.insert("AGENTFS_INTERPOSE_FAIL_FAST".to_string(), "1".to_string());
+            // Build environment variables for command execution.
+            let env_vars = command_env(&shim_path, &socket_path, &working_dir);
 
             // Store state
             let state = InterposeState {
@@ -991,6 +1010,8 @@ mod tests {
     use super::*;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     use ci_skip_tracker::skip_in_ci;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    use std::io::Write;
 
     /// Verifies that InterposeMode returns the correct mode name "interpose".
     #[test]
@@ -1028,5 +1049,45 @@ mod tests {
         if let Ok(path) = unix_impl::find_shim_path() {
             assert!(path.exists(), "Shim path exists: {}", path.display());
         }
+    }
+
+    /// Protects the provenance contract between InterposeMode and the Unix shim.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn command_env_identifies_the_exact_workspace_root() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before Unix epoch")
+            .as_nanos();
+        let workspace = std::path::PathBuf::from(format!(
+            "/dev/shm/agentfs-command-env-{}-{unique}",
+            std::process::id()
+        ));
+        let shim = std::path::Path::new("/opt/agentfs/libagentfs_interpose_shim.so");
+        let socket = std::path::Path::new("/run/user/1000/agentfs.sock");
+        let env = unix_impl::command_env(shim, socket, &workspace);
+
+        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/agentfs");
+        std::fs::create_dir_all(&log_dir).expect("create regression log directory");
+        let log_path = log_dir.join(format!(
+            "interpose-command-env-{}-{unique}.log",
+            std::process::id()
+        ));
+        let mut log = std::fs::File::create(&log_path).expect("create regression log");
+        writeln!(log, "env={env:?}").expect("write regression log");
+
+        assert_eq!(
+            env.get("AGENTFS_INTERPOSE_WORKSPACE_ROOT").map(String::as_str),
+            Some(workspace.to_string_lossy().as_ref()),
+            "InterposeMode must pass the exact workspace boundary to the shim; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            env.get("AGENTFS_INTERPOSE_SOCKET").map(String::as_str),
+            Some(socket.to_string_lossy().as_ref()),
+            "workspace provenance must accompany the intended daemon socket; log: {}",
+            log_path.display()
+        );
     }
 }
