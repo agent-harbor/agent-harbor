@@ -828,10 +828,14 @@
       # fetches xAI's pinned public static binary). Consume that directly via the
       # per-system-projected flake input rather than hand-rolling a `fetchurl`
       # here, so version bumps + the binary cache come from upstream. `grok` is
-      # only published for the systems numtide provides (currently Linux); on
-      # other systems fall back to the install-note stub so evaluation stays
-      # non-fatal.
-      grok-build = inputs'.llm-agents.packages.grok or null;
+      # only published as an x86_64 static binary (numtide exposes it under
+      # x86_64-linux); on other systems — incl. aarch64-linux, where the flake
+      # still *evaluates* a package that then fails to *build* — fall back to the
+      # install-note stub so evaluation AND the devshell build stay non-fatal.
+      grok-build =
+        if pkgs.stdenv.hostPlatform.isx86_64
+        then (inputs'.llm-agents.packages.grok or null)
+        else null;
 
       # Fallback for systems where numtide's `llm-agents.nix` does not provide a
       # `grok` package (e.g. darwin): document the user-level install path
@@ -1112,8 +1116,10 @@
         vaapiSupport = pkgs.lib.optionals isLinux [
           pkgs.libva # VA-API library
           pkgs.libva-utils # vainfo and other VA-API utilities
-          pkgs.intel-media-driver # Intel VAAPI driver for newer Intel GPUs (Broadwell+)
-        ];
+        ]
+        # Intel VAAPI driver is an x86_64-only package (Intel GPUs); on
+        # aarch64-linux it evaluates but fails to build, so gate it by arch.
+        ++ pkgs.lib.optional (isLinux && pkgs.stdenv.hostPlatform.isx86_64) pkgs.intel-media-driver;
 
         # GUI testing tools for headless environments (Linux-only)
         # These packages require Linux-specific features: X11 server, Wayland compositors, VAAPI
