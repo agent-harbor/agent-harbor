@@ -171,6 +171,15 @@ const TRANSPARENT_AHR_CASES: &[AhrCaptureCase] = &[
         expected_output_tokens: 11,
         expected_total_tokens: 40,
     },
+    AhrCaptureCase {
+        agent: "agy",
+        origin_host: "antigravity.googleapis.com",
+        request_path: "/v1/responses",
+        response_body: r#"{"id":"resp_agy","object":"response","model":"antigravity-1.0","output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":31,"output_tokens":12,"total_tokens":43}}"#,
+        expected_input_tokens: 31,
+        expected_output_tokens: 12,
+        expected_total_tokens: 43,
+    },
 ];
 
 #[test]
@@ -250,6 +259,27 @@ async fn transparent_request_capture_ahr_matrix_records_llm_requests() {
     for case in TRANSPARENT_AHR_CASES {
         run_transparent_ahr_case(*case, &ah, &proxy, &helper, &shim).await;
     }
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[tokio::test]
+async fn transparent_request_capture_ahr_matrix_agy() {
+    let ah = ah_path();
+    let proxy = llm_api_proxy_path();
+    let helper = https_origin_client_path();
+    let shim = ah_command_trace_e2e_tests::find_shim_path();
+
+    let case = AhrCaptureCase {
+        agent: "agy",
+        origin_host: "antigravity.googleapis.com",
+        request_path: "/v1/responses",
+        response_body: r#"{"id":"resp_agy","object":"response","model":"antigravity-1.0","output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":31,"output_tokens":12,"total_tokens":43}}"#,
+        expected_input_tokens: 31,
+        expected_output_tokens: 12,
+        expected_total_tokens: 43,
+    };
+
+    run_transparent_ahr_case(case, &ah, &proxy, &helper, &shim).await;
 }
 
 #[tokio::test]

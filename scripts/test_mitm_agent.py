@@ -123,6 +123,15 @@ AGENTS: dict[str, AgentSpec] = {
         ca_envs=("curl",),
         redirector="native",
     ),
+    "agy": AgentSpec(
+        name="agy",
+        binaries=("agy",),
+        ah_command="agy",
+        default_host="antigravity.googleapis.com",
+        ca_support="AntiGravity Rust runtime; SSL_CERT_FILE/CURL_CA_BUNDLE are expected.",
+        ca_envs=("curl",),
+        redirector="native",
+    ),
 }
 
 AGENT_SPECS = AGENTS

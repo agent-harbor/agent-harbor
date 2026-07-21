@@ -127,6 +127,11 @@ const SHIELD_CASES: &[ShieldCase] = &[
         origin_host: "cli-chat-proxy.grok.com",
         request_path: "/v1/responses",
     },
+    ShieldCase {
+        agent: "agy",
+        origin_host: "antigravity.googleapis.com",
+        request_path: "/v1/responses",
+    },
 ];
 
 /// How the local backend frames the response it echoes back to the agent.

@@ -301,7 +301,8 @@ function getAhBinaryPath(): string {
 
   // 4. Cargo target directory (development). Honor CARGO_TARGET_DIR, which the
   // devshell relocates out of the worktree; fall back to the in-tree target.
-  const targetDir = process.env.CARGO_TARGET_DIR ?? join(__dirname, '..', '..', '..', '..', 'target');
+  const targetDir =
+    process.env.CARGO_TARGET_DIR ?? join(__dirname, '..', '..', '..', '..', 'target');
   const releaseBinary = join(targetDir, 'release', 'ah');
   const debugBinary = join(targetDir, 'debug', 'ah');
 

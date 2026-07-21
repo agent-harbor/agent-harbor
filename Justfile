@@ -4272,6 +4272,12 @@ test-mitm-gemini mode="ah":
 test-mitm-grok mode="ah":
     just test-mitm-agent grok "{{mode}}"
 
+# Manual AntiGravity MITM smoke test.
+test-mitm-agy mode="ah":
+    just test-mitm-agent agy "{{mode}}"
+
+
+
 # Manual Outbound Secret Shielding placeholder-format bake-off (needs a live model).
 # Compares candidate placeholder formats (neutral [AH_TKN_<hex>] vs typed vs
 # Unicode-delimited) for safety-filter refusal rate and placeholder-mangling

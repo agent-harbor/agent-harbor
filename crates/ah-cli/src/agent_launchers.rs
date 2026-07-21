@@ -2183,6 +2183,7 @@ mod tests {
         let gemini = request_capture_default_routes(AgentSoftware::Gemini);
         let opencode = request_capture_default_routes(AgentSoftware::Opencode);
         let grok = request_capture_default_routes(AgentSoftware::Grok);
+        let agy = request_capture_default_routes(AgentSoftware::AntiGravity);
 
         assert!(claude.iter().any(|route| route.starts_with("api.anthropic.com=")));
         assert!(codex.iter().any(|route| route.starts_with("api.openai.com=")));
@@ -2193,6 +2194,7 @@ mod tests {
         assert!(grok.iter().any(|route| route.starts_with("cli-chat-proxy.grok.com=")));
         assert!(grok.iter().any(|route| route.starts_with("api.x.ai=")));
         assert!(grok.iter().any(|route| route == "auth.x.ai=https://auth.x.ai"));
+        assert!(agy.iter().any(|route| route.starts_with("antigravity.googleapis.com=")));
     }
 
     #[test]

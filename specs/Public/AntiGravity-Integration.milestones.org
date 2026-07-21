@@ -5,7 +5,7 @@
   :next_steps: M1 — PoC Experimentation with LLM API Proxy & session artifact capture
   :last_updated: 2026-07-21
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
-  :current_milestone: M17
+  :current_milestone: M18
   :executive_summary: Full AntiGravity CLI (`agy`) parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
   :END:
 
@@ -434,22 +434,23 @@
 
 ** M17: Transparent MITM, LLM Request Capture, and AHR Event Fusion
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-07-21
    :depends_on: M5 M6 M8
    :END:
 
    Wire AntiGravity into production transparent monitoring for `event_fusion: full` timeline recording.
 
 *** Deliverables
-    - [ ] Add default request capture routes for AntiGravity inference endpoints.
-    - [ ] Select CA injection and TLS interpose policy for `agy`.
-    - [ ] Add AntiGravity to `transparent_capture_ahr.rs` and `secret_shield_matrix.rs`.
-    - [ ] Add `just test-mitm-agy` target.
+    - [X] Add default request capture routes for AntiGravity inference endpoints.
+    - [X] Select CA injection and TLS interpose policy for `agy`.
+    - [X] Add AntiGravity to `transparent_capture_ahr.rs` and `secret_shield_matrix.rs`.
+    - [X] Add `just test-mitm-agy` target.
 
 *** Verification
     - test_name: transparent_request_capture_ahr_matrix_agy
       description: Transparent capture AHR matrix includes agy shape and captures LlmRequest
-      status: pending
+      status: done
 
 ** M18: Full Credentials Management Parity
    :PROPERTIES:
