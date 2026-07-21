@@ -596,6 +596,12 @@ pub struct RoleConfig {
     /// for a request to be identified as belonging to this role.
     /// Used for sub-agent detection: sub-agents have different system prompts.
     pub prompt_contains: Option<String>,
+    /// When true, the LlmMockServer holds this role's responses until the
+    /// scenario has served an `interrupt_agent` turn (or a safety timeout
+    /// elapses). This keeps a disposable child provably live — not raced to
+    /// completion — when a parent agent cancels it, so the parent's
+    /// `interrupt_agent` manager-tool result is produced deterministically.
+    pub hold_until_interrupt: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
