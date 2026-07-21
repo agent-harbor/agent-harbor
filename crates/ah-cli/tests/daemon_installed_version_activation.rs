@@ -1158,7 +1158,13 @@ let
   };
   pkgs = rec {
     inherit lib;
-    stdenv = { hostPlatform = { isDarwin = false; isLinux = true; }; };
+    stdenv = {
+      hostPlatform = {
+        isDarwin = false;
+        isLinux = true;
+        isx86_64 = true;
+      };
+    };
     symlinkJoin = args: pkg args.name;
     runCommand = name: env: script: pkg name;
     writeShellScriptBin = name: script: pkg name;
