@@ -145,6 +145,12 @@ pub fn authorize_with(
 ///
 /// Convenience wrapper binding [`authorize_with`] to `std::env::var` and
 /// [`route_check_match_consume`]. This is what the ES handler calls per exec.
+///
+/// Gated `cfg(unix)` because it binds the unix-only concrete RPC
+/// [`route_check_match_consume`]; its sole caller is the macOS EndpointSecurity
+/// [`es`] handler. Cross-platform callers use [`authorize_with`] with an
+/// injected `route_check` instead.
+#[cfg(unix)]
 #[must_use]
 pub fn authorize(exec_path: &str, argv: &[String]) -> Decision {
     authorize_with(
