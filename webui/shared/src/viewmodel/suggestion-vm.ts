@@ -100,10 +100,16 @@ export interface SuggestionVMConfig {
 // Pure helpers (exported for View reuse / unit testing)
 // =============================================================================
 
-/** The attribution shown on a proposal card (`Alice (guest)`). */
+/**
+ * The attribution shown on a proposal card (`Alice (guest)`). When the proposal
+ * carries an org-context request `category`, it is surfaced as a trailing
+ * `(<category>)` suffix (`Alice (guest) (refactor)`).
+ */
 export function suggesterAttribution(suggestion: Suggestion): string {
   const kind = suggestion.suggesterKind ? ` (${suggestion.suggesterKind})` : '';
-  return `${suggestion.suggesterDisplay}${kind}`;
+  const category = suggestion.category?.trim();
+  const categorySuffix = category ? ` (${category})` : '';
+  return `${suggestion.suggesterDisplay}${kind}${categorySuffix}`;
 }
 
 /** Whether a proposal is still awaiting an approval decision. */

@@ -63,6 +63,15 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
     void props.revision?.();
   };
 
+  // Inline dismiss-reason composer state. When the approver clicks Dismiss, the
+  // card enters a "dismissing" mode for that proposal — revealing an optional
+  // reason `<textarea>` + confirm/cancel — instead of resolving immediately. The
+  // entered reason is passed to `vm.dismiss(id, reason)` on confirm. Only one
+  // proposal is in dismissing mode at a time; these signals are reactive on
+  // their own (no render tick needed).
+  const [dismissingId, setDismissingId] = createSignal<string | null>(null);
+  const [dismissReason, setDismissReason] = createSignal('');
+
   const suggestions = (): Suggestion[] => {
     gate();
     return props.vm.suggestions.filter(s => s.status === 'pending');
@@ -74,8 +83,21 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
     props.onResolved?.(id);
   }
 
-  async function dismiss(id: string): Promise<void> {
-    await props.vm.dismiss(id);
+  function beginDismiss(id: string): void {
+    setDismissReason('');
+    setDismissingId(id);
+  }
+
+  function cancelDismiss(): void {
+    setDismissingId(null);
+    setDismissReason('');
+  }
+
+  async function confirmDismiss(id: string): Promise<void> {
+    const trimmed = dismissReason().trim();
+    await props.vm.dismiss(id, trimmed.length > 0 ? trimmed : undefined);
+    setDismissingId(null);
+    setDismissReason('');
     bump();
     props.onResolved?.(id);
   }
@@ -107,9 +129,7 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
       >
         {/* Pending-count header (the approver-surface pending-proposal count). */}
         <div class="mb-2 flex items-center gap-2" data-testid="suggestion-pending-header">
-          <span class="text-xs font-bold tracking-wider text-cyan-300 uppercase">
-            Suggestions
-          </span>
+          <span class="text-xs font-bold tracking-wider text-cyan-300 uppercase">Suggestions</span>
           <SuggestionPendingBadge count={suggestions().length} />
         </div>
 
@@ -135,6 +155,7 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
               gate();
               return props.vm.canDecide(suggestion.id);
             };
+            const dismissing = (): boolean => dismissingId() === suggestion.id;
 
             return (
               <div
@@ -189,42 +210,55 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
                   </p>
                 </Show>
 
+                {/* Inline optional dismiss-reason composer (dismissing mode). */}
+                <Show when={dismissing()}>
+                  <div class="mb-3">
+                    <label
+                      class="mb-1 block text-xs font-medium tracking-wider text-muted uppercase"
+                      for={`suggestion-dismiss-reason-${suggestion.id}`}
+                    >
+                      Reason (optional)
+                    </label>
+                    <textarea
+                      id={`suggestion-dismiss-reason-${suggestion.id}`}
+                      value={dismissReason()}
+                      disabled={submitting()}
+                      onInput={e => setDismissReason(e.currentTarget.value)}
+                      rows={2}
+                      placeholder="Why is this being dismissed?"
+                      class="w-full resize-none rounded border border-red-500/40 bg-transparent p-2 text-sm text-primary outline-none placeholder-muted focus:border-red-400"
+                      data-testid="suggestion-dismiss-reason"
+                      aria-label="Dismiss reason (optional)"
+                    />
+                  </div>
+                </Show>
+
                 {/* Actions. */}
                 <div class="flex flex-wrap gap-2" data-testid="suggestion-actions">
-                  <Show
-                    when={editing()}
-                    fallback={
-                      <>
-                        <button
-                          type="button"
-                          disabled={!canDecide()}
-                          onClick={() => void approve(suggestion.id)}
-                          class="cursor-pointer rounded-lg border border-green-500/40 bg-green-500/20 px-3 py-1.5 text-sm font-medium text-green-300 transition-colors hover:bg-green-500/30 disabled:cursor-not-allowed disabled:opacity-50"
-                          data-testid="suggestion-approve"
-                        >
-                          {submitting() ? 'Approving…' : 'Approve'}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={!canDecide()}
-                          onClick={() => beginEdit(suggestion.id)}
-                          class="cursor-pointer rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm font-medium text-secondary transition-colors hover:text-primary disabled:cursor-not-allowed disabled:opacity-50"
-                          data-testid="suggestion-edit"
-                        >
-                          Edit
-                        </button>
-                        <button
-                          type="button"
-                          disabled={!canDecide()}
-                          onClick={() => void dismiss(suggestion.id)}
-                          class="cursor-pointer rounded-lg border border-red-500/40 bg-red-500/20 px-3 py-1.5 text-sm font-medium text-red-300 transition-colors hover:bg-red-500/30 disabled:cursor-not-allowed disabled:opacity-50"
-                          data-testid="suggestion-dismiss"
-                        >
-                          Dismiss
-                        </button>
-                      </>
-                    }
-                  >
+                  {/* Dismissing: confirm/cancel the inline reason composer. */}
+                  <Show when={dismissing()}>
+                    <button
+                      type="button"
+                      disabled={!canDecide()}
+                      onClick={() => void confirmDismiss(suggestion.id)}
+                      class="cursor-pointer rounded-lg border border-red-500/40 bg-red-500/20 px-3 py-1.5 text-sm font-medium text-red-300 transition-colors hover:bg-red-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+                      data-testid="suggestion-dismiss-confirm"
+                    >
+                      {submitting() ? 'Dismissing…' : 'Confirm dismiss'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={submitting()}
+                      onClick={() => cancelDismiss()}
+                      class="cursor-pointer rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm font-medium text-secondary transition-colors hover:text-primary disabled:cursor-not-allowed disabled:opacity-50"
+                      data-testid="suggestion-dismiss-cancel"
+                    >
+                      Cancel
+                    </button>
+                  </Show>
+
+                  {/* Editing: approve-edit / cancel. */}
+                  <Show when={editing() && !dismissing()}>
                     <button
                       type="button"
                       disabled={!canDecide()}
@@ -241,6 +275,37 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
                       data-testid="suggestion-edit-cancel"
                     >
                       Cancel
+                    </button>
+                  </Show>
+
+                  {/* Idle: approve / edit / dismiss. */}
+                  <Show when={!editing() && !dismissing()}>
+                    <button
+                      type="button"
+                      disabled={!canDecide()}
+                      onClick={() => void approve(suggestion.id)}
+                      class="cursor-pointer rounded-lg border border-green-500/40 bg-green-500/20 px-3 py-1.5 text-sm font-medium text-green-300 transition-colors hover:bg-green-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+                      data-testid="suggestion-approve"
+                    >
+                      {submitting() ? 'Approving…' : 'Approve'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canDecide()}
+                      onClick={() => beginEdit(suggestion.id)}
+                      class="cursor-pointer rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm font-medium text-secondary transition-colors hover:text-primary disabled:cursor-not-allowed disabled:opacity-50"
+                      data-testid="suggestion-edit"
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canDecide()}
+                      onClick={() => beginDismiss(suggestion.id)}
+                      class="cursor-pointer rounded-lg border border-red-500/40 bg-red-500/20 px-3 py-1.5 text-sm font-medium text-red-300 transition-colors hover:bg-red-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+                      data-testid="suggestion-dismiss"
+                    >
+                      Dismiss
                     </button>
                   </Show>
                 </div>

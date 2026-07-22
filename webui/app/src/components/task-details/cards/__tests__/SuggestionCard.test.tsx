@@ -186,7 +186,7 @@ describe('Session-Sharing M9: SuggestionCard approver surface', () => {
     await waitFor(() => expect(screen.queryByTestId('suggestion-item')).toBeNull());
   });
 
-  it('Dismiss resolves the proposal without delivering and removes the card', async () => {
+  it('Dismiss opens the inline reason composer, and the entered reason reaches dismiss()', async () => {
     const { calls, dismissSuggestion } = makeDismisserSpy();
     const vm = new SuggestionVM({
       sessionId: 'sess-1',
@@ -196,16 +196,99 @@ describe('Session-Sharing M9: SuggestionCard approver surface', () => {
 
     render(() => <SuggestionCard vm={vm} />);
 
+    // Clicking Dismiss must NOT resolve immediately — it reveals the reason
+    // composer (confirm/cancel) and delivers nothing yet.
     fireEvent.click(screen.getByTestId('suggestion-dismiss'));
+    expect(calls.length).toBe(0);
+
+    const reasonInput = (await screen.findByTestId(
+      'suggestion-dismiss-reason',
+    )) as HTMLTextAreaElement;
+    expect(reasonInput).toBeTruthy();
+    expect(screen.getByTestId('suggestion-dismiss-confirm')).toBeTruthy();
+    expect(screen.getByTestId('suggestion-dismiss-cancel')).toBeTruthy();
+
+    // Enter a reason and confirm — the reason must flow through to dismiss().
+    fireEvent.input(reasonInput, { target: { value: 'out of scope for this task' } });
+    fireEvent.click(screen.getByTestId('suggestion-dismiss-confirm'));
 
     await waitFor(() => expect(calls.length).toBe(1));
     expect(calls[0]).toEqual({
       sessionId: 'sess-1',
       suggestionId: 'sug-dismiss',
-      reason: undefined,
+      reason: 'out of scope for this task',
     });
     await waitFor(() => expect(screen.queryByTestId('suggestion-item')).toBeNull());
     expect(vm.hasPending).toBe(false);
+  });
+
+  it('Confirming dismiss with an empty reason passes reason=undefined', async () => {
+    const { calls, dismissSuggestion } = makeDismisserSpy();
+    const vm = new SuggestionVM({
+      sessionId: 'sess-1',
+      initialSuggestions: [suggestion({ id: 'sug-noreason' })],
+      dismissSuggestion,
+    });
+
+    render(() => <SuggestionCard vm={vm} />);
+
+    fireEvent.click(screen.getByTestId('suggestion-dismiss'));
+    await screen.findByTestId('suggestion-dismiss-reason');
+    fireEvent.click(screen.getByTestId('suggestion-dismiss-confirm'));
+
+    await waitFor(() => expect(calls.length).toBe(1));
+    expect(calls[0]).toEqual({
+      sessionId: 'sess-1',
+      suggestionId: 'sug-noreason',
+      reason: undefined,
+    });
+  });
+
+  it('Cancelling the dismiss composer closes it and delivers nothing', async () => {
+    const { calls, dismissSuggestion } = makeDismisserSpy();
+    const vm = new SuggestionVM({
+      sessionId: 'sess-1',
+      initialSuggestions: [suggestion({ id: 'sug-cancel' })],
+      dismissSuggestion,
+    });
+
+    render(() => <SuggestionCard vm={vm} />);
+
+    fireEvent.click(screen.getByTestId('suggestion-dismiss'));
+    await screen.findByTestId('suggestion-dismiss-reason');
+    fireEvent.click(screen.getByTestId('suggestion-dismiss-cancel'));
+
+    // Composer gone, proposal still pending, dismisser never called.
+    await waitFor(() => expect(screen.queryByTestId('suggestion-dismiss-reason')).toBeNull());
+    expect(calls.length).toBe(0);
+    expect(screen.getByTestId('suggestion-dismiss')).toBeTruthy();
+    expect(vm.hasPending).toBe(true);
+  });
+
+  it('renders the (<category>) suffix on the attribution line when category is present', () => {
+    const vm = new SuggestionVM({
+      sessionId: 'sess-1',
+      initialSuggestions: [
+        suggestion({ id: 'sug-cat', suggesterDisplay: 'Bob', category: 'refactor' }),
+      ],
+    });
+
+    render(() => <SuggestionCard vm={vm} />);
+
+    const attribution = screen.getByTestId('suggestion-suggester').textContent ?? '';
+    expect(attribution).toContain('Bob');
+    expect(attribution).toContain('(refactor)');
+  });
+
+  it('omits the category suffix when the proposal has no category', () => {
+    const vm = new SuggestionVM({
+      sessionId: 'sess-1',
+      initialSuggestions: [suggestion({ id: 'sug-nocat', suggesterDisplay: 'Bob' })],
+    });
+
+    render(() => <SuggestionCard vm={vm} />);
+
+    expect(screen.getByTestId('suggestion-suggester').textContent).not.toContain('(refactor)');
   });
 
   it('re-reads the poll-driven revision to render newly-arrived proposals in place', async () => {
