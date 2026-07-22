@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: The research behind CU0 was executed live on macOS (Cursor 3.11.13 + cursor-agent unstable-2026-04-08; see Cursor-Launcher.md): the prompt deeplink handler was read from the bundled cursor-deeplink extension source — it supports an undocumented workspace=<basename> routing parameter but silently falls back to the CURRENT window on no-match, enforces a ~10 kB URL cap, and content-filters prompts (any ".env" mention is rejected), and it only PRE-FILLS the composer, never submits. cursor-agent's backend is hardcoded to https://api2.cursor.sh with no discovered override, so hermetic LLM-proxy testing is not directly available; observe-only TLS capture per LLM-Request-Capture.md plus contract tests is the plan. CU0 remains open to turn these findings into committed spike scripts + fixtures and to answer the deeplink-to---user-data-dir-instance and headless-vs-GUI session-sharing questions. The GUI prompt-submit path depends on the Computer-Use (`ah desktop`) primitive; CU2 is sequenced after the required Computer-Use milestones are usable. Shared GUI-IDE requirements (branch-exec composition, window isolation, desktop-automation submit) are specced once in Antigravity-Launcher.md and bind both launchers.
   :last_updated: 2026-07-13
-  :current_milestone: CU0
+  :current_milestone: CU6
   :executive_summary: Planned. Integrate Cursor as a launchable Agent Harbor agent with two adapters. GUI path: `ah branch create --exec -- ah cursor "<prompt>"` opens a FRESH Cursor window on the branch workspace (never a pre-existing window), pre-fills the agent prompt via the official cursor:// deeplink (which by security design never auto-executes), verifies window + composer content through the accessibility tree, and performs the final submit through AH desktop automation (`ah desktop`, Computer-Use.md). Headless path: the official cursor-agent CLI (--workspace, stream-json output, --resume) as the fully programmable adapter whose sessions can later be picked up interactively. Backend is Cursor's proprietary api2.cursor.sh (no override found), so testing combines contract tests (deeplink construction, stream-json fixtures, fake cursor-agent) with gated observe-only TLS capture asserting the starting prompt reaches Cursor's backend.
   :END:
 
@@ -68,7 +68,7 @@
 
 ** CU1: GUI Launch & Window Isolation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: CU0
    :complexity: medium
    :END:
@@ -113,7 +113,7 @@
 
 ** CU2: Prompt Handover — Deeplink Prefill + Desktop-Automation Submit
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: CU1
    :complexity: medium
    :END:
