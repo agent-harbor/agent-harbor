@@ -511,10 +511,10 @@ Extra into the registry directory or adding it to the offered set;
 
 Refreshing the catalog is **one subsystem of the general, admin-gated
 server-configuration reload** — it is not a marketplace-specific RPC. The
-general reload is **`POST /api/v1/admin/reload`** (CLI `ah admin reload
+general reload is **`POST /api/v1/config/reload`** (CLI `ah config reload
 [--subsystem marketplace]`), specified in
-[API.md → Admin Config Reload](./REST-Service/API.md) and
-[CLI.md → `ah admin reload`](./CLI.md). It re-reads server configuration
+[API.md → Config Reload](./REST-Service/API.md) and
+[CLI.md → `ah config reload`](./CLI.md). It re-reads server configuration
 **without a server restart** and reports **per-subsystem effects**. The
 **`marketplace` subsystem's contribution** re-scans the signed registry and
 re-reads the offered set and returns the new catalog plus a **diff**

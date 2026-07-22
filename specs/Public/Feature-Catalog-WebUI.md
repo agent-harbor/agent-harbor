@@ -110,8 +110,8 @@ unified model.
   `[[ui_plugins]]` under the **one install path**; the installed Extra then
   appears in the effective default set and (for UI-plugin Extras) renders into
   the WebUI surfaces the Plugin Framework defines.
-- An admin reloads the offered catalog live via the general admin config reload
-  (`POST /api/v1/admin/reload`, its `marketplace` subsystem); the browse view
+- An admin reloads the offered catalog live via the general admin-gated config
+  reload (`POST /api/v1/config/reload`, its `marketplace` subsystem); the browse view
   reflects the added/removed diff without a server restart.
 
 ### Per-Extra Options Editor (schema-driven form)

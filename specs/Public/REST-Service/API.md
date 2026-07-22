@@ -4213,17 +4213,20 @@ inspected):
   (signed registry + admin-managed offered set), each entry surfacing its
   declared capabilities and credential scopes (the audit surface).
 
-The offered catalog is **refreshed by the general admin config reload** (below),
+The offered catalog is **refreshed by the general config reload** (below),
 not a marketplace-specific RPC.
 
-#### Admin Config Reload
+#### Config Reload
 
-- `POST /api/v1/admin/reload` → **admin-gated.** Trigger a general, hot
+- `POST /api/v1/config/reload` → **admin-gated.** Trigger a general, hot
   server-configuration reload **without a server restart**. By default it
   reloads every reloadable subsystem; an optional body/query selects a subset.
   The response reports the per-subsystem effects. A non-admin or unauthenticated
   caller is refused (and audit-logged), mirroring the `publication.approve` gate
-  posture.
+  posture. This endpoint establishes the `/api/v1/config/*` namespace — there is
+  no pre-existing general server-config REST surface (`/api/v1/user/preferences`
+  is per-user preferences and `/api/onboard/*` is the setup wizard, neither a
+  server-config reload) — mirroring the CLI `ah config reload`.
 
   Request (optional — omit to reload all subsystems):
 
