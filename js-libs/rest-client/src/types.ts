@@ -2829,6 +2829,41 @@ export interface OrgDeletionJob {
 }
 
 // =============================================================================
+// Org/People/Grants Configuration Fragment (Configuration-System Reform CFG5)
+// =============================================================================
+
+/**
+ * The org/team `org` configuration fragment (roles, people, grants) as returned
+ * by `GET|PUT /api/v1/orgs/:org_id/config/org-fragment`. Mirrors the Rust
+ * `OrgFragmentResponse`. The `org` subtree is the typed `[org]` configuration
+ * (kebab-case keys on the wire, e.g. `ah-user-ids`), and `version` drives the
+ * editor's optimistic concurrency.
+ */
+export interface OrgConfigFragment {
+  /** The stored `org` configuration subtree (empty object when never written). */
+  org: Record<string, unknown>;
+  /** Optimistic-concurrency version; `0` when the fragment is absent. */
+  version: number;
+  /** The pinned dotted keys the fragment carries (`["org"]` once written). */
+  enforced: string[];
+  /** The principal (user id) that last wrote the fragment, if any. */
+  updatedBy?: string;
+  /** RFC-3339 UTC timestamp of the last write, if any. */
+  updatedAt?: string;
+}
+
+/**
+ * The write body for the org-fragment editor (`PutOrgFragmentRequest`). The
+ * `expectedVersion` guard rejects a stale write with 409 Conflict.
+ */
+export interface PutOrgConfigFragmentRequest {
+  /** The desired `org` configuration subtree. */
+  org: Record<string, unknown>;
+  /** The `version` the editor last read (optimistic concurrency). */
+  expectedVersion?: number;
+}
+
+// =============================================================================
 // Admin Panel Types (M12)
 // =============================================================================
 

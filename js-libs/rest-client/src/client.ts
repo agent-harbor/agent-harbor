@@ -118,10 +118,12 @@ import type {
   MintByoExecutorTokenResponse,
   ManagerVoiceDescriptorsResponse,
   MilestoneProgressResponse,
+  OrgConfigFragment,
   OrgDeletionJob,
   OrgMember,
   OrgResponse,
   OrgSettings,
+  PutOrgConfigFragmentRequest,
   PaymentMethod,
   PlanInfo,
   PortalSessionResponse,
@@ -1750,6 +1752,44 @@ export class ApiClient {
   async getOrgDeletionStatus(orgId: string, jobId: string): Promise<OrgDeletionJob> {
     return this.requestWithCookies(
       `/orgs/${encodeURIComponent(orgId)}/deletion/${encodeURIComponent(jobId)}`,
+    );
+  }
+
+  // ===========================================================================
+  // Org/People/Grants Configuration Fragment (Configuration-System Reform CFG5)
+  // ===========================================================================
+
+  /**
+   * Reads the org/team `org` configuration fragment (roles/people/grants) for the
+   * commercial org-fragment editor. Cookie-session + CSRF transport (a safe GET,
+   * so no CSRF token is needed). Admin-gated + org-scoped server-side.
+   *
+   * @param orgId - Organization ID
+   * @returns The `org` subtree plus its optimistic-concurrency `version`.
+   */
+  async getOrgConfigFragment(orgId: string): Promise<OrgConfigFragment> {
+    return this.requestWithCookies(
+      `/orgs/${encodeURIComponent(orgId)}/config/org-fragment`,
+    );
+  }
+
+  /**
+   * Validates + writes the org/team `org` configuration fragment. The server
+   * validates against the org schema, enforces optimistic concurrency via
+   * `expectedVersion` (a mismatch is rejected 409 Conflict), pins the `org.*`
+   * keys at the org/team layer, records `updatedBy`, and audits the edit.
+   *
+   * @param orgId - Organization ID
+   * @param body - The desired `org` subtree + the version last read.
+   * @returns The persisted fragment (bumped `version`).
+   */
+  async putOrgConfigFragment(
+    orgId: string,
+    body: PutOrgConfigFragmentRequest,
+  ): Promise<OrgConfigFragment> {
+    return this.requestWithCookies(
+      `/orgs/${encodeURIComponent(orgId)}/config/org-fragment`,
+      { method: 'PUT', body: JSON.stringify(body) },
     );
   }
 

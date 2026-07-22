@@ -263,37 +263,76 @@
 
 ** CFG5: Commercial-WebUI org/people/grants projection
    :PROPERTIES:
-   :status: planned
+   :status: in-progress
    :depends_on: CFG3 CFG4
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Add typed platform-API endpoints (in the `platform/` submodule) to read
+    - [X] Add typed platform-API endpoints (in the `platform/` submodule) to read
       and write the org/team `org` fragment (roles/people/grants), validating
       against the org schema, enforcing optimistic concurrency (`version`),
       recording `updated_by`, and pinning the `org.*` keys at the org/team
       layer.
-    - [ ] Add a platform capability flag (e.g. `orgAccess`) surfaced by the
+      (New `platform/crates/ah-platform-api/src/org_config_handlers.rs`:
+      `GET|PUT /api/v1/orgs/:org_id/config/org-fragment`, admin-gated + org-scoped
+      via `require_permission_for_user(AdminOrg)`. The PUT deserializes the `org`
+      subtree into `ah_config_types::org::OrgConfig` (rejects off-schema with 400),
+      rejects a stale `expectedVersion` with 409, upserts the org/team `org`
+      fragment through `ah_local_db::ConfigFragmentsStore` with `enforced=["org"]`
+      (pins the whole `org.*` subtree) and `updated_by`. Mounted via
+      `org_config_router()` in `platform_router`. New cross-workspace dep on
+      `ah-config-types`.)
+    - [X] Add a platform capability flag (e.g. `orgAccess`) surfaced by the
       capabilities endpoint; wire the platform-contract import seam and an OSS
       upgrade stub.
-    - [ ] Build the SolidJS org/people/grants editor under `platform/src/settings/`
+      (`orgAccess` added to `ah_platform_api::capabilities::PlatformCapabilities`
+      (false in `local()`, in `all_features_disabled()`) and to the served
+      `ah_rest_server` `PlatformCapabilitiesResponse` (false in local, true in
+      platform mode) and the WebUI `PlatformCapabilities` TS interface. OSS stub:
+      `js-libs/platform-contract/src/settings/index.tsx` exports a non-throwing
+      `OrgConfigEditorPage` fallback for the absent-submodule matrix.)
+    - [X] Build the SolidJS org/people/grants editor under `platform/src/settings/`
       gated behind `<PlatformOnly feature="orgAccess">`; the OSS WebUI shows the
       stub.
-    - [ ] Audit-log fragment edits.
+      (`platform/src/settings/OrgConfigEditorPage.tsx` + `viewmodel/org-config-vm.ts`
+      (pure wire↔row conversion + validation) + barrel export + story. Route shell
+      `webui/app/src/routes/portal/org-config.tsx` wraps it in
+      `<PlatformOnly feature="orgAccess">`; nav item added with `requires:
+      'orgAccess'`; rest-client `getOrgConfigFragment`/`putOrgConfigFragment`
+      methods + types added.)
+    - [X] Audit-log fragment edits.
+      (`audit_org_fragment_edit` appends `org_config_fragment_updated` to the
+      immutable `admin_audit_log` on every successful write.)
 
 *** Verification
     - test_name: test_org_fragment_endpoints_read_write_and_pin
       description: The platform endpoints read/write only the org/team `org` fragment, validate the schema, bump version, and pin org.* keys.
-      status: pending
+      status: passing
+      file: platform/crates/ah-platform-api/tests/org_config_integration.rs
 
     - test_name: test_org_access_capability_gates_route
       description: With platform mode off, the org-access capability is false and the org editor route/endpoints are unavailable (OSS stub shown).
-      status: pending
+      status: passing
+      file: platform/crates/ah-platform-api/tests/org_config_integration.rs
 
     - test_name: e2e_webui_org_editor_edits_org_grants
       description: Editing roles/people/grants in the commercial WebUI updates the org/team `org` fragment and changes resolved authority.
       status: pending
+      file: webui/e2e-tests/tests/org-config-editor.spec.ts
+      note: >-
+        Implemented as a Playwright spec that drives the real SSR-served
+        `/portal/org-config` route (the `OrgConfigEditorPage` via the
+        `@agent-harbor/platform-contract/settings` seam) against a stateful
+        `page.route` org-fragment backend, asserting an edit of roles/people bumps
+        the fragment version and pins `org`. Left PENDING: the full browser E2E
+        needs the SSR servers + the yarn-PnP/nix dev shell, which was not runnable
+        in the implementation budget. A pure viewmodel unit test
+        `platform/src/viewmodel/__tests__/org-config-vm.test.ts` exercising the same
+        edit→wire round-trip + validation is provided but was NOT observed green
+        either — the `vitest` binary is not resolvable outside the yarn-PnP/nix dev
+        shell, which was not available in-budget. The must-pass Rust endpoint +
+        capability tests ARE observed green.
 
 ** CFG6: Explainability and conformance across database scopes
    :PROPERTIES:

@@ -67,6 +67,12 @@ pub struct PlatformCapabilitiesResponse {
     /// Whether operator-supplied executor enrollment and task placement is available.
     #[serde(rename = "byoExecutors")]
     pub byo_executors: bool,
+    /// Whether the commercial org/people/grants configuration editor is available
+    /// (Configuration-System-Reform CFG5). Gates the SolidJS org-fragment editor
+    /// (`<PlatformOnly feature="orgAccess">`) and its read/write endpoints. `false`
+    /// in local / OSS mode, where the WebUI shows the upgrade stub.
+    #[serde(rename = "orgAccess")]
+    pub org_access: bool,
     /// Whether server-side PDF conversation export is configured
     #[serde(rename = "pdfExport")]
     pub pdf_export: bool,
@@ -89,6 +95,7 @@ pub async fn get_capabilities(State(state): State<AppState>) -> Json<PlatformCap
             teams: false,
             managed_executors: false,
             byo_executors: false,
+            org_access: false,
             pdf_export: state.pdf_renderer.is_some(),
             sharing: SharingCapabilities::from_config(&config.sharing),
         });
@@ -107,6 +114,10 @@ pub async fn get_capabilities(State(state): State<AppState>) -> Json<PlatformCap
         teams: true,
         managed_executors: config.platform.managed_executor_enabled,
         byo_executors: config.platform.byo_executor_enabled,
+        // The org/people/grants editor is available whenever platform mode is on
+        // (it edits the org/team `org` configuration fragment, which the hosted
+        // and self-hosted planes both back).
+        org_access: true,
         pdf_export: state.pdf_renderer.is_some(),
         sharing: SharingCapabilities::from_config(&config.sharing),
     })

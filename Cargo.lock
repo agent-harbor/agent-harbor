@@ -2454,6 +2454,7 @@ version = "0.0.1"
 dependencies = [
  "ah-auth",
  "ah-billing",
+ "ah-config-types",
  "ah-local-db",
  "ah-vault-sync",
  "async-trait",

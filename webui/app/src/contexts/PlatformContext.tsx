@@ -25,6 +25,19 @@ export interface PlatformCapabilities {
   managedExecutors: boolean;
   /** Whether operator-supplied executor enrollment and placement is available. */
   byoExecutors?: boolean;
+  /**
+   * Whether the commercial org/people/grants configuration editor is available
+   * (Configuration-System-Reform CFG5). Gates the org-fragment editor
+   * (`<PlatformOnly feature="orgAccess">`) that reads/writes the org/team `org`
+   * configuration fragment through the platform REST endpoints. Depends on the
+   * database configuration source + admin plane that exist only in a platform
+   * deployment, so the flag is absent — defaulting to `false` — in open-source
+   * builds, where the editor route shows the upgrade stub.
+   *
+   * Optional so open-source capability payloads (which omit it) type-check; a
+   * missing flag is treated exactly like `false` by every consumer.
+   */
+  orgAccess?: boolean;
   pdfExport: boolean;
   /**
    * Whether the commercial (platform-only) analytics views are available
