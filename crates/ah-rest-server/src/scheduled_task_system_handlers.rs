@@ -64,8 +64,7 @@ impl SystemTaskHandler for AuditLogReapHandler {
         }
         let retention_days = audit_log_reap_payload_retention_days(task_payload_json);
         let now = Utc::now();
-        match audit_log_reap_run_for_tenant(&self.pool, &task.org_id, retention_days, now).await
-        {
+        match audit_log_reap_run_for_tenant(&self.pool, &task.org_id, retention_days, now).await {
             Ok(stats) => {
                 let metadata = serde_json::json!({
                     "kind": "system.audit_log_reap",

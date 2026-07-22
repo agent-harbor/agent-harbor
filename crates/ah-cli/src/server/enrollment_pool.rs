@@ -1202,8 +1202,7 @@ async fn derive_hello_identity(entry: &EnrollmentEntry) -> HelloIdentity {
             Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
                 Ok(v) => {
                     let vm_id = v.get("vm_id").and_then(|s| s.as_str()).map(|s| s.to_string());
-                    let org_id =
-                        v.get("org_id").and_then(|s| s.as_str()).map(|s| s.to_string());
+                    let org_id = v.get("org_id").and_then(|s| s.as_str()).map(|s| s.to_string());
                     let project_id =
                         v.get("project_id").and_then(|s| s.as_str()).map(|s| s.to_string());
                     if let (Some(vm_id), Some(org_id)) = (vm_id, org_id) {
@@ -1773,14 +1772,8 @@ pub mod production_connector {
             .filter(|value| !value.is_empty())
             .context("cannot remove bootstrap token before authoritative tenant is persisted")?;
         let project_id = parsed.get("project_id").and_then(serde_json::Value::as_str);
-        persist_authoritative_bootstrap_identity(
-            bootstrap_path,
-            &parsed,
-            org_id,
-            project_id,
-            false,
-        )
-        .await
+        persist_authoritative_bootstrap_identity(bootstrap_path, &parsed, org_id, project_id, false)
+            .await
     }
 
     /// LR4 JWT redemption: read the BI2-staged bootstrap payload,

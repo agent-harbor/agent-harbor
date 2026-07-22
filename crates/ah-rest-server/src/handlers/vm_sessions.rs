@@ -1183,8 +1183,7 @@ async fn verify_parent_session_ownership(
         let deadline = started + PARENT_SESSION_LOCAL_MATERIAL_WAIT;
         while Instant::now() < deadline {
             tokio::time::sleep(PARENT_SESSION_LOCAL_MATERIAL_POLL_INTERVAL).await;
-            if parent_session_ownership_visible(state, org_id, parent_id, allow_unscoped).await?
-            {
+            if parent_session_ownership_visible(state, org_id, parent_id, allow_unscoped).await? {
                 debug!(
                     parent_session_id = %parent_id,
                     org_id = %org_id,

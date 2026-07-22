@@ -183,10 +183,7 @@ fn make_new_template(org_id: &str) -> NewWorkspaceTemplate {
 async fn seed_agent(pool: &sqlx::AnyPool, org_id: &str) -> String {
     let store = DelegatedAgentsStore::new(pool);
     let template = store.create_template(&make_new_template(org_id)).await.expect("tpl");
-    let agent = store
-        .create_agent(&make_new_agent(org_id, &template.id))
-        .await
-        .expect("agent");
+    let agent = store.create_agent(&make_new_agent(org_id, &template.id)).await.expect("agent");
     agent.id
 }
 

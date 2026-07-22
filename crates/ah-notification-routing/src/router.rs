@@ -480,8 +480,7 @@ impl BasicNotificationRouter {
                     let _ = self.awaiters.resolve(notif.id, resolved);
                     let _ = delivery_id; // touch for the future logger
                     // Parent is now Completed via record_response.
-                    if let Some(fresh) =
-                        self.store.get_notification(&self.org_id, notif.id).await?
+                    if let Some(fresh) = self.store.get_notification(&self.org_id, notif.id).await?
                     {
                         return Ok(fresh);
                     }
@@ -519,9 +518,7 @@ impl BasicNotificationRouter {
         } else {
             NotificationState::Failed
         };
-        self.store
-            .update_notification_state(&self.org_id, notif.id, next_state)
-            .await?;
+        self.store.update_notification_state(&self.org_id, notif.id, next_state).await?;
         notif.state = next_state;
 
         if any_success {
@@ -644,11 +641,7 @@ impl NotificationRouter for BasicNotificationRouter {
                 // TTL reaper will also do this; we're racing it).
                 let _ = self
                     .store
-                    .update_notification_state(
-                        &self.org_id,
-                        notif.id,
-                        NotificationState::Expired,
-                    )
+                    .update_notification_state(&self.org_id, notif.id, NotificationState::Expired)
                     .await;
                 Err(RouterError::Timeout(notif.id))
             }
@@ -722,9 +715,7 @@ impl BasicNotificationRouter {
         } else {
             NotificationState::Failed
         };
-        self.store
-            .update_notification_state(&self.org_id, notif.id, next_state)
-            .await?;
+        self.store.update_notification_state(&self.org_id, notif.id, next_state).await?;
         if any_success {
             Ok(())
         } else {
@@ -791,8 +782,7 @@ impl BasicNotificationRouter {
         &self,
         correlation_id: &str,
     ) -> Result<Option<uuid::Uuid>, RouterError> {
-        let Some(notif) =
-            self.store.find_live_by_correlation(&self.org_id, correlation_id).await?
+        let Some(notif) = self.store.find_live_by_correlation(&self.org_id, correlation_id).await?
         else {
             return Ok(None);
         };
@@ -1101,8 +1091,7 @@ pub async fn publish_with(
     org_id: &str,
     body: NewNotification,
 ) -> Result<Notification, RouterError> {
-    let router =
-        BasicNotificationRouter::new(store.clone(), registry.clone(), org_id.to_string());
+    let router = BasicNotificationRouter::new(store.clone(), registry.clone(), org_id.to_string());
     router.publish(body).await
 }
 

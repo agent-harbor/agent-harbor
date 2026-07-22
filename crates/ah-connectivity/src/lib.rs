@@ -606,10 +606,8 @@ impl QuicSession {
         &self,
         message: &control_messages::ControlMessage,
     ) -> Result<(), control_messages::TenantValidationError> {
-        let session_tenant = self
-            .org_id
-            .as_ref()
-            .ok_or(control_messages::TenantValidationError::Missing)?;
+        let session_tenant =
+            self.org_id.as_ref().ok_or(control_messages::TenantValidationError::Missing)?;
 
         message.validate_tenant(session_tenant)
     }

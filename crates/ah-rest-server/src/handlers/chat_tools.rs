@@ -213,9 +213,7 @@ pub async fn get_user(
         .await
         .map_err(|e| ServerError::Internal(format!("chat_bindings lookup: {e}")))?
         .filter(|b| b.is_active());
-    let ah_binding_status = binding.map(|b| AhBindingStatus {
-        org_id: b.org_id,
-    });
+    let ah_binding_status = binding.map(|b| AhBindingStatus { org_id: b.org_id });
 
     Ok(Json(GetUserResponse {
         user,
@@ -311,9 +309,7 @@ pub async fn list_room_members(
             .await
             .map_err(|e| ServerError::Internal(format!("chat_bindings lookup: {e}")))?
             .filter(|b| b.is_active());
-        let ah_binding_status = binding.map(|b| AhBindingStatus {
-            org_id: b.org_id,
-        });
+        let ah_binding_status = binding.map(|b| AhBindingStatus { org_id: b.org_id });
         members.push(RoomMemberView {
             platform_user_id,
             username: user_view.username,

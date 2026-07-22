@@ -2751,11 +2751,7 @@ fn append_legacy_recording_sessions(
         return;
     }
     let org_id = tenant_id_string(tenant_ctx);
-    if filters
-        .org_id
-        .as_deref()
-        .is_some_and(|filter_tenant| filter_tenant != org_id)
-    {
+    if filters.org_id.as_deref().is_some_and(|filter_tenant| filter_tenant != org_id) {
         return;
     }
 

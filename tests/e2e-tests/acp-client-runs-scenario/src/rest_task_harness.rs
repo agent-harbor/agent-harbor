@@ -220,12 +220,7 @@ pub struct ParticipantIdentity {
 /// Mint an HS256 JWT the REAL tenant middleware will validate, carrying the
 /// participant's `sub`, `org_id`, and `roles` claims. Mirrors the server's
 /// `create_test_token` HS256 encode (`ah-rest-server/src/auth.rs`).
-fn mint_participant_jwt(
-    secret: &str,
-    sub: &str,
-    roles: &[String],
-    org_id: &str,
-) -> Result<String> {
+fn mint_participant_jwt(secret: &str, sub: &str, roles: &[String], org_id: &str) -> Result<String> {
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1519,8 +1514,7 @@ impl RestTaskHarness {
         let secret = self.jwt_secret.as_deref().context(
             "participant_client requires multi-participant auth (set multi_participant_auth)",
         )?;
-        let tenant =
-            self.org_id.as_deref().context("participant_client requires a org_id")?;
+        let tenant = self.org_id.as_deref().context("participant_client requires a org_id")?;
         let ident = self
             .participants
             .get(participant_id)

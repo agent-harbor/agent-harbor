@@ -392,10 +392,7 @@ pub async fn update_workspace_template(
         Ok(None) => return not_found_for("workspace_template", &id),
         Err(e) => return db_error(e),
     }
-    match store(&state)
-        .update_template(&id, tenant_ctx.org_id().as_str(), &patch)
-        .await
-    {
+    match store(&state).update_template(&id, tenant_ctx.org_id().as_str(), &patch).await {
         Ok(template) => (
             StatusCode::OK,
             Json(serde_json::to_value(template).unwrap()),

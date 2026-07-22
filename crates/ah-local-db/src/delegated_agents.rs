@@ -831,11 +831,7 @@ impl<'a> DelegatedAgentsStore<'a> {
             .ok_or_else(|| Error::generic("workspace template missing right after insert"))
     }
 
-    pub async fn get_template(
-        &self,
-        id: &str,
-        org_id: &str,
-    ) -> Result<Option<WorkspaceTemplate>> {
+    pub async fn get_template(&self, id: &str, org_id: &str) -> Result<Option<WorkspaceTemplate>> {
         validate_tenant_id(org_id)?;
         let row = sqlx::query(
             r#"

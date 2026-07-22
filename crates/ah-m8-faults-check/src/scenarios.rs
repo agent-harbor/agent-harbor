@@ -1496,10 +1496,7 @@ pub async fn cross_tenant_attack_matrix(url: &str) -> anyhow::Result<()> {
         got.org_id,
         got.team_id
     );
-    anyhow::ensure!(
-        got.org_id != tenant_b,
-        "the lease's tenant is NOT tenant B"
-    );
+    anyhow::ensure!(got.org_id != tenant_b, "the lease's tenant is NOT tenant B");
 
     // ---- Plane 3: SSE / event-cursor org scoping. Tenant A's session events
     //      must not appear when reading tenant B's session stream, and a

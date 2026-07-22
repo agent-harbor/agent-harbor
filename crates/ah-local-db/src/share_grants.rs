@@ -157,11 +157,7 @@ impl<'a> ShareGrantStore<'a> {
     }
 
     /// Fetch a grant by id, scoped to a tenant (list/revoke ownership check).
-    pub async fn get_for_tenant(
-        &self,
-        id: &str,
-        org_id: &str,
-    ) -> Result<Option<ShareGrantRecord>> {
+    pub async fn get_for_tenant(&self, id: &str, org_id: &str) -> Result<Option<ShareGrantRecord>> {
         let sql = portable(
             self.pool,
             &format!(

@@ -528,9 +528,10 @@ impl ProductionSlackDispatcher {
         // Update last_seen_at (best-effort).
         let _ = self.chat_bindings.mark_seen("slack", &user_id).await;
 
-        let target_tenant = TenantContext::new(TenantId::new(&binding.org_id).map_err(|e| {
-            anyhow::anyhow!("invalid org_id in slack binding {}: {e}", binding.id)
-        })?);
+        let target_tenant =
+            TenantContext::new(TenantId::new(&binding.org_id).map_err(|e| {
+                anyhow::anyhow!("invalid org_id in slack binding {}: {e}", binding.id)
+            })?);
 
         let inbound = self.to_inbound(&event, &install);
         let store = ChannelMessageStore::new(self.db.pool(), &target_tenant);
@@ -637,10 +638,7 @@ impl ProductionSlackDispatcher {
         };
 
         let target_tenant = TenantContext::new(TenantId::new(&binding.org_id).map_err(|e| {
-            anyhow::anyhow!(
-                "invalid org_id in slack room binding {}: {e}",
-                binding.id
-            )
+            anyhow::anyhow!("invalid org_id in slack room binding {}: {e}", binding.id)
         })?);
 
         let inbound = self.to_inbound(&event, &install);

@@ -378,10 +378,7 @@ pub enum InstallResolverError {
 impl std::fmt::Display for InstallResolverError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            InstallResolverError::Unknown {
-                install_id,
-                org_id,
-            } => write!(
+            InstallResolverError::Unknown { install_id, org_id } => write!(
                 f,
                 "unknown AMPA install {install_id:?} in tenant {org_id:?}"
             ),
@@ -507,11 +504,13 @@ impl OutboundTransport for ProductionOutboundTransport {
         install_id: &ChatOrgInstallId,
         outbound: &PendingOutbound,
     ) -> Result<OutboundReceipt, TransportError> {
-        let endpoint = self.resolver.resolve(install_id, &self.org_id).await.map_err(|e| {
-            TransportError {
-                message: format!("install resolver: {e}"),
-            }
-        })?;
+        let endpoint =
+            self.resolver
+                .resolve(install_id, &self.org_id)
+                .await
+                .map_err(|e| TransportError {
+                    message: format!("install resolver: {e}"),
+                })?;
         match endpoint {
             InstallEndpoint::ApiNative { sender, .. } => sender.send(outbound).await,
             InstallEndpoint::UiAutomation { sdk_handle, .. } => sdk_handle.send(outbound).await,

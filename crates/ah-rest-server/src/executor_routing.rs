@@ -715,8 +715,7 @@ impl StaticExecutorRouter {
         let executor_session_id = executor_session_id.into();
         let executor_id = executor_id.into();
         let mut routes = self.routes.write().await;
-        let previous_tenant =
-            routes.get(&route_session_id).and_then(|entry| entry.org_id.clone());
+        let previous_tenant = routes.get(&route_session_id).and_then(|entry| entry.org_id.clone());
         routes.insert(
             route_session_id,
             RouteEntry {

@@ -436,11 +436,7 @@ pub(crate) fn require_agentfs_branch_reference_access(
     let org_id = tenant_id_string(tenant_ctx);
     match state.agentfs_snapshots.branch_tenant_id(branch_id) {
         Ok(owner)
-            if agentfs_owner_visible(
-                owner.as_deref(),
-                &org_id,
-                allow_unscoped_agentfs(state),
-            ) =>
+            if agentfs_owner_visible(owner.as_deref(), &org_id, allow_unscoped_agentfs(state)) =>
         {
             Ok(())
         }

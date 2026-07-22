@@ -1446,9 +1446,7 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         let mut snapshots = state
             .records
             .values()
-            .filter(|record| {
-                Self::tenant_visible(record.org_id.as_deref(), org_id, allow_unscoped)
-            })
+            .filter(|record| Self::tenant_visible(record.org_id.as_deref(), org_id, allow_unscoped))
             .filter(|record| {
                 workspace_filter
                     .as_ref()
@@ -1757,9 +1755,7 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         let mut branches = state
             .branches
             .values()
-            .filter(|record| {
-                Self::tenant_visible(record.org_id.as_deref(), org_id, allow_unscoped)
-            })
+            .filter(|record| Self::tenant_visible(record.org_id.as_deref(), org_id, allow_unscoped))
             .filter(|record| {
                 workspace_filter
                     .as_ref()

@@ -874,11 +874,7 @@ impl NotificationStore {
     /// stamping `completed_at`.  Used by the source-initiated
     /// `retract_by_correlation` path; the caller is responsible for
     /// superseding the deliveries and calling `Sink::retract`.
-    pub async fn mark_retracted(
-        &self,
-        org_id: &str,
-        id: NotificationId,
-    ) -> Result<(), StoreError> {
+    pub async fn mark_retracted(&self, org_id: &str, id: NotificationId) -> Result<(), StoreError> {
         sqlx::query(
             "UPDATE notifications \
              SET state = 'retracted', completed_at = COALESCE(completed_at, ?) \
@@ -972,8 +968,7 @@ impl NotificationStore {
 
         if !notif.expect_response {
             // Synchronous happy path: ack completes the notification.
-            self.update_notification_state(org_id, id, NotificationState::Completed)
-                .await?;
+            self.update_notification_state(org_id, id, NotificationState::Completed).await?;
         }
         Ok(())
     }

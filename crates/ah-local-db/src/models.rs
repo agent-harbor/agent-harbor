@@ -3832,14 +3832,8 @@ mod tests {
                 tenant_a.org_id().as_str(),
             ),
             ("vm-session-tenant-a-running", tenant_a.org_id().as_str()),
-            (
-                "vm-session-tenant-a-completed",
-                tenant_a.org_id().as_str(),
-            ),
-            (
-                "host-session-tenant-a-running",
-                tenant_a.org_id().as_str(),
-            ),
+            ("vm-session-tenant-a-completed", tenant_a.org_id().as_str()),
+            ("host-session-tenant-a-running", tenant_a.org_id().as_str()),
             ("vm-session-tenant-b-running", tenant_b.org_id().as_str()),
         ] {
             test_insert_minimal_session_row(db.pool(), session_id, org_id)
@@ -3914,27 +3908,15 @@ mod tests {
         let store_a = SessionStore::new(db.pool(), &tenant_a);
         let store_b = SessionStore::new(db.pool(), &tenant_b);
 
-        test_insert_minimal_session_row(
-            db.pool(),
-            "tenant-a-running",
-            tenant_a.org_id().as_str(),
-        )
-        .await
-        .expect("insert tenant a running session");
-        test_insert_minimal_session_row(
-            db.pool(),
-            "tenant-a-stopped",
-            tenant_a.org_id().as_str(),
-        )
-        .await
-        .expect("insert tenant a stopped session");
-        test_insert_minimal_session_row(
-            db.pool(),
-            "tenant-b-running",
-            tenant_b.org_id().as_str(),
-        )
-        .await
-        .expect("insert tenant b running session");
+        test_insert_minimal_session_row(db.pool(), "tenant-a-running", tenant_a.org_id().as_str())
+            .await
+            .expect("insert tenant a running session");
+        test_insert_minimal_session_row(db.pool(), "tenant-a-stopped", tenant_a.org_id().as_str())
+            .await
+            .expect("insert tenant a stopped session");
+        test_insert_minimal_session_row(db.pool(), "tenant-b-running", tenant_b.org_id().as_str())
+            .await
+            .expect("insert tenant b running session");
         store_a
             .update_status("tenant-a-stopped", "stopped", Some("2026-06-01T00:00:00Z"))
             .await

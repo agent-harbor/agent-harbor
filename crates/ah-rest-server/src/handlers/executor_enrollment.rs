@@ -571,13 +571,7 @@ async fn handle_azure_iid(
     if let Err(resp) = bind_jwt_proof(&service, &doc.freshness, &bytes, &doc.vm_id).await {
         return resp;
     }
-    issue_svid_for(
-        service,
-        &doc.vm_id,
-        &doc.org_id,
-        doc.project_id.as_deref(),
-    )
-    .await
+    issue_svid_for(service, &doc.vm_id, &doc.org_id, doc.project_id.as_deref()).await
 }
 
 /// SC29 (AF 4.1): shared handler for the workload-identity enrollment

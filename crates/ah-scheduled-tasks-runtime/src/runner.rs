@@ -539,12 +539,10 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
         };
         let mut updated = row.clone();
         updated.last_fire_at = Some(fire_at);
-        updated.last_run_state = Some(
-            match self.read_terminal_state(&row.org_id, &run_id).await {
-                Some(s) => s,
-                None => RunState::Failed,
-            },
-        );
+        updated.last_run_state = Some(match self.read_terminal_state(&row.org_id, &run_id).await {
+            Some(s) => s,
+            None => RunState::Failed,
+        });
         updated.next_fire_at = new_next_fire;
         updated.updated_at = self.clock.now();
         if let Err(e) = store.update_task(&updated).await {

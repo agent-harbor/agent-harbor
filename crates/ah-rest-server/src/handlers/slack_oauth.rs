@@ -267,10 +267,10 @@ pub async fn install_callback(
     // Encrypt the bot token under the tenant's DEK.  The
     // `access_token_enc` column then carries a length-prefixed
     // `nonce || ciphertext` blob.
-    let tenant_ctx =
-        TenantContext::new(ah_local_db::TenantId::new(&org_id).map_err(|e| {
-            ServerError::BadRequest(format!("invalid org_id in OAuth state: {e}"))
-        })?);
+    let tenant_ctx = TenantContext::new(
+        ah_local_db::TenantId::new(&org_id)
+            .map_err(|e| ServerError::BadRequest(format!("invalid org_id in OAuth state: {e}")))?,
+    );
     let access_token_enc = encrypt_token_for_tenant(&state, &tenant_ctx, &access_token).await?;
 
     // Mint a fresh per-install webhook secret.
@@ -682,11 +682,7 @@ fn decode_id_token_sub(id_token: &str) -> Result<String, ServerError> {
         .ok_or_else(|| ServerError::BadRequest("id_token missing 'sub' claim".to_string()))
 }
 
-async fn resolve_im_channel(
-    state: &AppState,
-    org_id: &str,
-    slack_user_id: &str,
-) -> Option<String> {
+async fn resolve_im_channel(state: &AppState, org_id: &str, slack_user_id: &str) -> Option<String> {
     let install = state
         .chat_org_installs
         .list_active_for_tenant(SLACK_CHANNEL_TYPE, org_id)

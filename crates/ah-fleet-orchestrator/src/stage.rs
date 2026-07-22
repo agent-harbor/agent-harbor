@@ -435,10 +435,7 @@ impl StageExecutor {
         // Create enrollment record based on tenant configuration
         let record = match &self.org_id {
             Some(org_id) => {
-                info!(
-                    "Enrolling {} with tenant {}",
-                    self.vm_config.name, org_id
-                );
+                info!("Enrolling {} with tenant {}", self.vm_config.name, org_id);
                 enroll_vm(&self.vm_config, org_id)
             }
             None => {

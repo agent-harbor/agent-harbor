@@ -1539,10 +1539,7 @@ async fn e2e_mutual_spiffe_auth() -> Result<()> {
         other => anyhow::bail!("expected HelloAck, got {:?}", std::mem::discriminant(other)),
     };
     assert!(ack_data.authorized, "executor should be authorized");
-    assert_eq!(
-        ack_data.org_id, org_id,
-        "HelloAck should confirm tenant ID"
-    );
+    assert_eq!(ack_data.org_id, org_id, "HelloAck should confirm tenant ID");
     log_line(
         &log,
         &format!(

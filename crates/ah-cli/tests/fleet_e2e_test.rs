@@ -560,11 +560,7 @@ struct TestExecutor {
 
 impl TestExecutor {
     /// Create a new test executor.
-    fn new(
-        executor_id: &str,
-        org_id: &str,
-        server_cert: CertificateDer<'static>,
-    ) -> Result<Self> {
+    fn new(executor_id: &str, org_id: &str, server_cert: CertificateDer<'static>) -> Result<Self> {
         let client_config = gen_test_client_config(server_cert);
 
         let client_addr: SocketAddr = "127.0.0.1:0".parse()?;

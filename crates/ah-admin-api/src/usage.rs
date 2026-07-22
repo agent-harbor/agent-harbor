@@ -127,11 +127,10 @@ async fn calculate_storage_usage(
     total_bytes += (task_count as u64) * 1024;
 
     // Count sessions (estimate 2KB per session)
-    let session_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE org_id = ?")
-            .bind(org_id)
-            .fetch_one(state.db.pool())
-            .await?;
+    let session_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE org_id = ?")
+        .bind(org_id)
+        .fetch_one(state.db.pool())
+        .await?;
     total_bytes += (session_count as u64) * 2048;
 
     // Count events (estimate 512 bytes per event)
@@ -142,11 +141,10 @@ async fn calculate_storage_usage(
     total_bytes += (event_count as u64) * 512;
 
     // Count audit events (estimate 512 bytes per event)
-    let audit_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE org_id = ?")
-            .bind(org_id)
-            .fetch_one(state.db.pool())
-            .await?;
+    let audit_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE org_id = ?")
+        .bind(org_id)
+        .fetch_one(state.db.pool())
+        .await?;
     total_bytes += (audit_count as u64) * 512;
 
     Ok(total_bytes)

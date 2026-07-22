@@ -70,9 +70,7 @@ impl InstallChannelLookup for ChatOrgInstallChannelLookup {
         install_id: i64,
     ) -> Result<Option<String>, InstallPlacementError> {
         match self.store.get_by_id(install_id).await {
-            Ok(Some(install)) if install.org_id == self.org_id => {
-                Ok(Some(install.channel_type))
-            }
+            Ok(Some(install)) if install.org_id == self.org_id => Ok(Some(install.channel_type)),
             Ok(Some(_)) => Ok(None),
             Ok(None) => Ok(None),
             Err(e) => Err(InstallPlacementError::ManifestLoad(format!(

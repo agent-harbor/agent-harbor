@@ -210,9 +210,7 @@ impl PersonalAssistantRole {
         workspace_id: &str,
     ) -> Result<WorkspacePin, PersonalAssistantError> {
         let reachable = self.directory.list_workspaces(ah_user_id).await?;
-        let ok = reachable
-            .iter()
-            .any(|w| w.org_id == org_id && w.workspace_id == workspace_id);
+        let ok = reachable.iter().any(|w| w.org_id == org_id && w.workspace_id == workspace_id);
         if !ok {
             return Err(PersonalAssistantError::WorkspaceNotReachable {
                 org_id: org_id.to_string(),

@@ -572,12 +572,7 @@ pub async fn post_thinking_report(
     };
     let assistant = state
         .manager_thinking_assistants
-        .append_report_for_tenant(
-            tenant_ctx.org_id().as_str(),
-            &assistant_id,
-            report,
-            now_ms,
-        )
+        .append_report_for_tenant(tenant_ctx.org_id().as_str(), &assistant_id, report, now_ms)
         .await
         .ok_or_else(|| {
             ServerError::NotFound(format!("thinking assistant {assistant_id} was not found"))

@@ -205,11 +205,7 @@ impl SessionStore for MockControlSessionStore {
             .and_then(|parent_id| self.mock_state.get_tenant_key_for_session(parent_id))
             .unwrap_or_else(|| {
                 TenantKey::new(
-                    session
-                        .session
-                        .org_id
-                        .clone()
-                        .unwrap_or_else(|| DEFAULT_TENANT_ID.to_string()),
+                    session.session.org_id.clone().unwrap_or_else(|| DEFAULT_TENANT_ID.to_string()),
                     session.session.project_id.clone(),
                 )
             });
@@ -351,11 +347,7 @@ impl SessionStore for MockControlSessionStore {
         //   tenant's sessions simply by passing its id in the query string.
         let mut tenant_filters = filters.clone();
         let effective_tenant_id = if allow_unscoped {
-            filters
-                .org_id
-                .as_deref()
-                .filter(|value| !value.is_empty())
-                .unwrap_or(org_id)
+            filters.org_id.as_deref().filter(|value| !value.is_empty()).unwrap_or(org_id)
         } else {
             org_id
         };

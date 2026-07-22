@@ -235,24 +235,22 @@ async fn send_via_transport_if_wired(
     };
     // Resolve the agent snapshot for the dispatcher.
     let store = store(state);
-    let agent = match store
-        .get_agent(&decided.delegated_agent_id, tenant_ctx.org_id().as_str())
-        .await
-    {
-        Ok(Some(a)) => a,
-        Ok(None) => {
-            // Cross-tenant or vanished mid-request: report as transport
-            // error so the audit row is preserved.
-            return SendOutcome::TransportError {
-                message: "delegated agent vanished mid-approve".to_string(),
-            };
-        }
-        Err(e) => {
-            return SendOutcome::TransportError {
-                message: format!("agent lookup: {e}"),
-            };
-        }
-    };
+    let agent =
+        match store.get_agent(&decided.delegated_agent_id, tenant_ctx.org_id().as_str()).await {
+            Ok(Some(a)) => a,
+            Ok(None) => {
+                // Cross-tenant or vanished mid-request: report as transport
+                // error so the audit row is preserved.
+                return SendOutcome::TransportError {
+                    message: "delegated agent vanished mid-approve".to_string(),
+                };
+            }
+            Err(e) => {
+                return SendOutcome::TransportError {
+                    message: format!("agent lookup: {e}"),
+                };
+            }
+        };
     // Resolve the audit writer. Default to a store-backed writer when
     // the AppState slot is None so the audit trail is consistent.
     let audit_writer = state.delegated_agent_outbound_audit_writer.clone().unwrap_or_else(|| {

@@ -720,12 +720,7 @@ fn wake_runner(state: &AppState) {
 /// host to drain on its next poll iteration.  Logged + swallowed on
 /// failure -- the in-process wake-up + the Runner's natural
 /// `poll_interval` are both fallbacks.
-async fn emit_db_wakeup(
-    state: &AppState,
-    org_id: &str,
-    scheduled_task_id: &str,
-    kind: WakeupKind,
-) {
+async fn emit_db_wakeup(state: &AppState, org_id: &str, scheduled_task_id: &str, kind: WakeupKind) {
     if let Err(e) = store(state)
         .emit_wakeup_signal(org_id, Some(scheduled_task_id), kind, Utc::now())
         .await

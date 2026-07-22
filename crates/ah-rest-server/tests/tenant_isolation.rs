@@ -2025,11 +2025,8 @@ async fn test_jwt_issuer_and_audience_enforced_in_multi_tenant_mode() {
         "JWT with wrong iss claim should be rejected in multi-tenant mode"
     );
 
-    let wrong_audience_token = create_jwt_token_with_claims(
-        Some(org_id),
-        Some(expected_issuer),
-        Some("other-service"),
-    );
+    let wrong_audience_token =
+        create_jwt_token_with_claims(Some(org_id), Some(expected_issuer), Some("other-service"));
     let wrong_audience_response =
         get_sessions_with_token(&client, &base_url, &wrong_audience_token).await;
     assert_eq!(
@@ -2038,11 +2035,8 @@ async fn test_jwt_issuer_and_audience_enforced_in_multi_tenant_mode() {
         "JWT with wrong aud claim should be rejected in multi-tenant mode"
     );
 
-    let correct_token = create_jwt_token_with_claims(
-        Some(org_id),
-        Some(expected_issuer),
-        Some(expected_audience),
-    );
+    let correct_token =
+        create_jwt_token_with_claims(Some(org_id), Some(expected_issuer), Some(expected_audience));
     let correct_response = get_sessions_with_token(&client, &base_url, &correct_token).await;
     assert_eq!(
         correct_response.status().as_u16(),
@@ -2158,10 +2152,7 @@ async fn test_session_routes_are_isolated_by_authenticated_tenant() {
     ));
 
     let list = client
-        .get(format!(
-            "{}/api/v1/sessions?org_id={}",
-            base_url, tenant_a
-        ))
+        .get(format!("{}/api/v1/sessions?org_id={}", base_url, tenant_a))
         .header("Authorization", format!("Bearer {}", token_b))
         .send()
         .await

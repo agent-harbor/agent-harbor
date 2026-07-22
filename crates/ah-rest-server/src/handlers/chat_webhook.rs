@@ -610,16 +610,14 @@ async fn handle_slack_ah_room_bind(
         .chat_workspace_access
         .clone()
         .unwrap_or_else(|| Arc::new(crate::channel_inbound::AllowAllAccess));
-    let allowed = match access_checker
-        .has_access(&pick.org_id, &workspace_id, &pick.ah_user_id)
-        .await
-    {
-        Ok(b) => b,
-        Err(err) => {
-            tracing::warn!(error = %err, "chat_webhook/slack: workspace access check failed");
-            return Err(());
-        }
-    };
+    let allowed =
+        match access_checker.has_access(&pick.org_id, &workspace_id, &pick.ah_user_id).await {
+            Ok(b) => b,
+            Err(err) => {
+                tracing::warn!(error = %err, "chat_webhook/slack: workspace access check failed");
+                return Err(());
+            }
+        };
     if !allowed {
         let client = resolve_slack_client(state, install);
         let org = crate::slack_inbound::install_to_org(install);

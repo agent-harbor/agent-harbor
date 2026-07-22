@@ -334,17 +334,15 @@ mod tests {
         let other_tenant = TenantContext::new(
             TenantId::new("11111111-1111-4111-8111-111111111111").expect("tenant id"),
         );
-        sqlx::query(
-            "INSERT INTO orgs (id, name, slug, status, created_at) VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(other_tenant.org_id().as_str())
-        .bind("other")
-        .bind("other")
-        .bind("active")
-        .bind("2026-07-05T00:00:00Z")
-        .execute(db.pool())
-        .await
-        .expect("insert other tenant");
+        sqlx::query("INSERT INTO orgs (id, name, slug, status, created_at) VALUES (?, ?, ?, ?, ?)")
+            .bind(other_tenant.org_id().as_str())
+            .bind("other")
+            .bind("other")
+            .bind("active")
+            .bind("2026-07-05T00:00:00Z")
+            .execute(db.pool())
+            .await
+            .expect("insert other tenant");
 
         let store = ImageGcReconciliationStore::new(db.pool(), &tenant);
         let other_store = ImageGcReconciliationStore::new(db.pool(), &other_tenant);

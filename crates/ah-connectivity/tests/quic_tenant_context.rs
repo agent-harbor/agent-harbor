@@ -209,10 +209,7 @@ fn test_tenant_validation_errors() {
 
     // Test Missing error
     let missing = TenantValidationError::Missing;
-    assert_eq!(
-        missing.to_string(),
-        "org_id missing from control message"
-    );
+    assert_eq!(missing.to_string(), "org_id missing from control message");
 }
 
 /// Test that Hello messages with different tenants are not equal.
@@ -225,10 +222,7 @@ fn test_hello_inequality_by_tenant() {
     let hello2 = Hello::new("executor-1", authz2);
 
     assert_ne!(hello1, hello2);
-    assert_ne!(
-        hello1.authz_context.org_id,
-        hello2.authz_context.org_id
-    );
+    assert_ne!(hello1.authz_context.org_id, hello2.authz_context.org_id);
 }
 
 /// Test complex Hello message with full metadata.

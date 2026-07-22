@@ -806,10 +806,7 @@ mod tests {
         .await;
         assert!(result.is_ok());
         let tenant_ctx = result.unwrap();
-        assert_eq!(
-            tenant_ctx.org_id().as_str(),
-            ah_local_db::DEFAULT_TENANT_ID
-        );
+        assert_eq!(tenant_ctx.org_id().as_str(), ah_local_db::DEFAULT_TENANT_ID);
     }
 
     #[tokio::test]
@@ -961,10 +958,7 @@ mod tests {
             )
             .await
             .expect("tenant context");
-            assert_eq!(
-                tenant_ctx.org_id().as_str(),
-                ah_local_db::DEFAULT_TENANT_ID
-            );
+            assert_eq!(tenant_ctx.org_id().as_str(), ah_local_db::DEFAULT_TENANT_ID);
         }
     }
 

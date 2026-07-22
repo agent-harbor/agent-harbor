@@ -227,10 +227,7 @@ pub struct TenantKey {
 
 impl TenantKey {
     pub fn new(org_id: String, project_id: Option<String>) -> Self {
-        Self {
-            org_id,
-            project_id,
-        }
+        Self { org_id, project_id }
     }
 }
 

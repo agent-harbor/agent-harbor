@@ -48,10 +48,7 @@ pub async fn tokens_stream(
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")))
 }
 
-fn build_stream(
-    aggregator: Arc<TokenRateAggregator>,
-    org_id: Option<String>,
-) -> MetricsSseStream {
+fn build_stream(aggregator: Arc<TokenRateAggregator>, org_id: Option<String>) -> MetricsSseStream {
     let interval = tokio::time::interval(TRAY_FRAME_INTERVAL);
     let stream = IntervalStream::new(interval).map(move |_| {
         let snap = match org_id.as_deref() {

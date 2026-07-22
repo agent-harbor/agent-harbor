@@ -419,8 +419,7 @@ impl<'a> ScheduledTaskTools<'a> {
 
     /// `manager.scheduled_task.pause` -- flip to `Paused`; idempotent.
     pub async fn pause(&self, id: &str) -> Result<ScheduledTask, ToolError> {
-        let mut task =
-            self.store.get_task(&self.org_id, id).await?.ok_or(ToolError::NotFound)?;
+        let mut task = self.store.get_task(&self.org_id, id).await?.ok_or(ToolError::NotFound)?;
         if matches!(task.status, ScheduledTaskStatus::Paused) {
             self.wake_runner();
             return Ok(task);
@@ -435,8 +434,7 @@ impl<'a> ScheduledTaskTools<'a> {
     /// `manager.scheduled_task.resume` -- flip back to `Enabled` and
     /// recompute `next_fire_at`.  Idempotent on an already-enabled row.
     pub async fn resume(&self, id: &str) -> Result<ScheduledTask, ToolError> {
-        let mut task =
-            self.store.get_task(&self.org_id, id).await?.ok_or(ToolError::NotFound)?;
+        let mut task = self.store.get_task(&self.org_id, id).await?.ok_or(ToolError::NotFound)?;
         if matches!(task.status, ScheduledTaskStatus::Enabled) {
             self.wake_runner();
             return Ok(task);
@@ -500,8 +498,7 @@ impl<'a> ScheduledTaskTools<'a> {
                 }
             }
             ConcurrencyPolicy::Replace => {
-                let in_flight =
-                    self.store.list_in_flight_run_ids(&self.org_id, &task.id).await?;
+                let in_flight = self.store.list_in_flight_run_ids(&self.org_id, &task.id).await?;
                 for (old_run_id, _target_task_id) in &in_flight {
                     self.store.mark_run_replaced(&self.org_id, old_run_id, now).await?;
                     replaced_run_ids.push(old_run_id.clone());
@@ -606,16 +603,9 @@ impl<'a> ScheduledTaskTools<'a> {
         }
         let now = Utc::now();
         self.store
-            .update_run_state(
-                &self.org_id,
-                run_id,
-                RunState::Cancelled,
-                Some(now),
-                None,
-            )
+            .update_run_state(&self.org_id, run_id, RunState::Cancelled, Some(now), None)
             .await?;
-        let updated =
-            self.store.get_run(&self.org_id, run_id).await?.ok_or(ToolError::NotFound)?;
+        let updated = self.store.get_run(&self.org_id, run_id).await?.ok_or(ToolError::NotFound)?;
         Ok(updated)
     }
 

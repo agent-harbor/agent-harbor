@@ -322,13 +322,7 @@ impl QuotaStore for StoreBackedQuotaStore {
     ) -> Result<u64, QuotaError> {
         let store = DelegatedAgentsStore::new(self.pool.as_ref());
         store
-            .increment_outbound_counter(
-                org_id,
-                agent_id,
-                bucket_kind.as_db_str(),
-                bucket_key,
-                now,
-            )
+            .increment_outbound_counter(org_id, agent_id, bucket_kind.as_db_str(), bucket_key, now)
             .await
             .map_err(|e| QuotaError::Storage(e.to_string()))
     }

@@ -188,21 +188,18 @@ impl ChatRbacPolicy {
         room_id: &str,
         roles_lookup: &dyn PlatformRolesLookup,
     ) -> RbacDecision {
-        let mappings = match self
-            .store
-            .list_filtered(org_id, Some(workspace_id), Some(channel_type))
-            .await
-        {
-            Ok(rows) => rows,
-            Err(e) => {
-                warn!(
-                    error = %e,
-                    org_id, workspace_id, channel_type,
-                    "ChatRbacPolicy: mapping lookup failed; falling back to deny"
-                );
-                return RbacDecision::Deny;
-            }
-        };
+        let mappings =
+            match self.store.list_filtered(org_id, Some(workspace_id), Some(channel_type)).await {
+                Ok(rows) => rows,
+                Err(e) => {
+                    warn!(
+                        error = %e,
+                        org_id, workspace_id, channel_type,
+                        "ChatRbacPolicy: mapping lookup failed; falling back to deny"
+                    );
+                    return RbacDecision::Deny;
+                }
+            };
 
         if mappings.is_empty() {
             // Default policy.

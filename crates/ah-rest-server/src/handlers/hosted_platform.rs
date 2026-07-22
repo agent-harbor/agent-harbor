@@ -828,10 +828,7 @@ pub async fn two_factor_challenge(
     }
     let claims = hosted_claims(&state, &headers).await?;
     let org_id = require_claim_tenant(&claims)?;
-    let challenge = state
-        .hosted_platform
-        .create_second_factor_challenge(&claims.sub, org_id)
-        .await;
+    let challenge = state.hosted_platform.create_second_factor_challenge(&claims.sub, org_id).await;
     Ok(Json(json!({
         "challenge": challenge.id,
         "challengeId": challenge.id,

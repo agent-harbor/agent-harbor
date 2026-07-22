@@ -276,10 +276,7 @@ async fn cost_budget_exhausted_pauses_agent() {
     let now = Utc::now();
     let period = ah_delegated_agent_session::month_bucket_key(now);
     // Add 100 cents to reach the budget.
-    store
-        .add_cost_cents(&agent.org_id, &agent.id, &period, 100, now)
-        .await
-        .unwrap();
+    store.add_cost_cents(&agent.org_id, &agent.id, &period, 100, now).await.unwrap();
     let d = gate.check_inbound(&agent, &agent.org_id, now).await.unwrap();
     match d {
         QuotaDecision::Reject {

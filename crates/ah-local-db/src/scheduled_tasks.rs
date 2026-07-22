@@ -286,11 +286,7 @@ impl<'a> ScheduledTasksStore<'a> {
     /// existence is not disclosed).  Soft-deleted (`Disabled`) rows
     /// are still returned by `get_task` -- the read path lets the
     /// caller inspect a disabled record.
-    pub async fn get_task(
-        &self,
-        org_id: &str,
-        id: &str,
-    ) -> Result<Option<ScheduledTask>, DbError> {
+    pub async fn get_task(&self, org_id: &str, id: &str) -> Result<Option<ScheduledTask>, DbError> {
         validate_tenant_id(org_id)?;
         let row = sqlx::query(SELECT_TASK_SQL)
             .bind(id)

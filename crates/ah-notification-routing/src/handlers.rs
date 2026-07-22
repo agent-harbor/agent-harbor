@@ -491,10 +491,7 @@ async fn create_notification(
 /// [`NotificationApiState`].  Threads the awaiters registry through so
 /// in-process `publish_and_await` callers + the REST `/respond` handler
 /// hit the same `Arc`.
-pub(crate) fn build_router(
-    state: &NotificationApiState,
-    org_id: &str,
-) -> BasicNotificationRouter {
+pub(crate) fn build_router(state: &NotificationApiState, org_id: &str) -> BasicNotificationRouter {
     match state.resolver.as_ref() {
         Some(resolver) => BasicNotificationRouter::with_resolver_and_awaiters(
             state.store.clone(),

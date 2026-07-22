@@ -62,12 +62,7 @@ impl TestChatSessionDispatch {
 
     /// Pre-seed an active session for `(org_id, user_id)`.  Pass
     /// `None` to explicitly model "no active session".
-    pub fn set_active_session(
-        &self,
-        org_id: &str,
-        user_id: &str,
-        session: Option<ActiveSession>,
-    ) {
+    pub fn set_active_session(&self, org_id: &str, user_id: &str, session: Option<ActiveSession>) {
         let mut g = self.sessions.lock().expect("sessions lock");
         g.insert((org_id.to_string(), user_id.to_string()), session);
     }
