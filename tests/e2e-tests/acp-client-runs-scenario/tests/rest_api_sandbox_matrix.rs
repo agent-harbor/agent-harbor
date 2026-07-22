@@ -652,6 +652,10 @@ async fn test_rest_api_working_copy_mode_git_worktree() -> Result<()> {
         .args(["commit", "-m", "Add protected file"])
         .current_dir(temp_dir.path())
         .output()?;
+    assert!(
+        !temp_dir.path().join(".seed_file").exists(),
+        "this regression must exercise an isolated write scenario without matrix seed data"
+    );
 
     let scenario_path = scenarios_dir().join("fs_verification/write_marker.yaml");
     if !scenario_path.exists() {

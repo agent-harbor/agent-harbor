@@ -46,13 +46,15 @@ website.
   translator surfaces it as _unsupported_ per the
   [Agent-Capability-Model](./Agent-Capability-Model.md) honest-unknown
   discipline — it does not pretend the Extra is fully active.
-- **Layered, but security-monotonic.** Extras carry code execution,
-  network egress, and secret access, so **Extra grants are
-  security-critical** ([Configuration](./Configuration.md) §"monotonic
-  policy floor"): a lower-trust scope (a repo's `.agents/config.toml`)
-  may _add a repo-appropriate Extra_ or _remove_ one, but must not
-  silently grant itself a privileged Extra the user/org floor withholds.
-  Removals and narrowing always win.
+- **Layered, governed by pins.** Extras carry code execution, network
+  egress, and secret access, so **Extra grants remain security-critical**;
+  enablement rides the general configuration merge and a tenant/team admin
+  enforces policy by **pinning** `extras.<name>.enabled` via the `extras`
+  fragment's `enforced` array
+  ([Configuration → Non-overridable pins](./Configuration.md#non-overridable-pins-generalized)).
+  Because the keys are per-extra and namespace-disjoint, different scopes
+  enabling different Extras accumulate as a union by construction, while a pin
+  forces a mandated or forbidden Extra against any higher layer.
 - **Marketplace trust is explicit.** Third-party Extras run code; their
   distribution, signing, capability auditing, and sandbox posture are
   designed in, borrowing the deferred adapter-marketplace framing
@@ -107,6 +109,126 @@ sku = "extra-figma-pro"        # platform price-catalog SKU; gates install/launc
   **Injection** places credentials into the launched agent's sandbox.
 - Extras are **versioned** and content-addressed for provenance; the
   Marketplace distributes signed versions.
+
+### The superset manifest — one workspace add-on unit
+
+The Extra is the **single add-on unit** of a workspace: one declaration,
+one install path, one enablement record. Beyond the agent-affecting
+pieces above it carries the presentation, options, and workspace-surface
+fields that let it be an org's whole "install this capability" primitive:
+
+```toml
+# extra.toml (the superset)
+name    = "repo-stats"          # stable id (unchanged)
+title   = "Repository Stats"    # human display name, distinct from `name`
+version = "1.0.0"
+description = "Per-repo throughput, review latency, and CI health."
+readme  = "docs/repo-stats.md"  # long-form markdown, rendered in the
+                                # Marketplace + settings (beyond `description`)
+
+# --- agent-affecting pieces (as before) --------------------------------
+[[skills]]                      # → agent-native skill files
+path = "skills/query-stats.md"
+
+[[mcp_servers]]                 # → agent-native MCP config
+name = "stats"
+type = "http"
+url  = "https://stats.example.com/mcp"
+# an option value interpolates into any piece:
+headers = { "X-Project" = "${options.project}" }
+
+[[credentials]]                 # → vault-backed secrets
+name = "stats-token"
+kind = "bearer_token"
+inject_as = { env = "STATS_TOKEN" }
+
+[[plugins]]                     # optional agent-native plugins/extensions
+# ...
+
+# --- workspace UI surfaces (the unification) ---------------------------
+[[ui_plugins]]                  # → Plugin-Framework UI plugins
+path = "ui/repo-stats"          # a dir containing an ah-plugin.json
+                                # (panels / inbox-item / activity-feed / slot)
+
+# --- typed, user-settable options --------------------------------------
+[[options]]
+key         = "project"
+type        = "string"
+label       = "Project key"
+description = "The forge project the stats panel scopes to."
+required    = true
+
+[[options]]
+key         = "window"
+type        = "enum"
+enum        = ["7d", "30d", "90d"]
+default     = "30d"
+label       = "Rollup window"
+
+# --- classification + deprecation --------------------------------------
+affects_sessions = true         # DERIVED by default; may be declared to override
+superseded_by = "repo-stats-2"  # OPTIONAL author-side deprecation hint
+
+[requires]
+mcp = true
+skills = true
+```
+
+- **`title`** is the human display name; **`name`** stays the stable id
+  used in config, references, and enablement rows. The two are distinct so
+  a display rename never breaks a reference.
+- **`readme`** points at a long-form markdown doc rendered in the
+  Marketplace card and the settings detail view; `description` remains the
+  one-line summary. `readme` and any other prompt-like / long-form content are
+  **file-reference values** per the reform's
+  [File references and virtual files](./Configuration.md#file-references-and-virtual-files):
+  a plain path (committed in the Extra), a built-in `ah-lib://<path>` asset, or an
+  admin-managed `ah-db://$org/<name>` / `ah-db://$team/<name>` virtual file.
+  **Secrets are excluded from virtual files** — a `secret-ref` option resolves
+  through the vault instead (see Options & Schema-Driven Dialogs).
+- **`[[ui_plugins]]`** is the unification (below): each entry is a
+  directory holding an `ah-plugin.json`, bundling one or more
+  [Plugin-Framework](./Plugin-Framework.md) UI plugins (`panel`,
+  `inbox-item`, `activity-feed`, `slot`).
+- **`affects_sessions`** is the machine-readable answer to "does this
+  Extra affect agent sessions?" It is **derived**: `true` iff the Extra
+  contributes any `[[skills]]`, `[[mcp_servers]]`, `[[credentials]]`, or
+  agent-native `[[plugins]]`; a pure `[[ui_plugins]]`-only Extra is
+  workspace-surface-only and derives `false`. An author may **declare** it
+  to override the derivation. The flag **gates** where the Extra is
+  selectable (per-task/per-role vs per-workspace — see Enablement
+  Resolution).
+- **`[[options]]`** is the typed options schema (below); values
+  interpolate into any piece via `${options.<key>}`.
+- **`superseded_by`** is an optional author-side deprecation pointer to a
+  replacement Extra (a ref or URL); it complements the admin-side removal
+  remediation (see Removal → Disabled State).
+
+The manifest stays `deny_unknown_fields`; every field above is a **known
+field** of the one superset schema — there is no second manifest format.
+
+### One Extra, agent pieces + workspace surfaces
+
+Historically two "extras" notions coexisted: this spec's `extra.toml`
+(skills / MCP / credentials / agent plugins) and the
+[Plugin-Framework](./Plugin-Framework.md)'s `ah-extra.json` `ExtraBundle`
+(UI plugins + bundled agent skills + assets). The unified model **folds
+the Plugin-Framework bundle into `extra.toml` as `[[ui_plugins]]`**, so a
+single Extra carries agent-affecting pieces **and** workspace UI surfaces
+under **one install/enable path**:
+
+- `[[skills]]` / `[[mcp_servers]]` / `[[credentials]]` / `[[plugins]]`
+  materialize into each agent at launch (Per-Agent Translation).
+- `[[ui_plugins]]` install into the Plugin Host and render into the WebUI
+  and TUI surfaces the Plugin-Framework defines.
+
+Installing the Extra installs every part into the right place; enabling it
+sets **one** `extras.<name>.enabled` key (Configuration-Backed Enablement); resolving
+it consults **one** `affects_sessions` classification. The Plugin-Framework's
+`ah-extra.json` envelope is retired in favor of the `extra.toml` superset;
+a Plugin-Framework plugin directory (`ah-plugin.json`) is now referenced
+_from_ an Extra via a `[[ui_plugins]]` entry rather than wrapped by a
+separate manifest.
 
 ## Credential Integration
 
@@ -179,21 +301,50 @@ server at `https://mcp.figma.com/mcp`, which reads+writes; the legacy
 
 ## Layering, Defaults & Per-Task Overrides
 
-Default Extras are declared as config-layer sections, mirroring
-`[bundles.<name>]` and resolved like `manager.auto-answer`
-([Configuration](./Configuration.md)):
+Extras enablement and options are ordinary configuration, resolved through the
+layered system in [Configuration](./Configuration.md). Extras owns one named
+**config fragment** — the `extras` fragment — at each configuration scope, and
+its enablement + options are expressed as **per-extra keys** rather than a single
+array:
+
+- **Enablement:** `extras.<name>.enabled = true | false`.
+- **Options:** `extras.<name>.options.<key> = <value>`.
 
 ```toml
 # .agents/config.toml (repo scope) — applies to every workspace including this repo
-[extras]
-default = ["figma-wireframing", "spec-review"]
+[extras.figma-wireframing]
+enabled = true
+[extras.spec-review]
+enabled = true
+
+[extras.repo-stats.options]
+project = "storefront"
+window  = "90d"
 ```
 
-- **Precedence** follows the standard chain (CLI > `--config` > ENV >
-  repo-user > repo > user > system) — _except_ for the security-critical
-  grant dimension, which obeys the **monotonic policy floor**: a
-  lower-trust scope may narrow (remove) freely but may only _add_
-  privileged Extras within the user/org floor.
+The same keys appear in the reform's `config_fragments` table as the `extras`
+fragment at each database scope (`tenant` | `team` | `workspace` | `repo`); the
+resolver assembles the config-file layers and the database `extras` fragments and
+merges them with the **general, source-agnostic merge engine** — Extras adds no
+bespoke merge logic.
+
+- **Per-extra keys realize the "default = union of scopes" intent by
+  construction.** Different scopes enabling _different_ Extras accumulate under
+  the standard merge — the union is what the disjoint `extras.<name>.enabled`
+  keys produce, with no special union pass. A conflict on the _same_ Extra (one
+  scope sets `extras.<name>.enabled = true`, another `false`) resolves by the
+  normal layer precedence, and a **pin** can force the outcome.
+- **Precedence** follows the standard chain
+  ([Configuration Layers and Precedence](./Configuration.md#configuration-layers-and-precedence)):
+  a database repo `extras` fragment sits above the in-tree repo scope, so an
+  admin can override a committed `extras.<name>.enabled` without a commit, and a
+  database-repo-vs-in-tree conflict resolves database-wins with a warning surfaced
+  in `ah config <key> --explain`.
+- **Grants are enforced by pins, not a bespoke floor.** Extra grants carry code
+  execution, network egress, and secret access, so they remain
+  **security-critical**; a tenant/team admin who must mandate or forbid an Extra
+  pins `extras.<name>.enabled` in the fragment's `enforced` array (see
+  [Grants via Pins](#grants-via-pins-security-critical-enablement)).
 - **Per-task overrides** are launch flags on `ah <agent>` /
   `ah agent start` (NOT a session command): `--with <extra>` /
   `--without <extra>`, resolved _after_ the config layers merge (the
@@ -202,8 +353,8 @@ default = ["figma-wireframing", "spec-review"]
   (serde default — omitting it falls through to the layered defaults),
   exactly as `manager.auto_answer` is carried on `CreateTaskRequest`.
 - **Repo defaults propagating to every workspace** = the repo-scope
-  `.agents/config.toml` layer, inherited by any workspace that includes
-  the repo.
+  `extras` fragment / `.agents/config.toml` layer, inherited by any workspace
+  that includes the repo.
 
 ### REST surface
 
@@ -212,6 +363,220 @@ default = ["figma-wireframing", "spec-review"]
   endpoints under `/api/v1/extras` — list/info, add/remove on a scope's
   default set, install (fetch + verify + add-from-file), and publish
   (gated by `publication.approve`). Specified in EX5/EX6.
+- The management endpoints carry per-extra **options** and a **scope**
+  (tenant/workspace/repo); the `with` selector accepts a structured
+  `{name, version?, options?}` (see Options & Schema-Driven Dialogs).
+
+## Relationship to the Configuration-System Reform
+
+Extras enablement and options are governed by the general
+[Configuration-System Reform](./Configuration-System-Reform.milestones.org)
+mechanism rather than a bespoke DB-config subsystem of their own:
+
+- **CFG1** (unified layer model + universal pins) supplies the precedence lattice
+  the `extras.<name>.enabled` / `extras.<name>.options.<key>` keys merge through,
+  and the pins that enforce grants.
+- **CFG3** (`config_fragments` table, store, fragments, injection) supplies the
+  `extras` named fragment and its storage/injection at the `tenant` | `team` |
+  `workspace` | `repo` scopes.
+- **CFG7** (file references + virtual files) supplies the `ah-lib://` / `ah-db://`
+  file-reference schemes that Extras' file-valued fields use.
+
+Extras therefore owns exactly ONE named fragment (`extras`) and **no bespoke
+tables at all**; everything — enablement, options, and disabled/remediation
+state — rides the general engine.
+
+## Configuration-Backed Enablement
+
+Extras owns a named **`extras` config fragment**. Enablement, per-extra options,
+**and** the admin disabled/remediation state live in the reform's
+`config_fragments` table as the `extras` fragment at each scope
+(`tenant` | `team` | `workspace` | `repo`), keyed by
+`(tenant_id, scope, scope_key, fragment_name = "extras")` — NOT in bespoke
+tables. The stored `document` holds the per-extra keys:
+
+- **Enablement:** `extras.<name>.enabled = true | false`.
+- **Options:** `extras.<name>.options.<key> = <value>`.
+- **Disabled state:** `extras.<name>.disabled = true` with
+  `extras.<name>.disabled-reason` and the remediation keys
+  `extras.<name>.remediation` (an inline message string) /
+  `extras.<name>.remediation-file` (a file reference) — the
+  admin-set state that an offered Extra was removed (see
+  [Removal → Disabled State](#removal--disabled-state--remediation)). This is
+  configuration too: an admin's removal is a configuration act that drives the
+  server's in-memory state and thus the end-user surface, and modeling it as
+  fragment keys gives it pins and `--explain` visibility for free.
+
+The fragment's `enforced` pins array governs the security-critical grant
+dimension (see [Grants via Pins](#grants-via-pins-security-critical-enablement)).
+Because the keys are **per-extra** and namespace-disjoint, the effective default
+set is the UNION of every scope's enabled Extras **by construction** under the
+general merge — different scopes enabling different Extras simply accumulate, and
+a conflict on the same Extra resolves by layer precedence (a database repo
+`extras` fragment above the in-tree repo scope, etc.), with the reform's
+database-repo-vs-in-tree conflict surfaced as a warning. There is no bespoke
+union-of-three pass and no "database authoritative when present" reconciliation:
+the general merge engine and the reform's conflict warning subsume both.
+
+### Grants via Pins (security-critical enablement)
+
+Extra grants carry code execution, network egress, and secret access, so they
+remain **security-critical**. What was formerly a bespoke monotonic floor for
+privileged Extras is now the reform's generalized **pins**
+([Configuration → Non-overridable pins](./Configuration.md#non-overridable-pins-generalized)):
+
+- A tenant/team admin **mandates** an Extra by pinning
+  `extras.<name>.enabled = true`, or **forbids** it by pinning
+  `extras.<name>.enabled = false`, via the tenant/team `extras` fragment's
+  `enforced` array; the pin cannot be reintroduced (overridden) by a
+  higher-precedence layer.
+- A developer pin can constrain their own agents (a developer-scope pin the
+  agents cannot override), exactly as any other pinned key.
+
+Extra grants stay security-critical; the pins section is now the single
+enforcement mechanism.
+
+### The plugin enablement file becomes a derived projection
+
+The Plugin-Framework's per-`(tenant, plugin)` enablement — historically the
+ephemeral `AH_PLUGIN_HOST_ENABLEMENT_FILE` plus an in-memory map that is **not**
+rehydrated on boot — is replaced by the resolved `extras.<name>.enabled` keys. On
+host reload the enablement file is **regenerated from the resolved configuration**
+(the merged `extras` fragment across scopes): configuration is the source of
+truth, the file is a read-only cache the supervised host consumes, and enablement
+therefore **survives restart**. A pure `[[ui_plugins]]`-only Extra enables through
+the same `extras.<name>.enabled` key, so one enablement model serves both
+agent-affecting and UI-surface Extras.
+
+## Enablement Resolution
+
+The effective Extra set for a task is a resolution over the merged configuration,
+the per-task/per-role overrides, and the operational disabled-state:
+
+1. **Base set = the merged `extras.<name>.enabled = true` keys.** The general
+   merge engine combines the `extras` fragment across every scope
+   (`tenant` | `team` | `workspace` | `repo`) with the config-file layers; the
+   set of Extras whose merged `extras.<name>.enabled` is `true` is the base
+   default set. Because the keys are per-extra and disjoint, this is the union of
+   all scopes' enabled Extras by construction — no bespoke union pass. Pins on
+   `extras.<name>.enabled` are honored here (a pinned `false` cannot be
+   re-enabled by a higher layer; a pinned `true` cannot be removed).
+2. **Per-task and per-role overrides.** `--with` / `--without` (and their
+   REST/role equivalents) apply on top of the merged base, `--without` beating a
+   simultaneous `--with`, exactly as the `manager.auto-answer` pattern resolves
+   after merge.
+3. **Clamped by the entitlement gate + disabled-state.** The base-plus-overrides
+   set is then clamped by (a) the **paid-SKU entitlement** gate (EX9), and (b) the
+   **disabled-state**: an Extra whose merged `extras.<name>.disabled` key is `true`
+   is excluded and surfaced with its remediation (`extras.<name>.remediation-file`
+   markdown when set, else the inline `extras.<name>.remediation` string). Both are read
+   from the same merged configuration — the disabled marker is a fragment key like
+   any other. Grant enforcement itself is not a post-merge clamp any more — it is
+   the pins applied _during_ the merge in step 1.
+
+Where an Extra resolves depends on its classification:
+
+- **`affects_sessions = true`** Extras resolve **per-task and per-role**
+  (they change what an agent session can do).
+- **`[[ui_plugins]]`-only (`affects_sessions = false`)** Extras resolve
+  **per-`(tenant, workspace)`** and are **always-on** for that workspace's
+  surfaces — never per-task or per-role, because a workspace UI surface has
+  no task to attach to.
+
+`affects_sessions` is **manifest-derived** (see The Extra Model), not a
+configuration key.
+
+### Disabled State & Remediation (config keys)
+
+The disabled/remediation state is **configuration**, not a bespoke table: an
+admin's removal of an offered Extra is a configuration act, and the resulting
+state drives the server's in-memory behavior and the end-user surface — exactly
+what configuration does. It lives in the `extras` fragment as per-extra keys,
+written at the scope the admin manages (typically tenant/team):
+
+- `extras.<name>.disabled = true` — the admin disabled marker.
+- `extras.<name>.disabled-reason` — why (e.g. "removed from the offered catalog").
+- `extras.<name>.remediation` — an inline remediation **message string** (a short
+  admin message, e.g. "install the replacement Extra from `<URL>`").
+- `extras.<name>.remediation-file` — a **file reference** the admin may set instead
+  of (or in addition to) the inline string: an `ah-db://$org|$team/<name>` virtual
+  file, an `ah-lib://<path>` asset, or a plain repo-relative path (the admin's
+  choice of source, per the reform's
+  [file-reference model](./Configuration.md#file-references-and-virtual-files)).
+  When `remediation-file` is set the consumer renders that file's markdown content;
+  otherwise it renders the inline `extras.<name>.remediation` string. Both may be
+  set — the file is the richer form, the string a fallback/summary.
+
+- **Pinned by the admin (fail-safe).** Removal **pins** `extras.<name>.disabled`
+  in the tenant/team fragment's `enforced` array, so no higher-precedence layer
+  (a workspace/repo fragment, a repo config file, or a per-task `--with`) can
+  resurrect a removed Extra. The pin is the fail-safe: a disabled Extra stays out
+  until the admin clears it.
+- The resolver excludes any Extra whose merged `extras.<name>.disabled` is `true`
+  and surfaces its remediation — the `extras.<name>.remediation-file` markdown when
+  set, else the inline `extras.<name>.remediation` string (Enablement Resolution step 3b);
+  see [Removal → Disabled State & Remediation](#removal--disabled-state--remediation).
+- **Explainability for free.** Because the disabled marker is a fragment key,
+  `ah config extras.<name>.disabled --explain` reports the owning `extras`
+  fragment and pin state — no bespoke inspection path.
+- The `[[options]]` **schema-driven form** stays extras-specific UI, but only the
+  stored VALUES are configuration keys (`extras.<name>.options.<key>`).
+
+## Options & Schema-Driven Dialogs
+
+The `[[options]]` schema drives the first **schema-driven form** in the
+product. Each option declares `key`, `type` (`string` | `bool` | `int` |
+`enum` | `secret-ref`), `label`, `description`, `default`, `enum` (for the
+enum type), and `required`. Option **values** are user-settable and stored as
+`extras.<name>.options.<key>` keys in the `extras` config fragment at the chosen
+scope, and interpolated into skills and MCP servers via `${options.<key>}`. The
+schema itself (the FORM) stays extras-specific UI; only the stored VALUES are
+configuration keys.
+
+The schema renders into two dialogs:
+
+- **The general settings dialog** — a per-extra options editor with a
+  **scope picker** (`tenant` / `team` / `workspace` / `repo`), writing the
+  `extras.<name>.options.<key>` keys into the `extras` fragment at that scope.
+- **The launch-options dialog** — per-task option overrides for
+  session-affecting Extras, layered over the resolved scope options for
+  that one task.
+
+Surfaces:
+
+- **CLI** — `ah extras options <name> --set key=value [--scope
+tenant|team|workspace|repo]` writes the `extras.<name>.options.<key>` keys;
+  per-task `--with <name>:key=value` overrides at launch. `ah config
+  <key> --explain` surfaces the owning `extras` fragment and any pins for these
+  keys.
+- **REST** — `ExtrasRequest` extends so `with` carries a structured
+  `{name, version?, options?}` rather than a bare name; the management
+  endpoints edit the `extras` fragment keys and scope.
+- **TUI** — mirrors the settings and launch dialogs.
+
+A `secret-ref` option resolves through the **vault** to a sealed credential
+rather than a plaintext value, so an option can name a secret without ever
+carrying it in configuration. Secrets are excluded from the reform's virtual
+files by design — the vault, not the `ah-db://` / `ah-lib://` file-reference
+store, is the only source for secret material.
+
+## Per-Role & Sub-Agent Extras
+
+A **role** carries its own Extra set, unioned with (and overridable
+against) the task's session-affecting Extras. A role is either a review
+role or a session sub-agent (planning / implementation / reviewer / …).
+Only `affects_sessions = true` Extras are eligible per-role — a
+workspace-surface-only Extra has no role to attach to.
+
+- **Review roles.** `[[review_agents]]` in `.agents/config.toml` gains an
+  `extras` / `with` / `without` field, so a reviewer runs with its own
+  Extras in addition to prompt + model + blocking + trigger (today
+  reviewers carry no Extras).
+- **Session-loop roles.** A general per-role Extras config attaches an
+  Extra set to each session-loop role.
+- **Launch wiring.** The CLI and REST carry per-role Extra selection at
+  launch; each role's effective set is `UNION(task session-affecting set,
+role set)` with the role's `without` removing from that union.
 
 ## Per-Agent Translation
 
@@ -237,6 +602,17 @@ The AH website gains an **Extras Marketplace** to publish, browse, and
 install Extras. Design borrows the deferred adapter-marketplace framing
 (distribution, signing, capability auditing, dispute resolution) and:
 
+- **OSS vs Commercial.** The marketplace **framework** — browse/search,
+  Extra detail, install + enable/disable of free & OSS Extras, the
+  schema-driven options editor, the per-scope default editors, the launch
+  toggle, the disabled card, and self-hosted-admin catalog management — is
+  **OSS-available** in the WebUI (single-tenant tenant-zero). Only the
+  **paid-Extra purchase/entitlement flow** and the **multi-tenant admin**
+  (managing enablement/options/defaults and offered catalogs for tenants
+  other than the local one) are **commercial-gated**. The definitive WebUI
+  surface, endpoint, and gating spec is
+  [Extras-Marketplace-WebUI.md](./Extras-Marketplace-WebUI.md).
+
 - **Publishing an Extra outward is gated by `publication.approve`**
   ([Organizational-Context](./Organizational-Context.md)); org-internal
   Extras live in the versioned `.ah/org/` set.
@@ -252,15 +628,82 @@ install Extras. Design borrows the deferred adapter-marketplace framing
   fail-closed. The platform SKU catalog + per-SKU entitlement endpoint is the
   server side, tracked as PM1 (cross-repo `platform/`).
 
+### Catalog management via the general config reload
+
+The Marketplace catalog has two sources of truth: the **signed filesystem
+registry** directory (`--marketplace <DIR>` / `AH_EXTRAS_MARKETPLACE`) and
+an admin-managed server **offered set** (the subset an admin chooses to
+surface). "Adding a Marketplace item" means either publishing a signed
+Extra into the registry directory or adding it to the offered set;
+"removing" is the inverse.
+
+Refreshing the catalog is **one subsystem of the general, admin-gated
+server-configuration reload** — it is not a marketplace-specific RPC. The
+general reload is **`POST /api/v1/config/reload`** (CLI `ah config reload
+[--subsystem marketplace]`), specified in
+[API.md → Config Reload](./REST-Service/API.md) and
+[CLI.md → `ah config reload`](./CLI.md). It re-reads server configuration
+**without a server restart** and reports **per-subsystem effects**. The
+**`marketplace` subsystem's contribution** re-scans the signed registry and
+re-reads the offered set and returns the new catalog plus a **diff**
+(`added` / `removed`). An admin therefore changes what the Marketplace
+offers live: publish (or unpublish) in the registry directory, or edit the
+offered set, then reload. A `removed` entry drives the removal → disabled
+flow below (its transitions are reported in the same reload result).
+
+## Removal → Disabled State & Remediation
+
+Removing an offered Extra never silently breaks a session in progress. Disabled
+state is **configuration** — an admin's removal is a configuration act that drives
+the server's in-memory state and the end-user surface — so it lives in the
+`extras` fragment as the `extras.<name>.disabled` / `extras.<name>.disabled-reason`
+/ `extras.<name>.remediation` / `extras.<name>.remediation-file` keys (see Enablement Resolution → Disabled State),
+NOT in a bespoke table. When an admin removes an Extra that tenants or workspaces
+have enabled, the tenant/team fragment gets **`extras.<name>.disabled = true`
+(pinned)** — the enabling `extras.<name>.enabled` key is left untouched; the pinned
+disabled marker shadows it:
+
+- The admin may attach **remediation** at removal time as two keys: an inline
+  message string in `extras.<name>.remediation` (for example, "navigate to `<URL>`
+  to install the replacement Extra"), and/or a file reference in
+  `extras.<name>.remediation-file` pointing at an `ah-db://$org|$team/<name>`
+  virtual file, an `ah-lib://<path>` asset, or a repo-relative path for richer
+  long-form markdown — set alongside `extras.<name>.disabled-reason`. When
+  `remediation-file` is set the consumer renders that file's markdown; otherwise it
+  renders the inline `remediation` string; both may be set (the file the richer
+  form, the string a fallback). This complements the author-side `superseded_by`
+  hint on the manifest.
+- **Fail-safe rendering.** A disabled `affects_sessions = true` Extra is
+  **not injected** into any session — the resolver excludes it (Enablement
+  Resolution step 3b), and the pin keeps any higher layer from re-enabling it. A
+  disabled `[[ui_plugins]]` Extra renders a **disabled card** showing the
+  remediation markdown (the `remediation-file` content, else the inline
+  `remediation` string) instead of its live surface, so the user sees what to do
+  rather than a broken panel.
+- **State machine.** `enabled → disabled(reason, remediation) →
+{re-enabled on re-add | cleared on explicit removal}`. Re-adding the Extra clears
+  the `extras.<name>.disabled` key (and its pin), so `extras.<name>.enabled`
+  resumes governing enablement; an explicit, deliberate removal clears both the
+  disabled keys and the enabling key. The UI surfaces the disabled state as a
+  badge / card so it is never invisible.
+- **`affects_sessions`** stays manifest-derived, not a configuration key.
+
 ## CLI / GUI Surface
 
 - `ah extras list | info <name> | add <name> [--from <path>] |
 remove <name> | install <name>[@version] | publish` — manage the
-  declared/default set. `--from <path>` adds an Extra from a local
-  file/directory (the primitive the Marketplace install reduces to).
-- `ah <agent> --with <extra> --without <extra>` and
-  `ah agent start --with … --without …` — per-task overrides at launch.
-- The GUI/web surface exposes the same, plus Marketplace browse/install.
+  declared/default set. `add` / `remove` write the `extras.<name>.enabled` key
+  in the `extras` fragment at the chosen scope. `--from <path>` adds an Extra
+  from a local file/directory (the primitive the Marketplace install reduces to).
+- `ah extras options <name> --set key=value [--scope
+tenant|team|workspace|repo]` — write the `extras.<name>.options.<key>` keys into
+  the `extras` fragment at a scope.
+- `ah <agent> --with <extra>[:key=value] --without <extra>` and
+  `ah agent start --with … --without …` — per-task overrides (and per-task
+  option values) at launch.
+- The GUI/web surface exposes the same, plus Marketplace browse/install,
+  the schema-driven options editor with its scope picker, and the disabled
+  card + remediation surfacing.
 
 ## Testing Strategy
 
@@ -272,7 +715,7 @@ injection, the agent binary, its tools/MCP) runs for real.
 
 - **Lowest layer** — unit tests for the manifest parser/validator, the
   effective-set resolver, the `load_extra(path)` add-from-file primitive,
-  the layered-config + policy-floor resolution, and each per-agent
+  the per-extra-key merge + pin-governed resolution, and each per-agent
   translator's materialization output, in `crates/ah-cli` /
   `crates/ah-agents`.
 - **Higher layer** — real agents driven through the **LLM API Proxy**
@@ -386,9 +829,12 @@ netns) closes that gap and is the ultimate hardening step.
 
 ## Cross-References
 
-- [Extras.milestones.org](./Extras.milestones.org) — the implementation plan (EX0–EX7).
+- [Extras.milestones.org](./Extras.milestones.org) — the implementation plan (EX0–EX17; the EX10–EX17 corrective series renders this unified model).
+- [Extras-Marketplace-WebUI.md](./Extras-Marketplace-WebUI.md) — the definitive WebUI Marketplace surface spec (screens, endpoints, schema-driven forms, and the OSS/commercial gating boundary).
+- [Plugin-Framework.md](./Plugin-Framework.md) — the UI plugins folded into `[[ui_plugins]]`; its per-`(tenant, plugin)` enablement is replaced by the `extras.<name>.enabled` keys here.
 - [Credentials-Management.md](./Credentials-Management.md), [Platform-Login-and-Credential-Sync.md](./Platform-Login-and-Credential-Sync.md) — the vault this reuses.
-- [Configuration.md](./Configuration.md) — the layering + monotonic policy floor.
+- [Configuration.md](./Configuration.md) — the layered config engine, the `extras` fragment, universal pins, and the file-reference schemes this rides.
+- [Configuration-System-Reform.milestones.org](./Configuration-System-Reform.milestones.org) — the general mechanism (CFG1 layer model + pins, CFG3 `config_fragments`, CFG7 file references) Extras enablement/options depend on.
 - [Agent-Capability-Model.md](./Agent-Capability-Model.md) — consumed for per-agent feasibility.
 - [Organizational-Context.md](./Organizational-Context.md) — `publication.approve` gate.
 - [Inbound-Agent-Policies.md](./Inbound-Agent-Policies.md) — sandbox posture for third-party Extras.

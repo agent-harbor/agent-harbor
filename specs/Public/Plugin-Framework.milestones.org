@@ -369,6 +369,18 @@
    tenant-namespaced state — the X2 keying). X9b-1 (this pass) is the
    host-model/contract level; X9b-2 is the deployed tenant-aware wiring.
 
+   NOTE (unification cross-reference): plugin *install + enablement* unify
+   with the Extras subsystem under the corrective series
+   [[file:Extras.milestones.org][Extras EX10–EX17]]. The standalone
+   =ah-extra.json= ExtraBundle folds into the unified =extra.toml= superset as a
+   =[[ui_plugins]]= entry (EX10), and the per-=(tenant, plugin)= enablement below
+   — today the ephemeral =AH_PLUGIN_HOST_ENABLEMENT_FILE= that boot does not
+   rehydrate — is REPLACED by the =extras.<name>.enabled= keys of the =extras=
+   config fragment (EX11), so the file becomes a projection derived from the
+   merged configuration that survives restart. No
+   milestone here is duplicated: this framework keeps its execution/state/tenant
+   model; the manifest + enablement source-of-truth move to the Extras series.
+
 *** Deliverables
     - [X] X9b-1 Scope model + shared/tenant tiers (host-model/contract level).
       - [X] =scope= in the manifest/contract: an optional =scope: "shared" | "tenant"= (default =tenant=) parsed on contributions and services. Added to the Rust types (=TenancyScope=, =scoped_contributions=, =parse_provides_scoped= / =parse_consumes_scoped=), the shared JSON Schema (a =TenancyScope= =$def= + an optional =scope= on =PanelContribution=, additive), and the JS mirror (=tenancyScopeFromManifest=, =parseProvidesScoped= / =parseConsumesScoped=, =scopedUnits=). Frozen-v1 additive discipline preserved — =scope= is a new optional field, unknown-field preservation intact; the v1 baseline was deliberately re-blessed for the additive schema =$def= (only =schema_sha256= changed) and the X6 freeze/conformance tests still pass.

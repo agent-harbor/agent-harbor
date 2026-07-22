@@ -353,10 +353,6 @@ pub struct RestTaskHarness {
     /// Last stop reason observed
     last_stop_reason: Option<StopReason>,
 
-    /// File bytes captured when an overlay marker edit is observed, before the
-    /// nested agent invocation releases its branch.
-    captured_overlay_evidence: Option<CapturedFilesystemEvidence>,
-
     /// Per-harness Agent Harbor state root used by child agent processes.
     ///
     /// REST E2E cells run in parallel under nextest. If spawned `ah agent
@@ -395,18 +391,13 @@ pub struct RestTaskHarness {
     mount_path: Option<PathBuf>,
 }
 
-/// Files captured from a live AgentFS branch for verification after the branch
-/// and executor pull route have been cleaned up.
-#[derive(Debug, Clone)]
-pub(crate) struct CapturedFilesystemEvidence {
-    pub(crate) marker_content: Option<Vec<u8>>,
-    pub(crate) seed_content: Vec<u8>,
-}
-
 struct IsolatedAgentHarborEnv {
     _root: TempDir,
     fake_home: PathBuf,
     ah_home: PathBuf,
+    daemon_pid_file: PathBuf,
+    daemon_control_sock: PathBuf,
+    socket_dir: PathBuf,
 }
 
 impl IsolatedAgentHarborEnv {
@@ -417,12 +408,22 @@ impl IsolatedAgentHarborEnv {
             .context("create isolated Agent Harbor state root")?;
         let fake_home = root.path().join(".test-home");
         let ah_home = root.path().join(".test-ah-state");
+        let daemon_pid_file = ah_home.join("server.pid");
+        let daemon_control_sock = root.path().join("agentharbor").join("daemon.sock");
+        let socket_dir = root.path().join("sockets");
         std::fs::create_dir_all(&fake_home).context("create isolated test home")?;
         std::fs::create_dir_all(&ah_home).context("create isolated AH_HOME")?;
+        std::fs::create_dir_all(&socket_dir).context("create isolated AH_SOCKET_DIR")?;
+        if let Some(parent) = daemon_control_sock.parent() {
+            std::fs::create_dir_all(parent).context("create isolated daemon socket directory")?;
+        }
         Ok(Self {
             _root: root,
             fake_home,
             ah_home,
+            daemon_pid_file,
+            daemon_control_sock,
+            socket_dir,
         })
     }
 
@@ -436,6 +437,18 @@ impl IsolatedAgentHarborEnv {
                 "AH_HOME".to_string(),
                 self.ah_home.to_string_lossy().into_owned(),
             ),
+            (
+                "AH_DAEMON_PID_FILE".to_string(),
+                self.daemon_pid_file.to_string_lossy().into_owned(),
+            ),
+            (
+                "AH_DAEMON_CONTROL_SOCK".to_string(),
+                self.daemon_control_sock.to_string_lossy().into_owned(),
+            ),
+            (
+                "AH_SOCKET_DIR".to_string(),
+                self.socket_dir.to_string_lossy().into_owned(),
+            ),
         ]
     }
 
@@ -448,13 +461,13 @@ impl Drop for IsolatedAgentHarborEnv {
     fn drop(&mut self) {
         // `ah`'s auto-daemonization path will spawn a background `ah daemon
         // serve --daemon-child` under the harness's tempdir-scoped AH_HOME
-        // (writing its PID to `<AH_HOME>/daemon.pid`).  The tempdir cleanup
-        // would otherwise leak that daemon — observed as 100+ orphaned
-        // daemons consuming ~200 MB each (and pushing the host into swap)
-        // after a `just test-rust` run.  Reap any daemon whose PID we find
-        // in the AH_HOME PID file.
-        let pid_file = self.ah_home.join("daemon.pid");
-        let Ok(raw) = std::fs::read_to_string(&pid_file) else {
+        // (writing its PID to the explicitly isolated PID file). The test
+        // runner exports AH_DAEMON_PID_FILE, AH_DAEMON_CONTROL_SOCK, and
+        // AH_SOCKET_DIR; those variables take precedence over AH_HOME and must
+        // all be shadowed per harness. Otherwise sequential matrix cells leak
+        // daemons that retain the test output pipe and prevent nextest from
+        // observing process completion.
+        let Ok(raw) = std::fs::read_to_string(&self.daemon_pid_file) else {
             return;
         };
         let Some(pid_str) = serde_json::from_str::<serde_json::Value>(&raw)
@@ -464,9 +477,19 @@ impl Drop for IsolatedAgentHarborEnv {
         else {
             return;
         };
-        let _ = std::process::Command::new("kill").arg("-TERM").arg(&pid_str).status();
+        let _ = std::process::Command::new("kill")
+            .arg("-TERM")
+            .arg(&pid_str)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
         std::thread::sleep(std::time::Duration::from_millis(500));
-        let _ = std::process::Command::new("kill").arg("-KILL").arg(&pid_str).status();
+        let _ = std::process::Command::new("kill")
+            .arg("-KILL")
+            .arg(&pid_str)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
 }
 
@@ -531,7 +554,6 @@ impl RestTaskHarness {
             task_id: None,
             all_events: Vec::new(),
             last_stop_reason: None,
-            captured_overlay_evidence: None,
             _isolated_agent_harbor: None,
             jwt_secret: None,
             tenant_id: None,
@@ -578,7 +600,6 @@ impl RestTaskHarness {
             task_id: None,
             all_events: Vec::new(),
             last_stop_reason: None,
-            captured_overlay_evidence: None,
             _isolated_agent_harbor: None,
             jwt_secret: None,
             tenant_id: None,
@@ -1021,12 +1042,6 @@ impl RestTaskHarness {
                         }
                     }
 
-                    if let ah_core::task_manager::SessionEvent::FileEdit { ref file_path, .. } =
-                        task_event
-                    {
-                        self.capture_isolated_files_at_edit(file_path)?;
-                    }
-
                     // Convert SessionEvent to TestEvent
                     if let Some(test_event) = self.convert_session_event(task_event) {
                         events.push(test_event.clone());
@@ -1077,48 +1092,15 @@ impl RestTaskHarness {
             terminal_seen
         );
 
-        Ok(events)
-    }
-
-    /// Capture filesystem evidence as soon as the marker edit is observed.
-    /// Explicit harness shutdown releases executor-provisioned AgentFS, ZFS,
-    /// Btrfs, and git workspaces. Capture evidence while the isolated workspace
-    /// is live so post-cleanup assertions can verify both content and lifecycle.
-    fn capture_isolated_files_at_edit(&mut self, edited_path: &str) -> Result<()> {
-        if matches!(
-            self.working_copy_mode.as_deref(),
-            None | Some("in_place" | "in-place")
-        ) || self.captured_overlay_evidence.is_some()
-            || PathBuf::from(edited_path).file_name().and_then(|name| name.to_str())
-                != Some(".fs_test_marker")
-        {
-            return Ok(());
+        if !terminal_seen {
+            anyhow::bail!(
+                "REST task event stream ended without a terminal status after {:?} ({} events collected)",
+                timeout_duration,
+                events.len()
+            );
         }
 
-        let workspace = self.effective_working_dir().clone();
-        let marker_content =
-            std::fs::read(workspace.join(".fs_test_marker")).with_context(|| {
-                format!(
-                    "read marker from live overlay workspace {}",
-                    workspace.display()
-                )
-            })?;
-        let seed_content = std::fs::read(workspace.join(".seed_file")).with_context(|| {
-            format!(
-                "read seed from live overlay workspace {}",
-                workspace.display()
-            )
-        })?;
-
-        self.captured_overlay_evidence = Some(CapturedFilesystemEvidence {
-            marker_content: Some(marker_content),
-            seed_content,
-        });
-        info!(
-            workspace = %workspace.display(),
-            "Captured live isolated-workspace evidence for post-cleanup REST verification"
-        );
-        Ok(())
+        Ok(events)
     }
 
     /// Convert a SessionEvent to a TestEvent
@@ -1329,8 +1311,13 @@ impl TestHarness for RestTaskHarness {
 
         self.shutdown_runtime().await?;
 
-        // Clean up git worktree if one was created
+        // The executor normally consumes its retained cleanup token during
+        // shutdown. Keep the direct Git removal only as a fallback when that
+        // lifecycle left the provisioned path behind.
         if let Some(ref worktree_path) = self.worktree_path {
+            if !worktree_path.exists() {
+                return Ok(());
+            }
             if let Some(ref source_path) = self.source_path {
                 info!("Cleaning up git worktree at {:?}", worktree_path);
 
@@ -1424,12 +1411,6 @@ impl RestTaskHarness {
     /// Get the REST client for the harness server, if it is still running.
     pub fn rest_client(&self) -> Option<&RestClient> {
         self.rest_client.as_ref()
-    }
-
-    /// Return file bytes captured from the live overlay workspace when its
-    /// marker edit was observed.
-    pub(crate) fn captured_overlay_evidence(&self) -> Option<&CapturedFilesystemEvidence> {
-        self.captured_overlay_evidence.as_ref()
     }
 
     /// Get the base URL of the harness REST server, if it is still running.
@@ -2031,7 +2012,6 @@ impl RestTaskHarnessBuilder {
                     task_id: None,
                     all_events: Vec::new(),
                     last_stop_reason: None,
-                    captured_overlay_evidence: None,
                     _isolated_agent_harbor: None,
                     jwt_secret: self.jwt_secret.clone(),
                     tenant_id: self.tenant_id.clone(),
@@ -2076,7 +2056,6 @@ impl RestTaskHarnessBuilder {
                     task_id: None,
                     all_events: Vec::new(),
                     last_stop_reason: None,
-                    captured_overlay_evidence: None,
                     _isolated_agent_harbor: None,
                     jwt_secret: self.jwt_secret.clone(),
                     tenant_id: self.tenant_id.clone(),
@@ -2131,6 +2110,29 @@ mod tests {
             "_AH_TEST_HOME should exist: {}",
             test_home.display()
         );
+        assert_eq!(
+            overrides
+                .iter()
+                .find_map(|(key, value)| (key == "AH_DAEMON_PID_FILE").then_some(value.as_str())),
+            Some(env.daemon_pid_file.to_str().context("UTF-8 daemon PID path")?),
+            "an inherited suite-level PID file must not escape the harness namespace"
+        );
+        assert_eq!(
+            overrides.iter().find_map(|(key, value)| {
+                (key == "AH_DAEMON_CONTROL_SOCK").then_some(value.as_str())
+            }),
+            Some(env.daemon_control_sock.to_str().context("UTF-8 daemon control socket path")?),
+            "an inherited suite-level control socket must not escape the harness namespace"
+        );
+        assert_eq!(
+            overrides
+                .iter()
+                .find_map(|(key, value)| (key == "AH_SOCKET_DIR").then_some(value.as_str())),
+            Some(env.socket_dir.to_str().context("UTF-8 socket directory path")?),
+            "session sockets must be scoped to the same disposable harness namespace"
+        );
+        assert!(env.socket_dir.is_dir());
+        assert!(env.daemon_control_sock.parent().is_some_and(Path::is_dir));
         assert_eq!(env.recordings_dir(), ah_home.join("recordings"));
         Ok(())
     }

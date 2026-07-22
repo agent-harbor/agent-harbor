@@ -5,12 +5,12 @@
   :next_steps: Land CFG1 (unified layer model — new DB scopes, generalized non-overridable pins, source-agnostic injected layers) as the foundation the remaining milestones build on.
   :last_updated: 2026-07-22
   :current_milestone: CFG1
-  :executive_summary: Fold org/people/grants into layered config; add a database config source (tenant/team, workspace, repo) with named fragments, universal pins, and ah-db://ah-lib:// file-reference schemes backed by a virtual-files store; remove standalone org.toml.
+  :executive_summary: Fold org/people/grants into layered config; add a database config source (org/team, workspace, repo) with named fragments, universal pins, and ah-db://ah-lib:// file-reference schemes backed by a virtual-files store; remove standalone org.toml.
   :END:
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Make orgs/people/grants definable through the standard configuration system; add a database configuration source that mirrors the layered model at tenant/team, workspace, and repository scopes with named per-subsystem fragments; generalize non-overridable "pins" so any layer can constrain the layers above it; and expose a commercial-WebUI projection for editing the tenant-level org/people/grants fragment. Remove the standalone .ah/org/org.toml document.
+  :initiative_goals: Make orgs/people/grants definable through the standard configuration system; add a database configuration source that mirrors the layered model at org/team, workspace, and repository scopes with named per-subsystem fragments; generalize non-overridable "pins" so any layer can constrain the layers above it; and expose a commercial-WebUI projection for editing the org-level org/people/grants fragment. Remove the standalone .ah/org/org.toml document.
   :related_specs: [[file:Configuration.md][Configuration.md]], [[file:Organizational-Context.md][Organizational-Context.md]], [[file:Platform-Commercial.milestones.org][Platform-Commercial.milestones.org]], [[file:Milestones-Files.md][Milestones-Files.md]]
   :END:
 
@@ -26,17 +26,17 @@
   Second, it **adds a database configuration source**. The engine currently
   merges only file/env/CLI layers (on a `serde_json::Value` model, with
   per-key provenance and a System-scope `enforced`/mask mechanism). The reform
-  adds three database layers — tenant/team, workspace, and repository — stored as
+  adds three database layers — org/team, workspace, and repository — stored as
   **named fragments** (each subsystem owns its fragment, avoiding
   read-whole/write-whole), and generalizes the mask mechanism into **universal
   non-overridable pins**: any layer can pin a key against the higher-precedence
-  layers above it, so a tenant/team admin pins policy developers cannot override,
+  layers above it, so an org/team admin pins policy developers cannot override,
   a developer pins values their agents cannot override, and a system pin still
-  binds the tenant. The engine stays source-agnostic; callers inject the database
+  binds the org. The engine stays source-agnostic; callers inject the database
   layers as pre-built JSON.
 
   The first editing **projection** over a database fragment is a commercial-WebUI
-  editor for the tenant/team `org` fragment (roles/people/grants), gated so it is
+  editor for the org/team `org` fragment (roles/people/grants), gated so it is
   unavailable in the OSS WebUI.
 
 * Milestones
@@ -50,7 +50,7 @@
 
 *** Deliverables
     - [ ] Extend the config-core `Scope` enum with the database scopes
-      (tenant/team, workspace, repo-database) at the precedence positions
+      (org/team, workspace, repo-database) at the precedence positions
       defined in Configuration.md, keeping `Ord`-as-precedence.
     - [ ] Keep the engine **source-agnostic**: `load_all` accepts injected,
       pre-built JSON layers tagged with any `Scope` (including the DB scopes),
@@ -68,7 +68,7 @@
 
 *** Verification
     - test_name: test_precedence_db_scopes_order
-      description: Ordinary merge honors the full precedence lattice including the tenant/team, workspace, and repo-database scopes at their specified positions.
+      description: Ordinary merge honors the full precedence lattice including the org/team, workspace, and repo-database scopes at their specified positions.
       status: pending
 
     - test_name: test_pin_masks_higher_precedence_layers
@@ -76,7 +76,7 @@
       status: pending
 
     - test_name: test_pin_conflict_lower_scope_wins
-      description: When two layers pin the same key, the more-foundational (lower-precedence) pin wins; e.g. a System pin binds the tenant/team layer.
+      description: When two layers pin the same key, the more-foundational (lower-precedence) pin wins; e.g. a System pin binds the org/team layer.
       status: pending
 
     - test_name: test_provenance_records_pin_and_fragment_origin
@@ -130,7 +130,8 @@
 
 *** Deliverables
     - [ ] Add a dual-authored `config_fragments` table (SQLite migrations and the
-      Postgres twin) keyed by `(tenant_id, scope, scope_key, fragment_name)` with
+      Postgres twin) keyed by
+      `(org_id, scope, scope_key, fragment_name)` with
       a JSON `document`, an `enforced` pins array, and `version`/`updated_by`/
       `updated_at`; add a Postgres RLS policy for the hosted plane.
     - [ ] Implement a fragments store in `ah-local-db` (CRUD a single named
@@ -153,7 +154,7 @@
       status: pending
 
     - test_name: test_injected_db_layers_merge_at_correct_scopes
-      description: Injected tenant/team, workspace, and repo-database layers merge at their specified precedence positions end to end.
+      description: Injected org/team, workspace, and repo-database layers merge at their specified precedence positions end to end.
       status: pending
 
     - test_name: test_db_repo_vs_in_tree_conflict_is_reported
@@ -169,7 +170,7 @@
 
 *** Deliverables
     - [ ] Make `DefaultGranteeResolver` resolve org-context from the merged `org`
-      configuration (tenant/team database fragment authoritative and pinned in
+      configuration (org/team database fragment authoritative and pinned in
       hosted mode) instead of parsing `.ah/org/org.toml` from the workspace;
       preserve the fail-closed viewer behavior for real-tenant + no-principal and
       for broken configuration.
@@ -186,7 +187,7 @@
 
 *** Verification
     - test_name: test_resolver_reads_org_from_merged_config
-      description: The grantee resolver derives authority from the merged org configuration, with the tenant/team fragment authoritative.
+      description: The grantee resolver derives authority from the merged org configuration, with the org/team fragment authoritative.
       status: pending
 
     - test_name: test_resolver_fail_closed_preserved_without_org_config
@@ -210,9 +211,9 @@
 
 *** Deliverables
     - [ ] Add typed platform-API endpoints (in the `platform/` submodule) to read
-      and write the tenant/team `org` fragment (roles/people/grants), validating
+      and write the org/team `org` fragment (roles/people/grants), validating
       against the org schema, enforcing optimistic concurrency (`version`),
-      recording `updated_by`, and pinning the `org.*` keys at the tenant/team
+      recording `updated_by`, and pinning the `org.*` keys at the org/team
       layer.
     - [ ] Add a platform capability flag (e.g. `orgAccess`) surfaced by the
       capabilities endpoint; wire the platform-contract import seam and an OSS
@@ -224,15 +225,15 @@
 
 *** Verification
     - test_name: test_org_fragment_endpoints_read_write_and_pin
-      description: The platform endpoints read/write only the tenant/team `org` fragment, validate the schema, bump version, and pin org.* keys.
+      description: The platform endpoints read/write only the org/team `org` fragment, validate the schema, bump version, and pin org.* keys.
       status: pending
 
     - test_name: test_org_access_capability_gates_route
       description: With platform mode off, the org-access capability is false and the org editor route/endpoints are unavailable (OSS stub shown).
       status: pending
 
-    - test_name: e2e_webui_org_editor_edits_tenant_grants
-      description: Editing roles/people/grants in the commercial WebUI updates the tenant/team `org` fragment and changes resolved authority.
+    - test_name: e2e_webui_org_editor_edits_org_grants
+      description: Editing roles/people/grants in the commercial WebUI updates the org/team `org` fragment and changes resolved authority.
       status: pending
 
 ** CFG6: Explainability and conformance across database scopes
@@ -249,7 +250,7 @@
       would-be override dropped by a pin is visible and auditable.
     - [ ] Add end-to-end conformance tests spanning file + database layers: pin
       precedence, conflict warnings, and org authority resolved from the
-      tenant/team fragment.
+      org/team fragment.
 
 *** Verification
     - test_name: test_explain_reports_db_layer_fragment_and_pin
@@ -278,7 +279,7 @@
       `$workspace`/`$repo`), leaving plain paths resolved per-host as today.
     - [ ] Add a dual-authored `config_files` virtual-files table (SQLite +
       Postgres twin, tenant RLS on the hosted plane) keyed by
-      `(tenant_id, scope, scope_key, name)` with `content`, `content_type`,
+      `(org_id, scope, scope_key, name)` with `content`, `content_type`,
       `version`, `updated_by`/`updated_at`; add a store to CRUD a named virtual
       file and read its content for a resolved scope.
     - [ ] Route the consumers that should support virtual files through the

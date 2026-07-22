@@ -30,13 +30,13 @@ Paths are illustrative; the CLI prints the exact search order in `ah config --ex
 
 The `AH_HOME` environment variable can override the default user configuration and data directory locations. When set, it changes the user configuration file to `$AH_HOME/config.toml` and the local SQLite database to `$AH_HOME/state.db` (see [State-Persistence.md](State-Persistence.md)).
 
-### Admin‑enforced values
+### Admin-enforced values
 
 Enterprise deployments may enforce specific keys at the System scope. Enforced values are read‑only to lower scopes. The CLI surfaces enforcement in `ah config <key> --explain` output and prevents writes with a clear error. See the initial rationale in [Configuration](../Initial-Developer-Input/Configuration.md).
 
 System-scope enforcement is the original, most-trusted case of a general
 mechanism: **any** layer may mark keys it sets as non-overridable by the layers
-above it. The tenant/team database layer, for example, uses the same mechanism
+above it. The org/team database layer, for example, uses the same mechanism
 to pin org-wide policy that developers cannot relax. See
 [Non-overridable pins (generalized)](#non-overridable-pins-generalized) for the
 full rule and the pin-conflict resolution.
@@ -49,7 +49,7 @@ Configuration values are resolved from multiple sources. Every source is a
 **layer**; layers are ordered from broadest applicability (lowest priority) to
 most immediate (highest priority), and a value set by a higher layer wins the
 ordinary merge. Two families of layers exist: **file/env/CLI layers** (loaded on
-the client) and **database layers** (server-authored, keyed by tenant/team,
+the client) and **database layers** (server-authored, keyed by org/team,
 workspace, and repository — see [Database Configuration Source](#database-configuration-source)).
 
 Precedence order for **ordinary preferences** (highest to lowest):
@@ -64,7 +64,7 @@ Precedence order for **ordinary preferences** (highest to lowest):
 6. **Repo scope** — `<repo>/.agents/config.toml`
 7. **DB workspace scope** — database workspace-level layer
 8. **User scope** — `~/.config/agent-harbor/config.toml` (or `$AH_HOME/config.toml`)
-9. **DB tenant/team scope** — database tenant/team-level layer. Higher priority
+9. **DB org/team scope** — database org/team-level layer. Higher priority
    than the system scope (an org-wide default beats a machine default), but still
    subject to any **non-overridable pins** set by the system scope (see
    [Non-overridable pins](#non-overridable-pins-generalized)).
@@ -156,11 +156,11 @@ any higher-precedence layer**. This is the single, uniform mechanism by which
 each level of the stack constrains the levels above it, expressing the natural
 authority chain without special-casing any scope:
 
-- A **tenant/team admin** pins org-wide policy their developers cannot override.
+- A **org/team admin** pins org-wide policy their developers cannot override.
 - A **developer** pins repo/user values their sessions and **agents** cannot
   override by accident.
 - A **system/operator** pins machine-level invariants that even the higher-
-  priority tenant/team layer cannot relax.
+  priority org/team layer cannot relax.
 
 Rules:
 
@@ -169,7 +169,7 @@ Rules:
   pin has no effect on layers below `L` (they were already overridden).
 - **Conflicting pins.** If two layers both pin the same key, the pin from the
   **lower-precedence (more foundational)** layer wins — this is why a system pin
-  binds the tenant/team layer, and a tenant/team pin binds a developer's repo
+  binds the org/team layer, and a org/team pin binds a developer's repo
   layer. Concretely: masking is applied foundation-upward, and once a key is
   masked by a lower layer it can never be reintroduced by a higher one.
 - **Expression.** A layer declares its pins in an `enforced` array of dotted key
@@ -185,7 +185,7 @@ Rules:
 - **Relationship to security-critical keys.** Pins are a general capability;
   the [security-critical monotonic floor](#security-critical-keys-and-the-monotonic-policy-floor)
   is a stricter, value-clamping discipline that additionally constrains
-  *untrusted* scopes to only ever **narrow** a small set of security keys. The
+  _untrusted_ scopes to only ever **narrow** a small set of security keys. The
   two compose: a security-critical key is both floor-clamped and, when a trusted
   layer pins it, non-overridable.
 
@@ -197,7 +197,7 @@ to the System scope.
 
 Beyond files, environment, and CLI flags, Agent Harbor resolves configuration
 from a **database source** that mirrors the layered model server-side. This lets
-a tenant/team administrator, and the product's server-side subsystems, set
+a org/team administrator, and the product's server-side subsystems, set
 configuration that is not shipped in any repository and not present on any
 developer's machine — and edit it through purpose-built **projections** (the
 first being the commercial WebUI org/people/grants editor, see
@@ -208,28 +208,30 @@ first being the commercial WebUI org/people/grants editor, see
 The database contributes three layers, positioned in the precedence order in
 [Configuration Layers and Precedence](#configuration-layers-and-precedence):
 
-- **Tenant/team layer** — org-wide values. Higher priority than the System file
-  scope, lower than User. Tenant-scoped values and team-scoped values live in the
-  same layer: a team fragment is selected by the caller's team membership and
-  merged over the tenant fragment within this layer. (Team is not a separate
-  precedence tier; it is a refinement inside the tenant/team layer.)
+- **Organization/team layer** — org-wide values. Higher priority than the System
+  file scope, lower than User. Org-scoped values and team-scoped values live in
+  the same layer: a team fragment is selected by the caller's team membership and
+  merged over the org fragment within this layer. (Team is not a separate
+  precedence tier; it is a refinement inside the org/team layer.) The
+  organization/team separation splits this into distinct organization and team
+  tiers — see [Organizations-and-Teams.md](Organizations-and-Teams.md).
 - **Workspace layer** — values for one workspace. Below the repository tier.
 - **Repo layer** — values for one repository, held in the database rather than
   in-tree. **Higher priority than the in-tree repo scope**, so an admin can
   override a repository's committed defaults without a commit; when a database
   repo value conflicts with the in-tree repo value, the database value wins but
   the conflict is **surfaced as a warning** in the UI and in `ah config
-  <key> --explain` (see [Conflict warnings](#conflict-warnings-database-repo-vs-in-tree-repo)).
+<key> --explain` (see [Conflict warnings](#conflict-warnings-database-repo-vs-in-tree-repo)).
 
 As with any layer, a database layer may **pin** keys it sets
-([Non-overridable pins](#non-overridable-pins-generalized)); the tenant/team
+([Non-overridable pins](#non-overridable-pins-generalized)); the org/team
 layer's pins are how an org enforces policy on the layers above it.
 
 #### Named fragments
 
 A database layer does not store one monolithic document. It stores **named
 fragments**, and each subsystem owns its fragment. The org-chart editor owns the
-`org` fragment at the tenant/team layer; a future billing-policy editor would own
+`org` fragment at the org/team layer; a future billing-policy editor would own
 a `billing` fragment; and so on. This keeps edits scalable — a projection reads
 and writes only its own fragment instead of round-tripping the whole
 configuration — and keeps ownership clear.
@@ -242,12 +244,12 @@ carries its own `enforced` pins for the keys it owns.
 #### Storage
 
 Fragments are stored in a dual-authored table (SQLite for local/OSS `state.db`,
-PostgreSQL for the hosted plane), keyed by `(tenant_id, scope, scope_key,
+PostgreSQL for the hosted plane), keyed by `(org_id, scope, scope_key,
 fragment_name)`:
 
-- `scope` ∈ `tenant` | `team` | `workspace` | `repo`.
+- `scope` ∈ `org` | `team` | `workspace` | `repo`.
 - `scope_key` selects the entity within the scope (the `team_id`, `workspace_id`,
-  or repository key; unused for `tenant`).
+  or repository key; unused for `org`).
 - `document` — the fragment's configuration as JSON (`JSONB` on Postgres, `TEXT`
   on SQLite), so it merges with the existing JSON-value merge engine with no new
   merge logic.
@@ -295,7 +297,7 @@ either a **plain path** or a recognized **`ah-<source>://` URI**:
 - **`ah-db://$org/<name>` / `ah-db://$team/<name>`** — content fetched from the
   database **virtual-files** store at the resolved scope. `$org` and `$team`
   resolve to the caller's current org and team, so one shared config value yields
-  per-tenant content. Virtual files are created and edited at the org and team
+  per-org content. Virtual files are created and edited at the org and team
   (admin) scopes through projections; the scheme is extensible to
   `$workspace`/`$repo`. Use this for content an administrator manages centrally
   instead of committing to each repo (e.g. an org-wide reviewer prompt or an
@@ -323,7 +325,7 @@ a specific machine; they remain plain host paths resolved per-host and are never
 carried as content in a database layer.
 
 **Storage.** Virtual files are stored in a companion table to the config
-fragments — `config_files(tenant_id, scope, scope_key, name, content,
+fragments — `config_files(org_id, scope, scope_key, name, content,
 content_type, version, updated_by, updated_at)` — dual-authored SQLite/Postgres
 with the same tenant RLS discipline as `config_fragments`. Each subsystem's
 projection edits the files it owns.
@@ -403,7 +405,7 @@ org that wants a canonical roster/grant set that developers cannot alter **pins*
 the `org.*` keys at a trusted layer, so lower-precedence layers (a repo's in-tree
 `.agents/config.toml`, a workspace, a user file) cannot elevate authority. In the
 hosted/commercial deployment the authoritative `org` fragment lives at the
-**tenant/team database layer**, is pinned there, and is edited through the
+**org/team database layer**, is pinned there, and is edited through the
 commercial WebUI projection below. In an OSS/self-managed single-tenant
 deployment the team controls the repository, so the in-tree `[org]` sections are
 the natural source and no higher layer contradicts them.
@@ -416,20 +418,20 @@ authority.
 #### Editing projections
 
 Projections are purpose-built editors over specific database fragments. The
-**first projection** is a commercial-WebUI editor for the tenant/team `org`
+**first projection** is a commercial-WebUI editor for the org/team `org`
 fragment (roles, people, grants). It:
 
-- reads and writes only the `org` fragment at the tenant/team layer (not the
+- reads and writes only the `org` fragment at the org/team layer (not the
   whole configuration), through typed REST endpoints in the platform API;
 - is available only in the **commercial WebUI** — the OSS WebUI shows an upgrade
   stub — gated by the platform capability mechanism and the platform-contract
   import seam;
 - validates against the org schema and records `version`/`updated_by` for audit;
-- pins the `org.*` keys at the tenant/team layer so the edited roster/grants are
+- pins the `org.*` keys at the org/team layer so the edited roster/grants are
   authoritative.
 
 The server-side authority resolver reads the resulting merged `org` configuration
-(with the tenant/team fragment authoritative in hosted mode) instead of parsing a
+(with the org/team fragment authoritative in hosted mode) instead of parsing a
 workspace file. See [Organizational-Context.md](Organizational-Context.md) for
 the resolution and fail-closed behavior.
 
@@ -580,6 +582,95 @@ Bundle sections participate in the normal precedence layering: a repo-scope
 `.agents/config.toml` declares project bundles; a user- or repo-user-scope file
 may add or override bundles by name. `repomix` (or an equivalent) is the packer
 backend — an implementation detail behind the named-bundle contract.
+
+### `[extras]` Section
+
+[Extras](Extras.md) enablement and options are ordinary configuration, expressed
+as **per-extra keys** rather than an array and sourced from the `extras` named
+[fragment](#named-fragments) across the database scopes and the config-file
+layers, merged by the general source-agnostic engine:
+
+```toml
+# .agents/config.toml (repo scope) — applies to every workspace including this repo
+[extras.figma-wireframing]
+enabled = true
+[extras.spec-review]
+enabled = true
+
+[extras.repo-stats.options]
+project = "storefront"
+window  = "90d"
+```
+
+- `extras.<name>.enabled` (`true` | `false`): enablement of one Extra. An Extra
+  bundles skill files, MCP servers, plugins, the credentials those pieces require,
+  and workspace UI surfaces (`[[ui_plugins]]`), translated to each agent's native
+  format at launch.
+- `extras.<name>.options.<key>`: a user-settable option value for one Extra,
+  interpolated into the Extra's pieces via `${options.<key>}`. A `secret-ref`
+  option resolves through the **vault**, never a plaintext value.
+- `extras.<name>.disabled` (`true`): the admin disabled marker — set when an
+  admin removes an offered Extra, with `extras.<name>.disabled-reason` and the
+  remediation keys `extras.<name>.remediation` / `extras.<name>.remediation-file`
+  carrying the human context (see below).
+- `extras.<name>.remediation`: an inline remediation **message string** the admin
+  attaches at removal time (for example, "install the replacement Extra from
+  `<URL>`").
+- `extras.<name>.remediation-file`: a **file reference** the admin may set instead
+  of (or alongside) the inline string — an `ah-db://$org|$team/<name>` virtual
+  file, an `ah-lib://<path>` asset, or a plain repo-relative path
+  ([File references and virtual files](#file-references-and-virtual-files)). When
+  set, the consumer renders that file's markdown; otherwise it renders the inline
+  `extras.<name>.remediation` string. Both may be set — the file is the richer
+  form, the string a fallback summary.
+
+**Sourced from the `extras` fragment across scopes.** The same keys live in the
+[database configuration source](#database-configuration-source) as the `extras`
+fragment at each scope (`tenant` | `team` | `workspace` | `repo`) and in the
+config-file layers. The general engine merges them with no Extras-specific merge
+logic:
+
+- Because the keys are **per-extra** and namespace-disjoint, the effective
+  default set is the UNION of every scope's enabled Extras **by construction** —
+  different scopes enabling different Extras simply accumulate under the standard
+  merge; there is no bespoke union-of-three pass.
+- A conflict on the **same** Extra (one scope `true`, another `false`) resolves by
+  the normal [layer precedence](#configuration-layers-and-precedence). A database
+  repo `extras` fragment sits above the in-tree repo scope, so a database-repo vs
+  in-tree disagreement resolves database-wins and is surfaced as a
+  [warning](#conflict-warnings-database-repo-vs-in-tree-repo) in `ah config
+<key> --explain`.
+
+**Grants via pins.** Extra grants carry code execution, network egress, and
+secret access, so they are **security-critical**. A tenant/team admin **mandates**
+an Extra by pinning `extras.<name>.enabled = true` (or **forbids** it with a
+pinned `false`) via the `extras` fragment's `enforced` array
+([Non-overridable pins](#non-overridable-pins-generalized)); the pin cannot be
+overridden by a higher-precedence layer. A developer pin can constrain their own
+agents. This replaces the former bespoke monotonic-floor reconciliation for
+Extras — the general merge engine plus pins subsume it. Per-task
+`--with`/`--without` (and their REST/per-role equivalents) apply **after** the
+config layers merge, exactly as `manager.auto-answer` resolves after merge.
+
+**Disabled state is configuration too.** An Extra's disabled/remediation state is
+also expressed as `extras` fragment keys — `extras.<name>.disabled = true` with
+`extras.<name>.disabled-reason` and the remediation pair `extras.<name>.remediation`
+(inline message string) / `extras.<name>.remediation-file` (a file reference). An admin's
+removal of an offered Extra is a configuration act that drives the server's
+in-memory state and the end-user surface, so it belongs in the same merge, not a
+bespoke table. Removal sets `extras.<name>.disabled = true` at the tenant/team
+scope and **pins** it, so no higher-precedence layer (a workspace/repo fragment or
+a per-task `--with`) can resurrect a removed Extra — the pin is the fail-safe. The
+resolver excludes any Extra whose merged `extras.<name>.disabled` is `true` and
+surfaces its remediation (see
+[Extras.md → Removal → Disabled State](Extras.md)); `ah config
+extras.<name>.disabled --explain` reports the owning fragment and pin state like
+any other key.
+
+Review roles carry their own Extra sets via the `extras` / `with` / `without`
+fields on a `[[review_agents]]` entry; a role's effective set is `UNION(task
+session-affecting set, role set)` minus the role's `without`. Only
+`affects_sessions = true` Extras are eligible per-role.
 
 ### `[manager]` Section
 

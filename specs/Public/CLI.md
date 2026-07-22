@@ -2266,25 +2266,55 @@ Output and exit codes:
 ah extras [--json] <SUBCOMMAND>
 
 DESCRIPTION
-  Manage Extras — named bundles of skill files + MCP servers + plugins + the
-  credentials they require, translated to each agent's native format at launch
-  and synced to the executor the agent runs on. Default Extras are layered per
-  workspace and per repository (repo defaults apply to every workspace including
-  the repo); per-task overrides use `--with`/`--without` on the agent-launch
-  commands (`ah <agent>`, `ah agent start`). Extra grants are security-critical
-  (monotonic policy floor). See Extras.md.
+  Manage Extras — one unified add-on unit bundling agent-affecting pieces (skill
+  files + MCP servers + plugins + the credentials they require) AND workspace UI
+  surfaces (`[[ui_plugins]]`), translated to each agent's native format at launch
+  and synced to the executor the agent runs on. Enablement and per-extra options
+  are ordinary configuration — the `extras.<name>.enabled` and
+  `extras.<name>.options.<key>` keys of the `extras` config fragment, sourced
+  across the database scopes (tenant / team / workspace / repo) and the
+  config-file layers and merged by the general configuration engine. Because the
+  keys are per-extra, the effective default set is the union of the scopes'
+  enabled Extras by construction; per-task overrides use `--with`/`--without` on
+  the agent-launch commands (`ah <agent>`, `ah agent start`). Extra grants are
+  security-critical and enforced by the fragment's `enforced` **pins**
+  (`ah config <key> --explain` shows the owning `extras` fragment + any pin). See
+  Extras.md.
 
 SUBCOMMANDS
-  list                          List available and default-enabled Extras (by scope).
-  info <NAME>                   Show an Extra's manifest: skills, MCP servers,
-                                plugins, required credentials, declared capabilities.
-  add <NAME> [--from <PATH>]    Add an Extra to the default set at the chosen
-                                scope (`--scope <user|repo|repo-user>`, default
-                                `user`). `--from <PATH>` adds from a local
-                                file/directory (the primitive the Marketplace
-                                install reduces to).
-  remove <NAME>                 Remove an Extra from the default set at the
-                                chosen scope (`--scope`, default `user`).
+  list                          List available and default-enabled Extras (by
+                                scope), each with its enablement `state`. A
+                                `disabled` Extra (its offered catalog entry was
+                                removed) is shown with its `disabled_reason` and
+                                remediation text, never silently dropped.
+  info <NAME>                   Show an Extra's manifest: title, readme, skills,
+                                MCP servers, plugins, UI plugins, required
+                                credentials, the `[[options]]` schema, declared
+                                capabilities, `affects_sessions`, and — when the
+                                Extra is disabled — its remediation (the
+                                `remediation-file` markdown when set, else the
+                                inline `remediation` string).
+  add <NAME> [--from <PATH>]    Enable an Extra by setting
+                                `extras.<NAME>.enabled = true` in the `extras`
+                                fragment at the chosen scope (`--scope
+                                <tenant|team|workspace|repo>`, default `tenant`).
+                                `--from <PATH>` adds from a local file/directory
+                                (the primitive the Marketplace install reduces
+                                to). Repo-scope enablement propagates to every
+                                workspace that includes the repo.
+  remove <NAME>                 Disable an Extra by clearing/setting
+                                `extras.<NAME>.enabled` in the `extras` fragment
+                                at the chosen scope (`--scope
+                                <tenant|team|workspace|repo>`, default `tenant`).
+  options <NAME> --set KEY=VALUE [--scope <tenant|team|workspace|repo>]
+                                Write the `extras.<NAME>.options.<KEY>` keys into
+                                the `extras` fragment at a scope (via the config
+                                system / fragment projection). Keys and value
+                                types are validated against the manifest's
+                                `[[options]]` schema; a `secret-ref` option
+                                resolves to a vault credential, never a plaintext
+                                value. Repeatable `--set`. Default scope
+                                `tenant`.
   install <NAME>[@<VERSION>]    Fetch a signed Extra from the Marketplace, verify
                                 it, and add it (reduces to add-from-file).
                                 Until the Marketplace lands (EX6), pass
@@ -2295,9 +2325,16 @@ SUBCOMMANDS
 
 EXAMPLES
   ah extras add figma-wireframing
+  ah extras add repo-stats --scope workspace
   ah extras add my-extra --from ./extras/my-extra
+  ah extras options repo-stats --set project=storefront --set window=90d --scope repo
   ah extras info figma-wireframing
+  ah extras list --json
 ```
+
+The offered Marketplace catalog is refreshed as **one subsystem** of the general
+server-configuration reload (`ah config reload`, in the [`ah config`](#ah-config)
+section), not through a marketplace-specific command.
 
 #### ah credentials
 
@@ -2929,6 +2966,30 @@ ah config explain <KEY>
 DESCRIPTION
 
 These subcommands are implemented compatibility forms around the same configuration loader. They remain provisional while the accepted Git-like positional surface is reviewed. `set --scope cli-config` writes through the file named by the top-level `--config <PATH>`.
+
+#### ah config reload
+
+```text
+ah config reload [--subsystem <NAME>...] [--json]
+
+DESCRIPTION
+  Admin-gated. Trigger a general, hot server-configuration reload without a
+  server restart. By default it reloads every reloadable subsystem; pass one or
+  more `--subsystem <NAME>` to scope the reload. The result reports the
+  per-subsystem effects. Reduces to `POST /api/v1/config/reload`.
+
+  Reloadable subsystems include `marketplace` (re-scan the signed filesystem
+  registry `--marketplace <DIR>` / `AH_EXTRAS_MARKETPLACE` + re-read the
+  server's offered set) among others. The `marketplace` subsystem's contribution
+  to the result is the offered-catalog `added` / `removed` diff versus the
+  previous snapshot; a `removed` in-use Extra transitions its enablement rows to
+  `disabled` (with remediation) rather than deleting them, and those transitions
+  are reported too.
+
+EXAMPLES
+  ah config reload --json
+  ah config reload --subsystem marketplace --json
+```
 
 ### 8) Service and WebUI (local developer convenience)
 
@@ -6653,11 +6714,31 @@ COMMON OPTIONS
   --discord               Discord messaging
   --teams                 Microsoft Teams messaging
 
-  Extras (named bundles of skills + MCP servers + plugins + credentials — see Extras.md):
-  --with <EXTRA>          Add a named Extra for this launch (repeatable), on top
-                          of the workspace/repo default Extras
+  Extras (named bundles of skills + MCP servers + plugins + credentials + UI
+  surfaces — see Extras.md):
+  --with <EXTRA>[:KEY=VALUE]
+                          Add a named session-affecting Extra for this launch
+                          (repeatable), on top of the union of the tenant / team /
+                          workspace / repo enabled Extras (the merged
+                          `extras.*.enabled` keys). An optional
+                          `:key=value` (repeatable per Extra) sets a per-task
+                          option value, layered over the resolved scope options
+                          for this one task and validated against the manifest's
+                          `[[options]]` schema.
   --without <EXTRA>       Remove a named Extra for this launch (repeatable);
                           removals always win. Also accepted by `ah agent start`.
+  --role-with <ROLE>:<EXTRA>[:KEY=VALUE]
+                          Attach a session-affecting Extra to a specific role — a
+                          session-loop sub-agent (`planning`, `implementation`,
+                          `reviewer`, …) or a review role. The role's effective
+                          set is `UNION(task session-affecting set, role set)`;
+                          repeatable. Only `affects_sessions = true` Extras are
+                          eligible per-role. Review-role Extras may instead be
+                          declared as the `extras` / `with` / `without` fields on
+                          a `[[review_agents]]` entry in `.agents/config.toml`.
+  --role-without <ROLE>:<EXTRA>
+                          Remove a named Extra from a role's set (repeatable);
+                          removes from that role's union.
 
 EXAMPLES
   # Start Claude interactively (sandbox enabled by default)
@@ -6683,6 +6764,12 @@ EXAMPLES
 
   # Launch Claude with the figma-wireframing Extra for this task only
   ah claude --with figma-wireframing "Wireframe the pricing page"
+
+  # Set a per-task option value on an Extra for this launch
+  ah claude --with repo-stats:window=90d "Summarize this quarter's throughput"
+
+  # Give the reviewer role its own Extra for this launch
+  ah claude --role-with reviewer:spec-review "Implement and review the change"
 ```
 
 ### 20a) Provisional Implemented Command Inventory

@@ -507,6 +507,84 @@ impl Default for AcpSessionConfig {
 struct AgentProcessHandle {
     child: Child,
     stdin_writer: FramedWrite<tokio::process::ChildStdin, LinesCodec>,
+    /// Process group created for this standalone ACP launch.
+    ///
+    /// ACP distributions commonly start through wrappers which may exit or
+    /// reparent their payload. Keeping the group ID independently of the
+    /// direct `Child` lets cleanup reach every process which still owns the
+    /// protocol pipes.
+    #[cfg(unix)]
+    process_group_id: Option<libc::pid_t>,
+}
+
+impl AgentProcessHandle {
+    /// Build a handle for an ACP process launched in its own process group.
+    fn with_dedicated_process_group(
+        child: Child,
+        stdin_writer: FramedWrite<tokio::process::ChildStdin, LinesCodec>,
+    ) -> Self {
+        #[cfg(unix)]
+        let process_group_id = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok());
+
+        Self {
+            child,
+            stdin_writer,
+            #[cfg(unix)]
+            process_group_id,
+        }
+    }
+
+    /// Build a handle for a test helper which was not isolated into a process group.
+    #[cfg(test)]
+    fn without_process_group(
+        child: Child,
+        stdin_writer: FramedWrite<tokio::process::ChildStdin, LinesCodec>,
+    ) -> Self {
+        Self {
+            child,
+            stdin_writer,
+            #[cfg(unix)]
+            process_group_id: None,
+        }
+    }
+
+    /// Start terminating the complete ACP process tree.
+    fn start_kill_tree(&mut self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        if let Some(process_group_id) = self.process_group_id {
+            // A negative PID addresses the process group. This remains valid
+            // after an intermediate wrapper exits while its payload survives.
+            let result = unsafe { libc::kill(-process_group_id, libc::SIGKILL) };
+            if result == 0 {
+                return Ok(());
+            }
+
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(());
+            }
+            return Err(error);
+        }
+
+        self.child.start_kill()
+    }
+
+    /// Terminate the complete ACP process tree and reap the direct child.
+    async fn kill_tree(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        if let Err(error) = self.start_kill_tree() {
+            // Still try the direct child when group signalling fails, then
+            // report whichever cleanup error is actionable.
+            self.child.start_kill().map_err(|direct_error| {
+                std::io::Error::new(
+                    direct_error.kind(),
+                    format!(
+                        "failed to kill ACP process group ({error}) or direct child ({direct_error})"
+                    ),
+                )
+            })?;
+        }
+        self.child.wait().await
+    }
 }
 
 /// Handle to a shared process stdout receiver (for process pooling mode).
@@ -1230,10 +1308,10 @@ impl AcpAgentSession {
         }
 
         // Store process handle
-        *self.agent_process.lock().await = Some(AgentProcessHandle {
-            child: init_result.child,
-            stdin_writer: init_result.stdin_writer,
-        });
+        *self.agent_process.lock().await = Some(AgentProcessHandle::with_dedicated_process_group(
+            init_result.child,
+            init_result.stdin_writer,
+        ));
 
         // Update state to Active
         self.entry.set_state(SessionState::Active).await;
@@ -1507,23 +1585,38 @@ impl AcpAgentSession {
             );
             // Note: The shared process itself is not killed, only this session is detached
         } else {
-            // Standalone mode: wait for subprocess to exit
+            // Standalone mode: retain the handle while waiting. Taking it only
+            // inside the timeout future used to drop the handle on timeout,
+            // leaving no process available for the subsequent kill attempt.
             let timeout_duration = tokio::time::Duration::from_secs(5);
-            let wait_result = tokio::time::timeout(timeout_duration, async {
-                if let Some(mut process) = self.agent_process.lock().await.take() {
-                    let _ = process.child.wait().await;
-                }
-            })
-            .await;
-
-            if wait_result.is_err() {
-                warn!(
-                    session_id = %self.entry.session_id(),
-                    "Agent did not exit gracefully, killing"
-                );
-                if let Some(mut process) = self.agent_process.lock().await.take() {
-                    let _ = process.child.kill().await;
-                    let _ = process.child.wait().await;
+            if let Some(mut process) = self.agent_process.lock().await.take() {
+                match tokio::time::timeout(timeout_duration, process.child.wait()).await {
+                    Ok(Ok(_)) => {
+                        // A launcher may exit while a reparented payload remains
+                        // in the group and keeps ACP stdout open.
+                        if let Err(error) = process.start_kill_tree() {
+                            warn!(
+                                session_id = %self.entry.session_id(),
+                                %error,
+                                "Failed to clean up remaining ACP process-group members"
+                            );
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        warn!(
+                            session_id = %self.entry.session_id(),
+                            %error,
+                            "Failed while waiting for ACP agent to exit"
+                        );
+                        let _ = process.kill_tree().await;
+                    }
+                    Err(_) => {
+                        warn!(
+                            session_id = %self.entry.session_id(),
+                            "Agent did not exit gracefully, killing its process group"
+                        );
+                        let _ = process.kill_tree().await;
+                    }
                 }
             }
         }
@@ -1547,10 +1640,18 @@ impl AcpAgentSession {
     /// Returns an error if the session fails during execution.
     pub async fn run_until_ended(&mut self) -> Result<()> {
         loop {
+            // Register the waiter before inspecting `ended`. `notify_waiters()`
+            // does not retain a permit for a waiter created later, so checking
+            // the flag first leaves a lost-wakeup window when a fast agent
+            // finishes between the check and `notified().await`.
+            let notified = self.event_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             if *self.ended.lock().await {
                 break;
             }
-            self.event_notify.notified().await;
+            notified.await;
         }
         Ok(())
     }
@@ -2601,7 +2702,13 @@ impl AcpAgentSession {
 
                         let mut process_guard = agent_process.lock().await;
                         if let Some(process) = process_guard.as_mut() {
-                            let _ = process.child.kill().await;
+                            if let Err(error) = process.kill_tree().await {
+                                warn!(
+                                    session_id = %session_id,
+                                    %error,
+                                    "Failed to terminate ACP agent process group after EndTurn"
+                                );
+                            }
                         }
                     }
                 }
@@ -3428,6 +3535,14 @@ impl AgentActivitySource<SessionEvent> for AcpAgentSession {
 
         async move {
             loop {
+                // Register before checking the buffer and terminal flag. This
+                // makes the condition-variable pattern atomic with respect to
+                // `notify_waiters()` and prevents a fast ACP response from
+                // leaving the consumer asleep after both conditions changed.
+                let notified = event_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
                 // Check if events are available (drain buffer before considering ended)
                 if !event_buffer.lock().await.is_empty() {
                     return true;
@@ -3438,8 +3553,8 @@ impl AgentActivitySource<SessionEvent> for AcpAgentSession {
                     return false;
                 }
 
-                // Wait for notification
-                event_notify.notified().await;
+                // Wait for the notification registered before the condition checks.
+                notified.await;
             }
         }
     }
@@ -3988,6 +4103,68 @@ done
     }
 
     #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_until_ended_does_not_lose_fast_agent_notification() {
+        let log_path = unique_acp_test_log("acp-fast-agent-end-notification");
+        let script = r#"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$ACP_FAST_END_TEST_LOG"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[]}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"fast-end"}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      # Model a distribution wrapper whose reparented payload keeps the ACP
+      # stdout pipe open after the wrapper itself exits.
+      sleep 30 &
+      printf 'descendant_pid=%s\n' "$!" >> "$ACP_FAST_END_TEST_LOG"
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+      exit 0
+      ;;
+  esac
+done
+"#;
+        let config = AcpSessionConfig {
+            agent_command: AcpLaunchCommand {
+                binary: PathBuf::from("sh"),
+                args: vec!["-c".to_string(), script.to_string()],
+            },
+            initial_prompt: Some("finish immediately".to_string()),
+            agent_env_vars: vec![(
+                "ACP_FAST_END_TEST_LOG".to_string(),
+                log_path.display().to_string(),
+            )],
+            ..Default::default()
+        };
+        let mut session =
+            AcpAgentSession::new("fast-end".to_string(), config).expect("create fast session");
+
+        session.start().await.expect("fast session should start");
+        let wait_result =
+            tokio::time::timeout(std::time::Duration::from_secs(3), session.run_until_ended())
+                .await;
+        append_test_log(
+            &log_path,
+            format!("wait_result={wait_result:?}\nstate={:?}", session.state()),
+        );
+        let log_size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+
+        assert!(
+            wait_result.is_ok(),
+            "fast agent completion or descendant cleanup was lost; full log: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+        wait_result
+            .expect("timeout checked above")
+            .expect("session completion should succeed");
+        assert_eq!(session.state(), SessionState::Completed);
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn auto_answered_permission_is_not_emitted_as_turn_complete() {
         let log_path = unique_acp_test_log("acp-auto-answered-permission-lifecycle");
@@ -3999,10 +4176,10 @@ done
             .expect("spawn permission response echo process");
         let stdin = child.stdin.take().expect("cat stdin");
         let stdout = child.stdout.take().expect("cat stdout");
-        let agent_process = Arc::new(Mutex::new(Some(AgentProcessHandle {
+        let agent_process = Arc::new(Mutex::new(Some(AgentProcessHandle::without_process_group(
             child,
-            stdin_writer: FramedWrite::new(stdin, LinesCodec::new()),
-        })));
+            FramedWrite::new(stdin, LinesCodec::new()),
+        ))));
         let mut response_reader = FramedRead::new(stdout, LinesCodec::new());
 
         let session_id = "permission-lifecycle";
@@ -4103,10 +4280,10 @@ done
             .expect("spawn permission response echo process");
         let stdin = child.stdin.take().expect("cat stdin");
         let stdout = child.stdout.take().expect("cat stdout");
-        let agent_process = Arc::new(Mutex::new(Some(AgentProcessHandle {
+        let agent_process = Arc::new(Mutex::new(Some(AgentProcessHandle::without_process_group(
             child,
-            stdin_writer: FramedWrite::new(stdin, LinesCodec::new()),
-        })));
+            FramedWrite::new(stdin, LinesCodec::new()),
+        ))));
         let mut response_reader = FramedRead::new(stdout, LinesCodec::new());
 
         let session_id = "unanswerable-permission-lifecycle";
@@ -4888,10 +5065,7 @@ done
         let stdin = child.stdin.take().expect("child stdin");
         let stdout = child.stdout.take().expect("child stdout");
         let stdin_writer = FramedWrite::new(stdin, LinesCodec::new());
-        let handle = AgentProcessHandle {
-            child,
-            stdin_writer,
-        };
+        let handle = AgentProcessHandle::without_process_group(child, stdin_writer);
         (Arc::new(Mutex::new(Some(handle))), stdout)
     }
 

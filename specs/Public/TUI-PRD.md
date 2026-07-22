@@ -385,6 +385,21 @@ The settings dialog uses tabs to organize configuration options:
   - **Database Access**: SQL query execution for supported databases
   - **Tool Enable/Disable**: Toggle individual MCP tools on/off
 
+- **Extras Management** (see [Extras.md](Extras.md)): the persistent per-scope
+  Extra configuration (distinct from the per-task toggles in the Advanced Launch
+  Options modal):
+  - **Default Set Editor with Scope Picker**: A `tenant` / `team` / `workspace` /
+    `repo` scope picker plus a checklist of the offered Extras enabled at that
+    scope. Edits write the `extras.<name>.enabled` keys of the `extras` config
+    fragment; repo-scope enablement propagates to every workspace including the
+    repo.
+  - **Per-Extra Options Editor**: A **schema-driven form** rendered from the
+    selected Extra's `[[options]]` schema, writing the stored option values at
+    the chosen scope; a `secret-ref` option resolves to a vault credential.
+  - **Disabled-Extra Surfacing**: An Extra whose offered catalog entry was
+    removed shows a **disabled badge** with its `disabled_reason` and the
+    admin-supplied remediation markdown, never silently dropped.
+
 ##### 3. Active Agents Tab
 
 **Purpose**: Select active agent/model pairs available in task creation
@@ -720,6 +735,36 @@ The left column contains grouped configuration options organized by category and
   - Presets are stored in user scope configuration (`~/.config/agent-harbor/config.toml`)
   - API key files should have restricted permissions (chmod 600)
 - **Environment Variables**: Key-value pairs for agent environment
+
+###### Extras
+
+Per-task selection of [Extras](Extras.md) — the unified add-on unit bundling
+skills, MCP servers, plugins, credentials, and workspace UI surfaces. This is the
+previously-open EX5 launch surface, now over the unified model.
+
+- **Session Extras Toggle**: A checklist of the session-affecting Extras
+  (`affects_sessions = true`) available in scope, each toggled on/off for **this
+  task only**. The initial state reflects the resolved default set — the
+  `UNION(tenant, workspace, repo)` defaults. Toggling on maps to `--with
+<extra>`, toggling off a defaulted Extra maps to `--without <extra>`; removals
+  always win. A `disabled` Extra appears greyed with its remediation text and
+  cannot be toggled on.
+- **Per-Extra Options Form**: Selecting an enabled Extra expands a
+  **schema-driven options form** generated from its `[[options]]` schema (one
+  control per option, typed `string` / `bool` / `int` / `enum` / `secret-ref`,
+  honoring `required` and `enum` constraints). Values entered here are **per-task
+  overrides** layered over the resolved scope options for this launch; a
+  `secret-ref` option picks a vault credential rather than a plaintext value.
+- **Scope Picker (defaults)**: A `tenant` / `workspace` / `repo` selector for
+  editing the **stored** default set + options at a scope (rather than the
+  per-task override) — writing the corresponding database default rows. The
+  picker makes clear whether an edit affects only this task or the persistent
+  per-scope default.
+- **Per-Role Extra Selection**: For a multi-role launch, each session-loop role
+  (`planning` / `implementation` / `reviewer` / …) and review role exposes its
+  own Extra checklist, mapping to `--role-with <role>:<extra>` /
+  `--role-without`. A role's effective set is `UNION(task session-affecting set,
+role set)`; only `affects_sessions = true` Extras are selectable per-role.
 
 ###### Task Management
 

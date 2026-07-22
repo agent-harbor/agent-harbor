@@ -77,12 +77,74 @@ use crate::config_gen;
 use crate::fs_verification::{FsVerificationResult, FsVerifier};
 use crate::native_tui_harness::NativeTuiHarnessBuilder;
 use crate::orchestrator::TestOrchestrator;
-use crate::rest_task_harness::{CapturedFilesystemEvidence, RestTaskHarnessBuilder};
+use crate::rest_task_harness::RestTaskHarnessBuilder;
 use crate::sandbox_verification::{SandboxVerificationResult, SandboxVerifier};
 use crate::test_filesystem_detection::{SandboxProfile, TestFilesystemCapabilities};
 use crate::test_harness::{TestEvent, TestHarness};
 
 use ah_rest_api_contract::{LlmApiStyle, LlmProviderConfig};
+
+/// File bytes captured after a REST task reaches a terminal state but before
+/// its explicitly owned workspace is released.
+#[derive(Debug, Clone)]
+struct CapturedFilesystemEvidence {
+    marker_content: Option<Vec<u8>>,
+    seed_content: Vec<u8>,
+    marker_expected: bool,
+}
+
+fn scenario_expects_marker_edit(scenario: &ah_scenario_format::Scenario) -> bool {
+    const MARKER: &str = ".fs_test_marker";
+
+    scenario.timeline.iter().any(|tagged| {
+        let ah_scenario_format::TimelineEvent::AgentEdits { agent_edits, .. } = &tagged.event
+        else {
+            return false;
+        };
+        match agent_edits {
+            ah_scenario_format::AgentEditsData::Simple(edit) => edit.path == MARKER,
+            ah_scenario_format::AgentEditsData::Extended(edits) => {
+                edits.files.iter().any(|edit| edit.path == MARKER)
+            }
+        }
+    })
+}
+
+fn capture_live_filesystem_evidence(
+    workspace: &Path,
+    marker_expected: bool,
+) -> Result<CapturedFilesystemEvidence> {
+    let marker_path = workspace.join(".fs_test_marker");
+    let marker_content = match std::fs::read(&marker_path) {
+        Ok(content) => Some(content),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "read marker from live isolated workspace {}",
+                    workspace.display()
+                )
+            });
+        }
+    };
+    let seed_content = std::fs::read(workspace.join(".seed_file")).with_context(|| {
+        format!(
+            "read seed from live isolated workspace {}",
+            workspace.display()
+        )
+    })?;
+
+    info!(
+        workspace = %workspace.display(),
+        marker_present = marker_content.is_some(),
+        "Captured live isolated-workspace evidence before REST cleanup"
+    );
+    Ok(CapturedFilesystemEvidence {
+        marker_content,
+        seed_content,
+        marker_expected,
+    })
+}
 
 fn verify_captured_filesystem_evidence(
     verifier: &FsVerifier,
@@ -96,7 +158,7 @@ fn verify_captured_filesystem_evidence(
     let mut result = FsVerificationResult::new();
     result.cleanup_ok = true;
 
-    let expected_marker_edit = events.iter().any(|event| {
+    let expected_marker_edit = evidence.marker_expected || events.iter().any(|event| {
         matches!(
             event,
             TestEvent::FileEdit { path, .. }
@@ -107,7 +169,7 @@ fn verify_captured_filesystem_evidence(
     match evidence.marker_content.as_deref() {
         Some(content) => {
             result.messages.push(format!(
-                "Marker '{MARKER}' was captured from the live overlay workspace ({} bytes)",
+                "Marker '{MARKER}' was captured from the live isolated workspace ({} bytes)",
                 content.len()
             ));
             let source_marker = verifier.source_path().join(MARKER);
@@ -125,7 +187,7 @@ fn verify_captured_filesystem_evidence(
             }
         }
         None if expected_marker_edit => result.errors.push(format!(
-            "Marker '{MARKER}' was reported as edited but was not captured from the overlay workspace"
+            "Marker '{MARKER}' was reported as edited but was not captured from the isolated workspace"
         )),
         None => {
             result.write_isolation_ok = true;
@@ -140,7 +202,7 @@ fn verify_captured_filesystem_evidence(
             Ok(source_content) if source_content == EXPECTED_SEED_CONTENT => {
                 result.read_through_ok = true;
                 result.messages.push(format!(
-                    "Seed '{SEED}' retained its expected bytes in both source and captured overlay workspace"
+                "Seed '{SEED}' retained its expected bytes in both source and captured isolated workspace"
                 ));
             }
             Ok(source_content) => result.errors.push(format!(
@@ -154,7 +216,7 @@ fn verify_captured_filesystem_evidence(
         }
     } else {
         result.errors.push(format!(
-            "Captured overlay seed '{SEED}' has unexpected content: expected {} bytes, found {} bytes",
+            "Captured isolated-workspace seed '{SEED}' has unexpected content: expected {} bytes, found {} bytes",
             EXPECTED_SEED_CONTENT.len(),
             evidence.seed_content.len()
         ));
@@ -1332,7 +1394,10 @@ async fn run_matrix_cell(
     let is_overlay = working_copy_mode == "overlay"
         || working_copy_mode == "cow-overlay"
         || working_copy_mode == "cow_overlay";
-    if working_copy_mode != "in_place" && worktree_to_remove != source_dir.path() {
+    if working_copy_mode != "in_place"
+        && worktree_to_remove != source_dir.path()
+        && worktree_to_remove.exists()
+    {
         debug!(
             "Cleaning up workspace: {} (source: {}, overlay: {})",
             worktree_to_remove.display(),
@@ -2059,26 +2124,56 @@ async fn run_scenario_via_rest_api(
     // 1. Calls ensure_task_launched() to start server, create task manager, and create task
     // 2. Calls collect_events() to gather events from SSE stream
     // The events returned are already TestEvents, so no conversion needed.
-    let events = harness
-        .send_prompt(&initial_prompt)
-        .await
-        .context("Failed to run scenario via REST API")?;
+    let execution_result: Result<_> = async {
+        let events = harness
+            .send_prompt(&initial_prompt)
+            .await
+            .context("Failed to run scenario via REST API")?;
 
-    debug!("REST API execution collected {} events", events.len());
+        debug!("REST API execution collected {} events", events.len());
 
-    // Get the effective working directory where the agent actually wrote files
-    let effective_workspace = harness.effective_working_dir().to_path_buf();
+        // Get the effective working directory where the agent actually wrote files
+        let effective_workspace = harness.effective_working_dir().to_path_buf();
 
-    let captured_fs_evidence = harness.captured_overlay_evidence().cloned();
+        let captured_fs_evidence = if matches!(working_copy_mode, "in_place" | "in-place") {
+            None
+        } else {
+            Some(
+                capture_live_filesystem_evidence(
+                    &effective_workspace,
+                    scenario_expects_marker_edit(&scenario),
+                )
+                .with_context(|| {
+                    format!(
+                        "capture filesystem evidence before stopping REST session in {} mode",
+                        working_copy_mode
+                    )
+                })?,
+            )
+        };
+
+        Ok((events, effective_workspace, captured_fs_evidence))
+    }
+    .await;
 
     // Stop the REST server and child agent process before the next matrix cell
     // starts. The executor owns cleanup tokens for locally provisioned
     // workspaces and releases them on this explicit stop; evidence captured at
-    // the FileEdit boundary remains available for content assertions.
-    harness
-        .shutdown_runtime()
-        .await
-        .context("Failed to shut down REST harness runtime")?;
+    // the task-completion boundary remains available for content assertions.
+    let shutdown_result = harness.shutdown_runtime().await;
+    let (events, effective_workspace, captured_fs_evidence) =
+        match (execution_result, shutdown_result) {
+            (Ok(result), Ok(())) => result,
+            (Ok(_), Err(cleanup_error)) => {
+                return Err(cleanup_error).context("Failed to shut down REST harness runtime");
+            }
+            (Err(run_error), Ok(())) => return Err(run_error),
+            (Err(run_error), Err(cleanup_error)) => {
+                return Err(run_error).context(format!(
+                    "REST execution failed and runtime cleanup also failed: {cleanup_error:#}"
+                ));
+            }
+        };
 
     let native_cow_workspace = matches!(working_copy_mode, "cow-overlay" | "cow_overlay")
         && snapshot_preference
