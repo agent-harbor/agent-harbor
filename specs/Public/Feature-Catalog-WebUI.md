@@ -143,13 +143,14 @@ option values at the chosen scope via `PUT /api/v1/extras/{name}/options`.
 
 ### Per-Workspace / Per-Repository Default Editors with a Scope Picker
 
-- A **scope picker** (`tenant` / `workspace` / `repo`) selects which default set
-  is being edited. The editor toggles Extras into or out of that scope's default
-  set and edits their per-scope option overrides, writing the database default
-  rows (`tenant_extras`, `workspace_extra_defaults`, `repo_extra_defaults`) via
-  `PUT /api/v1/extras/defaults`.
-- Repository-scope defaults propagate to every workspace that includes the repo;
-  the effective default for a task is the `UNION(tenant, workspace, repo)`.
+- A **scope picker** (`tenant` / `team` / `workspace` / `repo`) selects which
+  enabled set is being edited. The editor toggles Extras into or out of that
+  scope's enabled set and edits their per-scope option overrides, writing the
+  `extras.enabled.<name>` (and `extras.options.<name>.<key>`) keys of the `extras`
+  config fragment via `PUT /api/v1/extras/defaults`.
+- Repository-scope enablement propagates to every workspace that includes the
+  repo; the effective default for a task is the union of the tenant / team /
+  workspace / repo enabled Extras (a union by construction of the per-extra keys).
 
 ### Per-Task Extras Toggle in the Launch Dialog
 
