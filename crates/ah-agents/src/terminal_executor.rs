@@ -595,6 +595,7 @@ impl TerminalCommandExecutor {
             command: effective_command,
             args: effective_args,
             env_vars: env.to_vec(),
+            cwd: effective_cwd.clone(),
             session_socket_path: Some(session_socket_path.clone()),
             pty_cols: self.config.pty_cols,
             pty_rows: self.config.pty_rows,
@@ -627,7 +628,6 @@ impl TerminalCommandExecutor {
         // Clone values for the spawned thread
         let exec_id_clone = execution_id.clone();
         let full_cmd_clone = full_command.clone();
-        let cwd_clone = effective_cwd.clone();
         let remote_cmd_socket_clone = remote_cmd_socket.clone();
 
         // Use a oneshot channel to signal when the recorder has started and socket is ready
@@ -652,18 +652,6 @@ impl TerminalCommandExecutor {
             };
 
             rt.block_on(async {
-                // Change to working directory if specified
-                if let Some(ref dir) = cwd_clone {
-                    if let Err(e) = std::env::set_current_dir(dir) {
-                        warn!(
-                            execution_id = %exec_id_clone,
-                            cwd = %dir.display(),
-                            error = %e,
-                            "Failed to set working directory for terminal execution"
-                        );
-                    }
-                }
-
                 // Start the PassthroughRecorder. When a remote command-exec
                 // socket is configured, connect to it and forward the command to
                 // the daemon's command-exec service (remote execution); otherwise

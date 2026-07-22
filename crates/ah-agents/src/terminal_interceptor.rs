@@ -384,16 +384,22 @@ pub async fn intercept_terminal_create_with_handler<H: TerminalInterceptionHandl
         "Intercepting terminal/create request"
     );
 
-    // Determine the working directory to use
-    // The request's cwd field takes precedence over the session's working_dir
-    let effective_cwd = params.cwd.as_deref().unwrap_or(working_dir);
+    // ACP cwd values are workspace-relative. Resolve them before handing the
+    // request to the executor so a relative value never depends on the
+    // long-lived client's process cwd (which may be the caller's test crate,
+    // editor directory, or another session's workspace).
+    let effective_cwd = match params.cwd.as_deref() {
+        Some(cwd) if cwd.is_absolute() => cwd.to_path_buf(),
+        Some(cwd) => working_dir.join(cwd),
+        None => working_dir.to_path_buf(),
+    };
 
     // Execute via TerminalCommandExecutor
     match executor
         .create_terminal(
             &params.command,
             &params.args,
-            Some(effective_cwd),
+            Some(&effective_cwd),
             &params.env,
         )
         .await
@@ -414,7 +420,7 @@ pub async fn intercept_terminal_create_with_handler<H: TerminalInterceptionHandl
                     &execution_id,
                     &socket_path,
                     &full_command,
-                    effective_cwd,
+                    &effective_cwd,
                 )
                 .await;
 
@@ -457,6 +463,19 @@ pub async fn intercept_terminal_create(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unique_terminal_test_log(test_name: &str) -> PathBuf {
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/test-logs/ah-agents");
+        std::fs::create_dir_all(&log_dir).expect("create ah-agents test log directory");
+        log_dir.join(format!("{test_name}-{}.log", uuid::Uuid::new_v4()))
+    }
+
+    fn log_hint(log_path: &Path) -> String {
+        let size = std::fs::metadata(log_path).map(|metadata| metadata.len()).unwrap_or(0);
+        format!("{} ({size} bytes)", log_path.display())
+    }
 
     // Only called from `#[cfg(unix)]` tests below (the sun_path length
     // constraint the fn asserts is unix-specific).
@@ -694,5 +713,119 @@ mod tests {
             // Cleanup
             executor.release(&intercept_result.execution_id).await;
         });
+    }
+
+    /// A relative ACP cwd is rooted at the session workspace, and launching a
+    /// child must not mutate the current directory shared by the host process.
+    /// This protects concurrent manager/fleet sessions from redirecting one
+    /// another's terminal commands.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relative_cwd_is_workspace_scoped_without_process_cwd_drift() {
+        use std::fmt::Write as _;
+
+        let log_path = unique_terminal_test_log("relative-cwd-workspace-scope");
+        let temp_dir = test_socket_tempdir();
+        let workspace = temp_dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap_or_else(|error| {
+            panic!(
+                "create workspace {}: {error}; log={}",
+                workspace.display(),
+                log_path.display()
+            )
+        });
+        let expected_workspace = workspace.canonicalize().unwrap_or_else(|error| {
+            panic!(
+                "canonicalize workspace {}: {error}; log={}",
+                workspace.display(),
+                log_path.display()
+            )
+        });
+        let original_process_cwd = std::env::current_dir().expect("read original process cwd");
+
+        let config = crate::terminal_executor::TerminalExecConfig {
+            session_socket_dir: temp_dir.path().to_path_buf(),
+            default_cwd: Some(expected_workspace.clone()),
+            session_socket_grace_period: std::time::Duration::from_millis(100),
+            ..Default::default()
+        };
+        let mut executor = crate::terminal_executor::TerminalCommandExecutor::new(config);
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "terminal/create",
+            "params": {
+                "command": "pwd",
+                "args": [],
+                "cwd": "."
+            }
+        });
+
+        let intercepted = intercept_terminal_create(
+            &message,
+            &mut executor,
+            "relative-cwd-session",
+            &expected_workspace,
+        )
+        .await
+        .unwrap_or_else(|| {
+            panic!(
+                "terminal request was not intercepted; log={}",
+                log_path.display()
+            )
+        })
+        .unwrap_or_else(|error| {
+            panic!(
+                "terminal interception failed: {error}; log={}",
+                log_path.display()
+            )
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while executor.is_running(&intercepted.execution_id).await {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "relative-cwd terminal did not exit: {error}; log={}",
+                log_path.display()
+            )
+        });
+
+        let output = executor.get_output(&intercepted.execution_id).await;
+        let child_cwd = output.trim().trim_end_matches('\r');
+        let process_cwd_after_spawn =
+            std::env::current_dir().expect("read process cwd after spawn");
+        let mut log = String::new();
+        let _ = writeln!(
+            log,
+            "original_process_cwd={}",
+            original_process_cwd.display()
+        );
+        let _ = writeln!(log, "session_workspace={}", expected_workspace.display());
+        let _ = writeln!(log, "child_output={output:?}");
+        let _ = writeln!(
+            log,
+            "process_cwd_after_spawn={}",
+            process_cwd_after_spawn.display()
+        );
+        let _ = writeln!(log, "handler_data={:?}", intercepted.handler_data);
+        std::fs::write(&log_path, log)
+            .unwrap_or_else(|error| panic!("write regression log {}: {error}", log_path.display()));
+        let hint = log_hint(&log_path);
+
+        assert_eq!(
+            Path::new(child_cwd),
+            expected_workspace,
+            "relative terminal cwd must resolve under the session workspace; log={hint}"
+        );
+        assert_eq!(
+            process_cwd_after_spawn, original_process_cwd,
+            "terminal launch must not mutate the host process cwd; log={hint}"
+        );
+
+        executor.release(&intercepted.execution_id).await;
     }
 }

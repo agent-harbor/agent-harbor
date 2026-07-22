@@ -122,6 +122,12 @@ pub struct PassthroughRecorderConfig {
     /// Environment variables (KEY=VALUE pairs)
     pub env_vars: Vec<(String, String)>,
 
+    /// Working directory for the spawned child. When `None`, the child inherits
+    /// the recorder process's current directory. This is carried on the
+    /// per-spawn configuration instead of mutating the process-global cwd so
+    /// concurrent recorders cannot redirect one another's children.
+    pub cwd: Option<PathBuf>,
+
     /// Path to session socket for follower connections (optional)
     pub session_socket_path: Option<PathBuf>,
 
@@ -261,6 +267,7 @@ impl Default for PassthroughRecorderConfig {
             command: String::new(),
             args: Vec::new(),
             env_vars: Vec::new(),
+            cwd: None,
             session_socket_path: None,
             pty_cols: 120,
             pty_rows: 40,
@@ -1354,6 +1361,7 @@ impl PassthroughRecorder {
             cols: config.pty_cols,
             rows: config.pty_rows,
             env_vars: compose_recorder_env(config),
+            cwd: config.cwd.clone(),
             ..Default::default()
         };
 
@@ -1406,7 +1414,7 @@ impl PassthroughRecorder {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Ok(cwd) = std::env::current_dir() {
+        if let Some(cwd) = &config.cwd {
             cmd.current_dir(cwd);
         }
         // SC17: merge MITM proxy env + trace-shim env on top of the
@@ -1630,7 +1638,7 @@ impl PassthroughRecorder {
             &config.command,
             &config.args,
             &compose_recorder_env(&config),
-            None,
+            config.cwd.as_deref().and_then(std::path::Path::to_str),
             config.pty_cols,
             config.pty_rows,
         );
