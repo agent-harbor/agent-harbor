@@ -174,6 +174,54 @@ impl LiveDirectorySources {
             workspace_root,
         }
     }
+
+    /// Resolve an advertising executor id to an actual, non-terminal **session**
+    /// id. Returns `None` when the executor has no running session, so a
+    /// capability match with no live session is dropped rather than mis-delivered
+    /// into the [`CapabilityAgent::session_id`] slot.
+    async fn resolve_executor_to_running_session(&self, executor_id: &str) -> Option<String> {
+        use ah_local_db::models::SessionStore as DbSessionStore;
+        let tenant = ah_local_db::TenantContext::new(
+            ah_local_db::TenantId::new(self.tenant_id.clone()).unwrap_or_default(),
+        );
+        let store = DbSessionStore::new(self.db.pool(), &tenant);
+        // (a) The executor id is itself a running session (the self-hosted /
+        //     capability-advertising-session case): use it directly.
+        if let Ok(Some(record)) = store.get(executor_id).await {
+            if !status_is_terminal(&record.status) {
+                return Some(record.id);
+            }
+        }
+        // (b) Otherwise, find a running session placed on this executor via the
+        //     hosted executor-assignment table.
+        let assigned: Vec<(String,)> = sqlx::query_as(
+            "SELECT session_id FROM hosted_executor_assignments \
+             WHERE executor_id = ? AND status IN ('assigned', 'running')",
+        )
+        .bind(executor_id)
+        .fetch_all(self.db.pool())
+        .await
+        .unwrap_or_default();
+        for (session_id,) in assigned {
+            if let Ok(Some(record)) = store.get(&session_id).await {
+                if !status_is_terminal(&record.status) {
+                    return Some(record.id);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// A session in a terminal status (`completed`, `failed`, `cancelled`) is not
+/// reachable for delivery. Mirrors [`session_reachable`]'s terminal set for the
+/// DB record's raw status string (a `stopped`/paused session is still
+/// reachable — resumable — and so remains a candidate).
+fn status_is_terminal(status: &str) -> bool {
+    matches!(
+        status.to_ascii_lowercase().as_str(),
+        "completed" | "failed" | "cancelled" | "canceled"
+    )
 }
 
 #[async_trait]
@@ -204,6 +252,16 @@ impl DirectorySources for LiveDirectorySources {
         let executors = store.list_known_executors().await.unwrap_or_default();
         let mut out = Vec::with_capacity(executors.len());
         for executor_id in executors {
+            // Bug-fix: [`find_executors_by_feature`]/`list_known_executors` return
+            // *executor* ids, which are NOT necessarily live sessions. Resolve each
+            // advertising executor to an actual, non-terminal **session** before it
+            // becomes a deliverable recipient; an executor with no running session
+            // is SKIPPED (never routed to via the bare executor id in the
+            // `session_id` slot).
+            let Some(session_id) = self.resolve_executor_to_running_session(&executor_id).await
+            else {
+                continue;
+            };
             let features = store.list_for_executor(&executor_id).await.unwrap_or_default();
             // An executor with at least one available feature is reachable; one
             // whose whole advertised set is degraded/unavailable is omitted.
@@ -211,7 +269,7 @@ impl DirectorySources for LiveDirectorySources {
                 .iter()
                 .any(|feature| matches!(feature.health, FeatureHealth::Available));
             out.push(CapabilityAgent {
-                session_id: executor_id.clone(),
+                session_id,
                 display_name: executor_id,
                 features,
                 reachable,
