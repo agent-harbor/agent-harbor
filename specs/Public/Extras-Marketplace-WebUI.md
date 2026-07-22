@@ -24,11 +24,11 @@ name is introduced only for the commercial edition it is called out in
 
 The decision this document encodes: **the marketplace FRAMEWORK is
 OSS-available in the WebUI; only the paid-Extra purchase/entitlement flow and
-per-tenant multi-tenant admin are commercial-gated.** The OSS edition — the
+per-org multi-tenant admin are commercial-gated.** The OSS edition — the
 single-tenant tenant-zero deployment keyed on the nil-UUID
 `DEFAULT_TENANT_ID` — renders the real browse/install/manage marketplace for
 free and OSS Extras. The commercial edition additionally unlocks buying paid
-Extras and administering tenants other than the local one.
+Extras and administering orgs other than the local one.
 
 Commercial surfaces are wrapped in the existing
 [`PlatformOnly`](../../webui/app/src/components/platform/PlatformOnly.tsx)
@@ -52,7 +52,7 @@ around it renders unchanged.
 | Self-hosted-admin catalog management + `POST /api/v1/config/reload`   | OSS               | —                                                   |
 | **Paid-Extra purchase / entitlement flow (Stripe)**                   | Commercial        | `PlatformOnly feature="billing"`                    |
 | **Commercial-tier plugin surface (`activity-feed`)**                  | Commercial        | `experimentalPlugins` **and** `commercialAnalytics` |
-| **Multi-tenant admin (tenants ≠ local; per-tenant offered catalogs)** | Commercial        | `PlatformOnly feature="billing"`                    |
+| **Multi-tenant admin (orgs ≠ local; per-org offered catalogs)** | Commercial        | `PlatformOnly feature="billing"`                    |
 
 The exact `PlatformContext` capability flags are `billing` (the
 paid-purchase/entitlement and multi-tenant-admin gate), `commercialAnalytics`
@@ -61,7 +61,7 @@ plugin surface), `experimentalPlugins` (the experimental Plugin Framework
 runtime that hosts bundled `[[ui_plugins]]`), and `promptFeed` (unrelated to
 Extras, listed only to disambiguate). A surface is commercial **iff** it
 touches money movement, an `extra_entitlements` entitlement record, a
-commercial-tier plugin surface, or a tenant other than the local
+commercial-tier plugin surface, or an org other than the local
 tenant-zero.
 
 ### Migration: re-gating `portal/marketplace.tsx`
@@ -148,7 +148,7 @@ match [API.md → Extras / Marketplace / Config Reload](./REST-Service/API.md).
 - **Data shown.** A **capability-approval** prompt listing the Extra's
   declared MCP servers, credential scopes, and network-egress hosts (the
   audit surface the user consents to); a **scope selector**
-  (`tenant` / `workspace` / `repo`); and enable/disable toggles.
+  (`org` / `workspace` / `repo`); and enable/disable toggles.
 - **Status.** OSS for free and OSS Extras (including the bundled OSS UI
   plugins `panel` / `inbox-item` / `slot`). Installing an Extra that bundles a
   commercial-tier `activity-feed` surface installs the Extra in OSS, but that
@@ -183,16 +183,16 @@ renders one control per `[[options]]` entry:
   stores the **reference**, so an option can name a secret without the secret
   ever entering configuration (secrets are excluded from the reform's virtual
   files — the vault is the only source).
-- **Scope picker.** A `tenant` / `team` / `workspace` / `repo` selector chooses
+- **Scope picker.** A `org` / `team` / `workspace` / `repo` selector chooses
   which stored option set is edited. Saving writes
-  `PUT /api/v1/extras/{name}/options?scope=<tenant|team|workspace|repo>` with an
+  `PUT /api/v1/extras/{name}/options?scope=<org|team|workspace|repo>` with an
   `{ "options": { … } }` body, which the config-fragment projection writes as the
   `extras.{name}.options.<key>` keys of the `extras`
   [fragment](./Configuration.md#named-fragments) at that scope.
 - **REST.** `GET /api/v1/extras/{name}` (schema + current values);
   `PUT /api/v1/extras/{name}/options?scope=…` (save).
 - **Status.** OSS. The schema-driven form and its scope picker are the OSS
-  framework. Editing option values for a **tenant other than the local
+  framework. Editing option values for a **org other than the local
   tenant-zero** is the commercial multi-tenant-admin scoping.
 - **States.** _Loading:_ the form renders disabled while the schema and stored
   values resolve. _Error:_ a per-field validation error for a rejected value;
@@ -204,9 +204,9 @@ renders one control per `[[options]]` entry:
 
 - **User action.** Toggle Extras into or out of a scope's **enabled set** and
   edit their per-scope option overrides. A **scope picker**
-  (`tenant` / `team` / `workspace` / `repo`) selects the target; the editor also
-  shows the **tenant-wide default**, and surfaces the computed **effective** set.
-- **REST.** `GET /api/v1/extras/defaults?scope=<tenant|team|workspace|repo>[&workspaceId=…|&repoId=…]`
+  (`org` / `team` / `workspace` / `repo`) selects the target; the editor also
+  shows the **org-wide default**, and surfaces the computed **effective** set.
+- **REST.** `GET /api/v1/extras/defaults?scope=<org|team|workspace|repo>[&workspaceId=…|&repoId=…]`
   (read a scope's enabled set) and `PUT /api/v1/extras/defaults` (add/remove
   with optional option overrides, e.g.
   `{ "scope": "repo", "repoId": 42, "add": [{ "name": "figma-wireframing" }], "remove": ["legacy-linter"] }`).
@@ -215,11 +215,11 @@ renders one control per `[[options]]` entry:
   of the `extras` fragment at that scope.
 - **Data shown.** Per scope: the enabled set and each Extra's option
   overrides; and the **effective default** presented to the user as the UNION of
-  the `tenant` / `team` / `workspace` / `repo` enabled Extras — the scopes
+  the `org` / `team` / `workspace` / `repo` enabled Extras — the scopes
   contribute additively (a union by construction of the per-extra keys), and
   repo-scope enablement propagates to every workspace that includes the repo.
 - **Status.** OSS for the local tenant-zero, its workspaces, and its repos.
-  Editing defaults for **another tenant** (or curating per-tenant offered
+  Editing defaults for **another org** (or curating per-org offered
   catalogs) is commercial multi-tenant admin.
 - **States.** _Loading:_ the scope's rows resolve behind a spinner. _Empty:_
   "no defaults at this scope" with the effective-union still shown. _Error:_
@@ -240,7 +240,7 @@ renders one control per `[[options]]` entry:
   `affects_sessions = true` Extras are eligible per-task and per-role; a
   `[[ui_plugins]]`-only Extra has no task to attach to and is not listed here.
 - **Data shown.** A checklist of the in-scope session-affecting Extras
-  (seeded from the resolved `UNION(tenant, workspace, repo)` default set);
+  (seeded from the resolved `UNION(org, workspace, repo)` default set);
   each selected Extra expands its schema-driven options form for per-task
   overrides; and a per-role selector. The CLI equivalent of a per-task option
   override is `--with name:key=value`; the dialog produces the same structured
@@ -291,10 +291,10 @@ renders one control per `[[options]]` entry:
 - **Data shown.** The offered-set editor, a **Reload** action, and the reload
   result: the refreshed catalog, the `added` / `removed` diff, and the list of
   Extras a `removed` entry drove to `extras.<name>.disabled = true` (pinned) in
-  the tenant/team `extras` fragment (with their `remediation` / `remediationFile`).
+  the org/team `extras` fragment (with their `remediation` / `remediationFile`).
 - **Status.** OSS for the **self-hosted admin managing the local
   tenant-zero** — the offered-set curation and the config reload are OSS.
-  Managing **per-tenant offered catalogs** for tenants other than the local
+  Managing **per-org offered catalogs** for orgs other than the local
   one is commercial platform admin (`PlatformOnly feature="billing"`).
 - **States.** _Loading:_ the reload action shows progress. _Empty:_ an empty
   diff ("no changes") after a no-op reload. _Error:_ a non-admin or failed
@@ -366,10 +366,10 @@ gating primitives:
 | Extra detail                        | `GET /api/v1/extras/{name}`                                              | OSS                                   |
 | Enablement list / disabled cards    | `GET /api/v1/extras`                                                     | OSS                                   |
 | Install (add-from-file) + publish   | `POST /api/v1/extras`, `POST /api/v1/extras/publish`                     | OSS                                   |
-| Options editor (schema-driven form) | `GET /api/v1/extras/{name}`, `PUT /api/v1/extras/{name}/options?scope=…` | OSS (other-tenant: commercial)        |
-| Default editors + scope picker      | `GET /api/v1/extras/defaults?scope=…`, `PUT /api/v1/extras/defaults`     | OSS (other-tenant: commercial)        |
+| Options editor (schema-driven form) | `GET /api/v1/extras/{name}`, `PUT /api/v1/extras/{name}/options?scope=…` | OSS (other-org: commercial)        |
+| Default editors + scope picker      | `GET /api/v1/extras/defaults?scope=…`, `PUT /api/v1/extras/defaults`     | OSS (other-org: commercial)        |
 | Launch dialog (per-task / per-role) | `CreateTaskRequest.extras` (`ExtrasRequest`) on `POST /api/v1/tasks`     | OSS                                   |
-| Admin catalog management            | `POST /api/v1/config/reload` (`{ "subsystems": ["marketplace"] }`)       | OSS (per-tenant catalogs: commercial) |
+| Admin catalog management            | `POST /api/v1/config/reload` (`{ "subsystems": ["marketplace"] }`)       | OSS (per-org catalogs: commercial) |
 | Paid-Extra purchase / entitlement   | Stripe Checkout redirect + `extra_entitlements` (commercial edition)     | Commercial (`billing`)                |
 
 ## Reconciliation Notes
