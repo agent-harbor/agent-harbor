@@ -968,6 +968,53 @@ pub async fn resolve_session_config(
     config_core::load_all_with_injected(paths, cli_overrides, &injected)
 }
 
+/// Resolve a session's effective **org context** from the merged configuration
+/// (CFG4). This is the source-of-authority the [`crate::grantee_resolver`] and
+/// the agent-launch people-prose injection read, replacing the former standalone
+/// `.ah/org/org.toml` load.
+///
+/// The org/team database fragment (`config_fragments`, scope `org`, fragment
+/// `org`) is authoritative in hosted mode — when it pins the `org.*` keys, no
+/// higher-precedence layer can override the roster — and it merges with any
+/// in-tree `[org]` sections in the workspace `.agents/config.toml`. The `org`
+/// subtree of the resolved document is deserialized into an
+/// [`ah_config_types::org::OrgConfig`] and lowered into an [`OrgContext`] via
+/// [`OrgContext::from_config`].
+///
+/// Returns:
+/// - `Ok(None)` when the merged configuration carries **no** `[org]` sections —
+///   the caller substitutes its own no-org behavior (the grantee resolver
+///   derives authority from JWT roles; people-prose injects nothing). This
+///   mirrors the former "no `.ah/org/` present" branch.
+/// - `Ok(Some(ctx))` when `[org]` sections are present and structurally valid.
+/// - `Err(_)` when the `org` subtree is malformed or fails the structural
+///   fail-closed checks (dangling role reference, duplicate id, …). Callers that
+///   mint authority MUST treat this as fail-closed (viewer), never a 500.
+pub async fn resolve_session_org_context(
+    db: &Database,
+    org_id: &str,
+    workspace_root: Option<&std::path::Path>,
+) -> anyhow::Result<Option<ah_org_context::OrgContext>> {
+    let selectors = DbLayerSelectors {
+        org_id,
+        team_key: None,
+        workspace_key: None,
+        repo_key: None,
+    };
+    let paths = config_core::paths::discover_paths(workspace_root);
+    let resolved = resolve_session_config(db, &selectors, &paths, None).await?;
+
+    match resolved.json.get("org") {
+        Some(value) if !value.is_null() => {
+            let cfg: ah_config_types::org::OrgConfig = serde_json::from_value(value.clone())
+                .map_err(|e| anyhow::anyhow!("malformed [org] configuration sections: {e}"))?;
+            let ctx = ah_org_context::OrgContext::from_config(Some(&cfg))?;
+            Ok(Some(ctx))
+        }
+        _ => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

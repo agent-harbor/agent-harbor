@@ -204,7 +204,7 @@ fn model_for_acp_launch_command(command: &AcpLaunchCommand) -> String {
 ///
 /// Used by [`RestTaskHarness::participant_client`] to mint a per-participant
 /// HS256 JWT so the REAL server-side `DefaultGranteeResolver` derives each
-/// participant's authority from the workspace `.ah/org/org.toml` — nothing about
+/// participant's authority from the merged org configuration — nothing about
 /// the participant is mocked.
 #[derive(Clone, Debug)]
 pub struct ParticipantIdentity {
@@ -701,7 +701,7 @@ impl RestTaskHarness {
 
         // Multi-participant mode: validate HS256 bearer tokens and run in the
         // MultiTenant deployment mode so the REAL DefaultGranteeResolver resolves
-        // each participant's authority from the workspace `.ah/org/org.toml`.
+        // each participant's authority from the merged org configuration.
         // SingleUser mode (the default) forces principal=None + the default
         // tenant, which shortcuts to Owner/unrestricted — that would make every
         // RBAC assertion pass vacuously. MultiTenant + SQLite `:memory:` is an
@@ -1457,7 +1457,7 @@ impl RestTaskHarness {
 
     /// Register a scenario participant's identity so [`Self::participant_client`]
     /// can mint an HS256 JWT for it. `ah_user_id` is the JWT `sub` matched against
-    /// a person's `ah_user_ids` in the workspace `.ah/org/org.toml`.
+    /// a person's `ah-user-ids` in the merged org configuration (org/team fragment).
     pub fn register_participant(
         &mut self,
         participant_id: impl Into<String>,
@@ -1542,26 +1542,61 @@ impl RestTaskHarness {
         self.mount_path.as_ref()
     }
 
-    /// Assert the workspace `.ah/org/org.toml` exists at the session mount path.
-    ///
-    /// CRITICAL guard: if the org.toml is absent the `DefaultGranteeResolver`
-    /// silently fail-closes every authenticated grantee to a viewer, so every
-    /// RBAC assertion would pass vacuously. Call this after launch, before the
-    /// timeline runs.
-    pub fn assert_org_toml_present(&self) -> Result<PathBuf> {
-        let mount = self
-            .mount_path
+    /// Seed the org roster as the org/team **config fragment** (CFG4) into the
+    /// retained AppState DB (multi-participant mode). The fragment is written at
+    /// `(org_id, scope=org, scope_key="", fragment_name="org")` and pins the
+    /// whole `org` subtree, so it is authoritative — the resolver derives every
+    /// grantee's authority from this configuration, not from any workspace file.
+    /// Call after the server has started (i.e. after `launch_session`), before
+    /// the timeline runs.
+    pub async fn seed_org_fragment(&self, document: serde_json::Value) -> Result<()> {
+        let state = self
+            .app_state
             .as_ref()
-            .context("mount_path not captured (launch the session first)")?;
-        let org_toml = mount.join(".ah").join("org").join("org.toml");
+            .context("AppState not retained (multi-participant mode only)")?;
+        let org_id = self.org_id.as_deref().context("no org_id set")?;
+        ah_local_db::ConfigFragmentsStore::new(state.db.pool())
+            .upsert_fragment(
+                org_id,
+                &ah_local_db::NewConfigFragment {
+                    scope: ah_local_db::FragmentScope::Org,
+                    scope_key: String::new(),
+                    fragment_name: "org".to_string(),
+                    document,
+                    enforced: vec!["org".to_string()],
+                    updated_by: None,
+                },
+            )
+            .await
+            .context("seed org config fragment")?;
+        Ok(())
+    }
+
+    /// Assert the org roster is present as the org/team **config fragment** in
+    /// the server DB (the CFG4 replacement for the former `.ah/org/org.toml`
+    /// presence guard).
+    ///
+    /// CRITICAL guard: if the org configuration is absent the
+    /// `DefaultGranteeResolver` fail-closes every authenticated grantee to a
+    /// viewer, so every RBAC assertion would pass vacuously. Call after launch,
+    /// before the timeline runs.
+    pub async fn assert_org_config_present(&self) -> Result<()> {
+        let state = self
+            .app_state
+            .as_ref()
+            .context("AppState not retained (multi-participant mode only)")?;
+        let org_id = self.org_id.as_deref().context("no org_id set")?;
+        let fragment = ah_local_db::ConfigFragmentsStore::new(state.db.pool())
+            .get_fragment(org_id, ah_local_db::FragmentScope::Org, "", "org")
+            .await
+            .context("read org config fragment")?;
         anyhow::ensure!(
-            org_toml.is_file(),
-            "org.toml missing at session mount_path {} — the DefaultGranteeResolver \
-             would silently fail-closed to viewer and every RBAC assertion would pass \
-             vacuously; seed it into the workspace before launch",
-            org_toml.display()
+            fragment.is_some(),
+            "org config fragment missing for org {org_id} — the DefaultGranteeResolver \
+             would fail-closed every grantee to viewer and every RBAC assertion would pass \
+             vacuously; seed it (seed_org_fragment) before the timeline runs",
         );
-        Ok(org_toml)
+        Ok(())
     }
 
     /// The tenant context for in-process store reads (multi-participant mode).
@@ -1667,7 +1702,7 @@ pub struct RestTaskHarnessBuilder {
     /// HS256 JWT secret. When set, the harness opts into multi-participant mode:
     /// the server boots in `MultiTenant` deployment mode and validates bearer
     /// tokens, so the REAL `DefaultGranteeResolver` resolves each participant's
-    /// authority from the workspace `.ah/org/org.toml`. Left `None` for the
+    /// authority from the merged org configuration. Left `None` for the
     /// single-user (auth-off) path used by every pre-existing harness test.
     jwt_secret: Option<String>,
 
@@ -1908,7 +1943,7 @@ impl RestTaskHarnessBuilder {
     /// The server boots in `MultiTenant` deployment mode and validates bearer
     /// tokens, so [`RestTaskHarness::participant_client`] can mint per-participant
     /// JWTs the REAL `DefaultGranteeResolver` resolves against the workspace
-    /// `.ah/org/org.toml`. Leaving this unset keeps the single-user (auth-off)
+    /// the merged org configuration. Leaving this unset keeps the single-user (auth-off)
     /// path unchanged.
     pub fn multi_participant_auth(
         mut self,

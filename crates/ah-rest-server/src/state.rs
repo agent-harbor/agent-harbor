@@ -3017,7 +3017,7 @@ pub struct AppState {
     /// Org-Context RBAC M3: server-side resolver that binds a share request's
     /// caller workspace role + grantee org-context authority to the authenticated
     /// principal ([`crate::middleware::tenant::RequestPrincipal`]), the tenant,
-    /// and the session's `.ah/org/org.toml`. There is NO request-header seam: a
+    /// and the session's merged `[org]` configuration. There is NO request-header seam: a
     /// client cannot self-certify its authority. Production and the mock/E2E
     /// `AppState` both install [`crate::grantee_resolver::DefaultGranteeResolver`]
     /// (reads NO headers); a test that needs a specific authority injects a

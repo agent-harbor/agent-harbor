@@ -12,8 +12,8 @@
 //! participant.
 //!
 //! Every authorization decision is the server's: each participant presents an
-//! HS256 JWT whose `sub` the server matches against a person's `ah_user_ids` in
-//! the workspace `.ah/org/org.toml`, deriving authority from that person's role
+//! HS256 JWT whose `sub` the server matches against a person's `ah-user-ids` in
+//! the merged org configuration (org/team fragment), deriving authority from that person's role
 //! grants. There is NO `StubGranteeResolver` and NO recording `TaskController`
 //! double — an approved suggestion is framed with the nested attribution and
 //! delivered through the REAL delivery pipeline, and we observe the delivered,
@@ -84,9 +84,10 @@ pub struct MultiParticipantScenarioRunner {
 
 impl MultiParticipantScenarioRunner {
     /// Build a runner from a scenario file path, a mock-agent turn-script path,
-    /// and an operation timeout. Seeds a git repo containing the generated
-    /// `.ah/org/org.toml`, wires multi-participant auth, and registers every
-    /// participant — but does NOT launch the session yet.
+    /// and an operation timeout. Seeds a plain git repo workspace, wires
+    /// multi-participant auth, and registers every participant — but does NOT
+    /// launch the session yet (the org config fragment is seeded at launch, once
+    /// the server DB is up).
     pub async fn new(
         scenario_path: &Path,
         mock_agent_scenario_path: &Path,
@@ -104,14 +105,17 @@ impl MultiParticipantScenarioRunner {
             "multi-participant scenario must declare participants"
         );
 
-        // Seed a git repo whose working tree carries the generated org.toml so it
-        // survives any provisioning (and is present for in_place too).
+        // Seed a plain git repo as the session workspace. CFG4: the org roster is
+        // no longer a workspace file — it is written as an org/team config
+        // fragment into the server DB after the server starts (see `run`), so the
+        // resolver derives authority from configuration, not a workspace org.toml.
         let repo_dir = tempfile::Builder::new()
             .prefix("ah-multi-participant-repo-")
             .tempdir()
             .context("create seed repo tempdir")?;
-        let org_toml = build_org_toml(&scenario)?;
-        write_org_toml(repo_dir.path(), &org_toml)?;
+        // Validate the roster maps to a non-empty org config document up front
+        // (fail fast before booting the server if the scenario grants nobody).
+        let _ = build_org_fragment_document(&scenario)?;
         init_git_repo(repo_dir.path()).context("seed git repo")?;
 
         let org_id = uuid::Uuid::new_v4().to_string();
@@ -165,7 +169,7 @@ impl MultiParticipantScenarioRunner {
         })
     }
 
-    /// Launch the session, guard the org.toml presence, then replay the timeline
+    /// Launch the session, seed + guard the org configuration, then replay the timeline
     /// over real HTTP and evaluate every assertion.
     pub async fn run(&mut self) -> Result<RunOutcome> {
         // Point the mock-agent at our prompt log so we can observe the delivered,
@@ -181,10 +185,19 @@ impl MultiParticipantScenarioRunner {
         let session_id = self.harness.launch_session().await.context("launch session")?;
         info!(session_id = %session_id, "multi-participant session launched");
 
-        // CRITICAL guard: without org.toml at the mount path the resolver silently
-        // fail-closes every grantee to viewer and RBAC assertions pass vacuously.
-        let org_toml = self.harness.assert_org_toml_present()?;
-        info!(org_toml = %org_toml.display(), "org.toml present at session mount path");
+        // CFG4: now that the server (and its DB) is up, write the org roster as
+        // the authoritative org/team config fragment. The `DefaultGranteeResolver`
+        // reads this merged configuration to derive every grantee's authority.
+        let org_document = build_org_fragment_document(&self.scenario)?;
+        self.harness
+            .seed_org_fragment(org_document)
+            .await
+            .context("seed org config fragment")?;
+
+        // CRITICAL guard: without the org configuration the resolver fail-closes
+        // every grantee to viewer and RBAC assertions pass vacuously.
+        self.harness.assert_org_config_present().await?;
+        info!("org config fragment present in server DB (authority from configuration)");
 
         let events = self.scenario.timeline.clone();
         let initial_event_idx = first_user_input(&self.scenario).map(|(idx, _)| idx);
@@ -418,7 +431,7 @@ impl MultiParticipantScenarioRunner {
         ensure!(
             resp.auto_approved == data.expect_auto_approve,
             "suggestPropose auto_approved mismatch: expected {}, got {} \
-             (the REAL resolver + org.toml drive this)",
+             (the REAL resolver + org configuration drive this)",
             data.expect_auto_approve,
             resp.auto_approved
         );
@@ -794,9 +807,9 @@ fn first_user_input(scenario: &Scenario) -> Option<(usize, String)> {
     None
 }
 
-// ── org.toml generation ──────────────────────────────────────────────────────
+// ── org configuration generation (CFG4) ──────────────────────────────────────
 
-/// Map a scenario `orgRole` name to its `.ah/org/org.toml` grant set. A role that
+/// Map a scenario `orgRole` name to its `[[org.roles]].grants` set. A role that
 /// holds `task.steer` (or `*`) resolves to Operator (drive authority); one that
 /// does not is suggest-capped (Viewer).
 fn role_grants(role: &str) -> Vec<&'static str> {
@@ -815,13 +828,11 @@ fn role_grants(role: &str) -> Vec<&'static str> {
     }
 }
 
-/// Build a `.ah/org/org.toml` (schema `ah.org-context.v1`) from the scenario's
-/// participants + their org roles.
-fn build_org_toml(scenario: &Scenario) -> Result<String> {
-    let mut out = String::new();
-    out.push_str("schema = \"ah.org-context.v1\"\n\n");
-    out.push_str("[org]\nname = \"Agent Harbor E2E Org\"\n\n");
-
+/// Build the org roster as the org/team config fragment **document**
+/// (`{"org": {…}}`, the CFG4 replacement for the standalone `org.toml`) from the
+/// scenario's participants + their org roles. This is written into the server DB
+/// as the `org` fragment; the resolver merges it and derives authority from it.
+fn build_org_fragment_document(scenario: &Scenario) -> Result<serde_json::Value> {
     // Distinct roles actually referenced.
     let mut roles: Vec<String> = Vec::new();
     for p in &scenario.participants {
@@ -831,44 +842,45 @@ fn build_org_toml(scenario: &Scenario) -> Result<String> {
             }
         }
     }
-    for role in &roles {
-        out.push_str("[[roles]]\n");
-        out.push_str(&format!("id = \"{role}\"\n"));
-        let grants = role_grants(role)
-            .into_iter()
-            .map(|g| format!("\"{g}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
-        out.push_str(&format!("grants = [{grants}]\n\n"));
-    }
-
-    for p in &scenario.participants {
-        let Some(role) = &p.org_role else { continue };
-        let ah_user_id = p.ah_user_id.clone().unwrap_or_else(|| p.id.clone());
-        let display = p.display_name.clone().unwrap_or_else(|| p.id.clone());
-        out.push_str("[[people]]\n");
-        out.push_str(&format!("id = \"{}\"\n", p.id));
-        out.push_str(&format!("name = \"{display}\"\n"));
-        out.push_str(&format!("roles = [\"{role}\"]\n"));
-        out.push_str(&format!("ah_user_ids = [\"{ah_user_id}\"]\n\n"));
-    }
-
     ensure!(
         !roles.is_empty(),
-        "no participant declared an orgRole — org.toml would grant nobody authority"
+        "no participant declared an orgRole — the org config would grant nobody authority"
     );
-    Ok(out)
+
+    let roles_json: Vec<serde_json::Value> = roles
+        .iter()
+        .map(|role| serde_json::json!({ "id": role, "grants": role_grants(role) }))
+        .collect();
+
+    let people_json: Vec<serde_json::Value> = scenario
+        .participants
+        .iter()
+        .filter_map(|p| {
+            let role = p.org_role.as_ref()?;
+            let ah_user_id = p.ah_user_id.clone().unwrap_or_else(|| p.id.clone());
+            let display = p.display_name.clone().unwrap_or_else(|| p.id.clone());
+            Some(serde_json::json!({
+                "id": p.id,
+                "name": display,
+                "roles": [role],
+                // Config kebab-case key (`ah-user-ids`).
+                "ah-user-ids": [ah_user_id],
+            }))
+        })
+        .collect();
+
+    Ok(serde_json::json!({
+        "org": {
+            "name": "Agent Harbor E2E Org",
+            "roles": roles_json,
+            "people": people_json,
+        }
+    }))
 }
 
-fn write_org_toml(repo_root: &Path, contents: &str) -> Result<()> {
-    let dir = repo_root.join(".ah").join("org");
-    std::fs::create_dir_all(&dir).context("create .ah/org")?;
-    std::fs::write(dir.join("org.toml"), contents).context("write org.toml")?;
-    Ok(())
-}
-
-/// Seed a minimal git repo (mirrors `rest_workspace_modes::init_git_repo`) with
-/// the org.toml committed so it survives any provisioning mode.
+/// Seed a minimal git repo (mirrors `rest_workspace_modes::init_git_repo`) as the
+/// session workspace. CFG4: no org file is committed — the org roster lives as a
+/// config fragment in the server DB.
 fn init_git_repo(path: &Path) -> Result<()> {
     run_git(path, &["init"])?;
     run_git(path, &["config", "user.email", "e2e@test.local"])?;
@@ -876,7 +888,7 @@ fn init_git_repo(path: &Path) -> Result<()> {
     run_git(path, &["config", "commit.gpgsign", "false"])?;
     std::fs::write(path.join("README.md"), "# Multi-participant E2E\n").context("write README")?;
     run_git(path, &["add", "."])?;
-    run_git(path, &["commit", "-m", "Seed workspace with org.toml"])?;
+    run_git(path, &["commit", "-m", "Seed workspace"])?;
     Ok(())
 }
 

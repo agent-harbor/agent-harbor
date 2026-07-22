@@ -1001,7 +1001,7 @@ pub fn parse_ah_scheme_share(url: &str) -> Result<ParsedShare, PermalinkParseErr
 ///
 /// Authorization is NOT carried here: the server resolves the grantee's authority
 /// entirely from the authenticated principal (the bearer token) + the workspace
-/// `.ah/org/org.toml`, and — for the single-user OSS default — from the solo
+/// the merged `[org]` configuration, and — for the single-user OSS default — from the solo
 /// default that authorizes drive/mint out of the box. This payload only supplies
 /// the `x-ah-user-id` attribution header (who to record as the actor); it can
 /// never elevate a caller's capability. A **view** join sends *no* identity at

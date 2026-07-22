@@ -3,7 +3,7 @@
 
 //! Org-Context RBAC **M3** — the security invariant the milestone exists to
 //! prove: share authorization is derived **server-side** from the caller's
-//! resolved principal + the workspace `.ah/org/org.toml` (and, for the
+//! resolved principal + the workspace `.agents/config.toml` (and, for the
 //! single-user OSS default, the solo default). A client can NOT self-certify its
 //! authority through a request header.
 //!
@@ -162,7 +162,7 @@ async fn create_running_session(state: &AppState) -> String {
 }
 
 /// A running session whose workspace mount path is `root`, so the resolver loads
-/// `root/.ah/org/org.toml`.
+/// `root/.agents/config.toml`.
 async fn create_session_with_workspace(state: &AppState, root: &std::path::Path) -> String {
     let store = state.session_store.clone();
     let ids = store.create_session(&make_task_request()).await.expect("create");
@@ -174,11 +174,18 @@ async fn create_session_with_workspace(state: &AppState, root: &std::path::Path)
     session_id
 }
 
-/// Write a `.ah/org/org.toml` under `root`.
+/// Write a `.agents/config.toml` under `root`.
 fn write_org(root: &std::path::Path, toml: &str) {
-    let dir = root.join(".ah/org");
+    // CFG4: the production resolver reads the merged **configuration** (org/team
+    // fragment + in-tree `[org]` sections), not a standalone org file.
+    // Materialize the legacy `ah.org-context.v1` fixture text
+    // as in-tree `[org]` config at `<root>/.agents/config.toml` via the CFG4
+    // migration tool, so the resolver derives authority from configuration.
+    let config = ah_org_context::migrate_org_toml_to_config(toml)
+        .expect("migrate legacy org fixture to [org] config sections");
+    let dir = root.join(".agents");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("org.toml"), toml).unwrap();
+    std::fs::write(dir.join("config.toml"), config).unwrap();
 }
 
 /// An authenticated principal whose `sub` matches an `ah_user_ids` entry.

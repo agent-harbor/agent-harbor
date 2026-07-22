@@ -34,7 +34,7 @@
 //! `effective_capability`. The caller's workspace role and the grantee's
 //! org-context authority are resolved **server-side** by
 //! [`crate::grantee_resolver::GranteeResolver`], bound to the authenticated
-//! principal + the workspace `.ah/org/org.toml` — there is NO request-header
+//! principal + the merged `[org]` configuration — there is NO request-header
 //! seam, so a client cannot self-certify its authority. The *decisions* those
 //! inputs feed (`WorkspaceRole::can_mint_share`, `authorize_token`,
 //! `effective_capability`) are real and unit-tested.
@@ -110,7 +110,7 @@ fn actor_id(principal: &RequestPrincipal, headers: &HeaderMap) -> Option<String>
 /// Resolve the caller workspace role + grantee org-context authority for a
 /// request against `session`'s workspace root, via the installed
 /// [`crate::grantee_resolver::GranteeResolver`] (the authenticated principal +
-/// `.ah/org/org.toml`). No request header is consulted.
+/// the merged `[org]` configuration). No request header is consulted.
 async fn resolve_grantee(
     state: &AppState,
     principal: &RequestPrincipal,

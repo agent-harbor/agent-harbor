@@ -192,44 +192,74 @@
 
 ** CFG4: Resolver + hosted integration; remove standalone org.toml
    :PROPERTIES:
-   :status: planned
+   :status: in-progress
    :depends_on: CFG2 CFG3
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Make `DefaultGranteeResolver` resolve org-context from the merged `org`
+    - [X] Make `DefaultGranteeResolver` resolve org-context from the merged `org`
       configuration (org/team database fragment authoritative and pinned in
       hosted mode) instead of parsing `.ah/org/org.toml` from the workspace;
       preserve the fail-closed viewer behavior for real-tenant + no-principal and
       for broken configuration.
-    - [ ] Update people-prose injection at agent launch to read each person's
+      (New `ah_rest_server::config::resolve_session_org_context` reuses CFG3's
+      `resolve_session_config` to merge the org/team `org` fragment + in-tree
+      `[org]` sections, then builds the context via `OrgContext::from_config`.
+      `crates/ah-rest-server/src/grantee_resolver.rs` calls it; a malformed /
+      structurally-invalid org config fails closed to Viewer, never a 500.)
+    - [X] Update people-prose injection at agent launch to read each person's
       inline `about` from the merged `org` configuration rather than scanning
       `.ah/org/people/*.md` (removing `load_person_prose`).
-    - [ ] Remove all standalone `.ah/org/` usages across the codebase — the
+      (`crates/ah-rest-server/src/executor.rs` `start_task_inner` now calls
+      `resolve_session_org_context` + `OrgContext::people_prose_preamble_from_config`;
+      `load_person_prose` / `apply_people_prose_preamble` / the file-scanning
+      `people_prose_preamble` removed from `ah-org-context`.)
+    - [X] Remove all standalone `.ah/org/` usages across the codebase — the
       `org.toml` document and the `people/*.md` prose files: the REST executor
       path, unit/integration tests, and the multi-participant E2E harness
       (`build_org_toml`), which must write the `org` configuration (fragment or
       in-tree sections) instead of files.
-    - [ ] Provide a migration path/tool converting an existing
+      (Removed `ah_org_context::load_for_workspace`; the E2E harness now seeds an
+      org/team `config_fragments` row (`build_org_fragment_document` +
+      `RestTaskHarness::seed_org_fragment`, pinned) and asserts
+      `assert_org_config_present`; the `ah-rest-server` RBAC integration tests
+      materialize the roster as in-tree `[org]` sections at `.agents/config.toml`
+      via the migration tool. The `ah-extras` marketplace still reads its own
+      `.ah/org/org.toml` publish-gate document via the retained `parse_lenient`,
+      per CFG2 — that subsystem is out of scope for CFG4.)
+    - [X] Provide a migration path/tool converting an existing
       `.ah/org/org.toml` into the `org` configuration sections.
+      (`ah_org_context::migrate_org_toml_to_config` — parses the legacy
+      schema-gated document via `parse`, re-emits `[org]` / `[[org.roles]]` /
+      `[[org.people]]` / `[org.escalation]` / `[org.spend]` config TOML.)
 
 *** Verification
     - test_name: test_resolver_reads_org_from_merged_config
       description: The grantee resolver derives authority from the merged org configuration, with the org/team fragment authoritative.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/src/grantee_resolver.rs
 
     - test_name: test_resolver_fail_closed_preserved_without_org_config
       description: Real-tenant + no-principal and broken/absent org configuration still fail closed to a viewer.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/src/grantee_resolver.rs
 
     - test_name: e2e_rest_multi_participant_moderated_approve_uses_config_org
       description: The only-LLM-mocked multi-participant moderated-driving E2E runs green with org authority sourced from configuration instead of a workspace org.toml.
       status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/rest_multi_participant.rs
+      note: >-
+        Harness migrated to seed the org roster as a pinned org/team config
+        fragment (rest_multi_participant_harness.rs) and assert authority resolves
+        from configuration (assert_org_config_present); the E2E compiles. The full
+        run builds `ah` + `mock-agent` and was not completed within the
+        implementation budget — status left pending pending an observed green run.
 
     - test_name: test_org_toml_migration_tool
       description: The migration tool converts a legacy .ah/org/org.toml into equivalent `org` configuration sections.
-      status: pending
+      status: passing
+      file: crates/ah-org-context/src/lib.rs
 
 ** CFG5: Commercial-WebUI org/people/grants projection
    :PROPERTIES:

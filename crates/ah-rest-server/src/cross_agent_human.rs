@@ -163,7 +163,7 @@ pub fn human_reply_participant(recipient: &ResolvedRecipient, reply_body: &str) 
 //
 // The requester's granted request categories are resolved server-side from the
 // validated JWT [`Claims`] via [`AppState::grantee_resolver`] +
-// the session workspace's `.ah/org/org.toml` — NOT from any request header. A
+// the session's merged `[org]` configuration — NOT from any request header. A
 // client cannot self-certify its authority (there is no granted-categories /
 // acting-user-id request-header seam). Identity for reply attribution is
 // `claims.sub`.

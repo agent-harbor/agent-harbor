@@ -22,9 +22,9 @@
 //!   placement); every known executor is snapshotted with its advertised
 //!   [`FeatureDescriptor`]s so the pure resolver can match `os=windows` /
 //!   `engines=chromium` capability queries.
-//! - **Org members** ← Organizational Context (`.ah/org/org.toml` via
-//!   [`ah_org_context::load_for_workspace`]) — people, the roles they hold, and
-//!   their bound chat channel.
+//! - **Org members** ← Organizational Context (the merged `[org]` configuration
+//!   via [`crate::config::resolve_session_org_context`]) — people, the roles
+//!   they hold, and their bound chat channel.
 //!
 //! The **standing-agent** field (responsibility-labelled deployment/service
 //! agents) has no dedicated live source in M3 and is left empty; populating it
@@ -279,12 +279,17 @@ impl DirectorySources for LiveDirectorySources {
     }
 
     async fn org_members(&self) -> Vec<OrgMember> {
-        let Some(root) = self.workspace_root.as_deref() else {
-            return Vec::new();
-        };
-        // Fails open: a missing / malformed org.toml yields no org members rather
-        // than failing resolution.
-        match ah_org_context::load_for_workspace(root) {
+        // CFG4: org members come from the merged **org configuration** (org/team
+        // fragment + in-tree `[org]` sections), not the former `.ah/org/org.toml`.
+        // Fails open: no `[org]` sections, or a malformed configuration, yields no
+        // org members rather than failing resolution.
+        match crate::config::resolve_session_org_context(
+            &self.db,
+            &self.org_id,
+            self.workspace_root.as_deref(),
+        )
+        .await
+        {
             Ok(Some(ctx)) => org_members_from_context(&ctx),
             _ => Vec::new(),
         }

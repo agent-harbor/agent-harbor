@@ -15,7 +15,7 @@
 //! PORTED FROM the header-seam era (`deferred-burndown`): authority is now
 //! resolved server-side from the authenticated **JWT principal**
 //! ([`RequestPrincipal`] → `Claims`) intersected with the workspace's
-//! `.ah/org/org.toml` by the production [`DefaultGranteeResolver`] — NO `x-ah-*`
+//! `.agents/config.toml` by the production [`DefaultGranteeResolver`] — NO `x-ah-*`
 //! header self-certifies authority. The owner acts through the solo/default
 //! (unauthenticated, default-tenant) principal that the resolver maps to the
 //! unrestricted workspace owner; a drive grantee (`bob`) acts through an
@@ -165,7 +165,7 @@ fn make_task_request() -> CreateTaskRequest {
 }
 
 /// Build state WITHOUT swapping the resolver, so the production
-/// `DefaultGranteeResolver` (principal + `.ah/org/org.toml`) drives every
+/// `DefaultGranteeResolver` (principal + `.agents/config.toml`) drives every
 /// authority decision — no request header is ever consulted.
 async fn build_state() -> (AppState, Arc<RecordingController>) {
     let config = ServerConfig {
@@ -181,15 +181,22 @@ async fn build_state() -> (AppState, Arc<RecordingController>) {
     (state, controller)
 }
 
-/// Write a `.ah/org/org.toml` under `root`.
+/// Write a `.agents/config.toml` under `root`.
 fn write_org(root: &std::path::Path, toml: &str) {
-    let dir = root.join(".ah/org");
+    // CFG4: the production resolver reads the merged **configuration** (org/team
+    // fragment + in-tree `[org]` sections), not a standalone org file.
+    // Materialize the legacy `ah.org-context.v1` fixture text
+    // as in-tree `[org]` config at `<root>/.agents/config.toml` via the CFG4
+    // migration tool, so the resolver derives authority from configuration.
+    let config = ah_org_context::migrate_org_toml_to_config(toml)
+        .expect("migrate legacy org fixture to [org] config sections");
+    let dir = root.join(".agents");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("org.toml"), toml).unwrap();
+    std::fs::write(dir.join("config.toml"), config).unwrap();
 }
 
 /// A running session whose workspace mount path is `root` (so the resolver loads
-/// `root/.ah/org/org.toml`).
+/// `root/.agents/config.toml`).
 async fn create_session_with_workspace(state: &AppState, root: &std::path::Path) -> String {
     let store = state.session_store.clone();
     let ids = store.create_session(&make_task_request()).await.expect("create");

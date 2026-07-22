@@ -13,8 +13,8 @@
 //! [`crate::share_metering::GranteeSsoGate`]: an `async_trait` object stored on
 //! [`crate::state::AppState`] and invoked from the share handlers. The production
 //! [`DefaultGranteeResolver`] binds the decision to the **authenticated
-//! principal** ([`Claims`]) plus the workspace's `.ah/org/org.toml`
-//! (`ah-org-context`) and the DB chat-binding table — it reads **no** request
+//! principal** ([`Claims`]) plus the session's merged **org configuration**
+//! (`ah-org-context` built from the `[org]` sections) and the DB chat-binding table — it reads **no** request
 //! headers.
 //!
 //! [`StubGranteeResolver`] (test-support only) returns a caller-configured
@@ -44,7 +44,7 @@ use crate::auth::Claims;
 /// [`OrgContextAuthority2::to_org_authority`]).
 ///
 /// Authorization derives entirely from the authenticated principal + the
-/// workspace `.ah/org/org.toml` (+ DB chat bindings): **no** request header is
+/// merged org configuration (+ DB chat bindings): **no** request header is
 /// consulted, so a client cannot self-certify its authority.
 #[async_trait::async_trait]
 pub trait GranteeResolver: Send + Sync {
@@ -75,7 +75,7 @@ fn fail_closed_viewer() -> (WorkspaceRole, OrgContextAuthority2) {
 }
 
 /// Production resolver: binds authorization to the authenticated principal and
-/// the workspace's `.ah/org/org.toml` (+ DB chat bindings). Reads **no** headers.
+/// the session's merged org configuration (+ DB chat bindings). Reads **no** headers.
 pub struct DefaultGranteeResolver {
     db: Arc<Database>,
 }
@@ -109,8 +109,9 @@ impl DefaultGranteeResolver {
     }
 }
 
-/// Derive an authority from JWT `roles` when a workspace has **no** `.ah/org/`
-/// (org context is absent but the principal is still authenticated).
+/// Derive an authority from JWT `roles` when the merged configuration carries
+/// **no** `[org]` sections (org context is absent but the principal is still
+/// authenticated).
 ///
 /// - a role containing `task.steer` or the `*` wildcard ⇒ Operator, holds
 ///   `task.steer`, authenticated + bound;
@@ -125,7 +126,7 @@ fn authority_from_roles(roles: &[String]) -> OrgContextAuthority2 {
             bound_identity: true,
             grants: [RequestCategory::TaskSteer].into_iter().collect(),
             wildcard: false,
-            // No `.ah/org/` ⇒ no `[spend]` envelope config in scope.
+            // No `[org]` sections ⇒ no `[spend]` envelope config in scope.
             spend_envelope: None,
         }
     } else if roles.iter().any(|r| !r.is_empty()) {
@@ -171,22 +172,29 @@ impl GranteeResolver for DefaultGranteeResolver {
             return fail_closed_viewer();
         };
 
-        // 2. Authenticated: resolve against the workspace's org context.
-        let loaded = match workspace_root {
-            Some(root) => match ah_org_context::load_for_workspace(root) {
-                Ok(loaded) => loaded,
-                Err(err) => {
-                    // A broken / unreadable org.toml must NOT open access: log and
-                    // fail closed rather than surfacing a 500.
-                    tracing::warn!(
-                        error = %err,
-                        "grantee resolver: failed to load org context; failing closed to viewer"
-                    );
-                    return fail_closed_viewer();
-                }
-            },
-            // No workspace root to load from ⇒ no org context in scope.
-            None => None,
+        // 2. Authenticated: resolve against the session's effective **merged org
+        //    configuration** (CFG4). The org/team database fragment is
+        //    authoritative (pinned in hosted mode); any in-tree `[org]` sections
+        //    in the workspace merge under it. This replaces the former standalone
+        //    `.ah/org/org.toml` load.
+        let loaded = match crate::config::resolve_session_org_context(
+            &self.db,
+            tenant.org_id().as_str(),
+            workspace_root,
+        )
+        .await
+        {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                // Malformed / structurally-invalid org configuration must NOT open
+                // access: log and fail closed rather than surfacing a 500.
+                tracing::warn!(
+                    error = %err,
+                    "grantee resolver: failed to resolve org context from configuration; \
+                     failing closed to viewer"
+                );
+                return fail_closed_viewer();
+            }
         };
 
         match loaded {
@@ -207,7 +215,8 @@ impl GranteeResolver for DefaultGranteeResolver {
                 let auth = org.resolve(person.as_deref().unwrap_or(""), project);
                 (auth.workspace_role, auth)
             }
-            // No org.toml: derive the authority from the JWT roles.
+            // No `[org]` sections in the merged configuration: derive the
+            // authority from the JWT roles (mirrors the former "no `.ah/org/`").
             None => {
                 let auth = authority_from_roles(&claims.roles);
                 (auth.workspace_role, auth)
@@ -324,44 +333,63 @@ mod tests {
         }
     }
 
-    /// Write a `.ah/org/org.toml` under `root` and return `root`.
-    fn write_org(root: &std::path::Path, toml: &str) {
-        let dir = root.join(".ah/org");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("org.toml"), toml).unwrap();
+    /// The CFG4 test roster as the `[org]` **configuration document** (the org
+    /// fragment's JSON, `{"org": {...}}`, using the config kebab-case keys). This
+    /// replaces the former standalone `.ah/org/org.toml` fixture — the resolver
+    /// now reads the merged configuration, with the org/team database fragment
+    /// authoritative.
+    fn org_document() -> serde_json::Value {
+        serde_json::json!({
+            "org": {
+                "roles": [
+                    { "id": "founder", "grants": ["*"] },
+                    { "id": "contributor", "grants": ["task.create", "task.steer"] },
+                    { "id": "reader", "grants": ["task.create"] }
+                ],
+                "people": [
+                    { "id": "zahary", "roles": ["founder"],
+                      "chat": { "slack": "U01234567" }, "ah-user-ids": ["acct-zahary"] },
+                    { "id": "sam", "roles": ["contributor"], "chat": { "slack": "U0SAM" } },
+                    { "id": "rita", "roles": ["reader"], "ah-user-ids": ["acct-rita"] }
+                ]
+            }
+        })
     }
 
-    const ORG: &str = r#"
-schema = "ah.org-context.v1"
+    /// Write the org fragment (`config_fragments`, scope `org`, fragment `org`)
+    /// for `org_id` into `db`, optionally declaring `pins` (non-overridable keys)
+    /// so the fragment is authoritative against higher-precedence layers.
+    async fn seed_org_fragment(
+        db: &ah_local_db::Database,
+        org_id: &str,
+        document: serde_json::Value,
+        pins: Vec<String>,
+    ) {
+        ah_local_db::ConfigFragmentsStore::new(db.pool())
+            .upsert_fragment(
+                org_id,
+                &ah_local_db::NewConfigFragment {
+                    scope: ah_local_db::FragmentScope::Org,
+                    scope_key: String::new(),
+                    fragment_name: "org".to_string(),
+                    document,
+                    enforced: pins,
+                    updated_by: None,
+                },
+            )
+            .await
+            .expect("seed org fragment");
+    }
 
-[[roles]]
-id = "founder"
-grants = ["*"]
-
-[[roles]]
-id = "contributor"
-grants = ["task.create", "task.steer"]
-
-[[roles]]
-id = "reader"
-grants = ["task.create"]
-
-[[people]]
-id = "zahary"
-roles = ["founder"]
-chat = { slack = "U01234567" }
-ah_user_ids = ["acct-zahary"]
-
-[[people]]
-id = "sam"
-roles = ["contributor"]
-chat = { slack = "U0SAM" }
-
-[[people]]
-id = "rita"
-roles = ["reader"]
-ah_user_ids = ["acct-rita"]
-"#;
+    /// A resolver over a fresh in-memory DB seeded with the standard org roster
+    /// fragment for `org_id`, returned alongside the shared DB handle.
+    async fn resolver_with_org(org_id: &str) -> (DefaultGranteeResolver, Arc<ah_local_db::Database>) {
+        let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("db"));
+        // Pin `org` so the fragment is authoritative — hermetic against any stray
+        // machine-level `[org]` config a higher-precedence layer might carry.
+        seed_org_fragment(&db, org_id, org_document(), vec!["org".to_string()]).await;
+        (DefaultGranteeResolver::new(db.clone()), db)
+    }
 
     async fn resolver() -> DefaultGranteeResolver {
         let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("db"));
@@ -401,20 +429,15 @@ ah_user_ids = ["acct-rita"]
         assert!(!org_auth.authenticated && !org_auth.bound_identity && !org_auth.holds_task_steer);
     }
 
-    // (c) principal whose `sub ∈ person.ah_user_ids` with a task.steer role ⇒
-    //     Operator + holds(TaskSteer).
+    // (c) principal whose `sub ∈ person.ah-user-ids` with a task.steer role ⇒
+    //     Operator + holds(TaskSteer). Authority comes from the org fragment, not
+    //     any workspace file (workspace_root is None).
     #[tokio::test]
     async fn account_match_with_wildcard_is_operator() {
-        let dir = tempfile::tempdir().unwrap();
-        write_org(dir.path(), ORG);
-        let r = resolver().await;
+        let org_id = "11111111-1111-1111-1111-111111111111";
+        let (r, _db) = resolver_with_org(org_id).await;
         let (role, auth) = r
-            .resolve(
-                Some(&claims("acct-zahary", &["ignored"])),
-                &tenant("11111111-1111-1111-1111-111111111111"),
-                None,
-                Some(dir.path()),
-            )
+            .resolve(Some(&claims("acct-zahary", &["ignored"])), &tenant(org_id), None, None)
             .await;
         assert_eq!(role, WorkspaceRole::Operator);
         assert!(auth.holds(RequestCategory::TaskSteer));
@@ -422,30 +445,23 @@ ah_user_ids = ["acct-rita"]
     }
 
     // (d) principal resolved via a seeded `chat_user_bindings` row (Slack) ⇒ that
-    //     person's grants. `sam` is not in any `ah_user_ids`, so the account match
+    //     person's grants. `sam` is not in any `ah-user-ids`, so the account match
     //     misses and the binding fallback resolves the Slack id to `sam`.
     #[tokio::test]
     async fn binding_fallback_resolves_person_grants() {
-        let dir = tempfile::tempdir().unwrap();
-        write_org(dir.path(), ORG);
         let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("db"));
         let org_id = "22222222-2222-2222-2222-222222222222";
+        seed_org_fragment(&db, org_id, org_document(), vec!["org".to_string()]).await;
         ah_bot_manager::ChatBindingStore::new(db.clone())
             .upsert("slack", "U0SAM", "C0SAM", org_id, "acct-sam")
             .await
             .expect("seed slack binding");
         let r = DefaultGranteeResolver::new(db);
 
-        // `acct-sam` is not in any `ah_user_ids`; the binding maps it to Slack
-        // `U0SAM`, which org.toml binds to `sam` (contributor ⇒ task.steer).
-        let (role, auth) = r
-            .resolve(
-                Some(&claims("acct-sam", &[])),
-                &tenant(org_id),
-                None,
-                Some(dir.path()),
-            )
-            .await;
+        // `acct-sam` is not in any `ah-user-ids`; the binding maps it to Slack
+        // `U0SAM`, which the org config binds to `sam` (contributor ⇒ task.steer).
+        let (role, auth) =
+            r.resolve(Some(&claims("acct-sam", &[])), &tenant(org_id), None, None).await;
         assert_eq!(role, WorkspaceRole::Operator);
         assert!(auth.bound_identity, "the binding resolved a bound person");
         assert!(auth.holds(RequestCategory::TaskSteer));
@@ -455,17 +471,10 @@ ah_user_ids = ["acct-rita"]
     //     cannot mint, capped at view.
     #[tokio::test]
     async fn bound_person_without_task_steer_is_viewer() {
-        let dir = tempfile::tempdir().unwrap();
-        write_org(dir.path(), ORG);
-        let r = resolver().await;
-        let (role, auth) = r
-            .resolve(
-                Some(&claims("acct-rita", &[])),
-                &tenant("33333333-3333-3333-3333-333333333333"),
-                None,
-                Some(dir.path()),
-            )
-            .await;
+        let org_id = "33333333-3333-3333-3333-333333333333";
+        let (r, _db) = resolver_with_org(org_id).await;
+        let (role, auth) =
+            r.resolve(Some(&claims("acct-rita", &[])), &tenant(org_id), None, None).await;
         assert_eq!(role, WorkspaceRole::Viewer);
         assert!(!role.can_mint_share());
         assert!(auth.bound_identity);
@@ -476,38 +485,121 @@ ah_user_ids = ["acct-rita"]
     // (unknown-person Viewer from `OrgContext::resolve`).
     #[tokio::test]
     async fn unknown_principal_is_authenticated_but_unbound() {
-        let dir = tempfile::tempdir().unwrap();
-        write_org(dir.path(), ORG);
-        let r = resolver().await;
-        let (role, auth) = r
-            .resolve(
-                Some(&claims("nobody", &[])),
-                &tenant("44444444-4444-4444-4444-444444444444"),
-                None,
-                Some(dir.path()),
-            )
-            .await;
+        let org_id = "44444444-4444-4444-4444-444444444444";
+        let (r, _db) = resolver_with_org(org_id).await;
+        let (role, auth) =
+            r.resolve(Some(&claims("nobody", &[])), &tenant(org_id), None, None).await;
         assert_eq!(role, WorkspaceRole::Viewer);
         let org_auth = auth.to_org_authority();
         assert!(org_auth.authenticated && !org_auth.bound_identity);
     }
 
-    // No org.toml but an authenticated principal carrying a task.steer role ⇒
-    // Operator via the role-derivation branch.
+    // No `[org]` sections but an authenticated principal carrying a task.steer
+    // role ⇒ Operator via the role-derivation branch.
     #[tokio::test]
-    async fn no_org_toml_derives_from_roles() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn no_org_config_derives_from_roles() {
         let r = resolver().await;
         let (role, auth) = r
             .resolve(
                 Some(&claims("acct-anyone", &["workspace.task.steer"])),
                 &tenant("55555555-5555-5555-5555-555555555555"),
                 None,
-                Some(dir.path()),
+                None,
             )
             .await;
         assert_eq!(role, WorkspaceRole::Operator);
         assert!(auth.holds(RequestCategory::TaskSteer));
         assert!(auth.bound_identity);
+    }
+
+    // CFG4 verification: the grantee resolver derives authority from the merged
+    // org configuration, with the org/team fragment authoritative — a pinned org
+    // fragment wins over a conflicting in-tree `[org]` section in the workspace.
+    #[tokio::test]
+    async fn test_resolver_reads_org_from_merged_config() {
+        let org_id = "66666666-6666-6666-6666-666666666666";
+        let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("db"));
+        // The org/team fragment pins the whole `org` subtree, so it is
+        // authoritative and cannot be overridden by higher-precedence layers.
+        seed_org_fragment(&db, org_id, org_document(), vec!["org".to_string()]).await;
+        let r = DefaultGranteeResolver::new(db.clone());
+
+        // A workspace whose in-tree `.agents/config.toml` tries to *downgrade*
+        // zahary to a suggest-capped `reader` (no task.steer). The pinned org/team
+        // fragment must win, so zahary still resolves to founder ⇒ Operator.
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join(".agents")).unwrap();
+        std::fs::write(
+            ws.path().join(".agents/config.toml"),
+            r#"
+[[org.roles]]
+id = "reader"
+grants = ["task.create"]
+
+[[org.people]]
+id = "zahary"
+roles = ["reader"]
+ah-user-ids = ["acct-zahary"]
+"#,
+        )
+        .unwrap();
+
+        let (role, auth) = r
+            .resolve(
+                Some(&claims("acct-zahary", &[])),
+                &tenant(org_id),
+                None,
+                Some(ws.path()),
+            )
+            .await;
+        assert_eq!(
+            role,
+            WorkspaceRole::Operator,
+            "the pinned org/team fragment is authoritative over the in-tree override"
+        );
+        assert!(auth.holds(RequestCategory::TaskSteer));
+        assert!(role.can_mint_share());
+    }
+
+    // CFG4 verification: real-tenant + no-principal, and broken/absent org
+    // configuration, still fail closed to a viewer (never a 500, never widened).
+    #[tokio::test]
+    async fn test_resolver_fail_closed_preserved_without_org_config() {
+        // (1) Real tenant + no authenticated principal ⇒ fail-closed viewer.
+        let r = resolver().await;
+        let (role, auth) = r
+            .resolve(None, &tenant("77777777-7777-7777-7777-777777777777"), None, None)
+            .await;
+        assert_eq!(role, WorkspaceRole::Viewer);
+        assert!(!role.can_mint_share());
+        let org_auth = auth.to_org_authority();
+        assert!(!org_auth.authenticated && !org_auth.bound_identity && !org_auth.holds_task_steer);
+
+        // (2) A structurally BROKEN org fragment (a person references an undefined
+        //     role) must fail closed to a viewer even for a principal whose JWT
+        //     carries a wildcard role — the broken config is not silently ignored
+        //     in favor of role-derivation, and it is not a 500.
+        let org_id = "88888888-8888-8888-8888-888888888888";
+        let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("db"));
+        seed_org_fragment(
+            &db,
+            org_id,
+            serde_json::json!({
+                "org": { "people": [ { "id": "p", "roles": ["ghost"] } ] }
+            }),
+            vec!["org".to_string()],
+        )
+        .await;
+        let r = DefaultGranteeResolver::new(db);
+        let (role, auth) = r
+            .resolve(Some(&claims("acct-any", &["*"])), &tenant(org_id), None, None)
+            .await;
+        assert_eq!(
+            role,
+            WorkspaceRole::Viewer,
+            "broken org config fails closed, not open, despite the wildcard JWT role"
+        );
+        assert!(!role.can_mint_share());
+        assert!(!auth.holds(RequestCategory::TaskSteer));
     }
 }

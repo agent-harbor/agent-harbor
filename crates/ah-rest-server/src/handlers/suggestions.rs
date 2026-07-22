@@ -40,7 +40,7 @@
 //!
 //! The queue, delivery, nested attribution, and audit are **real**. The
 //! *effective authority* + *auto-approval* + the M3 messaging grant set are
-//! derived from the resolved principal (+ the workspace `.ah/org/org.toml`)
+//! derived from the resolved principal (+ the merged `[org]` configuration)
 //! through [`crate::grantee_resolver::GranteeResolver`] — the same server-side
 //! seam `sharing.rs` uses. There is NO request-header authority seam: a client
 //! cannot self-certify that it is authenticated / bound / holds `task.steer` or
@@ -87,7 +87,7 @@ use crate::state::AppState;
 
 // ── Attribution headers (authorization is resolved server-side) ──────────────
 //
-// Authority is derived from the resolved principal + `.ah/org/org.toml` via
+// Authority is derived from the resolved principal + the merged `[org]` configuration via
 // `state.grantee_resolver`; NO request header influences an authorization
 // decision. The two headers below are attribution-only.
 
@@ -283,7 +283,7 @@ async fn resolve_suggester(
     display_override: Option<&str>,
 ) -> ServerResult<ResolvedSuggester> {
     // The suggester's authenticated / bound / holds-grant authority is derived
-    // from the resolved principal (+ the workspace `.ah/org/org.toml`) through the
+    // from the resolved principal (+ the merged `[org]` configuration) through the
     // same `state.grantee_resolver` that `sharing.rs` uses — NEVER from a request
     // header. `holds_grant` is bound to the PROPOSAL's request `category`, so a
     // role holding `product.decision` carries decision authority on a product
@@ -411,7 +411,7 @@ const FALLBACK_APPROVER_ROLE: &str = "session_approver";
 ///
 /// Returns `(primary_role, chain)` where `primary_role` is the first role in the
 /// proposal category's escalation chain and `chain` is the full ordered list of
-/// roles to ask (first reachable wins). When there is no `.ah/org/` (solo), no
+/// roles to ask (first reachable wins). When there are no `[org]` sections (solo), no
 /// `[escalation]` block, or the category resolves to an empty chain, returns the
 /// fixed [`FALLBACK_APPROVER_ROLE`] with an empty chain — so solo behavior is
 /// unchanged. Best-effort and fail-open: any load/resolve error also falls back.
@@ -426,9 +426,17 @@ async fn resolve_approver_route(
         return fallback;
     };
     let root = std::path::Path::new(internal.session.workspace.mount_path.as_str());
-    let Ok(Some(ctx)) = ah_org_context::load_for_workspace(root) else {
-        // No `.ah/org/` (solo) or an unreadable/malformed doc: fail open to the
-        // fixed approver role.
+    // CFG4: the escalation chain comes from the merged **org configuration**
+    // (org/team fragment + in-tree `[org]` sections), not a standalone org file.
+    let Ok(Some(ctx)) = crate::config::resolve_session_org_context(
+        &state.db,
+        tenant_ctx.org_id().as_str(),
+        Some(root),
+    )
+    .await
+    else {
+        // No `[org]` sections (solo) or a malformed configuration: fail open to
+        // the fixed approver role.
         return fallback;
     };
     // A generic follow-up (no named category) is a steering proposal ⇒ the

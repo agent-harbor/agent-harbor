@@ -1222,7 +1222,7 @@ async fn e2e_scenario_propose_edit_submit_moderated_driving() {
 // The tests above drive authority through a `StubGranteeResolver` configured per
 // grantee. These prove that with the **production** `DefaultGranteeResolver`
 // installed, the moderated-driving auto-approval and the M3 messaging grant set
-// are driven by the resolved principal + the workspace `.ah/org/org.toml` — NOT
+// are driven by the resolved principal + the workspace `.agents/config.toml` — NOT
 // any request header.
 
 const PRINCIPAL_ORG: &str = r#"
@@ -1247,11 +1247,18 @@ roles = ["contributor"]
 ah_user_ids = ["acct-connor"]
 "#;
 
-/// Write a `.ah/org/org.toml` under `root`.
+/// Write a `.agents/config.toml` under `root`.
 fn write_org(root: &std::path::Path, toml: &str) {
-    let dir = root.join(".ah/org");
+    // CFG4: the production resolver reads the merged **configuration** (org/team
+    // fragment + in-tree `[org]` sections), not a standalone org file.
+    // Materialize the legacy `ah.org-context.v1` fixture text
+    // as in-tree `[org]` config at `<root>/.agents/config.toml` via the CFG4
+    // migration tool, so the resolver derives authority from configuration.
+    let config = ah_org_context::migrate_org_toml_to_config(toml)
+        .expect("migrate legacy org fixture to [org] config sections");
+    let dir = root.join(".agents");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("org.toml"), toml).unwrap();
+    std::fs::write(dir.join("config.toml"), config).unwrap();
 }
 
 /// Build state WITHOUT swapping the resolver, so the production
@@ -1271,7 +1278,7 @@ async fn build_state_real_resolver() -> (AppState, Arc<RecordingController>) {
 }
 
 /// A running session whose workspace mount path is `root` (so the resolver loads
-/// `root/.ah/org/org.toml`).
+/// `root/.agents/config.toml`).
 async fn create_session_with_workspace(state: &AppState, root: &std::path::Path) -> String {
     let store = state.session_store.clone();
     let ids = store.create_session(&make_task_request()).await.expect("create");
@@ -1733,11 +1740,11 @@ async fn test_held_proposal_routes_to_org_escalation_chain() {
     );
 }
 
-/// A2 fallback: a held proposal in a workspace with NO `.ah/org/` context routes
+/// A2 fallback: a held proposal in a workspace with NO `[org]` configuration routes
 /// to the fixed `session_approver` role — solo behavior is unchanged.
 #[tokio::test]
 async fn test_held_proposal_without_org_context_falls_back_to_session_approver() {
-    // A workspace directory with NO `.ah/org/org.toml`.
+    // A workspace directory with NO `.agents/config.toml`.
     let dir = tempfile::tempdir().unwrap();
     let (mut state, _controller) = build_state_real_resolver().await;
     let notifier = Arc::new(RecordingNotifier::default());

@@ -9,7 +9,7 @@
 //! audit, and a REAL `mock-agent` process), then replays the canonical
 //! moderated-approve scenario over real HTTP with one authenticated client per
 //! participant. Every authorization decision is the server's, derived from the
-//! workspace `.ah/org/org.toml`. The approved suggestion is delivered to the
+//! merged org configuration. The approved suggestion is delivered to the
 //! REAL agent, whose received prompt we observe via `MOCK_AGENT_PROMPT_LOG`.
 
 use std::path::PathBuf;
