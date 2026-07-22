@@ -20,7 +20,7 @@
 //!
 //! - Tilix documentation: https://gnunn1.github.io/tilix-web/manual/
 
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use tracing::{debug, error, info, instrument, warn};
 
 use crate::utils::{build_env_wrapped_command, sanitize_args_for_logging};
@@ -32,6 +32,19 @@ use ah_mux_core::{
 /// Tilix multiplexer implementation
 #[derive(Debug)]
 pub struct TilixMultiplexer;
+
+/// Spawn a process owned by the Tilix test-session harness without inheriting
+/// the Rust test runner's standard streams.
+///
+/// Tilix is a GUI application: its initial CLI process and terminal children
+/// can outlive the call that creates a window. If they inherit nextest's output
+/// pipes, nextest correctly classifies the otherwise-passing test as leaky
+/// until the display server eventually terminates those descendants. The test
+/// harness does not consume their interactive streams, so `/dev/null` is the
+/// appropriate explicit ownership boundary.
+fn spawn_test_session_process(command: &mut Command) -> std::io::Result<Child> {
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+}
 
 impl TilixMultiplexer {
     /// Create a new Tilix multiplexer instance
@@ -391,9 +404,9 @@ impl TestMultiplexer for TilixMultiplexer {
         let session_id = format!("tilix-test-{}", name);
 
         // Start a new Tilix session with a unique title
-        let start_result = Command::new("tilix")
-            .args(["--title", &session_id, "--action", "app-new-session"])
-            .spawn();
+        let mut command = Command::new("tilix");
+        command.args(["--title", &session_id, "--action", "app-new-session"]);
+        let start_result = spawn_test_session_process(&mut command);
 
         if start_result.is_err() {
             return None;
@@ -434,6 +447,56 @@ impl TestMultiplexer for TilixMultiplexer {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// A GUI test-session child may survive after its spawning CLI returns, but
+    /// it must never retain nextest's stdin/stdout/stderr pipes. The shell reads
+    /// its own descriptors through procfs and writes the evidence through fd 3,
+    /// leaving the three descriptors under test unchanged.
+    #[test]
+    fn test_session_process_detaches_standard_streams() {
+        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let log_dir = workspace_root.join("target/test-logs/ah-mux");
+        std::fs::create_dir_all(&log_dir)
+            .unwrap_or_else(|error| panic!("failed to create {}: {error}", log_dir.display()));
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock must be after the Unix epoch")
+            .as_nanos();
+        let log = log_dir.join(format!(
+            "tilix-detached-stdio-{}-{unique}.log",
+            std::process::id()
+        ));
+
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "exec 3>\"$1\"; for fd in 0 1 2; do readlink \"/proc/$$/fd/$fd\" >&3; done",
+                "tilix-stdio-probe",
+            ])
+            .arg(&log);
+        let mut child = spawn_test_session_process(&mut command)
+            .unwrap_or_else(|error| panic!("failed to spawn stdio probe: {error}"));
+        let status = child
+            .wait()
+            .unwrap_or_else(|error| panic!("failed to wait for stdio probe: {error}"));
+        let evidence = std::fs::read_to_string(&log)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", log.display()));
+        let log_size = std::fs::metadata(&log).map(|metadata| metadata.len()).unwrap_or(0);
+
+        assert!(
+            status.success(),
+            "stdio probe exited with {status}; log={} ({log_size} bytes)",
+            log.display()
+        );
+        assert_eq!(
+            evidence.lines().collect::<Vec<_>>(),
+            ["/dev/null", "/dev/null", "/dev/null"],
+            "Tilix test-session children must not inherit nextest's standard streams; \
+             log={} ({log_size} bytes)",
+            log.display()
+        );
+    }
 
     /// Test that the Tilix multiplexer reports the correct ID
     #[test]
