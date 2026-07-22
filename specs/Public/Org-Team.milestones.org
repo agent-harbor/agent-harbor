@@ -1,0 +1,242 @@
+#+TITLE: Organization/Team Separation Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Land OT1 — author the orgs/teams/team_members schema and the nullable team_id sub-scope (no data migration; schema written in target shape), on top of the completed tenants→orgs rename.
+  :last_updated: 2026-07-22
+  :current_milestone: OT1
+  :executive_summary: Make teams a first-class intra-org owner of workspaces/dashboards/sessions via a nullable team_id sub-scope (org stays the RLS boundary); TeamContext plumbing, active-team dashboards, org/team executors, team membership+roles, config org/team tier split, and commercial team-management WebUI. No data migration.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Execute the organization/team separation designed in Organizations-and-Teams.md: the organization (the `orgs` entity, formerly `tenants`) stays the billing + row-level-security isolation boundary; a team is a first-class sub-unit that owns workspaces, dashboards, the repository catalog, and sessions via a nullable `team_id` sub-scope. Global users may belong to multiple teams across multiple orgs; an active (org, team) selection scopes the dashboards. Executors are org-enrolled (all teams) or team-enrolled. Team membership composes with org-context authority (AND-gate), never widening it. Billing stays at the org; usage rolls up from teams. Because there are no deployments, the schema is authored in its target shape (no backfill). Wire the config org/team tier split onto the Configuration-System Reform, and add commercial-WebUI team management.
+  :related_specs: [[file:Organizations-and-Teams.md][Organizations and Teams — Design]], [[file:Configuration.md][Configuration]], [[file:Configuration-System-Reform.milestones.org][Configuration-System-Reform.milestones.org]], [[file:Workspaces.md][Workspaces]], [[file:Organizational-Context.md][Organizational Context]], [[file:Session-Sharing.md][Session Sharing]], [[file:Platform-Commercial.milestones.org][Platform-Commercial.milestones.org]], [[file:Milestones-Files.md][Milestone Files Specification]]
+  :END:
+
+  This is the execution plan for the model in
+  [[file:Organizations-and-Teams.md][Organizations-and-Teams.md]] (§Implementation
+  Scope + §Resolved decisions). The `tenants`→`orgs` / `tenant_id`→`org_id` entity
+  rename is completed separately (the isolation primitive `TenantContext`/`TenantId`
+  is retained); these milestones build on the `orgs` entity and add the `team`
+  sub-scope. Team is never an isolation boundary — the org (`org_id`, scoped by the
+  `TenantContext` isolation primitive) remains the RLS key.
+
+* Milestones
+
+** OT1: Org/team schema (teams, team_members, team_id sub-scope)
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Add a `teams` table (dual-authored SQLite + Postgres twin + platform
+      schema) `(id, org_id → orgs(id), name, slug, status, created_at, …)`,
+      `UNIQUE(org_id, slug)`; a team belongs to exactly one org (no re-parenting).
+    - [ ] Add a general `team_members` relation `(id, team_id → teams(id), org_id
+      denormalized, user_id → users(id), role, status, …)`, partial-unique
+      `(team_id, user_id) WHERE status='active'` — modeled on `org_members`,
+      distinct from the crypto-only `vault_team_members` (whose `team_id` FKs to
+      `teams(id)`).
+    - [ ] Add a nullable `team_id` sub-scope column (NULL ⇒ org-level) to the
+      team-owned tables: `workspaces`, `repos`, `repository_catalog`, `sessions`,
+      `tasks`, `drafts`, `starting_points`, session/task satellites, the
+      scheduling/delegated tables, and the executor tables. Org/billing/isolation
+      tables stay org-only.
+    - [ ] RLS stays org-keyed: add `teams`/`team_members` to the `tenant_tables[]`
+      array (they carry the denormalized `org_id`); add NO `team_id` RLS predicate
+      and NO `current_team_id()` GUC. Team filtering is `WHERE team_id = …` in
+      application queries only.
+    - [ ] No data migration: schema is authored in target shape (no default-team
+      backfill, no reconciliation) — there are no deployments.
+
+*** Verification
+    - test_name: test_teams_and_team_members_schema_roundtrip
+      description: The teams and team_members tables exist per backend with the modeled columns/indexes; a team references exactly one org and cannot be re-parented.
+      status: pending
+    - test_name: test_org_stays_rls_boundary_team_is_subscope
+      description: RLS keys on org_id (teams/team_members inherit the org policy via denormalized org_id); team_id is a nullable app-layer sub-scope that cannot cross orgs.
+      status: pending
+    - test_name: test_team_owned_tables_have_nullable_team_id
+      description: The team-owned tables carry a nullable team_id (NULL = org-level) while org/billing/isolation tables do not.
+      status: pending
+
+** OT2: TeamContext plumbing + active-team resolution
+   :PROPERTIES:
+   :status: planned
+   :depends_on: OT1
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Add `TeamId` and `TeamContext { tenant: TenantContext, team: Option<TeamId> }`
+      wrapping the unchanged `TenantContext` isolation primitive
+      (`crates/ah-local-db/src/tenant.rs`); re-export from `lib.rs`.
+    - [ ] Add `active_team_id` to `Claims` (`crates/ah-rest-server/src/auth.rs`) and
+      the SDK token claims; a signed team claim is re-verified against live
+      membership.
+    - [ ] Resolve + inject the `TeamContext` in `middleware/tenant.rs`: widen
+      `resolve_tenant_request` to return the resolved team; mirror the org pattern
+      with an `acting_team_id` UI hint on `auth_sessions` and a
+      `user_team_memberships($user)` SQL function; inject the extension on all
+      paths (defaults included).
+    - [ ] Client active-team selection: an `X-AH-Team` header / `?team=` param
+      mirroring `X-AH-Tenant`, sent by `crates/ah-rest-client`; CLI/config default.
+
+*** Verification
+    - test_name: test_teamcontext_wraps_tenantcontext
+      description: TeamContext carries the org isolation context plus an optional active team; the TenantContext isolation primitive is unchanged.
+      status: pending
+    - test_name: test_active_team_resolved_from_membership_with_hint
+      description: The middleware resolves the active team from the acting_team_id hint validated against live team_members, falling back to the user's first team within the resolved org.
+      status: pending
+    - test_name: test_signed_team_claim_reverified_against_membership
+      description: A signed team claim is not trusted on its own — it is re-checked against live team membership before scoping.
+      status: pending
+
+** OT3: Team membership, roles, and authority composition
+   :PROPERTIES:
+   :status: planned
+   :depends_on: OT2
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] A first-class team-membership store over `team_members` (distinct from
+      the crypto `vault_team_members`); a global user may belong to multiple teams
+      across multiple orgs.
+    - [ ] Team roles `team_admin | member | viewer`, resolved independently of org
+      roles, via a `TeamPermission` matrix + resolver mirroring the org
+      `role_grants` in `platform/crates/ah-platform-api/src/middleware.rs`.
+    - [ ] Compose authority: insert a team-membership AND-gate at the
+      resource-access seam (`crates/ah-rest-server/src/grantee_resolver.rs`) so
+      access = team_member ∧ org-context authority ∧ share/RBAC. Do NOT fold team
+      membership into `OrgContextAuthority2` (that would widen authority).
+    - [ ] Disambiguate the three "team" concepts: the org-member manager currently
+      mislabeled "team" (`platform/…/team_handlers.rs`, `platform/src/team/*`), the
+      crypto `vault_team_members`, and the new real team.
+
+*** Verification
+    - test_name: test_team_membership_multi_team_multi_org
+      description: A user belongs to zero-or-more teams across multiple orgs, with team roles resolved independently of org roles.
+      status: pending
+    - test_name: test_team_membership_and_gate_composes_with_authority
+      description: Access to a team-owned resource requires team membership in addition to the org-context grant; team membership never widens org-context authority.
+      status: pending
+
+** OT4: Resource scoping and team-scoped dashboards
+   :PROPERTIES:
+   :status: planned
+   :depends_on: OT3
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Make workspace, repository-catalog, and session/task list/create
+      team-aware: an `AND (team_id = ? OR team_id IS NULL)` filter (NULL = org-level,
+      visible to org operators) and stamping the active team on create — at the
+      REST handlers (`handlers/sessions.rs`, `handlers/tasks.rs`,
+      `handlers/projects.rs`, workspaces) and the backing `Store::list` SQL in
+      `crates/ah-local-db/src/models.rs`.
+    - [ ] Team-scoped dashboards fetch by the active team: the TUI
+      (`crates/ah-core/src/rest_task_manager.rs`) and WebUI
+      (`webui/app/src/lib/server-data.ts` + `index.ssr.tsx`), with a team switcher
+      across the user's teams/orgs; extend the `crates/ah-rest-client` `list_*`
+      methods to carry the active team.
+
+*** Verification
+    - test_name: test_resource_lists_scoped_to_active_team
+      description: Workspace/repo/session/task list and create operations scope to the active team, with org-level (team_id NULL) rows visible to org operators.
+      status: pending
+    - test_name: test_dashboard_fetches_by_selected_team
+      description: The TUI and WebUI dashboards fetch by the currently-selected team and offer a switcher across the user's teams and orgs.
+      status: pending
+
+** OT5: Org- and team-enrolled executors
+   :PROPERTIES:
+   :status: planned
+   :depends_on: OT3
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Enrollment scope: a nullable team scope on the enrollment records
+      (`issued_svids`, `managed_executors`) and `BootstrapTokenScope` — NULL ⇒
+      org-enrolled (every team). An `executor_team_authorizations (executor_id,
+      org_id, team_id)` table lets a team-enrolled executor serve several teams;
+      enrollment/provision verifies team membership.
+    - [ ] Selection filters: add org+team filtering to the capability matcher
+      (`crates/ah-local-db/src/placement.rs`, closing the documented no-filter gap)
+      and to the hosted path (`executor_gateways.active_for_tenant` →
+      `active_for_team` with an "org-enrolled OR authorized-for-team" predicate);
+      record `team_id` on `hosted_executor_assignments`.
+    - [ ] Leases: set the real active team on `instance_leases.team_id` (stop
+      overloading the org id) in `crates/ah-rest-server/src/switch_os.rs`.
+
+*** Verification
+    - test_name: test_org_enrolled_available_to_all_teams
+      description: An org-enrolled (team NULL) executor is available to every team in the org; a team-enrolled executor serves its team(s) and may be authorized for several.
+      status: pending
+    - test_name: test_executor_selection_filters_by_org_and_team
+      description: The capability matcher and hosted gateway selection filter executors by org and active team.
+      status: pending
+
+** OT6: Config org/team tier split
+   :PROPERTIES:
+   :status: planned
+   :depends_on: OT2
+   :external_prereqs: Configuration-System-Reform.milestones.org
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Split the config reform's combined org/team layer into distinct org and
+      team tiers (org broader/lower precedence, higher pin-trust; team more
+      specific/higher precedence, subordinate to org pins).
+    - [ ] Resolve `config_fragments.scope = 'team'` against the real `teams` entity
+      and `scope = 'org'` against the organization; the `ah-db://$org/…` /
+      `ah-db://$team/…` file-reference schemes resolve to the caller's current org
+      and active team respectively.
+    - [ ] `ah config --explain` attributes values and pins to the org vs team tier.
+
+*** Verification
+    - test_name: test_config_org_and_team_tiers_distinct
+      description: Ordinary merge and provenance distinguish the org tier from the team tier at their precedence positions; an org pin binds the team tier.
+      status: pending
+    - test_name: test_ah_db_org_and_team_resolve_distinct_entities
+      description: ah-db://$org/<name> and ah-db://$team/<name> resolve to the caller's org and active-team fragments/files respectively.
+      status: pending
+
+** OT7: Commercial-WebUI team management + usage rollup
+   :PROPERTIES:
+   :status: planned
+   :depends_on: OT4 OT5
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Commercial-WebUI team management in the platform submodule (behind the
+      platform-contract seam + `<PlatformOnly>` capability, OSS stub): an org admin
+      creates/renames/deletes teams, assigns members and team roles, moves a
+      workspace between teams, and enrolls org- or team-scoped executors; new
+      `/api/v1/orgs/:org_id/teams…` routes.
+    - [ ] Active team + team switcher in the WebUI fed by an extended
+      `/api/v1/user/me` + `PlatformContext` (wire the account-menu team-list
+      placeholder to real data).
+    - [ ] Usage rollup: seats and executor-hours roll up from teams to the org for
+      metering (billing stays at the org), with per-team attribution for reporting.
+
+*** Verification
+    - test_name: test_org_admin_creates_team_and_assigns_members
+      description: An org admin creates a team, assigns members/roles, and moves a workspace between teams via the commercial endpoints; the OSS build shows the stub.
+      status: pending
+    - test_name: test_usage_rolls_up_from_teams_to_org
+      description: Seat and executor-hour usage rolls up from teams to the org (billing stays org-scoped) with per-team attribution.
+      status: pending
+
+* References
+  - [[file:Organizations-and-Teams.md][Organizations-and-Teams.md]] — the design + Implementation Scope this plan executes
+  - [[file:Workspaces.md][Workspaces.md]] — workspaces/executors as team resources
+  - [[file:Configuration-System-Reform.milestones.org][Configuration-System-Reform.milestones.org]] — the config reform OT6 depends on
