@@ -2354,6 +2354,7 @@ fn run_test_suite_defaults_isolate_ah_daemon_paths() {
     let temp = tempfile::tempdir().expect("create temp root");
     let fake_repo = temp.path().join("fake-worktree");
     let temp_base = temp.path().join("tmp-base");
+    let inherited_daemon_db = temp.path().join("developer-daemon.sqlite");
     fs::create_dir_all(&fake_repo).expect("create fake worktree");
     fs::create_dir_all(&temp_base).expect("create temp base");
 
@@ -2378,17 +2379,29 @@ fn run_test_suite_defaults_isolate_ah_daemon_paths() {
         .env_remove("AH_HOME")
         .env_remove("AH_DAEMON_PID_FILE")
         .env_remove("AH_DAEMON_CONTROL_SOCK")
+        .env("AH_DAEMON_DB_PATH", &inherited_daemon_db)
         .env_remove("AH_WEBUI_PID_FILE")
         .env_remove("AH_SOCKET_DIR")
         .env_remove("AH_SANDBOX_CHROOT_STAGING")
         .output()
         .expect("run test suite wrapper");
+    let log = write_resource_config_log(
+        &root,
+        "run-test-suite-daemon-path-isolation",
+        format!(
+            "status={}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    );
     assert!(
         output.status.success(),
-        "run-test-suite.sh env failed: status={} stdout={} stderr={}",
+        "run-test-suite.sh env failed: status={} stdout={} stderr={}; log={}",
         output.status,
         String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&output.stderr),
+        log.display()
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2397,6 +2410,8 @@ fn run_test_suite_defaults_isolate_ah_daemon_paths() {
         env_line(&stdout, "AH_DAEMON_PID_FILE").expect("AH_DAEMON_PID_FILE should be exported");
     let control_sock = env_line(&stdout, "AH_DAEMON_CONTROL_SOCK")
         .expect("AH_DAEMON_CONTROL_SOCK should be exported");
+    let daemon_db =
+        env_line(&stdout, "AH_DAEMON_DB_PATH").expect("AH_DAEMON_DB_PATH should be exported");
     let socket_dir = env_line(&stdout, "AH_SOCKET_DIR").expect("AH_SOCKET_DIR should be exported");
     let chroot_staging = env_line(&stdout, "AH_SANDBOX_CHROOT_STAGING")
         .expect("AH_SANDBOX_CHROOT_STAGING should be exported");
@@ -2415,6 +2430,11 @@ fn run_test_suite_defaults_isolate_ah_daemon_paths() {
         control_sock.starts_with(temp_base_raw.as_ref())
             && control_sock.ends_with("/agentharbor/daemon.sock"),
         "default daemon control socket must not use the developer XDG_RUNTIME_DIR, got {control_sock}"
+    );
+    assert_eq!(
+        daemon_db,
+        format!("{ah_home}/daemon.sqlite"),
+        "suite wrapper must replace an inherited developer daemon database"
     );
     assert!(
         socket_dir.starts_with(temp_base_raw.as_ref()) && socket_dir.ends_with("/sockets"),

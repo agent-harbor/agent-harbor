@@ -187,9 +187,11 @@ if [[ -n "${_wt_root:-}" ]]; then
   echo "TMPDIR=$TMPDIR"
 
   # Keep daemon auto-start/discovery tests away from the developer's real
-  # Agent Harbor daemon. Individual tests can still override any of these
-  # paths, but a missing override now falls back to this test run's namespace
-  # instead of ~/.local/state or XDG_RUNTIME_DIR.
+  # Agent Harbor daemon. Individual tests can still override these paths on
+  # the child processes they launch, but the suite itself must not inherit a
+  # developer daemon database: AH_DAEMON_DB_PATH takes precedence over
+  # AH_HOME in the daemon and an inherited value would mix test migrations
+  # with persistent host state.
   if [[ -z "${AH_HOME:-}" ]]; then
     export AH_HOME="$AH_TEST_TMPDIR/ah-home"
   fi
@@ -199,6 +201,7 @@ if [[ -n "${_wt_root:-}" ]]; then
   if [[ -z "${AH_DAEMON_CONTROL_SOCK:-}" ]]; then
     export AH_DAEMON_CONTROL_SOCK="$AH_TEST_TMPDIR/agentharbor/daemon.sock"
   fi
+  export AH_DAEMON_DB_PATH="$AH_HOME/daemon.sqlite"
   if [[ -z "${AH_WEBUI_PID_FILE:-}" ]]; then
     export AH_WEBUI_PID_FILE="$AH_HOME/webui.pid"
   fi
@@ -216,6 +219,7 @@ if [[ -n "${_wt_root:-}" ]]; then
   echo "AH_HOME=$AH_HOME"
   echo "AH_DAEMON_PID_FILE=$AH_DAEMON_PID_FILE"
   echo "AH_DAEMON_CONTROL_SOCK=$AH_DAEMON_CONTROL_SOCK"
+  echo "AH_DAEMON_DB_PATH=$AH_DAEMON_DB_PATH"
   echo "AH_SOCKET_DIR=$AH_SOCKET_DIR"
   echo "AH_SANDBOX_CHROOT_STAGING=$AH_SANDBOX_CHROOT_STAGING"
 fi

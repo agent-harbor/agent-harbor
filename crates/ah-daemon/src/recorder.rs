@@ -1198,26 +1198,20 @@ impl DaemonSessionClient {
 
         let result: Result<()> = match &self.spawn_policy {
             SpawnPolicy::Production { .. } => {
-                let control = crate::client::ensure_daemon_running(opts.clone()).await?;
-                drop(control);
-                Ok(())
+                crate::client::ensure_daemon_running(opts.clone()).await.map(drop)
             }
             SpawnPolicy::InProc(spawner) => {
                 let spawner = Arc::clone(spawner);
-                let opts_for_inproc = opts.clone();
-                let control =
-                    crate::client::ensure_daemon_running_for_tests(opts.clone(), move |o| {
-                        let s = Arc::clone(&spawner);
-                        Box::pin(async move {
-                            // The InProc spawner returns immediately; the
-                            // daemon runs as a tokio task.
-                            s.spawn(o)
-                        })
+                crate::client::ensure_daemon_running_for_tests(opts.clone(), move |o| {
+                    let s = Arc::clone(&spawner);
+                    Box::pin(async move {
+                        // The InProc spawner returns immediately; the
+                        // daemon runs as a tokio task.
+                        s.spawn(o)
                     })
-                    .await?;
-                drop(control);
-                let _ = opts_for_inproc;
-                Ok(())
+                })
+                .await
+                .map(drop)
             }
         };
         if let Err(err) = result {
@@ -1539,6 +1533,30 @@ mod tests {
             )))
             .unwrap();
         writer.finalize().unwrap();
+    }
+
+    #[tokio::test]
+    async fn daemon_session_client_backs_off_after_discovery_failure() {
+        let mut log = TestLog::new("daemon-session-client-discovery-backoff");
+        let tmp = tempfile::tempdir().unwrap();
+        let mut client = DaemonSessionClient::open(
+            "discovery-backoff".to_string(),
+            tmp.path().join("daemon.pid"),
+            tmp.path().join("daemon.sock"),
+            Vec::new(),
+            Vec::new(),
+        );
+
+        let error = client
+            .reconnect()
+            .await
+            .expect_err("an empty production spawn command must fail discovery");
+        log.write(format!("discovery error: {error:#}"));
+
+        assert_eq!(
+            client.backoff_ms, 100,
+            "daemon discovery failures must advance the reconnect backoff"
+        );
     }
 
     #[tokio::test]
