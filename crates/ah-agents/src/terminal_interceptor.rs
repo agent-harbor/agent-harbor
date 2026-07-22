@@ -388,8 +388,8 @@ pub async fn intercept_terminal_create_with_handler<H: TerminalInterceptionHandl
     // metadata, but give the executor the original optional value. The executor
     // resolves local relative paths against its local workspace; for a remote
     // command it must instead omit an absent cwd (letting the daemon use its
-    // remote `--workdir`) or forward an explicit relative cwd for the daemon to
-    // resolve against that remote default.
+    // remote `--workdir`) or translate an explicit path inside the local
+    // workspace into the corresponding remote-relative cwd.
     let effective_cwd = match params.cwd.as_deref() {
         Some(cwd) if cwd.is_absolute() => cwd.to_path_buf(),
         Some(cwd) => working_dir.join(cwd),

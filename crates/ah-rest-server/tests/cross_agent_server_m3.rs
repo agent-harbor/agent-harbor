@@ -60,7 +60,6 @@ use ah_rest_server::ServerConfig;
 use ah_rest_server::auth::Claims;
 use ah_rest_server::cross_agent_human::handle_cross_agent_request;
 use ah_rest_server::dependencies::{DefaultServerDependencies, TaskController};
-use ah_rest_server::error::ServerError;
 use ah_rest_server::middleware::tenant::RequestPrincipal;
 use ah_rest_server::state::AppState;
 use async_trait::async_trait;

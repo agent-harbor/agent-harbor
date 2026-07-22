@@ -121,6 +121,41 @@ pub(crate) fn resolve_remote_command_exec_socket(
         .map(PathBuf::from)
 }
 
+/// Resolve an ACP terminal cwd in the namespace where the command will run.
+///
+/// Local execution uses `default_cwd` as the workspace root. Remote execution
+/// must never forward that client-local root verbatim: real ACP agents commonly
+/// echo their launch cwd back as an absolute `terminal/create` cwd. Translate a
+/// requested path inside the local workspace into a remote-relative path, and
+/// omit the workspace root itself so the daemon applies its configured remote
+/// `--workdir`. Absolute paths outside the local workspace remain explicit
+/// remote overrides.
+fn resolve_terminal_cwd(
+    default_cwd: Option<&Path>,
+    requested_cwd: Option<&Path>,
+    remote: bool,
+) -> Option<PathBuf> {
+    if remote {
+        let requested = requested_cwd?;
+        if requested.is_absolute() {
+            if let Some(default) = default_cwd {
+                if let Ok(relative) = requested.strip_prefix(default) {
+                    return (!relative.as_os_str().is_empty()).then(|| relative.to_path_buf());
+                }
+            }
+        }
+        return Some(requested.to_path_buf());
+    }
+
+    match requested_cwd {
+        Some(path) if path.is_relative() => {
+            default_cwd.map(|base| base.join(path)).or_else(|| Some(path.to_path_buf()))
+        }
+        Some(path) => Some(path.to_path_buf()),
+        None => default_cwd.map(Path::to_path_buf),
+    }
+}
+
 /// Configuration for the terminal command executor.
 #[derive(Debug, Clone)]
 pub struct TerminalExecConfig {
@@ -530,20 +565,11 @@ impl TerminalCommandExecutor {
         // requested. Relative requested paths stay relative here so the daemon
         // can resolve them against its remote default rather than this
         // client's workspace.
-        let effective_cwd = if remote_cmd_socket.is_some() {
-            cwd.map(Path::to_path_buf)
-        } else {
-            match cwd {
-                Some(path) if path.is_relative() => self
-                    .config
-                    .default_cwd
-                    .as_ref()
-                    .map(|base| base.join(path))
-                    .or_else(|| Some(path.to_path_buf())),
-                Some(path) => Some(path.to_path_buf()),
-                None => self.config.default_cwd.clone(),
-            }
-        };
+        let effective_cwd = resolve_terminal_cwd(
+            self.config.default_cwd.as_deref(),
+            cwd,
+            remote_cmd_socket.is_some(),
+        );
 
         // Build the effective command and args. For LOCAL execution we may wrap
         // the command with `ah agent sandbox` (Linux). For REMOTE execution the
@@ -1041,6 +1067,44 @@ mod tests {
 
         // Cleanup
         let _ = std::fs::remove_dir_all(&config.session_socket_dir);
+    }
+
+    #[test]
+    fn remote_cwd_translates_client_workspace_paths() {
+        let local_workspace = Path::new("/client/workspace");
+
+        assert_eq!(
+            resolve_terminal_cwd(Some(local_workspace), None, true),
+            None
+        );
+        assert_eq!(
+            resolve_terminal_cwd(Some(local_workspace), Some(local_workspace), true),
+            None
+        );
+        assert_eq!(
+            resolve_terminal_cwd(
+                Some(local_workspace),
+                Some(Path::new("/client/workspace/nested/source")),
+                true,
+            ),
+            Some(PathBuf::from("nested/source"))
+        );
+        assert_eq!(
+            resolve_terminal_cwd(
+                Some(local_workspace),
+                Some(Path::new("/explicit/remote/path")),
+                true,
+            ),
+            Some(PathBuf::from("/explicit/remote/path"))
+        );
+        assert_eq!(
+            resolve_terminal_cwd(
+                Some(local_workspace),
+                Some(Path::new("nested/source")),
+                false,
+            ),
+            Some(PathBuf::from("/client/workspace/nested/source"))
+        );
     }
 
     /// Verifies terminal handle running state tracking.

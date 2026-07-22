@@ -2874,6 +2874,28 @@ async fn probe_remote_marker_bytes_containing_with_limits(
     Ok(out.stdout)
 }
 
+/// Close a loopback remote session and remove the external worktree created by
+/// its test cell. Capture both operations before propagating either error so a
+/// daemon shutdown failure cannot skip deterministic scratch cleanup.
+async fn close_remote_test_session(
+    session: &mut RemoteSession,
+    probe: &dyn RemoteExecutor,
+    workdir: &str,
+) -> anyhow::Result<()> {
+    let close_result = session.close().await.context("close remote test session");
+    let cleanup_result = probe
+        .exec(
+            &format!("rm -rf -- {}", shell_quote(workdir)),
+            Duration::from_secs(15),
+        )
+        .await
+        .context("remove remote test worktree");
+
+    close_result?;
+    cleanup_result?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn remote_marker_probe_returns_marker_bytes() {
     let remote_path = "/tmp/ah-marker/m12_marker.txt";
@@ -3201,14 +3223,7 @@ async fn run_real_agent_cell_inner(
     let sid_c = session_id.clone();
     let env_c = interpose_env.clone();
     let prompt_c = prompt_override.clone();
-    let (
-        recording_sig,
-        command_sig,
-        permission_request_observed,
-        command_exec_refused,
-        watchdog_triggered,
-        runtime_command_exec_refused,
-    ) = tokio::task::spawn_blocking(move || {
+    let recording_result = tokio::task::spawn_blocking(move || {
         run_real_agent_recorded(
             agent,
             &bin_c,
@@ -3224,11 +3239,27 @@ async fn run_real_agent_cell_inner(
         )
     })
     .await
-    .expect("join recorder thread")?;
+    .context("join recorder thread")
+    .and_then(|result| result);
+    let (
+        recording_sig,
+        command_sig,
+        permission_request_observed,
+        command_exec_refused,
+        watchdog_triggered,
+        runtime_command_exec_refused,
+    ) = match recording_result {
+        Ok(recording) => recording,
+        Err(error) => {
+            drop(proxy);
+            close_remote_test_session(&mut session, &probe, &workdir).await?;
+            return Err(error);
+        }
+    };
 
     if watchdog_triggered {
         drop(proxy);
-        session.close().await.context("close watchdog-expired remote session")?;
+        close_remote_test_session(&mut session, &probe, &workdir).await?;
         return Err(AcpClientWatchdogExpired { agent }.into());
     }
 
@@ -3238,7 +3269,7 @@ async fn run_real_agent_cell_inner(
     // SSH daemon, remote session, nonce, and workdir.
     if agent == AgentType::Goose && runtime_command_exec_refused {
         drop(proxy);
-        session.close().await.context("close refused Goose remote session")?;
+        close_remote_test_session(&mut session, &probe, &workdir).await?;
         return Err(GooseRemoteCommandExecRefused.into());
     }
 
@@ -3249,12 +3280,13 @@ async fn run_real_agent_cell_inner(
     // create a completely fresh proxy, SSH daemon, nonce, and workdir.
     if command_exec_refused {
         drop(proxy);
-        session.close().await.context("close refused Claude remote session")?;
+        close_remote_test_session(&mut session, &probe, &workdir).await?;
         return Err(ClaudeRemoteCommandExecRefused.into());
     }
 
     if is_cursor_consent && !permission_request_observed {
-        session.close().await.context("close Cursor consent remote session")?;
+        drop(proxy);
+        close_remote_test_session(&mut session, &probe, &workdir).await?;
         anyhow::bail!(
             "Cursor consent recording did not contain a genuine session/request_permission \
              offering allow-once"
@@ -3265,21 +3297,14 @@ async fn run_real_agent_cell_inner(
     // shell child's write was interposed and forwarded to the remote daemon. In
     // the negative (shim-disabled) path a local leak is EXPECTED (that is the
     // whole point), so we skip this assertion there.
-    if expect_routing {
-        for p in &local_marker_paths {
-            // Only count it as a leak if it actually carries our marker content (the
-            // absolute `/` path may pre-exist on some hosts).
-            if p.exists() {
-                let leaked = std::fs::read_to_string(p).unwrap_or_default();
-                assert!(
-                    !leaked.contains("edit+command marker"),
-                    "{agent:?}: the edit leaked onto a LOCAL path ({}); it must be forwarded to \
-                     the remote FS, not written locally",
-                    p.display()
-                );
-            }
-        }
-    }
+    let local_leak = if expect_routing {
+        local_marker_paths.iter().find_map(|path| {
+            let contents = std::fs::read_to_string(path).unwrap_or_default();
+            contents.contains("edit+command marker").then(|| path.clone())
+        })
+    } else {
+        None
+    };
 
     // Keep the proxy alive until after the agent run completes.
     drop(proxy);
@@ -3288,9 +3313,25 @@ async fn run_real_agent_cell_inner(
     // In in-place mode the command's edit must have landed on the real remote
     // filesystem under `--workdir`. Read it back over a SEPARATE ssh session.
     let remote_path = format!("{workdir}/{marker_basename}");
-    let remote_marker_bytes = probe_remote_marker_bytes(&probe, &remote_path).await?;
+    // A known local leak makes a 120-second remote poll impossible; capture the
+    // failure now, close the session, and report it only after cleanup.
+    let remote_marker_result = if local_leak.is_none() {
+        Some(probe_remote_marker_bytes(&probe, &remote_path).await)
+    } else {
+        None
+    };
 
-    session.close().await.expect("close in-place session");
+    close_remote_test_session(&mut session, &probe, &workdir).await?;
+
+    if let Some(path) = local_leak {
+        anyhow::bail!(
+            "{agent:?}: the edit leaked onto a LOCAL path ({}); it must be forwarded to \
+             the remote FS, not written locally",
+            path.display()
+        );
+    }
+    let remote_marker_bytes =
+        remote_marker_result.expect("remote marker is probed when no local leak was captured")?;
 
     Ok(RealAgentOutcome {
         recording_sig,
