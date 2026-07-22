@@ -1092,6 +1092,14 @@ impl RestTaskHarness {
             terminal_seen
         );
 
+        if !terminal_seen {
+            anyhow::bail!(
+                "REST task event stream ended without a terminal status after {:?} ({} events collected)",
+                timeout_duration,
+                events.len()
+            );
+        }
+
         Ok(events)
     }
 

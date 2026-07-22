@@ -48,7 +48,7 @@ use acp_client_runs_scenario::test_event_matcher::TestEventMatcher;
 use acp_client_runs_scenario::test_filesystem_detection::{
     SandboxProfile, TestFilesystemCapabilities,
 };
-use acp_client_runs_scenario::test_harness::TestEvent;
+use acp_client_runs_scenario::test_harness::{TestEvent, TestState};
 use ah_scenario_format::Scenario;
 use anyhow::Result;
 use ci_skip_tracker::skip_in_ci;
@@ -769,6 +769,17 @@ async fn test_grok_write_isolation_via_rest_api() {
     assert_eq!(results.skipped_count(), 0, "Grok cell must not be skipped");
     assert_eq!(results.failed_count(), 0, "{}", results.detailed_report());
     assert_eq!(results.passed_count(), 1, "{}", results.detailed_report());
+    assert!(
+        results.cells[0].events.iter().any(|event| matches!(
+            event,
+            TestEvent::Status {
+                state: TestState::Completed,
+                ..
+            }
+        )),
+        "Grok must reach a real completed state before its isolation result can pass: {}",
+        results.detailed_report()
+    );
     assert!(
         results.has_fs_isolation(),
         "Grok git_worktree cell must verify write isolation: {}",

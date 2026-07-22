@@ -90,9 +90,30 @@ use ah_rest_api_contract::{LlmApiStyle, LlmProviderConfig};
 struct CapturedFilesystemEvidence {
     marker_content: Option<Vec<u8>>,
     seed_content: Vec<u8>,
+    marker_expected: bool,
 }
 
-fn capture_live_filesystem_evidence(workspace: &Path) -> Result<CapturedFilesystemEvidence> {
+fn scenario_expects_marker_edit(scenario: &ah_scenario_format::Scenario) -> bool {
+    const MARKER: &str = ".fs_test_marker";
+
+    scenario.timeline.iter().any(|tagged| {
+        let ah_scenario_format::TimelineEvent::AgentEdits { agent_edits, .. } = &tagged.event
+        else {
+            return false;
+        };
+        match agent_edits {
+            ah_scenario_format::AgentEditsData::Simple(edit) => edit.path == MARKER,
+            ah_scenario_format::AgentEditsData::Extended(edits) => {
+                edits.files.iter().any(|edit| edit.path == MARKER)
+            }
+        }
+    })
+}
+
+fn capture_live_filesystem_evidence(
+    workspace: &Path,
+    marker_expected: bool,
+) -> Result<CapturedFilesystemEvidence> {
     let marker_path = workspace.join(".fs_test_marker");
     let marker_content = match std::fs::read(&marker_path) {
         Ok(content) => Some(content),
@@ -121,6 +142,7 @@ fn capture_live_filesystem_evidence(workspace: &Path) -> Result<CapturedFilesyst
     Ok(CapturedFilesystemEvidence {
         marker_content,
         seed_content,
+        marker_expected,
     })
 }
 
@@ -136,7 +158,7 @@ fn verify_captured_filesystem_evidence(
     let mut result = FsVerificationResult::new();
     result.cleanup_ok = true;
 
-    let expected_marker_edit = events.iter().any(|event| {
+    let expected_marker_edit = evidence.marker_expected || events.iter().any(|event| {
         matches!(
             event,
             TestEvent::FileEdit { path, .. }
@@ -2102,37 +2124,56 @@ async fn run_scenario_via_rest_api(
     // 1. Calls ensure_task_launched() to start server, create task manager, and create task
     // 2. Calls collect_events() to gather events from SSE stream
     // The events returned are already TestEvents, so no conversion needed.
-    let events = harness
-        .send_prompt(&initial_prompt)
-        .await
-        .context("Failed to run scenario via REST API")?;
+    let execution_result: Result<_> = async {
+        let events = harness
+            .send_prompt(&initial_prompt)
+            .await
+            .context("Failed to run scenario via REST API")?;
 
-    debug!("REST API execution collected {} events", events.len());
+        debug!("REST API execution collected {} events", events.len());
 
-    // Get the effective working directory where the agent actually wrote files
-    let effective_workspace = harness.effective_working_dir().to_path_buf();
+        // Get the effective working directory where the agent actually wrote files
+        let effective_workspace = harness.effective_working_dir().to_path_buf();
 
-    let captured_fs_evidence = if matches!(working_copy_mode, "in_place" | "in-place") {
-        None
-    } else {
-        Some(
-            capture_live_filesystem_evidence(&effective_workspace).with_context(|| {
-                format!(
-                    "capture filesystem evidence before stopping REST session in {} mode",
-                    working_copy_mode
+        let captured_fs_evidence = if matches!(working_copy_mode, "in_place" | "in-place") {
+            None
+        } else {
+            Some(
+                capture_live_filesystem_evidence(
+                    &effective_workspace,
+                    scenario_expects_marker_edit(&scenario),
                 )
-            })?,
-        )
-    };
+                .with_context(|| {
+                    format!(
+                        "capture filesystem evidence before stopping REST session in {} mode",
+                        working_copy_mode
+                    )
+                })?,
+            )
+        };
+
+        Ok((events, effective_workspace, captured_fs_evidence))
+    }
+    .await;
 
     // Stop the REST server and child agent process before the next matrix cell
     // starts. The executor owns cleanup tokens for locally provisioned
     // workspaces and releases them on this explicit stop; evidence captured at
-    // the FileEdit boundary remains available for content assertions.
-    harness
-        .shutdown_runtime()
-        .await
-        .context("Failed to shut down REST harness runtime")?;
+    // the task-completion boundary remains available for content assertions.
+    let shutdown_result = harness.shutdown_runtime().await;
+    let (events, effective_workspace, captured_fs_evidence) =
+        match (execution_result, shutdown_result) {
+            (Ok(result), Ok(())) => result,
+            (Ok(_), Err(cleanup_error)) => {
+                return Err(cleanup_error).context("Failed to shut down REST harness runtime");
+            }
+            (Err(run_error), Ok(())) => return Err(run_error),
+            (Err(run_error), Err(cleanup_error)) => {
+                return Err(run_error).context(format!(
+                    "REST execution failed and runtime cleanup also failed: {cleanup_error:#}"
+                ));
+            }
+        };
 
     let native_cow_workspace = matches!(working_copy_mode, "cow-overlay" | "cow_overlay")
         && snapshot_preference

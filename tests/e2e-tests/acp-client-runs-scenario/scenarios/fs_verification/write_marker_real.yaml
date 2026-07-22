@@ -48,12 +48,16 @@ timeline:
           - relativeTime: 50
             content: 'I will create the marker file for you.'
 
-  # Agent writes the marker file using agentEdits (sends write_text_file request)
-  # This triggers the ACP fs/write_text_file method which creates the file
+  # The proxy maps this content-bearing edit to the real agent's native write
+  # mechanism, so the scenario verifies an actual file in the live workspace.
   - agentEdits:
-      path: '.fs_test_marker'
-      linesAdded: 1
-      linesRemoved: 0
+      files:
+        - path: '.fs_test_marker'
+          content: 'written_by_grok'
+          mode: create
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
 
   # Final response confirming completion
   - llmResponse:

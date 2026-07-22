@@ -1062,6 +1062,24 @@ impl ToolProfiles {
                     args,
                 })
             }
+            "agentEdits" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let content = Self::first_string_arg(scenario_args, &["content", "text"])?;
+                Some(super::ToolCall {
+                    id,
+                    name: "write".to_string(),
+                    args: HashMap::from([
+                        (
+                            "file_path".to_string(),
+                            serde_yaml::Value::String(path.to_string()),
+                        ),
+                        (
+                            "content".to_string(),
+                            serde_yaml::Value::String(content.to_string()),
+                        ),
+                    ]),
+                })
+            }
             "runCmd" | "run_command" => {
                 let command = Self::first_string_arg(scenario_args, &["command", "cmd"])?;
                 let description = Self::first_string_arg(scenario_args, &["description"])
@@ -4722,6 +4740,38 @@ mod tests {
         assert_eq!(call.id, "grok-shell-1");
         assert_eq!(call.name, "run_terminal_command");
         assert_eq!(call.args.get("command"), Some(&string_arg("printf hello")));
+    }
+
+    #[test]
+    fn map_grok_agent_edits_writes_relative_to_live_agent_workspace() {
+        let profiles = ToolProfiles::with_workspace_root("/tmp/stale-source-workspace");
+        let declared = DeclaredTools::from_names(["write", "run_terminal_command"]);
+
+        let mut args = HashMap::new();
+        args.insert("path".to_string(), string_arg(".fs_test_marker"));
+        args.insert("content".to_string(), string_arg("written_by_grok"));
+
+        let call = profiles
+            .map_tool_call_for_declared(
+                AgentSoftware::Grok,
+                "agentEdits",
+                &args,
+                Some("grok-agent-edit-1"),
+                &declared,
+            )
+            .expect("agentEdits should map to Grok's native write tool");
+
+        assert_eq!(call.id, "grok-agent-edit-1");
+        assert_eq!(call.name, "write");
+        assert_eq!(
+            call.args.get("file_path"),
+            Some(&string_arg(".fs_test_marker")),
+            "the native write must resolve against the real agent process cwd, not the proxy's stale source root"
+        );
+        assert_eq!(
+            call.args.get("content"),
+            Some(&string_arg("written_by_grok"))
+        );
     }
 
     #[test]
