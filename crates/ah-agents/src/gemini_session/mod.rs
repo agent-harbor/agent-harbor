@@ -20,11 +20,12 @@
 //! `convertSessionToClientHistory`, which — for a `gemini` message that carries
 //! `toolCalls[]` — rebuilds the `functionCall` model parts AND the matching
 //! `functionResponse` user parts (verified in the `third-party/gemini-cli`
-//! source at v0.43.0 and v0.50.0, and by launching real gemini 0.47.0 with
-//! `--session-file` and capturing the outgoing LLM request, which contained the
-//! full `functionCall`/`functionResponse` history). Both `gemini --resume` and
-//! the non-interactive `gemini --session-file <path>` load this record, so the
-//! writer targets the auto-session — the same format the read watcher
+//! source at v0.43.0 and v0.50.0, and by launching real Gemini releases and
+//! capturing the outgoing resumed LLM request, which contained the full
+//! `functionCall`/`functionResponse` history). Current Gemini discovers this
+//! record through its per-project registry and loads it with
+//! `gemini --resume <session-id>`, so the writer targets the auto-session — the
+//! same format the read watcher
 //! ([`crate::session_watchers::GeminiSessionWatcher`]) parses (a clean write→read
 //! round-trip) — rather than the interactive-only named checkpoint
 //! (`checkpoint-<tag>.json`), which cannot be loaded non-interactively.

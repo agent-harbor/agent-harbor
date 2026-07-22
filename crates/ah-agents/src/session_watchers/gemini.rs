@@ -40,7 +40,7 @@
 //! [`crate::gemini_session::GeminiSessionWriter`]-synthesized file round-trips.
 //!
 //! This is the same native record Gemini CLI reconstructs on
-//! `gemini --session-file <file>` / `gemini --resume` (its
+//! `gemini --resume <session-id>` (its
 //! `convertSessionToClientHistory` rebuilds `functionCall`/`functionResponse`
 //! parts from `toolCalls[]`), so the format the watcher reads is the format the
 //! agent actually resumes from.

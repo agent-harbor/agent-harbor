@@ -65,16 +65,220 @@ use crate::AgentType;
 use crate::observed_events::ObservedEventTimeline;
 use crate::session_writer::{AgentSessionWriter, SessionFileContent};
 use ah_fs_snapshots_traits::{FsSnapshotProvider, PreparedWorkspace, SnapshotRef, WorkingCopyMode};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::json;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 
 const GROK_HOME_DIR: &str = ".grok";
 const GROK_SESSIONS_DIR: &str = "sessions";
 const GROK_CHAT_HISTORY_FILE: &str = "chat_history.jsonl";
+
+const GEMINI_DIR: &str = ".gemini";
+const GEMINI_PROJECTS_FILE: &str = "projects.json";
+const GEMINI_PROJECT_ROOT_FILE: &str = ".project_root";
+
+/// Prepare Gemini CLI's native per-project session-discovery layout.
+///
+/// Gemini resumes a conversation by ID (`--resume <session-id>`). It resolves
+/// that ID by consulting `$HOME/.gemini/projects.json`, then scanning
+/// `$HOME/.gemini/tmp/<project-slug>/chats/session-*.jsonl`. Forked workspaces
+/// use an isolated HOME, so this helper can claim the basename-derived slug
+/// without interfering with the user's Gemini registry.
+///
+/// The registry and `.project_root` ownership markers mirror Gemini CLI's
+/// `ProjectRegistry` implementation. The returned path is ready for the caller
+/// to create after this function has installed the registry state.
+pub fn prepare_gemini_session_path(
+    home: &Path,
+    project_path: &Path,
+    session_id: &str,
+    started_at: DateTime<Utc>,
+) -> std::io::Result<PathBuf> {
+    if !home.is_absolute() || !project_path.is_absolute() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "Gemini HOME and project path must be absolute",
+        ));
+    }
+
+    let project = normalize_gemini_project_path(project_path);
+    let gemini_dir = home.join(GEMINI_DIR);
+    let registry_path = gemini_dir.join(GEMINI_PROJECTS_FILE);
+    std::fs::create_dir_all(&gemini_dir)?;
+
+    // Gemini treats a missing or malformed registry as an empty map. Preserve
+    // valid unknown top-level fields so newer CLIs can extend the file safely.
+    let mut registry = match std::fs::read(&registry_path) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+            .unwrap_or_else(|_| json!({ "projects": {} })),
+        Err(error) if error.kind() == ErrorKind::NotFound => json!({ "projects": {} }),
+        Err(error) => return Err(error),
+    };
+    if !registry.is_object() {
+        registry = json!({ "projects": {} });
+    }
+    if !registry.get("projects").is_some_and(serde_json::Value::is_object) {
+        registry["projects"] = json!({});
+    }
+
+    let existing_slug = registry["projects"]
+        .get(&project)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let used_slugs = registry["projects"]
+        .as_object()
+        .expect("projects object established above")
+        .iter()
+        .filter(|(registered_project, _)| registered_project.as_str() != project)
+        .filter_map(|(_, slug)| slug.as_str().map(str::to_owned))
+        .collect::<std::collections::HashSet<_>>();
+
+    let base_slug = gemini_project_slug(project_path);
+    let mut suffix = 0usize;
+    let slug = loop {
+        let candidate = existing_slug.clone().unwrap_or_else(|| {
+            if suffix == 0 {
+                base_slug.clone()
+            } else {
+                format!("{base_slug}-{suffix}")
+            }
+        });
+
+        if !used_slugs.contains(&candidate)
+            && gemini_slug_is_available(&gemini_dir, &candidate, &project)?
+        {
+            break candidate;
+        }
+        if existing_slug.is_some() {
+            return Err(std::io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!("Gemini project slug {candidate:?} is owned by another project"),
+            ));
+        }
+        suffix += 1;
+    };
+
+    for base in [gemini_dir.join("tmp"), gemini_dir.join("history")] {
+        let slug_dir = base.join(&slug);
+        std::fs::create_dir_all(&slug_dir)?;
+        write_gemini_project_marker(&slug_dir.join(GEMINI_PROJECT_ROOT_FILE), &project)?;
+    }
+
+    registry["projects"][&project] = serde_json::Value::String(slug.clone());
+    write_json_atomically(&registry_path, &registry)?;
+
+    let timestamp = started_at.format("%Y-%m-%dT%H-%M");
+    let id_prefix = gemini_session_id_prefix(session_id);
+    Ok(gemini_dir
+        .join("tmp")
+        .join(slug)
+        .join("chats")
+        .join(format!("session-{timestamp}-{id_prefix}.jsonl")))
+}
+
+fn normalize_gemini_project_path(project_path: &Path) -> String {
+    let path = project_path.to_string_lossy().to_string();
+    #[cfg(target_os = "windows")]
+    let path = path.to_lowercase();
+    path
+}
+
+fn gemini_project_slug(project_path: &Path) -> String {
+    let basename = project_path.file_name().and_then(|name| name.to_str()).unwrap_or("project");
+    let mut slug = String::new();
+    let mut last_was_dash = false;
+    for character in basename.chars() {
+        if character.is_ascii_alphanumeric() {
+            slug.push(character.to_ascii_lowercase());
+            last_was_dash = false;
+        } else if !last_was_dash && !slug.is_empty() {
+            slug.push('-');
+            last_was_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "project".to_string()
+    } else {
+        slug
+    }
+}
+
+fn gemini_session_id_prefix(session_id: &str) -> String {
+    let prefix = session_id
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric() || *character == '-')
+        .take(8)
+        .collect::<String>();
+    if prefix.is_empty() {
+        "forked".to_string()
+    } else {
+        prefix
+    }
+}
+
+fn gemini_slug_is_available(
+    gemini_dir: &Path,
+    slug: &str,
+    normalized_project: &str,
+) -> std::io::Result<bool> {
+    for base in [gemini_dir.join("tmp"), gemini_dir.join("history")] {
+        let marker = base.join(slug).join(GEMINI_PROJECT_ROOT_FILE);
+        match std::fs::read_to_string(marker) {
+            Ok(owner) if owner.trim() != normalized_project => return Ok(false),
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
+}
+
+fn write_gemini_project_marker(path: &Path, normalized_project: &str) -> std::io::Result<()> {
+    match std::fs::read_to_string(path) {
+        Ok(owner) if owner.trim() == normalized_project => Ok(()),
+        Ok(owner) => Err(std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            format!(
+                "Gemini project marker {} is owned by {}",
+                path.display(),
+                owner.trim()
+            ),
+        )),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+            file.write_all(normalized_project.as_bytes())?;
+            file.sync_all()
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_json_atomically(path: &Path, value: &serde_json::Value) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(ErrorKind::InvalidInput, "registry path has no parent")
+    })?;
+    let temp_path = parent.join(format!(".{GEMINI_PROJECTS_FILE}.{}.tmp", Uuid::new_v4()));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp_path)?;
+        let bytes = serde_json::to_vec_pretty(value)
+            .map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error))?;
+        file.write_all(&bytes)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        std::fs::rename(&temp_path, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    result
+}
 
 /// Configuration for launching the forked agent.
 ///
@@ -221,12 +425,13 @@ impl AgentLaunchConfig {
                         args.push(session_path.to_string_lossy().to_string());
                     }
                     AgentType::Gemini => {
-                        // Gemini CLI loads a synthesized auto-session
-                        // (`ConversationRecord` JSONL) non-interactively via
-                        // `--session-file <path>`; see
-                        // `ah_agents::gemini_session::GeminiSessionWriter`.
-                        args.push("--session-file".to_string());
-                        args.push(session_path.to_string_lossy().to_string());
+                        // Gemini discovers `ConversationRecord` JSONL files in
+                        // its per-project chats directory and resumes by the
+                        // native session ID, never by an arbitrary file path.
+                        if let Some(id) = &self.resume_identifier {
+                            args.push("--resume".to_string());
+                            args.push(id.clone());
+                        }
                     }
                     AgentType::Qwen => {
                         // Qwen Code (a Gemini CLI fork) diverged from gemini's
@@ -265,9 +470,12 @@ impl AgentLaunchConfig {
             }
         }
 
-        // Add working directory flag
-        args.push("--cwd".to_string());
-        args.push(self.workspace_path.to_string_lossy().to_string());
+        // Gemini uses the child process working directory and does not expose
+        // a `--cwd` option. Other launchers accept the explicit path flag.
+        if self.agent_type != AgentType::Gemini {
+            args.push("--cwd".to_string());
+            args.push(self.workspace_path.to_string_lossy().to_string());
+        }
 
         // Add any extra arguments
         args.extend(self.extra_args.clone());
@@ -596,6 +804,14 @@ impl SessionForker {
                     "USERPROFILE",
                     workspace.exec_path.to_string_lossy().to_string(),
                 );
+        } else if launch_config.agent_type == AgentType::Gemini {
+            launch_config = launch_config
+                .with_resume_identifier(session_metadata.session_id.clone())
+                .with_env_var("HOME", workspace.exec_path.to_string_lossy().to_string())
+                .with_env_var(
+                    "USERPROFILE",
+                    workspace.exec_path.to_string_lossy().to_string(),
+                );
         }
 
         Ok(ForkedSession {
@@ -732,14 +948,15 @@ impl SessionForker {
                 grok_session_dir_for_workspace(workspace, session_id).join(GROK_CHAT_HISTORY_FILE)
             }
             AgentType::Gemini => {
-                // Gemini CLI keeps its auto-session under
-                // `~/.gemini/tmp/<projId>/chats/session-*.jsonl`; the per-project
-                // id is computed at runtime. For forked sessions we use a
-                // dedicated file loaded via `--session-file` (see the launch-arg
-                // match above), so the exact `<projId>` directory is not required.
-                // Keep in sync with `ah_agents::gemini_session::GeminiSessionWriter`
-                // (`file_extension()` == "jsonl").
-                base.join(".gemini").join("tmp").join("chats").join("forked-session.jsonl")
+                // Gemini resolves `--resume <session-id>` through its native
+                // per-project registry. Forked workspaces use `base` as both
+                // HOME and cwd, keeping the registry and session isolated.
+                prepare_gemini_session_path(
+                    base,
+                    base,
+                    &session_metadata.session_id,
+                    session_metadata.started_at,
+                )?
             }
             AgentType::Qwen => {
                 // Qwen Code (a Gemini CLI fork) diverged from gemini's on-disk
@@ -893,6 +1110,44 @@ mod tests {
     use ah_fs_snapshots_traits::{ProviderCapabilities, SnapshotInfo, SnapshotProviderKind};
     use std::path::Path;
     use std::sync::Mutex;
+    use std::time::SystemTime;
+
+    struct TestLog {
+        file: std::fs::File,
+        path: PathBuf,
+    }
+
+    impl TestLog {
+        fn new(test_name: &str) -> Self {
+            let mut path = std::env::temp_dir().join("ah_core_session_forker_logs");
+            std::fs::create_dir_all(&path).expect("create session forker log directory");
+            let timestamp = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("valid test timestamp")
+                .as_nanos();
+            path.push(format!(
+                "{test_name}-{}-{timestamp}.log",
+                std::process::id()
+            ));
+            let file = std::fs::File::create(&path).expect("create session forker test log");
+            Self { file, path }
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            let _ = self.file.flush();
+            if std::thread::panicking() {
+                let size =
+                    std::fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
+    }
 
     /// Mock snapshot provider for testing.
     ///
@@ -1517,6 +1772,90 @@ mod tests {
                 .iter()
                 .any(|(key, value)| { key == "GROK_HOME" && value == &expected_grok_home })
         );
+    }
+
+    #[tokio::test]
+    async fn gemini_fork_registers_native_session_and_resumes_by_id() {
+        let mut log = TestLog::new("gemini_fork_registers_native_session_and_resumes_by_id");
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let workspace_path = temp_dir.path().join("Fork Gemini Workspace");
+        std::fs::create_dir_all(&workspace_path).expect("workspace dir");
+        let workspace = PreparedWorkspace {
+            exec_path: workspace_path.clone(),
+            working_copy: WorkingCopyMode::CowOverlay,
+            provider: SnapshotProviderKind::AgentFs,
+            cleanup_token: "gemini-fork-cleanup".to_string(),
+        };
+        let provider = Arc::new(MockSnapshotProvider::new(workspace.clone()));
+        let mut forker = SessionForker::new(provider);
+        forker.register_writer(
+            AgentType::Gemini,
+            Arc::new(MockSessionWriter::new(AgentType::Gemini)),
+        );
+
+        let snapshot = create_test_snapshot();
+        let timeline = create_test_timeline();
+        let forked = forker
+            .fork_session(
+                &snapshot,
+                &timeline,
+                2,
+                "Continue this Gemini branch.",
+                AgentType::Gemini,
+            )
+            .await
+            .expect("Gemini fork");
+
+        let registry_path = workspace_path.join(".gemini/projects.json");
+        let registry: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&registry_path).expect("read Gemini project registry"),
+        )
+        .expect("parse Gemini project registry");
+        let project_key = workspace_path.to_string_lossy();
+        let slug = registry["projects"][project_key.as_ref()]
+            .as_str()
+            .expect("registered Gemini project slug");
+        let args = forked.launch_config.to_cli_args();
+        writeln!(
+            log.file,
+            "workspace={}\nregistry={}\nslug={}\nsession={}\nargs={args:?}\nenv={:?}",
+            workspace_path.display(),
+            registry_path.display(),
+            slug,
+            forked.session_file_path.display(),
+            forked.launch_config.env_vars,
+        )
+        .expect("write Gemini fork diagnostics");
+
+        assert_eq!(slug, "fork-gemini-workspace");
+        assert!(forked.session_file_path.is_file());
+        assert_eq!(
+            forked.session_file_path.parent(),
+            Some(workspace_path.join(".gemini/tmp/fork-gemini-workspace/chats").as_path())
+        );
+        for marker in [
+            workspace_path.join(".gemini/tmp/fork-gemini-workspace/.project_root"),
+            workspace_path.join(".gemini/history/fork-gemini-workspace/.project_root"),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(marker).expect("read Gemini ownership marker"),
+                project_key
+            );
+        }
+
+        let resume_pos = args.iter().position(|arg| arg == "--resume").expect("--resume arg");
+        assert_eq!(
+            args.get(resume_pos + 1).map(String::as_str),
+            Some("test-session-001")
+        );
+        assert!(!args.iter().any(|arg| arg == "--session-file"));
+        assert!(!args.iter().any(|arg| arg == "--cwd"));
+        assert!(!args.iter().any(|arg| arg.ends_with(".jsonl")));
+        for key in ["HOME", "USERPROFILE"] {
+            assert!(forked.launch_config.env_vars.iter().any(|(name, value)| {
+                name == key && value == workspace_path.to_string_lossy().as_ref()
+            }));
+        }
     }
 
     // ==========================================================================

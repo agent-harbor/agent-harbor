@@ -280,7 +280,8 @@ fn main() {
     // Agent-Session-Scheme-Support SW3 — gemini resume arm. Gemini synthesizes a
     // native auto-session (`ConversationRecord` JSONL) from an AHR via
     // `GeminiSessionWriter` and a real gemini binary resumes from it
-    // non-interactively via `--session-file` (one sub-test per installed version,
+    // non-interactively via `--resume <session-id>` after registering the
+    // project-scoped chats directory (one sub-test per installed version,
     // mirroring the goose/opencode resume arms). Replaces the M8
     // `resume_from_ahr_gemini_gap`.
     write_matrix(
