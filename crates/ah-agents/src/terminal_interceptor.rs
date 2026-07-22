@@ -384,10 +384,12 @@ pub async fn intercept_terminal_create_with_handler<H: TerminalInterceptionHandl
         "Intercepting terminal/create request"
     );
 
-    // ACP cwd values are workspace-relative. Resolve them before handing the
-    // request to the executor so a relative value never depends on the
-    // long-lived client's process cwd (which may be the caller's test crate,
-    // editor directory, or another session's workspace).
+    // ACP cwd values are workspace-relative. Keep the resolved path for event
+    // metadata, but give the executor the original optional value. The executor
+    // resolves local relative paths against its local workspace; for a remote
+    // command it must instead omit an absent cwd (letting the daemon use its
+    // remote `--workdir`) or forward an explicit relative cwd for the daemon to
+    // resolve against that remote default.
     let effective_cwd = match params.cwd.as_deref() {
         Some(cwd) if cwd.is_absolute() => cwd.to_path_buf(),
         Some(cwd) => working_dir.join(cwd),
@@ -399,7 +401,7 @@ pub async fn intercept_terminal_create_with_handler<H: TerminalInterceptionHandl
         .create_terminal(
             &params.command,
             &params.args,
-            Some(&effective_cwd),
+            params.cwd.as_deref(),
             &params.env,
         )
         .await

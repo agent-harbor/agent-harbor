@@ -508,10 +508,6 @@ impl TerminalCommandExecutor {
             format!("{} {}", command, args.join(" "))
         };
 
-        // Determine working directory
-        let effective_cwd =
-            cwd.map(|p| p.to_path_buf()).or_else(|| self.config.default_cwd.clone());
-
         // SSH-Remote-Sessions M3/M12: when a remote command-exec socket is
         // active, the agent's ACP `terminal/create` command must execute on the
         // REMOTE host's filesystem via the daemon's command-exec service — NOT
@@ -526,6 +522,28 @@ impl TerminalCommandExecutor {
         // no redirect has been set the resolution falls back to the env var, so
         // the historical behavior is preserved byte-for-byte.
         let remote_cmd_socket: Option<PathBuf> = self.resolved_remote_socket();
+
+        // A local default cwd is meaningful only to this client process. Do
+        // not send it to a remote command-exec daemon: the daemon owns the
+        // remote session's resolved `--workdir` and applies that as its default
+        // when the request omits cwd. Forward only a cwd the ACP agent actually
+        // requested. Relative requested paths stay relative here so the daemon
+        // can resolve them against its remote default rather than this
+        // client's workspace.
+        let effective_cwd = if remote_cmd_socket.is_some() {
+            cwd.map(Path::to_path_buf)
+        } else {
+            match cwd {
+                Some(path) if path.is_relative() => self
+                    .config
+                    .default_cwd
+                    .as_ref()
+                    .map(|base| base.join(path))
+                    .or_else(|| Some(path.to_path_buf())),
+                Some(path) => Some(path.to_path_buf()),
+                None => self.config.default_cwd.clone(),
+            }
+        };
 
         // Build the effective command and args. For LOCAL execution we may wrap
         // the command with `ah agent sandbox` (Linux). For REMOTE execution the

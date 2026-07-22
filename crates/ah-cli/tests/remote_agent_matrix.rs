@@ -4393,37 +4393,51 @@ async fn remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs() {
     let scenario_c = scenario.clone();
     let workdir_local_c = workdir_local.clone();
     let ahr_c = ahr.clone();
-    let recording_sig = tokio::task::spawn_blocking(move || {
+    let recording_result = tokio::task::spawn_blocking(move || {
         run_mock_agent_recorded(&scenario_c, &workdir_local_c, &ahr_c, &extra_env)
     })
-    .await
-    .expect("join recorder thread");
+    .await;
+
+    // Capture all evidence before closing the remote session, but defer
+    // assertions until afterwards. A failed routing assertion used to panic
+    // before `session.close()`, leaking the remote daemon and its sockets into
+    // subsequent full-suite cells.
+    let local_markers = [
+        workdir_local.join(marker_rel),
+        std::env::current_dir().unwrap_or_default().join(marker_rel),
+    ]
+    .map(|path| {
+        let contents = std::fs::read_to_string(&path).unwrap_or_default();
+        (path, contents)
+    });
+
+    // === Independent probe of the REAL remote disk ===
+    let remote_path = format!("{workdir}/{marker_rel}");
+    let remote_probe_result = probe_remote_marker_bytes(&probe, &remote_path).await;
+
+    session.close().await.expect("close in-place session");
+    probe
+        .exec(&format!("rm -rf '{workdir}'"), Duration::from_secs(15))
+        .await
+        .expect("remove remote terminal workdir");
+
+    let recording_sig = recording_result.expect("join recorder thread");
     assert!(
         !recording_sig.trim().is_empty(),
         "the agent session recording must be non-empty"
     );
 
     // The command's write must NOT have leaked onto any LOCAL path.
-    for p in [
-        workdir_local.join(marker_rel),
-        std::env::current_dir().unwrap_or_default().join(marker_rel),
-    ] {
-        if p.exists() {
-            let leaked = std::fs::read_to_string(&p).unwrap_or_default();
-            assert!(
-                !leaked.contains("edit+command marker"),
-                "the terminal command's write leaked onto a LOCAL path ({}); it must run on \
-                 the remote, not in a local PTY",
-                p.display()
-            );
-        }
+    for (path, contents) in local_markers {
+        assert!(
+            !contents.contains("edit+command marker"),
+            "the terminal command's write leaked onto a LOCAL path ({}); it must run on \
+             the remote, not in a local PTY",
+            path.display()
+        );
     }
 
-    // === Independent probe of the REAL remote disk ===
-    let remote_path = format!("{workdir}/{marker_rel}");
-    let remote_bytes = probe_remote_marker_bytes(&probe, &remote_path)
-        .await
-        .expect("probe remote marker");
+    let remote_bytes = remote_probe_result.expect("probe remote marker");
     assert!(
         remote_bytes.contains("edit+command marker"),
         "the agent's ACP terminal/create command must execute on the real remote FS under \
@@ -4438,8 +4452,6 @@ async fn remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs() {
         "the remote marker must contain the daemon-injected nonce {exec_nonce:?} \
          (proves daemon routing, not a loopback FS coincidence); got: {remote_bytes:?}"
     );
-
-    session.close().await.expect("close in-place session");
 }
 
 /// Write a scenario whose agent (mock-agent) issues an ACP `fs/write_text_file`

@@ -34,7 +34,7 @@
 //! that is out of M3 scope; it is deferred to a later milestone. The FS
 //! interpose shim has no such hazard (it terminates at `FsCore`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ah_core::task_manager_wire::TaskManagerMessage;
@@ -53,6 +53,22 @@ const COMPONENT: &str = "ah-remote-session-daemon::command-exec";
 /// client. Small enough that a genuinely-bad command fails fast, large enough to
 /// ride out a burst of load-induced `openpty`/`fork` failures.
 const MAX_PTY_SPAWN_ATTEMPTS: u32 = 5;
+
+/// Resolve a command-exec request cwd in the remote daemon's path namespace.
+///
+/// An omitted cwd uses the session's resolved remote `--workdir`. ACP agents
+/// may send a workspace-relative cwd, which must be joined to that same remote
+/// default rather than interpreted relative to the daemon launcher. Absolute
+/// request paths remain explicit overrides.
+fn resolve_command_cwd(requested: Option<&str>, default_cwd: Option<&Path>) -> Option<PathBuf> {
+    match requested.map(PathBuf::from) {
+        Some(requested) if requested.is_relative() => {
+            default_cwd.map(|default| default.join(&requested)).or(Some(requested))
+        }
+        Some(requested) => Some(requested),
+        None => default_cwd.map(Path::to_path_buf),
+    }
+}
 
 const COMMAND_EXEC_DROP_ENV_KEYS: &[&str] = &[
     "AH_CMDTRACE_SESSION_SOCKET",
@@ -403,8 +419,10 @@ pub async fn serve_command_exec_connection_tracked<S>(
     let args = req.args();
     // In in-place mode the daemon supplies the resolved `--workdir` as the
     // default cwd so the command acts on the same real FS root the agent's
-    // forwarded ops target (§1.1). A cwd in the request still wins.
-    let cwd = req.cwd_str().or_else(|| default_cwd.as_ref().map(|p| p.display().to_string()));
+    // forwarded ops target (§1.1). ACP cwd values may be workspace-relative;
+    // resolve those against the REMOTE default here rather than the client's
+    // local workspace. An explicit absolute cwd still wins unchanged.
+    let cwd = resolve_command_cwd(req.cwd_str().as_deref(), default_cwd.as_deref());
 
     info!(
         component = COMPONENT,
@@ -452,7 +470,7 @@ pub async fn serve_command_exec_connection_tracked<S>(
         cols: req.cols,
         rows: req.rows,
         env_vars: env,
-        cwd: cwd.as_ref().map(PathBuf::from),
+        cwd,
         ..Default::default()
     };
 
@@ -628,6 +646,28 @@ async fn relay_pty_events<W>(
 mod tests {
     use super::*;
     use ah_recorder::{PtyEvent, PtyRecorder, PtyRecorderConfig};
+
+    #[test]
+    fn command_cwd_uses_remote_default_namespace() {
+        let default = Path::new("/remote/worktree");
+
+        assert_eq!(
+            resolve_command_cwd(None, Some(default)),
+            Some(default.to_path_buf())
+        );
+        assert_eq!(
+            resolve_command_cwd(Some("nested/source"), Some(default)),
+            Some(default.join("nested/source"))
+        );
+        assert_eq!(
+            resolve_command_cwd(Some("/explicit/remote/path"), Some(default)),
+            Some(PathBuf::from("/explicit/remote/path"))
+        );
+        assert_eq!(
+            resolve_command_cwd(Some("relative-without-default"), None),
+            Some(PathBuf::from("relative-without-default"))
+        );
+    }
 
     #[test]
     fn command_exec_child_env_drops_inherited_interposition_state() {
