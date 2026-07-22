@@ -294,6 +294,67 @@ refer to the canonical term and include the legacy name in parentheses.
 - **Definition**: A storage optimization where filesystem snapshots share unchanged data with their parent. Only modified blocks/files are physically copied. Enables cheap, fast snapshots.
 - **Notes**: Implementation varies by platform: APFS clones on macOS, btrfs/ZFS snapshots on Linux, or file-level CoW via AgentFS.
 
+## Organizations, Teams & Tenancy
+
+See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
+
+**Organization** (Org)
+
+- **Definition**: The **canonical name for the customer entity** — the account
+  that owns the subscription, plan, seats, organization membership, and the teams
+  within it. An org admin creates and manages teams. The organization is also the
+  unit of data isolation — see **Tenant** for that register.
+- **Code**: `orgs` table (the entity); `org_id` foreign-key columns express
+  "which organization owns/scopes this row" across both the commercial tables
+  (`org_members.org_id`, `subscriptions.org_id`) and the product tables (unifying
+  the legacy product `tenant_id` → `org_id`).
+- **Notes**: **Organization/org is the one noun for the entity** — use it in
+  specs, UI, API resources, docs, and DB ownership columns. Do **not** use
+  "tenant" as a second name for the entity (see **Tenant**), and do **not** use
+  "organization" for a **Team**.
+
+**Tenant** (isolation register)
+
+- **Definition**: Not a separate entity — the **isolation register**: an
+  Organization in its role as the unit of multi-tenant data isolation.
+  "Multi-tenant" (PostgreSQL + RLS) vs. "single-tenant" (SQLite) name the
+  deployment architecture; the context that scopes every query to one
+  organization is the *tenant context*.
+- **Code**: `TenantContext` / `TenantId` (`crates/ah-local-db/src/tenant.rs`) —
+  the RLS-scoping primitive every Store requires; `tenant_middleware`; RLS
+  `org_id = current_org_id()`. These carry the organization's id **in its
+  isolation role** (the value is an org id; the type is named for the isolation
+  job). Kept as `Tenant*` — the isolation mechanism is where "tenant" is the right
+  word, and renaming it buys no clarity.
+- **Notes**: **"The organization is the tenant"** — **org** names the entity,
+  **tenant** names its isolation role. Use "tenant" **only** for the isolation
+  mechanism/architecture ("multi-tenant mode", "tenant isolation", "per-tenant
+  quota") — **never as a noun for the entity** (say **Organization**), and never
+  for a **Team** (`team_id` is a sub-scope, not an isolation key).
+
+**Team**
+
+- **Definition**: A first-class sub-unit **within** an organization that owns the
+  working resources — workspaces, dashboards, the repository catalog, and
+  sessions — and to which executors are made available. Team membership
+  determines access. A team belongs to exactly one organization.
+- **Code**: `teams` / `team_members` (planned — see
+  [Organizations-and-Teams.md](Organizations-and-Teams.md)). Distinct from
+  `vault_team_members` (a credential-vault key directory) and from the
+  org-member manager currently mislabeled "team".
+- **Notes**: `team_id` is a **nullable sub-scope** on team-owned resources (NULL ⇒
+  org-level), never an isolation boundary — the organization (`tenant_id`) stays
+  the RLS key. Do not conflate a Team with an Organization.
+
+**Active Team**
+
+- **Definition**: The (organization, team) pair a user currently has selected. It
+  fixes the organization (and thus the isolation boundary) and scopes most
+  dashboard and list queries. A user may belong to multiple teams across multiple
+  organizations and switch between them.
+- **Notes**: Resolved server-side from membership (with a client override); the
+  default is the user's first team in the resolved organization.
+
 ## Test Tooling
 
 **LlmMockServer**
@@ -355,3 +416,4 @@ refer to the canonical term and include the legacy name in parentheses.
 10. Use `LlmMockServer` when referring to the mock/test mode of `llm-api-proxy`; use `LlmApiProxy` when referring to the real-provider proxy mode.
 11. Use `AcpScenarioPlaybackAgent` (not "mock-agent") when referring to the ACP playback tool. Use `TuiScenarioPlayer` for the visual replay tool.
 12. Use **Developer** for the Agent Harbor user who drives development, and **end user** for users of the software being built. Avoid a bare "the user" — and "operator"/"principal" — where the distinction matters.
+13. **Organization/org** is the one noun for the customer entity (billing, membership, product, API, and DB ownership columns `org_id` / the `orgs` table). **Tenant** is the same entity's *isolation role* — use it only for the isolation mechanism/architecture ("multi-tenant mode", "tenant isolation", per-tenant quota) and the `TenantContext`/`TenantId` isolation primitive; **never as an entity noun**. "The organization is the tenant." Use **Team** for the intra-org owner of workspaces/dashboards/sessions — never call a Team an "organization", and never treat `team_id` as an isolation key.
