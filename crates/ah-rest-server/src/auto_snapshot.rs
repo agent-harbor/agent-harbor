@@ -340,6 +340,24 @@ mod tests {
     use serde_json::json;
     use std::fs;
 
+    fn write_test_log(test_name: &str, body: &str) -> PathBuf {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before UNIX_EPOCH")
+            .as_nanos();
+        let log_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/ah-rest-server");
+        fs::create_dir_all(&log_dir).expect("create auto-snapshot test log directory");
+        let log_path = log_dir.join(format!(
+            "{test_name}-{}-{timestamp}.log",
+            std::process::id()
+        ));
+        fs::write(&log_path, body).expect("write auto-snapshot test log");
+        log_path
+    }
+
     /// Verifies diff events are emitted after a second file edit in the workspace.
     ///
     /// The test explicitly requests `snapshotProvider: "git"`, which
@@ -369,15 +387,27 @@ mod tests {
 
         let ts = 1;
         let first_edit = SessionEvent::file_edit("foo.txt".into(), 1, 0, None, ts);
-        let initial = create_snapshot(&session, &first_edit).await.expect("snapshot").is_none();
+        let initial_result = create_snapshot(&session, &first_edit).await;
+        let initial_debug = format!("{initial_result:#?}");
+        let initial = initial_result.expect("snapshot").is_none();
         assert!(initial, "first snapshot should not emit diff");
 
         fs::write(&file_path, "second line\nmore").unwrap();
         let second_edit = SessionEvent::file_edit("foo.txt".into(), 1, 1, None, ts + 1);
-        let diff_event = create_snapshot(&session, &second_edit)
-            .await
-            .expect("snapshot")
-            .expect("diff event");
+        let second_result = create_snapshot(&session, &second_edit).await;
+        let log_path = write_test_log(
+            "diff-emitted-after-second-file-edit",
+            &format!(
+                "workspace={}\ninitial_result={initial_debug}\nprevious_snapshot={:#?}\nsecond_result={second_result:#?}\n",
+                repo.path.display(),
+                last_snapshot(&session.id)
+            ),
+        );
+        let diff_event = second_result
+            .unwrap_or_else(|err| {
+                panic!("snapshot failed: {err:#}; full log: {}", log_path.display())
+            })
+            .unwrap_or_else(|| panic!("diff event missing; full log: {}", log_path.display()));
 
         let diff = match diff_event {
             SessionEvent::Diff(d) => d,
@@ -386,11 +416,15 @@ mod tests {
 
         assert_eq!(
             String::from_utf8_lossy(&diff.old_text.clone().expect("old text")),
-            "first line"
+            "first line",
+            "full log: {}",
+            log_path.display()
         );
         assert!(
-            String::from_utf8_lossy(&diff.new_text.clone().expect("new text")).contains("second")
+            String::from_utf8_lossy(&diff.new_text.clone().expect("new text")).contains("second"),
+            "full log: {}",
+            log_path.display()
         );
-        assert!(!diff.truncated);
+        assert!(!diff.truncated, "full log: {}", log_path.display());
     }
 }
