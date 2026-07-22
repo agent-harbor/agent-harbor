@@ -629,6 +629,9 @@ impl AcpAgentSession {
             .max_events(config.event_cache_size)
             .pty_cols(config.pty_cols)
             .pty_rows(config.pty_rows)
+            .session_socket_grace_period(Duration::from_millis(
+                config.session_socket_grace_period_ms,
+            ))
             .initial_state(SessionState::Created)
             .build();
 
@@ -687,6 +690,9 @@ impl AcpAgentSession {
             .max_events(config.event_cache_size)
             .pty_cols(config.pty_cols)
             .pty_rows(config.pty_rows)
+            .session_socket_grace_period(Duration::from_millis(
+                config.session_socket_grace_period_ms,
+            ))
             .initial_state(SessionState::Created)
             .build();
 
@@ -3503,6 +3509,41 @@ mod tests {
         assert_eq!(config.protocol_version, 1);
         assert_eq!(config.pty_cols, 120);
         assert_eq!(config.pty_rows, 40);
+    }
+
+    /// A short-lived command can finish before an ACP client executes the
+    /// rewritten follower command. Preserve the session-level grace setting so
+    /// that follower still has time to attach and replay the recorder backlog.
+    #[tokio::test]
+    async fn session_socket_grace_period_reaches_terminal_executor() {
+        let log_path = unique_acp_test_log("session-socket-grace-period");
+        let expected = Duration::from_millis(2_750);
+        let session = AcpAgentSession::new(
+            "grace-period-session".to_string(),
+            AcpSessionConfig {
+                session_socket_grace_period_ms: expected.as_millis() as u64,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "construct ACP session with configured follower grace period: {error}; log={}",
+                log_path.display()
+            )
+        });
+
+        let executor = session.entry.executor();
+        let actual = executor.lock().await.session_socket_grace_period();
+        append_test_log(
+            &log_path,
+            format!("configured={expected:?} terminal_executor={actual:?}"),
+        );
+        assert_eq!(
+            actual,
+            expected,
+            "ACP session dropped its configured follower grace period; log={}",
+            log_path.display()
+        );
     }
 
     /// cursor-agent surfaces its shell command over `session/request_permission`

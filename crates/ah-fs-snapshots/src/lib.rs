@@ -243,6 +243,14 @@ fn validate_destination_path(dest: &Path) -> Result<()> {
     let invalid_paths = ["/dev", "/proc", "/sys", "/run"];
     for invalid in &invalid_paths {
         if dest.starts_with(invalid) {
+            // POSIX shared memory is also commonly used as a fast, user-writable
+            // temporary workspace root. It is mounted beneath `/dev` on Linux,
+            // but unlike device nodes it is safe for snapshot providers to read
+            // and create their normal workspace contents there.
+            // https://man7.org/linux/man-pages/man7/shm_overview.7.html
+            if *invalid == "/dev" && dest.starts_with("/dev/shm") {
+                continue;
+            }
             // Allow AgentFS FUSE mount points under /run/user/<uid>/agentfs*
             if *invalid == "/run" && is_agentfs_runtime_path(dest) {
                 continue;
@@ -267,12 +275,31 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    fn write_test_log(test_name: &str, body: &str) -> std::path::PathBuf {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before UNIX_EPOCH")
+            .as_nanos();
+        let log_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/ah-fs-snapshots");
+        std::fs::create_dir_all(&log_dir).expect("create snapshot test log directory");
+        let log_path = log_dir.join(format!(
+            "{test_name}-{}-{timestamp}.log",
+            std::process::id()
+        ));
+        std::fs::write(&log_path, body).expect("write snapshot test log");
+        log_path
+    }
+
     /// Verifies that path validation rejects root and system directories.
     #[test]
     fn test_path_validation() {
         // Valid paths should pass validation
         assert!(validate_destination_path(Path::new("/tmp/test")).is_ok());
         assert!(validate_destination_path(Path::new("./test")).is_ok());
+        assert!(validate_destination_path(Path::new("/dev/shm/ah-test")).is_ok());
 
         // Invalid paths should be rejected
         assert!(validate_destination_path(Path::new("/")).is_err());
@@ -329,9 +356,21 @@ mod tests {
 
             // Test provider selection - should select the best available provider
             let provider_result = provider_for(&repo.path);
+            let provider_diagnostic = match &provider_result {
+                Ok(provider) => format!("Ok(kind={:?})", provider.kind()),
+                Err(err) => format!("Err({err:#})"),
+            };
+            let log_path = write_test_log(
+                "provider-selection-git-fallback",
+                &format!(
+                    "repository={}\nprovider_result={provider_diagnostic}\n",
+                    repo.path.display()
+                ),
+            );
             assert!(
                 provider_result.is_ok(),
-                "Should find a provider for git repository"
+                "Should find a provider for git repository; full log: {}",
+                log_path.display()
             );
 
             let provider = provider_result.unwrap();
@@ -348,13 +387,15 @@ mod tests {
             ];
             assert!(
                 valid_providers.contains(&capabilities.kind),
-                "Selected provider {:?} should be one of the valid providers",
-                capabilities.kind
+                "Selected provider {:?} should be one of the valid providers; full log: {}",
+                capabilities.kind,
+                log_path.display()
             );
 
             assert!(
                 capabilities.score > 0,
-                "Selected provider should have positive score"
+                "Selected provider should have positive score; full log: {}",
+                log_path.display()
             );
         }
     }

@@ -249,9 +249,6 @@ impl BwrapSandboxProvider {
         for ro in DEFAULT_RO_BINARY_PATHS {
             cmd.arg("--ro-bind-try").arg(ro).arg(ro);
         }
-        for extra in &policy.read_only_paths_extra {
-            cmd.arg("--ro-bind-try").arg(extra).arg(extra);
-        }
 
         // --- Network-egress allowlist scaffolding -----------------
         let unshare_net = match &policy.network_egress_allowlist {
@@ -323,15 +320,25 @@ impl BwrapSandboxProvider {
             }
         };
 
-        // --- Read-write paths (workspace) -------------------------
-        for rw in &policy.read_write_paths {
-            cmd.arg("--bind").arg(rw).arg(rw);
-        }
-
         // --- Tmpfs + proc + dev -----------------------------------
         cmd.arg("--proc").arg("/proc");
         cmd.arg("--dev").arg("/dev");
         cmd.arg("--tmpfs").arg("/tmp");
+
+        // --- Caller paths -----------------------------------------
+        //
+        // Apply caller paths after the base mounts above. Bubblewrap
+        // processes mount arguments in order, so mounting a workspace
+        // below `/dev` or `/tmp` first would make it disappear when the
+        // later `--dev /dev` or `--tmpfs /tmp` covered its parent. Test
+        // harnesses routinely place workspaces below `/dev/shm` or `/tmp`,
+        // and production callers are allowed to do the same.
+        for extra in &policy.read_only_paths_extra {
+            cmd.arg("--ro-bind-try").arg(extra).arg(extra);
+        }
+        for rw in &policy.read_write_paths {
+            cmd.arg("--bind").arg(rw).arg(rw);
+        }
 
         // --- Namespace unshares -----------------------------------
         if unshare_net {
@@ -551,6 +558,8 @@ impl SandboxProvider for LinuxSandboxProvider {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
 
     #[test]
@@ -679,5 +688,74 @@ mod tests {
             BwrapError::Setup { message } => assert!(message.contains("invalid hostname")),
             other => panic!("expected Setup error, got {other:?}"),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bwrap_workspace_below_dev_remains_visible_after_base_mounts() {
+        assert!(
+            BwrapSandboxProvider::is_available(),
+            "bwrap is required for the Linux sandbox mount-order regression"
+        );
+
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-sandbox-linux");
+        std::fs::create_dir_all(&log_dir).expect("create sandbox test log directory");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "workspace-below-dev-remains-visible-{}-{unique}.log",
+            std::process::id()
+        ));
+        let mut log = std::fs::File::create(&log_path).expect("create unique sandbox test log");
+
+        let workspace = tempfile::TempDir::new_in("/dev/shm")
+            .expect("create regression workspace below /dev/shm");
+        let policy = SandboxPolicy {
+            read_write_paths: vec![workspace.path().to_path_buf()],
+            network_egress_allowlist: Some(Vec::new()),
+            ..SandboxPolicy::default()
+        };
+        let provider = BwrapSandboxProvider::new().expect("bwrap available");
+        let result = provider
+            .execute_in_sandbox(
+                &policy,
+                &[
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf visible > mount-order-probe && cat mount-order-probe".into(),
+                ],
+                Some(workspace.path()),
+                &[],
+            )
+            .await
+            .expect("execute workspace visibility probe");
+
+        writeln!(
+            log,
+            "workspace={}\nexit={}\nstdout={:?}\nstderr={:?}",
+            workspace.path().display(),
+            result.exit_code,
+            result.stdout_lossy(),
+            result.stderr_lossy()
+        )
+        .expect("write sandbox regression log");
+        log.flush().expect("flush sandbox regression log");
+        let log_size = log.metadata().expect("read sandbox regression log metadata").len();
+
+        assert!(
+            result.success(),
+            "workspace nested below /dev must remain mounted after --dev; log file: {} ({} bytes)",
+            log_path.display(),
+            log_size
+        );
+        assert_eq!(result.stdout_lossy(), "visible");
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("mount-order-probe"))
+                .expect("read host-side workspace probe"),
+            "visible"
+        );
     }
 }

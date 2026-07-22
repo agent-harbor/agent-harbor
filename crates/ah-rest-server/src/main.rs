@@ -116,6 +116,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(origin) = std::env::var("AH_CANONICAL_ORIGIN").ok().filter(|s| !s.is_empty()) {
         config.platform.canonical_origin = Some(origin);
     }
+    if let Some(raw) = std::env::var("AH_FRONT_DOOR_ORIGIN_HOSTS")
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        config.platform.front_door_origin_hosts =
+            ah_rest_server::config::parse_front_door_origin_hosts(&raw);
+    }
     if let Some(root) = std::env::var("AH_MARKETING_ROOT").ok().filter(|s| !s.is_empty()) {
         config.platform.marketing_root = Some(root);
     }

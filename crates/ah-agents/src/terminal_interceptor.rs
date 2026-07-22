@@ -226,12 +226,26 @@ impl TerminalInterceptionHandler for SessionHandler {
 /// This handler is used by `access_point.rs` to rewrite terminal/create requests
 /// to use the follower command mechanism. The response is returned as a JSON-RPC
 /// message that can be sent directly to the client.
-pub struct AccessPointHandler;
+pub struct AccessPointHandler {
+    follower_command: PathBuf,
+}
 
 impl AccessPointHandler {
-    /// Create a new AccessPointHandler.
+    /// Create a handler that launches followers with this exact executable.
+    ///
+    /// An absolute path keeps the recorder and follower on the same protocol
+    /// revision. A bare `ah` would be resolved by the downstream ACP client's
+    /// `PATH`, which can select an older installation that cannot decode newer
+    /// session-socket frames.
+    pub fn with_follower_command(command: impl Into<PathBuf>) -> Self {
+        Self {
+            follower_command: command.into(),
+        }
+    }
+
+    /// Create a handler using the access point's own executable.
     pub fn new() -> Self {
-        Self
+        Self::with_follower_command(std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ah")))
     }
 }
 
@@ -254,7 +268,7 @@ impl TerminalInterceptionHandler for AccessPointHandler {
         // Build rewritten params with follower command for access_point
         // This matches the format used in access_point.rs lines 498-511
         Some(json!({
-            "command": "ah",
+            "command": self.follower_command.to_string_lossy(),
             "args": [
                 "show-sandbox-execution",
                 command,
@@ -566,7 +580,8 @@ mod tests {
     #[test]
     fn test_access_point_handler_on_execution_start() {
         // Create an AccessPointHandler
-        let mut handler = AccessPointHandler::new();
+        let follower_command = PathBuf::from("/opt/agent-harbor/bin/ah");
+        let mut handler = AccessPointHandler::with_follower_command(&follower_command);
 
         // Create a tokio runtime for testing
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -586,7 +601,10 @@ mod tests {
             let data = result.unwrap();
 
             // Verify the structure matches access_point rewritten params
-            assert_eq!(data.get("command").and_then(|c| c.as_str()), Some("ah"));
+            assert_eq!(
+                data.get("command").and_then(|c| c.as_str()),
+                follower_command.to_str()
+            );
             let args = data.get("args").and_then(|a| a.as_array()).expect("Missing args");
             assert_eq!(args.len(), 8);
             assert_eq!(args[0].as_str(), Some("show-sandbox-execution"));

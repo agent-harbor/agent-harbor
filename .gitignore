@@ -231,11 +231,11 @@ out/
 # under `<workspace>/.ah/backstore/`.
 #
 # Ignore the contents of .ah/ (backstore, runtime state) but keep the
-# Project VM recipe — `.ah/vm-recipe.toml` is the AH-managed Layer-3
-# build descriptor (see specs/Public/Project-VM-Recipes.md) and MUST
-# be checked in.
+# Project VM recipes are AH-managed Layer-3 build descriptors (see
+# specs/Public/Project-VM-Recipes.md) and MUST be checked in.
 .ah/*
 !.ah/vm-recipe.toml
+!.ah/vm-recipe-linux.toml
 !.ah/devcontainer-recipe.toml
 !.ah/devcontainer-recipe-ubuntu.toml
 !.ah/vm-recipes/
