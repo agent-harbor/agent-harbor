@@ -202,10 +202,26 @@ impl LoopbackFsEnv {
         env.push(("AGENTFS_INTERPOSE_ALLOWLIST".to_string(), "*".to_string()));
         if let Some(ref shim) = self.fs_shim_path {
             #[cfg(target_os = "macos")]
-            let var = "DYLD_INSERT_LIBRARIES";
+            {
+                // macOS's dyld purges DYLD_INSERT_LIBRARIES from the environment
+                // whenever a SIP-restricted binary is exec'd. `wrap_argv_with_extra_fds`
+                // interposes the restricted `/bin/sh` in front of the real child, so a
+                // bare DYLD_INSERT_LIBRARIES here is stripped before the child — the very
+                // process that must load the interpose shim — ever runs. Carry the shim
+                // path in a non-dyld var that survives the purge; the sh prologue
+                // re-exports DYLD_INSERT_LIBRARIES from it right before exec'ing the
+                // unrestricted child (see `wrap_argv_with_extra_fds`).
+                env.push((
+                    "AGENTFS_INTERPOSE_DYLD".to_string(),
+                    shim.display().to_string(),
+                ));
+                env.push((
+                    "DYLD_INSERT_LIBRARIES".to_string(),
+                    shim.display().to_string(),
+                ));
+            }
             #[cfg(not(target_os = "macos"))]
-            let var = "LD_PRELOAD";
-            env.push((var.to_string(), shim.display().to_string()));
+            env.push(("LD_PRELOAD".to_string(), shim.display().to_string()));
         }
         env
     }
@@ -258,6 +274,17 @@ fn wrap_argv_with_extra_fds(program: &str, args: &[String]) -> (String, Vec<Stri
         // Prologue: open fd 3 (read, EOF) and fd 4 (write, sink) from /dev/null,
         // then exec the original argv preserving those descriptors. `"$@"` is the
         // original argv passed positionally after the `sh` argv[0] placeholder.
+        //
+        // On macOS, dyld has already purged DYLD_INSERT_LIBRARIES from this
+        // SIP-restricted `/bin/sh`'s environment, so re-materialize it from the
+        // non-dyld carrier var (`AGENTFS_INTERPOSE_DYLD`, set by
+        // `LoopbackFsEnv::env_entries`) before exec'ing the unrestricted child —
+        // otherwise the interpose shim never loads and the child hits the bare
+        // host FS. On Linux LD_PRELOAD survives `/bin/sh`, so no re-export is
+        // needed and the prologue stays minimal.
+        #[cfg(target_os = "macos")]
+        const PROLOGUE: &str = "exec 3</dev/null 4>/dev/null; [ -n \"${AGENTFS_INTERPOSE_DYLD:-}\" ] && export DYLD_INSERT_LIBRARIES=\"$AGENTFS_INTERPOSE_DYLD\"; exec \"$@\"";
+        #[cfg(not(target_os = "macos"))]
         const PROLOGUE: &str = "exec 3</dev/null 4>/dev/null; exec \"$@\"";
         let mut wrapped_args = Vec::with_capacity(args.len() + 3);
         wrapped_args.push("-c".to_string());
