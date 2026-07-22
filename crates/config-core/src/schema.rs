@@ -27,6 +27,13 @@ pub struct SchemaRoot {
     /// Keep path-local sections as fields (not flattened):
     pub repo: Option<ah_config_types::repo::RepoSection>,
 
+    /// Organization, people, and grants sections (`[org]`, `[[org.roles]]`,
+    /// `[[org.people]]`, `[org.escalation]`, `[org.spend]`).
+    /// See `specs/Public/Organizational-Context.md` §"`org` configuration schema"
+    /// and `specs/Public/Configuration.md` §"Organization, People, and Grants as
+    /// Configuration". Consumed by `ah-org-context` via `OrgContext::from_config`.
+    pub org: Option<ah_config_types::org::OrgConfig>,
+
     /// Research/ask-expert configuration section.
     /// Configures defaults for the `ah agent ask-expert` command.
     pub research: Option<ah_config_types::research::ResearchConfig>,

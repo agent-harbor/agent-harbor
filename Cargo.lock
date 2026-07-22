@@ -2406,6 +2406,7 @@ dependencies = [
 name = "ah-org-context"
 version = "0.4.0"
 dependencies = [
+ "ah-config-types",
  "ah-rest-api-contract",
  "serde",
  "thiserror 1.0.69",

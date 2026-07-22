@@ -94,41 +94,57 @@
 
 ** CFG2: Org/people/grants as configuration sections
    :PROPERTIES:
-   :status: planned
+   :status: in-progress
    :depends_on: CFG1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Add `[org]`, `[[org.roles]]`, `[[org.people]]`, `[org.escalation]`,
+    - [X] Add `[org]`, `[[org.roles]]`, `[[org.people]]`, `[org.escalation]`,
       `[org.spend]` to the config schema (`SchemaRoot`) and typed structs in
       `ah-config-types`, matching the field shapes in Organizational-Context.md.
-    - [ ] Refactor `ah-org-context` to build an `OrgContext` from a parsed
+      (New `crates/ah-config-types/src/org.rs` — `OrgConfig`, `OrgRole`,
+      `OrgPerson`, `OrgEscalation`, `OrgSpend`/`OrgSpendEnvelope`, `MonthlyUsd`;
+      wired as `SchemaRoot.org` in `crates/config-core/src/schema.rs`.)
+    - [X] Refactor `ah-org-context` to build an `OrgContext` from a parsed
       configuration document (the merged `org` sections) instead of parsing a
       standalone `org.toml`; preserve `resolve`, `escalation_chain`,
       `escalation_people`, `spend_envelope`, and identity-match semantics
-      unchanged.
-    - [ ] Replace the standalone-file entry points (`parse`,
+      unchanged. (`OrgContext::from_config(Option<&OrgConfig>)` reusing the
+      shared `validate_structure` fail-closed checks; the legacy `parse` /
+      `load_for_workspace` path is retained until CFG4 migrates the resolver.)
+    - [X] Replace the standalone-file entry points (`parse`,
       `load_for_workspace`) with a config-document constructor; keep `solo()` as
       the unrestricted default when no `org` sections are present.
-    - [ ] Fold per-person prose into each `[[org.people]]` entry as an inline
+      (Config-document constructor `OrgContext::from_config` added alongside;
+      `from_config(None)` returns `solo()`. NOTE: `parse`/`load_for_workspace`
+      are kept compiling for the server-side resolver and removed in CFG4, per
+      the milestone's split "add alongside now, replace in CFG4".)
+    - [X] Fold per-person prose into each `[[org.people]]` entry as an inline
       multi-line `about` string, with an alternative `about-file` reference
       (plain path or file-reference URI, resolved via CFG7; inline `about` wins
       if both are set) — removing the standalone `.ah/org/people/<id>.md` files
       and keeping the roster-wide "## Team" preamble output shape.
+      (`OrgPerson.about`/`about_file` + `Person.about`/`about_file`;
+      `OrgContext::people_prose_preamble_from_config` emits the "## Team"
+      preamble from inline `about`. `about-file` URI-scheme resolution and the
+      removal of the `people/*.md` files land in CFG7/CFG4.)
 
 *** Verification
     - test_name: test_org_sections_parse_into_org_context
       description: The `[org]` configuration sections deserialize into an OrgContext equivalent to the former org.toml document.
-      status: pending
+      status: passing
+      file: crates/ah-org-context/src/lib.rs
 
     - test_name: test_org_context_resolve_unchanged_from_config
       description: Grant/authority resolution, escalation chains, and spend envelopes are identical whether built from the old file or the new config sections.
-      status: pending
+      status: passing
+      file: crates/ah-org-context/src/lib.rs
 
     - test_name: test_absent_org_sections_is_solo_default
       description: A configuration with no `org` sections resolves to the unrestricted solo default.
-      status: pending
+      status: passing
+      file: crates/ah-org-context/src/lib.rs
 
 ** CFG3: Database configuration source — table, store, fragments, injection
    :PROPERTIES:

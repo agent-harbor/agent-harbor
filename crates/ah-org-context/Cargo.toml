@@ -11,6 +11,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+ah-config-types = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }

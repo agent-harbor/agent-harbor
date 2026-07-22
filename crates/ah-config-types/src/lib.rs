@@ -18,6 +18,7 @@ pub mod extras;
 pub mod fleetctl;
 pub mod llm_provider;
 pub mod network;
+pub mod org;
 pub mod rendezvous;
 pub mod repo;
 pub mod repositories;
