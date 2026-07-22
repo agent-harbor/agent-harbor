@@ -2326,32 +2326,8 @@ EXAMPLES
 ```
 
 The offered Marketplace catalog is refreshed as **one subsystem** of the general
-server-configuration reload (`ah admin reload`, below), not through a
-marketplace-specific command.
-
-#### ah admin reload
-
-```text
-ah admin reload [--subsystem <NAME>...] [--json]
-
-DESCRIPTION
-  Admin-gated. Trigger a general, hot server-configuration reload without a
-  server restart. By default it reloads every reloadable subsystem; pass one or
-  more `--subsystem <NAME>` to scope the reload. The result reports the
-  per-subsystem effects. Reduces to `POST /api/v1/admin/reload`.
-
-  Reloadable subsystems include `marketplace` (re-scan the signed filesystem
-  registry `--marketplace <DIR>` / `AH_EXTRAS_MARKETPLACE` + re-read the
-  server's offered set) among others. The `marketplace` subsystem's contribution
-  to the result is the offered-catalog `added` / `removed` diff versus the
-  previous snapshot; a `removed` in-use Extra transitions its enablement rows to
-  `disabled` (with remediation) rather than deleting them, and those transitions
-  are reported too.
-
-EXAMPLES
-  ah admin reload --json
-  ah admin reload --subsystem marketplace --json
-```
+server-configuration reload (`ah config reload`, in the [`ah config`](#ah-config)
+section), not through a marketplace-specific command.
 
 #### ah credentials
 
@@ -2983,6 +2959,30 @@ ah config explain <KEY>
 DESCRIPTION
 
 These subcommands are implemented compatibility forms around the same configuration loader. They remain provisional while the accepted Git-like positional surface is reviewed. `set --scope cli-config` writes through the file named by the top-level `--config <PATH>`.
+
+#### ah config reload
+
+```text
+ah config reload [--subsystem <NAME>...] [--json]
+
+DESCRIPTION
+  Admin-gated. Trigger a general, hot server-configuration reload without a
+  server restart. By default it reloads every reloadable subsystem; pass one or
+  more `--subsystem <NAME>` to scope the reload. The result reports the
+  per-subsystem effects. Reduces to `POST /api/v1/config/reload`.
+
+  Reloadable subsystems include `marketplace` (re-scan the signed filesystem
+  registry `--marketplace <DIR>` / `AH_EXTRAS_MARKETPLACE` + re-read the
+  server's offered set) among others. The `marketplace` subsystem's contribution
+  to the result is the offered-catalog `added` / `removed` diff versus the
+  previous snapshot; a `removed` in-use Extra transitions its enablement rows to
+  `disabled` (with remediation) rather than deleting them, and those transitions
+  are reported too.
+
+EXAMPLES
+  ah config reload --json
+  ah config reload --subsystem marketplace --json
+```
 
 ### 8) Service and WebUI (local developer convenience)
 
