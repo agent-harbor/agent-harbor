@@ -319,7 +319,7 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
   Organization in its role as the unit of multi-tenant data isolation.
   "Multi-tenant" (PostgreSQL + RLS) vs. "single-tenant" (SQLite) name the
   deployment architecture; the context that scopes every query to one
-  organization is the *tenant context*.
+  organization is the _tenant context_.
 - **Code**: `TenantContext` / `TenantId` (`crates/ah-local-db/src/tenant.rs`) —
   the RLS-scoping primitive every Store requires; `tenant_middleware`; RLS
   `org_id = current_org_id()`. These carry the organization's id **in its
@@ -416,4 +416,4 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
 10. Use `LlmMockServer` when referring to the mock/test mode of `llm-api-proxy`; use `LlmApiProxy` when referring to the real-provider proxy mode.
 11. Use `AcpScenarioPlaybackAgent` (not "mock-agent") when referring to the ACP playback tool. Use `TuiScenarioPlayer` for the visual replay tool.
 12. Use **Developer** for the Agent Harbor user who drives development, and **end user** for users of the software being built. Avoid a bare "the user" — and "operator"/"principal" — where the distinction matters.
-13. **Organization/org** is the one noun for the customer entity (billing, membership, product, API, and DB ownership columns `org_id` / the `orgs` table). **Tenant** is the same entity's *isolation role* — use it only for the isolation mechanism/architecture ("multi-tenant mode", "tenant isolation", per-tenant quota) and the `TenantContext`/`TenantId` isolation primitive; **never as an entity noun**. "The organization is the tenant." Use **Team** for the intra-org owner of workspaces/dashboards/sessions — never call a Team an "organization", and never treat `team_id` as an isolation key.
+13. **Organization/org** is the one noun for the customer entity (billing, membership, product, API, and DB ownership columns `org_id` / the `orgs` table). **Tenant** is the same entity's _isolation role_ — use it only for the isolation mechanism/architecture ("multi-tenant mode", "tenant isolation", per-tenant quota) and the `TenantContext`/`TenantId` isolation primitive; **never as an entity noun**. "The organization is the tenant." Use **Team** for the intra-org owner of workspaces/dashboards/sessions — never call a Team an "organization", and never treat `team_id` as an isolation key.

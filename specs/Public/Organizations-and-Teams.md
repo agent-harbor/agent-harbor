@@ -10,7 +10,7 @@ last_updated: 2026-07-22
 
 Agent Harbor distinguishes two entities: the **organization** and the **team**.
 The organization is the customer entity — the billing account and the unit of data
-isolation. ("Tenant" is that same organization in its *isolation role*; **org**
+isolation. ("Tenant" is that same organization in its _isolation role_; **org**
 names the entity, **tenant** names the isolation mechanism — see
 [Glossary.md](Glossary.md#organizations-teams--tenancy). "The organization is the
 tenant.") A team is a first-class sub-unit within an organization that owns the
@@ -84,7 +84,7 @@ carry `tenant_id`). "Team" is not first-class: the only team construct is
 `(tenant_id, team_id, member_id)` where `team_id` is a free-form string.
 
 [Workspaces.md](Workspaces.md) already specifies the intended model — workspaces
-and executors are *team* resources, determined by membership, with executors
+and executors are _team_ resources, determined by membership, with executors
 shared across teams — but the implementation lags: `tenant_id` is the only scope
 and there is no teams table.
 
@@ -114,7 +114,7 @@ resources (nullable ⇒ organization-level). This preserves the existing
 defense-in-depth organization isolation and avoids re-keying RLS, while making
 "team resources" real.
 
-Team membership is an access check *within* an organization, never a cross-org
+Team membership is an access check _within_ an organization, never a cross-org
 grant: a user may only reach a team's resources when they are a member of that
 team, and the team's organization is the one whose isolation boundary applies.
 
@@ -138,7 +138,7 @@ team, and the team's organization is the one whose isolation boundary applies.
 
 Executors are enrolled at one of two scopes:
 
-- **Org-enrolled** — automatically considered available to *every* team in the
+- **Org-enrolled** — automatically considered available to _every_ team in the
   organization. This lets an organization run a shared executor pool without
   per-team wiring.
 - **Team-enrolled** — enrolled for a specific team. A team may still enroll its
@@ -254,8 +254,8 @@ use), and the platform schema (`platform/crates/ah-platform-api/src/schema/`).
 - **New `teams`** — `(id, org_id → orgs(id), name, slug, status, created_at, …)`,
   `UNIQUE(org_id, slug)`; a team belongs to exactly one org (no re-parenting).
 - **New `team_members`** — `(id, team_id → teams(id), org_id (denormalized),
-  user_id → users(id), role, status, …)`, partial-unique `(team_id, user_id)
-  WHERE status='active'` — modeled on `org_members`. Distinct from the crypto-only
+user_id → users(id), role, status, …)`, partial-unique `(team_id, user_id)
+WHERE status='active'` — modeled on `org_members`. Distinct from the crypto-only
   `vault_team_members` (which FKs its `team_id` to `teams(id)`).
 - **Nullable `team_id`** on the team-owned tables (NULL ⇒ org-level): `workspaces`,
   `repos`, `repository_catalog`, `sessions`, `tasks`, `drafts`, `starting_points`,
@@ -300,7 +300,7 @@ Managed (`managed_executors`, platform) and BYO/self-hosted (`enrollment/*`,
 - **Enrollment scope** — add a nullable team scope to the enrollment records
   (`issued_svids`, `managed_executors`) and the `BootstrapTokenScope`; **NULL ⇒
   org-enrolled (available to every team)**. Add an `executor_team_authorizations
-  (executor_id, org_id, team_id)` table so a team-enrolled executor can serve
+(executor_id, org_id, team_id)` table so a team-enrolled executor can serve
   several teams. Enrollment/provision gates additionally verify team membership.
 - **Selection filters** — the capability matcher
   (`crates/ah-local-db/src/placement.rs`) currently enumerates `executor_features`
@@ -371,7 +371,7 @@ only additive team-management work touches it. Leave false positives alone
 ### Resolved decisions
 
 - **Context type — `TeamContext` wrapper.** `TeamContext { tenant: TenantContext,
-  team: Option<TeamId> }`; the `TenantContext` isolation primitive is unchanged.
+team: Option<TeamId> }`; the `TenantContext` isolation primitive is unchanged.
 - **The four ambiguous scope-tier specs resolve toward team** (the RLS isolation
   key and org-level billing/installs are the only exceptions):
   - `Notification-Routing.md` — the "tenant-wide default" precedence tier becomes
@@ -379,7 +379,7 @@ only additive team-management work touches it. Leave false positives alone
     isolation stays org.
   - `External-Conversation-Routing.md` — the `(tenant, workspace)` binding pair →
     **`(team, workspace)`**, and "Pick a tenant" onboarding → **active-team**
-    selection; the org-level chat *installs* and tenant DEK stay org.
+    selection; the org-level chat _installs_ and tenant DEK stay org.
   - `Delegated-Agent-Layer.md` — delegated-agent **ownership** (workspaces/
     sessions, `delegated_agents`) and the `delegated_agent.admin` authority →
     **team**; isolation key stays org.

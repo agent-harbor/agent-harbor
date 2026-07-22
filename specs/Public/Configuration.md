@@ -743,16 +743,16 @@ refinement that may still defer an enabled category early.
 Task/execution behavior for `ah task`, `ah implement`, `ah plan`, etc. Backed by
 `TaskConfig` (`crates/ah-core/src/task_config.rs`).
 
-| Key | Type | Purpose |
-| --- | --- | --- |
-| `task.notifications` | boolean | Enable task notifications |
-| `task.task-editor.use-vcs-comment-string` | boolean | Use the repo's VCS comment string in the task editor |
-| `task.task-template` | string (path) | Task template file |
-| `task.output-format` | string | Output format for task/agent output |
-| `task.agent-ui-style` | string (alias `output-flavor`) | Agent UI rendering style |
-| `task.record-output` | boolean | Record agent output |
-| `task.task-executor` | string | Execution engine selector |
-| `task.nodejs-interpreter` | string (path) | Node.js interpreter for JS tooling |
+| Key                                       | Type                           | Purpose                                              |
+| ----------------------------------------- | ------------------------------ | ---------------------------------------------------- |
+| `task.notifications`                      | boolean                        | Enable task notifications                            |
+| `task.task-editor.use-vcs-comment-string` | boolean                        | Use the repo's VCS comment string in the task editor |
+| `task.task-template`                      | string (path)                  | Task template file                                   |
+| `task.output-format`                      | string                         | Output format for task/agent output                  |
+| `task.agent-ui-style`                     | string (alias `output-flavor`) | Agent UI rendering style                             |
+| `task.record-output`                      | boolean                        | Record agent output                                  |
+| `task.task-executor`                      | string                         | Execution engine selector                            |
+| `task.nodejs-interpreter`                 | string (path)                  | Node.js interpreter for JS tooling                   |
 
 `output-format` / `agent-ui-style` also exist on the TUI root (`[general]`); the
 task-scoped values apply to task commands.
@@ -762,25 +762,25 @@ task-scoped values apply to task commands.
 Beyond `log-level`, logging is configured by `LoggingConfig`
 (`crates/ah-logging/src/logging_config.rs`):
 
-| Key | Type | Purpose |
-| --- | --- | --- |
-| `log-format` | enum | Log output format |
-| `log-dir` | path | Directory for log files (host path, resolved per-host) |
-| `log-file` | string | Log file name (joined under `log-dir`) |
+| Key          | Type   | Purpose                                                |
+| ------------ | ------ | ------------------------------------------------------ |
+| `log-format` | enum   | Log output format                                      |
+| `log-dir`    | path   | Directory for log files (host path, resolved per-host) |
+| `log-file`   | string | Log file name (joined under `log-dir`)                 |
 
 ### `[repositories]` Section
 
 Multi-repository discovery/catalog configuration
 (`RepositoriesConfig`, `crates/ah-config-types/src/repositories.rs`).
 
-| Key | Type | Purpose | Default |
-| --- | --- | --- | --- |
-| `repositories.cache-ttl-seconds` | u64 | Repo-metadata cache TTL | 300 |
-| `repositories.max-cached-repos` | usize | Max repos cached in memory | 10000 |
-| `repositories.max-cached-vcs-repos` | usize | Max `VcsRepo` instances cached | 100 |
-| `repositories.local` | table | Local FS discovery provider (below) | enabled |
-| `repositories.github` | table | GitHub provider (below) | disabled |
-| `repositories.gitlab` | table | GitLab provider (below) | disabled |
+| Key                                 | Type  | Purpose                             | Default  |
+| ----------------------------------- | ----- | ----------------------------------- | -------- |
+| `repositories.cache-ttl-seconds`    | u64   | Repo-metadata cache TTL             | 300      |
+| `repositories.max-cached-repos`     | usize | Max repos cached in memory          | 10000    |
+| `repositories.max-cached-vcs-repos` | usize | Max `VcsRepo` instances cached      | 100      |
+| `repositories.local`                | table | Local FS discovery provider (below) | enabled  |
+| `repositories.github`               | table | GitHub provider (below)             | disabled |
+| `repositories.gitlab`               | table | GitLab provider (below)             | disabled |
 
 `[repositories.local]`: `enabled` (bool, true), `scan-paths` (array; supports `~`
 and env-var expansion), `max-depth` (usize, 3), `exclude-patterns` (array; default
@@ -801,27 +801,27 @@ and env-var expansion), `max-depth` (usize, 3), `exclude-patterns` (array; defau
 Starting-point selection and warm-cache policy
 (`StartingPointConfig`, `crates/ah-config-types/src/starting_point.rs`).
 
-| Key | Type | Purpose | Default |
-| --- | --- | --- | --- |
-| `starting-point.mode` | string (`auto`\|`clean`\|`dirty`) | Selection mode | `auto` |
-| `starting-point.build-command` | string | Clean-build shell command | auto-detect |
-| `starting-point.max-age` | string (duration) | Stale threshold | `30d` |
-| `starting-point.include-untracked` | boolean | Include untracked in dirty captures | false |
-| `starting-point.exclude` | array (globs) | Exclude patterns | `.git,node_modules,target,__pycache__` |
-| `starting-point.cost-weights` | table | `time`/`space`/`predictability` weights (f64, 1.0 each) for auto selection | — |
-| `starting-point.cache` | table | `max-size` (`10GiB`), `eviction-threshold` (`8GiB`), `per-repo-quota` (`5GiB`), `tombstone-retention` (`7d`) | — |
-| `starting-point.tracked-refs` | `[[...]]` | Refs kept warm (project, repo-url, ref, execution-environments, refresh-cadence, stale-after, retention) | — |
-| `starting-point.local-vm-image-launcher` | table | `enabled` (false), `qemu-base-dir` (path, `~/.ah-vm/qemu`) | disabled |
+| Key                                      | Type                              | Purpose                                                                                                      | Default                                |
+| ---------------------------------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------ | -------------------------------------- |
+| `starting-point.mode`                    | string (`auto`\|`clean`\|`dirty`) | Selection mode                                                                                               | `auto`                                 |
+| `starting-point.build-command`           | string                            | Clean-build shell command                                                                                    | auto-detect                            |
+| `starting-point.max-age`                 | string (duration)                 | Stale threshold                                                                                              | `30d`                                  |
+| `starting-point.include-untracked`       | boolean                           | Include untracked in dirty captures                                                                          | false                                  |
+| `starting-point.exclude`                 | array (globs)                     | Exclude patterns                                                                                             | `.git,node_modules,target,__pycache__` |
+| `starting-point.cost-weights`            | table                             | `time`/`space`/`predictability` weights (f64, 1.0 each) for auto selection                                   | —                                      |
+| `starting-point.cache`                   | table                             | `max-size` (`10GiB`), `eviction-threshold` (`8GiB`), `per-repo-quota` (`5GiB`), `tombstone-retention` (`7d`) | —                                      |
+| `starting-point.tracked-refs`            | `[[...]]`                         | Refs kept warm (project, repo-url, ref, execution-environments, refresh-cadence, stale-after, retention)     | —                                      |
+| `starting-point.local-vm-image-launcher` | table                             | `enabled` (false), `qemu-base-dir` (path, `~/.ah-vm/qemu`)                                                   | disabled                               |
 
 ### `[fleetctl]` Section and `[[fleet-followers]]`
 
 `fleetctl` driver defaults (`FleetCtlConfig`, `crates/ah-config-types/src/fleetctl.rs`):
 
-| Key | Type | Purpose |
-| --- | --- | --- |
-| `fleetctl.default-fleet` | string | Default fleet target |
-| `fleetctl.mock-exec` | boolean | Synthesize mock exec responses |
-| `fleetctl.non-interactive` | boolean | Force non-interactive drivers |
+| Key                        | Type    | Purpose                        |
+| -------------------------- | ------- | ------------------------------ |
+| `fleetctl.default-fleet`   | string  | Default fleet target           |
+| `fleetctl.mock-exec`       | boolean | Synthesize mock exec responses |
+| `fleetctl.non-interactive` | boolean | Force non-interactive drivers  |
 
 `[[fleet-followers]]` declares followers per fleet: `fleet` (string), `tenant-id`
 (string, nil UUID default), and a `followers` array whose entries carry `name`,
@@ -857,12 +857,12 @@ correspond to the `ah-lib://` file-reference scheme's overlay chain (see
 Session-sharing policy (`SharingConfig`, `crates/ah-config-types/src/sharing.rs`);
 see [Session-Sharing.md](Session-Sharing.md) for behavior.
 
-| Key | Type | Purpose | Default |
-| --- | --- | --- | --- |
-| `sharing.share-base-url` | string | Dedicated share origin | falls back to `service-base-url` |
-| `sharing.default-scope` | enum (`org_members`\|`signed_in`\|`anyone_with_link`) | Default audience scope | narrowest |
-| `sharing.max-scope` | enum | Operator ceiling on share scope | none |
-| `sharing.redact-categories` | table | External-share redaction opt-ins: `file-paths`, `file-content`, `tool-output` (bool, all false) | off |
+| Key                         | Type                                                  | Purpose                                                                                         | Default                          |
+| --------------------------- | ----------------------------------------------------- | ----------------------------------------------------------------------------------------------- | -------------------------------- |
+| `sharing.share-base-url`    | string                                                | Dedicated share origin                                                                          | falls back to `service-base-url` |
+| `sharing.default-scope`     | enum (`org_members`\|`signed_in`\|`anyone_with_link`) | Default audience scope                                                                          | narrowest                        |
+| `sharing.max-scope`         | enum                                                  | Operator ceiling on share scope                                                                 | none                             |
+| `sharing.redact-categories` | table                                                 | External-share redaction opt-ins: `file-paths`, `file-content`, `tool-output` (bool, all false) | off                              |
 
 ### `[general]` / TUI keys and `[keymap]`
 
@@ -1280,13 +1280,13 @@ Per-session sudo broker (`SudoConfig`, `crates/ah-config-types/src/sudo.rs`).
 Available at the top level (`[sudo]`) and embedded under `[sandbox.sudo]`. Setting
 `allow-dynamic` or `allowed-commands` arms the broker.
 
-| Key | Type | Purpose | Default |
-| --- | --- | --- | --- |
-| `sudo.allow-dynamic` | boolean | Permit runtime `request-sudo`; arms the broker | false |
-| `sudo.allowed-commands` | string | Comma-separated glob allowlist over command strings; arms the broker | "" |
-| `sudo.run-as` | string | Default elevation identity | `root` |
-| `sudo.use-daemon` | boolean | Use the privileged daemon backend | true |
-| `sudo.keepalive-secs` | u64 | Keepalive for the `sudo -n -v` backend | 60 |
+| Key                     | Type    | Purpose                                                              | Default |
+| ----------------------- | ------- | -------------------------------------------------------------------- | ------- |
+| `sudo.allow-dynamic`    | boolean | Permit runtime `request-sudo`; arms the broker                       | false   |
+| `sudo.allowed-commands` | string  | Comma-separated glob allowlist over command strings; arms the broker | ""      |
+| `sudo.run-as`           | string  | Default elevation identity                                           | `root`  |
+| `sudo.use-daemon`       | boolean | Use the privileged daemon backend                                    | true    |
+| `sudo.keepalive-secs`   | u64     | Keepalive for the `sudo -n -v` backend                               | 60      |
 
 ### Example TOML (partial)
 
