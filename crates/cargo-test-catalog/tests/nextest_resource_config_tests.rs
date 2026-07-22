@@ -30,8 +30,7 @@ const DAEMON_SPAWN_HEAVY_GROUP: &str = "daemon-spawn-heavy";
 const REST_CHAT_NOTIFICATION_GROUP: &str = "rest-chat-notification-e2e";
 const VM_STARTING_POINT_GROUP: &str = "vm-starting-point-contract";
 const DEVCONTAINER_IMAGE_LAUNCH_LIVE_GROUP: &str = "devcontainer-image-launch-live";
-const DEVCONTAINER_IMAGE_LAUNCH_LIVE_SELECTOR: &str =
-    "package(ah-rest-server) & binary(devcontainer_image_task_launch_live)";
+const DEVCONTAINER_IMAGE_LAUNCH_LIVE_SELECTOR: &str = "package(ah-rest-server) & binary(devcontainer_image_task_launch_live)\n| package(ah-cli) & test(vm::recipe::tests::e2e_image_backed_starting_points_devcontainer)\n";
 const VM_STARTING_POINT_SELECTOR: &str = "package(ah-cli) & test(/^vm::recipe::tests::(e2e_dirty_starting_point_reuses_only_identical_materialization|e2e_image_backed_starting_points_qemu)$/)";
 const COMMAND_TRACE_PASSTHROUGH_SELECTOR: &str =
     "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)";
@@ -1543,6 +1542,11 @@ fn delegated_agent_lifecycle_group_caps_default_burst_and_has_timeout_budget() {
 fn devcontainer_image_launch_live_serializes_container_runtime_with_timeout_budget() {
     let root = workspace_root();
     let config = read_nextest_config(&root);
+    let log = write_resource_config_log(
+        &root,
+        "devcontainer-image-launch-live",
+        format!("selector={DEVCONTAINER_IMAGE_LAUNCH_LIVE_SELECTOR}\n"),
+    );
 
     let max_threads = config
         .get("test-groups")
@@ -1551,10 +1555,17 @@ fn devcontainer_image_launch_live_serializes_container_runtime_with_timeout_budg
         .and_then(toml::Value::as_table)
         .and_then(|group| group.get("max-threads"))
         .and_then(toml::Value::as_integer)
-        .expect("live devcontainer image-launch group must declare max-threads");
+        .unwrap_or_else(|| {
+            panic_with_log(
+                "live devcontainer image-launch group must declare max-threads",
+                &log,
+            )
+        });
     assert_eq!(
-        max_threads, 1,
-        "live devcontainer image launches must not contend on Docker/Podman"
+        max_threads,
+        1,
+        "live devcontainer image launches must not contend on Docker/Podman; {}",
+        test_log_context(&log)
     );
 
     let override_table =
@@ -1564,24 +1575,59 @@ fn devcontainer_image_launch_live_serializes_container_runtime_with_timeout_budg
                 override_table.get("filter").and_then(toml::Value::as_str)
                     == Some(DEVCONTAINER_IMAGE_LAUNCH_LIVE_SELECTOR)
             })
-            .expect("default profile must classify the live devcontainer image-launch binary");
+            .unwrap_or_else(|| {
+                panic_with_log(
+                    "default profile must classify every live devcontainer image-launch case",
+                    &log,
+                )
+            });
+
+    assert!(
+        DEVCONTAINER_IMAGE_LAUNCH_LIVE_SELECTOR
+            .contains("e2e_image_backed_starting_points_devcontainer"),
+        "the ah-cli live Docker build must remain in the serialized capability lane; {}",
+        test_log_context(&log)
+    );
 
     let slow_timeout = override_table
         .get("slow-timeout")
         .and_then(toml::Value::as_table)
-        .expect("live devcontainer image-launch override must set slow-timeout");
+        .unwrap_or_else(|| {
+            panic_with_log(
+                "live devcontainer image-launch override must set slow-timeout",
+                &log,
+            )
+        });
     let period = slow_timeout
         .get("period")
         .and_then(toml::Value::as_str)
         .and_then(|value| parse_timeout_duration(value).ok())
-        .expect("live devcontainer image-launch timeout period must parse");
+        .unwrap_or_else(|| {
+            panic_with_log(
+                "live devcontainer image-launch timeout period must parse",
+                &log,
+            )
+        });
     let terminate_after = slow_timeout
         .get("terminate-after")
         .and_then(toml::Value::as_integer)
-        .expect("live devcontainer image-launch timeout terminate-after missing");
+        .unwrap_or_else(|| {
+            panic_with_log(
+                "live devcontainer image-launch timeout terminate-after missing",
+                &log,
+            )
+        });
+    fs::write(
+        &log,
+        format!(
+            "selector={DEVCONTAINER_IMAGE_LAUNCH_LIVE_SELECTOR}\nmax_threads={max_threads}\nperiod={period:?}\nterminate_after={terminate_after}\n"
+        ),
+    )
+    .unwrap_or_else(|error| panic!("failed to update {}: {error}", log.display()));
     assert!(
         period.as_secs().saturating_mul(terminate_after as u64) >= 180,
-        "live devcontainer image launches need at least 180 seconds under full-suite load"
+        "live devcontainer image launches need at least 180 seconds under full-suite load; {}",
+        test_log_context(&log)
     );
 }
 
@@ -2649,6 +2695,25 @@ fn nextest_semantics_log_path(root: &Path, profile: &str) -> PathBuf {
         "e2e-command-trace-passthrough-{profile}-{}.log",
         std::process::id()
     ))
+}
+
+fn write_resource_config_log(root: &Path, name: &str, body: impl AsRef<[u8]>) -> PathBuf {
+    let dir = target_dir(root).join("test-logs").join("nextest-resource-config");
+    fs::create_dir_all(&dir)
+        .unwrap_or_else(|error| panic!("failed to create {}: {error}", dir.display()));
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock must be after the Unix epoch")
+        .as_nanos();
+    let log = dir.join(format!("{name}-{}-{unique}.log", std::process::id()));
+    fs::write(&log, body)
+        .unwrap_or_else(|error| panic!("failed to write {}: {error}", log.display()));
+    log
+}
+
+fn test_log_context(log: &Path) -> String {
+    let size = fs::metadata(log).map(|metadata| metadata.len()).unwrap_or(0);
+    format!("log={} ({size} bytes)", log.display())
 }
 
 fn target_dir(root: &Path) -> PathBuf {
