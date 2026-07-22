@@ -65,6 +65,9 @@
 //! ```
 
 use anyhow::{Context, Result};
+// Only used by the Linux-only `sandbox_reachable_host_ipv4` route probe below;
+// gate the import so macOS/Windows builds don't flag it as unused.
+#[cfg(target_os = "linux")]
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
