@@ -433,8 +433,11 @@ fn parse_mountinfo_line(line: &str) -> Option<MountRecord> {
     })
 }
 
-#[cfg(all(unix, any(target_os = "linux", test)))]
-fn decode_mountinfo_field(field: &str) -> Option<std::ffi::OsString> {
+/// Decode a mountinfo field's kernel octal escapes (`\040` → space, etc.) to raw
+/// bytes. Shared by both platform conversions below so the decoding is identical
+/// everywhere; returns `None` on a malformed escape.
+#[cfg(any(target_os = "linux", test))]
+fn decode_mountinfo_bytes(field: &str) -> Option<Vec<u8>> {
     let bytes = field.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -456,12 +459,24 @@ fn decode_mountinfo_field(field: &str) -> Option<std::ffi::OsString> {
             index += 1;
         }
     }
-    Some(std::ffi::OsString::from_vec(decoded))
+    Some(decoded)
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn decode_mountinfo_field(field: &str) -> Option<std::ffi::OsString> {
+    Some(std::ffi::OsString::from_vec(decode_mountinfo_bytes(field)?))
 }
 
 #[cfg(all(not(unix), any(target_os = "linux", test)))]
 fn decode_mountinfo_field(field: &str) -> Option<std::ffi::OsString> {
-    Some(std::ffi::OsString::from(field))
+    // Non-unix (Windows test builds) lack `OsStringExt::from_vec`. The parser is
+    // only exercised in tests on these targets, with UTF-8 mountinfo paths, so
+    // rebuild the OsString from the decoded bytes as UTF-8 — keeping the
+    // `\040`→space decoding identical to the unix path (previously this stub
+    // returned the field undecoded, so escapes leaked through verbatim).
+    Some(std::ffi::OsString::from(
+        String::from_utf8(decode_mountinfo_bytes(field)?).ok()?,
+    ))
 }
 
 fn prepare_workdir(

@@ -575,7 +575,10 @@ mod tests {
     fn test_storage_pattern_project_layout() {
         let w = QwenSessionWriter::new();
         let path = w.storage_pattern(Path::new("/home/user/project"));
-        let s = path.to_string_lossy();
+        // Normalize separators: `storage_pattern` returns an OS-native path, so
+        // the layout uses `\` on Windows. The assertion is about the structure
+        // (`.qwen/projects/<slug>/chats`), not the host separator.
+        let s = path.to_string_lossy().replace('\\', "/");
         assert!(
             s.contains(".qwen/projects/-home-user-project/chats"),
             "path: {s}"
