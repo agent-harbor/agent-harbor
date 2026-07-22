@@ -98,6 +98,24 @@ workspace UI surfaces (`[[ui_plugins]]`) — through an in-app Marketplace and
 per-scope configuration editors. These close the open EX5 GUI items over the
 unified model.
 
+> **Definitive UI source.** [Extras-Marketplace-WebUI.md](Extras-Marketplace-WebUI.md)
+> is the definitive specification for the Extras Marketplace WebUI — every
+> screen, the exact REST endpoint each calls, the schema-driven forms, the
+> MVVM/state architecture, and the OSS/commercial gating boundary. This section
+> is a summary; that document governs on any conflict.
+>
+> **OSS/commercial boundary.** The marketplace **framework** is OSS-available in
+> the WebUI (single-tenant tenant-zero): browse/search, Extra detail, install +
+> enable/disable of free & OSS Extras, the schema-driven options editor, the
+> per-scope default editors, the launch toggle, the disabled card, and
+> self-hosted-admin catalog management. Only the **paid-Extra
+> purchase/entitlement flow** (Stripe) and the **multi-tenant admin** (tenants
+> other than the local one) are commercial-gated behind `PlatformOnly`. This
+> **re-gates** today's `portal/marketplace.tsx`, which currently wraps the whole
+> marketplace route in `<PlatformOnly feature="billing">`: under the unified
+> model the OSS marketplace renders the real browse/install/manage UI, and only
+> the purchase/entitlement + multi-tenant bits stay gated.
+
 ### In-App Marketplace Browse & Install
 
 - The **Marketplace** view browses the offered catalog (the signed registry plus
@@ -154,6 +172,7 @@ markdown) so the user sees what to do rather than a broken panel.
 ## References
 
 - [Extras.md](Extras.md)
+- [Extras-Marketplace-WebUI.md](Extras-Marketplace-WebUI.md)
 - [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md)
 - [Spec-Writing.md](Spec-Writing.md)
 - [Milestones-Files.md](Milestones-Files.md)

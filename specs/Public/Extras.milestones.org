@@ -2769,7 +2769,9 @@
    Marketplace-install flow and per-task / per-workspace / per-repo default
    editors in the WebUI (and TUI), wired to the unified REST client. This
    supersedes the EX5 per-task toggle deliverable that stayed
-   `partially_completed`.
+   `partially_completed`. The definitive WebUI surface, endpoint, and
+   OSS/commercial gating spec is
+   [[file:Extras-Marketplace-WebUI.md][Extras-Marketplace-WebUI.md]].
 
 *** Deliverables
     - [ ] WebUI Marketplace-install: browse the reloadable catalog (EX15)
@@ -2780,9 +2782,22 @@
     - [ ] Per-workspace and per-repo default editors writing the EX11
       `workspace_extra_defaults` / `repo_extra_defaults` rows, with the
       scope picker and the disabled-card surfacing (EX16).
+    - [ ] RE-GATE `portal/marketplace.tsx` per the OSS/commercial boundary
+      defined in
+      [[file:Extras-Marketplace-WebUI.md][Extras-Marketplace-WebUI.md]]: the
+      OSS marketplace framework (browse / install / enable-disable of free &
+      OSS Extras, options + default editors, launch toggle, disabled card,
+      self-hosted-admin catalog management) renders in the OSS edition, and
+      ONLY the paid-Extra purchase/entitlement flow and the multi-tenant admin
+      (tenants other than the local tenant-zero) stay wrapped in `PlatformOnly`
+      — replacing today's whole-route `<PlatformOnly feature="billing">`.
     - [ ] Extend the WebUI REST client + Effect `ApiClient` with the unified
       options/scope/marketplace-reload methods; the TUI mirrors the default
       editors.
+    - [ ] Keep [[file:Extras-Marketplace-WebUI.md][Extras-Marketplace-WebUI.md]]
+      in sync as the definitive WebUI Marketplace spec (screens, endpoints,
+      schema-driven forms, and the OSS/commercial boundary) whenever the
+      surfaces or their gating change.
     - [ ] Keep the system specs in sync: the WebUI/TUI end-state is defined in
       [[file:Feature-Catalog-WebUI.md][Feature-Catalog-WebUI.md]] §"Extras &
       Marketplace (WebUI)" (browse/install, per-scope default editors, per-task
