@@ -269,7 +269,7 @@
       status: passing
       file: crates/ah-rest-server/tests/cross_agent_human_m3.rs
     - test_name: test_message_policy_and_approval_gate_enforced
-      description: An under-granted category send is held and routed to the Manager; a human/production recipient's message enters the approval gate; budget/loop caps reject runaway chains; a cross-boundary send is framed untrusted.
+      description: An under-granted category send is held and routed to the Manager; a human/production recipient's message enters the approval gate; the per-session budget and per-hop fan-out quotas reject over-limit sends (resource limits, not loop detection); a cross-boundary send is framed untrusted.
       status: passing
       file: crates/ah-rest-api-contract/tests/cross_agent_messaging_m3.rs
     - test_name: test_await_parks_sender_until_reply_or_timeout

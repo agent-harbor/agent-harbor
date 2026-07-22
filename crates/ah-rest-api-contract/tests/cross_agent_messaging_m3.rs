@@ -144,8 +144,6 @@ fn test_message_policy_and_approval_gate_enforced() {
         recipient_class: RecipientClass::ResourceAgent,
         advisory: false,
         budget_remaining: 8,
-        depth: 0,
-        max_depth: 4,
         fanout: 0,
         max_fanout: 4,
         cross_trust_boundary: false,
@@ -210,7 +208,8 @@ fn test_message_policy_and_approval_gate_enforced() {
         }
     );
 
-    // Budget exhausted and loop caps reject runaway chains — before any gate.
+    // The per-session budget and per-hop fan-out resource quotas reject before any
+    // gate (a traffic/breadth limit, not loop detection).
     assert_eq!(
         evaluate_message_policy(&MessagePolicyInput {
             budget_remaining: 0,
@@ -218,15 +217,6 @@ fn test_message_policy_and_approval_gate_enforced() {
         }),
         PolicyDecision::Reject {
             reason: RejectReason::BudgetExhausted
-        }
-    );
-    assert_eq!(
-        evaluate_message_policy(&MessagePolicyInput {
-            depth: 4,
-            ..base.clone()
-        }),
-        PolicyDecision::Reject {
-            reason: RejectReason::DepthCapExceeded
         }
     );
     assert_eq!(
@@ -244,8 +234,6 @@ fn test_message_policy_and_approval_gate_enforced() {
             recipient_class: RecipientClass::ResourceAgent,
             advisory: false,
             budget_remaining: 8,
-            depth: 0,
-            max_depth: 4,
             fanout: 0,
             max_fanout: 4,
             cross_trust_boundary: true,

@@ -208,8 +208,6 @@ async fn e2e_scenario_agent_messages_resource_agent_and_gets_reply() {
         recipient_class: RecipientClass::ResourceAgent,
         advisory: send.advisory,
         budget_remaining: 8,
-        depth: 0,
-        max_depth: 4,
         fanout: 0,
         max_fanout: 4,
         cross_trust_boundary: false,

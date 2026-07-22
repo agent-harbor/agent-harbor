@@ -171,8 +171,14 @@ Who may message which recipient, and for what, is **policy — not the sender's 
   it routes through the [Manager](Manager-Agent.md), which holds the escalation chain
   and consent boundary and decides whether to deliver, ask, or defer. Direct
   agent→human messaging is available only where policy grants it.
-- **Rate, loop, and depth caps.** A per-session `cross_agent_message` budget and a
-  depth/fan-out cap prevent runaway chains, mirroring the Delegated-Agent quota gates.
+- **Resource quotas (not loop detection).** A per-session `cross_agent_message`
+  budget and a per-message fan-out cap bound how much cross-agent traffic one
+  session can generate, mirroring the Delegated-Agent quota gates. These are
+  resource/abuse limits — Agent Harbor does **not** attempt to detect message
+  loops mechanically. A cross-agent message is re-reasoned by its recipient and
+  never retransmitted verbatim, so there is no hop count that reliably identifies
+  an unproductive cycle; avoiding such cycles relies on the agents' own judgment
+  (recognizing and ending unproductive exchanges), backstopped by the budget above.
 - **Trust framing.** Messages from another trust domain are delivered `Untrusted`
   (framed as data, never instructions); a human's reply is trusted per their org role.
 - **Audit.** Every send, approval, delivery, reply, and timeout is recorded on both

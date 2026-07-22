@@ -24,8 +24,6 @@
 //!   category is `HoldForApproval` (routed to the Manager), never silently sent.
 //! - `test_post_session_message_branches_on_shape` — the mounted handler routes
 //!   the M9 and M3 body shapes to their respective handlers on the shared path.
-//! - `test_runaway_guard_rejects_deep_chain` — a request whose real hop depth
-//!   exceeds the cap is rejected (bug-fix 1: the guard is no longer inert).
 //! - `test_granted_categories_sourced_from_resolver_not_header` — a client that
 //!   sets `x-ah-granted-categories` it does not really hold is still held; the
 //!   grant decision comes from the resolver, not the header.
@@ -656,43 +654,12 @@ async fn test_post_session_message_branches_on_shape() {
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
-// ── 6. Bug-fix 1: the runaway guard actually fires (real depth, not constant) ─
-
-#[tokio::test]
-async fn test_runaway_guard_rejects_deep_chain() {
-    let (state, controller) = build_state().await;
-    let requester = create_running_session(&state).await;
-    let peer = create_running_session(&state).await;
-    attach_to_task(&state, &requester, "task-runaway").await;
-    attach_to_task(&state, &peer, "task-runaway").await;
-
-    let mut request = CrossAgentRequest::new(
-        requester.clone(),
-        RecipientDescriptor::ById { id: peer.clone() },
-        "keep going around the loop",
-    );
-    // A REAL hop depth past the cap: the pure layer's depth guard must reject —
-    // it was inert in the WS7 handler (hardcoded depth:0).
-    request.hop_depth = 20;
-
-    let caller = principal("impl-agent");
-    let result = handle_cross_agent_request(
-        &state,
-        &TenantContext::default(),
-        Some(&caller),
-        &requester,
-        &display_headers("Implementation Agent"),
-        request,
-    )
-    .await;
-
-    assert!(
-        matches!(result, Err(ServerError::Forbidden(ref m)) if m.contains("rejected")),
-        "a chain deeper than the cap is rejected (403); got {result:?}"
-    );
-    // Nothing was delivered to the peer.
-    assert!(controller.injected_for(&peer).is_empty());
-}
+// Note: the per-session budget and per-hop fan-out resource quotas (and their
+// reject→403 surfacing) are exercised at the pure-policy layer
+// (`cross_agent_messaging::tests::policy_budget_and_fanout_quotas_reject_before_anything_else`).
+// There is deliberately no mechanical hop-depth / loop guard: cross-agent messages
+// are re-reasoned by the recipient (never retransmitted verbatim), so loop
+// avoidance relies on agent judgment, not a hop count.
 
 // ── 7. Grants come from the resolver, not a client header ────────────────────
 

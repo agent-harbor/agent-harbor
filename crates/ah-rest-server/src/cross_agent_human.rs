@@ -180,13 +180,15 @@ const HDR_AUTONOMY: &str = "x-ah-autonomy";
 /// Upper bound on a `--await` human reply before the autonomy fallback runs.
 const DEFAULT_AWAIT_SECS: i64 = 30;
 
-/// Per-session `cross_agent_message` budget the runaway guard draws down as the
-/// chain deepens (a real, decreasing value — not a hardcoded `100`).
+/// Per-session `cross_agent_message` budget ceiling — a resource/abuse quota, NOT
+/// loop detection. (Message loops can't be caught by a hop count: cross-agent
+/// messages are re-reasoned by the recipient, never retransmitted verbatim;
+/// avoiding unproductive cycles is left to the agents' judgment.) NOTE: this
+/// ceiling is not yet drawn down against a real per-session send counter — the
+/// functional per-hop resource control today is the fan-out cap below.
 const CROSS_AGENT_MESSAGE_BUDGET: u32 = 64;
-/// The chain depth cap: an agent→agent→… loop this deep is rejected.
-const MAX_CHAIN_DEPTH: u32 = 16;
-/// The per-hop fan-out cap: resolving to this many recipients at once is a
-/// runaway and is rejected.
+/// The per-hop fan-out cap: resolving one message to this many recipients at once
+/// is rejected as abusive breadth.
 const MAX_FANOUT: u32 = 16;
 
 fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -253,8 +255,8 @@ fn response_text(resp: &ResponsePayload) -> String {
 /// via **dev's A8 [`LiveDirectorySources`] + [`populate_directory`]** (the same
 /// task-DAG / capability / org-context sources the A8 layer owns — no parallel
 /// registry), resolves the recipient descriptor, runs
-/// [`evaluate_message_policy`] with the **real** request chain (depth, fan-out,
-/// budget, trust boundary), then dispatches:
+/// [`evaluate_message_policy`] with the request's resource quotas (per-hop
+/// fan-out, per-session budget, trust boundary), then dispatches:
 ///
 /// * **Deliver → peer agent**: delivered into that session via the attributed
 ///   delivery seam. `--await` is not supported for peer-agent recipients in M3
@@ -264,7 +266,7 @@ fn response_text(resp: &ResponsePayload) -> String {
 ///   `publish_and_await` and resumes when the person's reply resolves it.
 /// * **Under-granted / production hold**: recorded + reported (routed to the
 ///   Manager / approver) without silently reaching the recipient.
-/// * **Reject**: the runaway-guard rejection is surfaced (403).
+/// * **Reject**: a resource-quota rejection (budget / fan-out) is surfaced (403).
 ///
 /// Authorization (the requester's granted categories) is resolved from
 /// `principal` via [`AppState::grantee_resolver`] — never a request header.
@@ -358,13 +360,13 @@ pub async fn handle_cross_agent_request(
         }
     }
 
-    // 3. Feed REAL runaway-guard values: the request's chain depth, the fan-out of
-    //    THIS hop (how many recipients resolved), a budget that draws down with
-    //    depth, and a trust boundary derived from whether the target is a task-DAG
-    //    peer (same boundary) or an external capability/standing agent.
-    let depth = request.hop_depth;
+    // 3. Feed resource-quota values: the fan-out of THIS hop (how many recipients
+    //    resolved), the per-session budget ceiling, and a trust boundary derived
+    //    from whether the target is a task-DAG peer (same boundary) or an external
+    //    capability/standing agent. These bound traffic/breadth; they are NOT loop
+    //    detection (loops are avoided by agent judgment, not a hop count).
     let fanout = resolved.len() as u32;
-    let budget_remaining = CROSS_AGENT_MESSAGE_BUDGET.saturating_sub(depth);
+    let budget_remaining = CROSS_AGENT_MESSAGE_BUDGET;
     let cross_trust_boundary = match &recipient.target {
         // A peer in the same task DAG shares the caller's trust boundary; an
         // agent resolved from outside the task (a capability/standing agent) is
@@ -383,8 +385,6 @@ pub async fn handle_cross_agent_request(
         recipient_class: recipient.recipient_class(),
         advisory: request.advisory,
         budget_remaining,
-        depth,
-        max_depth: MAX_CHAIN_DEPTH,
         fanout,
         max_fanout: MAX_FANOUT,
         cross_trust_boundary,

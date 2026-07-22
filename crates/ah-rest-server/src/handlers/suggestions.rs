@@ -1448,8 +1448,6 @@ pub async fn post_agent_message(
         recipient_class: RecipientClass::TaskPeer,
         advisory: req.advisory,
         budget_remaining: 100,
-        depth: 0,
-        max_depth: 16,
         fanout: 0,
         max_fanout: 16,
         cross_trust_boundary: false,

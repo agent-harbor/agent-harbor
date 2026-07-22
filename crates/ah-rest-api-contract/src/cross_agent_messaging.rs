@@ -24,8 +24,9 @@
 //!    registry** — every source is a snapshot of a system that already exists.
 //! 3. **Policy** — [`evaluate_message_policy`] scopes messaging to org-context
 //!    request categories, holds under-granted / advisory / human / production
-//!    sends for an approver or the Manager, and rejects budget / depth / fan-out
-//!    runaways.
+//!    sends for an approver or the Manager, and rejects sends that exceed the
+//!    per-session budget or per-hop fan-out quota (resource/abuse limits, not
+//!    loop detection).
 //! 4. **Request/response plumbing** — [`CrossAgentRequest`] carries a
 //!    `correlation_id` tying a reply to its request, and
 //!    [`resolve_await_timeout`] maps the requester's autonomy level to the
@@ -437,9 +438,6 @@ pub struct MessagePolicyInput {
     pub advisory: bool,
     /// Remaining per-session `cross_agent_message` budget (0 → exhausted).
     pub budget_remaining: u32,
-    /// Current chain depth and the cap (depth `>= max` rejects).
-    pub depth: u32,
-    pub max_depth: u32,
     /// Messages already fanned out this hop and the cap.
     pub fanout: u32,
     pub max_fanout: u32,
@@ -474,8 +472,6 @@ pub enum HoldReason {
 pub enum RejectReason {
     /// The per-session `cross_agent_message` budget is exhausted.
     BudgetExhausted,
-    /// The chain depth cap was reached (runaway loop guard).
-    DepthCapExceeded,
     /// The per-hop fan-out cap was reached.
     FanoutCapExceeded,
 }
@@ -490,15 +486,17 @@ pub enum PolicyDecision {
         route: ApprovalRoute,
         reason: HoldReason,
     },
-    /// Reject the send (a runaway-chain guard tripped).
+    /// Reject the send (a resource/abuse quota was exceeded).
     Reject { reason: RejectReason },
 }
 
 /// Evaluate the messaging policy for one send (`Cross-Agent-Messaging.md`
 /// §"Policy and Governance"). Order of precedence:
 ///
-/// 1. **Runaway guards** first — an exhausted budget / depth / fan-out cap is a
-///    hard reject regardless of everything else.
+/// 1. **Resource quotas** first — an exhausted per-session budget or per-hop
+///    fan-out cap is a hard reject regardless of everything else. These bound how
+///    much cross-agent traffic a session can generate; they are NOT loop
+///    detection (message loops are avoided by agent judgment, not a hop count).
 /// 2. **Under-granted category** → held and routed to the **Manager** (mirrors
 ///    the org spec's under-granted-instruction behavior; not silently sent).
 /// 3. **`--advisory`** → held for an **approver**.
@@ -509,11 +507,6 @@ pub fn evaluate_message_policy(input: &MessagePolicyInput) -> PolicyDecision {
     if input.budget_remaining == 0 {
         return PolicyDecision::Reject {
             reason: RejectReason::BudgetExhausted,
-        };
-    }
-    if input.max_depth > 0 && input.depth >= input.max_depth {
-        return PolicyDecision::Reject {
-            reason: RejectReason::DepthCapExceeded,
         };
     }
     if input.max_fanout > 0 && input.fanout >= input.max_fanout {
@@ -588,14 +581,6 @@ pub struct CrossAgentRequest {
     pub category: Option<String>,
     /// `--advisory`: force the recipient-side approval gate.
     pub advisory: bool,
-    /// The chain **hop depth** of this request — how many cross-agent hops
-    /// preceded it (0 for a message an agent originates itself). Threaded so the
-    /// server's runaway-loop guard ([`evaluate_message_policy`]'s depth cap) sees
-    /// the *real* chain depth rather than a hardcoded constant: each onward
-    /// cross-agent dispatch increments it, so an agent→agent→… loop eventually
-    /// trips `RejectReason::DepthCapExceeded`.
-    #[serde(default)]
-    pub hop_depth: u32,
 }
 
 impl CrossAgentRequest {
@@ -613,7 +598,6 @@ impl CrossAgentRequest {
             await_reply: false,
             category: None,
             advisory: false,
-            hop_depth: 0,
         }
     }
 }
@@ -863,15 +847,13 @@ mod tests {
     }
 
     #[test]
-    fn policy_budget_and_loop_caps_reject_before_anything_else() {
+    fn policy_budget_and_fanout_quotas_reject_before_anything_else() {
         let base = MessagePolicyInput {
             category: None,
             granted_categories: vec![],
             recipient_class: RecipientClass::ResourceAgent,
             advisory: false,
             budget_remaining: 5,
-            depth: 0,
-            max_depth: 4,
             fanout: 0,
             max_fanout: 4,
             cross_trust_boundary: false,
@@ -883,15 +865,6 @@ mod tests {
             }),
             PolicyDecision::Reject {
                 reason: RejectReason::BudgetExhausted
-            }
-        );
-        assert_eq!(
-            evaluate_message_policy(&MessagePolicyInput {
-                depth: 4,
-                ..base.clone()
-            }),
-            PolicyDecision::Reject {
-                reason: RejectReason::DepthCapExceeded
             }
         );
         assert_eq!(
