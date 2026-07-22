@@ -18,11 +18,14 @@
 
 #![cfg(unix)]
 
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
+use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ah_cli::daemon::{DaemonPidFile, ServeArgs};
 use ah_daemon::client::{EnsureDaemonOptions, ensure_daemon_running_for_tests};
@@ -31,6 +34,65 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
+
+struct TestLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(test_name: &str) -> Self {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before UNIX_EPOCH")
+            .as_nanos();
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-cli/daemon-acp");
+        std::fs::create_dir_all(&log_dir).expect("create daemon ACP test log directory");
+        let path = log_dir.join(format!(
+            "{test_name}-{}-{timestamp}.log",
+            std::process::id()
+        ));
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .expect("create daemon ACP test log");
+        Self { path, file }
+    }
+
+    fn write_line(&mut self, line: impl AsRef<str>) {
+        writeln!(self.file, "{}", line.as_ref()).expect("write daemon ACP test log");
+        self.file.flush().expect("flush daemon ACP test log");
+    }
+
+    fn failure_hint(&self) -> String {
+        format!("full log: {}", self.path.display())
+    }
+}
+
+/// Process-environment override scoped to one serial integration test.
+struct EnvOverride {
+    name: &'static str,
+    previous: Option<OsString>,
+}
+
+impl EnvOverride {
+    fn set(name: &'static str, value: &str) -> Self {
+        let previous = std::env::var_os(name);
+        std::env::set_var(name, value);
+        Self { name, previous }
+    }
+}
+
+impl Drop for EnvOverride {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            Some(value) => std::env::set_var(self.name, value),
+            None => std::env::remove_var(self.name),
+        }
+    }
+}
 
 struct TestEnv {
     _tmp: tempfile::TempDir,
@@ -137,13 +199,26 @@ async fn wait_for_pid_file(path: &std::path::Path, timeout: Duration) -> Option<
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn acp_thin_client_uses_unified_daemon() {
+    let mut log = TestLog::new("acp-thin-client-uses-unified-daemon");
+    // This acceptance test covers daemon discovery and the ACP bridge. The
+    // filesystem reconciler deliberately completes host-wide recovery before
+    // the daemon publishes readiness, and can wait on real ZFS/AgentFS state
+    // that is unrelated to the isolated ACP fixture. Disable that independently
+    // tested startup subsystem so this test's five-second budget measures only
+    // the cold-start and bridge contract described above.
+    let _fs_reconcile_override = EnvOverride::set("AH_FS_RECONCILE_ENABLED", "0");
     let env = TestEnv::new();
     let counter = Arc::new(AtomicUsize::new(0));
+    log.write_line(format!("pid_file={}", env.pid_file.display()));
+    log.write_line(format!("control_sock={}", env.control_sock.display()));
+    log.write_line(format!("acp_sock={}", env.acp_sock.display()));
+    log.write_line("AH_FS_RECONCILE_ENABLED=0 (unrelated startup subsystem isolated)");
 
     // Upstream WebSocket echo server. The daemon's ACP bridge forwards
     // frames here; reading them back proves the bridge worked.
     let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
     let ws_addr = ws_listener.local_addr().unwrap();
+    log.write_line(format!("upstream_ws={ws_addr}"));
     let ws_server = tokio::spawn(async move {
         loop {
             let (stream, _) = match ws_listener.accept().await {
@@ -213,33 +288,57 @@ async fn acp_thin_client_uses_unified_daemon() {
         })
     };
 
-    let stream = tokio::time::timeout(
+    let stream_result = tokio::time::timeout(
         Duration::from_secs(6),
         ensure_daemon_running_for_tests(opts, inproc),
     )
-    .await
-    .expect("ensure_daemon_running_for_tests timed out")
-    .expect("ensure_daemon_running_for_tests failed");
+    .await;
+    log.write_line(format!(
+        "ensure_result={}",
+        match &stream_result {
+            Ok(Ok(_)) => "connected".to_string(),
+            Ok(Err(err)) => format!("error: {err:#}"),
+            Err(err) => format!("outer timeout: {err}"),
+        }
+    ));
+    let stream = stream_result
+        .unwrap_or_else(|err| {
+            panic!(
+                "ensure_daemon_running_for_tests timed out: {err}; {}",
+                log.failure_hint()
+            )
+        })
+        .unwrap_or_else(|err| {
+            panic!(
+                "ensure_daemon_running_for_tests failed: {err:#}; {}",
+                log.failure_hint()
+            )
+        });
     drop(stream);
 
     assert_eq!(
         counter.load(Ordering::SeqCst),
         1,
-        "unified daemon must be started exactly once"
+        "unified daemon must be started exactly once; {}",
+        log.failure_hint()
     );
 
     let pid = wait_for_pid_file_with_acp(&env.pid_file, Duration::from_secs(3))
         .await
-        .expect("daemon should advertise acp_sock");
+        .unwrap_or_else(|| panic!("daemon should advertise acp_sock; {}", log.failure_hint()));
     let advertised_acp = pid.acp_sock.expect("acp_sock present");
+    log.write_line(format!("advertised_acp={}", advertised_acp.display()));
     assert_eq!(
-        advertised_acp, env.acp_sock,
-        "PID file's acp_sock should match the bound socket path"
+        advertised_acp,
+        env.acp_sock,
+        "PID file's acp_sock should match the bound socket path; {}",
+        log.failure_hint()
     );
 
     assert!(
         wait_for_path(&env.acp_sock, Duration::from_secs(2)).await,
-        "ACP socket should appear on disk"
+        "ACP socket should appear on disk; {}",
+        log.failure_hint()
     );
 
     // End-to-end bridge round-trip: connect to acp_sock and exchange a
@@ -253,14 +352,26 @@ async fn acp_thin_client_uses_unified_daemon() {
     let read_res =
         tokio::time::timeout(Duration::from_secs(3), buf_reader.read_line(&mut line)).await;
     let _ = read_res
-        .expect("acp bridge round-trip should complete within 3s")
-        .expect("read");
-    assert_eq!(line.trim(), "hello", "expected echo through daemon");
+        .unwrap_or_else(|err| {
+            panic!(
+                "acp bridge round-trip should complete within 3s: {err}; {}",
+                log.failure_hint()
+            )
+        })
+        .unwrap_or_else(|err| panic!("read failed: {err}; {}", log.failure_hint()));
+    log.write_line(format!("bridge_response={:?}", line.trim()));
+    assert_eq!(
+        line.trim(),
+        "hello",
+        "expected echo through daemon; {}",
+        log.failure_hint()
+    );
 
     let _ = std::fs::remove_file(&env.pid_file);
     let _ = std::fs::remove_file(&env.control_sock);
     let _ = std::fs::remove_file(&env.acp_sock);
     ws_server.abort();
+    log.write_line("result=pass");
 }
 
 /// F1 (cold-start, structural): the unified daemon's `ServeArgs::run`
