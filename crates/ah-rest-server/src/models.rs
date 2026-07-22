@@ -1600,24 +1600,28 @@ impl DatabaseSessionStore {
         Ok(TenantContext::new(tenant_id))
     }
 
+    fn tenant_context_for_optional_tenant_id(
+        tenant_id: Option<&str>,
+    ) -> anyhow::Result<TenantContext> {
+        match tenant_id {
+            Some(tenant_id) if !is_legacy_unscoped_session_tenant(tenant_id) => {
+                Self::tenant_context(tenant_id)
+            }
+            _ => Ok(TenantContext::default()),
+        }
+    }
+
     async fn tenant_context_for_session_record(
         &self,
         session_id: &str,
         session: Option<&InternalSession>,
     ) -> anyhow::Result<TenantContext> {
         if let Some(tenant_id) = session.and_then(|session| session.session.tenant_id.as_deref()) {
-            if is_legacy_unscoped_session_tenant(tenant_id) {
-                return Ok(TenantContext::default());
-            }
-            return Self::tenant_context(tenant_id);
+            return Self::tenant_context_for_optional_tenant_id(Some(tenant_id));
         }
 
         let tenant_id = DbSessionStore::tenant_id_for_session(self.db.pool(), session_id).await?;
-
-        match tenant_id {
-            Some(tenant_id) => Self::tenant_context(&tenant_id),
-            None => Ok(TenantContext::default()),
-        }
+        Self::tenant_context_for_optional_tenant_id(tenant_id.as_deref())
     }
 
     async fn event_append_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -1928,7 +1932,8 @@ impl SessionStore for DatabaseSessionStore {
 
                 {
                     // DB writes scoped to avoid holding the connection across awaits
-                    let tenant = ah_local_db::TenantContext::default();
+                    let tenant =
+                        Self::tenant_context_for_optional_tenant_id(request.tenant_id.as_deref())?;
                     let session_store = DbSessionStore::new(self.db.pool(), &tenant);
                     let task_store = DbTaskStore::new(self.db.pool(), &tenant);
 
@@ -2028,7 +2033,8 @@ impl SessionStore for DatabaseSessionStore {
         self.broadcasters.write().await.insert(session_id.clone(), tx);
         self.events.write().await.insert(session_id.clone(), session.events.clone());
 
-        let tenant = ah_local_db::TenantContext::default();
+        let tenant =
+            Self::tenant_context_for_optional_tenant_id(session.session.tenant_id.as_deref())?;
         let session_store = DbSessionStore::new(self.db.pool(), &tenant);
         let task_store = DbTaskStore::new(self.db.pool(), &tenant);
         let mut record = Self::internal_session_to_record(&session);
@@ -3581,9 +3587,15 @@ mod tests {
 
         let tenant_ctx = TenantContext::new(TenantId::new(tenant_id)?);
         let db_session_store = DbSessionStore::new(db.pool(), &tenant_ctx);
-        let mut record = DatabaseSessionStore::internal_session_to_record(&cached);
-        record.workspace_path = Some(cached.session.workspace.mount_path.clone());
-        db_session_store.insert(&record).await?;
+        assert!(
+            db_session_store.get(&session_id).await?.is_some(),
+            "creation must persist the session directly in its tenant scope"
+        );
+        let default_session_store = DbSessionStore::new(db.pool(), &TenantContext::default());
+        assert!(
+            default_session_store.get(&session_id).await?.is_none(),
+            "tenant creation must not leak a durable row into the default tenant"
+        );
         assert!(
             store.get_session_for_tenant(&session_id, tenant_id, false).await?.is_some(),
             "tenant should be able to read the session before deletion"
