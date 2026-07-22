@@ -123,6 +123,11 @@ fn agent_workspace_base(agent_type: AgentType, default_base: &Path) -> PathBuf {
         return PathBuf::from("/tmp");
     }
 
+    // The Codex `/dev` workaround above is the only reader of `agent_type`, and
+    // it is Linux-only; keep the parameter live on other platforms.
+    #[cfg(not(target_os = "linux"))]
+    let _ = agent_type;
+
     default_base.to_path_buf()
 }
 

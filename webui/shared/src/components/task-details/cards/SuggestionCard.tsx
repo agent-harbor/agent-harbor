@@ -107,9 +107,7 @@ export function SuggestionCard(props: SuggestionCardProps): JSX.Element {
       >
         {/* Pending-count header (the approver-surface pending-proposal count). */}
         <div class="mb-2 flex items-center gap-2" data-testid="suggestion-pending-header">
-          <span class="text-xs font-bold tracking-wider text-cyan-300 uppercase">
-            Suggestions
-          </span>
+          <span class="text-xs font-bold tracking-wider text-cyan-300 uppercase">Suggestions</span>
           <SuggestionPendingBadge count={suggestions().length} />
         </div>
 

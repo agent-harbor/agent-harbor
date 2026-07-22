@@ -9,6 +9,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./client-runtime": {
+      "types": "./dist/client-runtime.d.ts",
+      "default": "./dist/client-runtime.js"
     }
   },
   "scripts": {

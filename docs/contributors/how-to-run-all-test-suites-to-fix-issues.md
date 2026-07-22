@@ -137,9 +137,9 @@ wrapper:
   host), and cleans stale Agent Harbor temp dirs on startup.
 
 So: **always use `just test-*`.** If `just test-rust` is too broad or fills the
-disk, narrow with `just test-rust-package` / `just test-rust-single` — do *not*
+disk, narrow with `just test-rust-package` / `just test-rust-single` — do _not_
 drop down to bare `cargo nextest`. When the guard fires, the fix is to switch to
-a `just` target, not to work around the guard. The guard *can* be bypassed with
+a `just` target, not to work around the guard. The guard _can_ be bypassed with
 `AH_TEST_RESOURCE_GUARD=1`, but that skips the tmux isolation, cgroup cap, and
 xvfb/env setup; it is only safe when no other worktree is running tests and you
 are not running PTY/TUI/recorder tests concurrently. Reaching for it to "just

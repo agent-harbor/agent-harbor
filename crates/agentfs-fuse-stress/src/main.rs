@@ -10,7 +10,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
+// `OsStringExt::from_vec` is only used by the Linux mountinfo decoder, which is
+// compiled on Linux or in test builds; keep the import gated to match so the
+// macOS binary build does not flag it as unused.
+#[cfg(all(unix, any(target_os = "linux", test)))]
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 // `thread::sleep` is only called inside the unix `kill_host_process`.
@@ -320,6 +325,7 @@ struct RunContext {
     json_output: Option<PathBuf>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, PartialEq, Eq)]
 struct MountRecord {
     mount_point: PathBuf,
@@ -374,6 +380,7 @@ fn verify_agentfs_mount(mount: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn is_agentfs_mount_record(record: &MountRecord) -> bool {
     record.fs_type == "fuse.agentfs" && record.source == "agentfs"
 }
@@ -407,10 +414,12 @@ fn verify_agentfs_mount(_mount: &Path) -> Result<()> {
     bail!("AgentFS FUSE mount validation is only supported on Linux and macOS")
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_mountinfo(contents: &str) -> Vec<MountRecord> {
     contents.lines().filter_map(parse_mountinfo_line).collect()
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_mountinfo_line(line: &str) -> Option<MountRecord> {
     let fields: Vec<&str> = line.split_whitespace().collect();
     let separator = fields.iter().position(|field| *field == "-")?;
@@ -424,7 +433,7 @@ fn parse_mountinfo_line(line: &str) -> Option<MountRecord> {
     })
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(target_os = "linux", test)))]
 fn decode_mountinfo_field(field: &str) -> Option<std::ffi::OsString> {
     let bytes = field.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -450,7 +459,7 @@ fn decode_mountinfo_field(field: &str) -> Option<std::ffi::OsString> {
     Some(std::ffi::OsString::from_vec(decoded))
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), any(target_os = "linux", test)))]
 fn decode_mountinfo_field(field: &str) -> Option<std::ffi::OsString> {
     Some(std::ffi::OsString::from(field))
 }

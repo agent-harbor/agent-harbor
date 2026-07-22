@@ -62,10 +62,7 @@ export function SuggestComposer(props: SuggestComposerProps): JSX.Element {
   }
 
   return (
-    <div
-      class="border-t border-bdr bg-surface-overlay p-3"
-      data-testid="suggest-composer"
-    >
+    <div class="border-t border-bdr bg-surface-overlay p-3" data-testid="suggest-composer">
       <div class="mb-1.5 flex items-center gap-2">
         <span class="text-xs font-bold tracking-wider text-cyan-300 uppercase">Suggest</span>
         <span class="text-[10px] text-muted">

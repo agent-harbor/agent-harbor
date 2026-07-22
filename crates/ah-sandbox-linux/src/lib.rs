@@ -558,6 +558,9 @@ impl SandboxProvider for LinuxSandboxProvider {
 
 #[cfg(test)]
 mod tests {
+    // `Write` is only exercised by the Linux-gated sandbox regression test
+    // below; keep the import gated to match so non-Linux builds don't flag it.
+    #[cfg(target_os = "linux")]
     use std::io::Write;
 
     use super::*;
