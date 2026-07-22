@@ -485,6 +485,17 @@ The AH website gains an **Extras Marketplace** to publish, browse, and
 install Extras. Design borrows the deferred adapter-marketplace framing
 (distribution, signing, capability auditing, dispute resolution) and:
 
+- **OSS vs Commercial.** The marketplace **framework** — browse/search,
+  Extra detail, install + enable/disable of free & OSS Extras, the
+  schema-driven options editor, the per-scope default editors, the launch
+  toggle, the disabled card, and self-hosted-admin catalog management — is
+  **OSS-available** in the WebUI (single-tenant tenant-zero). Only the
+  **paid-Extra purchase/entitlement flow** and the **multi-tenant admin**
+  (managing enablement/options/defaults and offered catalogs for tenants
+  other than the local one) are **commercial-gated**. The definitive WebUI
+  surface, endpoint, and gating spec is
+  [Extras-Marketplace-WebUI.md](./Extras-Marketplace-WebUI.md).
+
 - **Publishing an Extra outward is gated by `publication.approve`**
   ([Organizational-Context](./Organizational-Context.md)); org-internal
   Extras live in the versioned `.ah/org/` set.
@@ -686,6 +697,7 @@ netns) closes that gap and is the ultimate hardening step.
 ## Cross-References
 
 - [Extras.milestones.org](./Extras.milestones.org) — the implementation plan (EX0–EX17; the EX10–EX17 corrective series renders this unified model).
+- [Extras-Marketplace-WebUI.md](./Extras-Marketplace-WebUI.md) — the definitive WebUI Marketplace surface spec (screens, endpoints, schema-driven forms, and the OSS/commercial gating boundary).
 - [Plugin-Framework.md](./Plugin-Framework.md) — the UI plugins folded into `[[ui_plugins]]`; its per-`(tenant, plugin)` enablement is replaced by the database-backed enablement here.
 - [Credentials-Management.md](./Credentials-Management.md), [Platform-Login-and-Credential-Sync.md](./Platform-Login-and-Credential-Sync.md) — the vault this reuses.
 - [Configuration.md](./Configuration.md) — the layering + monotonic policy floor.
