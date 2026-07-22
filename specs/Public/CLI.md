@@ -2270,8 +2270,8 @@ DESCRIPTION
   files + MCP servers + plugins + the credentials they require) AND workspace UI
   surfaces (`[[ui_plugins]]`), translated to each agent's native format at launch
   and synced to the executor the agent runs on. Enablement and per-extra options
-  are ordinary configuration — the `extras.enabled.<name>` and
-  `extras.options.<name>.<key>` keys of the `extras` config fragment, sourced
+  are ordinary configuration — the `extras.<name>.enabled` and
+  `extras.<name>.options.<key>` keys of the `extras` config fragment, sourced
   across the database scopes (tenant / team / workspace / repo) and the
   config-file layers and merged by the general configuration engine. Because the
   keys are per-extra, the effective default set is the union of the scopes'
@@ -2291,9 +2291,11 @@ SUBCOMMANDS
                                 MCP servers, plugins, UI plugins, required
                                 credentials, the `[[options]]` schema, declared
                                 capabilities, `affects_sessions`, and — when the
-                                Extra is disabled — its `remediation_md`.
+                                Extra is disabled — its remediation (the
+                                `remediation-file` markdown when set, else the
+                                inline `remediation` string).
   add <NAME> [--from <PATH>]    Enable an Extra by setting
-                                `extras.enabled.<NAME> = true` in the `extras`
+                                `extras.<NAME>.enabled = true` in the `extras`
                                 fragment at the chosen scope (`--scope
                                 <tenant|team|workspace|repo>`, default `tenant`).
                                 `--from <PATH>` adds from a local file/directory
@@ -2301,11 +2303,11 @@ SUBCOMMANDS
                                 to). Repo-scope enablement propagates to every
                                 workspace that includes the repo.
   remove <NAME>                 Disable an Extra by clearing/setting
-                                `extras.enabled.<NAME>` in the `extras` fragment
+                                `extras.<NAME>.enabled` in the `extras` fragment
                                 at the chosen scope (`--scope
                                 <tenant|team|workspace|repo>`, default `tenant`).
   options <NAME> --set KEY=VALUE [--scope <tenant|team|workspace|repo>]
-                                Write the `extras.options.<NAME>.<KEY>` keys into
+                                Write the `extras.<NAME>.options.<KEY>` keys into
                                 the `extras` fragment at a scope (via the config
                                 system / fragment projection). Keys and value
                                 types are validated against the manifest's
@@ -6718,7 +6720,7 @@ COMMON OPTIONS
                           Add a named session-affecting Extra for this launch
                           (repeatable), on top of the union of the tenant / team /
                           workspace / repo enabled Extras (the merged
-                          `extras.enabled.*` keys). An optional
+                          `extras.*.enabled` keys). An optional
                           `:key=value` (repeatable per Extra) sets a per-task
                           option value, layered over the resolved scope options
                           for this one task and validated against the manifest's

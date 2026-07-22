@@ -146,7 +146,7 @@ option values at the chosen scope via `PUT /api/v1/extras/{name}/options`.
 - A **scope picker** (`tenant` / `team` / `workspace` / `repo`) selects which
   enabled set is being edited. The editor toggles Extras into or out of that
   scope's enabled set and edits their per-scope option overrides, writing the
-  `extras.enabled.<name>` (and `extras.options.<name>.<key>`) keys of the `extras`
+  `extras.<name>.enabled` (and `extras.<name>.options.<key>`) keys of the `extras`
   config fragment via `PUT /api/v1/extras/defaults`.
 - Repository-scope enablement propagates to every workspace that includes the
   repo; the effective default for a task is the union of the tenant / team /
@@ -167,8 +167,9 @@ When an admin removes an offered Extra, dependent enablement rows transition to
 `state = disabled` (retained, not deleted). The WebUI renders the Extra as a
 **disabled card**: a session-affecting disabled Extra is shown greyed and is
 never injected; a `[[ui_plugins]]` disabled Extra renders the card **in place of
-its live surface**, displaying the admin-supplied `remediation_md` (rendered
-markdown) so the user sees what to do rather than a broken panel.
+its live surface**, displaying the admin-supplied remediation — the
+`remediationFile` markdown when set, else the inline `remediation` string — so the
+user sees what to do rather than a broken panel.
 
 ## References
 

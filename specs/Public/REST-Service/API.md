@@ -689,7 +689,7 @@ Notes:
 
   - Each `with` entry is a structured `{ name, version?, options? }` (not a bare name), so a per-task option map layers over the resolved scope options for that one task. `without` entries are bare names and always win over a simultaneous `with`.
   - `roles.<role>` carries a per-role `{ with, without }` selection for a session-loop sub-agent (`planning` / `implementation` / `reviewer` / …) or a review role; each role's effective set is `UNION(task session-affecting set, role set)` minus the role's `without`. Only `affects_sessions = true` Extras are eligible per-role.
-  - The server resolves the effective set from the merged `extras.enabled.*` keys (the union of the tenant / team / workspace / repo enabled Extras by construction, with fragment `enforced` pins applied during the merge) → these overrides → the paid-SKU entitlement gate + disabled-state clamp. An Extra whose merged `extras.disabled.<name>` key is `true` is excluded and surfaced with its `extras.remediation-md.<name>` rather than injected.
+  - The server resolves the effective set from the merged `extras.*.enabled` keys (the union of the tenant / team / workspace / repo enabled Extras by construction, with fragment `enforced` pins applied during the merge) → these overrides → the paid-SKU entitlement gate + disabled-state clamp. An Extra whose merged `extras.<name>.disabled` key is `true` is excluded and surfaced with its remediation (`extras.<name>.remediation-file` markdown when set, else the inline `extras.<name>.remediation` string) rather than injected.
 
 - `output` is a required field that configures agent output behavior. See [Output-Modes.md](../Output-Modes.md) for the full definition of each option; this request accepts the following JSON fields:
   - `format`: one of `"text"`, `"basic-text"`, `"json"`, `"stream-json"` (default: `"text"`).
@@ -4104,14 +4104,15 @@ The first-run onboarding flow lives under `/api/onboard/*` (note: **outside** th
 Manage [Extras](../Extras.md) — the unified add-on unit bundling agent-affecting
 pieces (skills / MCP servers / credentials / agent plugins) and workspace UI
 surfaces (`[[ui_plugins]]`). Enablement and per-extra options are ordinary
-configuration — the `extras.enabled.<name>` and `extras.options.<name>.<key>` keys
+configuration — the `extras.<name>.enabled` and `extras.<name>.options.<key>` keys
 of the `extras` config fragment across the `tenant` | `team` | `workspace` |
 `repo` scopes, merged by the general configuration engine (grants enforced by the
 fragment's `enforced` pins). This surface edits those fragment keys and is the
 REST projection the CLI, WebUI, and Marketplace share; it aligns with how the
 reform edits fragments. Disabled/remediation state is configuration too — the
-`extras.disabled.<name>` / `extras.disabled-reason.<name>` /
-`extras.remediation-md.<name>` keys of the same `extras` fragment (set and pinned
+`extras.<name>.disabled` / `extras.<name>.disabled-reason` /
+`extras.<name>.remediation` (inline message string) / `extras.<name>.remediation-file`
+(file reference) keys of the same `extras` fragment (set and pinned
 by an admin removal), surfaced here from the merged configuration.
 
 - `GET /api/v1/extras` → list the offered Extras and their enablement state for
@@ -4138,15 +4139,19 @@ by an admin removal), surfaced here from the merged configuration.
         "affectsSessions": false,
         "state": "disabled",
         "disabledReason": "Removed from the offered catalog on 2026-07-20.",
-        "remediationMd": "Navigate to https://example.com/extras/repo-stats to install the replacement Extra."
+        "remediation": "Navigate to https://example.com/extras/repo-stats to install the replacement Extra.",
+        "remediationFile": "ah-db://acme/old-metrics"
       }
     ]
   }
   ```
 
   - `state` is `enabled` or `disabled`. A `disabled` entry carries
-    `disabledReason` + `remediationMd` (rendered on the disabled card / by `ah
-extras info`) and is never silently omitted.
+    `disabledReason` plus the remediation pair — an inline `remediation` message
+    string and/or a `remediationFile` file reference (an `ah-db://$org|$team/<name>`
+    virtual file, an `ah-lib://<path>` asset, or a repo-relative path). The disabled
+    card / `ah extras info` renders the `remediationFile` markdown when set, else the
+    inline `remediation` string; the entry is never silently omitted.
   - `affectsSessions` is the derived classification: session-affecting Extras
     are selectable per-task and per-role; a `[[ui_plugins]]`-only Extra
     (`affectsSessions: false`) resolves per-`(tenant, workspace)` and is
@@ -4155,7 +4160,8 @@ extras info`) and is never silently omitted.
 - `GET /api/v1/extras/{name}` → the Extra's full manifest projection: `title`,
   `readme`, `skills`, `mcpServers`, `plugins`, `uiPlugins`, required
   `credentials` (with scopes), the `[[options]]` schema, declared capabilities,
-  `affectsSessions`, `supersededBy`, and — when disabled — `remediationMd`. This
+  `affectsSessions`, `supersededBy`, and — when disabled — `remediation` /
+  `remediationFile`. This
   is the schema the settings/launch **options dialogs** render as the product's
   first schema-driven form.
 
@@ -4164,7 +4170,7 @@ extras info`) and is never silently omitted.
   type), and `required`.
 
 - `PUT /api/v1/extras/{name}/options?scope=<tenant|team|workspace|repo>` → set the
-  per-extra option values at a scope, writing the `extras.options.{name}.<key>`
+  per-extra option values at a scope, writing the `extras.{name}.options.<key>`
   keys into the `extras` fragment at that scope. A `secret-ref` option value names
   a vault credential rather than a plaintext value.
 
@@ -4176,7 +4182,7 @@ extras info`) and is never silently omitted.
 
 - `GET /api/v1/extras/defaults?scope=<tenant|team|workspace|repo>[&workspaceId=…|&repoId=…]`
   and `PUT /api/v1/extras/defaults` → read and edit the per-scope enabled set. A
-  `PUT` sets or clears the `extras.enabled.{name}` keys in the scope's `extras`
+  `PUT` sets or clears the `extras.{name}.enabled` keys in the scope's `extras`
   fragment and may carry option overrides:
 
   ```json
@@ -4205,7 +4211,12 @@ inspected):
     { "name": "figma-wireframing", "version": "1.0.0", "source": "repo-fragment", "options": {} }
   ],
   "excluded": [
-    { "name": "old-metrics", "reason": "disabled", "remediationMd": "…" },
+    {
+      "name": "old-metrics",
+      "reason": "disabled",
+      "remediation": "…",
+      "remediationFile": "ah-db://acme/old-metrics"
+    },
     { "name": "priv-egress", "reason": "policy-pin" },
     { "name": "paid-thing", "reason": "not-entitled" }
   ]
@@ -4254,7 +4265,8 @@ not a marketplace-specific RPC.
           {
             "name": "old-metrics",
             "reason": "removed-from-catalog",
-            "remediationMd": "Navigate to https://example.com/extras/repo-stats to install the replacement Extra."
+            "remediation": "Navigate to https://example.com/extras/repo-stats to install the replacement Extra.",
+            "remediationFile": "ah-db://acme/old-metrics"
           }
         ]
       }
@@ -4267,7 +4279,8 @@ not a marketplace-specific RPC.
     offered set, returning the offered-catalog `added` / `removed` diff versus
     the previous snapshot. A `removed` in-use Extra drives the removal → disabled
     flow: dependent enablement rows transition to `state = disabled` (retained,
-    not deleted) with an admin-supplied `remediationMd` — reported under
+    not deleted) with the admin-supplied `remediation` (inline string) and/or
+    `remediationFile` (file reference) — reported under
     `disabled` — so a session in progress is never silently broken.
 
 ### Authentication Examples
