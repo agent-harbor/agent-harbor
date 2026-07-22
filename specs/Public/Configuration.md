@@ -30,7 +30,7 @@ Paths are illustrative; the CLI prints the exact search order in `ah config --ex
 
 The `AH_HOME` environment variable can override the default user configuration and data directory locations. When set, it changes the user configuration file to `$AH_HOME/config.toml` and the local SQLite database to `$AH_HOME/state.db` (see [State-Persistence.md](State-Persistence.md)).
 
-### Admin‑enforced values
+### Admin-enforced values
 
 Enterprise deployments may enforce specific keys at the System scope. Enforced values are read‑only to lower scopes. The CLI surfaces enforcement in `ah config <key> --explain` output and prevents writes with a clear error. See the initial rationale in [Configuration](../Initial-Developer-Input/Configuration.md).
 
@@ -185,7 +185,7 @@ Rules:
 - **Relationship to security-critical keys.** Pins are a general capability;
   the [security-critical monotonic floor](#security-critical-keys-and-the-monotonic-policy-floor)
   is a stricter, value-clamping discipline that additionally constrains
-  *untrusted* scopes to only ever **narrow** a small set of security keys. The
+  _untrusted_ scopes to only ever **narrow** a small set of security keys. The
   two compose: a security-critical key is both floor-clamped and, when a trusted
   layer pins it, non-overridable.
 
@@ -221,7 +221,7 @@ The database contributes three layers, positioned in the precedence order in
   override a repository's committed defaults without a commit; when a database
   repo value conflicts with the in-tree repo value, the database value wins but
   the conflict is **surfaced as a warning** in the UI and in `ah config
-  <key> --explain` (see [Conflict warnings](#conflict-warnings-database-repo-vs-in-tree-repo)).
+<key> --explain` (see [Conflict warnings](#conflict-warnings-database-repo-vs-in-tree-repo)).
 
 As with any layer, a database layer may **pin** keys it sets
 ([Non-overridable pins](#non-overridable-pins-generalized)); the org/team
@@ -585,44 +585,66 @@ backend — an implementation detail behind the named-bundle contract.
 
 ### `[extras]` Section
 
-Default [Extras](Extras.md) declared as a config-layer set, mirroring
-`[bundles.<name>]` and resolved like `manager.auto-answer`:
+[Extras](Extras.md) enablement and options are ordinary configuration, expressed
+as **per-extra keys** rather than an array and sourced from the `extras` named
+[fragment](#named-fragments) across the database scopes and the config-file
+layers, merged by the general source-agnostic engine:
 
 ```toml
 # .agents/config.toml (repo scope) — applies to every workspace including this repo
-[extras]
-default = ["figma-wireframing", "spec-review"]
+[extras.enabled]
+figma-wireframing = true
+spec-review = true
+
+[extras.options.repo-stats]
+project = "storefront"
+window  = "90d"
 ```
 
-- `extras.default`: an **array of Extra references** (`name[@version]`) forming
-  the scope's default set. An Extra bundles skill files, MCP servers, plugins,
-  the credentials those pieces require, and workspace UI surfaces
-  (`[[ui_plugins]]`), translated to each agent's native format at launch.
+- `extras.enabled.<name>` (`true` | `false`): enablement of one Extra. An Extra
+  bundles skill files, MCP servers, plugins, the credentials those pieces require,
+  and workspace UI surfaces (`[[ui_plugins]]`), translated to each agent's native
+  format at launch.
+- `extras.options.<name>.<key>`: a user-settable option value for one Extra,
+  interpolated into the Extra's pieces via `${options.<key>}`. A `secret-ref`
+  option resolves through the **vault**, never a plaintext value.
 
-**Config layer vs. the authoritative database.** Enablement, per-extra options,
-and per-scope defaults are **authoritative in the database** when present — the
-`tenant_extras`, `workspace_extra_defaults`, and `repo_extra_defaults` tables
+**Sourced from the `extras` fragment across scopes.** The same keys live in the
+[database configuration source](#database-configuration-source) as the `extras`
+fragment at each scope (`tenant` | `team` | `workspace` | `repo`) and in the
+config-file layers. The general engine merges them with no Extras-specific merge
+logic:
+
+- Because the keys are **per-extra** and namespace-disjoint, the effective
+  default set is the UNION of every scope's enabled Extras **by construction** —
+  different scopes enabling different Extras simply accumulate under the standard
+  merge; there is no bespoke union-of-three pass.
+- A conflict on the **same** Extra (one scope `true`, another `false`) resolves by
+  the normal [layer precedence](#configuration-layers-and-precedence). A database
+  repo `extras` fragment sits above the in-tree repo scope, so a database-repo vs
+  in-tree disagreement resolves database-wins and is surfaced as a
+  [warning](#conflict-warnings-database-repo-vs-in-tree-repo) in `ah config
+<key> --explain`.
+
+**Grants via pins.** Extra grants carry code execution, network egress, and
+secret access, so they are **security-critical**. A tenant/team admin **mandates**
+an Extra by pinning `extras.enabled.<name> = true` (or **forbids** it with a
+pinned `false`) via the `extras` fragment's `enforced` array
+([Non-overridable pins](#non-overridable-pins-generalized)); the pin cannot be
+overridden by a higher-precedence layer. A developer pin can constrain their own
+agents. This replaces the former bespoke monotonic-floor reconciliation for
+Extras — the general merge engine plus pins subsume it. Per-task
+`--with`/`--without` (and their REST/per-role equivalents) apply **after** the
+config layers merge, exactly as `manager.auto-answer` resolves after merge.
+
+**Disabled state is consulted but is NOT configuration.** An Extra's
+disabled/remediation state is runtime operational state (driven by admin removal +
+catalog reload, not user-authored config), so it lives in a slim
+`extra_disabled_state` operational table
 (see [Proposed-Database-Schema.md](Proposed-Database-Schema.md) and
-[Extras.md → Database-Backed Enablement](Extras.md)). The config-file `[extras]
-default` layers remain the **OSS-local and bootstrap expression** of enablement:
-
-- The **effective default set** is `UNION(tenant defaults, workspace defaults,
-repo defaults)` — the three database scopes contribute additively, not a single
-  winning layer.
-- The config-layer `[extras] default` **seeds** a scope's set only when **no
-  database rows exist** for that scope (the OSS-local / hosted-bootstrap path).
-- The database is authoritative when present: a config file **never** re-enables
-  a database-authoritative `disabled` Extra, nor overrides a floor decision.
-
-Extra grants carry code execution, network egress, and secret access, so they
-are **security-critical** and obey the **monotonic policy floor** (see
-[Security-critical keys and the monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor))
-regardless of source: a lower-trust scope (a repo's `.agents/config.toml`) may
-_add_ a repo-appropriate Extra or _remove_ one, but must not silently grant
-itself a privileged Extra the user/org floor withholds. Removals and narrowing
-always win. Per-task `--with`/`--without` (and their REST/per-role equivalents)
-apply **after** the config layers merge and the database union resolves, exactly
-as `manager.auto-answer` resolves after merge.
+[Extras.md → Enablement Resolution](Extras.md)) that the resolver consults
+**alongside** the merged configuration to exclude disabled Extras and surface
+their remediation — it is not part of the `config_fragments` merge.
 
 Review roles carry their own Extra sets via the `extras` / `with` / `without`
 fields on a `[[review_agents]]` entry; a role's effective set is `UNION(task

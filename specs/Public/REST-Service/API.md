@@ -689,7 +689,7 @@ Notes:
 
   - Each `with` entry is a structured `{ name, version?, options? }` (not a bare name), so a per-task option map layers over the resolved scope options for that one task. `without` entries are bare names and always win over a simultaneous `with`.
   - `roles.<role>` carries a per-role `{ with, without }` selection for a session-loop sub-agent (`planning` / `implementation` / `reviewer` / …) or a review role; each role's effective set is `UNION(task session-affecting set, role set)` minus the role's `without`. Only `affects_sessions = true` Extras are eligible per-role.
-  - The server resolves the effective set as `UNION(tenant, workspace, repo defaults)` → these overrides → the monotonic policy floor + paid-SKU entitlement gate + disabled-state clamp. A `state = disabled` Extra is excluded and surfaced with its remediation rather than injected.
+  - The server resolves the effective set from the merged `extras.enabled.*` keys (the union of the tenant / team / workspace / repo enabled Extras by construction, with fragment `enforced` pins applied during the merge) → these overrides → the paid-SKU entitlement gate + disabled-state clamp. An Extra with an `extra_disabled_state` row is excluded and surfaced with its remediation rather than injected.
 
 - `output` is a required field that configures agent output behavior. See [Output-Modes.md](../Output-Modes.md) for the full definition of each option; this request accepts the following JSON fields:
   - `format`: one of `"text"`, `"basic-text"`, `"json"`, `"stream-json"` (default: `"text"`).
@@ -4103,10 +4103,14 @@ The first-run onboarding flow lives under `/api/onboard/*` (note: **outside** th
 
 Manage [Extras](../Extras.md) — the unified add-on unit bundling agent-affecting
 pieces (skills / MCP servers / credentials / agent plugins) and workspace UI
-surfaces (`[[ui_plugins]]`). Enablement, per-extra options, and per-scope
-defaults are authoritative in the database (`tenant_extras`,
-`workspace_extra_defaults`, `repo_extra_defaults`); this surface is the REST
-projection the CLI, WebUI, and Marketplace share.
+surfaces (`[[ui_plugins]]`). Enablement and per-extra options are ordinary
+configuration — the `extras.enabled.<name>` and `extras.options.<name>.<key>` keys
+of the `extras` config fragment across the `tenant` | `team` | `workspace` |
+`repo` scopes, merged by the general configuration engine (grants enforced by the
+fragment's `enforced` pins). This surface edits those fragment keys and is the
+REST projection the CLI, WebUI, and Marketplace share; it aligns with how the
+reform edits fragments. Disabled/remediation state is surfaced from the separate
+`extra_disabled_state` operational table, not from configuration.
 
 - `GET /api/v1/extras` → list the offered Extras and their enablement state for
   the caller's effective scopes.
@@ -4157,11 +4161,10 @@ extras info`) and is never silently omitted.
   `enum` | `secret-ref`), `label`, `description`, `default`, `enum` (for the enum
   type), and `required`.
 
-- `PUT /api/v1/extras/{name}/options?scope=<tenant|workspace|repo>` → set the
-  stored per-extra option values at a scope, writing `tenant_extras.options` /
-  `workspace_extra_defaults.options` / `repo_extra_defaults.options`. A
-  `secret-ref` option value names a vault credential rather than a plaintext
-  value.
+- `PUT /api/v1/extras/{name}/options?scope=<tenant|team|workspace|repo>` → set the
+  per-extra option values at a scope, writing the `extras.options.{name}.<key>`
+  keys into the `extras` fragment at that scope. A `secret-ref` option value names
+  a vault credential rather than a plaintext value.
 
   Request:
 
@@ -4169,10 +4172,10 @@ extras info`) and is never silently omitted.
   { "options": { "project": "storefront", "window": "90d" } }
   ```
 
-- `GET /api/v1/extras/defaults?scope=<tenant|workspace|repo>[&workspaceId=…|&repoId=…]`
-  and `PUT /api/v1/extras/defaults` → read and edit the per-scope **default
-  set**. A `PUT` adds or removes an Extra from the scope's default set and may
-  carry its option overrides:
+- `GET /api/v1/extras/defaults?scope=<tenant|team|workspace|repo>[&workspaceId=…|&repoId=…]`
+  and `PUT /api/v1/extras/defaults` → read and edit the per-scope enabled set. A
+  `PUT` sets or clears the `extras.enabled.{name}` keys in the scope's `extras`
+  fragment and may carry option overrides:
 
   ```json
   {
@@ -4197,11 +4200,11 @@ inspected):
 ```json
 {
   "effectiveExtras": [
-    { "name": "figma-wireframing", "version": "1.0.0", "source": "repo-default", "options": {} }
+    { "name": "figma-wireframing", "version": "1.0.0", "source": "repo-fragment", "options": {} }
   ],
   "excluded": [
     { "name": "old-metrics", "reason": "disabled", "remediationMd": "…" },
-    { "name": "priv-egress", "reason": "policy-floor" },
+    { "name": "priv-egress", "reason": "policy-pin" },
     { "name": "paid-thing", "reason": "not-entitled" }
   ]
 }

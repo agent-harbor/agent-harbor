@@ -180,12 +180,14 @@ renders one control per `[[options]]` entry:
   ([Credentials-Management](./Credentials-Management.md)): it lets the user
   pick an existing sealed credential (or launch the add-credential flow) and
   stores the **reference**, so an option can name a secret without the secret
-  ever entering config or the database.
-- **Scope picker.** A `tenant` / `workspace` / `repo` selector chooses which
-  stored option set is edited. Saving writes
-  `PUT /api/v1/extras/{name}/options?scope=<tenant|workspace|repo>` with an
-  `{ "options": { … } }` body, targeting `tenant_extras.options` /
-  `workspace_extra_defaults.options` / `repo_extra_defaults.options`.
+  ever entering configuration (secrets are excluded from the reform's virtual
+  files — the vault is the only source).
+- **Scope picker.** A `tenant` / `team` / `workspace` / `repo` selector chooses
+  which stored option set is edited. Saving writes
+  `PUT /api/v1/extras/{name}/options?scope=<tenant|team|workspace|repo>` with an
+  `{ "options": { … } }` body, which the config-fragment projection writes as the
+  `extras.options.{name}.<key>` keys of the `extras`
+  [fragment](./Configuration.md#named-fragments) at that scope.
 - **REST.** `GET /api/v1/extras/{name}` (schema + current values);
   `PUT /api/v1/extras/{name}/options?scope=…` (save).
 - **Status.** OSS. The schema-driven form and its scope picker are the OSS
@@ -199,20 +201,22 @@ renders one control per `[[options]]` entry:
 
 ### Per-Workspace / Per-Repository Default Editors
 
-- **User action.** Toggle Extras into or out of a scope's **default set** and
+- **User action.** Toggle Extras into or out of a scope's **enabled set** and
   edit their per-scope option overrides. A **scope picker**
-  (`tenant` / `workspace` / `repo`) selects the target; the editor also shows
-  the **tenant-wide default**, and surfaces the computed **effective** set.
-- **REST.** `GET /api/v1/extras/defaults?scope=<tenant|workspace|repo>[&workspaceId=…|&repoId=…]`
-  (read a scope's default set) and `PUT /api/v1/extras/defaults` (add/remove
+  (`tenant` / `team` / `workspace` / `repo`) selects the target; the editor also
+  shows the **tenant-wide default**, and surfaces the computed **effective** set.
+- **REST.** `GET /api/v1/extras/defaults?scope=<tenant|team|workspace|repo>[&workspaceId=…|&repoId=…]`
+  (read a scope's enabled set) and `PUT /api/v1/extras/defaults` (add/remove
   with optional option overrides, e.g.
   `{ "scope": "repo", "repoId": 42, "add": [{ "name": "figma-wireframing" }], "remove": ["legacy-linter"] }`).
-  Writes land in the database `tenant_extras` / `workspace_extra_defaults` /
-  `repo_extra_defaults` rows.
-- **Data shown.** Per scope: the enabled default set and each Extra's option
-  overrides; and the **effective default** presented to the user as
-  `UNION(tenant, workspace, repo)` — the three scopes contribute additively,
-  and repo-scope defaults propagate to every workspace that includes the repo.
+  Writes go through the config-fragment projection, setting/clearing the
+  `extras.enabled.<name>` keys (and any `extras.options.<name>.<key>` overrides)
+  of the `extras` fragment at that scope.
+- **Data shown.** Per scope: the enabled set and each Extra's option
+  overrides; and the **effective default** presented to the user as the UNION of
+  the `tenant` / `team` / `workspace` / `repo` enabled Extras — the scopes
+  contribute additively (a union by construction of the per-extra keys), and
+  repo-scope enablement propagates to every workspace that includes the repo.
 - **Status.** OSS for the local tenant-zero, its workspaces, and its repos.
   Editing defaults for **another tenant** (or curating per-tenant offered
   catalogs) is commercial multi-tenant admin.
@@ -252,7 +256,9 @@ renders one control per `[[options]]` entry:
   the offered catalog — never a silently broken surface.
 - **REST.** Populated from the `state = disabled` entries of
   `GET /api/v1/extras` (and `GET /api/v1/extras/{name}`), which carry
-  `disabledReason` + `remediationMd`.
+  `disabledReason` + `remediationMd`. `state` is a runtime projection of the
+  `extra_disabled_state` operational table (not the `extras` config fragment);
+  the resolver consults it alongside the merged configuration.
 - **Data shown.** The Extra rendered as a **disabled card** displaying the
   admin-supplied `remediation_md` (rendered markdown) and the `disabled_reason`.
   A session-affecting disabled Extra is shown greyed and is **never injected**
@@ -277,7 +283,7 @@ renders one control per `[[options]]` entry:
   the new catalog via `GET /api/v1/marketplace/extras`.
 - **Data shown.** The offered-set editor, a **Reload** action, and the reload
   result: the refreshed catalog, the `added` / `removed` diff, and the list of
-  enablement rows transitioned to `state = disabled` (with their
+  Extras a `removed` entry drove into `extra_disabled_state` (with their
   `remediationMd`).
 - **Status.** OSS for the **self-hosted admin managing the local
   tenant-zero** — the offered-set curation and the config reload are OSS.
@@ -370,9 +376,10 @@ gating primitives:
   the OSS schema, and is intentionally out of scope for the OSS framework.
 - **Enablement via defaults.** The Extras REST surface has no dedicated
   enable/disable verb; enablement is recorded by adding/removing an Extra from
-  a scope's default set (`PUT /api/v1/extras/defaults`), consistent with
-  Extras.md's database-backed enablement. The install POST lands the artifacts;
-  the default-set PUT records the enablement row.
+  a scope's enabled set (`PUT /api/v1/extras/defaults`), which sets/clears the
+  `extras.enabled.<name>` key in the `extras` config fragment, consistent with
+  Extras.md's fragment-backed enablement. The install POST lands the artifacts;
+  the default-set PUT writes the enablement key.
 - **`affects_sessions` vs `affectsSessions`.** The manifest field is
   `affects_sessions` (Extras.md); its REST projection is `affectsSessions`
   (API.md). Both spellings are used above in their respective contexts and are
@@ -381,7 +388,8 @@ gating primitives:
 ## Cross-References
 
 - [Extras.md](./Extras.md) — the unified Extra model (superset `extra.toml`,
-  database-backed enablement, UNION-of-three resolution, disabled + remediation).
+  the `extras` config fragment for enablement/options, union-by-construction
+  resolution, disabled + remediation).
 - [Plugin-Framework.md](./Plugin-Framework.md) — the UI plugins bundled via
   `[[ui_plugins]]` (`panel` / `inbox-item` / `slot` OSS; `activity-feed`
   commercial).
@@ -390,5 +398,5 @@ gating primitives:
 - [Feature-Catalog-WebUI.md](./Feature-Catalog-WebUI.md) — the WebUI feature
   framing; its "Extras & Marketplace (WebUI)" section points here as the
   definitive UI source.
-- [Configuration.md](./Configuration.md) — the config layering and monotonic
-  policy floor the resolution clamps against.
+- [Configuration.md](./Configuration.md) — the config layering, the `extras`
+  fragment, and the universal pins the enablement is governed by.

@@ -388,11 +388,11 @@ The settings dialog uses tabs to organize configuration options:
 - **Extras Management** (see [Extras.md](Extras.md)): the persistent per-scope
   Extra configuration (distinct from the per-task toggles in the Advanced Launch
   Options modal):
-  - **Default Set Editor with Scope Picker**: A `tenant` / `workspace` / `repo`
-    scope picker plus a checklist of the offered Extras enabled as that scope's
-    default. Edits write the database default rows (`tenant_extras` /
-    `workspace_extra_defaults` / `repo_extra_defaults`); repo-scope defaults
-    propagate to every workspace including the repo.
+  - **Default Set Editor with Scope Picker**: A `tenant` / `team` / `workspace` /
+    `repo` scope picker plus a checklist of the offered Extras enabled at that
+    scope. Edits write the `extras.enabled.<name>` keys of the `extras` config
+    fragment; repo-scope enablement propagates to every workspace including the
+    repo.
   - **Per-Extra Options Editor**: A **schema-driven form** rendered from the
     selected Extra's `[[options]]` schema, writing the stored option values at
     the chosen scope; a `secret-ref` option resolves to a vault credential.
