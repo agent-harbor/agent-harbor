@@ -2228,6 +2228,12 @@
               }
             ]
           },
+          "org_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "output": {
             "$ref": "#/components/schemas/OutputConfig",
             "description": "Output configuration for the task execution (required)\n\nControls TUI style (animated/basic), output format (text/json/stream-json),\nand output flavor (native/ah)."
@@ -2317,12 +2323,6 @@
                 "$ref": "#/components/schemas/TaskExecutorRequest",
                 "description": "Task executor configuration for selecting execution mode.\n\nControls whether the task is executed directly (native) or via the\nAgent Harbor long-horizon loop driver (agent-harbor).\n\nDefaults to `native` for REST API clients. GUI clients should explicitly\nset this to `agent-harbor` for orchestrated execution.\n\nExample:\n```json\n{\n  \"taskExecutor\": {\n    \"engine\": \"agent-harbor\",\n    \"nodejsInterpreter\": \"electron\"\n  }\n}\n```"
               }
-            ]
-          },
-          "tenant_id": {
-            "type": [
-              "string",
-              "null"
             ]
           },
           "webhooks": {
@@ -2947,7 +2947,7 @@
       },
       "Executor": {
         "type": "object",
-        "description": "Executor information\n\nExecutors are bound to tenants via the `tenant_id` field. This binding is\nestablished during enrollment and is immutable. Only tasks from the same\ntenant can be assigned to an executor.",
+        "description": "Executor information\n\nExecutors are bound to tenants via the `org_id` field. This binding is\nestablished during enrollment and is immutable. Only tasks from the same\ntenant can be assigned to an executor.",
         "required": [
           "id",
           "os",
@@ -2989,7 +2989,7 @@
               "string",
               "null"
             ],
-            "description": "The tenant this executor is bound to.\n\nThis is set during enrollment and cannot be changed. Task assignments\nare rejected if the task's tenant_id does not match this value.\n\n# Security\n\nThis field enforces tenant isolation at the executor level:\n- Tasks can only run on executors of the same tenant\n- Cross-tenant access attempts return 403 Forbidden\n- The value is derived from the enrollment token's tenant_id claim"
+            "description": "The tenant this executor is bound to.\n\nThis is set during enrollment and cannot be changed. Task assignments\nare rejected if the task's org_id does not match this value.\n\n# Security\n\nThis field enforces tenant isolation at the executor level:\n- Tasks can only run on executors of the same tenant\n- Cross-tenant access attempts return 403 Forbidden\n- The value is derived from the enrollment token's org_id claim"
           }
         }
       },
@@ -3749,6 +3749,12 @@
               "null"
             ]
           },
+          "org_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "page": {
             "type": [
               "integer",
@@ -3785,12 +3791,6 @@
               "null"
             ],
             "description": "Filter sessions by task ID."
-          },
-          "tenant_id": {
-            "type": [
-              "string",
-              "null"
-            ]
           }
         }
       },
@@ -7218,6 +7218,12 @@
               }
             ]
           },
+          "org_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "parentSessionIds": {
             "type": "array",
             "items": {
@@ -7275,12 +7281,6 @@
           },
           "task": {
             "$ref": "#/components/schemas/TaskInfo"
-          },
-          "tenant_id": {
-            "type": [
-              "string",
-              "null"
-            ]
           },
           "vcs": {
             "$ref": "#/components/schemas/VcsInfo"
@@ -11231,7 +11231,7 @@
         "required": [
           "id",
           "sessionId",
-          "tenantId",
+          "orgId",
           "mode",
           "scope",
           "createdAt"
@@ -11284,6 +11284,10 @@
             "$ref": "#/components/schemas/ShareMode",
             "description": "The capability mode (`view` | `suggest` | `drive`)."
           },
+          "orgId": {
+            "type": "string",
+            "description": "The owning tenant."
+          },
           "revokedAt": {
             "type": [
               "integer",
@@ -11299,10 +11303,6 @@
           "sessionId": {
             "type": "string",
             "description": "The session this grant authorizes reaching."
-          },
-          "tenantId": {
-            "type": "string",
-            "description": "The owning tenant."
           }
         }
       },
