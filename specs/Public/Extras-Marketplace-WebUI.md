@@ -39,20 +39,20 @@ capability payload every commercial flag defaults to `false`, so the guard
 degrades the commercial surface to an upgrade CTA while the OSS framework
 around it renders unchanged.
 
-| Surface                                                               | OSS \| Commercial | Gate (commercial only)                              |
-| --------------------------------------------------------------------- | ----------------- | --------------------------------------------------- |
-| Marketplace browse & search (catalog cards)                           | OSS               | —                                                   |
-| Extra detail (readme, options schema, capability audit)               | OSS               | —                                                   |
-| Install + enable/disable FREE & OSS extras                            | OSS               | —                                                   |
-| Bundled OSS UI-plugin surfaces (`panel` / `inbox-item` / `slot`)      | OSS               | —                                                   |
-| Per-extra options editor (the schema-driven form)                     | OSS               | —                                                   |
-| Per-workspace / per-repo default editors + scope picker               | OSS               | —                                                   |
-| Per-task / per-role Extras toggle in the launch dialog                | OSS               | —                                                   |
-| Disabled-extra card (renders `remediation` / `remediationFile`)       | OSS               | —                                                   |
-| Self-hosted-admin catalog management + `POST /api/v1/config/reload`   | OSS               | —                                                   |
-| **Paid-Extra purchase / entitlement flow (Stripe)**                   | Commercial        | `PlatformOnly feature="billing"`                    |
-| **Commercial-tier plugin surface (`activity-feed`)**                  | Commercial        | `experimentalPlugins` **and** `commercialAnalytics` |
-| **Multi-tenant admin (orgs ≠ local; per-org offered catalogs)** | Commercial        | `PlatformOnly feature="billing"`                    |
+| Surface                                                             | OSS \| Commercial | Gate (commercial only)                              |
+| ------------------------------------------------------------------- | ----------------- | --------------------------------------------------- |
+| Marketplace browse & search (catalog cards)                         | OSS               | —                                                   |
+| Extra detail (readme, options schema, capability audit)             | OSS               | —                                                   |
+| Install + enable/disable FREE & OSS extras                          | OSS               | —                                                   |
+| Bundled OSS UI-plugin surfaces (`panel` / `inbox-item` / `slot`)    | OSS               | —                                                   |
+| Per-extra options editor (the schema-driven form)                   | OSS               | —                                                   |
+| Per-workspace / per-repo default editors + scope picker             | OSS               | —                                                   |
+| Per-task / per-role Extras toggle in the launch dialog              | OSS               | —                                                   |
+| Disabled-extra card (renders `remediation` / `remediationFile`)     | OSS               | —                                                   |
+| Self-hosted-admin catalog management + `POST /api/v1/config/reload` | OSS               | —                                                   |
+| **Paid-Extra purchase / entitlement flow (Stripe)**                 | Commercial        | `PlatformOnly feature="billing"`                    |
+| **Commercial-tier plugin surface (`activity-feed`)**                | Commercial        | `experimentalPlugins` **and** `commercialAnalytics` |
+| **Multi-tenant admin (orgs ≠ local; per-org offered catalogs)**     | Commercial        | `PlatformOnly feature="billing"`                    |
 
 The exact `PlatformContext` capability flags are `billing` (the
 paid-purchase/entitlement and multi-tenant-admin gate), `commercialAnalytics`
@@ -360,17 +360,17 @@ gating primitives:
 
 ## REST Surface Used
 
-| Surface                             | Endpoint(s)                                                              | OSS \| Commercial                     |
-| ----------------------------------- | ------------------------------------------------------------------------ | ------------------------------------- |
-| Browse & search                     | `GET /api/v1/marketplace/extras`                                         | OSS                                   |
-| Extra detail                        | `GET /api/v1/extras/{name}`                                              | OSS                                   |
-| Enablement list / disabled cards    | `GET /api/v1/extras`                                                     | OSS                                   |
-| Install (add-from-file) + publish   | `POST /api/v1/extras`, `POST /api/v1/extras/publish`                     | OSS                                   |
+| Surface                             | Endpoint(s)                                                              | OSS \| Commercial                  |
+| ----------------------------------- | ------------------------------------------------------------------------ | ---------------------------------- |
+| Browse & search                     | `GET /api/v1/marketplace/extras`                                         | OSS                                |
+| Extra detail                        | `GET /api/v1/extras/{name}`                                              | OSS                                |
+| Enablement list / disabled cards    | `GET /api/v1/extras`                                                     | OSS                                |
+| Install (add-from-file) + publish   | `POST /api/v1/extras`, `POST /api/v1/extras/publish`                     | OSS                                |
 | Options editor (schema-driven form) | `GET /api/v1/extras/{name}`, `PUT /api/v1/extras/{name}/options?scope=…` | OSS (other-org: commercial)        |
 | Default editors + scope picker      | `GET /api/v1/extras/defaults?scope=…`, `PUT /api/v1/extras/defaults`     | OSS (other-org: commercial)        |
-| Launch dialog (per-task / per-role) | `CreateTaskRequest.extras` (`ExtrasRequest`) on `POST /api/v1/tasks`     | OSS                                   |
+| Launch dialog (per-task / per-role) | `CreateTaskRequest.extras` (`ExtrasRequest`) on `POST /api/v1/tasks`     | OSS                                |
 | Admin catalog management            | `POST /api/v1/config/reload` (`{ "subsystems": ["marketplace"] }`)       | OSS (per-org catalogs: commercial) |
-| Paid-Extra purchase / entitlement   | Stripe Checkout redirect + `extra_entitlements` (commercial edition)     | Commercial (`billing`)                |
+| Paid-Extra purchase / entitlement   | Stripe Checkout redirect + `extra_entitlements` (commercial edition)     | Commercial (`billing`)             |
 
 ## Reconciliation Notes
 
