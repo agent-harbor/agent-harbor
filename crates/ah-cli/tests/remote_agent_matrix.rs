@@ -5276,6 +5276,23 @@ fn native_agent_provider_env(
     env
 }
 
+/// Pin the executable that passed the native cell's availability pre-flight.
+/// This must be applied to the `ah agent start` *process* environment because
+/// each production agent resolves its binary before `config.env_vars` are copied
+/// to the eventual child command.
+fn native_agent_binary_override(agent: AgentType) -> Option<(String, String)> {
+    let name = match agent {
+        AgentType::Grok => "AH_GROK_BINARY",
+        AgentType::Qwen => "AH_QWEN_BINARY",
+        AgentType::Amp => "AH_AMP_BINARY",
+        AgentType::Gemini => "AH_GEMINI_BINARY",
+        AgentType::CursorCli => "AH_CURSOR_BINARY",
+        _ => return None,
+    };
+    let path = agent.resolve_binary()?;
+    Some((name.to_string(), path.to_string_lossy().into_owned()))
+}
+
 /// Drive a REAL third-party agent through the **full production NATIVE `ah ssh`
 /// launch path** — NO `--acp-agent-cmd` — over an in-place `RemoteSession`:
 ///
@@ -5380,6 +5397,13 @@ fn run_native_real_agent_recorded(
     child_env.extend(request_capture_process_env(
         agent, proxy_port, out_dir, session_id,
     ));
+    // The production resolver may intentionally prefer a user-local install over
+    // PATH. A test cell must nevertheless launch the exact binary it pre-flighted,
+    // otherwise it can validate a Nix-wrapped executable and then switch to an
+    // incompatible upstream dynamic binary in the nested process.
+    if let Some(binary_override) = native_agent_binary_override(agent) {
+        child_env.push(binary_override);
+    }
     child_env.extend(interpose_env.iter().cloned());
 
     let mut cmd = Command::new(&ah);
