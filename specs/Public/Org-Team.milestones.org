@@ -26,42 +26,69 @@
 
 ** OT1: Org/team schema (teams, team_members, team_id sub-scope)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Add a `teams` table (dual-authored SQLite + Postgres twin + platform
+    - [X] Add a `teams` table (dual-authored SQLite + Postgres twin + platform
       schema) `(id, org_id → orgs(id), name, slug, status, created_at, …)`,
       `UNIQUE(org_id, slug)`; a team belongs to exactly one org (no re-parenting).
-    - [ ] Add a general `team_members` relation `(id, team_id → teams(id), org_id
+      (Migration `20260723000002_add_teams_and_team_id` (SQLite + postgres twin) +
+      the platform `schema/sqlite.sql` + `schema/postgres.sql` authoritative twins,
+      placed after `org_members`.)
+    - [X] Add a general `team_members` relation `(id, team_id → teams(id), org_id
       denormalized, user_id → users(id), role, status, …)`, partial-unique
       `(team_id, user_id) WHERE status='active'` — modeled on `org_members`,
-      distinct from the crypto-only `vault_team_members` (whose `team_id` FKs to
-      `teams(id)`).
-    - [ ] Add a nullable `team_id` sub-scope column (NULL ⇒ org-level) to the
+      distinct from the crypto-only `vault_team_members`.
+      (NOTE: the `vault_team_members.team_id → teams(id)` FK is DEFERRED to OT3 —
+      the credential-vault store currently inserts free-form `team_id` values
+      (its tests use the literal "team"), a hard FK would break those existing
+      inserts, and on Postgres `vault_team_members` is created ~100 migrations
+      before `teams` so an in-place FK add is impossible. OT3 disambiguates the
+      three "team" concepts and can migrate the vault store to real team ids.)
+    - [X] Add a nullable `team_id` sub-scope column (NULL ⇒ org-level) to the
       team-owned tables: `workspaces`, `repos`, `repository_catalog`, `sessions`,
       `tasks`, `drafts`, `starting_points`, session/task satellites, the
       scheduling/delegated tables, and the executor tables. Org/billing/isolation
       tables stay org-only.
-    - [ ] RLS stays org-keyed: add `teams`/`team_members` to the `tenant_tables[]`
+      (Added to 20 SQLite tables / 13 Postgres tables (the strict-subset PG set):
+      the core 7 + session/task satellites (task_launch_params, events,
+      fs_snapshots, feedback_requests, session_suggestions) + scheduling
+      (scheduled_tasks(+_runs/_run_extras/_wakeup_signals)) + delegated
+      (delegated_agents, delegated_agent_workspace_templates) + executor gateways
+      (executor_gateways, hosted_executor_assignments). DEFERRED to OT5: the
+      executor tables that carry NO org_id today (managed_executors,
+      executor_features, issued_svids) and `instance_leases.team_id` FK repoint —
+      OT5 adds their team scope with executor_team_authorizations. Excluded (not
+      team-owned): agents/runtimes registries, chat/external-routing tables
+      (later resolved-decision), per-agent usage/quota counters.)
+    - [X] RLS stays org-keyed: add `teams`/`team_members` to the `tenant_tables[]`
       array (they carry the denormalized `org_id`); add NO `team_id` RLS predicate
       and NO `current_team_id()` GUC. Team filtering is `WHERE team_id = …` in
       application queries only.
-    - [ ] No data migration: schema is authored in target shape (no default-team
+      (Appended `'teams'`/`'team_members'` to `tenant_tables[]` in platform
+      `schema/rls.sql`, mirroring the config_fragments/config_files precedent;
+      no GUC, no team predicate. The `schema/mod.rs` `TENANT_SCOPED_TABLES` const
+      was intentionally NOT changed — same array-only pattern as config_fragments;
+      RLS is applied via the catalog-guarded loop, not boot-asserted.)
+    - [X] No data migration: schema is authored in target shape (no default-team
       backfill, no reconciliation) — there are no deployments.
 
 *** Verification
     - test_name: test_teams_and_team_members_schema_roundtrip
       description: The teams and team_members tables exist per backend with the modeled columns/indexes; a team references exactly one org and cannot be re-parented.
-      status: pending
+      status: passing
+      file: crates/ah-local-db/tests/org_team_schema_ot1.rs
     - test_name: test_org_stays_rls_boundary_team_is_subscope
       description: RLS keys on org_id (teams/team_members inherit the org policy via denormalized org_id); team_id is a nullable app-layer sub-scope that cannot cross orgs.
-      status: pending
+      status: passing
+      file: crates/ah-local-db/tests/org_team_schema_ot1.rs
     - test_name: test_team_owned_tables_have_nullable_team_id
       description: The team-owned tables carry a nullable team_id (NULL = org-level) while org/billing/isolation tables do not.
-      status: pending
+      status: passing
+      file: crates/ah-local-db/tests/org_team_schema_ot1.rs
 
 ** OT2: TeamContext plumbing + active-team resolution
    :PROPERTIES:
