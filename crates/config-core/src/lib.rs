@@ -278,9 +278,19 @@ pub fn load_all_with_injected(
     let mut pinned: std::collections::BTreeMap<String, Scope> = Default::default();
 
     for (layer, scope, fragment) in layers {
-        // 1. Mask keys already pinned by more-foundational layers.
+        // 1. Mask keys already pinned by more-foundational layers. Before
+        //    removing each pinned key, capture any *differing* value this
+        //    higher layer set for it: that override is being dropped by the
+        //    foundational pin, and `--explain`/`--explain-security` surface it
+        //    (requested vs effective). A value that merely agrees with the
+        //    pinned value is not recorded (it is not a would-be override).
         let mut masked_layer = layer.clone();
         for key in pinned.keys() {
+            if let Some(dropped_val) = leaf_at(layer, key) {
+                if leaf_at(&json, key).as_ref() != Some(&dropped_val) {
+                    prov.dropped.entry(key.clone()).or_default().push((scope, dropped_val));
+                }
+            }
             enforcement::remove_dotted(&mut masked_layer, key);
         }
 
@@ -327,6 +337,21 @@ pub fn load_all_with_injected(
         provenance: prov,
         conflicts,
     })
+}
+
+/// Fetch the **leaf** value at a dotted path, if it is set and is not an object
+/// (arrays and scalars count as leaves; a nested object does not). Used to
+/// detect a would-be override a foundational pin dropped.
+fn leaf_at(v: &J, dotted: &str) -> Option<J> {
+    let mut cur = v;
+    for part in dotted.split('.') {
+        cur = cur.get(part)?;
+    }
+    if cur.is_object() {
+        None
+    } else {
+        Some(cur.clone())
+    }
 }
 
 /// Collect all scalar/array **leaf** values of a JSON document into a flat map

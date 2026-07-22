@@ -64,6 +64,14 @@ pub struct Provenance {
     /// winning value came from an injected database layer that carried a
     /// fragment label. Consumed by `ah config <key> --explain`.
     pub fragment: BTreeMap<String, String>,
+    /// Maps a pinned dotted key path to the higher-precedence
+    /// `(scope, requested value)` overrides that a foundational pin *dropped*
+    /// (masked out) during foundation-upward resolution. Populated only for keys
+    /// that some lower layer pinned and a higher layer then tried to override
+    /// with a differing value. Consumed by `ah config --explain-security` (and
+    /// `--explain`) so a would-be override discarded by a pin is visible and
+    /// auditable (requested vs effective).
+    pub dropped: BTreeMap<String, Vec<(Scope, J)>>,
 }
 
 /// Record provenance changes between two JSON configurations

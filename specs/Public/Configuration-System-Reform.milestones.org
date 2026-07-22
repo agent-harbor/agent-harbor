@@ -297,32 +297,51 @@
 
 ** CFG6: Explainability and conformance across database scopes
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: CFG1 CFG3 CFG4
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Extend `ah config <key> --explain` to show database layers, the owning
+    - [X] Extend `ah config <key> --explain` to show database layers, the owning
       fragment, pin state, and any database-repo vs in-tree-repo conflict warning.
-    - [ ] Extend `ah config --explain-security` to cover the new scopes so a
+      (`render_explain` in `crates/ah-cli/src/config_commands.rs` now surfaces, for
+      DB-sourced keys, the winning database layer, owning fragment, explicit pin
+      state naming the binding scope, dropped overrides, and the db-repo vs
+      in-tree-repo conflict warning; file-only output preserved.)
+    - [X] Extend `ah config --explain-security` to cover the new scopes so a
       would-be override dropped by a pin is visible and auditable.
-    - [ ] Add end-to-end conformance tests spanning file + database layers: pin
+      (`render_explain_security` names the DB layer/fragment, shows the pin
+      outcome and the requested overrides a pin dropped, and surfaces DB-repo
+      conflicts. Provenance gained a `dropped` map — captured foundation-upward in
+      `config-core::load_all_with_injected` — recording higher-scope values a
+      foundational pin masked out. Pre-existing consent lines byte-preserved.)
+    - [X] Add end-to-end conformance tests spanning file + database layers: pin
       precedence, conflict warnings, and org authority resolved from the
       org/team fragment.
+      (`e2e_config_conformance_file_and_db_layers` is a real Rust integration test
+      over injected DB layers — asserts merged value = pinned org value, `enforced`
+      set, a recorded `ConflictRecord` with db/in-tree values+scopes, and both
+      explain renderers' warning/pin/dropped output; not stubbed. NOTE: the live
+      client-CLI DB-fragment injection into the explain path lives in
+      `ah-rest-server` (`assemble_db_injected_layers`/`resolve_session_config`) and
+      is exercised there; the CLI renderers consume injected layers.)
 
 *** Verification
     - test_name: test_explain_reports_db_layer_fragment_and_pin
       description: `ah config <key> --explain` reports the winning database layer, owning fragment, and pin state for a database-sourced key.
-      status: pending
+      status: passing
+      file: crates/ah-cli/src/config_commands.rs
 
     - test_name: test_explain_security_covers_db_scopes
       description: `ah config --explain-security` reports requested vs effective values across the database scopes, including pins that dropped an override.
-      status: pending
+      status: passing
+      file: crates/ah-cli/src/config_commands.rs
 
     - test_name: e2e_config_conformance_file_and_db_layers
       description: A conformance scenario mixing file and database layers resolves pins, conflicts, and org authority as specified.
-      status: pending
+      status: passing
+      file: crates/ah-cli/src/config_commands.rs
 
 ** CFG7: File-reference resolution and virtual files
    :PROPERTIES:

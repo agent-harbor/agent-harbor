@@ -365,26 +365,112 @@ async fn explain_config(key: &str, config_file: Option<&str>) -> Result<()> {
         paths.cli_config = Some(std::path::PathBuf::from(config_path));
     }
     let resolved = load_all(&paths, None)?;
+    print!("{}", render_explain(key, &resolved));
+    Ok(())
+}
 
-    if let Some(scope) = resolved.provenance.winner.get(key) {
-        println!("Configuration key: {}", key);
-        println!("Winning scope: {}", format_scope(*scope));
+/// Render the human-readable `ah config <key> --explain` report from an
+/// already-resolved configuration. Pure (no IO) so it can be exercised over
+/// injected database layers in tests (CFG6). Beyond the file-only fields
+/// (winning scope, enforcement status, change history) it surfaces, for a
+/// database-sourced key, the winning **database layer** and its **owning
+/// fragment**, the explicit **pin state** (and the scope that bound the pin),
+/// any overrides a pin **dropped**, and any **database-repo vs in-tree-repo
+/// conflict warning** recorded during resolution.
+fn render_explain(key: &str, resolved: &config_core::Resolved) -> String {
+    use std::fmt::Write as _;
+    let prov = &resolved.provenance;
+    let mut out = String::new();
 
-        if resolved.provenance.enforced.contains(key) {
-            println!("Status: ENFORCED (cannot be overridden)");
-        }
+    let Some(scope) = prov.winner.get(key).copied() else {
+        let _ = writeln!(out, "Configuration key '{key}' not found");
+        return out;
+    };
 
-        if let Some(changes) = resolved.provenance.changes.get(key) {
-            println!("Change history:");
-            for (change_scope, value) in changes {
-                println!("  {}: {}", format_scope(*change_scope), value);
+    let _ = writeln!(out, "Configuration key: {key}");
+    let _ = writeln!(out, "Winning scope: {}", format_scope(scope));
+
+    // Database layer + owning fragment for a database-sourced winning value.
+    if scope.is_database() {
+        let _ = writeln!(
+            out,
+            "Database layer: {} (value sourced from the configuration database)",
+            format_scope(scope)
+        );
+        match prov.fragment.get(key) {
+            Some(fragment) => {
+                let _ = writeln!(out, "Owning fragment: {fragment}");
+            }
+            None => {
+                let _ = writeln!(out, "Owning fragment: (unnamed)");
             }
         }
-    } else {
-        println!("Configuration key '{}' not found", key);
     }
 
-    Ok(())
+    // Explicit pin state (naming the scope whose pin bound the key), plus the
+    // legacy ENFORCED status line for backward compatibility.
+    if prov.enforced.contains(key) {
+        match prov.pinned_by.get(key).copied() {
+            Some(pin) => {
+                let _ = writeln!(
+                    out,
+                    "Pin state: PINNED by {} (cannot be overridden by higher scopes)",
+                    format_scope(pin)
+                );
+            }
+            None => {
+                let _ = writeln!(out, "Pin state: PINNED (cannot be overridden)");
+            }
+        }
+        let _ = writeln!(out, "Status: ENFORCED (cannot be overridden)");
+    } else {
+        let _ = writeln!(out, "Pin state: not pinned");
+    }
+
+    if let Some(changes) = prov.changes.get(key) {
+        let _ = writeln!(out, "Change history:");
+        for (change_scope, value) in changes {
+            let _ = writeln!(out, "  {}: {}", format_scope(*change_scope), value);
+        }
+    }
+
+    // Overrides discarded by a foundational pin (requested vs effective).
+    if let Some(dropped) = prov.dropped.get(key) {
+        if !dropped.is_empty() {
+            let _ = writeln!(out, "Dropped overrides (masked by a pin):");
+            for (dscope, value) in dropped {
+                let _ = writeln!(out, "  {} requested {value} (dropped)", format_scope(*dscope));
+            }
+        }
+    }
+
+    // Database-repo vs in-tree-repo conflict warning.
+    for c in resolved.conflicts.iter().filter(|c| c.key == key) {
+        let _ = writeln!(
+            out,
+            "WARNING: database-repo override shadows the in-tree repo value"
+        );
+        let _ = writeln!(
+            out,
+            "  {} value: {}",
+            format_scope(c.winning_scope),
+            c.db_value
+        );
+        let _ = writeln!(
+            out,
+            "  {} value: {}",
+            format_scope(c.shadowed_scope),
+            c.in_tree_value
+        );
+        if let Some(frag) = &c.fragment {
+            let _ = writeln!(out, "  from fragment: {frag}");
+        }
+        if let Some(pin) = c.pinned_by {
+            let _ = writeln!(out, "  pinned by: {}", format_scope(pin));
+        }
+    }
+
+    out
 }
 
 fn get_nested_value(json: &serde_json::Value, path: &str) -> Option<String> {
@@ -459,67 +545,180 @@ pub async fn explain_security(repo: Option<String>, config_file: Option<&str>) -
     let resolved = crate::config::load_config(repo.as_deref(), config_file, None)?;
     let json = &resolved.resolved_json;
     let prov = &resolved.provenance;
+    let conflicts = &resolved.conflicts;
 
     // Open the local consent store once (best-effort — a missing DB just means
     // "no persisted consent").
     let db = ah_local_db::Database::open_default().await.ok();
 
-    println!("Security-critical configuration (effective after the monotonic policy floor):");
-    println!();
+    // Precompute the consent outcome for the `[branch]` lifecycle hooks so the
+    // renderer below stays pure and unit-testable over injected DB layers.
+    let mut consent: std::collections::HashMap<&'static str, HookConsent> = Default::default();
+    for key in ["branch.pre-create", "branch.post-create"] {
+        let requested = get_nested_json(json, key);
+        let winner = prov.winner.get(key).copied();
+        let state = if requested.is_none() {
+            HookConsent::Unknown
+        } else if !winner.is_some_and(is_untrusted_scope) {
+            HookConsent::Trusted
+        } else if let (Some(db), Some(value)) = (db.as_ref(), requested) {
+            let scope_tag = format_scope(winner.expect("winner present"));
+            match branch_hook_consented(db, key, value, scope_tag).await {
+                Ok(true) => HookConsent::Granted,
+                Ok(false) => HookConsent::NotGranted,
+                Err(_) => HookConsent::Unknown,
+            }
+        } else {
+            HookConsent::Unknown
+        };
+        consent.insert(key, state);
+    }
+
+    print!(
+        "{}",
+        render_explain_security(json, prov, conflicts, &consent)
+    );
+    Ok(())
+}
+
+/// Precomputed consent outcome for a `[branch]` lifecycle hook, so the pure
+/// `--explain-security` renderer does not need the async consent store.
+#[derive(Clone, Copy)]
+enum HookConsent {
+    /// Trusted introducing scope — runs without consent.
+    Trusted,
+    /// Consent persisted for the exact command text.
+    Granted,
+    /// Untrusted scope and no persisted consent — refused (fail-closed).
+    NotGranted,
+    /// Consent store unavailable / indeterminate.
+    Unknown,
+}
+
+/// Render the `ah config --explain-security` report. Pure (no IO): the async
+/// consent lookups are precomputed into `consent`. Extended for CFG6 to cover
+/// the database scopes — for a database-sourced security-critical key it names
+/// the winning **database layer** and **owning fragment**, and it surfaces any
+/// would-be override a pin **dropped** (requested vs effective) plus any
+/// database-repo vs in-tree-repo conflict — so a dropped override is auditable.
+fn render_explain_security(
+    json: &serde_json::Value,
+    prov: &config_core::provenance::Provenance,
+    conflicts: &[config_core::ConflictRecord],
+    consent: &std::collections::HashMap<&'static str, HookConsent>,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Security-critical configuration (effective after the monotonic policy floor):"
+    );
+    let _ = writeln!(out);
 
     for key in SECURITY_CRITICAL_KEYS {
         let requested = get_nested_json(json, key);
         let winner = prov.winner.get(*key).copied();
         let enforced = prov.enforced.contains(*key);
 
-        println!("{key}:");
+        let _ = writeln!(out, "{key}:");
         match requested {
-            Some(value) => println!("  effective value: {value}"),
+            Some(value) => {
+                let _ = writeln!(out, "  effective value: {value}");
+            }
             None => {
-                println!("  effective value: (unset)");
-                println!();
+                let _ = writeln!(out, "  effective value: (unset)");
+                let _ = writeln!(out);
                 continue;
             }
         }
         match winner {
             Some(scope) => {
-                println!("  introducing scope: {}", format_scope(scope));
+                let _ = writeln!(out, "  introducing scope: {}", format_scope(scope));
                 let permitted = !is_untrusted_scope(scope);
                 if permitted {
-                    println!("  scope permitted to set it: yes");
+                    let _ = writeln!(out, "  scope permitted to set it: yes");
                 } else {
-                    println!(
+                    let _ = writeln!(
+                        out,
                         "  scope permitted to set it: UNTRUSTED (repo/repo-user may only narrow; a relaxation is clamped)"
                     );
                 }
+                if scope.is_database() {
+                    let _ = writeln!(out, "  database layer: {}", format_scope(scope));
+                    if let Some(frag) = prov.fragment.get(*key) {
+                        let _ = writeln!(out, "  owning fragment: {frag}");
+                    }
+                }
             }
-            None => println!("  introducing scope: (default)"),
+            None => {
+                let _ = writeln!(out, "  introducing scope: (default)");
+            }
         }
         if enforced {
-            println!("  status: ENFORCED (cannot be overridden by lower scopes)");
+            match prov.pinned_by.get(*key).copied() {
+                Some(pin) => {
+                    let _ = writeln!(
+                        out,
+                        "  status: ENFORCED (pinned by {}; cannot be overridden by lower scopes)",
+                        format_scope(pin)
+                    );
+                }
+                None => {
+                    let _ = writeln!(
+                        out,
+                        "  status: ENFORCED (cannot be overridden by lower scopes)"
+                    );
+                }
+            }
+        }
+
+        // Overrides discarded by a foundational pin: the requested value never
+        // took effect. This is the auditable "pin dropped an override" surface.
+        if let Some(dropped) = prov.dropped.get(*key) {
+            for (dscope, value) in dropped {
+                let _ = writeln!(
+                    out,
+                    "  requested override dropped by pin: {} requested {value} (not applied)",
+                    format_scope(*dscope)
+                );
+            }
+        }
+
+        // Database-repo vs in-tree-repo conflict for this key.
+        for c in conflicts.iter().filter(|c| &c.key == key) {
+            let _ = writeln!(
+                out,
+                "  WARNING: {} value {} shadows in-tree {} value {}",
+                format_scope(c.winning_scope),
+                c.db_value,
+                format_scope(c.shadowed_scope),
+                c.in_tree_value
+            );
         }
 
         // Branch lifecycle hooks additionally report consent state.
         if *key == "branch.pre-create" || *key == "branch.post-create" {
-            let scope_is_untrusted = winner.is_some_and(is_untrusted_scope);
-            if !scope_is_untrusted {
-                println!("  consent: trusted scope — runs without consent");
-            } else if let (Some(db), Some(value)) = (db.as_ref(), requested) {
-                let scope_tag = format_scope(winner.expect("winner present"));
-                match branch_hook_consented(db, key, value, scope_tag).await {
-                    Ok(true) => println!("  consent: GRANTED (persisted for this command text)"),
-                    Ok(false) => println!(
-                        "  consent: NOT GRANTED — hook is refused (fail-closed) until consented"
-                    ),
-                    Err(_) => println!("  consent: unknown (consent store unavailable)"),
+            match consent.get(*key).copied().unwrap_or(HookConsent::Unknown) {
+                HookConsent::Trusted => {
+                    let _ = writeln!(out, "  consent: trusted scope — runs without consent");
                 }
-            } else {
-                println!("  consent: unknown (consent store unavailable)");
+                HookConsent::Granted => {
+                    let _ = writeln!(out, "  consent: GRANTED (persisted for this command text)");
+                }
+                HookConsent::NotGranted => {
+                    let _ = writeln!(
+                        out,
+                        "  consent: NOT GRANTED — hook is refused (fail-closed) until consented"
+                    );
+                }
+                HookConsent::Unknown => {
+                    let _ = writeln!(out, "  consent: unknown (consent store unavailable)");
+                }
             }
         }
-        println!();
+        let _ = writeln!(out);
     }
-    Ok(())
+    out
 }
 
 /// Look up whether the exact branch-hook command text (from the given scope) was
@@ -694,5 +893,220 @@ mod tests {
             "unexpected error: {err}"
         );
         Ok(())
+    }
+
+    // ---- CFG6: explainability + conformance across database scopes ----------
+
+    use config_core::{InjectedLayer, Scope, load_all_with_injected, paths::Paths};
+
+    /// Paths whose files all point at non-existent temp entries, so a resolve
+    /// is driven purely by the injected database layers (+ any explicit repo
+    /// file the caller writes).
+    fn empty_paths(dir: &std::path::Path) -> Paths {
+        Paths {
+            system: dir.join("system.toml"),
+            user: dir.join("user.toml"),
+            repo: None,
+            repo_user: None,
+            cli_config: None,
+        }
+    }
+
+    /// CFG6: `ah config <key> --explain` reports the winning DB layer, the
+    /// owning fragment, and the pin state for a database-sourced key.
+    #[test]
+    #[serial]
+    fn test_explain_reports_db_layer_fragment_and_pin() {
+        let temp = tempfile::tempdir().unwrap();
+        let injected = vec![InjectedLayer::with_fragment_and_pins(
+            Scope::DbOrgTeam,
+            serde_json::json!({ "org-authority": "strict" }),
+            "org",
+            ["org-authority".to_string()],
+        )];
+        let resolved = load_all_with_injected(&empty_paths(temp.path()), None, &injected).unwrap();
+
+        let out = render_explain("org-authority", &resolved);
+
+        assert!(
+            out.contains("Winning scope: db-org-team"),
+            "explain must report the winning DB layer:\n{out}"
+        );
+        assert!(
+            out.contains("Database layer: db-org-team"),
+            "explain must name the database layer:\n{out}"
+        );
+        assert!(
+            out.contains("Owning fragment: org"),
+            "explain must name the owning fragment:\n{out}"
+        );
+        assert!(
+            out.contains("Pin state: PINNED by db-org-team"),
+            "explain must report the pin state and binding scope:\n{out}"
+        );
+    }
+
+    /// CFG6: `ah config --explain-security` reports requested vs effective
+    /// values across the database scopes, including a would-be override that a
+    /// database pin dropped.
+    #[test]
+    #[serial]
+    fn test_explain_security_covers_db_scopes() {
+        let temp = tempfile::tempdir().unwrap();
+        // In-tree repo file tries to RELAX a security-critical key.
+        let repo_path = temp.path().join("repo.toml");
+        std::fs::write(&repo_path, "[sandbox]\nallow-network = true\n").unwrap();
+        let paths = Paths {
+            system: temp.path().join("system.toml"),
+            user: temp.path().join("user.toml"),
+            repo: Some(repo_path),
+            repo_user: None,
+            cli_config: None,
+        };
+
+        // The org/team fragment pins `sandbox.allow-network = false` from a
+        // foundational (DbOrgTeam) scope, so the repo relaxation is dropped.
+        let injected = vec![InjectedLayer::with_fragment_and_pins(
+            Scope::DbOrgTeam,
+            serde_json::json!({ "sandbox": { "allow-network": false } }),
+            "org",
+            ["sandbox.allow-network".to_string()],
+        )];
+        let resolved = load_all_with_injected(&paths, None, &injected).unwrap();
+
+        // The org pin wins: the effective value is the pinned one.
+        assert_eq!(
+            resolved.json.pointer("/sandbox/allow-network"),
+            Some(&serde_json::Value::Bool(false)),
+            "the org pin must win over the repo relaxation"
+        );
+        // The dropped override is captured in provenance.
+        let dropped = resolved.provenance.dropped.get("sandbox.allow-network");
+        assert!(
+            dropped.is_some_and(|d| d.iter().any(|(s, v)| *s == Scope::Repo
+                && v == &serde_json::Value::Bool(true))),
+            "the repo relaxation must be recorded as a dropped override: {:?}",
+            resolved.provenance.dropped
+        );
+
+        let consent: std::collections::HashMap<&'static str, HookConsent> = Default::default();
+        let out = render_explain_security(
+            &resolved.json,
+            &resolved.provenance,
+            &resolved.conflicts,
+            &consent,
+        );
+
+        assert!(
+            out.contains("sandbox.allow-network:"),
+            "explain-security must list the key:\n{out}"
+        );
+        assert!(
+            out.contains("effective value: false"),
+            "explain-security must report the effective (pinned) value:\n{out}"
+        );
+        assert!(
+            out.contains("database layer: db-org-team") && out.contains("owning fragment: org"),
+            "explain-security must attribute a DB-sourced key to its layer/fragment:\n{out}"
+        );
+        assert!(
+            out.contains("requested override dropped by pin: repo requested true"),
+            "explain-security must surface the dropped override (requested vs effective):\n{out}"
+        );
+        assert!(
+            out.contains("ENFORCED (pinned by db-org-team"),
+            "explain-security must report the pin outcome:\n{out}"
+        );
+    }
+
+    /// CFG6: a conformance scenario mixing file and database layers resolves
+    /// pins, conflicts, and org authority as specified. Exercises the
+    /// resolver + both explain renderers over injected DB layers.
+    #[test]
+    #[serial]
+    fn e2e_config_conformance_file_and_db_layers() {
+        let temp = tempfile::tempdir().unwrap();
+        // In-tree repo file: relaxes a security key AND sets a task-runner that
+        // the database repo layer will disagree with.
+        let repo_path = temp.path().join("repo.toml");
+        std::fs::write(
+            &repo_path,
+            "[sandbox]\nallow-network = true\n[repo]\ntask-runner = \"make\"\n",
+        )
+        .unwrap();
+        let paths = Paths {
+            system: temp.path().join("system.toml"),
+            user: temp.path().join("user.toml"),
+            repo: Some(repo_path),
+            repo_user: None,
+            cli_config: None,
+        };
+
+        let injected = vec![
+            // Org/team authority pins the security key from a foundational scope.
+            InjectedLayer::with_fragment_and_pins(
+                Scope::DbOrgTeam,
+                serde_json::json!({ "sandbox": { "allow-network": false } }),
+                "org",
+                ["sandbox.allow-network".to_string()],
+            ),
+            // Database repo layer shadows the in-tree repo task-runner.
+            InjectedLayer::with_fragment(
+                Scope::DbRepo,
+                serde_json::json!({ "repo": { "task-runner": "just" } }),
+                "repo-overrides",
+            ),
+        ];
+        let resolved = load_all_with_injected(&paths, None, &injected).unwrap();
+
+        // 1. Org authority + pin: the pinned org value wins and the repo
+        //    relaxation is dropped.
+        assert_eq!(
+            resolved.json.pointer("/sandbox/allow-network"),
+            Some(&serde_json::Value::Bool(false)),
+            "org authority (pinned) must win"
+        );
+        assert!(
+            resolved.provenance.enforced.contains("sandbox.allow-network"),
+            "the org pin must mark the key enforced"
+        );
+
+        // 2. Database-repo vs in-tree-repo conflict is recorded for task-runner.
+        assert_eq!(resolved.json.pointer("/repo/task-runner").and_then(|v| v.as_str()), Some("just"));
+        let conflict = resolved
+            .conflicts
+            .iter()
+            .find(|c| c.key == "repo.task-runner")
+            .expect("a db-repo vs in-tree conflict must be recorded");
+        assert_eq!(conflict.db_value, "just");
+        assert_eq!(conflict.in_tree_value, "make");
+        assert_eq!(conflict.winning_scope, Scope::DbRepo);
+        assert_eq!(conflict.shadowed_scope, Scope::Repo);
+
+        // 3. `--explain` for the contested key surfaces the conflict warning
+        //    and names the winning DB layer.
+        let explain = render_explain("repo.task-runner", &resolved);
+        assert!(
+            explain.contains("Winning scope: db-repo")
+                && explain.contains("WARNING: database-repo override shadows the in-tree repo value")
+                && explain.contains("from fragment: repo-overrides"),
+            "explain must surface the db-repo conflict warning:\n{explain}"
+        );
+
+        // 4. `--explain-security` surfaces the pinned org authority and the
+        //    dropped repo relaxation.
+        let consent: std::collections::HashMap<&'static str, HookConsent> = Default::default();
+        let sec = render_explain_security(
+            &resolved.json,
+            &resolved.provenance,
+            &resolved.conflicts,
+            &consent,
+        );
+        assert!(
+            sec.contains("effective value: false")
+                && sec.contains("ENFORCED (pinned by db-org-team")
+                && sec.contains("requested override dropped by pin: repo requested true"),
+            "explain-security must show the org pin dropping the repo relaxation:\n{sec}"
+        );
     }
 }
