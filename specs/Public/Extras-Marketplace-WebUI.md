@@ -256,9 +256,11 @@ renders one control per `[[options]]` entry:
   the offered catalog — never a silently broken surface.
 - **REST.** Populated from the `state = disabled` entries of
   `GET /api/v1/extras` (and `GET /api/v1/extras/{name}`), which carry
-  `disabledReason` + `remediationMd`. `state` is a runtime projection of the
-  `extra_disabled_state` operational table (not the `extras` config fragment);
-  the resolver consults it alongside the merged configuration.
+  `disabledReason` + `remediationMd`. `state` is a projection of the merged
+  `extras` config fragment — the `extras.disabled.<name>` /
+  `extras.disabled-reason.<name>` / `extras.remediation-md.<name>` keys (set and
+  pinned by an admin removal); the resolver reads them from the merged
+  configuration like any other key.
 - **Data shown.** The Extra rendered as a **disabled card** displaying the
   admin-supplied `remediation_md` (rendered markdown) and the `disabled_reason`.
   A session-affecting disabled Extra is shown greyed and is **never injected**
@@ -283,8 +285,8 @@ renders one control per `[[options]]` entry:
   the new catalog via `GET /api/v1/marketplace/extras`.
 - **Data shown.** The offered-set editor, a **Reload** action, and the reload
   result: the refreshed catalog, the `added` / `removed` diff, and the list of
-  Extras a `removed` entry drove into `extra_disabled_state` (with their
-  `remediationMd`).
+  Extras a `removed` entry drove to `extras.disabled.<name> = true` (pinned) in
+  the tenant/team `extras` fragment (with their `remediationMd`).
 - **Status.** OSS for the **self-hosted admin managing the local
   tenant-zero** — the offered-set curation and the config reload are OSS.
   Managing **per-tenant offered catalogs** for tenants other than the local

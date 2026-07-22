@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: **The Extras initiative is complete: EX0–EX7 all landed and the D1–D11 follow-up sweep is finished.** Milestone statuses: EX0/EX1/EX2/EX3/EX4/EX7 `completed`; EX5/EX6 `partially_completed`, each held open by exactly ONE genuinely cross-repo/prerequisite-gated deliverable (below). EX2 flipped to `completed` once D6 delivered its last open item (remote-executor `<agent>-setup` payload delivery); all EX2 deliverables are checked and its three verification tests pass. The follow-up sweep landed: D1 (foreground exec/exit-path Extras teardown), D2 (real file + keychain launch-time credential injectors), D3 (publisher-provenance sidecar feeding the launch trust tier), D4 (registry→local revocation propagation refused at launch), D6 (remote-executor Extra delivery, proven by a REAL docker/podman container round-trip — VM/cloud structurally wired, infra-gated), D7 (`ah credentials refresh --service` live flow), D8 (shipped the first-class `figma-wireframing` Extra in ah-lib + the vault migration, completing EX1), D9 (the SolidJS default-Extras WebUI settings panel + rest-client extras methods, Vitest-covered), and D10 (Marketplace-catalog browse endpoint + `browseMarketplace` client + the `/marketplace` browse page on `apps/agent-harbor.com`). Two items were rigorously investigated and HONESTLY DEFERRED rather than faked — D5 (EX7 fine-grained per-host egress allowlist: the local sandbox has only a coarse `allow_network` boolean and no packet/egress-filter primitive; the nearest scaffold is a DNS-to-loopback name gate, not an egress allowlist; needs the unimplemented Sandbox-Profiles brokered-egress machinery — kept OPEN with two concrete implementation paths) and D11 (optional paid Extras: the `platform/` submodule models no per-Extra entitlement and its billing model is DB-welded in a separate workspace, so an in-repo gate would be an always-allow with an unreachable deny path — recorded as cross-repo with the minimal future in-repo hook). The remaining follow-ups are all non-blocking and prerequisite-gated: the EX5 in-WebUI per-task Extras toggle + in-app Marketplace install (the default-Extras panel D9 and the marketing-site browse D10 landed; the in-GUI install/toggle spans further WebUI wiring), D5 egress allowlist, D11 paid Extras, and VM/cloud remote-executor fidelity. **EX10–EX17 (the corrective series) then renders the approved unification of the two "extras" subsystems into one workspace add-on unit:** EX10 extends `extra.toml` into the single superset (title/readme/[[ui_plugins]]/affects_sessions/[[options]]/superseded_by, folding the Plugin-Framework `ah-extra.json` ExtraBundle in); EX11 moves enablement + options into the reform's `config_fragments` table as the `extras` fragment (`extras.enabled.<name>` / `extras.options.<name>.<key>` keys at the tenant/team/workspace/repo scopes) and adds the ONE slim `extra_disabled_state` operational table, retiring the ephemeral plugin enablement file to a projection derived from the merged configuration that survives restart; EX12 rides the general merge engine + universal pins (per-extra keys yield the union of the scopes by construction; grants enforced by fragment pins; per-task/per-role overrides + entitlement + disabled-state clamps); EX13 renders the [[options]] schema into the first schema-driven form (settings scope picker + launch overrides across WebUI/TUI/CLI/REST) writing the `extras.options.*` keys; EX14 gives review roles and session sub-agents their own Extra sets; EX15 adds admin catalog management as one subsystem of the general config reload (`POST /api/v1/config/reload`); EX16 turns removal into a disabled-with-remediation state machine that fails safe; and EX17 closes the open EX5 GUI items (unified Marketplace-install + per-task/per-workspace/repo default editors) over the unified model. These are `planned`; the completed EX0–EX9 + D-sweep narrative above is unchanged. **NOTE:** EX11 and EX12 were reframed onto the Configuration-System Reform — Extras owns the `extras` config fragment (`extras.enabled.*` / `extras.options.*` keys) in the reform's `config_fragments` table instead of bespoke `tenant_extras`/`workspace_extra_defaults`/`repo_extra_defaults` tables, resolution rides the general merge engine + universal pins, and only the slim `extra_disabled_state` operational table remains extras-specific; the reframed EX11/EX12 depend on CFG1/CFG3 (and CFG7 for file-valued fields).
+  :next_steps: **The Extras initiative is complete: EX0–EX7 all landed and the D1–D11 follow-up sweep is finished.** Milestone statuses: EX0/EX1/EX2/EX3/EX4/EX7 `completed`; EX5/EX6 `partially_completed`, each held open by exactly ONE genuinely cross-repo/prerequisite-gated deliverable (below). EX2 flipped to `completed` once D6 delivered its last open item (remote-executor `<agent>-setup` payload delivery); all EX2 deliverables are checked and its three verification tests pass. The follow-up sweep landed: D1 (foreground exec/exit-path Extras teardown), D2 (real file + keychain launch-time credential injectors), D3 (publisher-provenance sidecar feeding the launch trust tier), D4 (registry→local revocation propagation refused at launch), D6 (remote-executor Extra delivery, proven by a REAL docker/podman container round-trip — VM/cloud structurally wired, infra-gated), D7 (`ah credentials refresh --service` live flow), D8 (shipped the first-class `figma-wireframing` Extra in ah-lib + the vault migration, completing EX1), D9 (the SolidJS default-Extras WebUI settings panel + rest-client extras methods, Vitest-covered), and D10 (Marketplace-catalog browse endpoint + `browseMarketplace` client + the `/marketplace` browse page on `apps/agent-harbor.com`). Two items were rigorously investigated and HONESTLY DEFERRED rather than faked — D5 (EX7 fine-grained per-host egress allowlist: the local sandbox has only a coarse `allow_network` boolean and no packet/egress-filter primitive; the nearest scaffold is a DNS-to-loopback name gate, not an egress allowlist; needs the unimplemented Sandbox-Profiles brokered-egress machinery — kept OPEN with two concrete implementation paths) and D11 (optional paid Extras: the `platform/` submodule models no per-Extra entitlement and its billing model is DB-welded in a separate workspace, so an in-repo gate would be an always-allow with an unreachable deny path — recorded as cross-repo with the minimal future in-repo hook). The remaining follow-ups are all non-blocking and prerequisite-gated: the EX5 in-WebUI per-task Extras toggle + in-app Marketplace install (the default-Extras panel D9 and the marketing-site browse D10 landed; the in-GUI install/toggle spans further WebUI wiring), D5 egress allowlist, D11 paid Extras, and VM/cloud remote-executor fidelity. **EX10–EX17 (the corrective series) then renders the approved unification of the two "extras" subsystems into one workspace add-on unit:** EX10 extends `extra.toml` into the single superset (title/readme/[[ui_plugins]]/affects_sessions/[[options]]/superseded_by, folding the Plugin-Framework `ah-extra.json` ExtraBundle in); EX11 moves ALL Extras state — enablement, options, AND the admin disabled/remediation state — into the reform's `config_fragments` table as the `extras` fragment (`extras.enabled.<name>` / `extras.options.<name>.<key>` / `extras.disabled.<name>` keys at the tenant/team/workspace/repo scopes), so Extras adds NO bespoke tables at all, retiring the ephemeral plugin enablement file to a projection derived from the merged configuration that survives restart; EX12 rides the general merge engine + universal pins (per-extra keys yield the union of the scopes by construction; grants enforced by fragment pins; per-task/per-role overrides + entitlement + disabled-state clamps, the disabled marker being a pinned fragment key); EX13 renders the [[options]] schema into the first schema-driven form (settings scope picker + launch overrides across WebUI/TUI/CLI/REST) writing the `extras.options.*` keys; EX14 gives review roles and session sub-agents their own Extra sets; EX15 adds admin catalog management as one subsystem of the general config reload (`POST /api/v1/config/reload`); EX16 turns removal into a disabled-with-remediation state machine that fails safe; and EX17 closes the open EX5 GUI items (unified Marketplace-install + per-task/per-workspace/repo default editors) over the unified model. These are `planned`; the completed EX0–EX9 + D-sweep narrative above is unchanged. **NOTE:** EX11 and EX12 were reframed onto the Configuration-System Reform — Extras owns the `extras` config fragment (`extras.enabled.*` / `extras.options.*` / `extras.disabled.*` keys) in the reform's `config_fragments` table instead of bespoke `tenant_extras`/`workspace_extra_defaults`/`repo_extra_defaults` tables, resolution rides the general merge engine + universal pins, and Extras adds NO bespoke tables at all — the admin disabled/remediation state is a pinned fragment key too, not a side table; the reframed EX11/EX12 depend on CFG1/CFG3 (and CFG7 for file-valued fields).
   :last_updated: 2026-07-22
   :current_milestone: EX10
-  :executive_summary: EX0–EX7 all landed and the D1–D11 follow-up sweep is complete. Statuses: EX0/EX1/EX2/EX3/EX4/EX7 `completed`; EX5/EX6 `partially_completed`, each held open by one genuinely cross-repo/prerequisite-gated deliverable (EX5 in-WebUI Marketplace install/per-task toggle; EX6 optional paid Extras, cross-repo `platform/`). Follow-ups D1/D2/D3/D4/D6/D7/D8/D9/D10 all LANDED with real tests (D6 remote delivery proven by a real container round-trip; D8 completed EX1; D2 completed the keychain/file injectors; D9/D10 built the WebUI panel + Marketplace browse UI). D5 (fine-grained egress allowlist) and D11 (paid Extras) were rigorously investigated and HONESTLY DEFERRED as infra-/cross-repo-gated, not faked. **EX1 is now `completed`:** its two Outstanding Tasks both resolved — D7 wired the service-keyed refresh into a live `ah credentials refresh --service` flow, and D8 promoted the Figma setup off the plaintext `.mcp.json` `FIGMA_API_KEY`. D8 shipped the FIRST-CLASS `figma-wireframing` Extra in the standard library (`ah-lib/extras/figma-wireframing/`, embedded via ah-lib rust-embed — the official Figma HTTP MCP + a `figma-pat bearer_token` credential injected as `env FIGMA_API_KEY` + the `figma-wireframing` skill) plus a *Migrating the Figma setup* subsection in `specs/Public/Extras.md` documenting the `ah credentials add --service figma …` → `ah extras add figma-wireframing --from …` transition; **no real secret was migrated** (the `.mcp.json` entry held an `${FIGMA_API_KEY}` env *reference*, not a token) and the non-breaking `.mcp.json` env-reference entry was LEFT in place for current devs. Two new tests pass: `verify_shipped_figma_wireframing_extra_loads` (`load_extra` over the shipped dir) and `verify_shipped_figma_wireframing_extra_installs_via_add_from` (the real `ah extras add --from` binary). EX4 resolves & injects the effective Extra set at agent launch: EX4a wired the EX1 vault + EX2a translator + EX3 resolver into the live LOCAL launch at a single unit-testable seam in `AgentStartArgs::run` (`crates/ah-cli/src/agent/extras_launch.rs`) — resolve under the EX3 monotonic floor and FAIL CLOSED (before any vault access) on a withheld/missing/unresolvable Extra (no partial injection); materialize the per-agent artifacts on the local executor and fold skills/MCP into the launch config; inject each `ah-extra-credential:<name>` env placeholder to the real sealed secret (secrets land only in the child env, never the repo); record effective-set provenance (no secret); and tear down on session end via an RAII guard. EX4b landed the FLAGSHIP `e2e_extra_live_in_real_session_via_llm_proxy`, which drives the REAL `ah <agent>` binary end-to-end through the LLM API Proxy against a test vault, matrixed across Codex / Claude Code / OpenCode (all three ran and PASSED, confirmed deterministic across 4 consecutive runs): every cell proves the launch-machinery guarantees over the real `ah` launch (effective set + provenance, credential injected without tripping fail-closed, secret absent from the repo tree, `--without` removal), and the MCP-capable Claude Code cell proves the load-bearing model-facing chain — the hermetic fixture MCP tool surfaces in the proxy-captured `tools`, `.mcp.json` is materialized, the injected `figma-pat` is OBSERVED by the agent-spawned MCP (proving the secret reached the session sandbox), and `--without` removes it. The per-agent HOME-relative materialization gap that previously blocked EX4 is FIXED: `CodexAgent::prepare_launch` finalizes the isolated `CODEX_HOME` up front and materializes EVERY session artifact into it — the MCP `config.toml` (`configure_mcp_servers` targets the finalized home, not `config.home_dir/.codex`) and the Extra skills (`skills/<name>/SKILL.md` under the finalized home) — so for a host-home custom-`--llm-api` launch they land in the `codex-custom-api-homes/<uuid>` home Codex actually reads; a companion fix routes non-interactive custom-`--llm-api` launches over the plain HTTP Responses wire (auto-disabling Codex's WebSocket variant, unit-covered). The flagship's Codex cell DETERMINISTICALLY asserts the Extra skill + MCP config land in that isolated `CODEX_HOME`, that Codex CONSUMES it (Codex seeds its own `.system` skills + a `[projects]` trust entry there), AND that the skill's name + description surface in the model instruction surface of a real proxy-captured request. On Codex's current default model (`gpt-5.6-sol`) the top-level `tools` are the orchestration meta-tools (`exec`/`wait`/`request_user_input`/`collaboration`), which are MODEL-forced (chosen by `ModelInfo.multi_agent_version` + code-mode, overriding `features.multi_agent`/`multi_agent_v2` for a fresh top-level `codex exec`), so there is NO supported flat-single-agent config to pin — and none is needed: the skill catalog lives in the instruction surface (a developer block), is loaded synchronously (awaited) at session init, and surfaces deterministically. The earlier "nondeterministic omission" was an artifact of the test's first-developer-block-only extractor; `extract_system_prompt` now concatenates every system/developer/instruction block, so the later skill-catalog block is inspected and the Codex model-facing surface is a hard assertion. Background: EX0 shipped the source-format-neutral Extra model; EX1 extended the vault for named service credentials (the Figma PAT) with NO new crypto; EX2a translates one Extra into each agent's native artifacts via a version-aware capability gate, and EX2b proved (proxy-captured real-agent requests) that a materialized Extra surfaces to the model; EX3 added the precedence-participating `[extras] default` config with `--with`/`--without` + REST field and the monotonic policy floor. EX5a then landed the user-facing management surface — the `ah extras` CLI (list/info/add/remove/install/publish, matching CLI.md) and the `/api/v1/extras` REST endpoints — over a single shared service relocated into `ah-extras` (`floor`/`store`/`manage`) so the CLI, launch path, and REST server never diverge on the security-critical floor; add-from-file reduces to the EX0 `load_extra` primitive plus an array-aware, dedup-by-name write of `[extras] default` at the chosen scope, and both unit verifications pass. EX5b then landed the real-agent e2e `e2e_ah_extras_add_from_file_then_real_session_via_proxy`, which forks the EX4b flagship harness but drives the REAL `ah extras add --from` CLI (asserting it lands the store tree AND appends `[extras] default`) before launching a real agent through the LLM API Proxy — matrixed across Codex / Claude Code / OpenCode, all three ran and PASSED — so the CLI add-from-file is proven to share the one integration-tested add-from-file → live-session path. EX5 remains `partially_completed`: its only outstanding deliverable is the GUI/web default-Extras panel, deferred honestly (the WebUI TypeScript REST client has no extras methods and `webui/app` has no installed `node_modules` here, so a real, Vitest-covered SolidJS panel spans three packages plus a dependency install; the Marketplace-browse half depends on EX6). EX6 is `partially_completed`: EX6a landed the Marketplace BACKEND — signed, versioned, content-addressed publishing (ed25519 over `(name, version, content_hash)` under `AH/extra/publish/v1`, artifact `<registry>/<name>/<version>/{extra.toml, payload…, extra.sig, publisher.toml}` + `publishers.toml` trust anchor), a genuine `publication.approve` gate over a minimal-but-real org-context grant slice (`OrgContext` roles→grants union + `"*"` wildcard) that denies + audit-logs an unauthorized outward publish, ungated org-internal `.ah/org/extras/` distribution, and a fetch→verify→add-from-file install that reduces to the EX0 primitive — all through the shared `ah-extras::manage` into the `ah extras publish|install` CLI and the `/api/v1/extras` REST surface (golden regenerated + green); `verify_marketplace_publish_requires_publication_approve` passes. EX6b then landed the real-agent e2e roundtrip `e2e_marketplace_install_roundtrip_via_proxy`, which forks the EX5b harness and drives the REAL `ah extras publish --marketplace --as <publisher>` CLI (asserting the signed, versioned artifact + `publishers.toml` trust anchor landed in a hermetic local registry) then the REAL `ah extras install --marketplace` CLI (fetch → verify ed25519 signature → add-from-file, asserting store tree + `[extras] default`, NOT a direct `--from`) then a real `ah <agent>` launch through the LLM API Proxy over the installed Extra — matrixed across Codex / Claude Code / OpenCode, all three ran and PASSED, deterministic across two runs, needing no EX6a backend change. Both EX6 verification tests pass. D10 (this pass) then BUILT the website Marketplace browse UI deliverable and its prerequisite REST surface — a real Marketplace-catalog browse endpoint (`GET /api/v1/marketplace/extras`, `Registry::list_published`, tested contract + regenerated golden), a `browseMarketplace` TypeScript client method (Vitest), and a `/marketplace` browse/search page on `apps/agent-harbor.com` surfacing each Extra's declared capabilities + credential scopes (render-tested via the app's `node:test`/`renderToStaticMarkup` harness; the site builds static). EX6 stays `partially_completed` only because the remaining listed deliverable — optional paid Extras, cross-repo in `platform/` — is unbuilt (matching the standard where an unbuilt-but-listed deliverable keeps a milestone `partially_completed`). EX7 — the FINAL milestone — is now `completed`: it makes third-party trust explicit at the coarse-but-real level. Install-time signature verification now runs under a configurable `TrustPolicy` (`[extras.trust]`) that refuses/warns/allows an UNSIGNED source per policy while never weakening EX6a's always-verify Marketplace path; the manifest's declared MCP egress URLs + credential scopes are surfaced for review (`ah extras info` + the `ExtraInfo` REST contract) and — the load-bearing part — ENFORCED at launch by `confine_to_declared_capabilities`, which fails a launch closed (before any disk write) if the translator would materialize/inject any MCP server, credential, plugin, or skill beyond the resolved manifests; a source-trust-tier (`trust_tier_for_launch`) tags a launch third-party when any effective Extra came from an untrusted repo scope and clamps that session's `allow_network=false` at the `start.rs` sandbox sites (keeping fail-closed credential injection); and a `revocations.toml` + `ah extras revoke` is refused at both install (`Registry::fetch_verified`) and launch (`resolve_launch_extras`), fail-closed. Both EX7 verification tests pass. The single honest limitation — tracked as a non-blocking Outstanding Task, not faked — is that the coarse `allow_network` clamp turns third-party network egress entirely off rather than allowing only the declared MCP egress hosts, because the local sandbox has no per-host egress allowlist and Inbound-Agent-Policies is spec-only in Rust (the fine-grained allowlist needs the unimplemented Sandbox-Profiles machinery). With EX7 landed, EX0–EX7 are all complete and the D1–D11 follow-up sweep is finished. D11 — optional paid Extras — is the LAST deferred item and is honestly recorded as CROSS-REPO (`platform/`), NOT implemented in-repo: the platform models no per-Extra entitlement (`action_decision` gates coarse plan-tier + dunning + freshness for compute `NewPaidProvisioning`, with no product/SKU dimension; the price catalog enumerates only executor compute SKUs), and its entitlement model is DB-welded behind forced-RLS in a separate workspace, so an in-repo `EntitlementSource` gate would have no real production backing to inject — an unreachable deny path = the fake-check theater this initiative refuses. It is left as-is with a precise cross-repo boundary + minimal future in-repo hook in EX6's Outstanding Tasks. The remaining follow-ups are all genuinely cross-repo / infra-gated and non-blocking: the deferred EX5 WebUI panel, D5 the EX7 fine-grained per-host egress allowlist (needs Sandbox-Profiles brokered egress; kept OPEN with concrete paths), D11 paid Extras (above), and VM/cloud remote-executor fidelity. The EX6 website Marketplace browse UI LANDED in D10. **EX10–EX17 is the corrective series that unifies the two "extras" subsystems into ONE workspace add-on unit:** EX10 makes `extra.toml` the single superset (adds title/readme/[[ui_plugins]]/affects_sessions/[[options]]/superseded_by and folds the Plugin-Framework ExtraBundle in, one install path); EX11 moves enablement + options into the reform's `config_fragments` `extras` fragment (`extras.enabled.<name>` / `extras.options.<name>.<key>` keys at the tenant/team/workspace/repo scopes; depends on CFG1/CFG3) plus the ONE slim `extra_disabled_state` operational table, retiring the ephemeral plugin enablement file to a projection derived from the merged configuration that survives restart; EX12 rides the general merge engine + universal pins (per-extra keys are a union of the scopes by construction; grants enforced by fragment pins; overrides + entitlement + disabled-state clamps; depends on CFG1); EX13 renders the [[options]] schema into the first schema-driven form with a tenant/team/workspace/repo scope picker + launch overrides (WebUI/TUI/CLI/REST) writing the `extras.options.*` keys; EX14 adds per-role/sub-agent Extra sets; EX15 adds admin catalog management as one subsystem of the general admin-gated config reload (`POST /api/v1/config/reload`) returning a per-subsystem catalog diff; EX16 turns admin removal into a disabled-with-remediation state machine that fails safe (no injection of a disabled session Extra; a remediation card for a disabled UI plugin); and EX17 closes the open EX5 GUI items over the unified model. All eight are `planned`; the EX0–EX9 + D-sweep record above stands unchanged.
+  :executive_summary: EX0–EX7 all landed and the D1–D11 follow-up sweep is complete. Statuses: EX0/EX1/EX2/EX3/EX4/EX7 `completed`; EX5/EX6 `partially_completed`, each held open by one genuinely cross-repo/prerequisite-gated deliverable (EX5 in-WebUI Marketplace install/per-task toggle; EX6 optional paid Extras, cross-repo `platform/`). Follow-ups D1/D2/D3/D4/D6/D7/D8/D9/D10 all LANDED with real tests (D6 remote delivery proven by a real container round-trip; D8 completed EX1; D2 completed the keychain/file injectors; D9/D10 built the WebUI panel + Marketplace browse UI). D5 (fine-grained egress allowlist) and D11 (paid Extras) were rigorously investigated and HONESTLY DEFERRED as infra-/cross-repo-gated, not faked. **EX1 is now `completed`:** its two Outstanding Tasks both resolved — D7 wired the service-keyed refresh into a live `ah credentials refresh --service` flow, and D8 promoted the Figma setup off the plaintext `.mcp.json` `FIGMA_API_KEY`. D8 shipped the FIRST-CLASS `figma-wireframing` Extra in the standard library (`ah-lib/extras/figma-wireframing/`, embedded via ah-lib rust-embed — the official Figma HTTP MCP + a `figma-pat bearer_token` credential injected as `env FIGMA_API_KEY` + the `figma-wireframing` skill) plus a *Migrating the Figma setup* subsection in `specs/Public/Extras.md` documenting the `ah credentials add --service figma …` → `ah extras add figma-wireframing --from …` transition; **no real secret was migrated** (the `.mcp.json` entry held an `${FIGMA_API_KEY}` env *reference*, not a token) and the non-breaking `.mcp.json` env-reference entry was LEFT in place for current devs. Two new tests pass: `verify_shipped_figma_wireframing_extra_loads` (`load_extra` over the shipped dir) and `verify_shipped_figma_wireframing_extra_installs_via_add_from` (the real `ah extras add --from` binary). EX4 resolves & injects the effective Extra set at agent launch: EX4a wired the EX1 vault + EX2a translator + EX3 resolver into the live LOCAL launch at a single unit-testable seam in `AgentStartArgs::run` (`crates/ah-cli/src/agent/extras_launch.rs`) — resolve under the EX3 monotonic floor and FAIL CLOSED (before any vault access) on a withheld/missing/unresolvable Extra (no partial injection); materialize the per-agent artifacts on the local executor and fold skills/MCP into the launch config; inject each `ah-extra-credential:<name>` env placeholder to the real sealed secret (secrets land only in the child env, never the repo); record effective-set provenance (no secret); and tear down on session end via an RAII guard. EX4b landed the FLAGSHIP `e2e_extra_live_in_real_session_via_llm_proxy`, which drives the REAL `ah <agent>` binary end-to-end through the LLM API Proxy against a test vault, matrixed across Codex / Claude Code / OpenCode (all three ran and PASSED, confirmed deterministic across 4 consecutive runs): every cell proves the launch-machinery guarantees over the real `ah` launch (effective set + provenance, credential injected without tripping fail-closed, secret absent from the repo tree, `--without` removal), and the MCP-capable Claude Code cell proves the load-bearing model-facing chain — the hermetic fixture MCP tool surfaces in the proxy-captured `tools`, `.mcp.json` is materialized, the injected `figma-pat` is OBSERVED by the agent-spawned MCP (proving the secret reached the session sandbox), and `--without` removes it. The per-agent HOME-relative materialization gap that previously blocked EX4 is FIXED: `CodexAgent::prepare_launch` finalizes the isolated `CODEX_HOME` up front and materializes EVERY session artifact into it — the MCP `config.toml` (`configure_mcp_servers` targets the finalized home, not `config.home_dir/.codex`) and the Extra skills (`skills/<name>/SKILL.md` under the finalized home) — so for a host-home custom-`--llm-api` launch they land in the `codex-custom-api-homes/<uuid>` home Codex actually reads; a companion fix routes non-interactive custom-`--llm-api` launches over the plain HTTP Responses wire (auto-disabling Codex's WebSocket variant, unit-covered). The flagship's Codex cell DETERMINISTICALLY asserts the Extra skill + MCP config land in that isolated `CODEX_HOME`, that Codex CONSUMES it (Codex seeds its own `.system` skills + a `[projects]` trust entry there), AND that the skill's name + description surface in the model instruction surface of a real proxy-captured request. On Codex's current default model (`gpt-5.6-sol`) the top-level `tools` are the orchestration meta-tools (`exec`/`wait`/`request_user_input`/`collaboration`), which are MODEL-forced (chosen by `ModelInfo.multi_agent_version` + code-mode, overriding `features.multi_agent`/`multi_agent_v2` for a fresh top-level `codex exec`), so there is NO supported flat-single-agent config to pin — and none is needed: the skill catalog lives in the instruction surface (a developer block), is loaded synchronously (awaited) at session init, and surfaces deterministically. The earlier "nondeterministic omission" was an artifact of the test's first-developer-block-only extractor; `extract_system_prompt` now concatenates every system/developer/instruction block, so the later skill-catalog block is inspected and the Codex model-facing surface is a hard assertion. Background: EX0 shipped the source-format-neutral Extra model; EX1 extended the vault for named service credentials (the Figma PAT) with NO new crypto; EX2a translates one Extra into each agent's native artifacts via a version-aware capability gate, and EX2b proved (proxy-captured real-agent requests) that a materialized Extra surfaces to the model; EX3 added the precedence-participating `[extras] default` config with `--with`/`--without` + REST field and the monotonic policy floor. EX5a then landed the user-facing management surface — the `ah extras` CLI (list/info/add/remove/install/publish, matching CLI.md) and the `/api/v1/extras` REST endpoints — over a single shared service relocated into `ah-extras` (`floor`/`store`/`manage`) so the CLI, launch path, and REST server never diverge on the security-critical floor; add-from-file reduces to the EX0 `load_extra` primitive plus an array-aware, dedup-by-name write of `[extras] default` at the chosen scope, and both unit verifications pass. EX5b then landed the real-agent e2e `e2e_ah_extras_add_from_file_then_real_session_via_proxy`, which forks the EX4b flagship harness but drives the REAL `ah extras add --from` CLI (asserting it lands the store tree AND appends `[extras] default`) before launching a real agent through the LLM API Proxy — matrixed across Codex / Claude Code / OpenCode, all three ran and PASSED — so the CLI add-from-file is proven to share the one integration-tested add-from-file → live-session path. EX5 remains `partially_completed`: its only outstanding deliverable is the GUI/web default-Extras panel, deferred honestly (the WebUI TypeScript REST client has no extras methods and `webui/app` has no installed `node_modules` here, so a real, Vitest-covered SolidJS panel spans three packages plus a dependency install; the Marketplace-browse half depends on EX6). EX6 is `partially_completed`: EX6a landed the Marketplace BACKEND — signed, versioned, content-addressed publishing (ed25519 over `(name, version, content_hash)` under `AH/extra/publish/v1`, artifact `<registry>/<name>/<version>/{extra.toml, payload…, extra.sig, publisher.toml}` + `publishers.toml` trust anchor), a genuine `publication.approve` gate over a minimal-but-real org-context grant slice (`OrgContext` roles→grants union + `"*"` wildcard) that denies + audit-logs an unauthorized outward publish, ungated org-internal `.ah/org/extras/` distribution, and a fetch→verify→add-from-file install that reduces to the EX0 primitive — all through the shared `ah-extras::manage` into the `ah extras publish|install` CLI and the `/api/v1/extras` REST surface (golden regenerated + green); `verify_marketplace_publish_requires_publication_approve` passes. EX6b then landed the real-agent e2e roundtrip `e2e_marketplace_install_roundtrip_via_proxy`, which forks the EX5b harness and drives the REAL `ah extras publish --marketplace --as <publisher>` CLI (asserting the signed, versioned artifact + `publishers.toml` trust anchor landed in a hermetic local registry) then the REAL `ah extras install --marketplace` CLI (fetch → verify ed25519 signature → add-from-file, asserting store tree + `[extras] default`, NOT a direct `--from`) then a real `ah <agent>` launch through the LLM API Proxy over the installed Extra — matrixed across Codex / Claude Code / OpenCode, all three ran and PASSED, deterministic across two runs, needing no EX6a backend change. Both EX6 verification tests pass. D10 (this pass) then BUILT the website Marketplace browse UI deliverable and its prerequisite REST surface — a real Marketplace-catalog browse endpoint (`GET /api/v1/marketplace/extras`, `Registry::list_published`, tested contract + regenerated golden), a `browseMarketplace` TypeScript client method (Vitest), and a `/marketplace` browse/search page on `apps/agent-harbor.com` surfacing each Extra's declared capabilities + credential scopes (render-tested via the app's `node:test`/`renderToStaticMarkup` harness; the site builds static). EX6 stays `partially_completed` only because the remaining listed deliverable — optional paid Extras, cross-repo in `platform/` — is unbuilt (matching the standard where an unbuilt-but-listed deliverable keeps a milestone `partially_completed`). EX7 — the FINAL milestone — is now `completed`: it makes third-party trust explicit at the coarse-but-real level. Install-time signature verification now runs under a configurable `TrustPolicy` (`[extras.trust]`) that refuses/warns/allows an UNSIGNED source per policy while never weakening EX6a's always-verify Marketplace path; the manifest's declared MCP egress URLs + credential scopes are surfaced for review (`ah extras info` + the `ExtraInfo` REST contract) and — the load-bearing part — ENFORCED at launch by `confine_to_declared_capabilities`, which fails a launch closed (before any disk write) if the translator would materialize/inject any MCP server, credential, plugin, or skill beyond the resolved manifests; a source-trust-tier (`trust_tier_for_launch`) tags a launch third-party when any effective Extra came from an untrusted repo scope and clamps that session's `allow_network=false` at the `start.rs` sandbox sites (keeping fail-closed credential injection); and a `revocations.toml` + `ah extras revoke` is refused at both install (`Registry::fetch_verified`) and launch (`resolve_launch_extras`), fail-closed. Both EX7 verification tests pass. The single honest limitation — tracked as a non-blocking Outstanding Task, not faked — is that the coarse `allow_network` clamp turns third-party network egress entirely off rather than allowing only the declared MCP egress hosts, because the local sandbox has no per-host egress allowlist and Inbound-Agent-Policies is spec-only in Rust (the fine-grained allowlist needs the unimplemented Sandbox-Profiles machinery). With EX7 landed, EX0–EX7 are all complete and the D1–D11 follow-up sweep is finished. D11 — optional paid Extras — is the LAST deferred item and is honestly recorded as CROSS-REPO (`platform/`), NOT implemented in-repo: the platform models no per-Extra entitlement (`action_decision` gates coarse plan-tier + dunning + freshness for compute `NewPaidProvisioning`, with no product/SKU dimension; the price catalog enumerates only executor compute SKUs), and its entitlement model is DB-welded behind forced-RLS in a separate workspace, so an in-repo `EntitlementSource` gate would have no real production backing to inject — an unreachable deny path = the fake-check theater this initiative refuses. It is left as-is with a precise cross-repo boundary + minimal future in-repo hook in EX6's Outstanding Tasks. The remaining follow-ups are all genuinely cross-repo / infra-gated and non-blocking: the deferred EX5 WebUI panel, D5 the EX7 fine-grained per-host egress allowlist (needs Sandbox-Profiles brokered egress; kept OPEN with concrete paths), D11 paid Extras (above), and VM/cloud remote-executor fidelity. The EX6 website Marketplace browse UI LANDED in D10. **EX10–EX17 is the corrective series that unifies the two "extras" subsystems into ONE workspace add-on unit:** EX10 makes `extra.toml` the single superset (adds title/readme/[[ui_plugins]]/affects_sessions/[[options]]/superseded_by and folds the Plugin-Framework ExtraBundle in, one install path); EX11 moves ALL Extras state — enablement, options, AND disabled/remediation — into the reform's `config_fragments` `extras` fragment (`extras.enabled.<name>` / `extras.options.<name>.<key>` / `extras.disabled.<name>` keys at the tenant/team/workspace/repo scopes; depends on CFG1/CFG3), so Extras adds NO bespoke tables, retiring the ephemeral plugin enablement file to a projection derived from the merged configuration that survives restart; EX12 rides the general merge engine + universal pins (per-extra keys are a union of the scopes by construction; grants enforced by fragment pins; overrides + entitlement + disabled-state clamps; depends on CFG1); EX13 renders the [[options]] schema into the first schema-driven form with a tenant/team/workspace/repo scope picker + launch overrides (WebUI/TUI/CLI/REST) writing the `extras.options.*` keys; EX14 adds per-role/sub-agent Extra sets; EX15 adds admin catalog management as one subsystem of the general admin-gated config reload (`POST /api/v1/config/reload`) returning a per-subsystem catalog diff; EX16 turns admin removal into a disabled-with-remediation state machine that fails safe (no injection of a disabled session Extra; a remediation card for a disabled UI plugin); and EX17 closes the open EX5 GUI items over the unified model. All eight are `planned`; the EX0–EX9 + D-sweep record above stands unchanged.
   :END:
 
 * Introduction
@@ -2388,46 +2388,45 @@
     `[[ui_plugins]]` referenced directories are validated but not executed
     here — the Plugin Host loads them under EX11's enablement projection.
 
-** EX11: Extras Config Fragment & Disabled-State Table
+** EX11: Extras Config Fragment (Enablement, Options, Disabled State)
    :PROPERTIES:
    :status: planned
    :depends_on: EX10 CFG1 CFG3
    :complexity: large
    :END:
 
-   Express Extras enablement and per-extra options as the `extras` named
-   config fragment in the Configuration-System Reform's `config_fragments`
-   table (CFG3), retiring the bespoke DB-config subsystem. Enablement is
-   `extras.enabled.<name>` and options are `extras.options.<name>.<key>`,
-   stored per scope (tenant/team/workspace/repo) and merged by the general
-   engine (CFG1). Only the runtime disabled/remediation state stays
-   extras-specific, in the slim `extra_disabled_state` operational table. The
-   Plugin-Framework ephemeral enablement file becomes a projection derived from
-   the merged configuration that survives restart.
+   Express ALL Extras state — enablement, per-extra options, and the admin
+   disabled/remediation state — as the `extras` named config fragment in the
+   Configuration-System Reform's `config_fragments` table (CFG3), retiring the
+   bespoke DB-config subsystem entirely. Enablement is `extras.enabled.<name>`,
+   options are `extras.options.<name>.<key>`, and disabled state is
+   `extras.disabled.<name>` (+ `-reason` / `-md`), stored per scope
+   (tenant/team/workspace/repo) and merged by the general engine (CFG1). Extras
+   adds NO bespoke tables at all. The Plugin-Framework ephemeral enablement file
+   becomes a projection derived from the merged configuration that survives
+   restart.
 
 *** Deliverables
     - [ ] Register the `extras` fragment with the reform's `config_fragments`
       store (CFG3): a named fragment owning the `extras.enabled.*` /
-      `extras.options.*` subtree at each scope (`tenant` | `team` |
-      `workspace` | `repo`), with its `enforced` pins array carrying grant
-      pins. NO bespoke `tenant_extras` / `workspace_extra_defaults` /
-      `repo_extra_defaults` tables — enablement and options are fragment
-      documents merged by the general engine.
+      `extras.options.*` / `extras.disabled.*` subtree at each scope
+      (`tenant` | `team` | `workspace` | `repo`), with its `enforced` pins array
+      carrying grant pins AND the admin disabled-marker pin. NO bespoke
+      `tenant_extras` / `workspace_extra_defaults` / `repo_extra_defaults`
+      tables and NO `extra_disabled_state` table — every Extras concern is a
+      fragment document merged by the general engine.
     - [ ] Enablement key `extras.enabled.<name> = true|false` and option keys
       `extras.options.<name>.<key> = <value>` are the projected read/write
       surface the CLI / REST / WebUI edit through the fragment projection; the
       effective default set is the union of the scopes' enabled Extras by
       construction (per-extra disjoint keys), not a bespoke union pass.
-    - [ ] Add the slim `extra_disabled_state(tenant_id, scope, scope_key,
-      extra_ref, disabled_reason, remediation_md, disabled_at)` operational
-      table in `ah-local-db` (SQLite) with a `migrations/postgres/` twin, so it
-      exists in the single database in BOTH deployments; OSS-local uses the
-      nil-UUID `DEFAULT_TENANT_ID`, hosted uses real org UUIDs. This holds ONLY
-      runtime disabled/remediation state (admin-removal-driven), NOT config.
-    - [ ] Register `extra_disabled_state` into the hosted forced-RLS layer
-      (`platform/.../schema/rls.sql` + `TENANT_SCOPED_TABLES` in
-      `schema/mod.rs`), following the `org_sso_configs` / `share_grants`
-      precedent.
+    - [ ] Disabled state is fragment keys too: `extras.disabled.<name> = true`
+      with `extras.disabled-reason.<name>` and `extras.remediation-md.<name>`,
+      written at the admin scope (typically tenant/team) and carried in the
+      fragment's `enforced` pins so a removed Extra cannot be resurrected by a
+      higher layer (the fail-safe). An admin's removal is a configuration act
+      driving the server's in-memory state — it belongs in the same merge, not a
+      side table.
     - [ ] Retire the ephemeral plugin enablement file: the Plugin-Framework's
       per-`(tenant, plugin)` enablement (today the in-memory map serialized to
       `AH_PLUGIN_HOST_ENABLEMENT_FILE`, not rehydrated on boot) is REPLACED by
@@ -2435,10 +2434,10 @@
       regenerated FROM the merged configuration as a read-only projection, so
       enablement survives restart.
     - [ ] Keep the system specs in sync: the `extras` fragment usage +
-      per-extra keys are defined in [[file:Configuration.md][Configuration.md]]
-      §"`[extras]` Section" and [[file:Extras.md][Extras.md]] §"Database-Backed
-      Enablement"; the slim `extra_disabled_state` table (+ tenant-zero
-      convention + the removed-tables note) in
+      per-extra keys (enablement, options, disabled state) are defined in
+      [[file:Configuration.md][Configuration.md]] §"`[extras]` Section" and
+      [[file:Extras.md][Extras.md]] §"Configuration-Backed Enablement"; the
+      no-bespoke-tables note in
       [[file:Proposed-Database-Schema.md][Proposed-Database-Schema.md]] §12.
 
 *** Verification
@@ -2452,11 +2451,11 @@
       description: A tenant/team `extras` fragment pin on `extras.enabled.<name>` (mandatory true / forbidden false) in the `enforced` array binds the higher-precedence layers — a lower-trust scope cannot re-enable a pinned-false Extra nor drop a pinned-true one.
       status: pending
       notes: Rides the reform's universal-pins mechanism (CFG1); asserts the pin outcome and that provenance names the owning `extras` fragment.
-    - test_name: verify_extra_disabled_state_roundtrip_and_rls
-      file: crates/ah-local-db/tests/extra_disabled_state.rs
-      description: An extra_disabled_state row inserts, reads back with disabled_reason + remediation_md intact, and enforces its (tenant_id, scope, scope_key, extra_ref) key on both the SQLite schema and the postgres twin; under forced RLS a query as tenant A never returns tenant B's rows.
+    - test_name: verify_disabled_marker_is_pinned_config_and_excludes
+      file: crates/ah-extras/tests/extras_fragment.rs
+      description: Setting `extras.disabled.<name> = true` (with `-reason`/`-md`) in the tenant/team `extras` fragment and pinning it excludes the Extra from the resolved set even when a higher-precedence layer (workspace/repo fragment or config file) sets `extras.enabled.<name> = true`; provenance names the owning `extras` fragment and pin state.
       status: pending
-      notes: Schema + round-trip + RLS isolation over the ONE bespoke operational table; mirrors the org_sso_configs / share_grants RLS precedent (a policy fact, not a filter).
+      notes: Proves disabled state is configuration, not a side table — the pinned disabled marker rides the general merge + universal pins (CFG1) and is the fail-safe; it also carries the remediation markdown surfaced to the resolver.
     - test_name: verify_enablement_projection_survives_restart
       file: crates/ah-rest-server/tests/plugin_enablement_projection.rs
       description: The supervised host's enablement file is regenerated from the merged configuration on reload; enabling a plugin sets `extras.enabled.<name>` and, after a simulated restart with an empty in-memory map, the projection rehydrates the enabled set from the resolved configuration (not lost as with the old ephemeral file).
@@ -2464,16 +2463,17 @@
       notes: Proves the ephemeral-file → configuration-derived projection migration — configuration is the source of truth and enablement survives restart.
 
 *** Implementation Details
-    Extras adds NO bespoke config tables: enablement and options are the
-    `extras` fragment document in the reform's `config_fragments` table (CFG3),
-    merged by the general source-agnostic engine (CFG1). The `<name>` key
-    segment holds the `name[@version]` reference. The one extras-specific
-    table, `extra_disabled_state`, holds runtime operational state only; the
-    resolver consults it alongside the merged configuration. The supervised
-    Plugin Host keeps reading a file, but that file is a projection written from
-    the resolved `extras.enabled.*` keys on `POST /api/v1/plugin/{enable,
-    disable}` and on reload, so no behavior depends on an in-memory map that
-    boot does not restore.
+    Extras adds NO bespoke tables of any kind: enablement, options, AND the
+    admin disabled/remediation state are the `extras` fragment document in the
+    reform's `config_fragments` table (CFG3), merged by the general
+    source-agnostic engine (CFG1). The `<name>` key segment holds the
+    `name[@version]` reference. Disabled state is `extras.disabled.<name>` (+
+    `-reason`/`-md`), set and pinned by an admin removal so the resolver reads it
+    from the same merged configuration as every other key. The supervised Plugin
+    Host keeps reading a file, but that file is a projection written from the
+    resolved `extras.enabled.*` keys on `POST /api/v1/plugin/{enable, disable}`
+    and on reload, so no behavior depends on an in-memory map that boot does not
+    restore.
 
 ** EX12: Enablement Resolution (General Merge + Pins + Overrides)
    :PROPERTIES:
@@ -2484,8 +2484,9 @@
 
    Resolve the effective Extra set for a task from the merged `extras`
    fragment (the general engine's output), the per-task/per-role overrides,
-   the entitlement gate, and the disabled-state table — with grants enforced
-   by pins DURING the merge rather than a bespoke post-merge floor.
+   the entitlement gate, and the disabled-state keys (also part of the merge) —
+   with grants enforced by pins DURING the merge rather than a bespoke
+   post-merge floor.
 
 *** Deliverables
     - [ ] Base set = the merged `extras.enabled.<name> = true` keys. Because
@@ -2497,9 +2498,10 @@
       of the merged base (`--without` beats a simultaneous `--with`), matching
       the `manager.auto-answer` post-merge order.
     - [ ] Clamp by (a) the paid-SKU entitlement gate (EX9) and (b) the
-      disabled-state: an Extra with a matching `extra_disabled_state` row is
-      excluded and surfaced with its remediation. Grant enforcement is NOT a
-      post-merge clamp — it is the pins applied DURING the merge.
+      disabled-state: an Extra whose merged `extras.disabled.<name>` key is
+      `true` (a pinned admin marker) is excluded and surfaced with its
+      `extras.remediation-md.<name>`. Grant enforcement is NOT a post-merge
+      clamp — it is the pins applied DURING the merge.
     - [ ] Route by classification: `affects_sessions=true` Extras resolve
       per-task and per-role; `[[ui_plugins]]`-only (`affects_sessions=false`)
       Extras resolve per-`(tenant, workspace)` and are always-on for that
@@ -2507,7 +2509,7 @@
     - [ ] Keep the system specs in sync: the resolution end-state is defined in
       [[file:Extras.md][Extras.md]] §"Enablement Resolution" and the config
       model in [[file:Configuration.md][Configuration.md]] §"`[extras]`
-      Section" (per-extra keys, pins, disabled-state consulted alongside).
+      Section" (per-extra keys, pins, disabled-state as pinned fragment keys).
 
 *** Verification
     - test_name: verify_effective_set_is_union_of_scope_keys
@@ -2517,9 +2519,9 @@
       notes: Unit test over the merged-fragment base + the override resolver; no bespoke union pass.
     - test_name: verify_resolution_clamped_by_pins_entitlement_and_disabled
       file: crates/ah-extras/tests/enablement_resolution.rs
-      description: A pinned-false Extra stays out (and a lower scope cannot re-enable it), an unentitled paid Extra is refused, and an Extra with an extra_disabled_state row is excluded and reported with its remediation.
+      description: A pinned-false Extra stays out (and a lower scope cannot re-enable it), an unentitled paid Extra is refused, and an Extra whose `extras.disabled.<name>` key is pinned true is excluded and reported with its remediation.
       status: pending
-      notes: Replaces the bespoke monotonic-floor clamp with pin enforcement during the merge; adds the disabled-state exclusion and the entitlement gate.
+      notes: Replaces the bespoke monotonic-floor clamp with pin enforcement during the merge; the disabled-state exclusion reads the pinned `extras.disabled.<name>` fragment key (not a side table), plus the entitlement gate.
     - test_name: verify_classification_routes_session_vs_workspace
       file: crates/ah-extras/tests/enablement_resolution.rs
       description: An affects_sessions=true Extra resolves per-task/per-role while a [[ui_plugins]]-only Extra resolves per-(tenant, workspace) and is always-on for that workspace, never appearing in a per-task effective set.
@@ -2535,8 +2537,8 @@
     The resolver extends `ah_extras` so the CLI, launch path, and REST server
     share one definition. The base set is read from the merged `extras`
     fragment (the reform engine's output, with pins already applied); the
-    entitlement clamp reuses the EX9 code; the disabled exclusion reads
-    `extra_disabled_state`. There is no bespoke union pass and no
+    entitlement clamp reuses the EX9 code; the disabled exclusion reads the
+    merged `extras.disabled.<name>` key. There is no bespoke union pass and no
     config-vs-database reconciliation: the general merge engine (CFG1) plus the
     reform's db-repo-vs-in-tree conflict warning (CFG3) subsume both.
 
@@ -2708,8 +2710,9 @@
     Marketplace already reads (EX6). The general reload dispatches per
     subsystem; the `marketplace` subsystem re-runs `Registry::list_published`
     over the registry dir and re-reads the offered set, diffing against the
-    previous catalog snapshot. A `removed` entry drives EX16 (writes an
-    `extra_disabled_state` row) rather than dropping the enablement keys.
+    previous catalog snapshot. A `removed` entry drives EX16 (sets and pins
+    `extras.disabled.<name>` in the `extras` fragment) rather than dropping the
+    enablement keys.
 
 ** EX16: Removal → Disabled State + Remediation
    :PROPERTIES:
@@ -2718,32 +2721,35 @@
    :complexity: medium
    :END:
 
-   Ensure removing an Extra never silently breaks a user mid-use. Removal
-   writes an `extra_disabled_state` row (leaving the enabling
-   `extras.enabled.<name>` key untouched), carries admin remediation markdown,
-   and fails safe — a disabled session-affecting Extra is not injected, a
-   disabled UI plugin renders a remediation card.
+   Ensure removing an Extra never silently breaks a user mid-use. Removal sets
+   and pins `extras.disabled.<name>` in the tenant/team `extras` fragment
+   (leaving the enabling `extras.enabled.<name>` key untouched), carries admin
+   remediation markdown, and fails safe — a disabled session-affecting Extra is
+   not injected, a disabled UI plugin renders a remediation card.
 
 *** Deliverables
-    - [ ] On admin removal of an enabled Extra, write an `extra_disabled_state`
-      row (leaving the enabling `extras.enabled.<name>` key untouched — the
-      operational table shadows it), recording `disabled_reason`.
-    - [ ] Let the admin attach `remediation_md` (a free-form markdown blob,
-      e.g. "navigate to <URL> to install the replacement") at removal time,
-      stored on the row; it complements the author-side `superseded_by`.
+    - [ ] On admin removal of an enabled Extra, set `extras.disabled.<name> =
+      true` (with `extras.disabled-reason.<name>`) in the tenant/team `extras`
+      fragment and **pin** it in the fragment's `enforced` array — leaving the
+      enabling `extras.enabled.<name>` key untouched; the pinned disabled marker
+      shadows it and no higher layer can resurrect the Extra.
+    - [ ] Let the admin attach `extras.remediation-md.<name>` (a free-form
+      markdown blob, e.g. "navigate to <URL> to install the replacement") at
+      removal time; it complements the author-side `superseded_by`.
     - [ ] Fail-safe: a disabled `affects_sessions=true` Extra is NOT
       injected into any session (resolver exclusion); a disabled
       `[[ui_plugins]]` Extra renders a DISABLED card showing the remediation
       markdown instead of its live surface.
     - [ ] State machine: `enabled → disabled(reason, remediation) →
-      {re-enabled on re-add clears the row | cleared on explicit removal}`;
-      re-adding clears the `extra_disabled_state` row so the fragment's
+      {re-enabled on re-add clears the keys | cleared on explicit removal}`;
+      re-adding clears `extras.disabled.<name>` (and its pin) so the fragment's
       `extras.enabled.<name>` key resumes governing enablement, and the UI
       surfaces the disabled state as a badge/card.
     - [ ] Keep the system specs in sync: the disabled-state end-state is defined
       in [[file:Proposed-Database-Schema.md][Proposed-Database-Schema.md]] §12
-      (`extra_disabled_state`: `disabled_reason` / `remediation_md` /
-      `disabled_at`),
+      (no bespoke tables — disabled state is `extras.disabled.*` fragment keys),
+      [[file:Configuration.md][Configuration.md]] §"`[extras]` Section"
+      (disabled-state keys + pin),
       [[file:REST-Service/API.md][API.md]] §Extras (disabled state +
       `remediationMd` in the enablement response),
       [[file:Feature-Catalog-WebUI.md][Feature-Catalog-WebUI.md]]
@@ -2751,11 +2757,11 @@
       §"Removal → Disabled State & Remediation".
 
 *** Verification
-    - test_name: verify_removal_disables_rows_with_remediation
+    - test_name: verify_removal_pins_disabled_key_with_remediation
       file: crates/ah-extras/tests/removal_disabled_state.rs
-      description: Removing an Extra that tenants/workspaces have enabled writes an extra_disabled_state row (the enabling extras.enabled.<name> key retained) with the admin-supplied remediation_md and disabled_reason stored; re-adding clears the row; an explicit removal clears both the row and the enabling key.
+      description: Removing an Extra that tenants/workspaces have enabled sets and pins `extras.disabled.<name> = true` (the enabling `extras.enabled.<name>` key retained) with the admin-supplied `extras.remediation-md.<name>` and `extras.disabled-reason.<name>`; re-adding clears the disabled keys; an explicit removal clears both the disabled keys and the enabling key.
       status: pending
-      notes: Unit test over the state machine on the EX11 `extra_disabled_state` table + the `extras` fragment key.
+      notes: Unit test over the state machine expressed entirely as `extras` fragment keys (no side table); asserts the pin blocks re-enablement from a higher layer.
     - test_name: verify_disabled_session_extra_not_injected
       file: crates/ah-cli/tests/removal_disabled_state_launch.rs
       description: A disabled affects_sessions=true Extra is excluded from the launch effective set — nothing is materialized or injected — and the exclusion is reported with its remediation, mirroring the EX4 no-partial-injection posture.
@@ -2768,13 +2774,14 @@
       notes: Vitest over the disabled-card render path; asserts the remediation markdown replaces the live surface.
 
 *** Implementation Details
-    The state machine lives in `extra_disabled_state` (`disabled_reason` /
-    `remediation_md` / `disabled_at`), separate from the `extras` config
-    fragment. The resolver's disabled-exclusion (EX12) is the session
-    fail-safe; the WebUI/TUI render a disabled card from the same row.
-    Re-adding an Extra clears its row so the fragment's `extras.enabled.<name>`
-    key resumes governing; an explicit removal clears both. Care is taken to
-    never break a session in progress.
+    The state machine lives entirely in the `extras` config fragment —
+    `extras.disabled.<name>` (pinned) with `extras.disabled-reason.<name>` /
+    `extras.remediation-md.<name>` — no side table. The resolver's
+    disabled-exclusion (EX12) reads the merged disabled key and is the session
+    fail-safe; the WebUI/TUI render a disabled card from the same merged keys.
+    Re-adding an Extra clears the disabled keys (and the pin) so
+    `extras.enabled.<name>` resumes governing; an explicit removal clears both.
+    Care is taken to never break a session in progress.
 
 ** EX17: Unified WebUI/TUI Marketplace-Install + Default Editors
    :PROPERTIES:

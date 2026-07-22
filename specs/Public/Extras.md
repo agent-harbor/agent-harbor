@@ -223,7 +223,7 @@ under **one install/enable path**:
   and TUI surfaces the Plugin-Framework defines.
 
 Installing the Extra installs every part into the right place; enabling it
-sets **one** `extras.enabled.<name>` key (Database-Backed Enablement); resolving
+sets **one** `extras.enabled.<name>` key (Configuration-Backed Enablement); resolving
 it consults **one** `affects_sessions` classification. The Plugin-Framework's
 `ah-extra.json` envelope is retired in favor of the `extra.toml` superset;
 a Plugin-Framework plugin directory (`ah-plugin.json`) is now referenced
@@ -381,20 +381,28 @@ mechanism rather than a bespoke DB-config subsystem of their own:
 - **CFG7** (file references + virtual files) supplies the `ah-lib://` / `ah-db://`
   file-reference schemes that Extras' file-valued fields use.
 
-Extras therefore owns exactly ONE named fragment (`extras`) plus ONE slim
-operational table (`extra_disabled_state`, below); everything else rides the
-general engine.
+Extras therefore owns exactly ONE named fragment (`extras`) and **no bespoke
+tables at all**; everything — enablement, options, and disabled/remediation
+state — rides the general engine.
 
-## Database-Backed Enablement
+## Configuration-Backed Enablement
 
-Extras owns a named **`extras` config fragment**. Enablement and per-extra
-options live in the reform's `config_fragments` table as the `extras` fragment at
-each scope (`tenant` | `team` | `workspace` | `repo`), keyed by
+Extras owns a named **`extras` config fragment**. Enablement, per-extra options,
+**and** the admin disabled/remediation state live in the reform's
+`config_fragments` table as the `extras` fragment at each scope
+(`tenant` | `team` | `workspace` | `repo`), keyed by
 `(tenant_id, scope, scope_key, fragment_name = "extras")` — NOT in bespoke
 tables. The stored `document` holds the per-extra keys:
 
 - **Enablement:** `extras.enabled.<name> = true | false`.
 - **Options:** `extras.options.<name>.<key> = <value>`.
+- **Disabled state:** `extras.disabled.<name> = true` with
+  `extras.disabled-reason.<name>` and `extras.remediation-md.<name>` — the
+  admin-set state that an offered Extra was removed (see
+  [Removal → Disabled State](#removal--disabled-state--remediation)). This is
+  configuration too: an admin's removal is a configuration act that drives the
+  server's in-memory state and thus the end-user surface, and modeling it as
+  fragment keys gives it pins and `--explain` visibility for free.
 
 The fragment's `enforced` pins array governs the security-critical grant
 dimension (see [Grants via Pins](#grants-via-pins-security-critical-enablement)).
@@ -454,11 +462,13 @@ the per-task/per-role overrides, and the operational disabled-state:
    REST/role equivalents) apply on top of the merged base, `--without` beating a
    simultaneous `--with`, exactly as the `manager.auto-answer` pattern resolves
    after merge.
-3. **Clamped by operational gates.** The base-plus-overrides set is then clamped
-   by (a) the **paid-SKU entitlement** gate (EX9), and (b) the **disabled-state**:
-   an Extra listed in `extra_disabled_state` (below) is excluded and surfaced with
-   its remediation. Grant enforcement itself is not a post-merge clamp any more —
-   it is the pins applied _during_ the merge in step 1.
+3. **Clamped by the entitlement gate + disabled-state.** The base-plus-overrides
+   set is then clamped by (a) the **paid-SKU entitlement** gate (EX9), and (b) the
+   **disabled-state**: an Extra whose merged `extras.disabled.<name>` key is `true`
+   is excluded and surfaced with its `extras.remediation-md.<name>`. Both are read
+   from the same merged configuration — the disabled marker is a fragment key like
+   any other. Grant enforcement itself is not a post-merge clamp any more — it is
+   the pins applied _during_ the merge in step 1.
 
 Where an Extra resolves depends on its classification:
 
@@ -472,25 +482,30 @@ Where an Extra resolves depends on its classification:
 `affects_sessions` is **manifest-derived** (see The Extra Model), not a
 configuration key.
 
-### Disabled State & Remediation (the bespoke carve-out)
+### Disabled State & Remediation (config keys)
 
-The disabled/remediation state is the **one** Extras concern that does NOT live in
-the `extras` fragment, because it is **runtime operational state driven by admin
-removal + catalog reload — not user-authored configuration**. It is kept in a slim
-operational table, `extra_disabled_state`, consulted by the resolver **alongside**
-the merged configuration:
+The disabled/remediation state is **configuration**, not a bespoke table: an
+admin's removal of an offered Extra is a configuration act, and the resulting
+state drives the server's in-memory behavior and the end-user surface — exactly
+what configuration does. It lives in the `extras` fragment as per-extra keys,
+written at the scope the admin manages (typically tenant/team):
 
-| Table                  | Key                                        | Holds                                              |
-| ---------------------- | ------------------------------------------ | -------------------------------------------------- |
-| `extra_disabled_state` | `(tenant_id, scope, scope_key, extra_ref)` | `disabled_reason`, `remediation_md`, `disabled_at` |
+- `extras.disabled.<name> = true` — the admin disabled marker.
+- `extras.disabled-reason.<name>` — why (e.g. "removed from the offered catalog").
+- `extras.remediation-md.<name>` — admin markdown (a plain string, or an
+  `ah-db://$org/<name>` file-reference for long-form remediation).
 
-- Dual-authored (SQLite `state.db` for local/OSS + a Postgres twin), with
-  Postgres Row-Level Security on the hosted plane — the same tenant discipline as
-  `config_fragments`. OSS-local uses the nil-UUID `DEFAULT_TENANT_ID`; hosted uses
-  real org UUIDs.
-- The resolver excludes any Extra present in `extra_disabled_state` for the
-  resolved scope and surfaces its `remediation_md` (Enablement Resolution step 3b);
+- **Pinned by the admin (fail-safe).** Removal **pins** `extras.disabled.<name>`
+  in the tenant/team fragment's `enforced` array, so no higher-precedence layer
+  (a workspace/repo fragment, a repo config file, or a per-task `--with`) can
+  resurrect a removed Extra. The pin is the fail-safe: a disabled Extra stays out
+  until the admin clears it.
+- The resolver excludes any Extra whose merged `extras.disabled.<name>` is `true`
+  and surfaces its `extras.remediation-md.<name>` (Enablement Resolution step 3b);
   see [Removal → Disabled State & Remediation](#removal--disabled-state--remediation).
+- **Explainability for free.** Because the disabled marker is a fragment key,
+  `ah config extras.disabled.<name> --explain` reports the owning `extras`
+  fragment and pin state — no bespoke inspection path.
 - The `[[options]]` **schema-driven form** stays extras-specific UI, but only the
   stored VALUES are configuration keys (`extras.options.<name>.<key>`).
 
@@ -625,33 +640,33 @@ flow below (its transitions are reported in the same reload result).
 
 ## Removal → Disabled State & Remediation
 
-Removing an offered Extra never silently breaks a session in progress.
-Disabled state is **runtime operational state** — driven by admin removal +
-catalog reload, not user-authored configuration — so it lives in the slim
-`extra_disabled_state` operational table (see Enablement Resolution → Disabled
-State), NOT in the `extras` config fragment. When an admin removes an Extra that
-tenants or workspaces have enabled, a row is **written to
-`extra_disabled_state`** (the enabling `extras.enabled.<name>` key is left in the
-fragment untouched — the operational table shadows it):
+Removing an offered Extra never silently breaks a session in progress. Disabled
+state is **configuration** — an admin's removal is a configuration act that drives
+the server's in-memory state and the end-user surface — so it lives in the
+`extras` fragment as the `extras.disabled.<name>` / `extras.disabled-reason.<name>`
+/ `extras.remediation-md.<name>` keys (see Enablement Resolution → Disabled State),
+NOT in a bespoke table. When an admin removes an Extra that tenants or workspaces
+have enabled, the tenant/team fragment gets **`extras.disabled.<name> = true`
+(pinned)** — the enabling `extras.enabled.<name>` key is left untouched; the pinned
+disabled marker shadows it:
 
-- The admin may attach **remediation** metadata at removal time: a
-  free-form markdown blob stored on the row as `remediation_md` (for
-  example, "navigate to `<URL>` to install the replacement Extra"),
-  alongside a `disabled_reason`. This complements the author-side
-  `superseded_by` hint on the manifest.
+- The admin may attach **remediation** at removal time: a free-form markdown blob
+  in `extras.remediation-md.<name>` (for example, "navigate to `<URL>` to install
+  the replacement Extra"), alongside `extras.disabled-reason.<name>`. This
+  complements the author-side `superseded_by` hint on the manifest.
 - **Fail-safe rendering.** A disabled `affects_sessions = true` Extra is
   **not injected** into any session — the resolver excludes it (Enablement
-  Resolution step 3b). A disabled `[[ui_plugins]]` Extra renders a
-  **disabled card** showing the remediation markdown instead of its live
-  surface, so the user sees what to do rather than a broken panel.
+  Resolution step 3b), and the pin keeps any higher layer from re-enabling it. A
+  disabled `[[ui_plugins]]` Extra renders a **disabled card** showing the
+  remediation markdown instead of its live surface, so the user sees what to do
+  rather than a broken panel.
 - **State machine.** `enabled → disabled(reason, remediation) →
-{re-enabled on re-add | cleared on explicit removal}`. Re-adding the
-  Extra clears its `extra_disabled_state` row (the fragment's
-  `extras.enabled.<name>` key resumes governing enablement); an explicit,
-  deliberate removal clears both the row and the enabling key. The UI surfaces
-  the disabled state as a badge / card so it is never invisible.
-- **`affects_sessions`** stays manifest-derived, not configuration or operational
-  state.
+{re-enabled on re-add | cleared on explicit removal}`. Re-adding the Extra clears
+  the `extras.disabled.<name>` key (and its pin), so `extras.enabled.<name>`
+  resumes governing enablement; an explicit, deliberate removal clears both the
+  disabled keys and the enabling key. The UI surfaces the disabled state as a
+  badge / card so it is never invisible.
+- **`affects_sessions`** stays manifest-derived, not a configuration key.
 
 ## CLI / GUI Surface
 

@@ -608,6 +608,9 @@ window  = "90d"
 - `extras.options.<name>.<key>`: a user-settable option value for one Extra,
   interpolated into the Extra's pieces via `${options.<key>}`. A `secret-ref`
   option resolves through the **vault**, never a plaintext value.
+- `extras.disabled.<name>` (`true`): the admin disabled marker — set when an
+  admin removes an offered Extra, with `extras.disabled-reason.<name>` and
+  `extras.remediation-md.<name>` carrying the human context (see below).
 
 **Sourced from the `extras` fragment across scopes.** The same keys live in the
 [database configuration source](#database-configuration-source) as the `extras`
@@ -637,14 +640,19 @@ Extras — the general merge engine plus pins subsume it. Per-task
 `--with`/`--without` (and their REST/per-role equivalents) apply **after** the
 config layers merge, exactly as `manager.auto-answer` resolves after merge.
 
-**Disabled state is consulted but is NOT configuration.** An Extra's
-disabled/remediation state is runtime operational state (driven by admin removal +
-catalog reload, not user-authored config), so it lives in a slim
-`extra_disabled_state` operational table
-(see [Proposed-Database-Schema.md](Proposed-Database-Schema.md) and
-[Extras.md → Enablement Resolution](Extras.md)) that the resolver consults
-**alongside** the merged configuration to exclude disabled Extras and surface
-their remediation — it is not part of the `config_fragments` merge.
+**Disabled state is configuration too.** An Extra's disabled/remediation state is
+also expressed as `extras` fragment keys — `extras.disabled.<name> = true` with
+`extras.disabled-reason.<name>` and `extras.remediation-md.<name>`. An admin's
+removal of an offered Extra is a configuration act that drives the server's
+in-memory state and the end-user surface, so it belongs in the same merge, not a
+bespoke table. Removal sets `extras.disabled.<name> = true` at the tenant/team
+scope and **pins** it, so no higher-precedence layer (a workspace/repo fragment or
+a per-task `--with`) can resurrect a removed Extra — the pin is the fail-safe. The
+resolver excludes any Extra whose merged `extras.disabled.<name>` is `true` and
+surfaces its remediation (see
+[Extras.md → Removal → Disabled State](Extras.md)); `ah config
+extras.disabled.<name> --explain` reports the owning fragment and pin state like
+any other key.
 
 Review roles carry their own Extra sets via the `extras` / `with` / `without`
 fields on a `[[review_agents]]` entry; a role's effective set is `UNION(task

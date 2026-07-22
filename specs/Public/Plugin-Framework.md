@@ -414,7 +414,7 @@ over real `worker_threads`, per tenant:
 - **Per-`(tenant, plugin)` enablement.** Enabling a plugin is scoped to a tenant.
   The authoritative enablement is **configuration** — the `extras.enabled.<name>`
   keys of the `extras` config fragment specified in [Extras](Extras.md)
-  "Database-Backed Enablement" — not an ephemeral, rewritten-on-change file. The
+  "Configuration-Backed Enablement" — not an ephemeral, rewritten-on-change file. The
   enablement file the supervised host reads on (re)spawn
   (`AH_PLUGIN_HOST_ENABLEMENT_FILE`) is now a **read-only projection regenerated
   from the merged configuration** on reload, so enablement **survives restart**
