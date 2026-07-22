@@ -48,8 +48,8 @@ impl OrgContext {
     /// always accepted subset documents). Use [`ah_org_context::parse`] for the
     /// schema-checked path.
     pub fn from_toml_str(toml_str: &str) -> Result<Self> {
-        let ctx: ah_org_context::OrgContext =
-            toml::from_str(toml_str).context("failed to parse org context (org.toml)")?;
+        let ctx = ah_org_context::parse_lenient(toml_str)
+            .context("failed to parse org context (org.toml)")?;
         Ok(Self(ctx))
     }
 

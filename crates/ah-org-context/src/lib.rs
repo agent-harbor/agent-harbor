@@ -45,37 +45,73 @@ const GRANT_WILDCARD: &str = "*";
 /// The parsed `.ah/org/org.toml` document (`ah.org-context.v1`).
 ///
 /// Field-for-field with the schema in `Organizational-Context.md`. Parsed through
-/// [`parse`] (which enforces the schema version) or produced as the unrestricted
-/// solo-developer default via [`solo`].
-#[derive(Debug, Clone, Deserialize)]
+/// [`parse`] (which enforces the schema version and rejects malformed/ambiguous
+/// documents) or produced as the unrestricted solo-developer default via
+/// [`solo`].
+///
+/// **This type deliberately does not implement [`Deserialize`].** The only way to
+/// obtain an `OrgContext` from TOML is via [`parse`] (fail-closed, schema-gated)
+/// or [`parse_lenient`] (the legacy subset path); a caller cannot
+/// `toml::from_str::<OrgContext>` to sidestep the schema gate — the version check
+/// runs on a private raw type *before* an `OrgContext` is ever constructed.
+#[derive(Debug, Clone)]
 pub struct OrgContext {
-    /// The schema tag (`ah.org-context.v1`). Defaulted when absent so lenient
-    /// callers can deserialize the type directly; [`parse`] still enforces it.
-    #[serde(default)]
+    /// The schema tag (`ah.org-context.v1`).
     pub schema: String,
     /// The `[org]` metadata block.
-    #[serde(default)]
     pub org: Option<OrgMeta>,
     /// The `[[roles]]` table — roles and the grants they confer.
-    #[serde(default)]
     pub roles: Vec<Role>,
     /// The `[[people]]` table — people and the roles they hold.
-    #[serde(default)]
     pub people: Vec<Person>,
     /// The `[escalation]` block. Consumed for approver routing via
     /// [`OrgContext::escalation_chain`] / [`OrgContext::escalation_people`].
-    #[serde(default)]
     pub escalation: Option<Escalation>,
     /// The `[spend]` block — per-role monthly spend envelopes. Resolved per
     /// person via [`OrgContext::spend_envelope`] and consumed at the
     /// `spend.approve` authority decision (see
     /// [`OrgContextAuthority2::to_suggester_authority`]).
-    #[serde(default)]
     pub spend: Option<Spend>,
     /// The solo-developer default: no `.ah/org/` exists, so the workspace
     /// developer implicitly holds every grant. Never deserialized from TOML.
-    #[serde(skip)]
     unrestricted: bool,
+}
+
+/// Private raw shape used to deserialize an `org.toml` document *before* the
+/// schema gate and structural validation run. Keeping deserialization on this
+/// private type — never on the public [`OrgContext`] — is what makes the schema
+/// check non-bypassable: there is no public `Deserialize` surface that skips it.
+#[derive(Debug, Deserialize)]
+struct RawOrgContext {
+    /// The declared schema tag, or `None` when the key is absent.
+    #[serde(default)]
+    schema: Option<String>,
+    #[serde(default)]
+    org: Option<OrgMeta>,
+    #[serde(default)]
+    roles: Vec<Role>,
+    #[serde(default)]
+    people: Vec<Person>,
+    #[serde(default)]
+    escalation: Option<Escalation>,
+    #[serde(default)]
+    spend: Option<Spend>,
+}
+
+impl OrgContext {
+    /// Build the public context from the raw deserialized shape (no validation).
+    /// The schema string is preserved verbatim (empty when the key was absent).
+    fn from_raw(raw: RawOrgContext) -> OrgContext {
+        OrgContext {
+            schema: raw.schema.unwrap_or_default(),
+            org: raw.org,
+            roles: raw.roles,
+            people: raw.people,
+            escalation: raw.escalation,
+            spend: raw.spend,
+            unrestricted: false,
+        }
+    }
 }
 
 /// The `[org]` metadata block.
@@ -246,9 +282,44 @@ pub enum OrgContextError {
     /// The TOML failed to parse into the schema.
     #[error("failed to parse org context: {0}")]
     Parse(#[from] toml::de::Error),
-    /// The document declares a `schema` this crate does not support.
+    /// The document declares a `schema` this crate does not support (or omits it
+    /// entirely — an empty string here means the `schema` key was absent).
     #[error("unsupported org-context schema {0:?}, expected {SCHEMA_V1:?}")]
     UnsupportedSchema(String),
+    /// Two `[[roles]]` (or two `[[people]]`) declared the same id. An ambiguous
+    /// document is rejected rather than silently resolving to the first match.
+    #[error("duplicate {kind} id {id:?}")]
+    DuplicateId {
+        /// `"role"` or `"person"`.
+        kind: &'static str,
+        /// The repeated id.
+        id: String,
+    },
+    /// A person, escalation chain, or spend envelope referenced a role that no
+    /// `[[roles]]` entry defines (a dangling reference).
+    #[error("{referrer} references undefined role {role:?}")]
+    UndefinedRole {
+        /// Human-readable description of what held the dangling reference.
+        referrer: String,
+        /// The undefined role id.
+        role: String,
+    },
+    /// A `grants = [...]` entry was neither `"*"` nor a known request category.
+    /// Unknown grant tokens are rejected rather than silently ignored, since a
+    /// dropped grant would misrepresent a role's authority.
+    #[error("role {role:?} has a malformed grant {grant:?}: not \"*\" or a known request category")]
+    MalformedGrant {
+        /// The role whose grant list held the bad entry.
+        role: String,
+        /// The offending grant string.
+        grant: String,
+    },
+    /// An `[escalation]` key was neither `default` nor a known request category.
+    #[error("escalation key {key:?} is not \"default\" or a known request category")]
+    MalformedEscalationCategory {
+        /// The offending escalation key.
+        key: String,
+    },
     /// Reading the org-context file failed (a read error other than "absent").
     #[error("failed to read org context '{path}': {source}")]
     Io {
@@ -259,14 +330,128 @@ pub enum OrgContextError {
     },
 }
 
-/// Parse an org context from an `org.toml` document string, enforcing the schema
-/// version (`ah.org-context.v1`).
+/// Parse an org context from an `org.toml` document string.
+///
+/// **Fail-closed.** Loading a document is the only place authority is widened, so
+/// this refuses anything it cannot fully account for:
+///
+/// - the `schema` must be exactly `ah.org-context.v1` (enforced on a private raw
+///   type *before* an [`OrgContext`] exists, so it cannot be bypassed);
+/// - `[[roles]]` and `[[people]]` ids must be unique ([`OrgContextError::DuplicateId`]);
+/// - every role referenced by a person, an escalation chain, or a spend envelope
+///   must be defined ([`OrgContextError::UndefinedRole`]);
+/// - every grant must be `"*"` or a known request category
+///   ([`OrgContextError::MalformedGrant`]);
+/// - every escalation key must be `default` or a known request category
+///   ([`OrgContextError::MalformedEscalationCategory`]);
+/// - a `[spend]` `monthly_usd` must be a number or `"unlimited"` (a malformed
+///   value is rejected while deserializing the raw document).
 pub fn parse(toml_str: &str) -> Result<OrgContext, OrgContextError> {
-    let ctx: OrgContext = toml::from_str(toml_str)?;
-    if ctx.schema != SCHEMA_V1 {
-        return Err(OrgContextError::UnsupportedSchema(ctx.schema));
+    let raw: RawOrgContext = toml::from_str(toml_str)?;
+    validate(raw)
+}
+
+/// Parse an org context **without** enforcing the schema version or the
+/// structural fail-closed checks — the legacy subset path the Extras Marketplace
+/// publish gate has always used for schema-less `org.toml` documents.
+///
+/// This is not an authority-mint path; use [`parse`] for anything that decides
+/// share / suggestion authority. It exists solely so the compatibility wrapper in
+/// `ah-extras` keeps accepting the subset documents it always has, now that
+/// [`OrgContext`] no longer exposes a `Deserialize` bypass.
+pub fn parse_lenient(toml_str: &str) -> Result<OrgContext, OrgContextError> {
+    let raw: RawOrgContext = toml::from_str(toml_str)?;
+    Ok(OrgContext::from_raw(raw))
+}
+
+/// Enforce the schema gate and every structural fail-closed rule, then construct
+/// the validated [`OrgContext`].
+fn validate(raw: RawOrgContext) -> Result<OrgContext, OrgContextError> {
+    // 1. Non-bypassable schema gate: an absent key surfaces as an empty string.
+    match raw.schema.as_deref() {
+        Some(SCHEMA_V1) => {}
+        Some(other) => return Err(OrgContextError::UnsupportedSchema(other.to_string())),
+        None => return Err(OrgContextError::UnsupportedSchema(String::new())),
     }
-    Ok(ctx)
+
+    // 2. Roles: reject duplicate ids and malformed grants.
+    let mut role_ids: BTreeSet<String> = BTreeSet::new();
+    for role in &raw.roles {
+        if !role_ids.insert(role.id.clone()) {
+            return Err(OrgContextError::DuplicateId {
+                kind: "role",
+                id: role.id.clone(),
+            });
+        }
+        for grant in &role.grants {
+            if grant != GRANT_WILDCARD && RequestCategory::parse(grant).is_none() {
+                return Err(OrgContextError::MalformedGrant {
+                    role: role.id.clone(),
+                    grant: grant.clone(),
+                });
+            }
+        }
+    }
+
+    // 3. People: reject duplicate ids and dangling role references.
+    let mut person_ids: BTreeSet<String> = BTreeSet::new();
+    for person in &raw.people {
+        if !person_ids.insert(person.id.clone()) {
+            return Err(OrgContextError::DuplicateId {
+                kind: "person",
+                id: person.id.clone(),
+            });
+        }
+        for role in &person.roles {
+            if !role_ids.contains(role) {
+                return Err(OrgContextError::UndefinedRole {
+                    referrer: format!("person {:?}", person.id),
+                    role: role.clone(),
+                });
+            }
+        }
+    }
+
+    // 4. Escalation: keys must be a known category (`default` is already split
+    //    out by `Escalation`'s deserializer); every chain role must be defined.
+    if let Some(esc) = &raw.escalation {
+        for (key, chain) in &esc.by_category {
+            if RequestCategory::parse(key).is_none() {
+                return Err(OrgContextError::MalformedEscalationCategory { key: key.clone() });
+            }
+            for role in chain {
+                if !role_ids.contains(role) {
+                    return Err(OrgContextError::UndefinedRole {
+                        referrer: format!("escalation chain {key:?}"),
+                        role: role.clone(),
+                    });
+                }
+            }
+        }
+        for role in &esc.default {
+            if !role_ids.contains(role) {
+                return Err(OrgContextError::UndefinedRole {
+                    referrer: "escalation default chain".to_string(),
+                    role: role.clone(),
+                });
+            }
+        }
+    }
+
+    // 5. Spend: every envelope's role must be defined. (A malformed `monthly_usd`
+    //    value is already rejected while deserializing the raw document.)
+    if let Some(spend) = &raw.spend {
+        for role in spend.0.keys() {
+            if !role_ids.contains(role) {
+                return Err(OrgContextError::UndefinedRole {
+                    referrer: "spend envelope".to_string(),
+                    role: role.clone(),
+                });
+            }
+        }
+    }
+
+    Ok(OrgContext::from_raw(raw))
 }
 
 /// Load the org context for a workspace: read `<root>/.ah/org/org.toml`.
@@ -1260,5 +1445,238 @@ marketer = { monthly_usd = 500 }
         std::fs::create_dir_all(bare_org.join(".ah/org")).unwrap();
         std::fs::write(bare_org.join(".ah/org/org.toml"), FULL).unwrap();
         assert_eq!(apply_people_prose_preamble(&bare_org, base), base);
+    }
+
+    // ── Fail-closed validation regression tests ─────────────────────────────
+
+    /// A minimal, fully valid document; each rejection test below starts from a
+    /// small doc and introduces exactly one defect.
+    const MINI: &str = r#"
+schema = "ah.org-context.v1"
+
+[[roles]]
+id = "r1"
+grants = ["task.create"]
+
+[[people]]
+id = "p1"
+roles = ["r1"]
+"#;
+
+    #[test]
+    fn mini_document_is_valid() {
+        parse(MINI).expect("the minimal document is accepted");
+    }
+
+    #[test]
+    fn duplicate_role_id_is_rejected() {
+        let doc = r#"
+schema = "ah.org-context.v1"
+[[roles]]
+id = "dup"
+grants = []
+[[roles]]
+id = "dup"
+grants = []
+"#;
+        match parse(doc) {
+            Err(OrgContextError::DuplicateId { kind, id }) => {
+                assert_eq!(kind, "role");
+                assert_eq!(id, "dup");
+            }
+            other => panic!("expected DuplicateId(role), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn duplicate_person_id_is_rejected() {
+        let doc = r#"
+schema = "ah.org-context.v1"
+[[roles]]
+id = "r1"
+grants = []
+[[people]]
+id = "dup"
+roles = []
+[[people]]
+id = "dup"
+roles = []
+"#;
+        match parse(doc) {
+            Err(OrgContextError::DuplicateId { kind, id }) => {
+                assert_eq!(kind, "person");
+                assert_eq!(id, "dup");
+            }
+            other => panic!("expected DuplicateId(person), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dangling_role_ref_from_people_is_rejected() {
+        let doc = r#"
+schema = "ah.org-context.v1"
+[[roles]]
+id = "r1"
+grants = []
+[[people]]
+id = "p1"
+roles = ["ghost"]
+"#;
+        match parse(doc) {
+            Err(OrgContextError::UndefinedRole { referrer, role }) => {
+                assert!(referrer.contains("person"), "referrer was {referrer:?}");
+                assert_eq!(role, "ghost");
+            }
+            other => panic!("expected UndefinedRole from a person, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dangling_role_ref_from_escalation_is_rejected() {
+        let doc = r#"
+schema = "ah.org-context.v1"
+[[roles]]
+id = "r1"
+grants = []
+[escalation]
+"task.create" = ["ghost"]
+"#;
+        match parse(doc) {
+            Err(OrgContextError::UndefinedRole { referrer, role }) => {
+                assert!(referrer.contains("escalation"), "referrer was {referrer:?}");
+                assert_eq!(role, "ghost");
+            }
+            other => panic!("expected UndefinedRole from escalation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dangling_role_ref_from_escalation_default_is_rejected() {
+        let doc = r#"
+schema = "ah.org-context.v1"
+[[roles]]
+id = "r1"
+grants = []
+[escalation]
+default = ["ghost"]
+"#;
+        match parse(doc) {
+            Err(OrgContextError::UndefinedRole { referrer, role }) => {
+                assert!(referrer.contains("default"), "referrer was {referrer:?}");
+                assert_eq!(role, "ghost");
+            }
+            other => panic!("expected UndefinedRole from escalation default, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dangling_role_ref_from_spend_is_rejected() {
+        let doc = r#"
+schema = "ah.org-context.v1"
+[[roles]]
+id = "r1"
+grants = []
+[spend]
+ghost = { monthly_usd = 100 }
+"#;
+        match parse(doc) {
+            Err(OrgContextError::UndefinedRole { referrer, role }) => {
+                assert!(referrer.contains("spend"), "referrer was {referrer:?}");
+                assert_eq!(role, "ghost");
+            }
+            other => panic!("expected UndefinedRole from spend, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn malformed_grant_is_rejected() {
+        let doc = r#"
+schema = "ah.org-context.v1"
+[[roles]]
+id = "r1"
+grants = ["not.a.category"]
+"#;
+        match parse(doc) {
+            Err(OrgContextError::MalformedGrant { role, grant }) => {
+                assert_eq!(role, "r1");
+                assert_eq!(grant, "not.a.category");
+            }
+            other => panic!("expected MalformedGrant, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn malformed_escalation_category_is_rejected() {
+        let doc = r#"
+schema = "ah.org-context.v1"
+[[roles]]
+id = "r1"
+grants = []
+[escalation]
+"bogus.key" = ["r1"]
+"#;
+        match parse(doc) {
+            Err(OrgContextError::MalformedEscalationCategory { key }) => {
+                assert_eq!(key, "bogus.key");
+            }
+            other => panic!("expected MalformedEscalationCategory, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn malformed_spend_value_is_rejected() {
+        // A `monthly_usd` string other than "unlimited" is rejected while the raw
+        // document deserializes (via `MonthlyUsd`), so the whole parse fails.
+        let doc = r#"
+schema = "ah.org-context.v1"
+[[roles]]
+id = "r1"
+grants = []
+[spend]
+r1 = { monthly_usd = "gazillion" }
+"#;
+        match parse(doc) {
+            Err(OrgContextError::Parse(_)) => {}
+            other => panic!("expected a Parse error for a malformed spend value, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn schema_gate_cannot_be_bypassed() {
+        // `OrgContext` intentionally does not implement `Deserialize`, so a caller
+        // cannot `toml::from_str::<OrgContext>` to skip the version check (that is
+        // enforced at compile time). A structurally valid document that simply
+        // omits `schema` is therefore still rejected by the only public entry
+        // point, `parse` — the version check runs before an `OrgContext` exists.
+        let doc = r#"
+[[roles]]
+id = "r1"
+grants = ["task.create"]
+[[people]]
+id = "p1"
+roles = ["r1"]
+"#;
+        match parse(doc) {
+            Err(OrgContextError::UnsupportedSchema(v)) => assert_eq!(v, ""),
+            other => panic!("expected UnsupportedSchema for a schema-less document, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_lenient_accepts_schemaless_subset_documents() {
+        // The legacy Extras-Marketplace path: a subset document with no `schema`
+        // key is accepted (but is not an authority-mint path).
+        let doc = r#"
+[[roles]]
+id = "r1"
+grants = ["task.create"]
+[[people]]
+id = "p1"
+roles = ["r1"]
+"#;
+        let ctx = parse_lenient(doc).expect("lenient parse accepts a schema-less subset");
+        assert_eq!(ctx.schema, "");
+        assert!(!ctx.is_unrestricted());
+        assert_eq!(ctx.people.len(), 1);
     }
 }
