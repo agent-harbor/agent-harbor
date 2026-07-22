@@ -46,6 +46,7 @@ const SCHEDULED_TASKS_TOOLS_SELECTOR: &str =
 const SNAPSHOT_INDICATOR_GROUP: &str = "snapshot-indicator-heavy";
 const SNAPSHOT_INDICATOR_SELECTOR: &str =
     "package(ah-tui) & binary(snapshot_indicator_integration)";
+const REMOTE_AGENT_MATRIX_SELECTOR: &str = "package(ah-cli) & binary(remote_agent_matrix)";
 const GROK_SANDBOX_PROFILE_MATRIX_SELECTOR: &str = "package(acp-client-runs-scenario) & binary(sandboxed_matrix_sandbox_properties) & test(test_grok_sandbox_profile_matrix_cell)";
 const GROK_FS_ISOLATION_MATRIX_SELECTOR: &str = "package(acp-client-runs-scenario) & binary(sandboxed_matrix_fs_isolation) & test(test_grok_write_isolation_via_rest_api)";
 const BROAD_SANDBOXED_MATRIX_SELECTOR: &str =
@@ -1347,6 +1348,110 @@ fn snapshot_indicator_has_first_match_timeout_budget() {
             "profile.{profile} snapshot indicator scenarios need at least a \
              600s slow-timeout budget so the 540s structural-validation timeout \
              can report diagnostics before nextest terminates the process"
+        );
+    }
+}
+
+#[test]
+fn remote_agent_matrix_has_first_match_timeout_budget() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+    let log = write_resource_config_log(
+        &root,
+        "remote-agent-matrix-timeout",
+        format!(
+            "selector={REMOTE_AGENT_MATRIX_SELECTOR}\nrequired_group={PTY_GROUP}\n\
+             required_budget_seconds=600\nprofiles=default,single\n"
+        ),
+    );
+
+    for profile in ["default", "single"] {
+        let overrides = profile_overrides(&config, profile);
+        let remote_matrix_index = overrides
+            .iter()
+            .position(|override_table| {
+                override_table.get("filter").and_then(toml::Value::as_str)
+                    == Some(REMOTE_AGENT_MATRIX_SELECTOR)
+            })
+            .unwrap_or_else(|| {
+                panic_with_log(
+                    &format!(
+                        "profile.{profile} remote_agent_matrix must have a dedicated nextest override"
+                    ),
+                    &log,
+                )
+            });
+        let broad_pty_index = overrides
+            .iter()
+            .position(|override_table| {
+                override_table.get("test-group").and_then(toml::Value::as_str) == Some(PTY_GROUP)
+                    && override_table
+                        .get("filter")
+                        .and_then(toml::Value::as_str)
+                        .is_some_and(|filter| filter.contains("binary(remote_agent_matrix)"))
+                    && override_table.get("filter").and_then(toml::Value::as_str)
+                        != Some(REMOTE_AGENT_MATRIX_SELECTOR)
+            })
+            .unwrap_or_else(|| {
+                panic_with_log(
+                    &format!(
+                        "profile.{profile} broad PTY override must continue covering remote_agent_matrix"
+                    ),
+                    &log,
+                )
+            });
+
+        assert!(
+            remote_matrix_index < broad_pty_index,
+            "profile.{profile} remote-agent matrix override must appear before the broad PTY \
+             override because nextest applies the first matching resource settings; {}",
+            test_log_context(&log)
+        );
+
+        let override_table = overrides[remote_matrix_index];
+        assert_eq!(
+            override_table.get("test-group").and_then(toml::Value::as_str),
+            Some(PTY_GROUP),
+            "profile.{profile} remote-agent matrix tests must retain PTY resource isolation; {}",
+            test_log_context(&log)
+        );
+        let slow_timeout = override_table
+            .get("slow-timeout")
+            .and_then(toml::Value::as_table)
+            .unwrap_or_else(|| {
+                panic_with_log(
+                    &format!(
+                        "profile.{profile} remote-agent matrix override must set slow-timeout"
+                    ),
+                    &log,
+                )
+            });
+        let period = slow_timeout
+            .get("period")
+            .and_then(toml::Value::as_str)
+            .and_then(|value| parse_timeout_duration(value).ok())
+            .unwrap_or_else(|| {
+                panic_with_log(
+                    &format!("profile.{profile} remote-agent matrix timeout period must parse"),
+                    &log,
+                )
+            });
+        let terminate_after = slow_timeout
+            .get("terminate-after")
+            .and_then(toml::Value::as_integer)
+            .unwrap_or_else(|| {
+                panic_with_log(
+                    &format!(
+                        "profile.{profile} remote-agent matrix timeout terminate-after missing"
+                    ),
+                    &log,
+                )
+            });
+        assert!(
+            period.as_secs().saturating_mul(terminate_after as u64) >= 600,
+            "profile.{profile} remote-agent matrix needs at least a 600s slow-timeout budget \
+             for real-agent startup, routing diagnostics, and deterministic cleanup; {}",
+            test_log_context(&log)
         );
     }
 }

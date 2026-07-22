@@ -398,6 +398,7 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 # other real-agent matrices use. Filter by binary so only these M12 cells (and
 # the M8 mock cells in the same file, which finish fast anyway) are affected.
 filter = 'package(ah-cli) & binary(remote_agent_matrix)'
+test-group = 'pty-terminal-sessions'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "15s" }
 
 [[profile.default.overrides]]
@@ -707,6 +708,16 @@ package(ide-e2e-emacs)
 '''
 test-group = 'ide-editor-e2e'
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
+
+[[profile.single.overrides]]
+# Keep focused M12 remote-agent matrix runs aligned with the default profile.
+# Real native-agent cells launch the coding agent, recorder, loopback SSH
+# daemon, and command-routing supervisor, and can cross the generic PTY budget
+# under full host contention. This must precede the broad PTY override because
+# nextest applies the first matching resource settings.
+filter = 'package(ah-cli) & binary(remote_agent_matrix)'
+test-group = 'pty-terminal-sessions'
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "15s" }
 
 [[profile.single.overrides]]
 # Keep the single profile's resource grouping in sync with the default profile
