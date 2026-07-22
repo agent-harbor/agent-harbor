@@ -180,11 +180,20 @@ pub fn prepare_gemini_session_path(
         .join(format!("session-{timestamp}-{id_prefix}.jsonl")))
 }
 
+/// The Gemini project-registry key and `.project_root` ownership marker use the
+/// EXACT project-root string, with no case folding on any platform.
+///
+/// This mirrors gemini's own project identity, which is derived "over the exact
+/// project-root string" (see `GeminiSessionWriter::project_hash` in
+/// `crates/ah-agents/src/gemini_session/session_writer.rs`, itself verified
+/// against `third-party/gemini-cli` v0.43.0/v0.50.0 per
+/// `specs/Public/Agent-Session-Scheme-Support.milestones.org` SW3). The real
+/// gemini binary resolves `--resume <id>` by consulting `projects.json` under the
+/// exact `cwd` string it is launched with; lowercasing the key on Windows would
+/// desync AH's pre-seeded registry from what gemini looks up and break real
+/// resume — the very contract SW3 requires.
 fn normalize_gemini_project_path(project_path: &Path) -> String {
-    let path = project_path.to_string_lossy().to_string();
-    #[cfg(target_os = "windows")]
-    let path = path.to_lowercase();
-    path
+    project_path.to_string_lossy().to_string()
 }
 
 fn gemini_project_slug(project_path: &Path) -> String {
