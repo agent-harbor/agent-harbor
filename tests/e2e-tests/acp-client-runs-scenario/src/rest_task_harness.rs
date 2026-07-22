@@ -301,6 +301,10 @@ pub struct RestTaskHarness {
     /// contract when the scenario needs an explicit native backend.
     snapshot_preference: Vec<String>,
 
+    /// Execution-scoped environment inherited by workspace provisioning and
+    /// the launched agent process.
+    agent_env_overrides: Vec<(String, String)>,
+
     /// Sandbox configuration for security isolation.
     ///
     /// Controls the security sandbox environment in which the agent executes,
@@ -514,6 +518,7 @@ impl RestTaskHarness {
             prompt: "Test scenario execution".to_string(),
             working_copy_mode: None,
             snapshot_preference: Vec::new(),
+            agent_env_overrides: Vec::new(),
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
@@ -560,6 +565,7 @@ impl RestTaskHarness {
             prompt,
             working_copy_mode: None,
             snapshot_preference: Vec::new(),
+            agent_env_overrides: Vec::new(),
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
@@ -670,6 +676,7 @@ impl RestTaskHarness {
         };
         config.recordings_dir = Some(isolated_env.recordings_dir());
         config.execution.agent_env_overrides = isolated_env.env_overrides();
+        config.execution.agent_env_overrides.extend(self.agent_env_overrides.clone());
         config
             .execution
             .agent_env_overrides
@@ -1017,7 +1024,7 @@ impl RestTaskHarness {
                     if let ah_core::task_manager::SessionEvent::FileEdit { ref file_path, .. } =
                         task_event
                     {
-                        self.capture_overlay_files_at_edit(file_path)?;
+                        self.capture_isolated_files_at_edit(file_path)?;
                     }
 
                     // Convert SessionEvent to TestEvent
@@ -1074,12 +1081,14 @@ impl RestTaskHarness {
     }
 
     /// Capture filesystem evidence as soon as the marker edit is observed.
-    /// The nested `ah agent start` invocation owns the AgentFS branch and may
-    /// clean it before the terminal event reaches this harness, so waiting for
-    /// completion would race the intended lifecycle.
-    fn capture_overlay_files_at_edit(&mut self, edited_path: &str) -> Result<()> {
-        if self.working_copy_mode.as_deref() != Some("overlay")
-            || self.captured_overlay_evidence.is_some()
+    /// Explicit harness shutdown releases executor-provisioned AgentFS, ZFS,
+    /// Btrfs, and git workspaces. Capture evidence while the isolated workspace
+    /// is live so post-cleanup assertions can verify both content and lifecycle.
+    fn capture_isolated_files_at_edit(&mut self, edited_path: &str) -> Result<()> {
+        if matches!(
+            self.working_copy_mode.as_deref(),
+            None | Some("in_place" | "in-place")
+        ) || self.captured_overlay_evidence.is_some()
             || PathBuf::from(edited_path).file_name().and_then(|name| name.to_str())
                 != Some(".fs_test_marker")
         {
@@ -1107,7 +1116,7 @@ impl RestTaskHarness {
         });
         info!(
             workspace = %workspace.display(),
-            "Captured live overlay evidence for post-cleanup REST verification"
+            "Captured live isolated-workspace evidence for post-cleanup REST verification"
         );
         Ok(())
     }
@@ -1438,11 +1447,12 @@ impl RestTaskHarness {
         self.base_url().context("REST server did not publish a base URL after startup")
     }
 
-    /// Stop the REST executor and agent process without removing provisioned workspaces.
+    /// Stop the REST executor and agent process and release executor-owned
+    /// provisioned workspaces.
     ///
-    /// Matrix callers need the workspace to remain available for post-run
-    /// filesystem assertions, but they still need the in-process REST server and
-    /// any `ah agent record` wrapper to be stopped before the next cell starts.
+    /// Matrix callers capture filesystem evidence while the workspace is live,
+    /// then use this boundary to verify that task-scoped resources are reclaimed
+    /// before the next cell starts.
     pub async fn shutdown_runtime(&mut self) -> Result<()> {
         if let (Some(client), Some(session_id)) = (&self.rest_client, &self.session_id) {
             if let Err(error) = client.stop_session(session_id, Some("test cleanup")).await {
@@ -1653,6 +1663,10 @@ pub struct RestTaskHarnessBuilder {
     /// `workspace.snapshotPreference`.
     snapshot_preference: Vec<String>,
 
+    /// Execution-scoped environment forwarded through the production server
+    /// configuration.
+    agent_env_overrides: Vec<(String, String)>,
+
     /// Sandbox configuration for security isolation.
     sandbox_config: Option<SandboxConfig>,
 
@@ -1698,6 +1712,7 @@ impl RestTaskHarnessBuilder {
             prompt: None,
             working_copy_mode: None,
             snapshot_preference: Vec::new(),
+            agent_env_overrides: Vec::new(),
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
@@ -1734,6 +1749,7 @@ impl RestTaskHarnessBuilder {
             prompt: None,
             working_copy_mode: None,
             snapshot_preference: Vec::new(),
+            agent_env_overrides: Vec::new(),
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
@@ -1752,6 +1768,7 @@ impl RestTaskHarnessBuilder {
             prompt: None,
             working_copy_mode: None,
             snapshot_preference: Vec::new(),
+            agent_env_overrides: Vec::new(),
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
@@ -1811,6 +1828,16 @@ impl RestTaskHarnessBuilder {
     /// Set the ordered filesystem provider preferences for this workspace.
     pub fn snapshot_preference(mut self, providers: Vec<String>) -> Self {
         self.snapshot_preference = providers;
+        self
+    }
+
+    /// Add an execution-scoped environment override for the REST task.
+    ///
+    /// The production executor applies these values to workspace provisioning
+    /// and to the subsequently launched agent. This avoids process-global
+    /// environment mutation in parallel matrix tests.
+    pub fn agent_env_override(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.agent_env_overrides.push((name.into(), value.into()));
         self
     }
 
@@ -1991,6 +2018,7 @@ impl RestTaskHarnessBuilder {
                         self.working_copy_mode.unwrap_or_else(|| "in_place".into()),
                     ),
                     snapshot_preference: self.snapshot_preference,
+                    agent_env_overrides: self.agent_env_overrides,
                     sandbox_config: self.sandbox_config,
                     commit_hash: self.commit_hash,
                     log_dir: self.log_dir,
@@ -2035,6 +2063,7 @@ impl RestTaskHarnessBuilder {
                         self.working_copy_mode.unwrap_or_else(|| "in_place".into()),
                     ),
                     snapshot_preference: self.snapshot_preference,
+                    agent_env_overrides: self.agent_env_overrides,
                     sandbox_config: self.sandbox_config,
                     commit_hash: self.commit_hash,
                     log_dir: self.log_dir,
@@ -2147,6 +2176,44 @@ mod tests {
         assert!(harness.working_dir.exists());
         assert!(harness.spawn_mode().is_real_agent());
         assert_eq!(harness.prompt, "Write hello world to test.txt");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_harness_preserves_snapshot_daemon_override() -> Result<()> {
+        let log_dir = PathBuf::from("target")
+            .join("test-logs")
+            .join("acp-client-runs-scenario")
+            .join("rest-task-harness");
+        std::fs::create_dir_all(&log_dir)?;
+        let log_path = log_dir.join(format!(
+            "rest-harness-preserves-snapshot-daemon-override-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let temp_dir = TempDir::new()?;
+        let socket = "/run/agentfs/preflighted-zfs.sock";
+
+        let harness = RestTaskHarnessBuilder::new_real_agent("mock-agent")
+            .working_dir(temp_dir.path().to_path_buf())
+            .prompt("test daemon forwarding")
+            .agent_env_override("AH_FS_SNAPSHOTS_DAEMON_SOCKET", socket)
+            .build()
+            .await?;
+        std::fs::write(
+            &log_path,
+            format!("execution environment: {:?}\n", harness.agent_env_overrides),
+        )?;
+
+        assert_eq!(
+            harness.agent_env_overrides,
+            vec![(
+                "AH_FS_SNAPSHOTS_DAEMON_SOCKET".to_string(),
+                socket.to_string()
+            )],
+            "the exact preflighted socket must reach ServerConfig; log: {}",
+            log_path.display()
+        );
 
         Ok(())
     }

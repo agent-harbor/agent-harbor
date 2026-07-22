@@ -1291,6 +1291,11 @@ async fn test_zfs_btrfs_cow_overlay_isolation_via_rest_api() {
         caps.zfs_ready, caps.btrfs_ready
     );
     let snapshot_provider = if caps.zfs_ready { "zfs" } else { "btrfs" };
+    let log_dir = PathBuf::from("target")
+        .join("test-logs")
+        .join("acp-client-runs-scenario")
+        .join(format!("native-cow-rest-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&log_dir).expect("create unique native CoW test log directory");
 
     let config = SandboxedMatrixConfig {
         agents: vec![AgentType::MockAgent],
@@ -1303,7 +1308,7 @@ async fn test_zfs_btrfs_cow_overlay_isolation_via_rest_api() {
         // NativeTui tests are in dedicated test files (matrix_native_tui.rs)
         execution_modes: vec![ExecutionMode::RestApi],
         snapshot_preference: vec![snapshot_provider.to_string()],
-        ..Default::default()
+        log_dir: Some(log_dir),
     };
 
     let results = run_sandboxed_matrix_test(&scenario_path, &config)

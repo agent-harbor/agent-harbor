@@ -69,6 +69,17 @@ pub struct TestFilesystemCapabilities {
     /// - Running with sufficient privileges (typically root)
     pub btrfs_ready: bool,
 
+    /// Exact privileged daemon socket that authorized the configured ZFS test
+    /// dataset during detection.
+    ///
+    /// Tests must propagate this path to nested workspace-provisioning
+    /// processes. Rediscovering a worktree-default socket later can select a
+    /// different, unprivileged daemon or one with a different allowlist.
+    pub zfs_daemon_socket: Option<String>,
+
+    /// Exact privileged daemon socket selected for Btrfs test operations.
+    pub btrfs_daemon_socket: Option<String>,
+
     /// Whether git worktree mode is available.
     ///
     /// Always true since git is a required dependency for the project.
@@ -186,18 +197,20 @@ impl TestFilesystemCapabilities {
         } else {
             Self::probe_existing_agentfs_socket()
         };
-        let privileged_daemon_available = Self::privileged_agentfs_daemon_available();
-
         // Detect ZFS availability
         // ZFS operations can be performed via daemon (no root needed) or directly (root needed)
         let zfs_tools_available = fs_snapshots_test_harness::zfs_available();
         let zfs_is_root = fs_snapshots_test_harness::zfs_is_root();
         let zfs_dataset_exists = test_config::get_zfs_test_mount_point().is_ok();
+        let zfs_dataset = test_config::zfs::dataset_path();
+        let zfs_daemon_socket = zfs_dataset_exists
+            .then(|| Self::privileged_zfs_daemon_socket_path(&zfs_dataset))
+            .flatten();
 
         // ZFS is ready if tools are available, dataset exists, and either:
         // - Running as root (direct operations)
         // - Daemon is available (privileged operations via socket)
-        let zfs_has_privileges = zfs_is_root || privileged_daemon_available;
+        let zfs_has_privileges = zfs_is_root || zfs_daemon_socket.is_some();
         let zfs_ready = zfs_tools_available && zfs_has_privileges && zfs_dataset_exists;
 
         if !zfs_tools_available {
@@ -212,7 +225,7 @@ impl TestFilesystemCapabilities {
                     .to_string(),
             );
         } else {
-            let method = if privileged_daemon_available {
+            let method = if zfs_daemon_socket.is_some() {
                 "via privileged daemon"
             } else {
                 "as root"
@@ -225,9 +238,11 @@ impl TestFilesystemCapabilities {
         let btrfs_tools_available = fs_snapshots_test_harness::btrfs_available();
         let btrfs_is_root = fs_snapshots_test_harness::btrfs_is_root();
         // Check for Btrfs test mount using standard cache location or environment override
-        let btrfs_mount_exists = Self::check_btrfs_test_mount();
-
-        let btrfs_has_privileges = btrfs_is_root || privileged_daemon_available;
+        let btrfs_test_mount = Self::btrfs_test_mount();
+        let btrfs_mount_exists = btrfs_test_mount.is_some();
+        let btrfs_daemon_socket =
+            btrfs_test_mount.as_deref().and_then(Self::privileged_btrfs_daemon_socket_path);
+        let btrfs_has_privileges = btrfs_is_root || btrfs_daemon_socket.is_some();
         let btrfs_ready = btrfs_tools_available && btrfs_has_privileges && btrfs_mount_exists;
 
         if !btrfs_tools_available {
@@ -242,7 +257,7 @@ impl TestFilesystemCapabilities {
                     .to_string(),
             );
         } else {
-            let method = if privileged_daemon_available {
+            let method = if btrfs_daemon_socket.is_some() {
                 "via privileged daemon"
             } else {
                 "as root"
@@ -389,6 +404,8 @@ impl TestFilesystemCapabilities {
         let caps = Self {
             zfs_ready,
             btrfs_ready,
+            zfs_daemon_socket,
+            btrfs_daemon_socket,
             git_ready,
             agentfs_ready,
             agentfs_mount,
@@ -814,6 +831,64 @@ impl TestFilesystemCapabilities {
         Self::privileged_agentfs_daemon_socket_path().is_some()
     }
 
+    /// Find a privileged daemon that explicitly authorizes the configured ZFS
+    /// dataset, returning the exact socket that passed both checks.
+    ///
+    /// A responsive root-owned socket is not enough: daemon allowlists are
+    /// dataset-specific, and multiple worktrees can expose different sockets.
+    pub fn privileged_zfs_daemon_socket_path(dataset: &str) -> Option<String> {
+        #[cfg(unix)]
+        {
+            first_authorized_daemon_socket(
+                Self::privileged_agentfs_socket_candidates(),
+                |path| {
+                    Self::agentfs_socket_responds(path)
+                        && Self::socket_path_looks_privileged(std::path::Path::new(path))
+                },
+                |path| DaemonClient::with_socket_path(path).validate_zfs_dataset(dataset).is_ok(),
+            )
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = dataset;
+            None
+        }
+    }
+
+    /// Find a privileged daemon that explicitly authorizes the configured
+    /// Btrfs test path, returning the exact socket that passed both checks.
+    pub fn privileged_btrfs_daemon_socket_path(path: &Path) -> Option<String> {
+        #[cfg(unix)]
+        {
+            let path = path.to_string_lossy();
+            first_authorized_daemon_socket(
+                Self::privileged_agentfs_socket_candidates(),
+                |socket| {
+                    Self::agentfs_socket_responds(socket)
+                        && Self::socket_path_looks_privileged(std::path::Path::new(socket))
+                },
+                |socket| DaemonClient::with_socket_path(socket).qgroup_show_btrfs(&path).is_ok(),
+            )
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            None
+        }
+    }
+
+    /// Return the exact preflighted daemon socket for a native snapshot
+    /// provider, if detection found one.
+    pub fn daemon_socket_for_provider(&self, provider: &str) -> Option<&str> {
+        match provider {
+            "zfs" => self.zfs_daemon_socket.as_deref(),
+            "btrfs" => self.btrfs_daemon_socket.as_deref(),
+            _ => None,
+        }
+    }
+
     fn socket_path_looks_privileged(socket_path: &std::path::Path) -> bool {
         if !socket_path.exists() {
             return false;
@@ -832,24 +907,15 @@ impl TestFilesystemCapabilities {
     /// Check if the Btrfs test mount exists.
     ///
     /// Checks standard locations based on test_config and environment variables.
-    fn check_btrfs_test_mount() -> bool {
+    fn btrfs_test_mount() -> Option<PathBuf> {
         // Check environment variable override first
         if let Ok(path) = std::env::var("AH_BTRFS_TEST_PATH") {
             if std::path::Path::new(&path).exists() {
-                return true;
+                return Some(PathBuf::from(path));
             }
         }
 
-        // Check standard cache location
-        // Based on test_config::btrfs module conventions
-        if let Ok(home) = std::env::var("HOME") {
-            let standard_path = format!("{}/.cache/agent-harbor/btrfs_mount/test_subvol", home);
-            if std::path::Path::new(&standard_path).exists() {
-                return true;
-            }
-        }
-
-        false
+        test_config::get_btrfs_test_mount_point().ok()
     }
 
     /// Check if sandbox isolation is available on this platform.
@@ -1186,6 +1252,14 @@ fn push_agentfsd_directory_socket_candidates(
     }
 }
 
+fn first_authorized_daemon_socket(
+    candidates: impl IntoIterator<Item = String>,
+    is_privileged: impl Fn(&str) -> bool,
+    is_authorized: impl Fn(&str) -> bool,
+) -> Option<String> {
+    candidates.into_iter().find(|path| is_privileged(path) && is_authorized(path))
+}
+
 fn privileged_daemon_available_from_parts(
     socket_exists: bool,
     autospawn_marker_exists: bool,
@@ -1399,6 +1473,41 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn zfs_daemon_selection_requires_dataset_authorization() -> anyhow::Result<()> {
+        let log_dir = PathBuf::from("target")
+            .join("test-logs")
+            .join("acp-client-runs-scenario")
+            .join("filesystem-detection");
+        std::fs::create_dir_all(&log_dir)?;
+        let log_path = log_dir.join(format!(
+            "zfs-daemon-selection-requires-dataset-authorization-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+
+        let selected = first_authorized_daemon_socket(
+            vec![
+                "/run/denied.sock".to_string(),
+                "/run/allowed.sock".to_string(),
+            ],
+            |_| true,
+            |path| path.ends_with("allowed.sock") && !path.ends_with("denied.sock"),
+        );
+        std::fs::write(
+            &log_path,
+            format!("privileged candidates: denied, allowed\nselected: {selected:?}\n"),
+        )?;
+
+        assert_eq!(
+            selected.as_deref(),
+            Some("/run/allowed.sock"),
+            "a privileged-looking but unauthorized socket must not satisfy ZFS readiness; log: {}",
+            log_path.display()
+        );
+
+        Ok(())
+    }
+
     /// Test transport-specific overlay detection (FSKit and Interpose).
     #[test]
     #[allow(clippy::disallowed_methods)] // Test diagnostics use eprintln per convention
@@ -1462,6 +1571,8 @@ mod tests {
         let caps = TestFilesystemCapabilities {
             zfs_ready: true,
             btrfs_ready: true,
+            zfs_daemon_socket: None,
+            btrfs_daemon_socket: None,
             git_ready: true,
             agentfs_ready: true,
             fskit_ready: false,
@@ -1504,6 +1615,8 @@ mod tests {
         let caps = TestFilesystemCapabilities {
             zfs_ready: false,
             btrfs_ready: false,
+            zfs_daemon_socket: None,
+            btrfs_daemon_socket: None,
             git_ready: true,
             agentfs_ready: true,
             fskit_ready: false,
@@ -1537,6 +1650,8 @@ mod tests {
         let caps = TestFilesystemCapabilities {
             zfs_ready: false,
             btrfs_ready: false,
+            zfs_daemon_socket: None,
+            btrfs_daemon_socket: None,
             git_ready: true,
             agentfs_ready: true,
             fskit_ready: false,

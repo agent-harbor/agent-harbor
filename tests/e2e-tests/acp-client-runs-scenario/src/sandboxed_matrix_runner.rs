@@ -1143,6 +1143,9 @@ async fn run_matrix_cell(
                 agent,
                 commit_hash.as_deref(), // Pass commit hash for workspace provisioning
                 snapshot_preference,
+                snapshot_preference
+                    .iter()
+                    .find_map(|provider| caps.daemon_socket_for_provider(provider)),
                 cell_log_dir.as_deref(), // Pass log directory for debug logs
             )
             .await
@@ -1250,9 +1253,9 @@ async fn run_matrix_cell(
                     errors: vec![],
                 })
             } else if let Some(ref evidence) = captured_fs_evidence {
-                // `ah agent start` owns and cleans the live AgentFS branch. REST
-                // harnesses capture the marker and read-through seed when the
-                // file-edit event arrives so completed tasks remain verifiable.
+                // Explicit REST harness shutdown owns and cleans isolated
+                // workspaces. Capture the marker and read-through seed when the
+                // file-edit event arrives so post-cleanup content remains verifiable.
                 Some(verify_captured_filesystem_evidence(
                     &fs_verifier,
                     &events,
@@ -1889,6 +1892,7 @@ async fn run_scenario_via_rest_api(
     agent: AgentType,
     commit_hash: Option<&str>,
     snapshot_preference: &[String],
+    snapshot_daemon_socket: Option<&str>,
     log_dir: Option<&Path>,
 ) -> Result<(Vec<TestEvent>, PathBuf, Option<CapturedFilesystemEvidence>)> {
     // Load the scenario to get the initial prompt
@@ -1994,6 +1998,10 @@ async fn run_scenario_via_rest_api(
         if let Some(hash) = commit_hash {
             builder = builder.commit_hash(hash);
         }
+        if let Some(socket) = snapshot_daemon_socket {
+            builder =
+                builder.agent_env_override("AH_FS_SNAPSHOTS_DAEMON_SOCKET", socket.to_string());
+        }
 
         // Configure sandbox if not disabled
         if let Some(sandbox_config) = sandbox_profile.to_config() {
@@ -2028,6 +2036,10 @@ async fn run_scenario_via_rest_api(
         if let Some(hash) = commit_hash {
             builder = builder.commit_hash(hash);
         }
+        if let Some(socket) = snapshot_daemon_socket {
+            builder =
+                builder.agent_env_override("AH_FS_SNAPSHOTS_DAEMON_SOCKET", socket.to_string());
+        }
 
         // Configure sandbox if not disabled
         if let Some(sandbox_config) = sandbox_profile.to_config() {
@@ -2060,12 +2072,24 @@ async fn run_scenario_via_rest_api(
     let captured_fs_evidence = harness.captured_overlay_evidence().cloned();
 
     // Stop the REST server and child agent process before the next matrix cell
-    // starts, while leaving the workspace in place for filesystem assertions.
-    // Full workspace cleanup still happens in run_matrix_cell after verification.
+    // starts. The executor owns cleanup tokens for locally provisioned
+    // workspaces and releases them on this explicit stop; evidence captured at
+    // the FileEdit boundary remains available for content assertions.
     harness
         .shutdown_runtime()
         .await
         .context("Failed to shut down REST harness runtime")?;
+
+    let native_cow_workspace = matches!(working_copy_mode, "cow-overlay" | "cow_overlay")
+        && snapshot_preference
+            .first()
+            .is_some_and(|provider| matches!(provider.as_str(), "zfs" | "btrfs"));
+    if native_cow_workspace && effective_workspace.exists() {
+        anyhow::bail!(
+            "REST executor left native CoW workspace mounted after stop: {}",
+            effective_workspace.display()
+        );
+    }
 
     Ok((events, effective_workspace, captured_fs_evidence))
 }
