@@ -189,11 +189,29 @@ impl RemoteRestTaskDispatcher for RestClientRemoteRestTaskDispatcher {
 enum WorkspaceProvisioningOutcome {
     LocalExecution {
         provisioned_workspace: Option<PathBuf>,
+        cleanup: Option<ProvisionedWorkspaceCleanup>,
     },
     RemoteRestExecution {
         target_rest_url: String,
         target_workspace_identity: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProvisionedWorkspaceCleanup {
+    exec_path: PathBuf,
+    cleanup_token: String,
+    provider: String,
+}
+
+impl ProvisionedWorkspaceCleanup {
+    fn from_output(output: &ah_domain_types::WorkspacePrepareOutput) -> Option<Self> {
+        output.cleanup_token.as_ref().map(|cleanup_token| Self {
+            exec_path: output.exec_path.clone(),
+            cleanup_token: cleanup_token.clone(),
+            provider: output.provider.clone(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,6 +227,17 @@ impl WorkspaceProvisioningOutcome {
     fn local(provisioned_workspace: Option<PathBuf>) -> Self {
         Self::LocalExecution {
             provisioned_workspace,
+            cleanup: None,
+        }
+    }
+
+    fn local_with_cleanup(
+        provisioned_workspace: Option<PathBuf>,
+        cleanup: Option<ProvisionedWorkspaceCleanup>,
+    ) -> Self {
+        Self::LocalExecution {
+            provisioned_workspace,
+            cleanup,
         }
     }
 
@@ -235,6 +264,7 @@ impl WorkspaceProvisioningOutcome {
         match self {
             Self::LocalExecution {
                 provisioned_workspace,
+                ..
             } => Ok(provisioned_workspace),
             Self::RemoteRestExecution {
                 target_rest_url,
@@ -911,6 +941,9 @@ pub struct TaskExecutor {
     db: Arc<Database>,
     session_store: Arc<DatabaseSessionStore>,
     running_tasks: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<AgentProcessOutcome>>>>,
+    /// Cleanup ownership returned by local workspace provisioning, retained
+    /// until an explicit stop/cancel releases the task's isolated workspace.
+    provisioned_workspace_cleanups: Arc<Mutex<HashMap<String, ProvisionedWorkspaceCleanup>>>,
     /// Native session-file importers keyed by the agent session they enrich.
     /// Cleanup awaits these before publishing the terminal session status so a
     /// completed session's history cannot omit the agent's final tool events.
@@ -1093,6 +1126,7 @@ impl TaskExecutor {
             db,
             session_store,
             running_tasks: Arc::new(RwLock::new(HashMap::new())),
+            provisioned_workspace_cleanups: Arc::new(Mutex::new(HashMap::new())),
             session_file_watcher_tasks: Arc::new(Mutex::new(HashMap::new())),
             max_concurrent_tasks: 5, // Default max concurrent tasks
             starting_point_provider,
@@ -1226,6 +1260,7 @@ impl TaskExecutor {
             db: Arc::clone(&self.db),
             session_store: Arc::clone(&self.session_store),
             running_tasks: Arc::clone(&self.running_tasks),
+            provisioned_workspace_cleanups: Arc::clone(&self.provisioned_workspace_cleanups),
             session_file_watcher_tasks: Arc::clone(&self.session_file_watcher_tasks),
             max_concurrent_tasks: self.max_concurrent_tasks,
             starting_point_provider: Arc::clone(&self.starting_point_provider),
@@ -2263,6 +2298,11 @@ impl TaskExecutor {
     pub async fn start_task(&self, session_id: &str) -> Result<()> {
         let result = self.start_task_inner(session_id).await;
         if result.is_err() {
+            self.cleanup_provisioned_workspace(session_id).await.with_context(|| {
+                format!(
+                    "cleanup locally provisioned workspace after failed task start for session '{session_id}'"
+                )
+            })?;
             self.cleanup_provider_native_image_launch(session_id).await.with_context(|| {
                 format!(
                     "cleanup provider-native image launch after failed task start for \
@@ -2315,11 +2355,12 @@ impl TaskExecutor {
         }
 
         // Provision workspace
-        let provisioned_workspace =
+        let (provisioned_workspace, provisioned_cleanup) =
             match self.provision_workspace(&mut internal_session.session).await {
                 Ok(WorkspaceProvisioningOutcome::LocalExecution {
                     provisioned_workspace,
-                }) => provisioned_workspace,
+                    cleanup,
+                }) => (provisioned_workspace, cleanup),
                 Ok(WorkspaceProvisioningOutcome::RemoteRestExecution {
                     target_rest_url,
                     target_workspace_identity,
@@ -2351,6 +2392,13 @@ impl TaskExecutor {
                     return Err(e);
                 }
             };
+
+        if let Some(cleanup) = provisioned_cleanup {
+            self.provisioned_workspace_cleanups
+                .lock()
+                .await
+                .insert(session_id.to_string(), cleanup);
+        }
 
         // If workspace was provisioned, update session's mount_path with the new path
         if let Some(ref workspace_path) = provisioned_workspace {
@@ -3879,6 +3927,7 @@ impl TaskExecutor {
 
         // Build the branch-create command (M17: supersedes `agent workspace prepare`)
         let mut cmd = tokio::process::Command::new(&ah_path);
+        apply_agent_env_overrides(&mut cmd, &self.agent_env_overrides);
         cmd.arg("branch")
             .arg("create")
             .arg("--json")
@@ -3925,9 +3974,11 @@ impl TaskExecutor {
             workspace_output.provider
         );
 
-        Ok(WorkspaceProvisioningOutcome::local(Some(
-            workspace_output.exec_path,
-        )))
+        let cleanup = ProvisionedWorkspaceCleanup::from_output(&workspace_output);
+        Ok(WorkspaceProvisioningOutcome::local_with_cleanup(
+            Some(workspace_output.exec_path),
+            cleanup,
+        ))
     }
 
     /// Checkout repository and prepare workspace for agent execution
@@ -4165,6 +4216,69 @@ impl TaskExecutor {
         Ok(())
     }
 
+    /// Release a locally provisioned workspace after the task owner explicitly
+    /// stops or cancels the session.
+    ///
+    /// Completed sessions retain their workspace until that lifecycle action so
+    /// clients can inspect results. The cleanup token remains executor-owned and
+    /// is removed only after the provider confirms successful cleanup; failures
+    /// are reinserted for a later retry.
+    async fn cleanup_provisioned_workspace(&self, session_id: &str) -> Result<bool> {
+        let Some(cleanup) = self.provisioned_workspace_cleanups.lock().await.remove(session_id)
+        else {
+            return Ok(false);
+        };
+
+        let cleanup_result = async {
+            let ah_path = ah_core::agent_executor::ah_full_path().map_err(|error| {
+                anyhow::anyhow!("find 'ah' binary for workspace cleanup: {error}")
+            })?;
+            let mut command = tokio::process::Command::new(ah_path);
+            apply_agent_env_overrides(&mut command, &self.agent_env_overrides);
+            let output = command
+                .arg("agent")
+                .arg("workspace")
+                .arg("cleanup")
+                .arg("--cleanup-token")
+                .arg(&cleanup.cleanup_token)
+                .arg("--exec-path")
+                .arg(&cleanup.exec_path)
+                .output()
+                .await
+                .context("execute workspace cleanup command")?;
+
+            if !output.status.success() {
+                anyhow::bail!(
+                    "workspace cleanup failed for provider '{}' and path '{}': status {}; stdout: {}; stderr: {}",
+                    cleanup.provider,
+                    cleanup.exec_path.display(),
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout).trim(),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+
+            Ok(())
+        }
+        .await;
+
+        if let Err(error) = cleanup_result {
+            self.provisioned_workspace_cleanups
+                .lock()
+                .await
+                .insert(session_id.to_string(), cleanup);
+            return Err(error);
+        }
+
+        info!(
+            session_id = %session_id,
+            provider = %cleanup.provider,
+            workspace = %cleanup.exec_path.display(),
+            "Released provisioned task workspace"
+        );
+        Ok(true)
+    }
+
     /// Stop a running task
     pub async fn stop_task(&self, session_id: &str) -> Result<()> {
         let Some(session) = self.session_store.get_session(session_id).await? else {
@@ -4192,6 +4306,7 @@ impl TaskExecutor {
         if terminal {
             self.cleanup_session_socket(session_id).await;
             self.cleanup_command_trace_bridge(session_id).await;
+            self.cleanup_provisioned_workspace(session_id).await?;
             self.cleanup_provider_native_image_launch_unless_remote_handoff_pending(session_id)
                 .await?;
             return Ok(());
@@ -4208,6 +4323,7 @@ impl TaskExecutor {
 
         // Clean up command trace bridge if it exists
         self.cleanup_command_trace_bridge(session_id).await;
+        self.cleanup_provisioned_workspace(session_id).await?;
         self.cleanup_provider_native_image_launch(session_id).await?;
 
         Ok(())
@@ -4247,6 +4363,7 @@ impl TaskExecutor {
         if terminal {
             self.cleanup_session_socket(session_id).await;
             self.cleanup_command_trace_bridge(session_id).await;
+            self.cleanup_provisioned_workspace(session_id).await?;
             self.cleanup_provider_native_image_launch_unless_remote_handoff_pending(session_id)
                 .await?;
             return Ok(());
@@ -4261,6 +4378,7 @@ impl TaskExecutor {
 
         self.cleanup_session_socket(session_id).await;
         self.cleanup_command_trace_bridge(session_id).await;
+        self.cleanup_provisioned_workspace(session_id).await?;
         self.cleanup_provider_native_image_launch(session_id).await?;
 
         Ok(())
@@ -6116,6 +6234,19 @@ fn env_override<'a>(env_vars: &'a [(String, String)], key: &str) -> Option<&'a s
         .find_map(|(name, value)| (name == key && !value.is_empty()).then_some(value.as_str()))
 }
 
+/// Apply the server's configured child environment to workspace provisioning.
+///
+/// Provisioning is performed by a nested `ah branch create` process before the
+/// agent itself is launched. Both processes must see the same overrides: state
+/// roots, explicit daemon sockets, and other execution-scoped settings are part
+/// of one task environment rather than process-global server configuration.
+fn apply_agent_env_overrides(
+    command: &mut tokio::process::Command,
+    agent_env_overrides: &[(String, String)],
+) {
+    command.envs(agent_env_overrides.iter().map(|(name, value)| (name, value)));
+}
+
 fn native_agent_home_dir(
     agent_software: &AgentSoftware,
     agent_env: &[(String, String)],
@@ -7413,6 +7544,85 @@ mod tests {
         );
 
         assert_eq!(session_event_kind(&event), "tool_use");
+    }
+
+    #[test]
+    fn workspace_provisioning_inherits_execution_environment() -> anyhow::Result<()> {
+        use std::ffi::OsStr;
+
+        let log_path = m64_log_path("workspace_provisioning_inherits_execution_environment")?;
+        let overrides = vec![
+            ("AH_HOME".to_string(), "/isolated/ah-home".to_string()),
+            (
+                "AH_FS_SNAPSHOTS_DAEMON_SOCKET".to_string(),
+                "/run/agentfs/privileged.sock".to_string(),
+            ),
+        ];
+        let mut command = tokio::process::Command::new("ah");
+        apply_agent_env_overrides(&mut command, &overrides);
+
+        let configured_env = command
+            .as_std()
+            .get_envs()
+            .map(|(name, value)| {
+                (
+                    name.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        std::fs::write(
+            &log_path,
+            format!("configured workspace provisioning environment: {configured_env:?}\n"),
+        )?;
+
+        assert_eq!(
+            command
+                .as_std()
+                .get_envs()
+                .find(|(name, _)| *name == OsStr::new("AH_HOME"))
+                .and_then(|(_, value)| value),
+            Some(OsStr::new("/isolated/ah-home")),
+            "workspace preparation must use the task-scoped state root; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            command
+                .as_std()
+                .get_envs()
+                .find(|(name, _)| *name == OsStr::new("AH_FS_SNAPSHOTS_DAEMON_SOCKET"))
+                .and_then(|(_, value)| value),
+            Some(OsStr::new("/run/agentfs/privileged.sock")),
+            "workspace preparation must use the preflighted daemon socket; log: {}",
+            log_path.display()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_provisioning_retains_cleanup_ownership() -> anyhow::Result<()> {
+        let log_path = m64_log_path("workspace_provisioning_retains_cleanup_ownership")?;
+        let output = ah_domain_types::WorkspacePrepareOutput {
+            exec_path: PathBuf::from("/zpool/test-ah_clone_1/worktree"),
+            working_copy: "cow-overlay".to_string(),
+            provider: "zfs".to_string(),
+            cleanup_token: Some(
+                "zfs:cow:zpool/test@ah_snapshot_1:zpool/test-ah_clone_1".to_string(),
+            ),
+            task_branch: None,
+            branch_id: None,
+        };
+
+        let cleanup = ProvisionedWorkspaceCleanup::from_output(&output)
+            .expect("provisioned workspace must retain its cleanup token");
+        std::fs::write(&log_path, format!("retained cleanup: {cleanup:?}\n"))?;
+
+        assert_eq!(cleanup.exec_path, output.exec_path);
+        assert_eq!(cleanup.cleanup_token, output.cleanup_token.unwrap());
+        assert_eq!(cleanup.provider, "zfs");
+
+        Ok(())
     }
 
     #[cfg(unix)]

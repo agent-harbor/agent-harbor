@@ -240,7 +240,9 @@ pub use filtered_snapshot_policy::{
 /// from any snapshot point and continue in a new direction. The forking workflow involves
 /// restoring filesystem state, generating trimmed session files, injecting user messages,
 /// and preparing launch configurations.
-pub use session_forker::{AgentLaunchConfig, ForkError, ForkedSession, SessionForker};
+pub use session_forker::{
+    AgentLaunchConfig, ForkError, ForkedSession, SessionForker, prepare_gemini_session_path,
+};
 
 /// Audit management for sandbox filesystem access logging.
 ///

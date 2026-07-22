@@ -54,10 +54,16 @@ use ah_rest_api_contract::{
     RuntimeType, WorkspaceConfig,
 };
 use ah_rest_client::{RestClient, auth::AuthConfig};
-use ah_rest_server::{Server, config::ServerConfig, dependencies::DefaultServerDependencies};
+use ah_rest_server::{
+    Server,
+    config::{DeploymentMode, ServerConfig},
+    dependencies::DefaultServerDependencies,
+    state::AppState,
+};
 use ah_scenario_format::Scenario;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -193,6 +199,53 @@ fn model_for_acp_launch_command(command: &AcpLaunchCommand) -> String {
     "test-model".to_string()
 }
 
+/// A registered multi-participant identity: the `sub`/`x-ah-user-id` bound to a
+/// scenario participant, the JWT `roles` claim, and a display name.
+///
+/// Used by [`RestTaskHarness::participant_client`] to mint a per-participant
+/// HS256 JWT so the REAL server-side `DefaultGranteeResolver` derives each
+/// participant's authority from the workspace `.ah/org/org.toml` — nothing about
+/// the participant is mocked.
+#[derive(Clone, Debug)]
+pub struct ParticipantIdentity {
+    /// The JWT `sub` claim, matched against a person's `ah_user_ids` in org.toml.
+    pub ah_user_id: String,
+    /// The JWT `roles` claim (only consulted by the resolver when NO org.toml is
+    /// present; with org.toml the person→role→grants mapping decides authority).
+    pub roles: Vec<String>,
+    /// The participant's display name (attribution / roster).
+    pub display_name: String,
+}
+
+/// Mint an HS256 JWT the REAL tenant middleware will validate, carrying the
+/// participant's `sub`, `tenant_id`, and `roles` claims. Mirrors the server's
+/// `create_test_token` HS256 encode (`ah-rest-server/src/auth.rs`).
+fn mint_participant_jwt(
+    secret: &str,
+    sub: &str,
+    roles: &[String],
+    tenant_id: &str,
+) -> Result<String> {
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("system clock before unix epoch")?
+        .as_secs();
+    let claims = serde_json::json!({
+        "sub": sub,
+        "exp": now + 3600,
+        "tenant_id": tenant_id,
+        "project_id": serde_json::Value::Null,
+        "roles": roles,
+    });
+    encode(
+        &Header::new(Algorithm::HS256),
+        &claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .context("encode participant JWT")
+}
+
 /// RestTaskManager harness implementation.
 ///
 /// This harness tests scenario execution through the REST API infrastructure,
@@ -247,6 +300,10 @@ pub struct RestTaskHarness {
     /// Ordered filesystem snapshot providers sent through the REST workspace
     /// contract when the scenario needs an explicit native backend.
     snapshot_preference: Vec<String>,
+
+    /// Execution-scoped environment inherited by workspace provisioning and
+    /// the launched agent process.
+    agent_env_overrides: Vec<(String, String)>,
 
     /// Sandbox configuration for security isolation.
     ///
@@ -309,6 +366,33 @@ pub struct RestTaskHarness {
     /// through `ServerConfig.execution.agent_env_overrides` remain valid for the
     /// whole harness lifetime.
     _isolated_agent_harbor: Option<IsolatedAgentHarborEnv>,
+
+    /// HS256 secret for JWT validation. When `Some`, the harness boots the
+    /// server in `MultiTenant` deployment mode and every REST client (internal +
+    /// per-participant) authenticates with a signed bearer token. `None` keeps
+    /// the single-user (auth-off) path used by the pre-existing harness tests.
+    jwt_secret: Option<String>,
+
+    /// The REAL (non-default) tenant UUID the session runs in when multi-participant
+    /// mode is enabled. Threaded into every participant JWT's `tenant_id` claim
+    /// and the `x-tenant-id` header.
+    tenant_id: Option<String>,
+
+    /// The registered participant used for the harness's internal client
+    /// (task creation, `get_session`, `stop_session`, SSE). Owner by convention.
+    owner_participant_id: Option<String>,
+
+    /// Registered participant identities (scenario id → identity), used to mint
+    /// per-participant JWTs.
+    participants: HashMap<String, ParticipantIdentity>,
+
+    /// Retained `AppState` (multi-participant mode only) so the runner can read
+    /// the REAL audit records written by the handlers via `AuditEventStore`.
+    app_state: Option<AppState>,
+
+    /// The session's provisioned workspace mount path, captured from
+    /// `get_session` after task creation (the resolver's org.toml root).
+    mount_path: Option<PathBuf>,
 }
 
 /// Files captured from a live AgentFS branch for verification after the branch
@@ -434,6 +518,7 @@ impl RestTaskHarness {
             prompt: "Test scenario execution".to_string(),
             working_copy_mode: None,
             snapshot_preference: Vec::new(),
+            agent_env_overrides: Vec::new(),
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
@@ -448,6 +533,12 @@ impl RestTaskHarness {
             last_stop_reason: None,
             captured_overlay_evidence: None,
             _isolated_agent_harbor: None,
+            jwt_secret: None,
+            tenant_id: None,
+            owner_participant_id: None,
+            participants: HashMap::new(),
+            app_state: None,
+            mount_path: None,
         }
     }
 
@@ -474,6 +565,7 @@ impl RestTaskHarness {
             prompt,
             working_copy_mode: None,
             snapshot_preference: Vec::new(),
+            agent_env_overrides: Vec::new(),
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
@@ -488,6 +580,12 @@ impl RestTaskHarness {
             last_stop_reason: None,
             captured_overlay_evidence: None,
             _isolated_agent_harbor: None,
+            jwt_secret: None,
+            tenant_id: None,
+            owner_participant_id: None,
+            participants: HashMap::new(),
+            app_state: None,
+            mount_path: None,
         }
     }
 
@@ -578,11 +676,34 @@ impl RestTaskHarness {
         };
         config.recordings_dir = Some(isolated_env.recordings_dir());
         config.execution.agent_env_overrides = isolated_env.env_overrides();
+        config.execution.agent_env_overrides.extend(self.agent_env_overrides.clone());
         config
             .execution
             .agent_env_overrides
             .push(("AH_BIN".to_string(), ah_bin.to_string_lossy().into_owned()));
         std::env::set_var("AH_BIN", &ah_bin);
+
+        // Multi-participant mode: validate HS256 bearer tokens and run in the
+        // MultiTenant deployment mode so the REAL DefaultGranteeResolver resolves
+        // each participant's authority from the workspace `.ah/org/org.toml`.
+        // SingleUser mode (the default) forces principal=None + the default
+        // tenant, which shortcuts to Owner/unrestricted — that would make every
+        // RBAC assertion pass vacuously. MultiTenant + SQLite `:memory:` is an
+        // explicitly supported test configuration (no RLS/hosted-plane guards
+        // fire because `platform.enabled` is false).
+        if let Some(secret) = &self.jwt_secret {
+            config.jwt_secret = Some(secret.clone());
+            config.deployment_mode = DeploymentMode::MultiTenant;
+
+            // MultiTenant mode rejects TENANT-supplied ACP stdio launch commands
+            // (anti-RCE). Provision the mock-agent command the OPERATOR way: pin
+            // it in server config so `create_task` injects it server-side. The
+            // task request therefore leaves `acp_stdio_launch_command` unset (see
+            // the request builder), and the REAL launch path still runs the
+            // scripted mock-agent — the only fake in the stack.
+            config.execution.acp_stdio_launch_command_override =
+                Some(self.build_launch_command().context("build operator launch command")?);
+        }
 
         // Use DefaultServerDependencies to exercise the production code path.
         //
@@ -599,6 +720,13 @@ impl RestTaskHarness {
 
         // Get state + abort handles so we can cancel background tasks during cleanup
         let (state, mut bg_abort_handles) = deps.into_state_with_abort_handles();
+
+        // Retain a handle to the REAL AppState in multi-participant mode so the
+        // runner can read the audit records the handlers actually wrote (via
+        // `AuditEventStore::list_by_session`) — the audit store is never mocked.
+        if self.jwt_secret.is_some() {
+            self.app_state = Some(state.clone());
+        }
 
         // Create the server
         let server = Server::with_state(config, state).await.context("Failed to create server")?;
@@ -643,8 +771,11 @@ impl RestTaskHarness {
 
         info!("Creating REST client pointing to {}", base_url);
 
-        // Create REST client with default auth (no auth) for testing
-        let rest_client = RestClient::from_url(&base_url, AuthConfig::default())?;
+        // Create the internal REST client. Single-user (auth-off) by default; in
+        // multi-participant mode it authenticates as the owner so the internal
+        // operations (create_task, get_session, stop_session, SSE) pass the
+        // MultiTenant middleware and land in the owner's tenant.
+        let rest_client = RestClient::from_url(&base_url, self.internal_auth_config()?)?;
 
         // Create RestTaskManager
         let task_manager = GenericRestTaskManager::new(rest_client.clone());
@@ -688,7 +819,14 @@ impl RestTaskHarness {
             count: 1,
             settings: std::collections::HashMap::new(),
             display_name: Some("Test Agent".to_string()),
-            acp_stdio_launch_command: Some(acp_launch_cmd),
+            // Multi-participant (MultiTenant) mode forbids tenant-supplied launch
+            // commands; the server injects the operator-pinned command instead
+            // (set in `ensure_server_started`). Single-user mode supplies it here.
+            acp_stdio_launch_command: if self.jwt_secret.is_some() {
+                None
+            } else {
+                Some(acp_launch_cmd)
+            },
         };
 
         // Build CreateTaskRequest
@@ -771,6 +909,9 @@ impl RestTaskHarness {
                 "Session workspace mount_path: '{}' (mode: {:?})",
                 mount_path, self.working_copy_mode
             );
+            if !mount_path.is_empty() {
+                self.mount_path = Some(PathBuf::from(mount_path));
+            }
 
             if !mount_path.is_empty() && mount_path != "/tmp/workspace" {
                 let provisioned_path = PathBuf::from(mount_path);
@@ -883,7 +1024,7 @@ impl RestTaskHarness {
                     if let ah_core::task_manager::SessionEvent::FileEdit { ref file_path, .. } =
                         task_event
                     {
-                        self.capture_overlay_files_at_edit(file_path)?;
+                        self.capture_isolated_files_at_edit(file_path)?;
                     }
 
                     // Convert SessionEvent to TestEvent
@@ -940,12 +1081,14 @@ impl RestTaskHarness {
     }
 
     /// Capture filesystem evidence as soon as the marker edit is observed.
-    /// The nested `ah agent start` invocation owns the AgentFS branch and may
-    /// clean it before the terminal event reaches this harness, so waiting for
-    /// completion would race the intended lifecycle.
-    fn capture_overlay_files_at_edit(&mut self, edited_path: &str) -> Result<()> {
-        if self.working_copy_mode.as_deref() != Some("overlay")
-            || self.captured_overlay_evidence.is_some()
+    /// Explicit harness shutdown releases executor-provisioned AgentFS, ZFS,
+    /// Btrfs, and git workspaces. Capture evidence while the isolated workspace
+    /// is live so post-cleanup assertions can verify both content and lifecycle.
+    fn capture_isolated_files_at_edit(&mut self, edited_path: &str) -> Result<()> {
+        if matches!(
+            self.working_copy_mode.as_deref(),
+            None | Some("in_place" | "in-place")
+        ) || self.captured_overlay_evidence.is_some()
             || PathBuf::from(edited_path).file_name().and_then(|name| name.to_str())
                 != Some(".fs_test_marker")
         {
@@ -973,7 +1116,7 @@ impl RestTaskHarness {
         });
         info!(
             workspace = %workspace.display(),
-            "Captured live overlay evidence for post-cleanup REST verification"
+            "Captured live isolated-workspace evidence for post-cleanup REST verification"
         );
         Ok(())
     }
@@ -1304,11 +1447,12 @@ impl RestTaskHarness {
         self.base_url().context("REST server did not publish a base URL after startup")
     }
 
-    /// Stop the REST executor and agent process without removing provisioned workspaces.
+    /// Stop the REST executor and agent process and release executor-owned
+    /// provisioned workspaces.
     ///
-    /// Matrix callers need the workspace to remain available for post-run
-    /// filesystem assertions, but they still need the in-process REST server and
-    /// any `ah agent record` wrapper to be stopped before the next cell starts.
+    /// Matrix callers capture filesystem evidence while the workspace is live,
+    /// then use this boundary to verify that task-scoped resources are reclaimed
+    /// before the next cell starts.
     pub async fn shutdown_runtime(&mut self) -> Result<()> {
         if let (Some(client), Some(session_id)) = (&self.rest_client, &self.session_id) {
             if let Err(error) = client.stop_session(session_id, Some("test cleanup")).await {
@@ -1331,6 +1475,141 @@ impl RestTaskHarness {
 
         self.server_addr = None;
         Ok(())
+    }
+
+    // ── Multi-participant (session-sharing / org-context RBAC) support ──────────
+
+    /// Register a scenario participant's identity so [`Self::participant_client`]
+    /// can mint an HS256 JWT for it. `ah_user_id` is the JWT `sub` matched against
+    /// a person's `ah_user_ids` in the workspace `.ah/org/org.toml`.
+    pub fn register_participant(
+        &mut self,
+        participant_id: impl Into<String>,
+        ah_user_id: impl Into<String>,
+        roles: Vec<String>,
+        display_name: impl Into<String>,
+    ) {
+        self.participants.insert(
+            participant_id.into(),
+            ParticipantIdentity {
+                ah_user_id: ah_user_id.into(),
+                roles,
+                display_name: display_name.into(),
+            },
+        );
+    }
+
+    /// Designate the registered participant whose JWT authenticates the harness's
+    /// internal client (task creation, `get_session`, `stop_session`, SSE).
+    pub fn set_owner_participant(&mut self, participant_id: impl Into<String>) {
+        self.owner_participant_id = Some(participant_id.into());
+    }
+
+    /// The registered identity for a participant, if any.
+    pub fn participant_identity(&self, participant_id: &str) -> Option<&ParticipantIdentity> {
+        self.participants.get(participant_id)
+    }
+
+    /// Build the auth config for the harness's internal client. Owner-authed in
+    /// multi-participant mode; auth-off (default) in single-user mode.
+    fn internal_auth_config(&self) -> Result<AuthConfig> {
+        match (&self.jwt_secret, &self.tenant_id) {
+            (Some(secret), Some(tenant)) => {
+                let owner_id = self.owner_participant_id.as_deref().context(
+                    "multi-participant mode requires an owner participant \
+                     (call register_participant + set_owner_participant before launch)",
+                )?;
+                let owner = self
+                    .participants
+                    .get(owner_id)
+                    .with_context(|| format!("owner participant '{owner_id}' is not registered"))?;
+                let jwt = mint_participant_jwt(secret, &owner.ah_user_id, &owner.roles, tenant)?;
+                Ok(AuthConfig::with_bearer(jwt).with_tenant_id(tenant.clone()))
+            }
+            _ => Ok(AuthConfig::default()),
+        }
+    }
+
+    /// Mint a fresh, per-participant [`RestClient`] carrying that participant's
+    /// HS256 JWT (`sub`/`tenant_id`/`roles`) + `x-tenant-id`. One client per
+    /// participant — the server derives their authority from the REAL resolver +
+    /// org.toml, never from a client header.
+    pub fn participant_client(&self, participant_id: &str) -> Result<RestClient> {
+        let secret = self.jwt_secret.as_deref().context(
+            "participant_client requires multi-participant auth (set multi_participant_auth)",
+        )?;
+        let tenant =
+            self.tenant_id.as_deref().context("participant_client requires a tenant_id")?;
+        let ident = self
+            .participants
+            .get(participant_id)
+            .with_context(|| format!("unknown participant '{participant_id}'"))?;
+        let base_url = self.base_url().context("REST server not started")?;
+        let jwt = mint_participant_jwt(secret, &ident.ah_user_id, &ident.roles, tenant)?;
+        RestClient::from_url(
+            &base_url,
+            AuthConfig::with_bearer(jwt).with_tenant_id(tenant.to_string()),
+        )
+        .context("build participant REST client")
+    }
+
+    /// Launch the task/session over REST (owner-authed in multi-participant mode)
+    /// WITHOUT collecting events to a terminal state, so the session stays live
+    /// for subsequent share/suggestion/approval delivery. Returns the session id.
+    pub async fn launch_session(&mut self) -> Result<String> {
+        self.ensure_task_launched().await?;
+        self.session_id.clone().context("session id missing after launch")
+    }
+
+    /// The session's provisioned workspace mount path (the resolver's org.toml
+    /// root), captured from `get_session` after launch.
+    pub fn mount_path(&self) -> Option<&PathBuf> {
+        self.mount_path.as_ref()
+    }
+
+    /// Assert the workspace `.ah/org/org.toml` exists at the session mount path.
+    ///
+    /// CRITICAL guard: if the org.toml is absent the `DefaultGranteeResolver`
+    /// silently fail-closes every authenticated grantee to a viewer, so every
+    /// RBAC assertion would pass vacuously. Call this after launch, before the
+    /// timeline runs.
+    pub fn assert_org_toml_present(&self) -> Result<PathBuf> {
+        let mount = self
+            .mount_path
+            .as_ref()
+            .context("mount_path not captured (launch the session first)")?;
+        let org_toml = mount.join(".ah").join("org").join("org.toml");
+        anyhow::ensure!(
+            org_toml.is_file(),
+            "org.toml missing at session mount_path {} — the DefaultGranteeResolver \
+             would silently fail-closed to viewer and every RBAC assertion would pass \
+             vacuously; seed it into the workspace before launch",
+            org_toml.display()
+        );
+        Ok(org_toml)
+    }
+
+    /// The tenant context for in-process store reads (multi-participant mode).
+    fn tenant_context(&self) -> Result<ah_local_db::TenantContext> {
+        let tid = self.tenant_id.as_deref().context("no tenant_id set")?;
+        Ok(ah_local_db::TenantContext::new(
+            ah_local_db::TenantId::new(tid).context("invalid tenant UUID")?,
+        ))
+    }
+
+    /// Read the REAL audit records the handlers wrote for this session, via
+    /// `AuditEventStore::list_by_session` against the retained `AppState` DB pool.
+    /// The audit store is never mocked — these are the records the real
+    /// mint/suggest/approve/downgrade handlers persisted.
+    pub async fn session_audit_records(&self) -> Result<Vec<ah_local_db::AuditEventRecord>> {
+        let state = self
+            .app_state
+            .as_ref()
+            .context("AppState not retained (multi-participant mode only)")?;
+        let session_id = self.session_id.as_deref().context("no session launched yet")?;
+        let tenant = self.tenant_context()?;
+        let store = ah_local_db::AuditEventStore::new(state.db.pool(), &tenant);
+        store.list_by_session(session_id).await.context("read session audit records")
     }
 }
 
@@ -1384,6 +1663,10 @@ pub struct RestTaskHarnessBuilder {
     /// `workspace.snapshotPreference`.
     snapshot_preference: Vec<String>,
 
+    /// Execution-scoped environment forwarded through the production server
+    /// configuration.
+    agent_env_overrides: Vec<(String, String)>,
+
     /// Sandbox configuration for security isolation.
     sandbox_config: Option<SandboxConfig>,
 
@@ -1405,6 +1688,16 @@ pub struct RestTaskHarnessBuilder {
     /// When set, the server configures the agent with the appropriate environment
     /// variables for the specified LLM provider (base URL, API key, etc.).
     llm_provider: Option<LlmProviderConfig>,
+
+    /// HS256 JWT secret. When set, the harness opts into multi-participant mode:
+    /// the server boots in `MultiTenant` deployment mode and validates bearer
+    /// tokens, so the REAL `DefaultGranteeResolver` resolves each participant's
+    /// authority from the workspace `.ah/org/org.toml`. Left `None` for the
+    /// single-user (auth-off) path used by every pre-existing harness test.
+    jwt_secret: Option<String>,
+
+    /// The REAL (non-default) tenant UUID the session runs in (multi-participant).
+    tenant_id: Option<String>,
 }
 
 impl RestTaskHarnessBuilder {
@@ -1419,10 +1712,13 @@ impl RestTaskHarnessBuilder {
             prompt: None,
             working_copy_mode: None,
             snapshot_preference: Vec::new(),
+            agent_env_overrides: Vec::new(),
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
             llm_provider: None,
+            jwt_secret: None,
+            tenant_id: None,
         }
     }
 
@@ -1453,10 +1749,13 @@ impl RestTaskHarnessBuilder {
             prompt: None,
             working_copy_mode: None,
             snapshot_preference: Vec::new(),
+            agent_env_overrides: Vec::new(),
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
             llm_provider: None,
+            jwt_secret: None,
+            tenant_id: None,
         }
     }
 
@@ -1469,10 +1768,13 @@ impl RestTaskHarnessBuilder {
             prompt: None,
             working_copy_mode: None,
             snapshot_preference: Vec::new(),
+            agent_env_overrides: Vec::new(),
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
             llm_provider: None,
+            jwt_secret: None,
+            tenant_id: None,
         }
     }
 
@@ -1526,6 +1828,16 @@ impl RestTaskHarnessBuilder {
     /// Set the ordered filesystem provider preferences for this workspace.
     pub fn snapshot_preference(mut self, providers: Vec<String>) -> Self {
         self.snapshot_preference = providers;
+        self
+    }
+
+    /// Add an execution-scoped environment override for the REST task.
+    ///
+    /// The production executor applies these values to workspace provisioning
+    /// and to the subsequently launched agent. This avoids process-global
+    /// environment mutation in parallel matrix tests.
+    pub fn agent_env_override(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.agent_env_overrides.push((name.into(), value.into()));
         self
     }
 
@@ -1616,6 +1928,23 @@ impl RestTaskHarnessBuilder {
         self
     }
 
+    /// Enable multi-participant mode with an HS256 JWT secret + real tenant UUID.
+    ///
+    /// The server boots in `MultiTenant` deployment mode and validates bearer
+    /// tokens, so [`RestTaskHarness::participant_client`] can mint per-participant
+    /// JWTs the REAL `DefaultGranteeResolver` resolves against the workspace
+    /// `.ah/org/org.toml`. Leaving this unset keeps the single-user (auth-off)
+    /// path unchanged.
+    pub fn multi_participant_auth(
+        mut self,
+        jwt_secret: impl Into<String>,
+        tenant_id: impl Into<String>,
+    ) -> Self {
+        self.jwt_secret = Some(jwt_secret.into());
+        self.tenant_id = Some(tenant_id.into());
+        self
+    }
+
     /// Set a network-isolated sandbox profile.
     ///
     /// Convenience method that creates a sandbox configuration with network
@@ -1689,6 +2018,7 @@ impl RestTaskHarnessBuilder {
                         self.working_copy_mode.unwrap_or_else(|| "in_place".into()),
                     ),
                     snapshot_preference: self.snapshot_preference,
+                    agent_env_overrides: self.agent_env_overrides,
                     sandbox_config: self.sandbox_config,
                     commit_hash: self.commit_hash,
                     log_dir: self.log_dir,
@@ -1703,6 +2033,12 @@ impl RestTaskHarnessBuilder {
                     last_stop_reason: None,
                     captured_overlay_evidence: None,
                     _isolated_agent_harbor: None,
+                    jwt_secret: self.jwt_secret.clone(),
+                    tenant_id: self.tenant_id.clone(),
+                    owner_participant_id: None,
+                    participants: HashMap::new(),
+                    app_state: None,
+                    mount_path: None,
                 })
             }
             SpawnMode::RealAgent {
@@ -1727,6 +2063,7 @@ impl RestTaskHarnessBuilder {
                         self.working_copy_mode.unwrap_or_else(|| "in_place".into()),
                     ),
                     snapshot_preference: self.snapshot_preference,
+                    agent_env_overrides: self.agent_env_overrides,
                     sandbox_config: self.sandbox_config,
                     commit_hash: self.commit_hash,
                     log_dir: self.log_dir,
@@ -1741,6 +2078,12 @@ impl RestTaskHarnessBuilder {
                     last_stop_reason: None,
                     captured_overlay_evidence: None,
                     _isolated_agent_harbor: None,
+                    jwt_secret: self.jwt_secret.clone(),
+                    tenant_id: self.tenant_id.clone(),
+                    owner_participant_id: None,
+                    participants: HashMap::new(),
+                    app_state: None,
+                    mount_path: None,
                 })
             }
         }
@@ -1833,6 +2176,44 @@ mod tests {
         assert!(harness.working_dir.exists());
         assert!(harness.spawn_mode().is_real_agent());
         assert_eq!(harness.prompt, "Write hello world to test.txt");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_harness_preserves_snapshot_daemon_override() -> Result<()> {
+        let log_dir = PathBuf::from("target")
+            .join("test-logs")
+            .join("acp-client-runs-scenario")
+            .join("rest-task-harness");
+        std::fs::create_dir_all(&log_dir)?;
+        let log_path = log_dir.join(format!(
+            "rest-harness-preserves-snapshot-daemon-override-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let temp_dir = TempDir::new()?;
+        let socket = "/run/agentfs/preflighted-zfs.sock";
+
+        let harness = RestTaskHarnessBuilder::new_real_agent("mock-agent")
+            .working_dir(temp_dir.path().to_path_buf())
+            .prompt("test daemon forwarding")
+            .agent_env_override("AH_FS_SNAPSHOTS_DAEMON_SOCKET", socket)
+            .build()
+            .await?;
+        std::fs::write(
+            &log_path,
+            format!("execution environment: {:?}\n", harness.agent_env_overrides),
+        )?;
+
+        assert_eq!(
+            harness.agent_env_overrides,
+            vec![(
+                "AH_FS_SNAPSHOTS_DAEMON_SOCKET".to_string(),
+                socket.to_string()
+            )],
+            "the exact preflighted socket must reach ServerConfig; log: {}",
+            log_path.display()
+        );
 
         Ok(())
     }

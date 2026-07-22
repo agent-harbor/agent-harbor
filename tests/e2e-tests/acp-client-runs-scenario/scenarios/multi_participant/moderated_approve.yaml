@@ -1,0 +1,92 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: moderated-approve
+description: >-
+  Multi-participant moderated-driving (Suggest-and-Approve) over REAL HTTP with
+  the REAL org-context resolver — only the LLM is mocked. The owner starts a
+  task and mints a suggest-scope share. A collaborator (org role WITHOUT
+  task.steer, so capped to suggest) joins and proposes an instruction; because
+  her role lacks task.steer the auto-within-boundary policy holds the proposal
+  for a human. A founder approves it and the REAL agent receives the approved
+  instruction framed `[from: cora (suggested), approved by rita]`.
+tags: [e2e, multi-participant, session-sharing, moderated-driving, rbac]
+participants:
+  - id: owner
+    kind: owner
+    display: owner
+    orgRole: founder
+    ahUserId: owner
+  - id: cora
+    kind: collaborator
+    display: cora
+    grant: suggest
+    orgRole: reviewer
+    ahUserId: cora
+  - id: rita
+    kind: manager
+    display: rita
+    orgRole: founder
+    ahUserId: rita
+
+timeline:
+  # Owner kicks off the task (delivered as the launch prompt).
+  - userInputs:
+      - relativeTime: 0
+        input: 'start refactoring the parser'
+        as: owner
+
+  # Owner mints a suggest-scope share for org members.
+  - shareCreate:
+      as: owner
+      mode: suggest
+      scope: org_members
+      id: s1
+
+  # Collaborator joins via the suggest share.
+  - participantJoin:
+      as: cora
+      via: s1
+
+  # Collaborator proposes an instruction. Her org role (reviewer) lacks
+  # task.steer, so the auto-within-boundary policy holds it for a human.
+  - suggestPropose:
+      as: cora
+      input: 'please also update the changelog'
+      id: p1
+      expectAutoApprove: false
+
+  # The proposal is pending (never in the agent's context yet).
+  - assert:
+      suggestions:
+        - from: cora
+          proposal: p1
+          status: pending
+          contains: changelog
+
+  # A founder approves the held proposal.
+  - suggestResolve:
+      as: rita
+      proposal: p1
+      decision: approve
+
+  # After approval: the proposal is approved, the collaborator is on the roster,
+  # the audit trail records submit + approve, and the REAL agent received the
+  # framed approved instruction.
+  - assert:
+      suggestions:
+        - proposal: p1
+          status: approved
+          contains: changelog
+      roster:
+        - id: cora
+          kind: collaborator
+          state: active
+      audit:
+        - action: suggest:submit
+          actor: cora
+        - action: suggest:approve
+          actor: rita
+      delivered:
+        from: cora
+        contains: changelog

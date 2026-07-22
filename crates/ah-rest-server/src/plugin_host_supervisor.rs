@@ -662,7 +662,8 @@ mod tests {
     /// routing that X8a/X8b previously only had end-to-end coverage for.
     #[tokio::test]
     async fn pump_stdout_routes_protocol_lines_to_the_hub() {
-        // Subscribe BEFORE pumping (the broadcast does not replay to late joiners).
+        // Subscribe before pumping so this test exercises the live broadcast path;
+        // late-join replay is covered independently by `plugin_frames` tests.
         // Untagged host lines route to the single-tenant default (`t1`).
         let t = crate::plugin_frames::DEFAULT_TENANT;
         let mut web = plugin_frame_hub().subscribe(t);

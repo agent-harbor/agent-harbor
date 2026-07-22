@@ -34,19 +34,55 @@ The `AH_HOME` environment variable can override the default user configuration a
 
 Enterprise deployments may enforce specific keys at the System scope. Enforced values are read‑only to lower scopes. The CLI surfaces enforcement in `ah config <key> --explain` output and prevents writes with a clear error. See the initial rationale in [Configuration](../Initial-Developer-Input/Configuration.md).
 
+System-scope enforcement is the original, most-trusted case of a general
+mechanism: **any** layer may mark keys it sets as non-overridable by the layers
+above it. The tenant/team database layer, for example, uses the same mechanism
+to pin org-wide policy that developers cannot relax. See
+[Non-overridable pins (generalized)](#non-overridable-pins-generalized) for the
+full rule and the pin-conflict resolution.
+
 Use a single key `ui` (not `ui.default`) to control the default UI.
 
 ### Configuration Layers and Precedence
 
-Configuration values are resolved from multiple sources with the following precedence order (highest to lowest):
+Configuration values are resolved from multiple sources. Every source is a
+**layer**; layers are ordered from broadest applicability (lowest priority) to
+most immediate (highest priority), and a value set by a higher layer wins the
+ordinary merge. Two families of layers exist: **file/env/CLI layers** (loaded on
+the client) and **database layers** (server-authored, keyed by tenant/team,
+workspace, and repository — see [Database Configuration Source](#database-configuration-source)).
 
-1. **CLI flags** - Command-line arguments override all other sources
-2. **CLI --config** - Additional configuration file specified via `--config` flag
-3. **Environment variables** - `AH_*` prefixed variables
-4. **Repo-user scope** - `<repo>/.agents/config.user.toml`
-5. **Repo scope** - `<repo>/.agents/config.toml`
-6. **User scope** - `~/.config/agent-harbor/config.toml` (or `$AH_HOME/config.toml`)
-7. **System scope** - `/etc/agent-harbor/config.toml` (or equivalent platform location)
+Precedence order for **ordinary preferences** (highest to lowest):
+
+1. **CLI flags** — command-line arguments override all other sources
+2. **CLI --config** — additional configuration file specified via `--config`
+3. **Environment variables** — `AH_*` prefixed variables
+4. **Repo-user scope** — `<repo>/.agents/config.user.toml`
+5. **DB repo scope** — database repository-level layer (see below). Higher
+   priority than the in-tree repo scope; a value that conflicts with the in-tree
+   repo scope is honored but **surfaced as a conflict warning** in the UI.
+6. **Repo scope** — `<repo>/.agents/config.toml`
+7. **DB workspace scope** — database workspace-level layer
+8. **User scope** — `~/.config/agent-harbor/config.toml` (or `$AH_HOME/config.toml`)
+9. **DB tenant/team scope** — database tenant/team-level layer. Higher priority
+   than the system scope (an org-wide default beats a machine default), but still
+   subject to any **non-overridable pins** set by the system scope (see
+   [Non-overridable pins](#non-overridable-pins-generalized)).
+10. **System scope** — `/etc/agent-harbor/config.toml` (or equivalent platform location)
+
+The database layers are absent in a purely local/OSS run with no server; there,
+the order collapses to the original file/env/CLI chain. When a `remote-server`
+(or hosted deployment) is in effect, the client fetches the applicable database
+layers and merges them at the positions above. See
+[Database Configuration Source](#database-configuration-source) for how the
+layers are keyed, stored, and injected.
+
+**Two orthogonal axes.** Ordinary precedence (above) decides who wins a normal
+merge. A separate, orthogonal mechanism — **non-overridable pins** — lets any
+layer make a value binding on the layers that would otherwise override it. Pins
+are what enforce policy (an org admin pins a value developers cannot change; a
+developer pins a value their agents cannot change), independent of who wins the
+ordinary merge. See [Non-overridable pins](#non-overridable-pins-generalized).
 
 ### Security-critical keys and the monotonic policy floor
 
@@ -112,6 +148,291 @@ repo `.agents/config.toml` that requests `mode = "disabled"`, `allow-network = t
 grant) to the enforced floor or a refused launch — never to the relaxed repo values; and
 `--explain-security` MUST show both the requested and the effective constrained values.
 
+### Non-overridable pins (generalized)
+
+Any configuration layer may mark any key it sets as **non-overridable** (a
+**pin**). A pinned key becomes the effective value and **cannot be changed by
+any higher-precedence layer**. This is the single, uniform mechanism by which
+each level of the stack constrains the levels above it, expressing the natural
+authority chain without special-casing any scope:
+
+- A **tenant/team admin** pins org-wide policy their developers cannot override.
+- A **developer** pins repo/user values their sessions and **agents** cannot
+  override by accident.
+- A **system/operator** pins machine-level invariants that even the higher-
+  priority tenant/team layer cannot relax.
+
+Rules:
+
+- **Direction.** A pin set by layer `L` masks that key out of every layer with
+  **higher ordinary precedence** than `L`, so `L`'s value survives the merge. A
+  pin has no effect on layers below `L` (they were already overridden).
+- **Conflicting pins.** If two layers both pin the same key, the pin from the
+  **lower-precedence (more foundational)** layer wins — this is why a system pin
+  binds the tenant/team layer, and a tenant/team pin binds a developer's repo
+  layer. Concretely: masking is applied foundation-upward, and once a key is
+  masked by a lower layer it can never be reintroduced by a higher one.
+- **Expression.** A layer declares its pins in an `enforced` array of dotted key
+  paths (the existing System-scope `enforced` mechanism, now available to every
+  layer, including each database layer and fragment). Database layers carry their
+  pins alongside the fragment document (see
+  [Database Configuration Source](#database-configuration-source)).
+- **Provenance and explainability.** Each key's winning layer, its full change
+  history, and whether it is pinned (and by which layer) are tracked as
+  provenance and surfaced by `ah config <key> --explain`. A would-be override
+  that was dropped because a lower layer pinned the key is visible, auditable,
+  and testable.
+- **Relationship to security-critical keys.** Pins are a general capability;
+  the [security-critical monotonic floor](#security-critical-keys-and-the-monotonic-policy-floor)
+  is a stricter, value-clamping discipline that additionally constrains
+  *untrusted* scopes to only ever **narrow** a small set of security keys. The
+  two compose: a security-critical key is both floor-clamped and, when a trusted
+  layer pins it, non-overridable.
+
+The earlier [Admin-enforced values](#admin-enforced-values) section is the
+System-scope special case of this general rule; enforcement is no longer unique
+to the System scope.
+
+### Database Configuration Source
+
+Beyond files, environment, and CLI flags, Agent Harbor resolves configuration
+from a **database source** that mirrors the layered model server-side. This lets
+a tenant/team administrator, and the product's server-side subsystems, set
+configuration that is not shipped in any repository and not present on any
+developer's machine — and edit it through purpose-built **projections** (the
+first being the commercial WebUI org/people/grants editor, see
+[Organization, People, and Grants as Configuration](#organization-people-and-grants-as-configuration)).
+
+#### Database layers
+
+The database contributes three layers, positioned in the precedence order in
+[Configuration Layers and Precedence](#configuration-layers-and-precedence):
+
+- **Tenant/team layer** — org-wide values. Higher priority than the System file
+  scope, lower than User. Tenant-scoped values and team-scoped values live in the
+  same layer: a team fragment is selected by the caller's team membership and
+  merged over the tenant fragment within this layer. (Team is not a separate
+  precedence tier; it is a refinement inside the tenant/team layer.)
+- **Workspace layer** — values for one workspace. Below the repository tier.
+- **Repo layer** — values for one repository, held in the database rather than
+  in-tree. **Higher priority than the in-tree repo scope**, so an admin can
+  override a repository's committed defaults without a commit; when a database
+  repo value conflicts with the in-tree repo value, the database value wins but
+  the conflict is **surfaced as a warning** in the UI and in `ah config
+  <key> --explain` (see [Conflict warnings](#conflict-warnings-database-repo-vs-in-tree-repo)).
+
+As with any layer, a database layer may **pin** keys it sets
+([Non-overridable pins](#non-overridable-pins-generalized)); the tenant/team
+layer's pins are how an org enforces policy on the layers above it.
+
+#### Named fragments
+
+A database layer does not store one monolithic document. It stores **named
+fragments**, and each subsystem owns its fragment. The org-chart editor owns the
+`org` fragment at the tenant/team layer; a future billing-policy editor would own
+a `billing` fragment; and so on. This keeps edits scalable — a projection reads
+and writes only its own fragment instead of round-tripping the whole
+configuration — and keeps ownership clear.
+
+Within a layer, the fragments are **namespace-disjoint by convention** (each owns
+a distinct top-level config subtree) and are combined into that layer's effective
+document before the layer participates in the cross-layer merge. A fragment
+carries its own `enforced` pins for the keys it owns.
+
+#### Storage
+
+Fragments are stored in a dual-authored table (SQLite for local/OSS `state.db`,
+PostgreSQL for the hosted plane), keyed by `(tenant_id, scope, scope_key,
+fragment_name)`:
+
+- `scope` ∈ `tenant` | `team` | `workspace` | `repo`.
+- `scope_key` selects the entity within the scope (the `team_id`, `workspace_id`,
+  or repository key; unused for `tenant`).
+- `document` — the fragment's configuration as JSON (`JSONB` on Postgres, `TEXT`
+  on SQLite), so it merges with the existing JSON-value merge engine with no new
+  merge logic.
+- `enforced` — the fragment's non-overridable pins (array of dotted keys).
+- `version`, `updated_by`, `updated_at` — optimistic-concurrency + audit metadata.
+
+On the hosted plane the table is tenant-scoped with Postgres Row-Level Security,
+consistent with the other commercial tables. Locally, tenant-zero fragments live
+in the same `state.db` used for other local state.
+
+#### Merge integration
+
+The generic configuration engine stays **source-agnostic**: it merges pre-built
+JSON layers and knows nothing about databases. The caller assembles the database
+layers and injects them as additional JSON layers at the correct scope
+positions — the client (`ah`) does this for a local/`remote-server` deployment,
+and the REST server does it when it resolves configuration for a session. Each
+database layer's document is the disjoint union of its fragments; provenance
+records which **fragment** (not just which layer) introduced each key, so
+`ah config <key> --explain` can name the owning subsystem.
+
+#### Conflict warnings (database repo vs in-tree repo)
+
+Because the database repo layer sits directly above the in-tree repo scope, the
+two can disagree. When both set the same key to different values, the database
+value wins the merge (higher precedence), but the disagreement is **not silent**:
+it is recorded during resolution and surfaced as a **warning** in the UI (and in
+`ah config <key> --explain`), so an operator can see that an out-of-tree override
+is shadowing a committed value. A pin on either side is reported the same way,
+with the pin outcome shown.
+
+### File references and virtual files
+
+Many configuration values name a **file** — an API-key file, a certificate, a
+reviewer prompt, an org constraints spec, a log directory, a glob of secret
+sources. These are resolved **at use-time by the consuming subsystem**, not by
+the loader (the loader never expands or reads a value). A file-reference value is
+either a **plain path** or a recognized **`ah-<source>://` URI**:
+
+- **Plain path** — a local/workspace path, resolved per-host exactly as today. If
+  the file is committed in the repository it travels in-tree with the workspace;
+  otherwise it names a location on the executing host. This is the default, and
+  the right choice for content that naturally lives in the repo (e.g. a
+  `.agents/reviewers/*.md` prompt committed alongside the code).
+- **`ah-db://$org/<name>` / `ah-db://$team/<name>`** — content fetched from the
+  database **virtual-files** store at the resolved scope. `$org` and `$team`
+  resolve to the caller's current org and team, so one shared config value yields
+  per-tenant content. Virtual files are created and edited at the org and team
+  (admin) scopes through projections; the scheme is extensible to
+  `$workspace`/`$repo`. Use this for content an administrator manages centrally
+  instead of committing to each repo (e.g. an org-wide reviewer prompt or an
+  operating-constraints document).
+- **`ah-lib://<path>`** — a built-in Agent Harbor library asset (review-agent
+  templates, skills, system-prompt fragments), resolved through the existing
+  overlay chain (overlay dir → base dir → embedded). This folds the current
+  ah-lib overlay mechanism into the same scheme family.
+
+**Credentials and secrets are out of scope for virtual files.** Values that carry
+secret material — `[[llm-provider]].api-key-file`, the executor/proxy certificate
+and key paths, `token-encryption-key-path`, and
+`[secret-shielding.secrets].from-files` bodies — MUST NOT be stored as plaintext
+virtual files. They are managed through the existing **encrypted team
+credential-sync** path (the vault; see
+[Credentials-Management.md](Credentials-Management.md) and
+[Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md)),
+which distributes encrypted values between a team's executors and resolves them
+on the host at session start. A dedicated reference scheme for the vault may be
+added by that subsystem; it is not part of the virtual-files store.
+
+**Host paths and directories stay per-host.** Output directories, log
+directories, caches, recordings, VM image dirs, and scan paths name a location on
+a specific machine; they remain plain host paths resolved per-host and are never
+carried as content in a database layer.
+
+**Storage.** Virtual files are stored in a companion table to the config
+fragments — `config_files(tenant_id, scope, scope_key, name, content,
+content_type, version, updated_by, updated_at)` — dual-authored SQLite/Postgres
+with the same tenant RLS discipline as `config_fragments`. Each subsystem's
+projection edits the files it owns.
+
+**Security and semantics.** Virtual-file **content** referenced via `ah-db://` is
+administrator-managed at the org/team scope regardless of where the reference
+appears, so a lower-trust config layer that names an `ah-db://$org/...` file
+still receives admin-controlled content — it can point at it but not supply it.
+Virtual-file content is **configuration context** (informational — e.g. a prompt
+or spec), never authority-granting; security-critical keys remain governed by
+[pins](#non-overridable-pins-generalized) and the monotonic floor. Virtual-file
+**names** are validated against path traversal, and each consumer keeps its
+existing fail-open/closed behavior when the referenced file is absent.
+
+### Organization, People, and Grants as Configuration
+
+Organization structure — **roles**, **people**, **grants**, escalation chains,
+and spend envelopes — is expressed as ordinary configuration, resolved through
+the layered system above, rather than as a separate standalone file. This
+replaces the earlier standalone `.ah/org/org.toml` document (schema
+`ah.org-context.v1`); see [Organizational-Context.md](Organizational-Context.md)
+for the authority model that consumes it.
+
+#### Sections
+
+```toml
+[org]
+name = "Metacraft Labs"
+constraints-spec = "specs/Company/Operating-Constraints.md"   # optional
+
+[[org.roles]]
+id = "founder"
+description = "..."          # optional
+grants = ["*"]               # "*" = all request categories
+# projects = ["reprobuild"]  # optional grant scope
+
+[[org.people]]
+id = "zahary"
+name = "Zahary Karadjov"     # optional
+roles = ["founder"]
+ah-user-ids = ["1111...-1111"]                    # JWT sub → person (primary match)
+chat = { telegram = "@zahary", slack = "U0123" }  # channel → platform id (binding fallback)
+# Optional free-form profile the agent uses when collaborating with this
+# person (expertise, communication-style preferences, current focus, and
+# anything else worth knowing — not limited to biography). Injected into
+# agent prompts as the "## Team" preamble; a multi-line string, so it
+# travels inside the org fragment.
+about = """
+Founder / systems architect. Deep Rust + Nix background; prefers terse,
+technical replies and concrete diffs. Current focus: configuration-system
+reform and the hosted control plane.
+"""
+# Alternatively, reference the profile as a file instead of inlining it — a
+# plain workspace path or a file-reference URI (see "File references and
+# virtual files"). Inline `about` wins if both are set.
+# about-file = "ah-db://$org/people/zahary.md"
+
+[org.escalation]
+"product.decision" = ["product-owner", "founder"] # category → ordered roles
+default            = ["founder"]                   # reserved fallback chain
+
+[org.spend]                                        # role-keyed; absent = no authority
+founder = { monthly-usd = "unlimited" }
+product-owner = { monthly-usd = 500 }
+```
+
+The grant vocabulary is the fixed `RequestCategory` set (`task.create`,
+`task.steer`, `feedback.answer`, `product.decision`, `requirements.change`,
+`publication.approve`, `spend.approve`, `org.change`; `"*"` = all). See
+[Organizational-Context.md](Organizational-Context.md).
+
+#### Authority is governed by pins, not by scope allow-lists
+
+Org sections may be declared at any layer the configuration system supports.
+Authority is not made safe by forbidding scopes — it is made safe by **pins**: an
+org that wants a canonical roster/grant set that developers cannot alter **pins**
+the `org.*` keys at a trusted layer, so lower-precedence layers (a repo's in-tree
+`.agents/config.toml`, a workspace, a user file) cannot elevate authority. In the
+hosted/commercial deployment the authoritative `org` fragment lives at the
+**tenant/team database layer**, is pinned there, and is edited through the
+commercial WebUI projection below. In an OSS/self-managed single-tenant
+deployment the team controls the repository, so the in-tree `[org]` sections are
+the natural source and no higher layer contradicts them.
+
+This keeps the promise that orgs/people/grants are definable in all the ways the
+configuration system supports, while giving administrators a single, principled
+control (the pin) to prevent an untrusted or lower-trust layer from self-granting
+authority.
+
+#### Editing projections
+
+Projections are purpose-built editors over specific database fragments. The
+**first projection** is a commercial-WebUI editor for the tenant/team `org`
+fragment (roles, people, grants). It:
+
+- reads and writes only the `org` fragment at the tenant/team layer (not the
+  whole configuration), through typed REST endpoints in the platform API;
+- is available only in the **commercial WebUI** — the OSS WebUI shows an upgrade
+  stub — gated by the platform capability mechanism and the platform-contract
+  import seam;
+- validates against the org schema and records `version`/`updated_by` for audit;
+- pins the `org.*` keys at the tenant/team layer so the edited roster/grants are
+  authoritative.
+
+The server-side authority resolver reads the resulting merged `org` configuration
+(with the tenant/team fragment authoritative in hosted mode) instead of parsing a
+workspace file. See [Organizational-Context.md](Organizational-Context.md) for
+the resolution and fail-closed behavior.
+
 ### Mapping Rules (Flags ↔ Config ↔ ENV/JSON)
 
 To keep things mechanical and predictable:
@@ -138,12 +459,35 @@ Examples:
 - `chatgpt-username`: string — optional default ChatGPT username used for profile discovery.
 - `codex-workspace`: string — default Codex workspace to select before pressing "Code".
 - `remote-server`: string — either a known server `name` (from `[[server]]`) or a raw URL. If set, AH uses REST; otherwise it uses local SQLite state.
+- `ui-default`: string — back-compat alias for `ui`.
+- `terminal-multiplexer`: string — terminal multiplexer (`tmux` etc.). On the TUI root also spelled `multiplexer` (+ `default-multiplexer`).
+- `editor`: string — editor command.
+- `log-level`: string — log level (see also the [Logging keys](#logging-keys)).
+- `service-base-url`: string — WebUI/REST fetch base URL (also `[sharing].share-base-url` fallback).
+- `default-split-mode`: enum — default split mode for TUI launches (`none`|`horizontal`|`vertical`|`auto`).
+- `editor-open-command`: string — click-to-open command template (`{file}`/`{line}`/`{col}`); see `[editor].open-command` in the [Example TOML](#example-toml-partial).
+- `editor-placement`: string — where the editor opens under a multiplexer.
+- `default-agents`: array — default agent selections for task creation.
+- `experimental-features`: array — experimental features to enable.
 - `tui-font-style`: string — TUI symbol style (values: `"nerdfont"` | `"unicode"` | `"ascii"`). Auto-detected based on terminal capabilities.
 - `tui-font`: string — TUI font name for advanced terminal font customization.
 - `acp.daemonize`: string — controls `ah acp` behavior when no server is running (`auto` = start daemon with idle timeout, default; `never` = run inline; `disabled` = fail if absent).
 - `acp.socket-path` / `acp.uds_path`: string — preferred Unix-domain socket path for ACP server discovery (overrides platform default). When set, the server listens on this socket in addition to WebSocket.
 - `acp.transport`: `websocket` (default) or `stdio`. Stdio is only used by embedded/inline launchers (e.g. `ah acp --daemonize=never`) and is not exposed by `ah server` CLI flags.
 - `acp.ws-url`: string — preferred WebSocket URL for ACP server discovery.
+
+> Note: the `acp.*` keys are resolved by the `ah acp` launcher/discovery path
+> rather than deserialized from the merged `Config`/`SchemaRoot`; they are
+> documented here for completeness but are not part of the layered config structs.
+
+Additional wired sections not covered in this bullet list are documented in their
+own sections below: [`[task]`](#task-section), [Logging keys](#logging-keys),
+[`[repositories]`](#repositories-section), [`[starting-point]`](#starting-point-section),
+[`[fleetctl]` / `[[fleet-followers]]`](#fleetctl-section-and-fleet-followers),
+[`[remote]`](#remote-section), [`[ah-lib]`](#ah-lib-section),
+[`[rendezvous]`](#rendezvous-section), [`[experimental]`](#experimental-section),
+[`[sharing]`](#sharing-section), [`[general]` / `[keymap]`](#general--tui-keys-and-keymap),
+and [`[session-viewer]`](#session-viewer-section).
 
 ### `[ask]` Section
 
@@ -302,6 +646,157 @@ Manager-supervised session honours it. See
 The `manager.auto-answer` knob is the **hard capability gate**; the Manager's autonomy **curve**
 (the timing bias in [Manager-Agent.md](Manager-Agent.md#autonomy-bias)) is an orthogonal
 refinement that may still defer an enabled category early.
+
+### `[task]` Section
+
+Task/execution behavior for `ah task`, `ah implement`, `ah plan`, etc. Backed by
+`TaskConfig` (`crates/ah-core/src/task_config.rs`).
+
+| Key | Type | Purpose |
+| --- | --- | --- |
+| `task.notifications` | boolean | Enable task notifications |
+| `task.task-editor.use-vcs-comment-string` | boolean | Use the repo's VCS comment string in the task editor |
+| `task.task-template` | string (path) | Task template file |
+| `task.output-format` | string | Output format for task/agent output |
+| `task.agent-ui-style` | string (alias `output-flavor`) | Agent UI rendering style |
+| `task.record-output` | boolean | Record agent output |
+| `task.task-executor` | string | Execution engine selector |
+| `task.nodejs-interpreter` | string (path) | Node.js interpreter for JS tooling |
+
+`output-format` / `agent-ui-style` also exist on the TUI root (`[general]`); the
+task-scoped values apply to task commands.
+
+### Logging keys
+
+Beyond `log-level`, logging is configured by `LoggingConfig`
+(`crates/ah-logging/src/logging_config.rs`):
+
+| Key | Type | Purpose |
+| --- | --- | --- |
+| `log-format` | enum | Log output format |
+| `log-dir` | path | Directory for log files (host path, resolved per-host) |
+| `log-file` | string | Log file name (joined under `log-dir`) |
+
+### `[repositories]` Section
+
+Multi-repository discovery/catalog configuration
+(`RepositoriesConfig`, `crates/ah-config-types/src/repositories.rs`).
+
+| Key | Type | Purpose | Default |
+| --- | --- | --- | --- |
+| `repositories.cache-ttl-seconds` | u64 | Repo-metadata cache TTL | 300 |
+| `repositories.max-cached-repos` | usize | Max repos cached in memory | 10000 |
+| `repositories.max-cached-vcs-repos` | usize | Max `VcsRepo` instances cached | 100 |
+| `repositories.local` | table | Local FS discovery provider (below) | enabled |
+| `repositories.github` | table | GitHub provider (below) | disabled |
+| `repositories.gitlab` | table | GitLab provider (below) | disabled |
+
+`[repositories.local]`: `enabled` (bool, true), `scan-paths` (array; supports `~`
+and env-var expansion), `max-depth` (usize, 3), `exclude-patterns` (array; default
+`node_modules,target,build,dist,.git,.hg,.bzr`), `follow-symlinks` (bool, false),
+`scan-on-startup` (bool, true), `scan-interval-seconds` (u64, 3600).
+
+`[repositories.github]`: `enabled` (false), `token` (string), `include-user-repos`
+(true), `include-org-repos` (true), `include-starred` (false), `organizations`
+(array), `visibility` (`all`|`public`|`private`, `all`), `timeout-seconds` (30).
+
+`[repositories.gitlab]`: `enabled` (false), `url` (`https://gitlab.com`), `token`,
+`include-user-projects` (true), `include-group-projects` (true), `include-starred`
+(false), `groups` (array), `visibility`
+(`all`|`public`|`private`|`internal`, `all`), `timeout-seconds` (30).
+
+### `[starting-point]` Section
+
+Starting-point selection and warm-cache policy
+(`StartingPointConfig`, `crates/ah-config-types/src/starting_point.rs`).
+
+| Key | Type | Purpose | Default |
+| --- | --- | --- | --- |
+| `starting-point.mode` | string (`auto`\|`clean`\|`dirty`) | Selection mode | `auto` |
+| `starting-point.build-command` | string | Clean-build shell command | auto-detect |
+| `starting-point.max-age` | string (duration) | Stale threshold | `30d` |
+| `starting-point.include-untracked` | boolean | Include untracked in dirty captures | false |
+| `starting-point.exclude` | array (globs) | Exclude patterns | `.git,node_modules,target,__pycache__` |
+| `starting-point.cost-weights` | table | `time`/`space`/`predictability` weights (f64, 1.0 each) for auto selection | — |
+| `starting-point.cache` | table | `max-size` (`10GiB`), `eviction-threshold` (`8GiB`), `per-repo-quota` (`5GiB`), `tombstone-retention` (`7d`) | — |
+| `starting-point.tracked-refs` | `[[...]]` | Refs kept warm (project, repo-url, ref, execution-environments, refresh-cadence, stale-after, retention) | — |
+| `starting-point.local-vm-image-launcher` | table | `enabled` (false), `qemu-base-dir` (path, `~/.ah-vm/qemu`) | disabled |
+
+### `[fleetctl]` Section and `[[fleet-followers]]`
+
+`fleetctl` driver defaults (`FleetCtlConfig`, `crates/ah-config-types/src/fleetctl.rs`):
+
+| Key | Type | Purpose |
+| --- | --- | --- |
+| `fleetctl.default-fleet` | string | Default fleet target |
+| `fleetctl.mock-exec` | boolean | Synthesize mock exec responses |
+| `fleetctl.non-interactive` | boolean | Force non-interactive drivers |
+
+`[[fleet-followers]]` declares followers per fleet: `fleet` (string), `tenant-id`
+(string, nil UUID default), and a `followers` array whose entries carry `name`,
+`os`, `tags`, `transports`, and `workspace-dir` (path).
+
+### `[remote]` Section
+
+SSH remote-session target (`RemoteConfig`, `crates/ah-cli/src/config.rs`), mirroring
+`--remote*`: `remote.target` (`user@host[:port]`), `remote.key` (SSH key-file path),
+`remote.auth` (`key`|`password`|`agent`), `remote.os`, `remote.workdir`.
+
+### `[ah-lib]` Section
+
+Overrides for the built-in Agent Harbor library assets
+(`crates/ah-cli/src/config.rs`): `ah-lib.path` (full replacement for the built-in
+`ah-lib` directory) and `ah-lib.overlay-path` (overlay layered on top). These
+correspond to the `ah-lib://` file-reference scheme's overlay chain (see
+[File references and virtual files](#file-references-and-virtual-files)).
+
+### `[rendezvous]` Section
+
+`rendezvous.url` (string) — base URL of the AH rendezvous directory server
+(`RendezvousConfig`, `crates/ah-config-types/src/rendezvous.rs`).
+
+### `[experimental]` Section
+
+`experimental.plugins` (boolean, off) — master gate for the Plugin Framework
+(`ExperimentalConfig`, `crates/ah-config-types/src/experimental.rs`;
+`deny_unknown_fields`).
+
+### `[sharing]` Section
+
+Session-sharing policy (`SharingConfig`, `crates/ah-config-types/src/sharing.rs`);
+see [Session-Sharing.md](Session-Sharing.md) for behavior.
+
+| Key | Type | Purpose | Default |
+| --- | --- | --- | --- |
+| `sharing.share-base-url` | string | Dedicated share origin | falls back to `service-base-url` |
+| `sharing.default-scope` | enum (`org_members`\|`signed_in`\|`anyone_with_link`) | Default audience scope | narrowest |
+| `sharing.max-scope` | enum | Operator ceiling on share scope | none |
+| `sharing.redact-categories` | table | External-share redaction opt-ins: `file-paths`, `file-content`, `tool-output` (bool, all false) | off |
+
+### `[general]` / TUI keys and `[keymap]`
+
+The TUI root exposes many keys beyond those in [Keys](#keys) above
+(`TuiConfig`, `crates/ah-tui/src/tui_config.rs`): `multiplexer` /
+`default-multiplexer`, `theme`, `high-contrast`, `word-wrap`, `native-output`,
+`active-sessions-activity-rows`, `activity-lines-count`, `selection-dialog-style`,
+`workspace-terms-menu`, `autocomplete-behavior`, `scroll-behavior`,
+`mouse-interaction`, `output-format`, `agent-ui-style` (alias `output-flavor`).
+`[general].*` keys are hoisted to the root at load time.
+
+`[keymap]` is a table of editor/TUI **action → key-chord** bindings
+(`TuiKeymapConfig`, `tui_config.rs`), plus `keymap.meta-key`. Actions span cursor
+movement, editing, text transforms, formatting, search, selection, launch/session
+actions (e.g. `draft-new-task`, `show-launch-options`, `share-session`), and
+snapshot navigation. The authoritative action list is the `TuiKeymapConfig` struct;
+the config schema accepts any of its kebab-case action keys mapped to a chord
+string.
+
+### `[session-viewer]` Section
+
+Session-viewer and built-in-multiplexer behavior (`SessionViewer`,
+`crates/ah-config-types/src/ui.rs`): `session-viewer.click-to-open` (bool, on),
+`session-viewer.file-open-split-mode` (SplitMode; inherits `default-split-mode`),
+`session-viewer.view-switcher` (bool). See the [Example TOML](#example-toml-partial).
 
 ### Behavior
 
@@ -661,6 +1156,10 @@ tmpfs-size = "256m"      # Size limit for isolated /tmp tmpfs mount (default: "2
 rw-paths = []            # Persistent carve-outs: direct host R/W; writes persist past teardown
 overlay-paths = []       # Overlay-backed caches: host reads pass through; writes are session-local and discarded at teardown
 blacklist-paths = []     # Always denied: reads and writes both fail with access-denied. Defaults include ~/.ssh, ~/.gnupg, cloud credentials (see Local-Sandboxing-on-Windows.md §5.2 + §5.3).
+mmap-exec-policy = "allow"   # allow | deny-with-allowlist | deny — executable-mmap policy
+mmap-exec-allowlist = []     # Absolute paths permitted to be mmap'd executable when policy = deny-with-allowlist
+allow-escape = true          # Permit the supervisor-mediated escape hatch (M22)
+# sudo = { ... }             # Optional embedded per-session sudo broker; see the [sudo] Section
 
   [sandbox.limits]
   pids-max = 1024        # Maximum PIDs for fork-bomb protection
@@ -683,6 +1182,20 @@ Behavior:
 - Resource limits apply to the cgroup v2 subtree created for each sandbox session
 - `rw-paths`, `overlay-paths`, and `blacklist-paths` are compiled (along with per-platform defaults for known package caches and sensitive directories) into a per-session `PathPolicyConfig` recorded on the AgentFS branch. Every VFS access consults this policy per [`AgentFS-Per-process-FS-mounts.md`](AgentFS/AgentFS-Per-process-FS-mounts.md) and the spec §5.2 path-class table — `crates/ah-sandbox/src/path_policy_builder.rs` is the canonical compiler.
 - **`debug` defaults to `false` (security).** Enabling `debug` permits `ptrace`/debugging inside the sandbox, which is the wrong fail-state for any session that carries live credentials, a brokered egress, or hostile tool data: a prompt-injected agent could `ptrace` a sibling process, read `/proc/<pid>/mem`, or attach to the credential broker. `debug = true` is opt-in for local development only. For a **third-party BYOS grant** `debug` is a security-critical key forced to `false` after config merge and **cannot** be overridden by any scope (see [Security-critical keys and the monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor) and [Third-Party-Web-Integration.md → Third-party-grant policy floor](../../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable)); a debug session with live credentials additionally requires explicit local/JIT approval, releases no BYOS material, and carries a visibly degraded security label.
+
+### `[sudo]` Section
+
+Per-session sudo broker (`SudoConfig`, `crates/ah-config-types/src/sudo.rs`).
+Available at the top level (`[sudo]`) and embedded under `[sandbox.sudo]`. Setting
+`allow-dynamic` or `allowed-commands` arms the broker.
+
+| Key | Type | Purpose | Default |
+| --- | --- | --- | --- |
+| `sudo.allow-dynamic` | boolean | Permit runtime `request-sudo`; arms the broker | false |
+| `sudo.allowed-commands` | string | Comma-separated glob allowlist over command strings; arms the broker | "" |
+| `sudo.run-as` | string | Default elevation identity | `root` |
+| `sudo.use-daemon` | boolean | Use the privileged daemon backend | true |
+| `sudo.keepalive-secs` | u64 | Keepalive for the `sudo -n -v` backend | 60 |
 
 ### Example TOML (partial)
 

@@ -58,45 +58,64 @@ quarter and on which channel to reach them.
 
 ## The Org Context Document Set
 
-Org context lives in the workspace at `.ah/org/`:
+> **Configuration integration (reform in progress).** Organizational context is
+> being folded into the unified [Configuration](Configuration.md) system: roles,
+> people, and grants become `[org]` / `[[org.roles]]` / `[[org.people]]` /
+> `[org.escalation]` / `[org.spend]` **configuration sections** resolved through
+> the normal layered precedence, and the standalone `.ah/org/org.toml` file
+> (schema `ah.org-context.v1`) is **removed**. In the hosted/commercial
+> deployment the authoritative `org` values live in the tenant/team **database
+> layer** (edited via the commercial WebUI org/people/grants projection) and are
+> **pinned** there so lower-trust layers cannot self-grant authority; in an
+> OSS/self-managed single-tenant repo, the in-tree `[org]` sections are the
+> natural source. The authority model, identity-resolution chain, escalation, and
+> spend semantics described below are **unchanged** — only the storage and
+> loading move from a workspace file to layered configuration. The migration is
+> tracked in [Configuration-System-Reform.milestones.org](Configuration-System-Reform.milestones.org).
+> Where this document refers to parsing `.ah/org/org.toml`, read it as "resolving
+> the merged `org` configuration." Per-person prose is folded into each
+> `[[org.people]]` entry as an inline multi-line **`about`** string (the standalone
+> `.ah/org/people/<id>.md` files are removed).
 
-```
-.ah/org/
-├── org.toml            # authoritative structure and authority policy
-└── people/
-    ├── zahary.md       # optional prose profile per person
-    └── maria.md
-```
+Org context — including per-person prose — is authored entirely as configuration.
 
-- **`org.toml`** is the authoritative, machine-checked part: people,
-  roles, bindings, request policies, escalation chains. Changes to it
-  are gated like authoritative-requirements changes (see
-  [Authority is configuration](#authority-is-configuration-not-conversation)).
-- **`people/<id>.md`** holds the prose an agent benefits from when
-  interacting with that person: expertise, background,
-  communication-style preferences, current focus areas. These files
-  are injected into agent prompts the same way persona/preference
-  memory is; they are versioned and reviewable, unlike private
-  [Agent Memory](Agent-Memory.md).
+- The **`org` configuration sections** are the authoritative, machine-checked
+  part: people, roles, bindings, request policies, escalation chains. Changes are
+  gated like authoritative-requirements changes (see
+  [Authority is configuration](#authority-is-configuration-not-conversation)), and
+  the tenant/team layer can **pin** them so they are non-overridable by lower
+  layers.
+- Each person's optional **`about`** field holds the free-form profile an agent
+  benefits from when interacting with that person: expertise, background,
+  communication-style preferences, current focus areas — not limited to
+  biography. It is a multi-line string carried inside the `org` fragment (a
+  textarea in the WebUI projection; a TOML multi-line literal in-tree). It is
+  injected into agent prompts the same way persona/preference memory is; it is
+  versioned and reviewable, unlike private [Agent Memory](Agent-Memory.md).
 
-### `org.toml` schema
+### `org` configuration schema
+
+The org sections below are the canonical representation. (Historically this was a
+standalone `.ah/org/org.toml` with a `schema = "ah.org-context.v1"` tag; that
+file is removed and its contents move into these configuration sections. The
+field shapes are otherwise identical.)
 
 ```toml
-schema = "ah.org-context.v1"
-
 [org]
 name = "Metacraft Labs"
 # Optional pointer to the org's mission/constraints spec — agents read
 # operating constraints (team size, capital posture) from specs, not
-# from lore:
+# from lore. A plain workspace path (committed in-tree) or a file-reference
+# URI (e.g. ah-db://$org/operating-constraints.md) when an admin manages it
+# centrally — see Configuration.md → File references and virtual files:
 constraints_spec = "specs/Company/Operating-Constraints.md"
 
-[[roles]]
+[[org.roles]]
 id = "founder"
 description = "Full authority over all request categories."
 grants = ["*"]
 
-[[roles]]
+[[org.roles]]
 id = "product-owner"
 description = "Owns product scope and GTM decisions for assigned projects."
 grants = [
@@ -105,11 +124,11 @@ grants = [
 ]
 projects = ["reprobuild", "reproos"]   # scope of the grants
 
-[[roles]]
+[[org.roles]]
 id = "contributor"
 grants = ["task.create", "task.steer", "feedback.answer"]
 
-[[people]]
+[[org.people]]
 id = "zahary"
 name = "Zahary Karadjov"
 roles = ["founder"]
@@ -124,20 +143,31 @@ ah_user_ids = ["11111111-1111-1111-1111-111111111111"]
 # ids (e.g. Slack `U…`) over `@handle`s — see the Implementation note
 # on the Telegram-handle caveat.
 chat = { telegram = "@zahary", slack = "U01234567" }
+# Optional free-form profile, folded in as a multi-line string (not limited
+# to biography): expertise/background, communication-style preferences,
+# current focus. Injected roster-wide into agent prompts as the "## Team" preamble.
+about = """
+Founder / systems architect. Deep Rust + Nix background; prefers terse,
+technical replies and concrete diffs. Current focus: config-system reform.
+"""
+# Alternatively reference the profile as a file (plain workspace path or a
+# file-reference URI such as ah-db://$org/... or ah-lib://...). Inline
+# `about` wins when both are set.
+# about-file = "ah-db://$org/people/zahary.md"
 
-[[people]]
+[[org.people]]
 id = "maria"
 name = "Maria I."
 roles = ["product-owner"]
 
-[escalation]
+[org.escalation]
 # Category -> ordered list of roles to ask; first reachable wins.
 "product.decision" = ["product-owner", "founder"]
 "spend.approve"    = ["founder"]
 "publication.approve" = ["product-owner", "founder"]
 default            = ["founder"]
 
-[spend]
+[org.spend]
 # Optional per-role spend envelopes for agent-initiated purchases
 # (API credits, certifications, ad spend). Absent = no authority.
 founder = { monthly_usd = "unlimited" }
@@ -389,12 +419,18 @@ prepends the workspace's people-prose preamble
 handed to `spawn_agent_process_with_env`), so the agent starts with
 durable knowledge of who it collaborates with.
 
-- **What is loaded.** `ah_org_context::load_person_prose(root, id)` reads
-  `<root>/.ah/org/people/<id>.md` (returning `None` when absent; ids that
-  contain a path separator or `..` never escape the `people/` directory).
-  `OrgContext::people_prose_preamble` walks the `[[people]]` roster and
-  includes a labeled sub-section for each person that has a prose profile.
-- **Which people.** The whole `[[people]]` roster — the team the agent may
+- **What is loaded.** Each person's optional `about` — the inline `about` string
+  from the merged `org` configuration, or, when only `about-file` is set, the
+  content of the referenced file (a plain workspace path or a file-reference URI
+  such as `ah-db://$org/…`; inline `about` wins if both are present). See
+  [Configuration.md → File references and virtual files](Configuration.md#file-references-and-virtual-files).
+  `OrgContext::people_prose_preamble` walks the `[[org.people]]` roster and
+  includes a labeled sub-section for each person that has an `about` profile.
+  (Historically the prose was loaded from a per-person
+  `.ah/org/people/<id>.md` file via `ah_org_context::load_person_prose`; that
+  file mechanism is removed in favor of the inline field — see the
+  configuration-integration note at the top of this document.)
+- **Which people.** The whole `[[org.people]]` roster — the team the agent may
   collaborate with — is injected, each introduced by their display name.
   Per-requester scoping (injecting only the on-behalf-of person) is a
   future refinement; the session model reaching the executor does not
@@ -406,11 +442,10 @@ durable knowledge of who it collaborates with.
   authority-granting), with one `### <name> (<id>)` sub-section per person,
   prepended ahead of the task prompt. The convenience entry point is
   `ah_org_context::apply_people_prose_preamble(root, task_prompt)`.
-- **Solo no-op.** A workspace with no `.ah/org/` — and an org whose people
-  carry no `people/*.md` files — injects nothing: the task prompt is
-  returned unchanged, so solo users see zero behavior change. A broken or
-  unreadable `org.toml` fails open to the original prompt (never blocks a
-  launch).
+- **Solo no-op.** A configuration with no `org` sections — or an org whose
+  people carry no `about` — injects nothing: the task prompt is returned
+  unchanged, so solo users see zero behavior change. Broken or unreadable org
+  configuration fails open to the original prompt (never blocks a launch).
 
 ### Escalation and spend-envelope consumption
 

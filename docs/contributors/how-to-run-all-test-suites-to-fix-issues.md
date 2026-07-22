@@ -118,6 +118,34 @@ Use `just test-rust-package-focused` only when the selected tests do not spawn
 Agent Harbor helper binaries from `target/debug`. Use `just test-rust-package`
 when in doubt; it performs the global helper-binary pre-build first.
 
+#### The resource guard — why bare `cargo nextest`/`cargo test` is blocked
+
+Every `just test-*` target routes through `scripts/run-test-suite.sh`, and a
+nextest setup script (`scripts/check-test-resource-guard.sh`) **hard-fails any
+run that did not go through that wrapper**. When you hit it, read the header of
+`scripts/run-test-suite.sh` — it explains the rationale in full. In short, the
+wrapper:
+
+- Derives a **worktree-specific `TMUX_TEST_SOCKET`** (hashed from the worktree
+  root). PTY/TUI tests drive `tmux`; without a per-worktree socket, two
+  checkouts running tests at once share one server and **cross-fire** — panes,
+  windows, and agent processes from one worktree leak into another's captures.
+  This is the single most common source of "flaky" TUI/recorder failures:
+  tests that pass alone but fail when another worktree (or a wedged leftover
+  one) is active — i.e. fail under load, pass in isolation.
+- Caps memory via a cgroup scope on Linux (prevents the suite OOM-killing the
+  host), and cleans stale Agent Harbor temp dirs on startup.
+
+So: **always use `just test-*`.** If `just test-rust` is too broad or fills the
+disk, narrow with `just test-rust-package` / `just test-rust-single` — do _not_
+drop down to bare `cargo nextest`. When the guard fires, the fix is to switch to
+a `just` target, not to work around the guard. The guard _can_ be bypassed with
+`AH_TEST_RESOURCE_GUARD=1`, but that skips the tmux isolation, cgroup cap, and
+xvfb/env setup; it is only safe when no other worktree is running tests and you
+are not running PTY/TUI/recorder tests concurrently. Reaching for it to "just
+run cargo directly" is how you manufacture cross-worktree flakes and then waste
+hours chasing phantom bugs.
+
 CI shards the suite (3 Linux shards, 1 macOS) and gates on a single
 `Rust tests` job. To reproduce a CI shard exactly:
 `AH_DEV_MODE=1 just test-rust-shard 1 3`.

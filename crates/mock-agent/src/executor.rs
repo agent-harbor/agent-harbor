@@ -2722,6 +2722,7 @@ async fn stream_terminal_output(
     terminal_id: TerminalId,
 ) {
     let started_at = Instant::now();
+    let mut delivered_output = String::new();
     loop {
         match conn
             .terminal_output(TerminalOutputRequest {
@@ -2732,7 +2733,9 @@ async fn stream_terminal_output(
             .await
         {
             Ok(resp) => {
-                if !resp.output.is_empty() {
+                if let Some(output_delta) =
+                    take_terminal_output_delta(&mut delivered_output, &resp.output)
+                {
                     let notification =
                         agent_client_protocol_schema::AgentNotification::SessionNotification(
                             SessionNotification {
@@ -2747,7 +2750,7 @@ async fn stream_terminal_output(
                                                 content: Some(vec![ToolCallContent::Content {
                                                     content: ContentBlock::Text(TextContent {
                                                         annotations: None,
-                                                        text: resp.output.clone(),
+                                                        text: output_delta.clone(),
                                                         meta: None,
                                                     }),
                                                 }]),
@@ -2761,7 +2764,7 @@ async fn stream_terminal_output(
                         );
                     tracing::info!(
                         tool_id = %tool_id,
-                        output_len = resp.output.len(),
+                        output_len = output_delta.len(),
                         notification_json = ?serde_json::to_string(&notification),
                         "stream_terminal_output: sending ToolCallUpdate with output"
                     );
@@ -2865,6 +2868,23 @@ async fn stream_terminal_output(
     // 3. The bounded timeout above ensures we don't wait forever.
 }
 
+/// Return only bytes appended since the prior `terminal/output` poll.
+///
+/// ACP terminal output is an accumulated snapshot, not a stream chunk. If the
+/// recorder's bounded buffer rolls over or resets, the new snapshot no longer
+/// starts with the previous value; in that case forward it once in full rather
+/// than silently losing output.
+fn take_terminal_output_delta(previous: &mut String, current: &str) -> Option<String> {
+    if current == previous {
+        return None;
+    }
+
+    let delta = current.strip_prefix(previous.as_str()).unwrap_or(current).to_owned();
+    previous.clear();
+    previous.push_str(current);
+    (!delta.is_empty()).then_some(delta)
+}
+
 /// Classify a `SessionUpdate` into a short event-kind tag plus an optional
 /// `tool_execution_id`. Used by the `ah_timing` instrumentation in
 /// `stream_notifications` so the cross-layer analyzer can correlate the
@@ -2893,6 +2913,14 @@ fn classify_session_update(update: &SessionUpdate) -> (&'static str, Option<Stri
 mod tests {
     use super::*;
 
+    fn unique_test_log(test_name: &str) -> std::path::PathBuf {
+        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/test-logs/mock-agent");
+        std::fs::create_dir_all(&log_dir).expect("create mock-agent test log directory");
+        log_dir.join(format!("{test_name}-{}.log", uuid::Uuid::new_v4()))
+    }
+
     #[test]
     fn terminal_poll_timeout_covers_delayed_feedback_gate_budget() {
         assert!(
@@ -2902,6 +2930,38 @@ mod tests {
         assert!(
             TERMINAL_OUTPUT_POLL_INTERVAL <= Duration::from_millis(100),
             "terminal output polling should remain responsive enough for live tool output"
+        );
+    }
+
+    #[test]
+    fn terminal_output_polling_only_forwards_new_suffix() {
+        let log_path = unique_test_log("terminal-output-delta");
+        let mut previous = String::new();
+        let first = take_terminal_output_delta(&mut previous, "gate pending\n");
+        let unchanged = take_terminal_output_delta(&mut previous, "gate pending\n");
+        let appended = take_terminal_output_delta(&mut previous, "gate pending\ngate answered\n");
+        let rolled = take_terminal_output_delta(&mut previous, "buffer rolled\n");
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "first={first:?}\nunchanged={unchanged:?}\nappended={appended:?}\nrolled={rolled:?}\n"
+            ),
+        )
+        .unwrap_or_else(|error| panic!("write test log {}: {error}", log_path.display()));
+        let log_size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+        let hint = format!("{} ({log_size} bytes)", log_path.display());
+
+        assert_eq!(first.as_deref(), Some("gate pending\n"), "log={hint}");
+        assert_eq!(
+            unchanged, None,
+            "unchanged accumulated output must not repeat; log={hint}"
+        );
+        assert_eq!(appended.as_deref(), Some("gate answered\n"), "log={hint}");
+        assert_eq!(
+            rolled.as_deref(),
+            Some("buffer rolled\n"),
+            "a rolled-over accumulator must remain observable; log={hint}"
         );
     }
 }

@@ -19,7 +19,7 @@
 //!
 //! See `specs/Public/Plugin-Framework.md` §"The Frame Protocol".
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
@@ -224,6 +224,11 @@ pub struct WebhookDeliveryRecord {
 struct TenantChannels {
     web: broadcast::Sender<SseEvent>,
     tui: broadcast::Sender<SseEvent>,
+    /// Last TUI panel/slot frame per `(event kind, contribution)`. The plugin
+    /// host emits its initial state as soon as it starts, which can precede a
+    /// dashboard's SSE subscription. Retaining the current state lets a late
+    /// dashboard render immediately instead of waiting forever for a change.
+    latest_tui: BTreeMap<(String, String), SseEvent>,
     inbox: broadcast::Sender<SseEvent>,
     activity: broadcast::Sender<SseEvent>,
 }
@@ -237,6 +242,7 @@ impl TenantChannels {
         Self {
             web,
             tui,
+            latest_tui: BTreeMap::new(),
             inbox,
             activity,
         }
@@ -311,6 +317,19 @@ impl PluginFrameHub {
         self.with_tenant(tenant, |c| c.tui.subscribe())
     }
 
+    /// Atomically subscribe to future TUI frames and capture the current panel
+    /// and slot state. Holding the tenant-map lock across both operations closes
+    /// the publish-between-snapshot-and-subscribe race: every frame is returned
+    /// either in `latest` or by `receiver` (and never missed by both).
+    pub fn subscribe_tui_with_snapshot(
+        &self,
+        tenant: &str,
+    ) -> (Vec<SseEvent>, broadcast::Receiver<SseEvent>) {
+        self.with_tenant(tenant, |c| {
+            (c.latest_tui.values().cloned().collect(), c.tui.subscribe())
+        })
+    }
+
     /// Subscribe a new browser to `tenant`'s inbox card snapshot fan-out (X7b).
     pub fn subscribe_inbox(&self, tenant: &str) -> broadcast::Receiver<SseEvent> {
         self.with_tenant(tenant, |c| c.inbox.subscribe())
@@ -353,14 +372,41 @@ impl PluginFrameHub {
     /// Relay a plugin TUI (ANSI) panel frame to the `targets` tenants' channels
     /// (X8b), keyed by `contributionId` on the frozen [`tui_frame_to_sse`] seam.
     pub fn push_tui_frame(&self, targets: &[String], params: &PanelTuiFrameParams) -> bool {
-        self.fan(targets, |c| &c.tui, tui_frame_to_sse(params))
+        self.fan_tui(
+            targets,
+            params.contribution_id.as_str(),
+            tui_frame_to_sse(params),
+        )
     }
 
     /// Relay a host-managed inline slot frame to the `targets` tenants' channels
     /// (X8b), keyed by `contributionId`. The dashboard reconstructs a
     /// `SlotFrameParams` and places + clamps it via the frozen host slot placer.
     pub fn push_slot_frame(&self, targets: &[String], params: &SlotFrameParams) -> bool {
-        self.fan(targets, |c| &c.tui, slot_frame_to_sse(params))
+        self.fan_tui(
+            targets,
+            params.contribution_id.as_str(),
+            slot_frame_to_sse(params),
+        )
+    }
+
+    /// Store and fan out one TUI state frame. State is retained even when there
+    /// are no live receivers, because that is precisely the host-before-dashboard
+    /// startup order that late-subscriber replay must support.
+    fn fan_tui(&self, targets: &[String], contribution_id: &str, event: SseEvent) -> bool {
+        let mut map = self.tenants.lock().expect("plugin frame hub tenants");
+        let mut any = false;
+        for tenant in targets {
+            let channels = map.entry(tenant.clone()).or_insert_with(TenantChannels::new);
+            channels.latest_tui.insert(
+                (event.event.clone(), contribution_id.to_string()),
+                event.clone(),
+            );
+            if channels.tui.send(event.clone()).is_ok() {
+                any = true;
+            }
+        }
+        any
     }
 
     /// Record an inbound `contribution/event` (drained by a frame producer).
@@ -479,8 +525,11 @@ pub async fn plugin_tui_frames_sse(
         Ok(tenant) => tenant,
         Err(ForeignTenant) => return foreign_tenant_forbidden(),
     };
-    let rx = plugin_frame_hub().subscribe_tui(&tenant);
-    let stream = BroadcastStream::new(rx).filter_map(|result| async move {
+    let (snapshot, rx) = plugin_frame_hub().subscribe_tui_with_snapshot(&tenant);
+    let snapshot = futures::stream::iter(snapshot.into_iter().map(|event| {
+        Ok::<Event, std::convert::Infallible>(Event::default().event(event.event).data(event.data))
+    }));
+    let live = BroadcastStream::new(rx).filter_map(|result| async move {
         match result {
             Ok(event) => Some(Ok::<Event, std::convert::Infallible>(
                 Event::default().event(event.event).data(event.data),
@@ -488,7 +537,7 @@ pub async fn plugin_tui_frames_sse(
             Err(_) => None,
         }
     });
-    Sse::new(stream)
+    Sse::new(snapshot.chain(live))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
         .into_response()
 }
@@ -803,6 +852,77 @@ mod tests {
         assert_eq!(payload.location, "status-bar");
         assert_eq!((payload.box_w, payload.box_h), (24, 1));
         assert_eq!(payload.tui.as_deref(), Some("repo-stats: 3 PRs"));
+    }
+
+    #[test]
+    fn late_tui_subscriber_receives_latest_panel_and_slot_without_duplicates() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use ah_plugin_protocol::messages::{BoxSize, PanelTuiFrameParams, SlotFrameParams};
+        use ah_plugin_protocol::relay::{SLOT_FRAME_EVENT, TUI_FRAME_EVENT, TuiFramePayload};
+
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let log_dir = std::env::temp_dir().join("ah-test-logs");
+        std::fs::create_dir_all(&log_dir).expect("create plugin frame test log directory");
+        let log_path = log_dir.join(format!(
+            "plugin-tui-late-subscriber-{}-{stamp}.log",
+            std::process::id()
+        ));
+
+        let hub = PluginFrameHub::new();
+        let targets = ["tenant-late".to_string()];
+        // Publish twice before any receiver exists. Replay must retain only the
+        // current panel frame, plus the independently keyed slot frame.
+        for title in ["Old Stats", "Current Stats"] {
+            assert!(!hub.push_tui_frame(
+                &targets,
+                &PanelTuiFrameParams {
+                    contribution_id: "repo-stats:repo-overview".to_string(),
+                    viewer: Some("v1".to_string()),
+                    ansi: Some(title.to_string()),
+                    extra: Default::default(),
+                }
+            ));
+        }
+        assert!(!hub.push_slot_frame(
+            &targets,
+            &SlotFrameParams {
+                contribution_id: "repo-stats:badge".to_string(),
+                location: "status-bar".to_string(),
+                web: None,
+                tui: Some("repo-stats: 3 PRs".to_string()),
+                box_size: BoxSize::new(24, 1),
+                extra: Default::default(),
+            }
+        ));
+
+        let (snapshot, mut live) = hub.subscribe_tui_with_snapshot("tenant-late");
+        let live_result = live.try_recv();
+        let details = format!("snapshot={snapshot:#?}\nlive={live_result:?}\n");
+        std::fs::write(&log_path, details).expect("write plugin frame test log");
+
+        assert_eq!(snapshot.len(), 2, "diagnostics: {}", log_path.display());
+        assert!(
+            live_result.is_err(),
+            "pre-subscription state must not also be queued live; diagnostics: {}",
+            log_path.display()
+        );
+        let panel = snapshot
+            .iter()
+            .find(|event| event.event == TUI_FRAME_EVENT)
+            .expect("latest panel is replayed");
+        let panel: TuiFramePayload = serde_json::from_str(&panel.data).unwrap();
+        assert_eq!(
+            panel.ansi,
+            "Current Stats",
+            "diagnostics: {}",
+            log_path.display()
+        );
+        assert!(
+            snapshot.iter().any(|event| event.event == SLOT_FRAME_EVENT),
+            "slot state is independently replayed; diagnostics: {}",
+            log_path.display()
+        );
     }
 
     #[test]

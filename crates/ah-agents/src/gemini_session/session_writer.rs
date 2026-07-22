@@ -12,6 +12,7 @@ use ah_core::{
     SessionFileContent, SessionMetadata,
 };
 use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -112,17 +113,10 @@ impl GeminiSessionWriter {
         }
     }
 
-    /// A stable hex string for the metadata `projectHash`. Gemini overrides this
-    /// on load (`resolveSessionId` recomputes it), so any string suffices; we
-    /// derive a deterministic hex from the cwd for fidelity.
+    /// Compute Gemini CLI's native metadata `projectHash`: lowercase SHA-256
+    /// over the exact project-root string.
     fn project_hash(cwd: &str) -> String {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let mut a = DefaultHasher::new();
-        cwd.hash(&mut a);
-        let mut b = DefaultHasher::new();
-        (cwd, "salt").hash(&mut b);
-        format!("{:016x}{:016x}", a.finish(), b.finish())
+        format!("{:x}", Sha256::digest(cwd.as_bytes()))
     }
 
     /// Fold observed events into ordered gemini messages. Consecutive assistant
@@ -199,14 +193,14 @@ impl GeminiSessionWriter {
     /// Serialize `(metadata, messages)` into the `ConversationRecord` JSONL bytes.
     fn build_jsonl(
         session_id: &str,
-        cwd: &str,
+        project_hash: &str,
         started_at: DateTime<Utc>,
         messages: &[GemMessage],
     ) -> AhResult<Vec<u8>> {
         let start_iso = started_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let metadata = serde_json::json!({
             "sessionId": session_id,
-            "projectHash": Self::project_hash(cwd),
+            "projectHash": project_hash,
             "startTime": start_iso,
             "lastUpdated": start_iso,
             "kind": "main",
@@ -283,9 +277,8 @@ impl GeminiSessionWriter {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
-        let cwd = metadata
-            .get("cwd")
-            .or_else(|| metadata.get("projectRoot"))
+        let project_hash = metadata
+            .get("projectHash")
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
@@ -333,7 +326,7 @@ impl GeminiSessionWriter {
             });
         }
 
-        Ok((session_id, cwd, messages))
+        Ok((session_id, project_hash, messages))
     }
 }
 
@@ -358,8 +351,14 @@ impl AgentSessionWriter for GeminiSessionWriter {
 
         let session_id = Self::resolve_session_id(session_metadata);
         let cwd = session_metadata.cwd.to_string_lossy().to_string();
+        let project_hash = Self::project_hash(&cwd);
         let messages = self.events_to_messages(timeline, up_to_event_index);
-        let bytes = Self::build_jsonl(&session_id, &cwd, session_metadata.started_at, &messages)?;
+        let bytes = Self::build_jsonl(
+            &session_id,
+            &project_hash,
+            session_metadata.started_at,
+            &messages,
+        )?;
         Ok(SessionFileContent::with_auto_checksum(
             bytes,
             JSONL_MIME_TYPE,
@@ -379,10 +378,10 @@ impl AgentSessionWriter for GeminiSessionWriter {
                 e
             ))
         })?;
-        let (session_id, cwd, messages) = Self::read_jsonl(&bytes)?;
+        let (session_id, project_hash, messages) = Self::read_jsonl(&bytes)?;
         let keep = std::cmp::min(up_to_event_index, messages.len());
         let trimmed = &messages[..keep];
-        let out = Self::build_jsonl(&session_id, &cwd, Utc::now(), trimmed)?;
+        let out = Self::build_jsonl(&session_id, &project_hash, Utc::now(), trimmed)?;
         Ok(SessionFileContent::with_auto_checksum(out, JSONL_MIME_TYPE))
     }
 
@@ -391,13 +390,13 @@ impl AgentSessionWriter for GeminiSessionWriter {
         session_content: &mut SessionFileContent,
         message: &str,
     ) -> AhResult<()> {
-        let (session_id, cwd, mut messages) = Self::read_jsonl(&session_content.bytes)?;
+        let (session_id, project_hash, mut messages) = Self::read_jsonl(&session_content.bytes)?;
         messages.push(GemMessage {
             role: "user",
             text: message.to_string(),
             tool_calls: Vec::new(),
         });
-        let out = Self::build_jsonl(&session_id, &cwd, Utc::now(), &messages)?;
+        let out = Self::build_jsonl(&session_id, &project_hash, Utc::now(), &messages)?;
         session_content.bytes = out;
         session_content.checksum = SessionFileContent::compute_checksum(&session_content.bytes);
         Ok(())
@@ -409,10 +408,9 @@ impl AgentSessionWriter for GeminiSessionWriter {
 
     fn storage_pattern(&self, _project_path: &Path) -> PathBuf {
         // Gemini keeps its auto-session under ~/.gemini/tmp/<projId>/chats/. The
-        // per-project id is computed by gemini at runtime; production forking
-        // returns the global temp dir root (best effort). The resume harness
-        // instead loads the synthesized file via `gemini --session-file <path>`,
-        // which reads from any path.
+        // per-project id is resolved by gemini's projects registry. Returning
+        // the global temp root lets discovery cover both legacy hash-based and
+        // current slug-based project directories.
         dirs_home().join(".gemini").join("tmp")
     }
 }
@@ -510,6 +508,10 @@ mod tests {
         // metadata + user + one grouped gemini message
         assert_eq!(lines.len(), 3, "lines: {lines:#?}");
         assert_eq!(lines[0]["sessionId"], "sess-test-1");
+        assert_eq!(
+            lines[0]["projectHash"],
+            "9dad1e4e08b0b11cbcd860257e8bdfa6b8e5f01790e10a6a0b1f4870c13e686b"
+        );
         assert_eq!(lines[1]["type"], "user");
         assert_eq!(lines[1]["content"], "List files and read main");
         assert_eq!(lines[2]["type"], "gemini");
@@ -606,13 +608,16 @@ mod tests {
 
         // Inject appends a user turn.
         let mut content = full;
-        let before = parse_lines(&content.bytes).len();
+        let before_lines = parse_lines(&content.bytes);
+        let before = before_lines.len();
+        let project_hash = before_lines[0]["projectHash"].clone();
         w.inject_message(&mut content, "Please continue.").expect("inject");
         let after = parse_lines(&content.bytes);
         assert_eq!(after.len(), before + 1);
         assert_eq!(after.last().unwrap()["type"], "user");
         assert_eq!(after.last().unwrap()["content"], "Please continue.");
         assert!(content.verify_checksum());
+        assert_eq!(after[0]["projectHash"], project_hash);
     }
 
     /// Write -> read via the production Gemini read watcher yields the same

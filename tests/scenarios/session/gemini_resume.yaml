@@ -5,7 +5,7 @@
 #
 # This scenario provides the LIVE continuation the LLM proxy serves after a real
 # gemini binary resumes from an AH-synthesized native auto-session
-# (`ConversationRecord` JSONL) via `gemini --session-file <path>`. The resume
+# (`ConversationRecord` JSONL) via `gemini --resume <session-id>`. The resume
 # arm's real assertion is that gemini's first resumed LLM request carries the
 # migrated AHR history (verified from the proxy `--request-log`), so the live
 # continuation below only needs to be a valid turn the proxy can answer.

@@ -4019,6 +4019,9 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
             command: String::new(), // Not used for external PTY mode
             args: Vec::new(),
             env_vars: Vec::new(),
+            // External-PTY mode does not spawn a child, so there is no cwd to
+            // set; the externally-managed PTY owns the agent process.
+            cwd: None,
             session_socket_path: Some(session_socket_path.clone()),
             pty_cols: cols,
             pty_rows: rows,

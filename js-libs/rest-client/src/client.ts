@@ -146,7 +146,6 @@ import type {
   LoginRequestListResponse,
   TransitionLoginRequest,
   TransitionLoginResponse,
-  Suggestion,
   SubmitSuggestionRequest,
   SubmitSuggestionResponse,
   ListSuggestionsResponse,
@@ -4680,10 +4679,7 @@ export class ApiClient {
    * @param status - Optional status filter (`pending` default, or `all`)
    * @returns The matching proposals
    */
-  async listSuggestions(
-    sessionId: string,
-    status?: string,
-  ): Promise<ListSuggestionsResponse> {
+  async listSuggestions(sessionId: string, status?: string): Promise<ListSuggestionsResponse> {
     const query = status ? `?status=${encodeURIComponent(status)}` : '';
     return this.request(`/sessions/${sessionId}/suggestions${query}`);
   }

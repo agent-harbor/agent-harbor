@@ -111,6 +111,45 @@ const OPENCODE_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(150);
 const SINGLE_TURN_SCENARIO_TIMEOUT: Duration = Duration::from_secs(150);
 const ADDITIONAL_TURN_TIMEOUT: Duration = Duration::from_secs(130);
 
+fn agent_workspace_base(agent_type: AgentType, default_base: &Path) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    if agent_type == AgentType::Codex && default_base.starts_with("/dev") {
+        // Codex ACP delegates commands to Codex's bundled Linux sandbox:
+        // https://github.com/openai/codex/tree/main/codex-rs/linux-sandbox
+        // The pinned sandbox reconstructs `/dev` after preparing its writable
+        // workspace mounts. A workspace below `/dev/shm` therefore exists for
+        // the ACP server but is hidden from unified-exec children. Keep only
+        // affected Codex workspaces on the sandbox-compatible `/tmp` mount.
+        return PathBuf::from("/tmp");
+    }
+
+    // The Codex `/dev` workaround above is the only reader of `agent_type`, and
+    // it is Linux-only; keep the parameter live on other platforms.
+    #[cfg(not(target_os = "linux"))]
+    let _ = agent_type;
+
+    default_base.to_path_buf()
+}
+
+fn create_agent_workspace_in(agent_type: AgentType, default_base: &Path) -> Result<TempDir> {
+    let workspace_base = agent_workspace_base(agent_type, default_base);
+    tempfile::Builder::new()
+        .prefix("ah-agent-")
+        .tempdir_in(&workspace_base)
+        .with_context(|| {
+            format!(
+                "Failed to create {:?} workspace in {} (suite temp root: {})",
+                agent_type,
+                workspace_base.display(),
+                default_base.display()
+            )
+        })
+}
+
+fn create_agent_workspace(agent_type: AgentType) -> Result<TempDir> {
+    create_agent_workspace_in(agent_type, &std::env::temp_dir())
+}
+
 fn initialize_timeout(agent_type: AgentType) -> Duration {
     match agent_type {
         AgentType::OpenCode => OPENCODE_INITIALIZE_TIMEOUT,
@@ -170,7 +209,7 @@ pub async fn run_agent_scenario_test_with_options(
     );
 
     // 1. Check agent availability
-    let temp_dir = TempDir::new().context("Failed to create temp directory")?;
+    let temp_dir = create_agent_workspace(agent_type)?;
     let launcher = AgentLauncher::new(temp_dir.path());
 
     if !launcher.is_agent_available(agent_type) {
@@ -1688,6 +1727,41 @@ async fn authenticate_agent(agent_type: AgentType, connection: &impl acp::Agent)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn codex_workspace_avoids_dev_mount_replacement() {
+        let suite_temp_root = Path::new("/dev/shm/agent-harbor-tests");
+        assert_eq!(
+            agent_workspace_base(AgentType::OpenCode, suite_temp_root),
+            suite_temp_root,
+            "agents without Codex's mount behavior must retain suite temp isolation"
+        );
+        let workspace = create_agent_workspace_in(AgentType::Codex, suite_temp_root)
+            .expect("create sandbox-compatible Codex workspace");
+        let probe_path = workspace.path().join("config.json");
+        std::fs::write(&probe_path, r#"{"key":"value"}"#)
+            .expect("write Codex workspace visibility probe");
+        let observed =
+            std::fs::read_to_string(&probe_path).expect("read Codex workspace visibility probe");
+
+        write_test_log(
+            "codex_workspace_avoids_dev_mount_replacement",
+            &format!(
+                "suite_temp_root={}\nworkspace={}\nprobe={}\nobserved={observed}\n",
+                suite_temp_root.display(),
+                workspace.path().display(),
+                probe_path.display()
+            ),
+        );
+
+        assert!(
+            workspace.path().starts_with("/tmp"),
+            "Codex workspace below /dev must be relocated outside the replaced mount: {}",
+            workspace.path().display()
+        );
+        assert_eq!(observed, r#"{"key":"value"}"#);
+    }
 
     /// Verifies Codex agent capabilities report requires_auth as true.
     #[test]

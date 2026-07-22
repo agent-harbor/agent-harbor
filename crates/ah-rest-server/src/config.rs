@@ -13,6 +13,7 @@
 use ah_config_types::sharing::SharingConfig;
 use ah_config_types::starting_point::StartingPointConfig;
 use ah_core::EventStoragePolicy;
+use ah_domain_types::AcpLaunchCommand;
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf};
 
@@ -632,6 +633,19 @@ pub struct ExecutionConfig {
     /// bridge stays silent whenever an authoritative source already wrote tool
     /// events. `None` (the default) disables the bridge entirely.
     pub expected_events_socket_path: Option<PathBuf>,
+
+    /// Operator-provisioned ACP stdio launch command.
+    ///
+    /// In multi-tenant mode tenants may not supply their own stdio launch
+    /// command — `create_task` rejects tenant-supplied commands as an anti-RCE
+    /// measure. This override lets the OPERATOR pin the permitted agent command
+    /// server-side; the server injects it into task-created sessions whose agent
+    /// config left `acp_stdio_launch_command` unset. This mirrors how a hosted
+    /// deployment makes a specific agent binary available without letting any
+    /// tenant name an arbitrary executable. E2E tests use it to run `mock-agent`
+    /// under the real multi-tenant auth + grantee-resolver path. `None` (the
+    /// default) leaves tenant requests untouched.
+    pub acp_stdio_launch_command_override: Option<AcpLaunchCommand>,
 }
 
 impl Default for ExecutionConfig {
@@ -647,6 +661,7 @@ impl Default for ExecutionConfig {
             default_llm_provider_url: None,
             agent_env_overrides: Vec::new(),
             expected_events_socket_path: None,
+            acp_stdio_launch_command_override: None,
         }
     }
 }

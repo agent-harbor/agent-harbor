@@ -81,6 +81,7 @@ pub mod orchestrator;
 pub mod prerequisites;
 pub mod proxy_handle;
 pub mod recorder_handle;
+pub mod rest_multi_participant_harness;
 pub mod rest_task_harness;
 pub mod sandbox_verification;
 pub mod sandboxed_matrix_runner;

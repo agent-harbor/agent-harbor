@@ -651,6 +651,41 @@ impl RestClient {
         self.handle_response(response).await
     }
 
+    /// Submit a moderated-driving proposal as a **share-token grantee**
+    /// (`POST /api/v1/sessions/{id}/suggestions?st={token}`). Unlike
+    /// [`Self::submit_suggestion`] (the tenant-caller path), this carries the
+    /// grantee's `st` capability token so the server resolves the suggester
+    /// against the share grant — a suggest grantee, or a drive grantee capped at
+    /// suggest because their org role lacks `task.steer`. The grant's approval
+    /// policy plus the suggester's server-resolved org-context authority then
+    /// decide whether the proposal auto-approves or is held for a human. Sends
+    /// the grantee identity + display-name so the proposal is attributed.
+    pub async fn submit_suggestion_via_share(
+        &self,
+        session_id: &str,
+        token: &str,
+        message: &str,
+        display_name: Option<&str>,
+        identity: &ah_rest_api_contract::sharing::GranteeIdentity,
+    ) -> RestClientResult<ah_rest_api_contract::suggestions::SubmitSuggestionResponse> {
+        let mut url =
+            self.base_url.join(&format!("/api/v1/sessions/{}/suggestions", session_id))?;
+        url.query_pairs_mut().append_pair("st", token);
+        let body = ah_rest_api_contract::suggestions::SubmitSuggestionRequest {
+            input: message.to_string(),
+            display_name: display_name.map(|s| s.to_string()),
+            category: None,
+        };
+        let response = self
+            .http_client
+            .post(url)
+            .headers(self.identity_headers(identity)?)
+            .json(&body)
+            .send()
+            .await?;
+        self.handle_response(response).await
+    }
+
     /// List a session's moderated-driving proposals
     /// (`GET /api/v1/sessions/{id}/suggestions[?status=...]`).
     pub async fn list_suggestions(
@@ -664,6 +699,50 @@ impl RestClient {
             url.query_pairs_mut().append_pair("status", status);
         }
         self.get(url.as_ref()).await
+    }
+
+    /// Approve (or **edit-and-approve**) a held moderated-driving proposal
+    /// (`POST /api/v1/sessions/{id}/suggestions/{sid}/approve`, Session-Sharing
+    /// **M9**). The approver's authority + attribution name are derived
+    /// server-side from the caller's authenticated principal (the client's own
+    /// bearer); passing `edited_body` turns the approve into edit-and-approve and
+    /// delivers the edited text instead of the original proposal. On success the
+    /// proposal is delivered to the agent with the nested attribution
+    /// `[from: X (suggested), approved by Y]`.
+    pub async fn approve_suggestion(
+        &self,
+        session_id: &str,
+        suggestion_id: &str,
+        edited_body: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::suggestions::ResolveSuggestionResponse> {
+        let url = format!(
+            "/api/v1/sessions/{}/suggestions/{}/approve",
+            session_id, suggestion_id
+        );
+        let body = ah_rest_api_contract::suggestions::ApproveSuggestionRequest {
+            edited_body: edited_body.map(|s| s.to_string()),
+        };
+        self.post(&url, &body).await
+    }
+
+    /// Dismiss a held moderated-driving proposal without delivering it
+    /// (`POST /api/v1/sessions/{id}/suggestions/{sid}/dismiss`, Session-Sharing
+    /// **M9**). A dismissed proposal never enters the agent's context; the
+    /// optional `reason` is returned to the suggester.
+    pub async fn dismiss_suggestion(
+        &self,
+        session_id: &str,
+        suggestion_id: &str,
+        reason: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::suggestions::ResolveSuggestionResponse> {
+        let url = format!(
+            "/api/v1/sessions/{}/suggestions/{}/dismiss",
+            session_id, suggestion_id
+        );
+        let body = ah_rest_api_contract::suggestions::DismissSuggestionRequest {
+            reason: reason.map(|s| s.to_string()),
+        };
+        self.post(&url, &body).await
     }
 
     /// Build the request headers for a grantee action: the client's own auth
@@ -1313,6 +1392,45 @@ impl RestClient {
         self.get(&url).await
     }
 
+    /// Remove a participant from the live roster
+    /// (`DELETE /api/v1/sessions/{id}/participants/{participant_id}`,
+    /// Session-Sharing **M7** — the Manage panel's per-participant Remove). The
+    /// server appends a `Left` roster transition; a `204 No Content` on success.
+    pub async fn remove_session_participant(
+        &self,
+        session_id: &str,
+        participant_id: &str,
+    ) -> RestClientResult<()> {
+        let url = format!(
+            "/api/v1/sessions/{}/participants/{}",
+            session_id, participant_id
+        );
+        self.delete(&url).await
+    }
+
+    /// Downgrade a participant's authority to view/suggest
+    /// (`PATCH /api/v1/sessions/{id}/participants/{participant_id}`,
+    /// Session-Sharing **M7** — the Manage panel's per-participant Downgrade).
+    /// The server re-emits the participant with `Untrusted` trust (their text
+    /// becomes data-only) while keeping them on the roster, and returns the
+    /// updated roster entry. `to_mode` is the requested downgrade target
+    /// (`"view"` | `"suggest"`).
+    pub async fn downgrade_session_participant(
+        &self,
+        session_id: &str,
+        participant_id: &str,
+        to_mode: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::RosterEntry> {
+        let url = format!(
+            "/api/v1/sessions/{}/participants/{}",
+            session_id, participant_id
+        );
+        let body = ah_rest_api_contract::DowngradeParticipantRequest {
+            to_mode: to_mode.map(|s| s.to_string()),
+        };
+        self.patch(&url, &body).await
+    }
+
     // ----------------------------------------------------------------
     // SC32 RunningAgent endpoints
     //
@@ -1714,6 +1832,14 @@ impl RestClient {
 
     async fn post_empty(&self, path: &str) -> RestClientResult<()> {
         self.request(Method::POST, path, Some(&())).await
+    }
+
+    async fn patch<T: DeserializeOwned, B: serde::Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> RestClientResult<T> {
+        self.request(Method::PATCH, path, Some(body)).await
     }
 
     async fn delete<T: DeserializeOwned>(&self, path: &str) -> RestClientResult<T> {

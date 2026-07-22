@@ -46,7 +46,10 @@ describe('Session-Sharing M9: SuggestComposer', () => {
   it('submits the proposal input to the submitter and shows the held confirmation', async () => {
     const calls: Array<{ sessionId: string; body: SubmitSuggestionRequest }> = [];
     const submitSuggestion = vi.fn(
-      async (sessionId: string, body: SubmitSuggestionRequest): Promise<SubmitSuggestionResponse> => {
+      async (
+        sessionId: string,
+        body: SubmitSuggestionRequest,
+      ): Promise<SubmitSuggestionResponse> => {
         calls.push({ sessionId, body });
         return submitResponse(false, body.input);
       },
@@ -73,8 +76,10 @@ describe('Session-Sharing M9: SuggestComposer', () => {
 
   it('shows the delivered confirmation when the proposal auto-approves on submit', async () => {
     const submitSuggestion = vi.fn(
-      async (_sessionId: string, body: SubmitSuggestionRequest): Promise<SubmitSuggestionResponse> =>
-        submitResponse(true, body.input),
+      async (
+        _sessionId: string,
+        body: SubmitSuggestionRequest,
+      ): Promise<SubmitSuggestionResponse> => submitResponse(true, body.input),
     );
     const vm = new SuggestionVM({ sessionId: 'sess-1', submitSuggestion });
     const onSubmitted = vi.fn();
@@ -92,8 +97,10 @@ describe('Session-Sharing M9: SuggestComposer', () => {
 
   it('does not submit an empty proposal', () => {
     const submitSuggestion = vi.fn(
-      async (_sessionId: string, body: SubmitSuggestionRequest): Promise<SubmitSuggestionResponse> =>
-        submitResponse(false, body.input),
+      async (
+        _sessionId: string,
+        body: SubmitSuggestionRequest,
+      ): Promise<SubmitSuggestionResponse> => submitResponse(false, body.input),
     );
     const vm = new SuggestionVM({ sessionId: 'sess-1', submitSuggestion });
 
