@@ -247,17 +247,17 @@
    Wire AntiGravity into `ah agent start` and add the `ah agy` direct launcher.
 
 *** Deliverables
-    - [ ] Add `AntiGravityArgs` and `define_agent_launcher!(AntiGravityArgs, ...)` in `agent_launchers.rs`.
-    - [ ] Add `ah agy` subcommand to `ah-cli` Clap command tree.
-    - [ ] Map `--acp` to spawn `agy acp`.
-    - [ ] Wire transparent monitoring defaults and `--no-monitoring` flag.
-    - [ ] Add `SessionFileAgent::AntiGravity` to `session_file_cmd.rs`.
-    - [ ] Update `AGENTS.md` and `CLI.md` documentation.
+    - [X] Add `AntiGravityArgs` and `define_agent_launcher!(AntiGravityArgs, ...)` in `agent_launchers.rs`.
+    - [X] Add `ah agy` subcommand to `ah-cli` Clap command tree.
+    - [X] Map `--acp` to spawn `agy acp`.
+    - [X] Wire transparent monitoring defaults and `--no-monitoring` flag.
+    - [X] Add `SessionFileAgent::AntiGravity` to `session_file_cmd.rs`.
+    - [X] Update `AGENTS.md` and `CLI.md` documentation.
 
 *** Verification
     - test_name: test_all_agent_launchers_exist
       description: ah agy --help succeeds alongside existing launchers
-      status: pending
+      status: done
       file: tests/e2e-tests/launcher-commands/tests/launcher_recording.rs
 
 ** M7: ACP Mode Test Infrastructure
@@ -270,15 +270,15 @@
    Add AntiGravity to ACP test infrastructure (`AgentType::AntiGravity`).
 
 *** Deliverables
-    - [ ] Add `AgentType::AntiGravity` to `acp-client-runs-scenario/src/agent_types.rs`.
-    - [ ] Implement `binary_names() -> ["agy"]`, `acp_args() -> ["acp"]`.
-    - [ ] Define `AntiGravityCapabilities` and `AntiGravityBehavior`.
-    - [ ] Create `tests/e2e-tests/acp-client-runs-scenario/tests/agy_integration.rs`.
+    - [X] Add `AgentType::AntiGravity` to `acp-client-runs-scenario/src/agent_types.rs`.
+    - [X] Implement `binary_names() -> ["agy"]`, `acp_args() -> ["acp"]`.
+    - [X] Define `AntiGravityCapabilities` and `AntiGravityBehavior`.
+    - [X] Create `tests/e2e-tests/acp-client-runs-scenario/tests/agy_integration.rs`.
 
 *** Verification
     - test_name: e2e_agy_acp_handshake
       description: ACP initialize/handshake completes with agy acp
-      status: pending
+      status: done
 
 ** M8: Session File Watcher
    :PROPERTIES:
@@ -290,15 +290,15 @@
    Implement `SessionFileWatcher` for AntiGravity session logs.
 
 *** Deliverables
-    - [ ] Create `crates/ah-agents/src/session_watchers/agy.rs`.
-    - [ ] Parse transcript files and emit `AgentMessage`, `ToolUse`, and `ToolResult` events.
-    - [ ] Update `infer_agent_type_from_path()` for `/.antigravity/` paths.
-    - [ ] Register watcher factory in `session_watchers/mod.rs`.
+    - [X] Create `crates/ah-agents/src/session_watchers/agy.rs`.
+    - [X] Parse transcript files and emit `AgentMessage`, `ToolUse`, and `ToolResult` events.
+    - [X] Update `infer_agent_type_from_path()` for `/.antigravity/` paths.
+    - [X] Register watcher factory in `session_watchers/mod.rs`.
 
 *** Verification
     - test_name: test_agy_parse_assistant_message
       description: Parses assistant message entries from session files
-      status: pending
+      status: done
 
 ** M9: Output Matcher (Native TUI Mode)
    :PROPERTIES:
@@ -310,14 +310,14 @@
    Implement `AgentOutputMatcher` for interactive TUI terminal output.
 
 *** Deliverables
-    - [ ] Create `crates/ah-agents/src/output_matchers/agy.rs`.
-    - [ ] Implement tool start/end and message detection regex patterns.
-    - [ ] Implement ANSI stripping and message content extraction.
+    - [X] Create `crates/ah-agents/src/output_matchers/agy.rs`.
+    - [X] Implement tool start/end and message detection regex patterns.
+    - [X] Implement ANSI stripping and message content extraction.
 
 *** Verification
     - test_name: test_agy_is_agent_message
       description: Correctly identifies agent message lines vs shell/tool output
-      status: pending
+      status: done
 
 ** M10: Session Writer and Forking Support
    :PROPERTIES:
@@ -329,14 +329,14 @@
    Implement AntiGravity session writer for Agent Time Travel / session forking.
 
 *** Deliverables
-    - [ ] Create `crates/ah-agents/src/agy_session/` module.
-    - [ ] Implement `AgentSessionWriter` trait for AntiGravity session format.
-    - [ ] Register `SessionForker::register_writer(AgentType::AntiGravity, ...)` on REST launch paths.
+    - [X] Create `crates/ah-agents/src/agy_session/` module.
+    - [X] Implement `AgentSessionWriter` trait for AntiGravity session format.
+    - [X] Register `SessionForker::register_writer(AgentType::AntiGravity, ...)` on REST launch paths.
 
 *** Verification
     - test_name: e2e_agy_session_writer_round_trip
       description: Session writer output parses back through AntiGravity session watcher
-      status: pending
+      status: done
 
 ** M11: ACP Matrix Test Extension
    :PROPERTIES:
@@ -348,14 +348,14 @@
    Extend ACP scenario matrix tests to include `AgentType::AntiGravity`.
 
 *** Deliverables
-    - [ ] Add `AgentType::AntiGravity` to agent vectors in `matrix_simple.rs`, `matrix_tools.rs`, `matrix_multi_turn.rs`.
-    - [ ] Add tool call mappings in `llm-api-proxy/src/scenario/tool_profiles.rs`.
-    - [ ] Add fixture data under `agent-requests/agy/`.
+    - [X] Add `AgentType::AntiGravity` to agent vectors in `matrix_simple.rs`, `matrix_tools.rs`, `matrix_multi_turn.rs`.
+    - [X] Add tool call mappings in `llm-api-proxy/src/scenario/tool_profiles.rs`.
+    - [X] Add fixture data under `agent-requests/agy/`.
 
 *** Verification
     - test_name: matrix_simple_text_agy
       description: simple_text scenario passes for AntiGravity
-      status: pending
+      status: done
 
 ** M12: Native TUI Harness Matrix Extension
    :PROPERTIES:
@@ -367,13 +367,13 @@
    Enable AntiGravity in Native TUI harness matrix testing.
 
 *** Deliverables
-    - [ ] Add AntiGravity to `matrix_native_tui.rs` agent vectors.
-    - [ ] Verify session watcher + output matcher event parity in native mode.
+    - [X] Add AntiGravity to `matrix_native_tui.rs` agent vectors.
+    - [X] Verify session watcher + output matcher event parity in native mode.
 
 *** Verification
     - test_name: matrix_native_tui_simple_text_agy
       description: Native TUI harness captures AntiGravity session events for simple_text
-      status: pending
+      status: done
 
 ** M13: Launcher, Recording, and Sandbox Matrix Extension
    :PROPERTIES:
@@ -385,13 +385,13 @@
    Extend direct-launcher integration tests and sandbox matrix to cover AntiGravity.
 
 *** Deliverables
-    - [ ] Add AntiGravity to direct launcher E2E scenarios.
-    - [ ] Add AntiGravity to `sandboxed_matrix_*.rs` tests.
+    - [X] Add AntiGravity to direct launcher E2E scenarios.
+    - [X] Add AntiGravity to `sandboxed_matrix_*.rs` tests.
 
 *** Verification
     - test_name: launcher_agy_basic_scenario
       description: ah agy executes scenario via LlmMockServer and writes expected files
-      status: pending
+      status: done
 
 ** M14: Resume, Anti-Halting, and Fault-Injection Matrix
    :PROPERTIES:
